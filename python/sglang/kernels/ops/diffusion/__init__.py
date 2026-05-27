@@ -242,6 +242,30 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         CUDA_SM100_PLUS,
     ),
     (
+        "diffusion.sail_norm_scale_shift",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton:fused_norm_scale_shift_triton",
+        CUDA_ONLY,
+    ),
+    (
+        "diffusion.gated_residual_norm_scale_shift",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton:fused_scale_residual_norm_scale_shift_triton",
+        CUDA_ONLY,
+    ),
+    (
+        "diffusion.norm_tanh_mul_add",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_triton",
+        CUDA_ONLY,
+    ),
+    (
+        "diffusion.norm_tanh_mul_add_norm_scale",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_norm_scale_triton",
+        CUDA_ONLY,
+    ),
+    (
         "diffusion.norm_scale_shift",
         KernelBackend.CUTE_DSL,
         "fused_norm_scale_shift",
@@ -747,6 +771,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
     "fused_scale_residual_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
+    "fused_norm_tanh_mul_add_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
+    "fused_norm_tanh_mul_add_norm_scale_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
     "fused_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
     "fused_scale_residual_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
     "fused_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
@@ -1001,7 +1027,15 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from importlib import import_module
 
-    value = getattr(import_module(_owner(module)), name)
+    symbol = name
+    if module == "norm.scale_residual_norm_cutedsl":
+        from .norm._norm_backend import use_triton_norm
+
+        if use_triton_norm():
+            module = "norm.scale_residual_norm_triton"
+            symbol = name if name == "validate_scale_shift" else f"{name}_triton"
+
+    value = getattr(import_module(_owner(module)), symbol)
     globals()[name] = value  # cache; later lookups skip __getattr__ entirely
     return value
 
