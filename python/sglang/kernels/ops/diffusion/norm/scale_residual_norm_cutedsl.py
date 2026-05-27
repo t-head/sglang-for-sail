@@ -6,8 +6,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
+from sglang.kernels.ops.diffusion.norm._broadcast import broadcast_tensor_for_bsfd
 from sglang.kernels.ops.diffusion.norm.cutedsl_common.norm_fusion import (
-    broadcast_tensor_for_bsfd,
     normalize_chunk,
     row_norm_stats,
     tensor_slice_for_bsfd,

@@ -4,6 +4,7 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import use_triton_norm
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -523,6 +524,15 @@ class ZImageTransformerBlock(nn.Module):
             quant_config is None and norm_cls is ZImageRMSNorm
         )
 
+        self.use_triton_norm = (
+            _is_cuda
+            and self.enable_zimage_native_norm_fusion
+            and type(self) is ZImageTransformerBlock
+            and dim % 256 == 0
+            and dim <= 8192
+            and use_triton_norm()
+        )
+
         self.attention = ZImageAttention(
             dim=dim,
             num_heads=n_heads,
@@ -588,6 +598,18 @@ class ZImageTransformerBlock(nn.Module):
         )
 
     def _norm_tanh_mul_add(self, x, gate, residual, norm):
+        if self.use_triton_norm and x.is_cuda and x.numel():
+            from sglang.kernels.ops.diffusion import fused_norm_tanh_mul_add_triton
+
+            return fused_norm_tanh_mul_add_triton(
+                x.contiguous(),
+                norm.weight,
+                None,
+                gate.contiguous(),
+                residual.contiguous(),
+                "rms",
+                norm.variance_epsilon,
+            )
         return zimage_rmsnorm_tanh_mul_add(
             x, gate, residual, norm, self.enable_zimage_native_norm_fusion
         )
@@ -616,7 +638,9 @@ class ZImageTransformerBlock(nn.Module):
             scale_msa = 1.0 + scale_msa
 
             # Attention block
-            peer_partials = self.enable_zimage_native_norm_fusion
+            peer_partials = (
+                self.enable_zimage_native_norm_fusion and not self.use_triton_norm
+            )
             attn_hidden = self.attention(
                 self._norm_scale(
                     x,
@@ -644,7 +668,30 @@ class ZImageTransformerBlock(nn.Module):
                 1.0 + scale_mlp,
                 self.ffn_norm1,
             )
-            if fused:
+            if (
+                self.use_triton_norm
+                and attn_hidden.is_cuda
+                and attn_hidden.numel()
+                and self.attention_norm2.variance_epsilon
+                == self.ffn_norm1.variance_epsilon
+            ):
+                from sglang.kernels.ops.diffusion import (
+                    fused_norm_tanh_mul_add_norm_scale_triton,
+                )
+
+                x, ffn_in = fused_norm_tanh_mul_add_norm_scale_triton(
+                    attn_hidden.contiguous(),
+                    self.attention_norm2.weight,
+                    None,
+                    gate_msa.contiguous(),
+                    x.contiguous(),
+                    self.ffn_norm1.weight,
+                    None,
+                    scale_mlp.contiguous(),
+                    "rms",
+                    self.attention_norm2.variance_epsilon,
+                )
+            elif fused:
                 x, ffn_in = fused
             else:
                 attn_out = to_out(attn_hidden)[0] if peer_partials else attn_hidden

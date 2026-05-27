@@ -179,6 +179,30 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
     ),
     (
         "diffusion.norm_scale_shift",
+        KernelBackend.TRITON,
+        "norm.scale_residual_norm_triton:fused_norm_scale_shift_triton",
+        _CUDA,
+    ),
+    (
+        "diffusion.gated_residual_norm_scale_shift",
+        KernelBackend.TRITON,
+        "norm.scale_residual_norm_triton:fused_scale_residual_norm_scale_shift_triton",
+        _CUDA,
+    ),
+    (
+        "diffusion.norm_tanh_mul_add",
+        KernelBackend.TRITON,
+        "norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_triton",
+        _CUDA,
+    ),
+    (
+        "diffusion.norm_tanh_mul_add_norm_scale",
+        KernelBackend.TRITON,
+        "norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_norm_scale_triton",
+        _CUDA,
+    ),
+    (
+        "diffusion.norm_scale_shift",
         KernelBackend.CUTE_DSL,
         "norm.scale_residual_norm_cutedsl:fused_norm_scale_shift",
         _CUDA,
@@ -735,13 +759,15 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
     "fused_scale_residual_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
-    "fused_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
-    "fused_scale_residual_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
+    "fused_norm_tanh_mul_add_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
+    "fused_norm_tanh_mul_add_norm_scale_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
+    "fused_norm_scale_shift": "norm._norm_backend",
+    "fused_scale_residual_norm_scale_shift": "norm._norm_backend",
     "fused_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "fused_scale_residual_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "try_fused_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "try_fused_scale_residual_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
-    "validate_scale_shift": "norm.scale_residual_norm_cutedsl",
+    "validate_scale_shift": "norm._norm_backend",
     "try_fused_scale_residual_norm_scale_shift_nvfp4": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "can_use_rmsnorm_cast_before_weight": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_scale": "norm.rmsnorm_cast_before_weight_bitexact",
@@ -935,6 +961,19 @@ _EXPORTS: dict[str, str] = {
     "meshVerticeInpaint": "ext.mesh_processor",
     "load_mesh_processor": "ext.mesh_processor",
 }
+
+
+def use_triton_norm() -> bool:
+    """Select the fused norm backend without importing either implementation."""
+    from sglang.srt.environ import envs
+
+    backend = envs.SGLANG_DIFFUSION_NORM_BACKEND.get().lower()
+    if backend not in ("cutedsl", "triton"):
+        raise ValueError(
+            "SGLANG_DIFFUSION_NORM_BACKEND must be 'cutedsl' or 'triton', "
+            f"got {backend!r}"
+        )
+    return backend == "triton"
 
 
 def __getattr__(name: str) -> Any:
