@@ -1141,6 +1141,7 @@ def _silu_and_mul_kernel(
     size_n,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
+    GEMM1_ALPHA: tl.constexpr,
     GEMM1_CLAMP_LIMIT: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
@@ -1173,13 +1174,20 @@ def _silu_and_mul_kernel(
             mask=offs_in_d < size_n,
             other=0.0,
         ).to(tl.float32)
-        gate = gate / (1 + tl.exp(-gate))
-        if GEMM1_CLAMP_LIMIT is not None:
+        if GEMM1_ALPHA > 0:
+            # oai-swiglu (MiniMax-M3 / gpt-oss), same formula as
+            # _silu_and_mul_post_quant_kernel.
             gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
             up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
-        gate_up = up * gate
-        # Compute SiLU in fp32 for better precision, then cast back to the
-        # input dtype.
+            gate_up = gate * tl.sigmoid(gate * GEMM1_ALPHA) * (up + 1)
+        else:
+            gate = gate / (1 + tl.exp(-gate))
+            if GEMM1_CLAMP_LIMIT is not None:
+                gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
+                up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
+            gate_up = up * gate
+            # Compute SiLU in fp32 for better precision, then cast back to the
+            # input dtype.
         gate_up = gate_up.to(input_ptr.dtype.element_ty)
         tl.store(
             output_ptr_offs + token_index * stride_output_1,
@@ -1193,11 +1201,15 @@ def silu_and_mul_masked_fwd(
     output: torch.Tensor,
     masked_m: torch.Tensor,
     gemm1_clamp_limit: Optional[float] = None,
+    gemm1_alpha: float = 0.0,
 ):
     """
     input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
     output shape [expert_num, token_num_padded, hidden_dim // 2], dtype bf16
     masked_m shape [expert_num]
+
+    gemm1_alpha > 0 switches from silu(g)*u to the oai-swiglu used by
+    MiniMax-M3 / gpt-oss: clamp(g,max=L)*sigmoid(clamp(g,max=L)*alpha)*(clamp(u,+-L)+1)
     """
 
     assert input.is_contiguous()
@@ -1238,6 +1250,7 @@ def silu_and_mul_masked_fwd(
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
         GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
+        GEMM1_ALPHA=gemm1_alpha if gemm1_alpha is not None else 0.0,
         num_warps=num_warps,
     )
     return output
