@@ -309,6 +309,8 @@ def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> in
 
 
 class Mxfp4Config(QuantizationConfig):
+    supports_kimi_k3_quantized_latent_projections = True
+
     def __init__(
         self,
         ignored_layers: Optional[list[str]] = None,
