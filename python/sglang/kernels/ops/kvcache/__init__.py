@@ -80,6 +80,15 @@ for _mod, _fn in _TRITON_KERNELS:
     _register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_kernel(
+    KernelSpec(
+        op="kvcache.dsv4_get_k_and_s",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.kvcache.dsv4_main_kv_store:GetKAndS.execute",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 _register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
