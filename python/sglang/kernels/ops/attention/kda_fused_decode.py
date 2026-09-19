@@ -73,6 +73,11 @@ def covered(
     packed [T, 3*H*128] qkv rows, transposed [slots, 3, 3*H*128] conv pool, fp32
     [slots, H, 128, 128] ssm pool (inner-contiguous, any 16B-aligned slot pitch — the
     kernel reads the real slot stride), one token per request."""
+    from sglang.kernels.jit.utils.common import is_sail_runtime
+
+    if is_sail_runtime():
+        return False
+
     # JIT-compiled CUDA kernel: reject anything the launch cannot run. The
     # shape/dtype/stride checks below say nothing about the device.
     if not mixed_qkv.is_cuda:
