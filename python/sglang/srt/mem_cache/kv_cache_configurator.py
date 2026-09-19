@@ -4279,14 +4279,19 @@ class KVCacheConfigurator:
         replayssm_active = self._replayssm_spec_model()
         mamba2_replay = self._mamba2_replayssm_spec()
         if replayssm_active:
+            # GDN sizes the fold window to the draft maximum; the KDA ring
+            # stays --linear-replayssm-cache-len long (mirrors MambaPool).
+            max_draft_tokens = max_speculative_num_draft_tokens()
             if mamba2_replay:
                 from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
                     mamba2_replayssm_ring_len,
                 )
 
-                record_len = mamba2_replayssm_ring_len(
-                    max_speculative_num_draft_tokens()
-                )
+                record_len = mamba2_replayssm_ring_len(max_draft_tokens)
+            elif self.hybrid_kda_config is not None:
+                record_len = get_exec().mamba.linear_replayssm_cache_len
+            elif max_draft_tokens is not None:
+                record_len = max_draft_tokens
             else:
                 record_len = get_exec().mamba.linear_replayssm_cache_len
             replayssm_ring_per_req = (
