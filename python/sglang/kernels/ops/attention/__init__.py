@@ -386,6 +386,16 @@ _register_op(
     module="dsv4.fp4_indexer",
     capabilities=CUDA_ONLY,
 )
+for _mod, _fn in [
+    ("dsa.indexer_k", "fused_k_indexer_norm_rope_store_mxfp4"),
+    ("dsa.indexer_q", "fused_q_indexer_rope_first_fp4_quant"),
+    ("dsa.indexer_q", "fused_q_indexer_rope_first_int8_quant"),
+]:
+    _register_op(
+        f"attention.{_fn}", KernelBackend.JIT, module=_mod, capabilities=CUDA_ONLY
+    )
+del _mod, _fn
+
 _register_op(
     "attention.pack_prefix_current",
     KernelBackend.TRITON,
