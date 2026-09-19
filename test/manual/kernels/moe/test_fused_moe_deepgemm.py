@@ -154,7 +154,7 @@ class TestFusedMoEDeepGEMMPath(CustomTestCase):
         Run DeepGEMM path using FusedMoE layer (MoEOpBench approach).
 
         Creates a FusedMoE layer with moe_runner_backend='deep_gemm',
-        which triggers ppu_deepgemm_moe registration and routes through
+        which triggers SAIL DeepGEMM registration and routes through
         deep_moe_impl_fused().
         """
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -274,7 +274,7 @@ class TestFusedMoEDeepGEMMPath(CustomTestCase):
         if use_mxfp4:
             from triton_kernels.numerics_details.mxfp import upcast_from_mxfp
 
-            from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
+            from sglang.kernels.ops.quantization.sail_mxfp4 import downcast_to_mxfp4
 
             ### Triton fused_moe does NOT support mxfp4. so dequant to bfloat16.
             ### the triton fp4 path in deep_gemm is NOT support(only dequant path still exists)
@@ -418,7 +418,7 @@ class TestFusedMoEDeepGEMMPath(CustomTestCase):
 
     def test_fp4(self):
         """MXFP4: fused_moe() v.s. FusedMoE(deep_gemm)."""
-        from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
+        from sglang.kernels.ops.quantization.sail_mxfp4 import downcast_to_mxfp4
 
         dtype = torch.bfloat16
         E = self.NUM_EXPERTS
@@ -442,17 +442,6 @@ class TestFusedMoEDeepGEMMPath(CustomTestCase):
                     w2_bf16,
                     axis=-1,
                 )
-                from deep_gemm import preprocess_mxfp4_scales
-
-                ### NOTE: the stride of scale derived from downcast_to_mxfp4
-                ### are WRONG for 3-axis tensor
-                w1_scale_uint16 = preprocess_mxfp4_scales(
-                    scale=(w1_scale_uint16.contiguous().view(torch.uint8))
-                )
-                w2_scale_uint16 = preprocess_mxfp4_scales(
-                    scale=(w2_scale_uint16.contiguous().view(torch.uint8))
-                )
-
                 self._compare_triton_vs_deepgemm(
                     a,
                     w1_uint8,
