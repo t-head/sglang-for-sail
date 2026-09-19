@@ -165,6 +165,7 @@ from sglang.srt.utils import (
     set_ulimit,
     warn_if_torch_cuda_untested,
 )
+from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.network import (
@@ -1978,6 +1979,9 @@ def _set_envs_and_config(server_args: ServerArgs):
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
+
+    if is_sail():
+        os.environ["CUDA_MODULE_LOADING"] = "AUTO"
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels

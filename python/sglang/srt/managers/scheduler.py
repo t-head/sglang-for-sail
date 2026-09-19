@@ -8209,6 +8209,8 @@ def run_scheduler_process(
         # Ex-joiner: server_args is read-only, so override; the offset must stay.
         if scheduler.server_args.ep_join_mode in ("recover", "scale"):
             get_context().override("elastic_ep.joined", ep_join_mode=None)
+        # Build host mirror for EPLB async expert weight updates
+        scheduler.tp_worker.model_runner.build_eplb_async_host_mirror()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
