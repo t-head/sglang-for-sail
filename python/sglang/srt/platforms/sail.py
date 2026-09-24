@@ -60,3 +60,4 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
 
 if is_sail_available():
     import sglang.srt.hardware_backend.sail.attention.ops_hooks  # noqa: F401
+    import sglang.srt.hardware_backend.sail.attention.ppu_msa_hook  # noqa: F401
