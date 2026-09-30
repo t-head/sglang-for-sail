@@ -183,6 +183,22 @@ def _resolve_layer_weight_block_size(
     return getattr(selected_quant_config, "weight_block_size", None)
 
 
+def _dequant_indexer_shard(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    quant_config: Optional[QuantizationConfig],
+) -> torch.Tensor:
+    """Dequantize one indexer shard to bf16, per the scale's granularity."""
+    if (scale.ndim == 1 and scale.numel() == weight.shape[0]) or scale.shape == (
+        weight.shape[0],
+        1,
+    ):
+        # per-output-channel scale (w8a8 int8 / channelwise fp8)
+        return (weight.float() * scale.reshape(-1, 1).float()).to(torch.bfloat16)
+    block_size = _get_indexer_weight_block_size(quant_config)
+    return block_quant_dequant(weight, scale, block_size, torch.bfloat16)
+
+
 def _load_fused_indexer_wk(
     name: str,
     loaded_weight: torch.Tensor,
@@ -205,9 +221,9 @@ def _load_fused_indexer_wk(
     if fused_param is None or fused_param.dtype != torch.bfloat16:
         return False
 
-    # A bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
+    # Quantized wk and weights_proj shards must wait for their matching scales.
     is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
-    if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
+    if not is_scale and loaded_weight.dtype not in (torch.float8_e4m3fn, torch.int8):
         rows = _clone_if_runai_streamed_tensor(loaded_weight)
     else:
         rows = _pair_block_fp8_half(name, loaded_weight, pending, quant_config)
@@ -226,7 +242,7 @@ def _pair_block_fp8_half(
     pending: Dict[str, Dict[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
 ) -> Optional[torch.Tensor]:
-    """Hold one half of a block-fp8 weight and scale pair until the other
+    """Hold one half of a quantized weight and scale pair until the other
     arrives, then return the dequantized bf16 weight."""
     module_name, suffix = name.rsplit(".", 1)
     entry = pending.setdefault(module_name, {})
@@ -236,8 +252,7 @@ def _pair_block_fp8_half(
     del pending[module_name]
     weight = entry.pop("weight")
     (scale,) = entry.values()
-    block_size = _get_indexer_weight_block_size(quant_config)
-    return block_quant_dequant(weight, scale, block_size, torch.bfloat16)
+    return _dequant_indexer_shard(weight, scale, quant_config)
 
 
 def _load_fused_expert_tensor(
