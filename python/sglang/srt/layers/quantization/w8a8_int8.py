@@ -15,6 +15,7 @@ from sglang.srt.layers.amx_utils import (
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -188,6 +189,13 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             )
         x_q, x_scale = per_token_quant_int8(x)
 
+        if _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
+            from acext import int8_gemm as acext_int8_gemm
+
+            return acext_int8_gemm(
+                x_q, layer.weight.t(), layer.weight_scale, x_scale, bias, x.dtype
+            )
+
         x_q_2d = x_q.view(-1, x_q.shape[-1])
         x_scale_2d = x_scale.view(-1, x_scale.shape[-1])
         output_shape = [*x_q.shape[:-1], layer.weight.shape[1]]
@@ -326,6 +334,14 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
             )
 
             moe_runner_backend = select_int8_moe_runner_backend()
+            requested = get_moe_runner_backend()
+            if moe_runner_backend.is_triton() and (
+                requested.is_acext()
+                or (requested.is_auto() and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get())
+            ):
+                import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401
+
+                moe_runner_backend = MoeRunnerBackend.ACEXT
         self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
