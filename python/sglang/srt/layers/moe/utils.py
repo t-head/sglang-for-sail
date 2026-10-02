@@ -298,6 +298,9 @@ class _MoeRunnerBackendPredicates:
     def is_gluon(self):
         return self.value == MoeRunnerBackend.GLUON.value
 
+    def is_acext(self):
+        return self.value == MoeRunnerBackend.ACEXT.value
+
 
 class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     AUTO = "auto"
@@ -322,6 +325,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     HPC_OPS = "hpc_ops"
     INTEL_XPU = "intel_xpu"
     GLUON = "gluon"
+    ACEXT = "acext"
 
 
 @dataclass(frozen=True)
