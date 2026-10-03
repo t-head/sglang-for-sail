@@ -27,7 +27,7 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.runtime_context import get_device
-from sglang.srt.utils import get_bool_env_var, is_npu
+from sglang.srt.utils import get_bool_env_var, is_npu, is_sail
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 _is_npu = is_npu()
@@ -36,6 +36,22 @@ if _is_npu:
 
 
 logger = logging.getLogger(__name__)
+
+
+_NCCL_DTYPE_ALIAS = {
+    torch.uint16: torch.bfloat16,
+}
+
+
+def _comm_view(t: torch.Tensor) -> torch.Tensor:
+    """Return a same-width transport view of `t` for P2P send/recv.
+    If the dtype is in `_NCCL_DTYPE_ALIAS`, reinterpret it as the alias;
+    otherwise return `t` unchanged. The underlying storage is shared, so
+    after irecv the original-dtype tensor reads the correct bytes."""
+    alias = _NCCL_DTYPE_ALIAS.get(t.dtype)
+    if alias is None:
+        return t
+    return t.view(alias)
 
 
 _LOG_INPUT = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT")
@@ -240,6 +256,8 @@ _P2P_DTYPES = {
 
 
 def _p2p_tensor_view(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.dtype in _NCCL_DTYPE_ALIAS and is_sail():
+        return _comm_view(tensor)
     # P2P moves bit patterns, not values. Use equally sized NCCL-supported
     # dtypes; NCCL has no 16-bit integer type, so two-byte tensors use FP16.
     return tensor.view(_P2P_DTYPES[tensor.element_size()])
