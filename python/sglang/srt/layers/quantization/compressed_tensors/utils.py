@@ -62,7 +62,10 @@ def should_ignore_layer(
     # Unfused layers like down_proj and o_proj will match
     # the safetensors checkpoint already.
     if shard_proj_names is None:
-        return False
+        # An expert container can be excluded via a checkpoint child path.
+        return proj_name == "experts" and any(
+            name.startswith(layer_name + ".") for name in ignore
+        )
 
     # Convert fused_name --> [shard_names]
     shard_names = [
