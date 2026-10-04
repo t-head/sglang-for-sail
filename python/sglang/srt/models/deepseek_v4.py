@@ -205,6 +205,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_hip,
     _is_npu,
+    _is_sail,
     _is_xpu,
     is_wint4afp8_or_wint4a16_config,
 )
@@ -5010,6 +5011,19 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    # Mapping from fused module names to their component weight names.
+    # Required for quantization configs to correctly identify
+    # which layers should be skipped based on the exclude_modules/ignore list.
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    if envs.SGLANG_OPT_FUSE_WQA_WKV.get():
+        packed_modules_mapping["wqkv_a"] = ["wq_a", "wkv"]
+
+    # To ensure correct weight loading and mapping.
+    # The target already has a boundary-aware checkpoint mapper. NextN
+    # specializes its MTP prefixes through get_hf_to_sglang_mapper.
+    hf_to_sglang_mapper = _QUARK_CKPT_TO_SGLANG_MAPPER
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5017,7 +5031,7 @@ class DeepseekV4ForCausalLM(
             return _QUARK_CKPT_TO_SGLANG_MAPPER
         if _is_mxfp_checkpoint(config):
             return _DeepSeekV4QuantTargetMapper()
-        return None
+        return cls.hf_to_sglang_mapper if _is_sail else None
 
     def __init__(
         self,
@@ -5802,6 +5816,15 @@ class DeepseekV4ForCausalLM(
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
                     )
+                    if _is_sail and self.quant_config is not None:
+                        quant = self.quant_config
+                        if quant.get_name() in ("mxfp4", "w8a8_int8", "w8a8_fp8") or (
+                            quant.get_name() == "fp8"
+                            and quant.is_fp4_experts
+                            and not quant.dequant_fp4_to_fp8
+                            and "mlp.experts" in name
+                        ):
+                            name = name.replace(".weight_scale_inv", ".weight_scale")
                     if _is_npu:
                         name = name.replace("weight_packed", "weight")
 
