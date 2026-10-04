@@ -63,6 +63,15 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.verify_mask import VerifyMask
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
+# Add for nvtx profiling
+SGLANG_PROFILE_NVTX = envs.SGLANG_PROFILE_NVTX.get()
+if SGLANG_PROFILE_NVTX:
+    try:
+        from torch.cuda.nvtx import range_pop as th_nvtx_range_pop
+        from torch.cuda.nvtx import range_push as th_nvtx_range_push
+    except ImportError as e:
+        SGLANG_PROFILE_NVTX = False
+
 logger = logging.getLogger(__name__)
 _validate_mamba_replay_state_indices = (
     envs.SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES.get()
@@ -1840,7 +1849,14 @@ class HybridLinearAttnBackend(AttentionBackend):
             return self.full_attn_backend.forward_decode(
                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
             )
-        return self.linear_attn_backend.forward_decode(
+        if SGLANG_PROFILE_NVTX:
+            a_shape = getattr(a, "shape", None)
+            b_shape = getattr(b, "shape", None)
+            mixed_qvk_shape = getattr(mixed_qkv, "shape", None)
+            th_nvtx_range_push(
+                f"[FW_FLA] op:forward_decode,type:D,mixed_qkv:{mixed_qvk_shape},a:{a_shape},b:{b_shape}"
+            )
+        output = self.linear_attn_backend.forward_decode(
             q=q,
             k=k,
             v=v,
@@ -1852,6 +1868,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             b=b,
             **kwargs,
         )
+        if SGLANG_PROFILE_NVTX:
+            th_nvtx_range_pop()
+        return output
 
     def forward_extend(
         self,
@@ -1870,7 +1889,15 @@ class HybridLinearAttnBackend(AttentionBackend):
             return self.full_attn_backend.forward_extend(
                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
             )
-        return self.linear_attn_backend.forward_extend(
+        if SGLANG_PROFILE_NVTX:
+            a_shape = getattr(a, "shape", None)
+            b_shape = getattr(b, "shape", None)
+            mixed_qvk_shape = getattr(mixed_qkv, "shape", None)
+            th_nvtx_range_push(
+                f"[FW_FLA] op:forward_extend,type:P,mixed_qkv:{mixed_qvk_shape},a:{a_shape},b:{b_shape}"
+            )
+
+        output = self.linear_attn_backend.forward_extend(
             q=q,
             k=k,
             v=v,
@@ -1882,6 +1909,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             b=b,
             **kwargs,
         )
+        if SGLANG_PROFILE_NVTX:
+            th_nvtx_range_pop()
+        return output
 
     def forward(
         self,

@@ -277,10 +277,20 @@ async def benchmark(
         asyncio.Semaphore(args.max_concurrency) if args.max_concurrency else None
     )
 
-    async def limited_request_func(request_func_input, pbar):
+    async def limited_request_func(request_func_input, pbar, task_id=-1):
         if semaphore is None:
             return await request_func(request_func_input=request_func_input, pbar=pbar)
         async with semaphore:
+            if getattr(args, "skip_first_concurrency", False) and task_id in (
+                1,
+                2 * args.max_concurrency,
+            ):
+                try:
+                    from model_prof import start_active_profile
+                except ImportError:
+                    pass
+                else:
+                    start_active_profile()
             return await request_func(request_func_input=request_func_input, pbar=pbar)
 
     # Warmup
@@ -433,7 +443,9 @@ async def benchmark(
 
         tasks.append(
             asyncio.create_task(
-                limited_request_func(request_func_input=request_func_input, pbar=pbar)
+                limited_request_func(
+                    request_func_input=request_func_input, pbar=pbar, task_id=len(tasks)
+                )
             )
         )
     outputs: List[RequestFuncOutput] = await asyncio.gather(*tasks)
