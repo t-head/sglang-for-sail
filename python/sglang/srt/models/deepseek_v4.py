@@ -1271,6 +1271,11 @@ class MqaAttentionBase(nn.Module):
             # The A5 mixed-quant kernel retains its existing 64-head padding.
             if not is_npu_arch35():
                 return self.n_local_heads
+        if _is_sail:
+            # PPU FlashMLA accepts the native per-rank query width; padding to
+            # 64 heads would mismatch the backend's PPU attn_sink slice
+            # (attn_sink is sharded to n_local_heads there, not padded).
+            return self.n_local_heads
 
         if get_platform().is_sm120:
             # Prefill already accepts the native per-rank query width.
@@ -2925,7 +2930,9 @@ class MQALayer(MqaAttentionBase):
                     q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
-        attn_sink = self._local_attn_sink(kernel_num_heads)
+        attn_sink = (
+            self._local_attn_sink(kernel_num_heads) if not _is_sail else self.attn_sink
+        )
 
         q_rope_freqs = None
         if enable_multi_stream:
