@@ -213,6 +213,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
+    from sglang.srt.models.utils import WeightsMapper
 
 _is_cpu = is_cpu()
 _is_hip = is_hip()
@@ -313,11 +314,13 @@ class Mxfp4Config(QuantizationConfig):
         ignored_layers: Optional[list[str]] = None,
         is_checkpoint_mxfp4_serialized: bool = False,
         fp8_channelwise_layers: Optional[list[str]] = None,
+        packed_modules_mapping: Optional[dict[str, list[str]]] = None,
     ):
         super().__init__()
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.ignored_layers = ignored_layers
         self.fp8_channelwise_layers = fp8_channelwise_layers
+        self.packed_modules_mapping = packed_modules_mapping or {}
 
     @classmethod
     def from_config(cls, config):
@@ -340,6 +343,7 @@ class Mxfp4Config(QuantizationConfig):
             # Only SAIL's dense MXFP4 path honors the checkpoint's skip lists;
             # elsewhere they keep being ignored, as upstream always did.
             return cls(
+                packed_modules_mapping=config.get("packed_modules_mapping"),
                 ignored_layers=cls.get_from_keys_or(
                     config,
                     ["ignore", "ignored_layers", "modules_to_not_convert"],
@@ -370,6 +374,14 @@ class Mxfp4Config(QuantizationConfig):
 
     def is_static_cfg(self):
         return self.is_checkpoint_mxfp4_serialized
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
+        if self.ignored_layers:
+            self.ignored_layers = hf_to_sglang_mapper.apply_list(self.ignored_layers)
+        if self.fp8_channelwise_layers:
+            self.fp8_channelwise_layers = hf_to_sglang_mapper.apply_list(
+                self.fp8_channelwise_layers
+            )
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
