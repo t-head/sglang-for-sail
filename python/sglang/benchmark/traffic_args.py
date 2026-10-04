@@ -182,6 +182,7 @@ class TrafficArgs(
     flush_cache: bool = False
     flush_cache_timeout: float = DEFAULT_SGLANG_FLUSH_CACHE_TIMEOUT
     warmup_requests: int = 1
+    skip_first_concurrency: bool = False
     tokenize_prompt: bool = False
     gsp_prompts_per_group: int = 16
     gsp_range_ratio: float = 1.0
@@ -518,6 +519,11 @@ class TrafficArgs(
             type=_finite_positive_float,
             default=cls.flush_cache_timeout,
             help="Maximum seconds to wait for an SGLang server to become idle before flushing the cache",
+        )
+        parser.add_argument(
+            "--skip-first-concurrency",
+            action="store_true",
+            help="Trigger active profiling at measured requests 1 and twice the concurrency limit.",
         )
         parser.add_argument(
             "--warmup-requests",
