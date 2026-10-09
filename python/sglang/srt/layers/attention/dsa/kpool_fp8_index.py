@@ -1938,8 +1938,6 @@ def kpool_write_tail_and_maybe_compress(
     write_loc: torch.Tensor,
     out_cache_loc: torch.Tensor,
     num_draft_tokens: int,
-    # [patch #8 ac5a621fa1 - frozen batch size from KPoolWritePlan]
-    plan_bs: int,
     round_scale: bool,
     effective_n_per_batch: Optional[torch.Tensor] = None,
     key_norm: Optional[Tuple[torch.Tensor, torch.Tensor, float]] = None,
@@ -1947,6 +1945,7 @@ def kpool_write_tail_and_maybe_compress(
     head_weights: Optional[torch.Tensor] = None,
     head_scale: float = 1.0,
     softmax_scale: float = 1.0,
+    plan_bs: Optional[int] = None,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """``key_norm=(weight, bias, eps)``: ``key`` is the fp32 key projection and
     the kernel applies the key LayerNorm.
@@ -1986,7 +1985,7 @@ def kpool_write_tail_and_maybe_compress(
     if bn == 0 and q_rows == 0:
         return q_out
     # The token buffer may include padding beyond the frozen write plan.
-    bs = plan_bs
+    bs = write_loc.shape[0] if plan_bs is None else plan_bs
     assert bs > 0 or (bs == 0 and q_rows > 0), (bs, q_rows)
     max_closed_pools = kpool_max_closed_pools(num_draft_tokens, pool.index_kpool)
     assert write_loc.shape == (bs, max_closed_pools), write_loc.shape
