@@ -86,6 +86,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.platforms.device_mixin import DeviceCapability
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cpu, is_hip, is_npu, is_sail, is_xpu
+from sglang.srt.utils.log_utils import print_info_once
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
@@ -1206,7 +1207,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     CompressedTensorsW8A8Int8MoE,
                 )
 
-                logger.info_once("Using CompressedTensorsW8A8Int8MoE (SAIL)")
+                print_info_once("Using CompressedTensorsW8A8Int8MoE (SAIL)")
                 return CompressedTensorsW8A8Int8MoE(weight_quant, input_quant)
             else:
                 raise NotImplementedError(
