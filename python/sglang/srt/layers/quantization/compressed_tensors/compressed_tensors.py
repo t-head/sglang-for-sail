@@ -1202,7 +1202,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 # SAIL uses the generic Triton/DeepGEMM W8A8 INT8 MoE scheme (the
                 # weight layout matches the NPU scheme, only the runner differs).
                 # Imported here so that no other platform loads the SAIL package.
-                from sglang.srt.hardware_backend.sail.quantization.compressed_tensors_w8a8_int8 import (
+                from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8_generic_moe import (
                     CompressedTensorsW8A8Int8MoE,
                 )
 
