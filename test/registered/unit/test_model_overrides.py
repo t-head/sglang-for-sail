@@ -858,6 +858,16 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         "sliding_window": 64,
     }
 
+    def test_layer_types_hybrid_swa_memory_off_on_default_aiter(self):
+        # The gate has to see the default backend, which resolves after the
+        # model overrides run.
+        with override_platform(is_cuda=False, is_hip=True, is_sail=False):
+            sa = self._construct(
+                "Gemma3ForCausalLM", "llama", config_extra=self._SWA_MIX
+            )
+        self.assertEqual(self._resolved(sa, "attention_backend"), "aiter")
+        self.assertTrue(self._resolved(sa, "disable_hybrid_swa_memory"))
+
     def test_deterministic_inference_forces_pytorch_sampling(self):
         sa = self._construct(
             "LlamaForCausalLM", "llama", enable_deterministic_inference=True
@@ -1618,6 +1628,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         def _view(hf, **kw):
             defaults = dict(
                 disable_radix_cache=False,
+                attention_backend=None,
+                decode_attention_backend=None,
                 mamba_radix_cache_strategy="auto",
                 disable_overlap_schedule=False,
                 page_size=None,
