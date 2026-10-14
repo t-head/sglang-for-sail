@@ -1330,6 +1330,24 @@ class TestPPSyncPolls(CustomTestCase):
         self.assertEqual(last.send_calls, [])
 
 
+class TestCPReplicatedStateTransfer(unittest.TestCase):
+    def test_mooncake_uses_common_cp_state_policy(self):
+        manager = SimpleNamespace(
+            _mamba_state_cp_sharded=False,
+            attn_cp_size=8,
+            attn_cp_rank=3,
+            is_hybrid_mla_backend=False,
+        )
+        manager._should_skip_cp_replicated_state_transfer = (
+            CommonKVManager._should_skip_cp_replicated_state_transfer.__get__(manager)
+        )
+        with get_context().override_server_args(enable_dsa_cache_layer_split=False):
+            self.assertEqual(
+                MooncakeKVManager._get_dsa_cache_transfer_skip_flags(manager, None),
+                (False, True),
+            )
+
+
 class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
     """KV sharding on a CP-TP group sharing prefill: every decode rank pulls
     its KV pages from all prefill ranks, its state from the rank-matched one."""
@@ -4501,6 +4519,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         )
         override = get_context().override_server_args(
             attention_backend="dsa",
+            disable_overlap_schedule=True,
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
