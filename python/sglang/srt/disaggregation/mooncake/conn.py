@@ -106,10 +106,13 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    encode_step5_pd_layout,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
+    step5_state_destination_strides,
+    validate_step5_pd_peer,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -147,6 +150,8 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+        StateType.STEP5_COMPRESSED_INDEX_KEY,
+        StateType.STEP5_DSA_TAIL,
     }
 )
 
@@ -1476,6 +1481,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ``dst_device_entries`` lists the destination entries that use
         ``dst_device_data_indices``.
         """
+
+        # Buffer keys identify whole entries. Step5 requires equal strides on both peers.
+        step5_state_destination_strides(
+            state_type,
+            src_keys,
+            dst_keys,
+            item_lens,
+            dst_item_lens,
+            prefill_data_indices,
+            dst_data_indices,
+        )
 
         # Scattered pages yield one run per page, so list grouping causes GC churn.
         def units_for(index_slice: slice) -> tuple:
@@ -2808,6 +2824,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
             StateType.DSV4_C128,
+            StateType.STEP5_COMPRESSED_INDEX_KEY,
+            StateType.STEP5_DSA_TAIL,
         )
 
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
@@ -2821,6 +2839,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
+            StateType.STEP5_COMPRESSED_INDEX_KEY,
+            StateType.STEP5_DSA_TAIL,
         )
 
     def maybe_send_extra(
@@ -3622,7 +3642,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_aux_ptrs,
                                 target_rank_registration_info.dst_aux_item_lens,
                             )
-                        except ValueError as exc:
+                            peer = target_rank_registration_info
+                            if StateType.STEP5_DSA_TAIL in getattr(
+                                self.kv_args, "state_types", ()
+                            ) or getattr(peer, "step5_layout", b""):
+                                validate_step5_pd_peer(
+                                    self.kv_args,
+                                    getattr(peer, "step5_layout", b""),
+                                    peer.dst_state_data_ptrs,
+                                    peer.dst_state_item_lens,
+                                    src_tp=self.attn_tp_size,
+                                    dst_tp=peer.dst_attn_tp_size,
+                                    pp_size=self.pp_size,
+                                    src_dcp=self.dcp_size,
+                                    dst_dcp=peer.dst_dcp_size,
+                                    src_indices=kv_chunk.state_indices,
+                                    dst_indices=req.dst_state_indices,
+                                    require_state=kv_chunk.is_last_chunk,
+                                )
+                        except (ValueError, RuntimeError) as exc:
                             self.conclude_failure(
                                 bootstrap_room=kv_chunk.room, failure_reason=str(exc)
                             )
@@ -4464,6 +4502,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for dims in getattr(self.kv_args, "state_dim_per_tensor", []) or []
             ],
             dst_kv_layer_ids=list(self.kv_args.kv_layer_ids),
+            step5_layout=encode_step5_pd_layout(self.kv_args),
             dst_state_layer_ids=[list(ids) for ids in self.kv_args.state_layer_ids],
             dst_dcp_size=self.dcp_size,
             dst_dcp_rank=self.dcp_rank,

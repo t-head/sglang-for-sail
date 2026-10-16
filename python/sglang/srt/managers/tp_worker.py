@@ -611,6 +611,7 @@ class TpModelWorker(BaseTpWorker):
             num_reserved_tokens=compute_num_reserved_tokens(),
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
+            min_output_token_reserve=get_serving().min_output_token_reserve,
         )
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "

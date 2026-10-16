@@ -104,7 +104,9 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
             list(info.staging.slot_layer_ids) if info.staging is not None else []
         ),
     )
-    return register, [encode_export(export)]
+    return register, [encode_export(export)] + (
+        [info.step5_layout] if info.step5_layout else []
+    )
 
 
 def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
@@ -137,6 +139,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_kv_layer_ids=list(register.kv_layer_ids),
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
+        step5_layout=inbound.blob(1) if len(inbound.blobs) > 1 else b"",
         staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_dcp_size=register.dcp_size,

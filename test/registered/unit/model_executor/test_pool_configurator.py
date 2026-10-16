@@ -540,10 +540,17 @@ class TestHybridSWAConfigurator(CustomTestCase):
             with self.subTest(available=available):
                 with mock_cpu_env():
                     from sglang.srt.model_executor.pool_configurator import (
+                        HybridSWAPoolConfigurator,
                         create_memory_pool_configurator,
                     )
+                    from sglang.srt.model_executor.step5_pool_configurator import (
+                        Step5PoolConfigurator,
+                    )
 
-                    cfg = create_memory_pool_configurator(mr)
+                    self.assertIsInstance(
+                        create_memory_pool_configurator(mr), Step5PoolConfigurator
+                    )
+                    cfg = HybridSWAPoolConfigurator(mr)
                     config = cfg.calculate_pool_sizes(available, 1)
                 full_tokens = config.full_max_total_num_tokens
                 self.assertGreater(full_tokens, 0)
@@ -946,6 +953,7 @@ class TestPerWorkerRequestSplit(CustomTestCase):
 
         _publish_config(self, max_running_requests=1)
         kvc = SimpleNamespace(
+            server_args=get_server_args(),
             attn_dp_size=4,
             mambaish_config=None,
             model_config=SimpleNamespace(context_len=8192),

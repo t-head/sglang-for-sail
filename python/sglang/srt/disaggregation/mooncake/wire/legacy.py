@@ -106,6 +106,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         b"1" if info.dst_draft_rows_dcp_collapsed else b"0",
         b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
         b"1" if info.dst_needs_full_draft_kv else b"0",
+        *([info.step5_layout] if info.step5_layout else []),
     ]
 
 
@@ -123,6 +124,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             slot_layer_ids=_unpack_u64s(msg[19]) if len(msg) > 19 and msg[19] else [],
         )
     return KVArgsRegisterInfo(
+        step5_layout=msg[24] if len(msg) > 24 else b"",
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
         mooncake_session_id=msg[3].decode("ascii"),

@@ -14,8 +14,13 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 def _step5_with_norm_and_head() -> Step5ForCausalLM:
     model = Step5ForCausalLM.__new__(Step5ForCausalLM)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(num_hidden_layers=1, moe_num_experts=1)
+    model.config = SimpleNamespace(
+        num_hidden_layers=1, moe_num_experts=1, num_nextn_predict_layers=0
+    )
+    model.nvfp4_expert_layers = frozenset()
+    model.nvfp4_expert_layouts = {}
     model.model = nn.Module()
+    model.model.layers = nn.ModuleList()
     model.model.norm = nn.Module()
     model.model.norm.weight = nn.Parameter(torch.zeros(4), requires_grad=False)
     model.lm_head = nn.Module()
@@ -27,12 +32,17 @@ def _step5_with_norm_and_head() -> Step5ForCausalLM:
 def _step5_with_fused_qkv() -> tuple[Step5ForCausalLM, list[str]]:
     model = Step5ForCausalLM.__new__(Step5ForCausalLM)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(num_hidden_layers=1, moe_num_experts=1)
+    model.config = SimpleNamespace(
+        num_hidden_layers=1, moe_num_experts=1, num_nextn_predict_layers=0
+    )
+    model.nvfp4_expert_layers = frozenset()
+    model.nvfp4_expert_layouts = {}
     qkv = nn.Parameter(torch.zeros(3, 4), requires_grad=False)
     shards = []
     qkv.weight_loader = lambda param, weight, shard: shards.append(shard)
     model.model = nn.Module()
     model.model.layers = nn.ModuleList([nn.Module()])
+    model.model.layers[0].use_moe = False
     model.model.layers[0].self_attn = nn.Module()
     model.model.layers[0].self_attn.qkv_proj = nn.Module()
     model.model.layers[0].self_attn.qkv_proj.weight = qkv

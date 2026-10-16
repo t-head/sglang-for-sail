@@ -1099,6 +1099,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         storage_hit_start=req.storage_hit_start,
                         host_hit_is_storage=req.host_hit_is_storage,
                     )
+                    req.record_prefix_swa_metrics(
+                        pre_len, self.tree_cache.metrics_collector
+                    )
                     req._cache_breakdown_computed = True
 
                 req.already_computed = seq_len

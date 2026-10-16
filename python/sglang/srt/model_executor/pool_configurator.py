@@ -38,9 +38,10 @@ from sglang.srt.configs.model_config import (
     uses_minimax_m3_packed_nvfp4_kv,
 )
 from sglang.srt.configs.step5 import (
-    Step5AttentionProfile,
     Step5Config,
-    parse_step5_attention_profile,
+    Step5IndexGeometry,
+    get_step5_text_config,
+    parse_step5_index_geometry,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
@@ -248,11 +249,11 @@ def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[
     return layer_ids
 
 
-def _step5_profile(model_config: ModelConfig) -> Step5AttentionProfile | None:
+def _step5_profile(model_config: ModelConfig) -> Step5IndexGeometry | None:
     text_config = model_config.hf_config.get_text_config()
     if not isinstance(text_config, Step5Config):
         return None
-    return parse_step5_attention_profile(text_config)
+    return parse_step5_index_geometry(text_config)
 
 
 def _step5_index_key_bytes_per_token(model_config: ModelConfig) -> int:
@@ -1430,6 +1431,10 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             return False
         return len(kvc.layer_info.full_attention_layer_ids) > 0
 
+    @property
+    def swa_token_cap(self) -> int:
+        return self._swa_cap
+
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
@@ -2247,6 +2252,12 @@ def create_memory_pool_configurator(
 
             return DSV4NPUPoolConfigurator(kvc)
         return DSV4PoolConfigurator(kvc)
+    if get_step5_text_config(kvc.model_config.hf_config) is not None:
+        from sglang.srt.model_executor.step5_pool_configurator import (
+            Step5PoolConfigurator,
+        )
+
+        return Step5PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
             return SWARequestCapPoolConfigurator(kvc)

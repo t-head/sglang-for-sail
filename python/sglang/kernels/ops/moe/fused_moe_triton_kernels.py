@@ -634,7 +634,7 @@ def fused_moe_kernel(
                 stride_cn,
                 pid_n,
                 N,
-                offs_token,
+                offs_token_id if c_sorted else offs_token,
                 token_mask,
                 BLOCK_SIZE_M,
                 BLOCK_SIZE_N,
@@ -1011,6 +1011,7 @@ def invoke_fused_moe_kernel(
     swiglu_alpha: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
     use_valu: bool = False,
+    fp8_use_rn_division: bool = False,
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -1021,6 +1022,7 @@ def invoke_fused_moe_kernel(
     config.pop("USE_VALU", None)
     use_valu = (
         use_valu
+        and not fp8_use_rn_division
         and bias is None
         and not (
             use_int8_w8a8
@@ -1037,6 +1039,10 @@ def invoke_fused_moe_kernel(
             or a_output_slices != 1
         )
     )
+    if fp8_use_rn_division and (
+        not _is_cuda or not use_fp8_w8a8 or block_shape is None
+    ):
+        raise ValueError("RN division requires CUDA block-wise FP8 MoE")
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
     assert a_output_slices in (1, 2)
@@ -1106,7 +1112,15 @@ def invoke_fused_moe_kernel(
                 pad_k = (-A.shape[-1]) % block_k
                 if pad_k:
                     A = F.pad(A, (0, pad_k))
-                if _is_cuda:
+                if fp8_use_rn_division:
+                    from sglang.kernels.ops.quantization.per_token_group_quant import (
+                        per_token_group_quant,
+                    )
+
+                    A, A_scale = per_token_group_quant(
+                        A, group_size=block_k, use_rn_division=True
+                    )
+                elif _is_cuda:
                     A, A_scale = sglang_per_token_group_quant_fp8(A, block_k)
                 else:
                     A, A_scale = per_token_group_quant_fp8(A, block_k)

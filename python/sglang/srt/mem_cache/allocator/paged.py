@@ -308,15 +308,26 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         bs = len(seq_lens)
         allocators = [self] if swa is None else [self, swa[0]]
-        for a in allocators:
-            if bs > len(a.free_pages):
-                a.merge_and_sort_free()
+        num_new_pages = None
+        if any(bs > len(a.free_pages) for a in allocators):
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True
+            )
+            if any(
+                num_new_pages > len(a.free_pages) + a.num_staged_pages
+                for a in allocators
+            ):
+                return None
+            for a in allocators:
+                if bs > len(a.free_pages):
+                    a.merge_and_sort_free()
 
-        num_new_pages = get_num_new_pages(
-            seq_lens=seq_lens_cpu,
-            page_size=self.page_size,
-            decode=True,
-        )
+        if num_new_pages is None:
+            num_new_pages = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                decode=True,
+            )
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
 

@@ -11,9 +11,11 @@ use sglang_processor::MmOutput;
 use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits as AudioDecodeLimits;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
 
-use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
+use super::encoded::{
+    MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality, MmTokenIds,
+};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
-use crate::message::config::MmSpec;
+use crate::message::config::{MmPipelineSpec, MmSpec};
 use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::{MmData, Request, RequestKind};
 use crate::message::types::TokenIds;
@@ -450,6 +452,70 @@ fn aux_meta(name: &str, tensor: Tensor) -> Result<MmMetaValue, String> {
     }
 }
 
+struct Step3VlMmProcessor {
+    family: sglang_mm::step3_vl::Step3VlProcessor,
+}
+
+impl MmProcessor for Step3VlMmProcessor {
+    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+        if !mm.video_data.is_empty() || !mm.audio_data.is_empty() {
+            return Err(MediaError::Client(
+                "unsupported modality: video/audio input".into(),
+            ));
+        }
+        let media = super::payload::resolve_media_work(input_ids, mm)?;
+        let input = sglang_mm::driver::MmInput {
+            input_ids: media.input_ids,
+            images: media
+                .images
+                .into_iter()
+                .map(|bytes| sglang_mm::driver::ImageSource::Bytes(bytes.to_vec()))
+                .collect(),
+        };
+        let output = sglang_mm::driver::process(&self.family, input).map_err(MediaError::Client)?;
+        let image_token_id = self.family.spec().image_token_id;
+        let input_ids = output.input_ids;
+        let mut items = Vec::with_capacity(output.items.len());
+        for (item, &span) in output.items.into_iter().zip(&output.offsets) {
+            let mut model_specific_data = std::collections::BTreeMap::new();
+            let mut aux = Vec::new();
+            for (name, tensor) in item.aux {
+                match (name.as_str(), &tensor.data) {
+                    ("num_patches", sglang_mm::pipeline::TensorData::I64(v)) => {
+                        model_specific_data.insert(
+                            name.clone(),
+                            MmMetaValue::Int(v.first().copied().unwrap_or(0)),
+                        );
+                    }
+                    ("patch_newline_mask", _) => {}
+                    _ => aux.push((name, tensor)),
+                }
+            }
+            items.push(MmEncodedItem {
+                modality: MmModality::Image,
+                feature: item.feature,
+                hash: item.hash,
+                identity: None,
+                offsets: sglang_mm::step3_vl::image_token_runs(&input_ids, span, image_token_id),
+                model_specific_data,
+                auxiliary_tensors: aux.into_iter().collect(),
+            });
+        }
+        Ok(MmProcessOutput {
+            input_ids,
+            result: MmEncodedEntry {
+                items,
+                mrope: None,
+                token_ids: Some(MmTokenIds {
+                    im_token_id: Some(image_token_id),
+                    ..Default::default()
+                }),
+            },
+            extension: None,
+        })
+    }
+}
+
 /// Shared state of the multimodal path, built once at worker startup.
 pub struct MmContext {
     pub processor: Arc<dyn MmProcessor>,
@@ -467,34 +533,48 @@ impl MmContext {
         spec: MmSpec,
         tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     ) -> Result<Self, String> {
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-
-        let audio = match (spec.audio, &spec.pipeline) {
-            (None, ProcessorSpec::Qwen3Asr(_)) => {
-                return Err("an audio processor requires audio limits".into());
+        let feature_shm = spec.feature_shm;
+        let processor: Arc<dyn MmProcessor> = match spec.pipeline {
+            MmPipelineSpec::Step3Vl(step3) => {
+                if feature_shm {
+                    return Err("step3_vl: feature shm is not supported".into());
+                }
+                Arc::new(Step3VlMmProcessor {
+                    family: sglang_mm::step3_vl::Step3VlProcessor::new(step3)?,
+                })
             }
-            (None, _) => None,
-            (Some(limits), ProcessorSpec::Qwen3Asr(profile)) => Some(AudioInput {
-                limits,
-                placeholder: [
-                    profile.audio_start_id,
-                    profile.audio_token_id,
-                    profile.audio_end_id,
-                ]
-                .map(i64::from),
-            }),
-            (Some(_), _) => return Err("audio limits require an audio processor".into()),
+            MmPipelineSpec::Image(image) => {
+                use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+
+                let audio = match (spec.audio, &image) {
+                    (None, ProcessorSpec::Qwen3Asr(_)) => {
+                        return Err("an audio processor requires audio limits".into());
+                    }
+                    (None, _) => None,
+                    (Some(limits), ProcessorSpec::Qwen3Asr(profile)) => Some(AudioInput {
+                        limits,
+                        placeholder: [
+                            profile.audio_start_id,
+                            profile.audio_token_id,
+                            profile.audio_end_id,
+                        ]
+                        .map(i64::from),
+                    }),
+                    (Some(_), _) => return Err("audio limits require an audio processor".into()),
+                };
+                let takes_video = spec.video.is_some();
+                let pipeline = sglang_processor::MmProcessor::from_spec(image, spec.video)
+                    .map_err(|e| e.to_string())?;
+                Arc::new(BuiltinMmProcessor {
+                    pipeline,
+                    audio,
+                    text: tokenizer.filter(|_| takes_video).map(TimestampText),
+                })
+            }
         };
-        let takes_video = spec.video.is_some();
-        let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
-            .map_err(|e| e.to_string())?;
         Ok(Self {
-            processor: Arc::new(BuiltinMmProcessor {
-                pipeline,
-                audio,
-                text: tokenizer.filter(|_| takes_video).map(TimestampText),
-            }),
-            feature_shm: spec.feature_shm,
+            processor,
+            feature_shm,
             limits: None,
         })
     }
@@ -1093,7 +1173,7 @@ mod tests {
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
         let spec = MmSpec {
             feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+            pipeline: MmPipelineSpec::Image(ProcessorSpec::QwenVl(QwenVlSpec {
                 image_token_id: 1,
                 patch_size: 2,
                 merge_size: 2,
@@ -1104,7 +1184,7 @@ mod tests {
                 image_std: [0.5; 3],
                 resample: Resampler::AtenU8,
                 video: None,
-            }),
+            })),
             video: None,
             audio: None,
         };
@@ -2177,6 +2257,7 @@ mod tests {
                 num_reserved_tokens: 0,
                 allow_auto_truncate,
                 return_hidden_states_mode: HiddenStatesMode::Null,
+                min_output_token_reserve: 1,
             });
             let result = process_to_buffers(&ctx, (0..12).collect(), MmData::default());
             let seen = processor.0.lock().unwrap();
@@ -2231,6 +2312,85 @@ mod tests {
             "{:?}",
             req.state
         );
+    }
+
+    const SOLID_800X100_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAyAAAABkCAIAAADxM8PYAAABkUlEQVR42u3WMQEAAAQAQQQRTGKxlDDeRfjpc3sCAIA/JQEAgMECADBYAAAGCwAAgwUAYLAAAAwWAAAGCwDAYAEAGCwAAAwWAIDBAgAwWAAABgsAAIMFAGCwAAAMFgAABgsAwGABABgsAAAMFgCAwQIAMFgAABgsAACDBQBgsAAADBYAAAYLAMBgAQAYLAAADBYAgMECADBYAAAYLAAAgwUAYLAAADBYAAAGCwDAYAEAGCwAAAwWAIDBAgAwWAAAGCwAAIMFAGCwAAAwWAAABgsAwGABAGCwAAAMFgCAwQIAMFgAABgsAACDBQBgsAAAMFgAAAYLAMBgAQBgsAAADBYAgMECADBYAAAYLAAAgwUAYLAAADBYAAAGCwDAYAEAYLAAAAwWAIDBAgDAYAEAGCwAAIMFAGCwAAAwWAAABgsAwGABAGCwAAAMFgCAwQIAwGABABgsAACDBQCAwQIAMFgAAAYLAMBgAQBgsAAADBYAgMECAMBgAQAYLAAAgwUAgMECADBYAAAGCwAAgwUA8O0AvDwCCMkzCdIAAAAASUVORK5CYII=";
+
+    fn step3_spec() -> MmSpec {
+        MmSpec {
+            feature_shm: false,
+            pipeline: MmPipelineSpec::Step3Vl(sglang_mm::step3_vl::Step3VlSpec {
+                image_token_id: 900,
+                image_start_id: 901,
+                image_end_id: 902,
+                patch_start_id: 903,
+                patch_end_id: 904,
+                patch_newline_id: 905,
+                image_size: 728,
+                patch_size: 504,
+                image_feature_tokens: 169,
+                patch_feature_tokens: 81,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+            }),
+            video: None,
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn step3_vl_processor_emits_named_buffers() {
+        let ctx = MmContext::new(step3_spec(), None).unwrap();
+        let work = MmData {
+            image_data: vec![crate::message::multimodal::MmItem::Source(format!(
+                "data:image/png;base64,{SOLID_800X100_PNG}"
+            ))],
+            ..Default::default()
+        };
+        let output = ctx.processor.process(vec![1, 900, 2], work).unwrap();
+        let ids = output.input_ids;
+        assert_eq!(ids.len(), 2 + 8 * 83 + 171);
+        let entry = output.result;
+        entry.validate(ids.len()).unwrap();
+        assert_eq!(entry.token_ids.as_ref().unwrap().im_token_id, Some(900));
+        let [item] = entry.items.as_slice() else {
+            panic!("one item per image")
+        };
+        assert_eq!(item.feature.shape, [1, 3, 728, 728]);
+        assert_eq!(
+            item.model_specific_data.get("num_patches"),
+            Some(&MmMetaValue::Int(8))
+        );
+        let aux: std::collections::BTreeMap<_, _> = item
+            .auxiliary_tensors
+            .iter()
+            .map(|(n, t)| (n.as_str(), t))
+            .collect();
+        assert_eq!(aux["patch_pixel_values"].shape, [8, 3, 504, 504]);
+        assert_eq!(aux.len(), 1);
+        assert_eq!(item.offsets.len(), 9);
+        for &(start, end) in &item.offsets {
+            assert!(ids[start as usize..=end as usize].iter().all(|&t| t == 900));
+        }
+        let runs: usize = item
+            .offsets
+            .iter()
+            .map(|&(s, e)| (e - s + 1) as usize)
+            .sum();
+        assert_eq!(runs, 8 * 81 + 169);
+        assert_eq!(ids.iter().filter(|&&t| t == 900).count(), runs);
+        let buffers = make_buffers(entry, false, ctx.processor.as_ref()).unwrap();
+        assert_eq!(
+            find(&buffers, "mm.aux.0.0").unwrap().shape,
+            [8, 3, 504, 504]
+        );
+    }
+
+    #[test]
+    fn step3_vl_rejects_feature_shm() {
+        let mut spec = step3_spec();
+        spec.feature_shm = true;
+        assert!(MmContext::new(spec, None).is_err());
     }
 
     /// Caller hashes override computed ones; mismatched lengths and malformed

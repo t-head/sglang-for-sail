@@ -73,12 +73,14 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     _is_fake_transfer,
     all_reduce_flags,
+    aux_state,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     end_network_transfer,
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
+    get_pd_kv_cache_dtype_str,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
     is_mla_backend,
@@ -253,7 +255,7 @@ class DecodeReqToTokenPool:
     """
 
     # Mirrors ReqToTokenPool.register_on_alloc_rows.
-    _on_alloc_rows: Optional[Callable[[List[int]], None]] = None
+    _on_alloc_rows: tuple[Callable[[List[int]], None], ...] = ()
     resident_row_lifecycle: Optional[ResidentRowLifecycle] = None
     # No recurrent state (`ReqToTokenPool.mamba_pool`, `ReqToTokenPool.state`).
     holds_state_slots = False
@@ -331,8 +333,9 @@ class DecodeReqToTokenPool:
             return None
         select_index = self.free_slots[:need_size]
         self.free_slots = self.free_slots[need_size:]
-        if self._on_alloc_rows is not None and select_index:
-            self._on_alloc_rows(select_index)
+        if select_index:
+            for hook in self._on_alloc_rows:
+                hook(select_index)
         offset = 0
         for r in reqs:
             if not r.kv.holds_kv:
@@ -352,11 +355,10 @@ class DecodeReqToTokenPool:
         if self.resident_row_lifecycle is not None:
             self.resident_row_lifecycle.clear()
         self.free_slots = list(range(1, self._alloc_size))
-        # req_generation must stay monotonic; see ReqToTokenPool.clear().
+        # Match ReqToTokenPool: cache flush must not reuse a previous identity.
 
     def register_on_alloc_rows(self, hook: Callable[[List[int]], None]) -> None:
-        assert self._on_alloc_rows is None
-        self._on_alloc_rows = hook
+        self._on_alloc_rows += (hook,)
 
 
 class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
@@ -546,6 +548,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         draft_kv_ring: Optional[DFlashDraftKVRing],
         corrector_context: Optional[CorrectorContext] = None,
         corrector_on_wire: bool = False,
+        draft_kv_pools: tuple = (),
     ):
         parallel = get_parallel()
         self.req_to_token_pool = req_to_token_pool
@@ -555,6 +558,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.draft_kv_ring = draft_kv_ring
         self.corrector_context = corrector_context
         self.corrector_on_wire = corrector_on_wire
+        self.draft_kv_pools = draft_kv_pools
+        self._aux_states = None
         self.is_mla_backend = is_mla_backend(self.token_to_kv_pool)
         # Whether the last move_preallocated stopped on a full host staging pool.
         self.host_pool_blocked = False
@@ -788,6 +793,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _storage(self):
         return kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
 
+    @property
+    def aux_states(self) -> tuple:
+        """Pool-attached state whose components travel on this wire."""
+        if self._aux_states is None:
+            state_types = self.kv_manager.kv_args.state_types
+            state = aux_state(self.token_to_kv_pool)
+            self._aux_states = (
+                (state,)
+                if state is not None
+                and any(
+                    StateType(name) in state_types
+                    for name, _ in state.get_pd_state_components()
+                )
+                else ()
+            )
+        return self._aux_states
+
     def _keep_insert_boundary(self) -> bool:
         return get_disagg().disaggregation_decode_enable_radix_cache
 
@@ -895,8 +917,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank
-        kv_args.kv_cache_dtype_str = (
-            self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
+        kv_args.kv_cache_dtype_str = get_pd_kv_cache_dtype_str(
+            self.scheduler.tp_worker.model_runner
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
         transfer_kv_pool = (
@@ -909,6 +931,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.token_to_kv_pool_allocator,
             draft_token_to_kv_pool=self.draft_token_to_kv_pool,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
+            draft_kv_pools=self.draft_kv_pools,
         )
         # HiSparse registers its host pool instead; unified memory refuses it.
         kv_data_ptrs, kv_data_lens, kv_item_lens = (
@@ -2303,6 +2326,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
+            StateType.STEP5_COMPRESSED_INDEX_KEY: _block_scale_suffix_payload,
+            StateType.STEP5_DSA_TAIL: _request_row_payload,
             StateType.BLOCK_SCALE: _block_scale_suffix_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
@@ -2364,6 +2389,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         seq_len = fill_len
 
         state_types = self.kv_manager.kv_args.state_types
+        for state in self.aux_states:
+            state.invalidate_pd_receive(int(decode_req.req.kv.req_pool_idx))
         non_blocking_metadata = (
             self.transfer_queue.enable_staging
             and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
@@ -3464,6 +3491,21 @@ def _generate_fake_prefill_handoff_output_id(req: Req) -> int:
     return int.from_bytes(digest, byteorder="little") % req.vocab_size
 
 
+def _bind_aux_state(
+    scheduler, req, state, *, synthetic: bool = False
+) -> tuple[bool, int, int, int]:
+    """Validate one received request-slot state under D's local identity."""
+    slot = int(req.kv.req_pool_idx)
+    generation = int(scheduler.req_to_token_pool.req_generation[slot])
+    frontier = len(req.origin_input_ids)
+    if synthetic:
+        state.initialize_synthetic_pd_receive(request_slot=slot, frontier=frontier)
+    valid = state.bind_pd_receive(
+        request_slot=slot, generation=generation, frontier=frontier
+    )
+    return valid, slot, generation, frontier
+
+
 class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
     Store the requests that is polling kv
@@ -3639,6 +3681,32 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver.clear()
             decode_req.kv_receiver = None
             return
+
+        for state in self.scheduler.disagg_decode_prealloc_queue.aux_states:
+            valid, slot, generation, frontier = _bind_aux_state(
+                self.scheduler,
+                decode_req.req,
+                state,
+                synthetic=_is_fake_transfer(decode_req.req),
+            )
+            if not valid:
+                logger.error(
+                    "PD %s validation failed for request %s "
+                    "(slot=%d, generation=%d, frontier=%d)",
+                    type(state).__name__,
+                    decode_req.req.rid,
+                    slot,
+                    generation,
+                    frontier,
+                )
+                prepare_abort(
+                    decode_req.req,
+                    f"{type(state).__name__} failed PD validation",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
 
         self._commit_hicache_local_restore_to_req(decode_req)
 
