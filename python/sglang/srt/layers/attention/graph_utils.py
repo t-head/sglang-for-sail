@@ -74,6 +74,7 @@ def attention_input_scope(
         "output_gate",
         "rel_bias",
         "q_descale",
+        "head_gate",
         "idx_q",
         "sdsa_index_q",
         "mxfp8_norm_rope_positions",
@@ -152,6 +153,7 @@ def _new_attention_output(
 # cannot carry. The padded paths narrow them with the rows they belong to.
 _PER_ROW_EXTRA_KWARGS = (
     "output_gate",
+    "head_gate",
     "rel_bias",
     "q_descale",
     "k_descale",

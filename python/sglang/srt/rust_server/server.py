@@ -70,6 +70,7 @@ from sglang.srt.rust_server.multimodal import (
     RustMmModelSpec,
     RustMmProcessor,
     RustMmVideoSpec,
+    RustStep3VlSpec,
     settle_shm_buffers,
 )
 from sglang.srt.rust_server.warmups import (
@@ -1457,6 +1458,22 @@ class RustServer:
                 audio_end_id=spec.audio_end_id,
                 max_bytes=spec.max_bytes,
                 max_frames=spec.max_frames,
+            )
+        if isinstance(spec, RustStep3VlSpec):
+            return ext.MmSpec.step3_vl(
+                feature_shm=spec.feature_shm,
+                image_token_id=spec.image_token_id,
+                image_start_id=spec.image_start_id,
+                image_end_id=spec.image_end_id,
+                patch_start_id=spec.patch_start_id,
+                patch_end_id=spec.patch_end_id,
+                patch_newline_id=spec.patch_newline_id,
+                image_size=spec.image_size,
+                patch_size=spec.patch_size,
+                image_feature_tokens=spec.image_feature_tokens,
+                patch_feature_tokens=spec.patch_feature_tokens,
+                image_mean=spec.image_mean,
+                image_std=spec.image_std,
             )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[

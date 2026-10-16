@@ -155,7 +155,9 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         draft_rows_dcp_collapsed=info.dst_draft_rows_dcp_collapsed,
         staging_total_size=info.staging_total_size,
     )
-    return register, [encode_export(export)]
+    return register, [encode_export(export)] + (
+        [info.step5_layout] if info.step5_layout else []
+    )
 
 
 def _check_counts(register: WireRegister, export: NixlExport) -> None:
@@ -217,6 +219,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
         dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
+        step5_layout=inbound.blob(1) if len(inbound.blobs) > 1 else b"",
         staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_state_data_lens=[list(lens) for lens in export.state_data_lens],

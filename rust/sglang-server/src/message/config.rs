@@ -247,6 +247,8 @@ pub struct ServerArgs {
     pub allow_auto_truncate: bool,
     /// An external router picks the encoder; this worker runs no media pipeline.
     pub external_encoder_handoff: bool,
+    /// Minimum context space a generation prompt must leave for output.
+    pub min_output_token_reserve: u64,
     /// The resolved `--enable-return-hidden-states`;
     /// decides the mode only when `return_hidden_states_mode` is unset.
     pub enable_return_hidden_states: bool,
@@ -351,6 +353,7 @@ impl ServerArgs {
         allowed_media_domains, allow_private_media_hosts, allow_local_media_files, media_max_file_bytes, media_url_timeout,
         allow_auto_truncate,
         external_encoder_handoff,
+        min_output_token_reserve,
         enable_return_hidden_states,
         return_hidden_states_mode,
         num_reserved_tokens,
@@ -428,6 +431,7 @@ impl ServerArgs {
         media_url_timeout: Option<std::time::Duration>,
         allow_auto_truncate: bool,
         external_encoder_handoff: bool,
+        min_output_token_reserve: u64,
         enable_return_hidden_states: bool,
         return_hidden_states_mode: Option<String>,
         num_reserved_tokens: u64,
@@ -505,6 +509,7 @@ impl ServerArgs {
             },
             allow_auto_truncate,
             external_encoder_handoff,
+            min_output_token_reserve,
             enable_return_hidden_states,
             return_hidden_states_mode,
             num_reserved_tokens,
@@ -586,6 +591,7 @@ impl Default for ServerArgs {
             media_policy: Default::default(),
             allow_auto_truncate: false,
             external_encoder_handoff: false,
+            min_output_token_reserve: 1,
             enable_return_hidden_states: false,
             return_hidden_states_mode: None,
             num_reserved_tokens: 0,
@@ -1169,7 +1175,7 @@ pub struct MmSpec {
     /// broadcasts across TP ranks and will unwrap `ShmPointerMMData`.
     pub feature_shm: bool,
     /// The family pipeline and its resolved processor parameters.
-    pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
+    pub pipeline: MmPipelineSpec,
     /// SGLang's video sampling; `None` refuses video.
     pub video: Option<sglang_processor::VideoSampling>,
     /// Resolved WAV decode budget; `None` refuses audio.
@@ -1270,6 +1276,12 @@ impl MmVideoSpec {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum MmPipelineSpec {
+    Image(sglang_processor::dynamo_multimodal::registry::ProcessorSpec),
+    Step3Vl(sglang_mm::step3_vl::Step3VlSpec),
+}
+
 #[pyo3::pymethods]
 impl MmSpec {
     /// Typed configuration for vision families that share the Qwen-VL
@@ -1303,11 +1315,16 @@ impl MmSpec {
         image_std: [f32; 3],
         resample: MmResample,
         video: Option<MmVideoSpec>,
-    ) -> Self {
+    ) -> pyo3::PyResult<Self> {
         use sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlSpec;
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
         let pipeline = match family {
-            MmFamily::QwenVl => ProcessorSpec::QwenVl(QwenVlSpec {
+            MmFamily::Step3Vl => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "MmFamily.Step3Vl is built with MmSpec.step3_vl(...)",
+                ));
+            }
+            MmFamily::QwenVl => MmPipelineSpec::Image(ProcessorSpec::QwenVl(QwenVlSpec {
                 image_token_id,
                 patch_size,
                 merge_size,
@@ -1318,14 +1335,14 @@ impl MmSpec {
                 image_std,
                 resample: resample.into(),
                 video: video.as_ref().map(|v| v.family.clone()),
-            }),
+            })),
         };
-        Self {
+        Ok(Self {
             feature_shm,
             pipeline,
             video: video.map(|v| v.sampling),
             audio: None,
-        }
+        })
     }
 
     #[staticmethod]
@@ -1347,11 +1364,64 @@ impl MmSpec {
                 max_bytes,
                 max_frames,
             }),
-            pipeline: ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
+            pipeline: MmPipelineSpec::Image(ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
                 audio_token_id,
                 audio_start_id,
                 audio_end_id,
+            })),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*,
+        feature_shm,
+        image_token_id,
+        image_start_id,
+        image_end_id,
+        patch_start_id,
+        patch_end_id,
+        patch_newline_id,
+        image_size,
+        patch_size,
+        image_feature_tokens,
+        patch_feature_tokens,
+        image_mean,
+        image_std,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn step3_vl(
+        feature_shm: bool,
+        image_token_id: i64,
+        image_start_id: i64,
+        image_end_id: i64,
+        patch_start_id: i64,
+        patch_end_id: i64,
+        patch_newline_id: i64,
+        image_size: usize,
+        patch_size: usize,
+        image_feature_tokens: usize,
+        patch_feature_tokens: usize,
+        image_mean: [f32; 3],
+        image_std: [f32; 3],
+    ) -> Self {
+        Self {
+            feature_shm,
+            pipeline: MmPipelineSpec::Step3Vl(sglang_mm::step3_vl::Step3VlSpec {
+                image_token_id,
+                image_start_id,
+                image_end_id,
+                patch_start_id,
+                patch_end_id,
+                patch_newline_id,
+                image_size,
+                patch_size,
+                image_feature_tokens,
+                patch_feature_tokens,
+                image_mean,
+                image_std,
             }),
+            video: None,
+            audio: None,
         }
     }
 }
@@ -1367,6 +1437,7 @@ impl MmSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmFamily {
     QwenVl,
+    Step3Vl,
 }
 
 /// The HF image processor the Rust resize must reproduce bit-exactly (see

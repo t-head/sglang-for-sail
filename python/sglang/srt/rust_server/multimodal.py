@@ -123,6 +123,28 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode(spec).decode()
 
 
+class RustStep3VlSpec(msgspec.Struct, frozen=True, kw_only=True):
+    family: str
+    feature_shm: bool
+    image_token_id: int
+    image_start_id: int
+    image_end_id: int
+    patch_start_id: int
+    patch_end_id: int
+    patch_newline_id: int
+    image_size: int
+    patch_size: int
+    image_feature_tokens: int
+    patch_feature_tokens: int
+    image_mean: Tuple[float, ...]
+    image_std: Tuple[float, ...]
+
+    def rust_json(self) -> str:
+        return msgspec.json.encode(
+            {f: getattr(self, f) for f in self.__struct_fields__}
+        ).decode()
+
+
 class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
     max_frames: int
     max_bytes: int
@@ -141,7 +163,7 @@ class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
         ).decode()
 
 
-RustMmModelSpec = RustMmSpec | RustMmAudioSpec
+RustMmModelSpec = RustMmSpec | RustMmAudioSpec | RustStep3VlSpec
 
 
 class _AudioResolver(Protocol):
@@ -271,6 +293,12 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         mm_processor="sglang.srt.multimodal.processors.qwen3_asr:Qwen3ASRMultimodalProcessor",
         model_types=frozenset(("qwen3_asr",)),
         audio_resolver=_resolve_qwen3_asr_spec,
+    ),
+    RustMmFamily(
+        name="step3_vl",
+        mm_processor="sglang.srt.multimodal.processors.step3_vl:Step3VLImageProcessor",
+        model_types=frozenset(("step5_vl",)),
+        image_processors={},
     ),
 )
 
@@ -518,6 +546,8 @@ class RustMmProcessor:
             return None
         if family.audio_resolver is not None:
             return family.audio_resolver(processor=self._processor, hf_config=hf_config)
+        if family.name == "step3_vl":
+            return self._resolve_step3_vl_spec(hf_config)
         image_processor = getattr(self._processor, "image_processor", None)
         resample = family.image_processors.get(type(image_processor).__name__)
         if resample is None:
@@ -593,6 +623,25 @@ class RustMmProcessor:
         logger.warning("rust server: video input disabled: %s", reason)
         return None
 
+    def _resolve_step3_vl_spec(self, hf_config: Any) -> Optional[RustStep3VlSpec]:
+        from sglang.srt.multimodal.processors.step3_vl import (
+            Step3VLProcessor,
+            step3_vl_rust_spec,
+        )
+
+        if get_mm().mm_process_config:
+            return None
+        fields = step3_vl_rust_spec(Step3VLProcessor(hf_config, self._processor))
+        if fields is None:
+            return None
+        spec = RustStep3VlSpec(
+            family="step3_vl",
+            feature_shm=False,
+            **{k: tuple(v) if isinstance(v, list) else v for k, v in fields.items()},
+        )
+        logger.info("rust server: Rust MM pipeline enabled (family=step3_vl)")
+        return spec
+
     def _use_feature_shm(self) -> bool:
         """Whether to park feature buffers in POSIX shm rather than inline.
 
@@ -663,6 +712,10 @@ class RustMmProcessor:
             token_ids = meta["token_ids"]
             if token_ids is not None:
                 output = MultimodalProcessorOutput(mm_items=items, **token_ids)
+            elif isinstance(spec, RustStep3VlSpec):
+                output = MultimodalProcessorOutput(
+                    mm_items=items, im_token_id=spec.image_token_id
+                )
             elif isinstance(spec, RustMmSpec):
                 output = MultimodalProcessorOutput(
                     mm_items=items,
@@ -722,7 +775,11 @@ class RustMmProcessor:
             stubs.append(stub)
             feature = stub
         model_data = {}
-        if item["modality"] in ("image", "video"):
+        if "num_patches" in item["model_specific_data"]:
+            model_data["num_patches"] = torch.tensor(
+                [item["model_specific_data"]["num_patches"]], dtype=torch.long
+            )
+        elif item["modality"] in ("image", "video"):
             grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
             t, h, w = item["model_specific_data"][grid]
             model_data[grid] = torch.tensor([[t, h, w]], dtype=torch.long)

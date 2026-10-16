@@ -351,6 +351,7 @@ def get_request_length_limits(
     num_reserved_tokens: int,
     single_token_read: bool = False,
     kv_page_overhead: int = 1,
+    min_output_token_reserve: Optional[int] = None,
 ) -> tuple[int, int]:
     """(max_req_len, max_req_input_len): prompt + output cap, and the longest prompt (inclusive).
 
@@ -366,6 +367,9 @@ def get_request_length_limits(
         max_req_input_len = (
             min(context_len - 1, kv_input_limit) - dllm_block_size - num_reserved_tokens
         )
+    elif min_output_token_reserve is not None:
+        max_req_len = min(context_len, kv_capacity - 1)
+        max_req_input_len = max_req_len - min_output_token_reserve - dllm_block_size
     else:
         max_req_input_len = max_req_len - 1 - 5 - dllm_block_size - num_reserved_tokens
     return max_req_len, max_req_input_len
