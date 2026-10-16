@@ -32,9 +32,12 @@ import traceback
 import uuid
 from array import array
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import copy_context
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from http import HTTPStatus
 from typing import (
     Any,
@@ -76,6 +79,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_packing_error,
     validate_packed_decision_request,
 )
+from sglang.srt.configs.step5 import get_step5_text_config
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -175,7 +179,6 @@ from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
 from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerScoreMixin
 from sglang.srt.managers.utils import (
     compute_num_reserved_tokens,
-    get_context_length_sentence,
     get_input_length_error,
     get_preserve_last_token_id,
     is_health_check_generate_req,
@@ -827,6 +830,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
 
+        # Initialize blocking request preprocessor
+        self.init_request_preprocessor()
+
         # Init inter-process communication
         self.init_ipc_channels(port_args)
 
@@ -892,6 +898,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         self.max_req_len = None
         self.max_req_input_len = None
+        self.context_len = self.model_config.context_len
+        if not 1 <= get_serving().min_output_token_reserve < self.context_len:
+            raise ValueError(
+                "--min-output-token-reserve must be positive and less than the model context length"
+            )
+        self.image_token_id = self.model_config.image_token_id
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.default_priority_value = get_schedule().default_priority_value
         self.num_reserved_tokens = compute_num_reserved_tokens()
@@ -1015,6 +1027,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Could not resolve PD decode multimodal support", exc_info=True
             )
             return False
+
+    def init_request_preprocessor(self):
+        self._request_preprocessor_executor = ThreadPoolExecutor(max_workers=1)
+
+    async def run_in_request_preprocessor(self, func, *args, **kwargs):
+        func_call = partial(copy_context().run, func, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(
+            self._request_preprocessor_executor, func_call
+        )
 
     def init_ipc_channels(self, port_args: PortArgs):
         context = zmq.asyncio.Context(2)
@@ -1566,24 +1587,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if (
-                not is_cross_encoder
-                and not return_special_tokens_mask
-                and not isinstance(self.tokenizer, PreTrainedTokenizerFast)
-            ):
-                input_ids = [
-                    self.tokenizer.encode(t, **tokenizer_kwargs)
-                    for t in tokenizer_input
-                ]
-                token_type_ids = None
-            else:
+            def tokenize_sync():
+                nonlocal special_tokens_mask
+                if (
+                    not is_cross_encoder
+                    and not return_special_tokens_mask
+                    and not isinstance(self.tokenizer, PreTrainedTokenizerFast)
+                ):
+                    input_ids = [
+                        self.tokenizer.encode(t, **tokenizer_kwargs)
+                        for t in tokenizer_input
+                    ]
+                    return input_ids, None
                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
-                input_ids = encoded["input_ids"]
                 if return_special_tokens_mask:
                     special_tokens_mask = encoded["special_tokens_mask"]
-                token_type_ids = (
-                    encoded.get("token_type_ids") if is_cross_encoder else None
+                return (
+                    encoded["input_ids"],
+                    encoded.get("token_type_ids") if is_cross_encoder else None,
                 )
+
+            input_ids, token_type_ids = await self.run_in_request_preprocessor(
+                tokenize_sync
+            )
 
         # vLLM's OpenAI embeddings endpoint includes special tokens for
         # encoder models. EmbeddingGemma's restored Gemma tokenizer adds BOS
@@ -2033,7 +2059,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_multimodal: bool = False,
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
-        """Validates the input and requested token counts against the request length limits."""
+        """Validate prompt length and cap generation to the remaining context."""
+        if input_ids and get_step5_text_config(self.model_config.hf_config) is not None:
+            vocab_size = self.model_config.vocab_size
+            sequences = input_ids if isinstance(input_ids[0], list) else [input_ids]
+            if any(
+                token_id < 0 or token_id >= vocab_size
+                for seq in sequences
+                for token_id in seq
+            ):
+                raise ValueError(
+                    f"The input_ids {input_ids} contains values outside [0, {vocab_size})."
+                )
+        # FIXME: unify the length validation logic with the one in the scheduler.
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(
@@ -2107,7 +2145,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             is_bidir=is_bidir,
         )
         if error_msg is not None:
-            if is_multimodal or is_bidir or not self.allow_auto_truncate:
+            if (
+                isinstance(obj, GenerateReqInput)
+                or is_multimodal
+                or is_bidir
+                or not self.allow_auto_truncate
+            ):
                 raise ValueError(error_msg)
             logger.warning(
                 f"The input ({input_len} tokens) is longer than the maximum "
@@ -2130,32 +2173,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
-        max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
-        if (
-            self.validate_total_tokens
-            and max_new_tokens is not None
-            and max_new_tokens > context_max_new_tokens
-        ):
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
+        if isinstance(obj, GenerateReqInput):
+            # Draft tokens occupy separately allocated scratch slots, not the
+            # user-visible prompt/output context budget. Never truncate prompts.
+            reserve = get_serving().min_output_token_reserve
+            if input_token_num > self.context_len - reserve:
+                raise ValueError(
+                    f"The input ({input_token_num} tokens) exceeds the maximum "
+                    f"allowed prompt length ({self.context_len - reserve} tokens): "
+                    f"context length {self.context_len} requires {reserve} output tokens of space."
                 )
-                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
-            else:
-                total_tokens = max_new_tokens + input_token_num
-                error_msg = (
-                    "Requested token count exceeds the model's maximum context length. "
-                    f"{get_context_length_sentence(self.max_req_len)} "
-                    f"You requested a total of {total_tokens} "
-                    f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
+            max_new_tokens = obj.sampling_params.get("max_new_tokens")
+            if max_new_tokens is not None:
+                obj.sampling_params["max_new_tokens"] = min(
+                    max_new_tokens, self.context_len - input_token_num
                 )
-                raise ValueError(error_msg)
 
         # Validate embedding requests
         if isinstance(obj, EmbeddingReqInput) and self.is_generation:
@@ -3134,7 +3166,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                     )
             time_stats = [tokenized_obj.time_stats for tokenized_obj in tokenized_objs]
-            for tokenized_obj in tokenized_objs:
+            for index, tokenized_obj in enumerate(tokenized_objs):
+                tokenized_obj = wrap_shm_features(tokenized_obj)
+                tokenized_objs[index] = tokenized_obj
                 tokenized_obj.wrap_pickle_fields()
 
             if isinstance(tokenized_objs[0], TokenizedGenerateReqInput):
@@ -3209,7 +3243,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_stream: bool,
     ) -> Optional[dict]:
         """Returns the output dict to yield (stream abort), None for normal flow;
-        raises ValueError/HTTPException for non-stream aborts."""
+        raises ValueError for bad requests and HTTPException for non-stream
+        service aborts."""
         finish_reason = out["meta_info"]["finish_reason"]
 
         status_code = finish_reason.get("status_code")
@@ -3227,9 +3262,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         release_task = self._release_lora_once(state)
         if release_task is not None:
             await release_task
+        if status_code == HTTPStatus.BAD_REQUEST:
+            raise ValueError(finish_reason["message"])
         if not is_stream:
-            if status_code == HTTPStatus.BAD_REQUEST:
-                raise ValueError(finish_reason["message"])
             raise fastapi.HTTPException(
                 status_code=status_code, detail=finish_reason["message"]
             )

@@ -542,9 +542,9 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
+            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
@@ -598,6 +598,11 @@ class SchedulerWeightUpdaterManager:
                 with torch.inference_mode():
                     for _, runner in self._select_runners():
                         runner.req_to_token_pool.req_to_token[0].zero_()
+            from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
+
+            pool = self.tp_worker.model_runner.token_to_kv_pool
+            if isinstance(pool, Step5TokenToKVPool):
+                pool.reset_dsa_state()
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:

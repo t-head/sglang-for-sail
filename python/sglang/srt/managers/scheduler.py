@@ -1847,6 +1847,7 @@ class Scheduler(
 
         # A DFLASH draft KV ring is sent as its own state, not as draft KV pages.
         draft_kv_ring = None
+        draft_kv_pools = ()
         draft_token_to_kv_pool = None
         corrector_context = None
         corrector_on_wire = False
@@ -1855,6 +1856,7 @@ class Scheduler(
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:
                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
+                draft_kv_pools = self.draft_worker.draft_kv_pools
             corrector_context = getattr(self.draft_worker, "corrector_context", None)
             corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
 
@@ -1917,6 +1919,7 @@ class Scheduler(
                 req_to_token_pool=self.req_to_token_pool,
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 draft_token_to_kv_pool=draft_token_to_kv_pool,
+                draft_kv_pools=draft_kv_pools,
                 req_to_metadata_buffer_idx_allocator=self.req_to_metadata_buffer_idx_allocator,
                 metadata_buffers=self.disagg_metadata_buffers,
                 scheduler=self,
@@ -1953,6 +1956,7 @@ class Scheduler(
             self.disagg_prefill_bootstrap_queue = PrefillBootstrapQueue(
                 token_to_kv_pool=self.token_to_kv_pool_allocator.get_kvcache(),
                 draft_token_to_kv_pool=draft_token_to_kv_pool,
+                draft_kv_pools=draft_kv_pools,
                 req_to_metadata_buffer_idx_allocator=self.req_to_metadata_buffer_idx_allocator,
                 metadata_buffers=self.disagg_metadata_buffers,
                 gpu_id=get_device().gpu_id,
@@ -3514,6 +3518,7 @@ class Scheduler(
             if req.sampling_params.max_new_tokens is not None
             else 1 << 30
         )
+        wants_generation = max_new_tokens > 0
         if self.max_new_tokens_limit is not None and self.max_new_tokens_limit > 0:
             if max_new_tokens > self.max_new_tokens_limit:
                 logger.warning(
@@ -3566,7 +3571,9 @@ class Scheduler(
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
         )
-        if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
+        if max_new_tokens is None or (
+            (prefill_handoff or wants_generation) and max_new_tokens < 1
+        ):
             req.set_finish_with_abort(
                 f"Request prompt exceeds the KV memory budget: input_len={input_len}."
             )
@@ -4222,7 +4229,7 @@ class Scheduler(
         error_msg = validate_input_length(
             req,
             self.max_req_input_len,
-            get_serving().allow_auto_truncate,
+            False,
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )

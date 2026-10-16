@@ -112,6 +112,10 @@ def encode_register(info: KVArgsRegisterInfo, *, has_staging: bool) -> List[byte
     # Sent only by a unified-memory decode; its absence marks the other kind.
     if info.dst_unified_layout is not None:
         frames.append(json.dumps(info.dst_unified_layout).encode("ascii"))
+    if info.step5_layout:
+        if info.dst_unified_layout is None:
+            frames.append(b"")
+        frames.append(info.step5_layout)
     return frames
 
 
@@ -129,6 +133,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             f"got {len(dst_kv_item_lens)}, expected {len(dst_kv_ptrs)}"
         )
     return KVArgsRegisterInfo(
+        step5_layout=msg[27] if len(msg) > 27 else b"",
         room=msg[0].decode("ascii"),
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),

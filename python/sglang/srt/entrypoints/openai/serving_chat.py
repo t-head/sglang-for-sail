@@ -1617,6 +1617,36 @@ class OpenAIServingChat(OpenAIServingBase):
             f"received unsupported content type '{media_type}'."
         )
 
+    def _mm_processor_accepts_chat_prompt_ids(self) -> bool:
+        mm_processor = self.tokenizer_manager.mm_processor
+        return mm_processor is not None and mm_processor.accepts_chat_prompt_ids
+
+    def _media_for_prompt_ids(self, request: ChatCompletionRequest):
+        image_data, video_data, audio_data, modalities = [], [], [], []
+        messages = [msg.model_dump() for msg in request.messages]
+        if self.template_manager.jinja_template_may_reorder_tool_results:
+            messages = self._canonicalize_tool_message_order(messages)
+        for message in messages:
+            process_content_for_template_format(
+                message,
+                self.template_manager.jinja_template_content_format,
+                image_data,
+                video_data,
+                audio_data,
+                modalities,
+            )
+        if image_data and not video_data:
+            image_token_id = (
+                self.tokenizer_manager.mm_processor.mm_tokens.image_token_id
+            )
+            placeholders = request.input_ids.count(image_token_id)
+            if placeholders != len(image_data):
+                raise ValueError(
+                    f"prompt has {placeholders} image placeholder(s) "
+                    f"but {len(image_data)} image(s)"
+                )
+        return image_data or None, video_data or None, audio_data or None, modalities
+
     def _engine_prompt(
         self, processed_messages: MessageProcessingResult, is_multimodal: bool
     ) -> tuple[str, Any]:
@@ -1624,6 +1654,8 @@ class OpenAIServingChat(OpenAIServingBase):
         the MM processor to tokenize. Token-first encoders instead produce
         pre-rendered input_ids with single placeholder ids and leave the text
         empty; pass those through rather than re-tokenizing an empty prompt.
+        A processor that accepts chat prompt_ids gets them as rendered, so the
+        prompt is not decoded and re-tokenized with a second BOS.
         """
         # Lossy tokenizers must preserve control-token IDs. Media usually needs text
         # expansion; Qwen4 processors and mistral-common image placeholders can be
@@ -1633,6 +1665,10 @@ class OpenAIServingChat(OpenAIServingBase):
             or processed_messages.video_data
             or processed_messages.audio_data
         )
+        prompt_ids = processed_messages.prompt_ids
+        # A lossy text round-trip makes the rendered prompt unusable, so send the
+        # ids instead. Only when nothing needs placeholder expansion: with media
+        # attached the MM processor still has to tokenize the text itself.
         prefers_prompt_ids = (
             self._prompt_text_round_trip_is_lossy
             and isinstance(processed_messages.prompt_ids, list)
@@ -1653,11 +1689,16 @@ class OpenAIServingChat(OpenAIServingBase):
             is_multimodal
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
+            and not (
+                isinstance(prompt_ids, list)
+                and prompt_ids
+                and self._mm_processor_accepts_chat_prompt_ids()
+            )
         ):
             return "text", processed_messages.prompt
-        if isinstance(processed_messages.prompt_ids, str):
-            return "text", processed_messages.prompt_ids
-        return "input_ids", processed_messages.prompt_ids
+        if isinstance(prompt_ids, str):
+            return "text", prompt_ids
+        return "input_ids", prompt_ids
 
     def _can_reuse_text_only_prompt_ids(
         self, processed_messages: MessageProcessingResult, is_multimodal: bool
@@ -2269,13 +2310,18 @@ class OpenAIServingChat(OpenAIServingBase):
         # When input_ids are provided, skip template tokenization entirely;
         # only stop tokens and tool_call_constraint are needed.
         if request.input_ids is not None:
+            image_data, video_data, audio_data, modalities = (
+                self._media_for_prompt_ids(request)
+                if is_multimodal and self._mm_processor_accepts_chat_prompt_ids()
+                else (request._input_image_data, None, None, [])
+            )
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
-                image_data=request._input_image_data,
-                audio_data=None,
-                video_data=None,
-                modalities=[],
+                image_data=image_data,
+                audio_data=audio_data,
+                video_data=video_data,
+                modalities=modalities,
                 stop=request.stop or [],
             )
         elif self.template_manager.chat_template_name is None:
@@ -2491,6 +2537,8 @@ class OpenAIServingChat(OpenAIServingBase):
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})
             for k, v in self.default_chat_template_kwargs.items():
+                if k == "reasoning_effort" and request.reasoning_effort is not None:
+                    continue
                 ctk.setdefault(k, v)
             request.chat_template_kwargs = ctk
         # Responses reaches here with its kwargs effort unpromoted; the template
@@ -2783,6 +2831,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            needs_text_prompt = (
+                is_multimodal and not self._mm_processor_accepts_chat_prompt_ids()
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
@@ -2791,6 +2842,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
                     add_generation_prompt=add_generation_prompt is not False,
+                    decode_prompt=needs_text_prompt,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -2808,6 +2860,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
+                        decode_prompt=needs_text_prompt,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -2823,7 +2876,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_text_prompt:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2854,6 +2907,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        decode_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -2881,7 +2935,10 @@ class OpenAIServingChat(OpenAIServingBase):
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
                 prompt_ids, decoded_prompt = cached
-                return list(prompt_ids), decoded_prompt
+                if decode_prompt and decoded_prompt is None:
+                    decoded_prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
+                    self._chat_template_cache[cache_key] = (prompt_ids, decoded_prompt)
+                return list(prompt_ids), decoded_prompt if decode_prompt else None
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
@@ -2922,7 +2979,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_prompt
             else None
         )
 
@@ -3171,8 +3228,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 }
             stop_token_ids = request.stop_token_ids
 
+            stream_chunk_id: Optional[str] = None
+
             async for content in stream:
                 index = content.get("index", 0)
+
+                if stream_chunk_id is None:
+                    stream_chunk_id = content["meta_info"]["id"]
+                content["meta_info"]["id"] = stream_chunk_id
 
                 prompt_tokens[index] = self._reported_prompt_tokens(
                     content["meta_info"]

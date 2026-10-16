@@ -666,13 +666,20 @@ class LogitsProcessor(nn.Module):
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
         *,
+        valid_vocab_size: Optional[int] = None,
         enable_multimem_all_gather: bool = True,
     ):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
-        # Columns at [valid_vocab_size:] are padding, masked to -inf.
-        self.valid_vocab_size: Optional[int] = None
+        if valid_vocab_size is not None and (
+            type(valid_vocab_size) is not int
+            or not 0 < valid_vocab_size <= self.vocab_size
+        ):
+            raise ValueError("valid_vocab_size must be in (0, physical vocab_size]")
+        self.valid_vocab_size = (
+            self.vocab_size if valid_vocab_size is None else valid_vocab_size
+        )
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
         self._lm_head_vp_spans_replicas = (
@@ -2166,6 +2173,8 @@ class LogitsProcessor(nn.Module):
         softcap: Optional[float] = None,
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
+        if logits.shape[-1] > self.valid_vocab_size:
+            logits = logits[:, : self.valid_vocab_size]
         if logits is logits_buffer and softcap is None:
             return logits
         if logits.dim() == 3:
@@ -2181,8 +2190,7 @@ class LogitsProcessor(nn.Module):
             return gathered_shards_to_float32(
                 logits, out=logits_buffer, vocab_size=self.vocab_size
             )
-        if logits.shape[-1] > self.vocab_size:
-            logits = logits[:, : self.vocab_size]
+        logits_width = logits.shape[-1]
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(
                 logits.shape
