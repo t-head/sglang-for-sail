@@ -1607,10 +1607,14 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.num_layers_total = len(self.stage_compress_ratios)
-        # Low-ratio pools use BF16 rows on A3 and packed FP4 rows elsewhere.
+        from sglang.srt.layers.attention.dsv4.indexer_quant import (
+            use_dsv41_int8_indexer,
+        )
+
+        # Match the low-ratio pool format independently of C4.
         self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
-            use_fp4_indexer=not self._npu_low_ratio_bf16,
+            use_fp4_indexer=not (self._npu_low_ratio_bf16 or use_dsv41_int8_indexer()),
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
 
