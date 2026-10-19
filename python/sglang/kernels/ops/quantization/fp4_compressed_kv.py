@@ -7,18 +7,31 @@ from triton.language.extra import libdevice
 
 
 @triton.jit
+def _round_positive_e4m3_scale(scale):
+    # Input is clamped to [2**-9, 448]. Round to the E4M3FN grid without an
+    # FP8 cast: normal spacing is 2**(floor(log2(scale))-3), subnormal 2**-9.
+    exponent = (scale.to(tl.int32, bitcast=True) >> 23) & 255
+    step = (tl.maximum(exponent - 3, 118) << 23).to(tl.float32, bitcast=True)
+    return libdevice.rint(scale / step) * step
+
+
+@triton.jit
 def fp4_quant_blocks(
     v,
     D: tl.constexpr,
     BLK: tl.constexpr,
     AMAX_FLOOR: tl.constexpr,
     COMPRESSED_KV: tl.constexpr,
+    EMULATE_E4M3: tl.constexpr = False,
 ):
     vb = tl.reshape(v, (D // BLK, BLK))
     amax = tl.max(tl.abs(vb), axis=1)
     if COMPRESSED_KV:
         scale = tl.minimum(tl.maximum(amax * (1.0 / 6.0), 2.0**-9), 448.0)
-        scale = scale.to(tl.float8e4nv).to(tl.float32)
+        if EMULATE_E4M3:
+            scale = _round_positive_e4m3_scale(scale)
+        else:
+            scale = scale.to(tl.float8e4nv).to(tl.float32)
         s = tl.div_rn(vb, scale[:, None])
     else:
         amax = tl.maximum(amax, AMAX_FLOOR) * (1.0 / 6.0)
