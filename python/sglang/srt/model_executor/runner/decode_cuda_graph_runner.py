@@ -1571,6 +1571,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
+                self.deepep_adapter.capture_complete()
                 self._precapture_metadata_glue(
                     attn_backend=attn_backend,
                     forward_batch=forward_batch,
