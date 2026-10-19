@@ -18,7 +18,7 @@ from sglang.kernels.jit.utils import (
 )
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
-from .topk import plan_topk_v2, topk_transform_paged_v2
+from .topk import topk_transform_paged
 from .utils import make_name
 
 
@@ -151,13 +151,11 @@ def amax_topk_blocks(
     maximum among its first ``seq_lens[b]`` positions, the newest block always
     included: block ids in no particular order, ``-1`` past the row's count.
     ``nblocks`` is ``ceil(seq_lens / 8)`` as int32."""
-    # NOTE: plan cannot be the previous kernel of topk_transform_paged_v2
-    plan = plan_topk_v2(nblocks)
     keys = amax_block_keys(logits, seq_lens, max_seq_len)
     blocks = torch.empty(
         logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
     )
-    topk_transform_paged_v2(keys, nblocks, None, blocks, 1, plan)
+    topk_transform_paged(keys, nblocks, None, blocks, 1)
     return blocks
 
 

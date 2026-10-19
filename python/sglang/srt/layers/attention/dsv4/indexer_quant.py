@@ -18,3 +18,24 @@ def use_dsv41_int8_indexer() -> bool:
             "M890 requires the default packed MXFP4 indexer"
         )
     return dsv41_requires_int8_indexer()
+
+
+def supports_sail_sparse_mqa() -> bool:
+    """Check the optional SAIL indexer API independently of Blackwell support."""
+    if not is_sail() or get_device_sm() < 89:
+        return False
+    from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
+
+    if not ENABLE_JIT_DEEPGEMM:
+        return False
+    try:
+        import deep_gemm
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return all(
+        callable(getattr(deep_gemm, name, None))
+        for name in (
+            "get_paged_sparse_mqa_logits_metadata",
+            "fp8_fp4_paged_sparse_mqa_logits",
+        )
+    )
