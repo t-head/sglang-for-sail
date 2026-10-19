@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.dsv4.indexer import (
     topk_transform_flashinfer_fused,
     topk_transform_paged_bf16,
 )
+from sglang.srt.utils.device import is_sail
 
 
 class TopKSelector:
@@ -185,7 +186,7 @@ class TopKSelector:
         if self.backend.is_sgl_kernel():
             if logits.dtype == torch.bfloat16:
                 topk_transform_paged_bf16(logits, seq_lens, page_table, out, page_size)
-            elif metadata.use_topk_v2:
+            elif metadata.use_topk_v2 and not is_sail():
                 topk_transform_paged_v2(
                     logits,
                     seq_lens,

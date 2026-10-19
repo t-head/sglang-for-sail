@@ -1,4 +1,4 @@
-"""The candidate scheme carried by a DeepGEMM sparse table (SM100): a source
+"""The candidate scheme carried by a DeepGEMM sparse table (SM100 or PPU SM89+): a source
 publishes its blocks with the schedule ``fp8_fp4_paged_sparse_mqa_logits`` needs,
 a consumer scores only those blocks out of the index-K pool."""
 
@@ -351,7 +351,6 @@ class SparseTableBackend:
         phys_block_chunks = []
         valid_len_chunks = []
         topk_plans = metadata.topk_metadata_chunks
-        assert not metadata.use_topk_v2 or topk_plans is not None
         for chunk_idx, (rows, plan) in enumerate(metadata.row_chunks()):
             q, lens, table, indices = data.paged_logits_args(metadata, rows)
             logits = deep_gemm_fp4_paged_mqa_logits(
@@ -378,6 +377,7 @@ class SparseTableBackend:
             blocks = self.selector.amax_blocks(
                 logits, chunk_seq_lens, nblocks, self.topk_blocks
             )
+            del logits  # last use; release it before scoring the next chunk
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 chunk_seq_lens,
@@ -523,6 +523,7 @@ def select_prefill_rows(
             out=out_blocks[tile],
             offsets=tile_zeros,
         )
+        del logits  # release this tile before scoring the next
 
 
 # TODO(dark): support fusion of publish + topk of publish layer
