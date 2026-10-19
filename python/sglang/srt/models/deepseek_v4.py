@@ -6415,7 +6415,6 @@ def _dequant_fp8_wo_a_streaming(
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending_weights: dict[str, torch.Tensor] = {}
     pending_scales: dict[str, tuple[str, torch.Tensor]] = {}
-    saw_wo_a_scale = False
     emitted = False
 
     for name, tensor in weights:
@@ -6433,8 +6432,7 @@ def _dequant_fp8_wo_a_streaming(
                 pending_weights[prefix] = _clone_if_runai_streamed_tensor(tensor)
                 continue
             scale_suffix, scale = scale_entry
-        elif suffix == "scale" or (mxfp_checkpoint and suffix == "weight_scale"):
-            saw_wo_a_scale = True
+        elif suffix in ("scale", "weight_scale", "weight_scale_inv"):
             scale_suffix, scale = suffix, tensor
             weight = pending_weights.pop(prefix, None)
             if weight is None:
@@ -6447,7 +6445,7 @@ def _dequant_fp8_wo_a_streaming(
             yield name, tensor
             continue
 
-        if scale_suffix == "weight_scale":
+        if mxfp_checkpoint and scale_suffix == "weight_scale":
             converted = _dequant_mxfp8_wo_a(prefix, weight, scale)
         else:
             converted = _dequant(weight, scale)
@@ -6458,12 +6456,13 @@ def _dequant_fp8_wo_a_streaming(
         missing = sorted(pending_weights.keys() | pending_scales.keys())
         raise ValueError(f"Missing DeepSeek V4 wo_a weight or scale: {missing}")
     if emitted:
-        logger.info("Finished streaming dequant fp8 wo_a")
+        logger.info("Finished streaming dequant FP8/INT8 wo_a to BF16")
     for prefix, weight in pending_weights.items():
-        assert not saw_wo_a_scale, f"{prefix}.scale is missing"
+        if weight.dtype in (torch.int8, torch.float8_e4m3fn):
+            raise ValueError(f"{prefix}: quantized wo_a weight is missing its scale")
         yield f"{prefix}.weight", weight
     for prefix, (_, scale) in pending_scales.items():
-        yield f"{prefix}.scale", scale
+        raise ValueError(f"{prefix}: wo_a scale is missing its weight")
 
 
 def _dequant_mxfp8_wo_a(

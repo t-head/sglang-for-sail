@@ -1750,11 +1750,12 @@ def _rotate_quant_query_head(
     Q_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    QUANT_INT8: tl.constexpr,
 ):
     # act_quant(rotate_activation(q)) and the head-gate scaling of query head i
     # (token row i // Q_HEADS).
     x = tl.load(q_ptr + i * HEAD_DIM + offs).to(tl.float32)
-    quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE)
+    quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE, QUANT_INT8)
     tl.store(q_fp8_ptr + i * HEAD_DIM + offs, quantized)
     tl.store(q_scale_ptr + i, scale)
     w = tl.load(head_w_ptr + (i // Q_HEADS) * head_w_stride_0 + i % Q_HEADS)
@@ -1832,6 +1833,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 Q_HEADS,
                 HEAD_DIM,
                 ROUND_SCALE,
+                QUANT_INT8,
             )
             return
 
@@ -1967,6 +1969,7 @@ def kpool_write_tail_and_maybe_compress(
     assert tail_score.dtype in KPOOL_SCORE_DTYPES
     assert ape.dtype == torch.float32
 
+    quant_int8 = _kpool_quant_int8()
     q_out = None
     q_rows = q_heads = 0
     if query is not None:
@@ -1976,7 +1979,9 @@ def kpool_write_tail_and_maybe_compress(
         assert head_weights.dtype == torch.float32 and head_weights.stride(1) == 1
         q_rows, q_heads = query.shape[:2]
         q_out = (
-            torch.empty_like(query, dtype=torch.float8_e4m3fn),
+            torch.empty_like(
+                query, dtype=torch.int8 if quant_int8 else torch.float8_e4m3fn
+            ),
             query.new_empty(q_rows, q_heads, 1, dtype=torch.float32),
             query.new_empty(q_rows, q_heads, 1, dtype=torch.float32),
         )
@@ -2014,7 +2019,6 @@ def kpool_write_tail_and_maybe_compress(
 
     index_page_size = pool.index_page_size
     # PPU int8: PPU 1.0/1.1 cannot store fp8 index-K; view as int8 instead.
-    quant_int8 = _kpool_quant_int8()
     k_dtype = torch.int8 if quant_int8 else torch.float8_e4m3fn
     buf_fp8 = buf.view(k_dtype)  # PPU int8: was buf.view(torch.float8_e4m3fn)
     buf_fp32 = buf.view(torch.float32)

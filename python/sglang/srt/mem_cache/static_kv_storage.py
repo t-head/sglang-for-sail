@@ -1228,8 +1228,10 @@ def _static_state_entries(
                     )
                 else:
                     dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                    draft_dsa_pool = None
-                    if draft_token_to_kv_pool is not None:
+                    draft_dsa_pool = draft_token_to_kv_pool
+                    if draft_dsa_pool is not None and not isinstance(
+                        draft_dsa_pool, DSATokenToKVPool
+                    ):
                         draft_dsa_pool = (
                             draft_token_to_kv_pool.layer_router.wrapped_view()
                             or draft_token_to_kv_pool

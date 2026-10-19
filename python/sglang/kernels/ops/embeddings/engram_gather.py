@@ -74,6 +74,7 @@ def _dequant_rows(
     # 2**(e - 127) from the exponent bits: exact, no exp2 rounding or denormal flush.
     scale = (exps << 23).to(tl.float32, bitcast=True)
     scale = tl.where(exps == 0, E8M0_ZERO, scale)
+    scale = tl.where(exps == 255, float("nan"), scale)
     return vals * scale
 
 
