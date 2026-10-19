@@ -29,7 +29,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+from sglang.kernels.ops.layernorm.mhc_mega import (
+    can_use_mega_mhc_prefill,
+    try_mhc_mega_boundary,
+)
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
 )
@@ -782,7 +785,9 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig) -> bool:
+def _can_use_mega_mhc(
+    cfg: HcConfig, forward_batch: Optional[ForwardBatch] = None
+) -> bool:
     """Opt-in single-pass Mega-mHC prefill.
 
     SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
@@ -793,7 +798,14 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
         return False
     if _is_hip:
         return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
-    return get_platform().is_sm100
+    return (
+        cfg.pre_from_prev
+        and cfg.mult == 4
+        and not cfg.cp_prefill
+        and not get_forward().sp_active
+        and forward_batch is not None
+        and can_use_mega_mhc_prefill(forward_batch)
+    )
 
 
 def _run_flydsl_mega_mhc(
@@ -899,6 +911,7 @@ def _post_fusion(
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -910,7 +923,11 @@ def _post_fusion(
         and next.norm_fusable
         and next.hc is not None
         and next.extend
-        and _can_use_mega_mhc(cfg)
+        and next.hc.cfg.pre_from_prev
+        and next.hc.cfg.mult == cfg.mult
+        and next.hc.cfg.hidden == cfg.hidden
+        and not next.hc.cfg.cp_prefill
+        and _can_use_mega_mhc(cfg, forward_batch)
         and y.shape[0] > 0
     ):
         if _is_hip:
@@ -925,7 +942,7 @@ def _post_fusion(
             )
         elif next.mega_moe_input is not None:
             moe_input = next.mega_moe_input(y)
-        updated, normalized, stats = mhc_mega_boundary(
+        result = try_mhc_mega_boundary(
             y,
             residual,
             pre,
@@ -943,12 +960,20 @@ def _post_fusion(
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
         )
-        if y_fp8 is not None:
-            pair = deepgemm_mxfp8_linear_input(y_fp8, y_sf)
-            return HcState(updated, pre, HcQuantized(normalized, pair), stats)
-        if moe_input is not None:
-            moe_input.mark(normalized)
-        return HcState(updated, pre, HcNormed(normalized), stats)
+        if result is not None:
+            updated, normalized, stats = result
+            # Pre belongs to this post; input/stats belong to the next rows.
+            # Existing take_rows/with_residual/release own their lifecycle.
+            if y_fp8 is not None:
+                return HcState(
+                    updated,
+                    pre,
+                    HcQuantized(normalized, deepgemm_mxfp8_linear_input(y_fp8, y_sf)),
+                    stats,
+                )
+            if moe_input is not None:
+                moe_input.mark(normalized)
+            return HcState(updated, pre, HcNormed(normalized), stats)
     if (
         next is not None
         and next.norm_fusable
@@ -1013,6 +1038,7 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
@@ -1032,7 +1058,7 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(hc, out, residual, coefficients, next, forward_batch)
 
 
 def run_moe_post(
@@ -1044,6 +1070,7 @@ def run_moe_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -1106,4 +1133,4 @@ def run_moe_post(
         ):
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(hc, out, residual, coefficients, next, forward_batch)
