@@ -6,7 +6,7 @@
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 #include <sgl_kernel/quantization/fp4.cuh>
 
-#ifndef USE_ROCM
+#ifndef SGL_SOFTWARE_E2M1
 #include <cuda_fp4.h>
 #endif
 
@@ -52,7 +52,7 @@ SGL_DEVICE float compressed_kv_scale(float amax) {
 /// \brief Quantize compressed KV with its E4M3 scale and return dequantized values.
 SGL_DEVICE fp32x2_t fake_quant_compressed_kv_x2(fp32x2_t x, float scale) {
   const fp32x2_t scaled{__fdiv_rn(x.x, scale) + 0.0f, __fdiv_rn(x.y, scale) + 0.0f};
-#ifdef USE_ROCM
+#ifdef SGL_SOFTWARE_E2M1
   const fp32x2_t grid{e2m1_value(e2m1_code(scaled.x)), e2m1_value(e2m1_code(scaled.y))};
 #else
   const auto code = __nv_cvt_float2_to_fp4x2(scaled, __NV_E2M1, cudaRoundNearest);

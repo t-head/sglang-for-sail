@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
 from sglang.srt.layers.quantization.w8a8_fp8 import (
     W8A8Fp8Config,
@@ -125,6 +126,7 @@ class TestKimiK3ScaledBfaWeights(CustomTestCase):
 
         owner = SimpleNamespace(
             use_full_rank_gate=True,
+            _qkvg_gate_float_shard=False,
             _bfa_w=torch.empty(128, 8, dtype=torch.float8_e4m3fn),
             _bfa_scale=torch.ones(128, 1),
             fused_qkvg_proj=projection(4, 8),
@@ -665,6 +667,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
         ):
             self.assertTrue(torch.equal(got, ref))
 
+    @envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True)
     def test_fp8_channelwise_merge_matches_unmerged_projections(self):
         if not is_sail():
             self.skipTest("KDA FP8 fused input projection requires PPU")

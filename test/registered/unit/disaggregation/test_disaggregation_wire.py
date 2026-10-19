@@ -4463,6 +4463,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         )
         # The draft-input shape comes from the spec bag.
         override = get_context().override_server_args(
+            attention_backend="dsa",
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
@@ -4487,6 +4488,31 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             # the captured graph without a seed, so the draft must fall back to
             # eager on every DP rank -- not just the ranks missing the seed.
             self.assertFalse(draft_input.cuda_graph_compatible)
+
+    def test_decode_input_stays_graph_compatible_without_dsa_index_sharing(self):
+        """Models that don't share the DSA index keep the captured graph even
+        when no seed is transferred; only index_share_for_mtp_iteration models
+        need the seed."""
+        batch = SimpleNamespace(
+            reqs=[self._make_req(None)],
+            device="cpu",
+            enable_overlap=False,
+            model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        )
+        override = get_context().override_server_args(
+            attention_backend="dsa",
+            speculative_eagle_topk=1,
+            speculative_num_steps=5,
+            enable_multi_layer_eagle=False,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+        draft_input = build_eagle_disagg_draft_input(
+            batch, torch.tensor([11], dtype=torch.int64), None
+        )
+        self.assertIsNone(draft_input.dsa_topk_indices)
+        self.assertTrue(draft_input.cuda_graph_compatible)
 
     def test_pd_decode_fused_topk_remaps_wire_positions_to_local_slots(self):
         wire_positions = (
@@ -4520,6 +4546,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             seq_lens_cpu=torch.tensor([4, 4], dtype=torch.int64),
         )
         override = get_context().override_server_args(
+            attention_backend="dsa",
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
@@ -4585,6 +4612,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             seq_lens_cpu=torch.tensor([4, 3], dtype=torch.int64),
         )
         override = get_context().override_server_args(
+            attention_backend="dsa",
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
