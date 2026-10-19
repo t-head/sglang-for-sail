@@ -37,6 +37,12 @@ _ISSUE_ALIGNED_COLS = 93184
 
 
 class TestDSV4NonPagedIndexer(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        platform = patch(f"{_INDEXER}.is_sail", return_value=False)
+        platform.start()
+        self.addCleanup(platform.stop)
+
     def _is_eligible(self, **overrides):
         backend = SimpleNamespace(hisparse_coordinator=None)
         c4_indexer = SimpleNamespace(use_fp4_indexer=overrides.get("fp4", False))
@@ -218,6 +224,12 @@ class TestMqaLogitsBudgetArithmetic(CustomTestCase):
 
 
 class TestPagedIndexerMetadataChunking(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        platform = patch(f"{_METADATA}.is_sail", return_value=False)
+        platform.start()
+        self.addCleanup(platform.stop)
+
     """The schedule list and the top-k plan list must be built over the exact
     row chunks the indexer loops over; a mismatch would silently score rows
     with another chunk's schedule."""
@@ -614,6 +626,47 @@ class TestGroupedVerifyRows(CustomTestCase):
             torch.equal(lens, metadata.compressed_seq_lens[6:18].view(2, 6))
         )
         self.assertTrue(torch.equal(table, per_request_table[1:]))
+
+
+class TestCandidateIndexerGating(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        platform = patch(
+            "sglang.srt.layers.attention.dsv4.v41_indexer.is_sail", return_value=False
+        )
+        platform.start()
+        self.addCleanup(platform.stop)
+
+    def test_fp4_indexer_follows_arch_outside_sail(self):
+        from sglang.srt.layers.attention.dsv4 import v41_indexer as mod
+
+        for enabled in (True, False):
+            with patch.object(mod, "is_sm100_or_newer", return_value=enabled):
+                self.assertEqual(mod.use_deep_gemm_fp4_indexer(), enabled)
+
+    def test_torch_decode_selects_each_chunk(self):
+        from sglang.srt.layers.attention.dsv4.v41_indexer import full_topk as mod
+
+        inputs = SimpleNamespace(indexer=SimpleNamespace(index_topk=2))
+        indexer = SimpleNamespace(
+            selector=SimpleNamespace(needs_topk_plan=False),
+            token_to_kv_pool=None,
+            req_to_token=None,
+            use_deep_select_decode=False,
+        )
+        chunks = [object(), object()]
+        with (
+            patch.object(mod, "decode_score_chunks", return_value=iter(chunks)),
+            patch.object(mod, "topk_page_transform") as page_transform,
+            patch.object(mod, "select_decode") as select,
+        ):
+            mod.FullTopKIndexer._torch_decode(indexer, inputs)
+        page_transform.assert_not_called()
+        self.assertEqual(
+            [c.args for c in select.call_args_list], [(inputs, d, 2) for d in chunks]
+        )
+        for call in select.call_args_list:
+            self.assertIs(call.kwargs["selector"], indexer.selector)
 
 
 if __name__ == "__main__":
