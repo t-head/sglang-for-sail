@@ -528,6 +528,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             resolved_w4a16_modes,
         )
 
+        if envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get():
+            raise ValueError(
+                "SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 requires a different DeepGEMM ABI. "
+                "Use the upstream SAIL FP4xFP4 or W4A16 runner."
+            )
         return resolved_w4a16_modes()
 
     @staticmethod
