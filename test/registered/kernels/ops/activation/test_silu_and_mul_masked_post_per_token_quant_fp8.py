@@ -290,6 +290,88 @@ def test_scale_ue8m0_rounds_up_to_pow2() -> None:
             assert (s >= ref_s[e, :m, 0]).all(), f"ue8m0 scale shrunk: expert={e}"
 
 
+@pytest.mark.parametrize("act", _ACT_CASES, ids=_ACT_IDS)
+def test_strided_buffers_preserve_zero_padding(act) -> None:
+    """A zero-token expert and padded rows stay zero, including strided scales."""
+    from sglang.kernels.ops.activation.silu_mul_quant import _jit_fp8_masked_module
+
+    E, T, H = 3, 9, 24
+    inp = torch.randn((E, T, 2 * H + 16), dtype=torch.bfloat16, device="cuda")
+    inp = inp[..., : 2 * H]
+    inp[2, 0].zero_()
+    masked_m = torch.tensor([0, 1, T], dtype=torch.int32, device="cuda")
+    output = torch.zeros((E, T, H + 8), dtype=torch.float8_e4m3fn, device="cuda")
+    scales = torch.zeros((E, T, 3), dtype=torch.float32, device="cuda")
+    module = _jit_fp8_masked_module(
+        act["swiglu_limit"] is not None, act["gemm1_alpha"] is not None, False
+    )
+    module.run(
+        inp,
+        output[..., :H],
+        scales[..., :1],
+        masked_m,
+        act["swiglu_limit"] or 0.0,
+        act["gemm1_alpha"] or 0.0,
+        act["gemm1_clamp_limit"] or 0.0,
+        1e-10,
+        1,  # a launch hint, not a bound on the T valid rows of expert 2
+    )
+    ref_q, ref_s = _ref_per_token_fp8(inp, act)
+    for e, m in enumerate([0, 1, T]):
+        if m:
+            _assert_close_quant(
+                output[e, :m, :H],
+                scales[e, :m, :1],
+                ref_q[e, :m],
+                ref_s[e, :m],
+                ctx=f"strided expert={e} act={act}",
+            )
+        assert torch.count_nonzero(output[e, m:].float()) == 0
+        assert torch.count_nonzero(scales[e, m:]) == 0
+    assert torch.count_nonzero(output[..., H:].float()) == 0
+    assert torch.count_nonzero(scales[..., 1:]) == 0
+
+
+@pytest.mark.parametrize("act", _ACT_CASES, ids=_ACT_IDS)
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+def test_moe_routes_match_triton_fallback(act, scale_ue8m0) -> None:
+    from sglang.kernels.ops.moe.ep_moe_kernels import (
+        silu_and_mul_masked_post_quant_fwd_sail,
+    )
+
+    E, T, H = 3, 9, 24
+    inp = torch.randn((E, T, 2 * H), dtype=torch.bfloat16, device="cuda")
+    masked_m = torch.tensor([0, 1, T], dtype=torch.int32, device="cuda")
+    ref_q = torch.empty((E, T, H), dtype=torch.float8_e4m3fn, device=inp.device)
+    ref_s = torch.empty((E, T, 1), dtype=torch.float32, device=inp.device)
+    silu_and_mul_masked_post_quant_fwd_sail(
+        inp,
+        ref_q,
+        ref_s,
+        H,
+        masked_m,
+        use_fp8=True,
+        use_int8=False,
+        scale_ue8m0=scale_ue8m0,
+        swiglu_limit=act["swiglu_limit"],
+        gemm1_alpha=act["gemm1_alpha"] or 0.0,
+        gemm1_clamp_limit=act["gemm1_clamp_limit"] or 0.0,
+    )
+    for expected_m in (1, None):
+        q, s = _run(inp, masked_m, act, expected_m=expected_m, scale_ue8m0=scale_ue8m0)
+        assert q.shape == (E, T, H) and q.stride() == (T * H, H, 1)
+        assert s.shape == (E, T, 1) and s.stride() == (T, 1, 1)
+        for e, m in enumerate([0, 1, T]):
+            if m:
+                _assert_close_quant(
+                    q[e, :m],
+                    s[e, :m],
+                    ref_q[e, :m],
+                    ref_s[e, :m],
+                    ctx=f"MoE expert={e} act={act} ue8m0={scale_ue8m0}",
+                )
+
+
 def test_invalid_args() -> None:
     from sglang.kernels.ops.activation.silu_mul_quant import (
         silu_and_mul_masked_post_per_token_quant_fp8,
