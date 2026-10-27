@@ -86,6 +86,7 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     state_dtype: Optional[torch.dtype] = None
     # KDA only: the safe-gate lower bound, None when the gate is unbounded.
     kda_gate_lower_bound: Optional[float] = None
+    sail_kda_prefill: Optional[str] = None
 
     @property
     def runs_gdn_kernels(self) -> bool:
@@ -105,10 +106,11 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
     # Probed last: it imports FlashInfer modules and sets a process
     # environment default.
     flashinfer_gdn_prefill_available: Callable[[], bool]
+    is_sail: bool = False
 
     @classmethod
     def probe(cls) -> LinearAttnPlatformFacts:
-        from sglang.srt.utils import is_cuda, is_npu
+        from sglang.srt.utils import is_cuda, is_npu, is_sail
 
         def flashinfer_gdn_prefill_available() -> bool:
             from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
@@ -121,6 +123,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             is_cuda=cuda,
             is_npu=is_npu(),
+            is_sail=is_sail(),
             device_capability=(
                 tuple(torch.cuda.get_device_capability()) if cuda else None
             ),
@@ -301,6 +304,8 @@ def _kda_prefill_default(
     platform: LinearAttnPlatformFacts,
 ) -> Optional[str]:
     """FlashInfer for safe-gate KDA prefill on SM100/SM103/SM107."""
+    if platform.is_sail:
+        return model.sail_kda_prefill
     if (
         model.kda_gate_lower_bound is not None
         and launch.backend == "triton"
@@ -350,8 +355,18 @@ def linear_attn_model_facts(
             state_dtype=state_dtype_of(),
         )
     if (kda := hybrid_kda_config(model_config)) is not None:
+        from sglang.srt.utils import is_sail
+
+        sail_prefill = None
+        if is_sail():
+            from sglang.srt.layers.attention.linear.kda_backend import (
+                ppu_pla_prefill_default,
+            )
+
+            sail_prefill = ppu_pla_prefill_default(model_config)
         return LinearAttnModelFacts(
             family=LinearAttnFamily.KDA,
+            sail_kda_prefill=sail_prefill,
             kda_gate_lower_bound=(
                 kda.kda_lower_bound
                 if isinstance(kda, BailingHybridConfig)
