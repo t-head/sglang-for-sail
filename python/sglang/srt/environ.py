@@ -1695,6 +1695,8 @@ class Envs:
     # Debug: cross-check every DeepGEMM matmul against the Triton kernel.
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
+    # Opt in to BF16 dense kernels only when the installed backend supports them.
+    SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 experts into the Marlin layout and run BF16 activations; kept
     # separate from the native W4A4 path.
