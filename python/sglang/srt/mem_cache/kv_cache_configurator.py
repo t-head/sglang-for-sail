@@ -4274,9 +4274,22 @@ class KVCacheConfigurator:
             if fused_state_entry is None
             else fused_state_entry
         )
-        stage_per_req = int(per_req * pp_layer_scale)
-
         has_spec_dec = not self.spec_algorithm.is_none()
+        disagg = get_disagg()
+        is_pd_decode = (
+            disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch
+        )
+        # A distinct NextN state allocation extends both the layer state and
+        # the replay rings. Fused entries already price the draft state.
+        if (
+            is_pd_decode
+            and has_spec_dec
+            and all_mamba_layers
+            and fused_state_entry is None
+        ):
+            nextn = len(getattr(config, "nextn_layer_ids", None) or [])
+            pp_layer_scale += nextn / len(all_mamba_layers)
+        stage_per_req = int(per_req * pp_layer_scale)
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
         # no longer reserves the (1 + D/ratio) intermediate factor -- the whole
         # budget goes to persistent slots (K sized like non-spec), which is how the
