@@ -254,6 +254,14 @@ _register_op(
 )
 register_kernel(
     KernelSpec(
+        op="moe.local_expert_lookup",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.local_expert_map:local_expert_lookup",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.megamoe_route_stage_nvfp4",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
