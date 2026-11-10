@@ -34,6 +34,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
 )
+from sglang.srt.utils import is_sail
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -49,6 +50,9 @@ def _draft_build():
 class TestDeepGemmMegaMoeApi(CustomTestCase):
     def setUp(self):
         super().setUp()
+        platform = patch.object(mega_moe, "_is_sail", False)
+        platform.start()
+        self.addCleanup(platform.stop)
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         self.deep_gemm = ModuleType("deep_gemm")
         self.deep_gemm.num_sms = 132
@@ -68,6 +72,36 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
     def tearDown(self):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
+
+    def test_sail_precision_aliases_share_a_workspace(self):
+        self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
+            side_effect=lambda *args, **kwargs: object()
+        )
+        group = object()
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(mega_moe, "_is_sail", True),
+        ):
+            for framework, vendor in (
+                ("mxf4xmxf4", "fp4xfp4"),
+                ("fp8xmxfp4", "fp8xfp4"),
+                ("bf16xmxfp4", "bf16xfp4"),
+            ):
+                with self.subTest(framework=framework):
+                    buffers = [
+                        mega_moe._get_mega_moe_symm_buffer(
+                            group, 8, 64, 2, 128, 256, mma_type=kind
+                        )
+                        for kind in (framework, vendor)
+                    ]
+                    self.assertIs(buffers[0], buffers[1])
+                    self.assertEqual(
+                        self.deep_gemm.get_symm_buffer_for_mega_moe.call_args.kwargs[
+                            "mma_type"
+                        ],
+                        vendor,
+                    )
+        self.assertEqual(self.deep_gemm.get_symm_buffer_for_mega_moe.call_count, 3)
 
     def test_buffer_allocation_failure_restores_sm_budget(self):
         deep_gemm = self.deep_gemm
@@ -554,6 +588,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
 
         torch.testing.assert_close(actual, expected)
 
+    @unittest.skipIf(
+        is_sail(),
+        "the PPU MegaMoE path takes per-layer MMA types and its own DeepGEMM APIs",
+    )
     def test_draft_layers_keep_their_own_w4a4_choice(self):
         """Draft MegaMoE layers must not follow the target's MMA type once built.
 
@@ -587,6 +625,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     )
                     self.assertEqual(mega_moe._mega_moe_mma_type(draft), expected_draft)
 
+    @unittest.skipIf(
+        is_sail(),
+        "the PPU MegaMoE path takes per-layer MMA types and its own DeepGEMM APIs",
+    )
     def test_draft_build_scope_restores_w4a4_on_exception(self):
         """A failed draft build must not leave the target on the draft's MMA type."""
         with get_context().override_server_args(
