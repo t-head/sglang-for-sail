@@ -203,6 +203,7 @@ def get_default_target_flags(
         ]
         if is_sail_runtime():
             flags.append("-DUSE_SAIL=1")
+            flags.append("-DSGL_SAIL=1")
         return flags
 
 
