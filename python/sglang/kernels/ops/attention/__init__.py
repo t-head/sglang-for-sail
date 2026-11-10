@@ -322,6 +322,7 @@ _register_op(
     capabilities=CUDA_ONLY,
 )
 for _op in (
+    "attention.topk_transform_candidates",
     "attention.topk_transform_kpool_v2",
     "attention.topk_transform_kpool_ragged_v2",
 ):
