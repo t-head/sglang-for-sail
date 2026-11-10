@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_candidates
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -512,10 +514,15 @@ def select_prefill_rows(
     each output per scored row, with ``nblocks`` matching the view."""
     lens_all = data.compress_lens
     zero_offsets = selector.zero_offsets(lens_all)
+    topk_blocks = out_blocks.shape[1]
+    two_level = (
+        zero_offsets is not None
+        and envs.SGLANG_OPT_DSV41_TOPK_CANDIDATES.get()
+        and 0 < out_positions.shape[1] < topk_blocks
+    )
     for tile, logits in score_tiles(data, kv):
         lens = lens_all[tile]
         tile_zeros = None if zero_offsets is None else zero_offsets[tile]
-        selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
         selector.amax_blocks_ragged(
             logits,
             lens,
@@ -523,7 +530,17 @@ def select_prefill_rows(
             out=out_blocks[tile],
             offsets=tile_zeros,
         )
-        del logits  # release this tile before scoring the next
+        if two_level and logits.dtype == torch.float32:
+            topk_transform_candidates(
+                logits,
+                lens,
+                out_blocks[tile],
+                out_offsets=zero_offsets[tile],
+                out_indices=out_positions[tile],
+            )
+        else:
+            selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
+        del logits
 
 
 # TODO(dark): support fusion of publish + topk of publish layer
