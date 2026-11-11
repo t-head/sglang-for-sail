@@ -23,6 +23,7 @@ class TestDMTPDraftBackend(CustomTestCase):
         draft_backend,
         *,
         mla=False,
+        sail=False,
         is_causal=False,
         dflash_config=None,
         page_size,
@@ -45,11 +46,16 @@ class TestDMTPDraftBackend(CustomTestCase):
             | (dflash_config or {}),
         )
         with (
+            patch("sglang.srt.utils.device.is_sail", return_value=sail),
             patch(f"{HOOK_MODULE}.current_platform", platform),
             patch(
                 f"{HOOK_MODULE}.get_platform",
                 return_value=SimpleNamespace(
-                    is_xpu=False, is_hip=False, is_gfx95=False, is_sm100=True
+                    is_xpu=False,
+                    is_hip=False,
+                    is_gfx95=False,
+                    is_sm100=True,
+                    is_sail=sail,
                 ),
             ),
             patch(f"{HOOK_MODULE}.attention_backends_of", return_value=("fa3", "fa3")),
@@ -57,6 +63,17 @@ class TestDMTPDraftBackend(CustomTestCase):
         ):
             _resolve_dflash_draft_attention_backend(args)
         return resolution_result(args, "speculative_draft_attention_backend")
+
+    def test_ppu_flashmla_requires_mla_draft(self):
+        self.assertEqual(
+            self._resolve("flashmla", mla=True, sail=True, page_size=64), "flashmla"
+        )
+        self.assertEqual(
+            self._resolve("flashmla", mla=False, sail=True, page_size=64), "flashinfer"
+        )
+        self.assertEqual(
+            self._resolve("flashmla", mla=True, sail=False, page_size=64), "flashinfer"
+        )
 
     def test_dmtp_draft_takes_trtllm_mha(self):
         for draft_backend, page_size, expected in (
