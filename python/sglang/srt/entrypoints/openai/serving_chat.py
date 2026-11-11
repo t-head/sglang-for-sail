@@ -2347,6 +2347,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         self.tokenizer_manager.config_value("grammar_backend")
                         == "xgrammar"
                     ),
+                    response_channel_open=(
+                        self.chat_encoding_spec == "kimi_k3" and not thinking_mode
+                    ),
                 )
                 if (
                     tool_call_constraint is not None
