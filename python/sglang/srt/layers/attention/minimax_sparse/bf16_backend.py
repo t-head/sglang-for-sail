@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -31,6 +32,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
     def __init__(self, runner: ModelRunner):
         super().__init__(runner)
+        self._graph_verify_meta = None
         self._native_sparse_ok = False
 
         # MSA (fmha_sm100) runs bf16, or uniform fp8_e4m3 under fp8 attn-GEMM mode
@@ -157,23 +159,35 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     ):
         # getattr covers replay views lacking extend_seq_lens_cpu and TARGET_VERIFY.
         self._msa_dec_meta = None
+        self._graph_verify_meta = None
         # Per-forward cache of the layer-invariant prefill seqblock trio.
         self._prefill_seqblock_meta = None
         extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
-        if extend_lens is not None:
+        sail_verify = (
+            getattr(self, "use_msa_ppu", False)
+            and forward_batch.forward_mode.is_target_verify()
+        )
+        if sail_verify:
+            self._max_seqlen_q = int(self.speculative_num_draft_tokens)
+        elif extend_lens is not None:
             self._max_seqlen_q = int(max(extend_lens))
         else:
             self._max_seqlen_q = 1
         if in_capture and (
             forward_batch.forward_mode.is_decode_or_idle()
-            or (self._linear_verify and forward_batch.forward_mode.is_target_verify())
+            or (
+                (self._linear_verify or sail_verify)
+                and forward_batch.forward_mode.is_target_verify()
+            )
         ):
             # Capture uses tiny dummy seq_lens; bound by full context so replay
             # (longer sequences) does not miss KV blocks.
             self._max_seqlen_k = self.max_kv_len
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
-            if self._linear_verify and forward_batch.forward_mode.is_target_verify():
+            if (
+                self._linear_verify or sail_verify
+            ) and forward_batch.forward_mode.is_target_verify():
                 self._max_seqlen_k += self.speculative_num_draft_tokens
 
         # Build plan + page table eager (outside capture) so captured forward_decode
@@ -225,8 +239,36 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         if self._linear_verify and forward_batch.forward_mode.is_target_verify():
             self._init_linear_verify_metadata(forward_batch)
+        elif (
+            getattr(self, "use_msa_ppu", False)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            # Recompute from the live graph input on each replay.
+            ndt = int(self.speculative_num_draft_tokens or 0)
+            if ndt:
+                prefix = forward_batch.seq_lens.to(torch.int32)
+                self._graph_verify_meta = SimpleNamespace(
+                    prefix_lens=prefix, seq_lens=prefix + ndt
+                )
+                self._prefill_seqblock_meta = None
 
     def _resolve_extend_meta(self, forward_batch: ForwardBatch):
+        if (
+            getattr(self, "use_msa_ppu", False)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            prefix = forward_batch.seq_lens.to(torch.int32)
+            width = int(self.speculative_num_draft_tokens)
+            cu = (
+                torch.arange(
+                    prefix.shape[0] + 1, device=prefix.device, dtype=torch.int32
+                )
+                * width
+            )
+            meta = getattr(self, "_graph_verify_meta", None)
+            if meta is not None:
+                return cu, meta.seq_lens, meta.prefix_lens
+            return cu, prefix + width, prefix
         cu_seqlens = torch.cat(
             [
                 torch.zeros(
@@ -315,6 +357,15 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             layer.layer_id, disable_value
         )
 
+        if (
+            getattr(self, "use_msa_ppu", False)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            extend_lens_cpu = [
+                int(self.speculative_num_draft_tokens)
+            ] * forward_batch.seq_lens.shape[0]
+        else:
+            extend_lens_cpu = forward_batch.extend_seq_lens_cpu
         cached = self._prefill_seqblock_meta
         if cached is None or cached[0] is not forward_batch:
             cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(forward_batch)
@@ -327,7 +378,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                 self._max_seqlen_q,
                 self.block_size_q,
                 self.block_size_k,
-                forward_batch.extend_seq_lens_cpu,
+                extend_lens_cpu,
             )
             cached = (
                 forward_batch,
@@ -350,8 +401,8 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         ) = cached
 
         # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
-        if forward_batch.extend_seq_lens_cpu is not None:
-            actual_num_tokens = int(sum(forward_batch.extend_seq_lens_cpu))
+        if extend_lens_cpu is not None:
+            actual_num_tokens = int(sum(extend_lens_cpu))
         else:
             actual_num_tokens = int(cu_seqlens[-1].item())
         original_num_tokens = q.shape[0]
@@ -397,7 +448,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             score_type=self.score_type,
             disable_index_value=disable_value,
             use_msa=self.use_msa,
-            seqlens_cpu=forward_batch.extend_seq_lens_cpu,
+            seqlens_cpu=extend_lens_cpu,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             cu_seqblocks_q=cu_seqblocks_q,
             max_seqblock_q=max_seqblock_q,
