@@ -87,7 +87,7 @@ from sglang.srt.disaggregation.mooncake.transport import (
     Registration,
 )
 from sglang.srt.disaggregation.mooncake.utils import (
-    _validate_efa_allocator_compatibility,
+    _validate_mooncake_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
@@ -279,7 +279,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         enable_custom_mem_pool, custom_mem_pool_type = (
             check_mooncake_custom_mem_pool_enabled()
         )
-        _validate_efa_allocator_compatibility(
+        _validate_mooncake_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
