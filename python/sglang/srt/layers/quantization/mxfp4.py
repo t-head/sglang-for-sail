@@ -483,10 +483,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
-        (
-            self.use_deepgemm_mxfp4_w4a16_valu,
-            self.use_deepgemm_mxfp4_w4a16_mma,
-        ) = self._sail_w4a16_modes()
+        if _is_sail and self.use_mega_moe:
+            self.use_deepgemm_mxfp4_w4a16_valu = False
+            self.use_deepgemm_mxfp4_w4a16_mma = False
+            self.use_deepgemm_mxfp4_w4a8 = False
+            w4a8_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            w4a16_enabled = (
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
+                or envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
+            )
+            if w4a8_enabled and w4a16_enabled:
+                raise ValueError("PPU MegaMoE W4A8 and W4A16 are mutually exclusive.")
+            self._mega_moe_mma_type = "mxf4xmxf4"
+            if w4a8_enabled:
+                self._mega_moe_mma_type = "fp8xmxfp4"
+            elif w4a16_enabled:
+                self._mega_moe_mma_type = "bf16xmxfp4"
+        else:
+            (
+                self.use_deepgemm_mxfp4_w4a16_valu,
+                self.use_deepgemm_mxfp4_w4a16_mma,
+            ) = self._sail_w4a16_modes()
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
@@ -573,6 +590,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         weight_dtype = torch.uint8
         scale_dtype = torch.uint8
         self.with_bias = with_bias
+        if _is_sail and self.use_mega_moe:
+            layer._mega_moe_mma_type = self._mega_moe_mma_type
         if self.use_deepgemm_mxfp4_w4a16_mma and with_bias:
             raise ValueError("SAIL MXFP4 W4A16 MMA does not support expert bias.")
         mxfp4_block = 32
@@ -880,10 +899,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 return
             if self.with_bias:
                 raise ValueError("PPU MegaMoE does not support expert bias")
-            from deep_gemm import transform_weights_for_mega_moe
+            import deep_gemm
 
-            # PPU MegaMoE consumes raw uint8 scales, before preprocessing.
-            l1_pair, l2_pair = transform_weights_for_mega_moe(
+            mma_type = self._mega_moe_mma_type
+            transform = deep_gemm.transform_weights_for_mega_moe
+            if mma_type == "fp8xmxfp4":
+                transform = deep_gemm.transform_weights_for_w4a8_mega_moe
+            elif mma_type == "bf16xmxfp4":
+                transform = deep_gemm.transform_weights_for_w4a16_mega_moe
+            # PPU MegaMoE consumes raw uint8 scales before preprocessing.
+            l1_pair, l2_pair = transform(
                 (
                     layer.w13_weight.data,
                     torch.stack(list(layer.w13_weight_scale)),
@@ -899,7 +924,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.w13_weight_scale.data = l1_pair[1]
             layer.w2_weight.data = l2_pair[0]
             layer.w2_weight_scale.data = l2_pair[1]
-            layer._mega_moe_mma_type = "mxf4xmxf4"
+            layer._mega_moe_mma_type = mma_type
             layer._mega_moe_weights_built = True
             layer._mxfp4_backend = "deep_gemm"
             torch.cuda.empty_cache()

@@ -30,6 +30,7 @@ _TRITON_KERNELS = [
     ("dflash_sparse_verify", "pack_shard_topk"),
     ("dflash_sparse_verify", "merge_shard_topk"),
     ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
+    ("dflash", "dflash_grouped_conv"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
