@@ -9,7 +9,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
-from sglang.srt.utils.device import get_device_capability
+from sglang.srt.utils.device import get_device_capability, is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -201,6 +201,22 @@ def configure_kv_cache_dtype(
         logger.info(
             "Draft cannot read the target's packed INT8 DSA KV record: "
             "overriding its KV cache dtype %s -> %s.",
+            kv_cache_dtype,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
+        kv_cache_dtype_str = "auto"
+
+    if (
+        is_draft_worker
+        and is_dflash
+        and is_sail()
+        and speculative_draft_attention_backend == "flashmla"
+        and kv_cache_dtype != model_dtype
+    ):
+        logger.info(
+            "PPU DFLASH FlashMLA draft: overriding KV cache dtype %s -> %s "
+            "(sliding-window sparse attention requires compute-dtype KV).",
             kv_cache_dtype,
             model_dtype,
         )
