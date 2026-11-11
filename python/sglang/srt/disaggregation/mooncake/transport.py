@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.transport.base import (
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.utils.device import is_sail
 
 
 class Registration(msgspec.Struct, frozen=True):
@@ -65,8 +66,7 @@ class MooncakeTransport(Transport):
         )
 
     def register_all(self, registrations: Sequence[Registration]) -> None:
-        """Register in one batch_register call: Ascend's MemFabric merges
-        overlapping 2 MiB aligned ranges only within one batch."""
+        """Deduplicate buffers and publish only successfully registered regions."""
         self.deregister(
             [
                 r.key
@@ -77,6 +77,7 @@ class MooncakeTransport(Transport):
         )
         registered_regions = set(self._registrations.values())
         new_regions = []
+        keys = {}
         for r in registrations:
             if r.length == 0:
                 # Elided DSA index-K layers keep a 0-row buffer for alignment;
@@ -86,10 +87,24 @@ class MooncakeTransport(Transport):
             if region not in registered_regions:
                 registered_regions.add(region)
                 new_regions.append(region)
-            self._registrations[r.key] = region
+            keys[r.key] = region
         if new_regions:
-            ptrs, lens = zip(*new_regions)
-            self._engine.batch_register(list(ptrs), list(lens))
+            if is_sail():
+                # The SAIL batch API can log a per-region error and return 0.
+                completed = []
+                try:
+                    for ptr, length in new_regions:
+                        self._engine.register(ptr, length)
+                        completed.append(ptr)
+                except Exception:
+                    if completed:
+                        self._engine.batch_deregister(completed)
+                    raise
+            else:
+                # Ascend MemFabric merges overlapping ranges only within a batch.
+                ptrs, lens = zip(*new_regions)
+                self._engine.batch_register(list(ptrs), list(lens))
+        self._registrations.update(keys)
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
