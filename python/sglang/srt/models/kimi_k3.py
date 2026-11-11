@@ -2848,7 +2848,9 @@ class KimiK3DeltaAttention(nn.Module):
                 from sglang.kernels.ops.quantization.fp8_kernel import (
                     sglang_per_token_quant_fp8,
                 )
-                from sglang.srt.layers.deep_gemm_wrapper import gemm_nt_f8f8bf16
+                from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+                    gemm_nt_f8f8bf16,
+                )
 
                 fused = hidden_states.new_empty(
                     (hidden_states.shape[0], self._bfa_w.shape[0])
@@ -4666,7 +4668,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 continue
             if isinstance(layer.mlp, KimiK3MoE):
                 layer.mlp._merge_front_weights()
-                if layer.mlp._use_mega_moe and get_parallel().attn_cp_size > 1:
+                if layer.mlp._use_mega_moe:
                     # Under prefill CP the shared EP workspace must count
                     # against the KV budget, not first appear during warmup or
                     # graph capture. Other MegaMoE recipes are sized with the
