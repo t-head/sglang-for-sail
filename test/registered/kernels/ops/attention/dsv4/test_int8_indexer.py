@@ -18,16 +18,16 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
-    _round_positive_e4m3_scale,
-)
 from sglang.kernels.ops.attention.dsv4.int8_indexer import (
     gather_int8_index_k,
     int8_logits_rows_per_chunk,
     quantize_query,
     store_int8_index_k,
 )
-from sglang.kernels.ops.embeddings.engram_gather import _e4m3fn_to_float
+from sglang.kernels.ops.quantization.fp4_compressed_kv import (
+    _round_positive_e4m3_scale,
+)
+from sglang.kernels.ops.quantization.fp8_bytes import e4m3_from_byte as _e4m3fn_to_float
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
