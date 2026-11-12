@@ -1721,7 +1721,7 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
-    SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
+    SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(True)
     # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
     # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
