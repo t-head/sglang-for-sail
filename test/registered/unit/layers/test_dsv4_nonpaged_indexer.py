@@ -427,6 +427,15 @@ class TestChunkedPagedDecode(CustomTestCase):
     num_rows, width = 5, 16
     chunks = [slice(0, 2), slice(2, 4), slice(4, 5)]
 
+    def setUp(self):
+        super().setUp()
+        platform = patch(
+            "sglang.srt.layers.attention.dsv4.v41_indexer.scoring.is_sail",
+            return_value=False,
+        )
+        platform.start()
+        self.addCleanup(platform.stop)
+
     def _inputs(self):
         from sglang.srt.layers.attention.dsv4.v41_indexer import DecodeInputs
         from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
@@ -557,6 +566,15 @@ class TestChunkedPagedDecode(CustomTestCase):
 
 class TestGroupedVerifyRows(CustomTestCase):
     """Static verify rows reach the paged logits kernel as one request per block."""
+
+    def setUp(self):
+        super().setUp()
+        platform = patch(
+            "sglang.srt.layers.attention.dsv4.v41_indexer.scoring.is_sail",
+            return_value=False,
+        )
+        platform.start()
+        self.addCleanup(platform.stop)
 
     def _args(self, rows_per_request, rows=slice(None), indices=None):
         from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
