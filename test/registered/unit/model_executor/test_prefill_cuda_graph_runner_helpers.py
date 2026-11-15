@@ -4,7 +4,7 @@ import unittest
 from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -14,6 +14,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     get_prefill_num_tokens_to_capture,
@@ -177,6 +178,12 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         ):
             with (
                 self.subTest(attn_tp_size=attn_tp_size, dense_tp_size=dense_tp_size),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(
+                        hf_config=SimpleNamespace(engram_layer_ids=())
+                    ),
+                ),
                 get_parallel().override(
                     tp_size=8,
                     moe_ep_size=1,
@@ -223,6 +230,34 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             buckets = get_prefill_num_tokens_to_capture([4, 12, 28])
             self.assertEqual(buckets, [8, 16, 32])
             self.assertEqual(PrefillCudaGraphRunner._pad_to_bucket(28, buckets), 32)
+
+    def test_qsa_idle_replay_clears_bridge_without_reading_stale_metadata(self):
+        from sglang.srt.models import qwen4_exp
+
+        # DP sync fabricates an EXTEND request for an idle rank. The full-attn
+        # backend intentionally retains the preceding nonempty batch's metadata.
+        layer = SimpleNamespace(_compute_qsa_topk_indices_eager=Mock())
+        for previous_rows in (923, 967):
+            with self.subTest(previous_rows=previous_rows):
+                layer._compute_qsa_topk_indices_eager.side_effect = RuntimeError(
+                    f"positions=48, mapping={previous_rows}"
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    _original_forward_mode=ForwardMode.IDLE,
+                    global_num_token_non_padded_cpu=0,
+                )
+                bridge = torch.full((48, 8), 7, dtype=torch.int32)
+                with patch.object(
+                    qwen4_exp,
+                    "get_tc_piecewise_forward_context",
+                    return_value=SimpleNamespace(forward_batch=batch),
+                ):
+                    qwen4_exp._breakable_qsa_indexer.run_eager(
+                        layer, torch.empty(48, 4), torch.arange(48), bridge
+                    )
+                self.assertEqual(torch.count_nonzero(bridge).item(), 0)
+        layer._compute_qsa_topk_indices_eager.assert_not_called()
 
     def test_cp_pp_replay_clears_previous_larger_shard(self):
         # A graph reads its whole CP-local bucket, even when the next PP
