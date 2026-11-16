@@ -6211,7 +6211,12 @@ class DeepseekV4ForCausalLM(
                     )
                     if _is_sail and self.quant_config is not None:
                         quant = self.quant_config
-                        if quant.get_name() in ("mxfp4", "w8a8_int8", "w8a8_fp8") or (
+                        if quant.get_name() in (
+                            "mxfp4",
+                            "w8a8_int8",
+                            "w8a8_fp8",
+                            "w4a8_int8",
+                        ) or (
                             quant.get_name() == "fp8"
                             and (
                                 quant.weight_block_size is None
