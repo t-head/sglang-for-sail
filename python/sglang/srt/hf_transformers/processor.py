@@ -54,6 +54,7 @@ from .tokenizer import (
     _fix_v5_add_bos_eos_token,
     _fix_v5_tokenizer_components,
     _install_tokenizer_warnings_filter,
+    _is_step5_checkpoint,
     _shim_fastokens_backend,
     get_tokenizer,
 )
@@ -534,8 +535,10 @@ def _get_processor(
     # AutoProcessor may internally create a TokenizersBackend tokenizer
     # (same issue as get_tokenizer). Replace it with a properly loaded one.
     tokenizer_cls_name = type(tokenizer).__name__
-    if tokenizer_cls_name == _TOKENIZERS_BACKEND or (
-        tokenizer_mode == "mistral" and not is_mistral_common_tokenizer(tokenizer)
+    if (
+        tokenizer_cls_name == _TOKENIZERS_BACKEND
+        or _is_step5_checkpoint(tokenizer_name, revision)
+        or (tokenizer_mode == "mistral" and not is_mistral_common_tokenizer(tokenizer))
     ):
         logger.warning(
             "Processor tokenizer for %s is %s, reloading via get_tokenizer",
