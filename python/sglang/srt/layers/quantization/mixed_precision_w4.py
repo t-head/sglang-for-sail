@@ -36,7 +36,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 class MixedPrecisionW4Config(QuantizationConfig):

@@ -71,11 +71,11 @@ def _compile_nodes(nodes, base_globals):
     return ns
 
 
-# WeightsMapper + WeightsMapping (python/sglang/srt/models/utils.py).
+# WeightsMapper + WeightsMapping (python/sglang/srt/model_loader/auto_loader.py).
 _utils_ns = _compile_nodes(
     [
         n
-        for n in _top_level(_SGLANG_SRC / "srt/models/utils.py")
+        for n in _top_level(_SGLANG_SRC / "srt/model_loader/auto_loader.py")
         if (isinstance(n, ast.ClassDef) and n.name == "WeightsMapper")
         or (
             isinstance(n, ast.Assign)
@@ -131,7 +131,16 @@ _sil_ns = _compile_nodes(
             "_is_equal_or_regex_match",
         }
     ],
-    {"re": re, "MappingProxyType": MappingProxyType},
+    {
+        "re": re,
+        "MappingProxyType": MappingProxyType,
+        "_FALLBACK_FUSED_SHARDS": next(
+            ast.literal_eval(node.value)
+            for node in _top_level(_SGLANG_SRC / "srt/layers/quantization/utils.py")
+            if isinstance(node, ast.AnnAssign)
+            and getattr(node.target, "id", None) == "_FALLBACK_FUSED_SHARDS"
+        ),
+    },
 )
 SHOULD_IGNORE_LAYER = _sil_ns["should_ignore_layer"]
 
