@@ -53,10 +53,12 @@ def _png_bytes(mode: str = "RGB", size=(8, 8)) -> bytes:
     return buf.getvalue()
 
 
-def _jpeg_bytes(size=(8, 8)) -> bytes:
+def _jpeg_bytes(mode: str = "RGB", size=(8, 8)) -> bytes:
     arr = (np.random.RandomState(0).rand(size[1], size[0], 3) * 255).astype("uint8")
     buf = io.BytesIO()
-    Image.fromarray(arr, "RGB").save(buf, format="JPEG", quality=90, subsampling=2)
+    Image.fromarray(arr, "RGB").convert(mode).save(
+        buf, format="JPEG", quality=90, subsampling=2
+    )
     return buf.getvalue()
 
 
@@ -160,10 +162,7 @@ class TestLoadSingleItemImageDecode(CustomTestCase):
 
         outputs = []
         for mode in ("L", "RGB"):
-            image = Image.open(io.BytesIO(_jpeg_bytes())).convert(mode)
-            buf = io.BytesIO()
-            image.save(buf, format="JPEG")
-            data = buf.getvalue()
+            data = _jpeg_bytes(mode)
             expected = decode_jpeg(
                 torch.frombuffer(bytearray(data), dtype=torch.uint8),
                 mode=ImageReadMode.RGB,
