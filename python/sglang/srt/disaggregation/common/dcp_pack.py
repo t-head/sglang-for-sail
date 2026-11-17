@@ -119,6 +119,7 @@ def init_dcp_pack_buffers(
     *,
     device_type: str,
     include_draft: bool = False,
+    deregister_fn=None,
 ) -> List[StagingBuffer]:
     from sglang.srt.disaggregation.common.staging_handler import (
         _bare_device_type,
@@ -164,7 +165,12 @@ def init_dcp_pack_buffers(
         StagingBuffer, size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool
     )
     return allocate_registered_pack_buffers(
-        register_fn, make_buffer, count, size_bytes, max_tokens
+        register_fn,
+        make_buffer,
+        count,
+        size_bytes,
+        max_tokens,
+        deregister_fn=deregister_fn,
     )
 
 
@@ -174,12 +180,26 @@ def allocate_registered_pack_buffers(
     count: int,
     size_bytes: int,
     max_tokens: int,
+    *,
+    deregister_fn=None,
 ) -> List[StagingBuffer]:
     buffers = []
-    for _ in range(count):
-        buf = make_buffer()
-        register_fn(buf.get_ptr(), buf.get_size())
-        buffers.append(buf)
+    try:
+        for _ in range(count):
+            buf = make_buffer()
+            register_fn(buf.get_ptr(), buf.get_size())
+            buffers.append(buf)
+    except Exception:
+        if deregister_fn is not None:
+            for registered_buf in reversed(buffers):
+                try:
+                    deregister_fn(registered_buf.get_ptr())
+                except Exception:
+                    logger.warning(
+                        "Failed to deregister DCP pack buffer during rollback",
+                        exc_info=True,
+                    )
+        raise
     logger.info(
         "PD DCP pack buffers allocated: %d x %.1f MB (max_tokens=%d)",
         count,
