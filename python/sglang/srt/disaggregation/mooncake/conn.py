@@ -426,6 +426,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
+        if self.engine is None:
+            raise RuntimeError("Mooncake transfer engine is not initialized")
 
     def _kv_args_registrations(self) -> List[Registration]:
         """KV, aux and state buffers; the transport dedups regions the unified
