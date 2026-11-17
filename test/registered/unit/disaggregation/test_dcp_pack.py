@@ -164,6 +164,30 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         self.assertNotIn("indices_event", sender.send.call_args.kwargs)
 
 
+class TestDcpPackRegistration(CustomTestCase):
+    def test_registration_failure_rolls_back_registered_buffers(self):
+        from sglang.srt.disaggregation.common.dcp_pack import (
+            allocate_registered_pack_buffers,
+        )
+
+        buffers = [Mock(), Mock()]
+        for index, buf in enumerate(buffers):
+            buf.get_ptr.return_value = 0x1000 + index * 0x100
+            buf.get_size.return_value = 64
+        register_fn = Mock(side_effect=[None, RuntimeError("registration failed")])
+        deregister_fn = Mock()
+        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+            allocate_registered_pack_buffers(
+                register_fn,
+                Mock(side_effect=buffers),
+                2,
+                64,
+                64,
+                deregister_fn=deregister_fn,
+            )
+        deregister_fn.assert_called_once_with(0x1000)
+
+
 class TestTryDcpPack(CustomTestCase):
     def test_try_pack_uses_requested_region_and_dense_indices(self):
         """A gather must fit its rank region even when the total buffer has space."""

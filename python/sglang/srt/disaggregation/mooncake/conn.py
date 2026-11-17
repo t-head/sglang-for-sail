@@ -571,6 +571,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.transport.register(key, ptr, size, self.kv_args.gpu_id)
         self._staging_keys[ptr] = key
 
+    def _deregister_staging_memory(self, ptr: int) -> None:
+        key = self._staging_keys[ptr]
+        self.transport.deregister([key])
+        del self._staging_keys[ptr]
+
     def _init_staging_buffers(self, count: int):
         from sglang.srt.disaggregation.common.staging_handler import (
             init_staging_buffers,
@@ -979,7 +984,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return None
 
     def _publish_peer_registration(
-        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+        self,
+        mooncake_session_id: str,
+        decode_kv_args: KVArgsRegisterInfo,
+        *,
+        pack_failure: Optional[str] = None,
     ) -> Optional[str]:
         """Record this peer's state-layout verdict, then publish its metadata.
 
@@ -989,7 +998,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = kv_layout_mismatch or state_mismatch
+        mismatch = pack_failure or kv_layout_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -3894,6 +3903,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id
+        layout_mismatch = self._register_prefill_peer(
+            mooncake_session_id, decode_kv_args
+        )
+        if layout_mismatch is not None:
+            logger.error(
+                "Rejecting transfers to decode session %s: %s",
+                mooncake_session_id,
+                layout_mismatch,
+            )
+        else:
+            logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
+
+    def _register_prefill_peer(
+        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+    ) -> Optional[str]:
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size,
             decode_kv_args.dst_dcp_rank,
@@ -3923,20 +3947,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 decode_kv_args.dst_dcp_size,
                 draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
             )
-            self._init_dcp_pack_buffers_once(
-                decode_kv_args.dst_dcp_size, include_draft=True
-            )
-        layout_mismatch = self._publish_peer_registration(
-            mooncake_session_id, decode_kv_args
-        )
-        if layout_mismatch is not None:
-            logger.error(
-                "Rejecting transfers to decode session %s: %s",
-                mooncake_session_id,
-                layout_mismatch,
-            )
-        else:
-            logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
+            try:
+                self._init_dcp_pack_buffers_once(
+                    decode_kv_args.dst_dcp_size, include_draft=True
+                )
+            except Exception as exc:
+                return self._publish_peer_registration(
+                    mooncake_session_id,
+                    decode_kv_args,
+                    pack_failure=f"DCP pack buffer initialization failed: {exc}",
+                )
+        return self._publish_peer_registration(mooncake_session_id, decode_kv_args)
 
     def _on_transfer(self, info: TransferInfo) -> None:
         room = info.room
