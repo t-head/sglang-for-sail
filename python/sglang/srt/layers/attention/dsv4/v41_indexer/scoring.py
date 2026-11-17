@@ -186,10 +186,6 @@ def index_q_and_weights(
     ue8m0 scales, and fp32 head weights ``[rows, heads]``. ``head_weights_raw`` is
     ``indexer.head_weights_raw(x)`` when the caller already projected it."""
     rows, heads = x.shape[0], indexer.n_local_heads
-    if is_sail():
-        q = indexer.queries(q_lora, freqs_cis[positions])
-        q_fp4, q_sf = quantize_index_q(q)
-        return q_fp4, q_sf, indexer.head_weights(x).float()
     q, _ = indexer.wq_b(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
