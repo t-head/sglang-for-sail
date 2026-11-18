@@ -587,10 +587,20 @@ class MiniMaxM3MoE(nn.Module):
         )
 
         if not is_mega_moe_experts_ready(self.experts):
-            raise RuntimeError(
-                "M3.1 NVFP4 MegaMoE weights are not ready on this device"
-            )
+            raise RuntimeError("M3.1 MegaMoE weights are not ready on this device")
         num_tokens = hidden_states.shape[0]
+        valid_rows = None
+        if (
+            getattr(self.experts, "_mega_moe_mma_type", None) == "fp8xfp8_channelwise"
+            and forward_batch.num_token_non_padded is not None
+        ):
+            # Graph replay keeps the bucket size but changes the live prefix.
+            # Clear padded NaNs before per-token quantization and shared MLPs.
+            valid_rows = (
+                torch.arange(num_tokens, device=hidden_states.device)
+                < forward_batch.num_token_non_padded
+            )
+            hidden_states = hidden_states.masked_fill(~valid_rows[:, None], 0)
         # Overlap with the router and MegaMoE in capture. Breakable capture
         # joins forked streams before each segment ends.
         capture_overlap = (
@@ -636,6 +646,9 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
+            if valid_rows is not None:
+                topk_ids = topk_ids.masked_fill(~valid_rows[:, None], -1)
+                topk_weights = topk_weights.masked_fill(~valid_rows[:, None], 0)
         if trtllm_decode:
             if not num_tokens:
                 return hidden_states, None
@@ -649,6 +662,7 @@ class MiniMaxM3MoE(nn.Module):
         combine_epilogue = y_sf = None
         if (
             not capture_overlap
+            and valid_rows is None
             and num_tokens > 0
             and residual is not None
             and next_norm is not None
@@ -678,12 +692,20 @@ class MiniMaxM3MoE(nn.Module):
             combine_epilogue=combine_epilogue,
             buf=staged_buf,
             inputs_staged=staged_buf is not None,
+            activation_alpha=(
+                self.config.swiglu_alpha
+                if self.experts._minimax_activation == "swigluoai"
+                else None
+            ),
         )
         if combine_epilogue is not None:
             if y_sf is not None:
                 output = deepgemm_mxfp8_linear_input(output, y_sf)
             return output, residual
-        return self._add_shared(output, shared, fork_shared), None
+        output = self._add_shared(output, shared, fork_shared)
+        if valid_rows is not None:
+            output.masked_fill_(~valid_rows[:, None], 0)
+        return output, None
 
     def _build_combine_epilogue(
         self,
