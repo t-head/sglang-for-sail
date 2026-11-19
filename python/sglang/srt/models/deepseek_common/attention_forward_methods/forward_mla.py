@@ -186,6 +186,24 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
     return output, topk_indices if module.next_skip_topk else None
 
 
+def _resolve_flashmla_kv_q_fn(forward_batch: ForwardBatch):
+    """Return the underlying DSAAttnBackend._flashmla_kv_q helper when an
+    in-place padded Q buffer is active (non-TBO flashmla_kv capture), else None."""
+    if get_exec().kernel.dsa_decode_backend != "flashmla_kv":
+        return None
+    backend = get_attn_backend()
+    if hasattr(backend, "full_attn_backend"):
+        backend = backend.full_attn_backend
+    if hasattr(backend, "_select_backend"):
+        backend = backend._select_backend(forward_batch.forward_mode)
+    if (
+        not getattr(backend, "_flashmla_kv_pad_q_in_place", False)
+        or getattr(backend, "_flashmla_kv_q_pad_graph", None) is None
+    ):
+        return None
+    return getattr(backend, "_flashmla_kv_q", None)
+
+
 class DeepseekMLAForwardMixin:
     # Set by subclasses whose prepare_mla_qkv needs the absorbed query
     # materialized: disables deferred BMM fusion and born-FP8 query packing.
@@ -345,11 +363,22 @@ class DeepseekMLAForwardMixin:
         *,
         w_kc: torch.Tensor,
         save_kv_early: bool,
+        pad_replicated_q: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """(q_nope, q_pe, k_pe, q_nope_out) by the default bf16 absorb, run ahead of
         the attention call; save_kv_early also stores this layer's KV now."""
         q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-        if uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
+        flashmla_kv_q = (
+            _resolve_flashmla_kv_q_fn(forward_batch) if pad_replicated_q else None
+        )
+        if flashmla_kv_q is not None:
+            # Stage the padded query on the alternate stream before the join.
+            q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
+            q_all = flashmla_kv_q(q_nope_out, q_pe)
+            num_heads = q_nope_out.shape[1]
+            q_nope_out = q_all[:, :num_heads, : self.kv_lora_rank]
+            q_pe = q_all[:, :num_heads, self.kv_lora_rank :]
+        elif uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
             # The raw-FP8 DSA route concats and casts q itself;
             # a bf16 [nope | rope] buffer adds a q_pe copy.
             q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
@@ -669,6 +698,9 @@ class DeepseekMLAForwardMixin:
                                     self.w_kc_qrep if q_replicate_active else self.w_kc
                                 ),
                                 save_kv_early=self.rotary_emb is None,
+                                pad_replicated_q=_is_sail
+                                and q_replicate_active
+                                and self.rotary_emb is None,
                             )
                 else:
                     # Issued after the indexer so the join stays on the main lane at graph replay.
@@ -1144,6 +1176,11 @@ class DeepseekMLAForwardMixin:
                             # the push-combine reduce wins at any batch size
                             or dcp_push_combine_fits(
                                 attn_output.shape[0] * self.num_local_heads
+                            )
+                            or (
+                                _is_sail
+                                and dcp_comm_backend == "a2a"
+                                and attn_output.dtype == torch.bfloat16
                             )
                         )
                         and self.w_vc is not None
