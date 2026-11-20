@@ -74,6 +74,7 @@ from sglang.srt.configs.model_execution import (
     ModelRole,
     model_role_scope,
     resolve_model_execution_configs,
+    roles_with_models,
 )
 from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import (
@@ -356,9 +357,19 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
             device=get_device().device,
             dist_port=port_args.nccl_port,
         )
-        bootstrap.init_layer_runtime(
-            model_config=ModelConfig.from_server_args(server_args)
-        )
+        model_config = ModelConfig.from_server_args(server_args)
+        bootstrap.init_layer_runtime(model_config=model_config)
+        model_configs = {ModelRole.TARGET: model_config}
+        if ModelRole.DRAFT in roles_with_models(spec_algorithm):
+            spec = get_spec()
+            model_configs[ModelRole.DRAFT] = ModelConfig.from_server_args(
+                server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+            )
+        install_model_execution_configs(resolve_model_execution_configs(model_configs))
+        _SERVED_MODEL_SCOPE.enter_context(model_role_scope(ModelRole.TARGET))
         model_runner = _SpecBenchRunner(server_args, port_args, gpu_id)
         rank_print(
             f"max_total_num_tokens={model_runner._model_runner.max_total_num_tokens}"
@@ -868,6 +879,10 @@ def _load_rank_model(server_args, port_args, gpu_id, tp_rank, set_cpu_affinity):
     """This rank's model runner, tokenizer and printer, its process set up."""
     # `main` runs a test inline for tp_size == 1 and spawns it per rank otherwise;
     # a spawned child arrives with nothing published.
+    # Install hooks before attention backends bind their imports in either benchmark.
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
     publish(
         server_args,
         role="scheduler",
@@ -1222,6 +1237,12 @@ def latency_test(
 
 
 def main(server_args, bench_args):
+    # Ensure plugins are loaded in this process (and in spawned tp workers)
+    # before the model runner's init_attention_backends() consumes the hooks.
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
+
     # The decode phase has to capture the batch sizes this run benchmarks, and
     # the per-phase convenience knob loses to an explicit --cuda-graph-config
     # JSON (resolution applies that last), so the size is merged into that JSON.
@@ -1284,6 +1305,12 @@ def main(server_args, bench_args):
 
 
 def cli_main():
+    # Ensure plugins are loaded before ServerArgs construction, so hooks on
+    # ServerArgs.__post_init__ fire correctly (mirrors the engine/serve entry).
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
+
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     ModelBatchArgs.add_cli_args(parser)
