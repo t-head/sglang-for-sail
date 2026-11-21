@@ -121,8 +121,8 @@ def is_layer_skipped(
         fused_mapping if proj_name in fused_mapping else _FALLBACK_FUSED_SHARDS
     )
     if proj_name in effective_fused:
-        # Some configs list the fused layer itself (Step-3.5-Flash-FP8 writes
-        # model.layers.0.self_attn.qkv_proj), which covers every shard.
+        # Some checkpoints serialize the fused tensor itself, including vision
+        # QKV. An exclusion for the whole module also excludes all its shards.
         if any(_module_path_match(ignored, prefix) for ignored in ignored_layers):
             return True
         shard_prefixes = [
