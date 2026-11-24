@@ -518,7 +518,8 @@ class ModelRunner:
         # CPU offload
         set_offloader(create_offloader())
 
-        self._weight_checker = WeightChecker(get_model=lambda: self.model)
+        self.eplb_manager = None
+        self._weight_checker = WeightChecker(get_model=self.get_model_for_weight_io)
 
         if envs.SGLANG_DETECT_SLOW_RANK.get():
             slow_rank_detector.execute()
@@ -623,6 +624,12 @@ class ModelRunner:
     def init_msprobe(self):
         self.msprobe_debugger = misc_utils.create_msprobe_debugger()
 
+    def get_model_for_weight_io(self):
+        # Weight exporters and loaders may access live storage on their own streams.
+        if self.eplb_manager is not None:
+            self.eplb_manager.wait_for_install(blocking=True)
+        return self.model
+
     def init_weight_updater(self):
         self.weight_updater = WeightUpdater(
             tp_rank=get_parallel().tp_rank,
@@ -630,7 +637,7 @@ class ModelRunner:
             gpu_id=self.gpu_id,
             model_config=self.model_config,
             custom_weight_loaders=get_model().custom_weight_loader,
-            get_model=lambda: self.model,
+            get_model=self.get_model_for_weight_io,
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
@@ -655,12 +662,12 @@ class ModelRunner:
             tp_size=get_parallel().tp_size,
             gpu_id=self.gpu_id,
             get_model_path=lambda: self.model_config.model_path,
-            get_model=lambda: self.model,
+            get_model=self.get_model_for_weight_io,
         )
 
     def init_remote_instance_weight_transporter(self):
         self.remote_instance_weight_transporter = RemoteInstanceWeightTransporter(
-            get_model=lambda: self.model,
+            get_model=self.get_model_for_weight_io,
             gpu_id=self.gpu_id,
         )
 
@@ -800,6 +807,8 @@ class ModelRunner:
             draft_model_idx=self.draft_model_idx,
         )
         self.maybe_apply_post_load_model_transforms()
+        if self.eplb_manager is not None:
+            self.eplb_manager.on_model_loaded(self.model)
         self.maybe_init_lora_manager()
         self.beam_trie_compact_enabled = configure_model_trie_output_heads(
             self.model,
@@ -873,6 +882,11 @@ class ModelRunner:
             if get_exec().moe.enable_eplb and (not self.is_draft_worker)
             else None
         )
+
+    def close_eplb(self):
+        if self.eplb_manager is not None:
+            self.eplb_manager.close()
+            self.eplb_manager = None
 
     def maybe_init_eplb_async_host_mirror(self):
         self.eplb_async_host_mirror_manager = create_eplb_async_host_mirror(
@@ -2147,8 +2161,9 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
-    # Transfer iteration info to eplb_async_runtime
     def on_forward_pass_start(self):
+        if self.eplb_manager is not None:
+            self.eplb_manager.wait_for_install()
         if self.expert_location_updater is not None:
             self.expert_location_updater.on_forward_pass_start()
 
