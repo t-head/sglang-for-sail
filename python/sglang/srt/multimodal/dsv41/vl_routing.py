@@ -9,6 +9,7 @@ from sglang.srt.layers.moe.topk import (
     StandardTopKOutputPacked,
     _mask_topk_ids_padded_region,
     _post_process_topk_ids,
+    _static_map_for_fused_gate,
     _zero_topk_weights_padded_region,
     apply_routing_simulation,
     routing_simulation_enabled,
@@ -61,6 +62,9 @@ def vision_topk(
                 (logits.shape[0], config.top_k), dtype=torch.int32, device=logits.device
             )
 
+        static_expert_map = _static_map_for_fused_gate(
+            config, expert_location_dispatch_info, routing_simulation_enabled()
+        )
         weights, indices = moe_fused_gate(
             logits,
             correction_bias,
@@ -77,6 +81,7 @@ def vision_topk(
             num_token_non_padded=num_token_non_padded,
             packed_out=packed_topk,
             sqrtsoftplus_log1p=True,
+            static_expert_map=static_expert_map,
         )
         weights, indices = _finish_vision_topk(
             moe,
@@ -84,7 +89,7 @@ def vision_topk(
             weights,
             indices,
             num_token_non_padded,
-            expert_location_dispatch_info,
+            None if static_expert_map is not None else expert_location_dispatch_info,
             padded_rows_masked=True,
         )
         if packed_topk is not None:
