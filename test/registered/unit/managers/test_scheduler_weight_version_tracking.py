@@ -271,6 +271,7 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
 
 def _runner(result=(True, "ok")):
     runner = Mock()
+    runner.eplb_manager.suspend_for_weight_update.return_value = False
     runner.weight_updater.get_model.return_value = torch.nn.Module()
     for method in (
         "update_weights_from_disk",
@@ -343,6 +344,161 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             # update_weights_from_* require an open session
             manager._session = _WeightUpdateSession(selector="all")
         return manager
+
+
+class TestEPLBWeightUpdateOrdering(_WeightUpdaterManagerTestBase):
+    def test_failed_drain_prevents_checkpoint_write(self):
+        target = _runner()
+        manager = self._manager(target, session=False)
+        target.eplb_manager.drain_for_weight_update.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            manager.update_weights_from_disk(_request())
+        target.weight_updater.update_weights_from_disk.assert_not_called()
+
+    def test_draft_only_update_leaves_target_migration_alone(self):
+        target, draft = _runner(), _runner()
+        manager = self._manager(target, draft, session=False)
+        self.assertTrue(
+            manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="draft")
+            ).success
+        )
+        target.eplb_manager.drain_for_weight_update.assert_not_called()
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+
+    def test_disk_and_ipc_updates_drain_before_writing(self):
+        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
+            with self.subTest(method=method):
+                target = _runner()
+                manager = self._manager(target, session=False)
+                self.assertTrue(getattr(manager, method)(_request()).success)
+                self.assertEqual(
+                    [name for name, _, _ in target.mock_calls],
+                    [
+                        "eplb_manager.drain_for_weight_update",
+                        f"weight_updater.{method}",
+                    ],
+                )
+
+    def test_tensor_and_distributed_writes_stay_inside_one_drain(self):
+        target = _runner()
+        manager = self._manager(target, session=False)
+        self.assertTrue(
+            manager.begin_weight_update(BeginWeightUpdateReqInput()).success
+        )
+        self.assertTrue(manager.update_weights_from_tensor(_request()).success)
+        self.assertTrue(manager.update_weights_from_distributed(_request()).success)
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertEqual(
+            [name for name, _, _ in target.mock_calls],
+            [
+                "weight_updater.get_model",
+                "eplb_manager.suspend_for_weight_update",
+                "weight_updater.begin_weight_update",
+                "weight_updater.update_weights_from_tensor",
+                "weight_updater.receive_weights_from_distributed",
+                "weight_updater.load_weights_from_distributed",
+                "weight_updater.end_weight_update",
+                "eplb_manager.resume_after_weight_update",
+            ],
+        )
+
+    @patch("torch.distributed.all_reduce")
+    def test_failed_begin_releases_suspension_and_allows_retry(self, vote):
+        target = _runner()
+        target.eplb_manager.suspend_for_weight_update.return_value = True
+        manager = self._manager(target, session=False)
+        target.weight_updater.begin_weight_update.side_effect = RuntimeError(
+            "restore failed"
+        )
+        with self.assertRaisesRegex(RuntimeError, "restore failed"):
+            manager.begin_weight_update(BeginWeightUpdateReqInput())
+        self.assertIsNone(manager._session)
+        target.eplb_manager.resume_after_weight_update.assert_called_once_with()
+        self.assertEqual(vote.call_args.args[0].item(), 0)
+        target.weight_updater.begin_weight_update.side_effect = None
+        vote.side_effect = lambda ready, **kwargs: ready.zero_()
+        with self.assertRaisesRegex(RuntimeError, "peer failed"):
+            manager.begin_weight_update(BeginWeightUpdateReqInput())
+        self.assertIsNone(manager._session)
+        self.assertEqual(target.eplb_manager.resume_after_weight_update.call_count, 2)
+        vote.side_effect = None
+        self.assertTrue(
+            manager.begin_weight_update(BeginWeightUpdateReqInput()).success
+        )
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+
+    def test_session_blocks_rebalance_until_all_ranks_finalize(self):
+        from sglang.srt.eplb.eplb_manager import EPLBManager
+
+        target = _runner()
+        manager = self._manager(target, session=False)
+        eplb = target.eplb_manager = EPLBManager.__new__(EPLBManager)
+        eplb._async_migrator = Mock()
+        eplb._async_job = object()
+        eplb._rebalance_num_iterations = 1
+        eplb._rebalance_disabled_reason = None
+        eplb._rebalance_async = Mock(return_value=())
+        with (
+            get_parallel().override(moe_ep_group=SimpleNamespace(cpu_group=None)),
+            patch("torch.distributed.all_reduce"),
+        ):
+            self.assertTrue(
+                manager.begin_weight_update(BeginWeightUpdateReqInput()).success
+            )
+        eplb._async_migrator.cancel.assert_called_once()
+        self.assertIsNone(eplb._async_job)
+
+        def run_forwards(**kwargs):
+            for _ in range(4):
+                eplb.issue_next_layer()
+                next(eplb._main_generator)
+            eplb._async_migrator.issue_layer.assert_not_called()
+            eplb._rebalance_async.assert_not_called()
+
+        run_forwards()
+        self.assertTrue(manager.update_weights_from_tensor(_request()).success)
+        run_forwards()
+        target.weight_updater.end_weight_update.side_effect = RuntimeError(
+            "finalize failed"
+        )
+        with self.assertRaisesRegex(RuntimeError, "finalize failed"):
+            manager.end_weight_update(EndWeightUpdateReqInput())
+        run_forwards()
+        target.weight_updater.end_weight_update.side_effect = None
+        with patch("torch.distributed.barrier", side_effect=run_forwards):
+            self.assertTrue(
+                manager.end_weight_update(EndWeightUpdateReqInput()).success
+            )
+        with patch(
+            "sglang.srt.eplb.eplb_manager.ElasticEPStateManager.instance",
+            return_value=None,
+        ):
+            next(eplb._main_generator)
+        eplb._rebalance_async.assert_called_once()
+
+    def test_draft_session_rejects_target_buckets_before_transport(self):
+        target, draft = _runner(), _runner()
+        manager = self._manager(target, draft, session=False)
+        self.assertTrue(
+            manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="draft")
+            ).success
+        )
+        for method in (
+            "update_weights_from_distributed",
+            "update_weights_from_tensor",
+            "plugin_weight_update",
+        ):
+            with self.subTest(method=method):
+                result = getattr(manager, method)(_request(selector="target"))
+                self.assertFalse(result.success)
+                self.assertIn("draft-only", result.message)
+        target.weight_updater.receive_weights_from_distributed.assert_not_called()
+        target.weight_updater.update_weights_from_tensor.assert_not_called()
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        target.eplb_manager.suspend_for_weight_update.assert_not_called()
+        target.eplb_manager.resume_after_weight_update.assert_not_called()
 
 
 class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
@@ -807,6 +963,45 @@ class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):
 
 
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
+    def test_weight_offload_drains_once_before_pause(self):
+        target = Mock()
+        target.model = torch.nn.Module()
+        manager = self._manager(target, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = target.adapter
+        release = ReleaseMemoryOccupationReqInput(tags=["weights"])
+        resume = ResumeMemoryOccupationReqInput(tags=["weights"])
+        with (
+            patch("torch.distributed.all_reduce"),
+            patch("torch.get_device_module"),
+            patch.object(
+                SchedulerWeightUpdaterManager, "_assert_weight_cache_inactive"
+            ),
+        ):
+            target.eplb_manager.drain_for_weight_update.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                manager.release_memory_occupation(release)
+            target.adapter.pause.assert_not_called()
+            target.reset_mock()
+            target.eplb_manager.drain_for_weight_update.side_effect = None
+            manager.release_memory_occupation(release)
+            manager.release_memory_occupation(release)
+            target.adapter.resume.side_effect = [RuntimeError, None]
+            with self.assertRaises(RuntimeError):
+                manager.resume_memory_occupation(resume)
+            manager.resume_memory_occupation(resume)
+            manager.resume_memory_occupation(resume)
+        self.assertEqual(
+            [c[0] for c in target.mock_calls],
+            [
+                "eplb_manager.drain_for_weight_update",
+                "adapter.pause",
+                "adapter.resume",
+                "adapter.resume",
+            ],
+        )
+        target.eplb_manager.drain_for_weight_update.assert_called_once_with()
+
     def test_a_failed_release_retries_only_unreleased_tags(self):
         """A tag released before a later tag failed is not released again on retry."""
         manager = self._manager(Mock(), session=False)
