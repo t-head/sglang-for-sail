@@ -2116,6 +2116,8 @@ class Scheduler(
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
+        # The runner owns the manager even if a runtime override changed EPLB.
+        self.tp_worker.model_runner.close_eplb()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:

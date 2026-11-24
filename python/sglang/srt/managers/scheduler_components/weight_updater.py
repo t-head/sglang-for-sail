@@ -151,6 +151,11 @@ class SchedulerWeightUpdaterManager:
                     time.perf_counter() - t0, source
                 )
 
+    def _drain_eplb(self):
+        manager = getattr(self.tp_worker.model_runner, "eplb_manager", None)
+        if manager is not None:
+            manager.drain_for_weight_update()
+
     def flush_cache_after_weight_update(
         self, recv_req, success: bool, message: str
     ) -> Tuple[bool, str]:
@@ -173,6 +178,7 @@ class SchedulerWeightUpdaterManager:
         """In-place update of the weights from disk."""
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
+            self._drain_eplb()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -312,6 +318,7 @@ class SchedulerWeightUpdaterManager:
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
+            self._drain_eplb()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -376,6 +383,8 @@ class SchedulerWeightUpdaterManager:
             if error is not None:
                 return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
+        if any(role == "target" for role, _ in runners):
+            self._drain_eplb()
         for _, runner in runners:
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
@@ -520,6 +529,7 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("release_memory_occupation")
+            self._drain_eplb()
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )
