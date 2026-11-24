@@ -1276,6 +1276,7 @@ impl MmVideoSpec {
     }
 }
 
+// Keep the target image pipeline and use the Step3VL processor for its geometry.
 #[derive(Clone, Debug)]
 pub enum MmPipelineSpec {
     Image(sglang_processor::dynamo_multimodal::registry::ProcessorSpec),

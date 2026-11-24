@@ -636,7 +636,7 @@ class TestSWARetainWindow(CustomTestCase):
         pre_len = 20
         # The shared window retires from the last committed token index.
         checkpoint_frontier = pre_len - 1
-        # draft 仍读取 [pre_len - _DRAFT_REACH, pre_len)，不能只检查游标。
+        # The draft reads the full history window [pre_len - _DRAFT_REACH, pre_len).
         for draft_swa_window, frontier in (
             (_DRAFT_REACH, checkpoint_frontier - _DRAFT_REACH),
             (0, checkpoint_frontier - _WINDOW),
