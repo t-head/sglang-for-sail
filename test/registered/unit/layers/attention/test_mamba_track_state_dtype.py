@@ -286,6 +286,11 @@ class TestTrackConvStateDtype(CustomTestCase):
                     )
                     # Exercise the GPU gather policy with CPU tensors and fake kernels.
                     with (
+                        patch.object(
+                            gdn_backend,
+                            "is_batch_invariant_mode_enabled",
+                            return_value=snapshot,
+                        ),
                         patch.object(gdn_backend, "is_cpu", return_value=False),
                         patch.object(gdn_backend, "is_cuda", return_value=False),
                         patch.object(gdn_backend, "is_hip", return_value=False),
