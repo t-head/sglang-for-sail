@@ -1,4 +1,5 @@
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -125,6 +126,7 @@ class TestTrackConvStateDtype(CustomTestCase):
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[2, 2],
             extend_prefix_lens=torch.tensor([0, 64]),
         )
         torch.manual_seed(0)
@@ -168,6 +170,142 @@ class TestTrackConvStateDtype(CustomTestCase):
         untouched = torch.ones(8, dtype=torch.bool)
         untouched[[4, 5]] = False
         self.assertTrue(torch.all(conv_states[untouched] == 0))
+
+    def test_gdn_prefill_hooks_and_checkpoint_routing(self):
+        layer = SimpleNamespace(
+            layer_id=3,
+            q_dim=2,
+            k_dim=2,
+            v_dim=2,
+            num_q_heads=1,
+            num_k_heads=1,
+            num_v_heads=1,
+            head_q_dim=2,
+            head_k_dim=2,
+            head_v_dim=2,
+            A_log=torch.zeros(1),
+            dt_bias=torch.zeros(1),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[2, 2],
+            extend_prefix_lens=torch.tensor([0, 64]),
+        )
+        qkv = torch.arange(24, dtype=torch.float32).view(4, 6)
+        indices = torch.tensor([6, 2])
+        metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 2, 4]),
+            mamba_cache_indices=indices,
+            has_mamba_track_mask=True,
+            conv_states_mask_indices=torch.tensor([4, 5]),
+            track_conv_indices=torch.tensor([[0, 1], [2, 3]]),
+            track_ssm_h_src=torch.tensor([0]),
+            track_ssm_h_dst=torch.tensor([4]),
+            track_ssm_h_batch_src=torch.tensor([1]),
+            track_chunk_idx=torch.tensor([-1, 0]),
+            track_ssm_final_src=torch.tensor([6]),
+            track_ssm_final_dst=torch.tensor([5]),
+        )
+
+        class Backend(GDNAttnBackend):
+            def __init__(self):
+                self.forward_metadata = metadata
+
+        class Dispatcher(GDNKernelDispatcher):
+            def __init__(self):
+                self.extend_kernel = None
+
+        for snapshot, with_intermediate in product((False, True), repeat=2):
+            for contiguous in (True, False):
+                with self.subTest(
+                    snapshot=snapshot,
+                    contiguous=contiguous,
+                    with_intermediate=with_intermediate,
+                ):
+                    metadata.track_ssm_h_src = (
+                        torch.tensor([0]) if with_intermediate else None
+                    )
+                    backend = Backend()
+                    backend.forward_metadata = metadata
+                    backend.mis_metadata = None
+                    backend.requires_contiguous_prefill_state = contiguous
+                    conv_states = torch.zeros(16, 6, 2)[::2]
+                    ssm_states = torch.zeros(16, 1, 2, 2)[::2]
+                    cache = SimpleNamespace(conv=[conv_states], temporal=ssm_states)
+                    backend.state_layer_cache = lambda _: cache
+                    # Staged copies keep the padding sink at row 0, so the
+                    # requests sit at rows 1..n.
+                    expected_indices = torch.arange(1, 3) if contiguous else indices
+
+                    def convolve(_layer, _batch, x, states, slots):
+                        torch.testing.assert_close(slots, expected_indices)
+                        self.assertEqual(states.is_contiguous(), contiguous)
+                        states[slots] = 7
+                        return x + 10
+
+                    def extend(q, k, v, g, beta, **kwargs):
+                        self.assertEqual(kwargs["layer_id"], layer.layer_id)
+                        self.assertIs(kwargs["A_log"], layer.A_log)
+                        self.assertIs(kwargs["dt_bias"], layer.dt_bias)
+                        self.assertEqual(kwargs["needs_track_state"], with_intermediate)
+                        self.assertEqual(kwargs["seq_lens_cpu"], [2, 2])
+                        self.assertIs(
+                            kwargs["extend_prefix_lens"], batch.extend_prefix_lens
+                        )
+                        self.assertNotIn("has_initial_state", kwargs)
+                        torch.testing.assert_close(
+                            kwargs["cache_indices"], expected_indices
+                        )
+                        self.assertEqual(
+                            kwargs["ssm_states"].is_contiguous(), contiguous
+                        )
+                        kwargs["ssm_states"][kwargs["cache_indices"]] = 5
+                        if snapshot and with_intermediate:
+                            self.assertIs(
+                                kwargs["track_chunk_idx"], metadata.track_chunk_idx
+                            )
+                            track = kwargs["track_state"]
+                            self.assertEqual(track.dtype, torch.float32)
+                            self.assertEqual(track.shape, (2, 1, 2, 2))
+                            track[0] = 42
+                            track[1] = DOUBLE_ROUND_PROBE
+                            h = None
+                        else:
+                            self.assertIsNone(kwargs["track_state"])
+                            self.assertIsNone(kwargs["track_chunk_idx"])
+                            h = torch.full((1, 1, 1, 2, 2), 2.0)
+                        return v, None, h
+
+                    backend._convolve_prefill = Mock(side_effect=convolve)
+                    backend._prefill_gates = Mock(return_value=(None, None))
+                    backend.kernel_dispatcher = Dispatcher()
+                    backend.kernel_dispatcher.extend_kernel = SimpleNamespace(
+                        supports_track_state_snapshot=snapshot,
+                        defers_prefill_gates=False,
+                        extend=extend,
+                    )
+                    # Exercise the GPU gather policy with CPU tensors and fake kernels.
+                    with (
+                        patch.object(gdn_backend, "is_cpu", return_value=False),
+                        patch.object(gdn_backend, "is_cuda", return_value=False),
+                        patch.object(gdn_backend, "is_hip", return_value=False),
+                        patch.object(gdn_backend, "is_xpu", return_value=False),
+                        patch.object(gdn_backend, "is_npu", return_value=False),
+                    ):
+                        output = backend.forward_extend(layer, batch, qkv, None, None)
+                    backend._prefill_gates.assert_called_once_with(layer, None, None)
+                    torch.testing.assert_close(output.flatten(0, 2), qkv[:, 4:] + 10)
+                    torch.testing.assert_close(
+                        conv_states[[4, 5]], qkv.view(2, 2, 6).transpose(1, 2)
+                    )
+                    self.assertTrue(torch.all(conv_states[indices] == 7))
+                    self.assertTrue(torch.all(ssm_states[[6, 2, 5]] == 5))
+                    expected = (
+                        (DOUBLE_ROUND_PROBE if snapshot else 2.0)
+                        if with_intermediate
+                        else 0.0
+                    )
+                    self.assertTrue(torch.all(ssm_states[4] == expected))
 
     def test_mamba2_prefill_tracks_cast_activations(self):
         # intermediate 4 = 2 heads x head_dim 2; conv_dim = 4 + 2 x (1 group x state 2).
@@ -334,6 +472,23 @@ class TestKdaCutedslVerifyStateDtypeGate(CustomTestCase):
         self.assertFalse(
             self._can_run(self._states(torch.float32), snapshot_dtype=torch.bfloat16)
         )
+
+
+class TestGDNFinalOnlyTracking(CustomTestCase):
+    def test_missing_intermediate_source_keeps_final_tracking(self):
+        metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 1]),
+            mamba_cache_indices=torch.tensor([1]),
+            has_mamba_track_mask=True,
+            track_ssm_h_src=None,
+            track_ssm_final_src=torch.tensor([1]),
+            track_ssm_final_dst=torch.tensor([2]),
+        )
+        states = torch.tensor([[[[0.0]]], [[[7.0]]], [[[0.0]]]])
+        MambaAttnBackendBase._track_mamba_state_extend(
+            None, None, None, states, metadata
+        )
+        torch.testing.assert_close(states[2], states[1])
 
 
 if __name__ == "__main__":

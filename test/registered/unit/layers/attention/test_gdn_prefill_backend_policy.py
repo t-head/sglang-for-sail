@@ -94,6 +94,20 @@ def configured_backends():
     )
 
 
+class TestGDNPrefillGraphExtend(CustomTestCase):
+    def test_explicit_static_gdn_graph_keeps_priority_over_pla(self):
+        from sglang.srt.environ import envs
+
+        backend = SimpleNamespace(
+            is_draft_worker=False, _prefill_graph_extend_supported=lambda: True
+        )
+        with (
+            envs.SGLANG_SAIL_PLA_CUDA.override(True),
+            envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
+        ):
+            self.assertTrue(GDNAttnBackend.supports_prefill_graph_extend(backend))
+
+
 class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
     def test_prefill_conv_table_covers_only_nonempty_chunks(self):
         backend = object.__new__(GDNAttnBackend)
