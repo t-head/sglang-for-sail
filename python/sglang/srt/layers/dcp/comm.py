@@ -40,12 +40,13 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.runtime_context import get_parallel, get_platform
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_sail
 from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_sail = is_sail()
 _is_npu = is_npu()
 
 if _is_npu:
@@ -588,7 +589,11 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
         )
         return
     # the grid cap the tuned custom all-reduce config gives this world size
-    push_blocks = get_all_reduce_config(cp_group.world_size).num_push_blocks
+    push_blocks = (
+        pc.max_active_blocks(cp_group.world_size, torch.cuda.current_device())
+        if _is_sail
+        else get_all_reduce_config(cp_group.world_size).num_push_blocks
+    )
     pc.register_comm(
         lambda: lease.get_communicator(push_blocks=push_blocks),
         world_size=lease.world_size,
