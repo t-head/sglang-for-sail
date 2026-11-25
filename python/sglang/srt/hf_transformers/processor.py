@@ -533,11 +533,16 @@ def _get_processor(
     tokenizer = get_tokenizer_from_processor(processor)
 
     # AutoProcessor may internally create a TokenizersBackend tokenizer
+    file_kwargs = {
+        key: kwargs[key]
+        for key in ("cache_dir", "subfolder")
+        if key in kwargs and kwargs[key] is not None
+    }
     # (same issue as get_tokenizer). Replace it with a properly loaded one.
     tokenizer_cls_name = type(tokenizer).__name__
     if (
         tokenizer_cls_name == _TOKENIZERS_BACKEND
-        or _is_step5_checkpoint(tokenizer_name, revision)
+        or _is_step5_checkpoint(tokenizer_name, revision, **file_kwargs)
         or (tokenizer_mode == "mistral" and not is_mistral_common_tokenizer(tokenizer))
     ):
         logger.warning(
@@ -551,6 +556,12 @@ def _get_processor(
             trust_remote_code=trust_remote_code,
             tokenizer_revision=revision,
             tokenizer_backend=tokenizer_backend,
+            **file_kwargs,
+            **{
+                key: kwargs[key]
+                for key in ("local_files_only", "token", "force_download")
+                if key in kwargs
+            },
         )
         if isinstance(processor, PreTrainedTokenizerBase):
             processor = tokenizer
@@ -559,8 +570,8 @@ def _get_processor(
 
     _install_tokenizer_warnings_filter(tokenizer)
     # Restore the serialized tokenizer components and the checkpoint's BOS/EOS behavior.
-    _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision)
-    _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision)
+    _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision, **file_kwargs)
+    _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision, **file_kwargs)
 
     if tokenizer.chat_template is None:
         local_path = download_from_hf(
