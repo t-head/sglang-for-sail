@@ -24,6 +24,12 @@ class TboAttnBackend(AttentionBackend):
         self.token_to_kv_pool = primary.token_to_kv_pool
         self.req_to_token_pool = primary.req_to_token_pool
         self.kv_index_translator = primary.kv_index_translator
+        # TBO re-inits the shared pool once per parent/child batch; each init
+        # would overwrite the pool-wide batch-page plan with that child's page
+        # set, so a sibling could read stale KV. Until the parent-union plan is
+        # validated, TBO deployments keep the original full transport.
+        if getattr(self.token_to_kv_pool, "batch_page_broadcast_enabled", False):
+            self.token_to_kv_pool.batch_page_broadcast_enabled = False
         self.extend_dummy_seqs_capped_by_req_pool = getattr(
             primary, "extend_dummy_seqs_capped_by_req_pool", False
         )
