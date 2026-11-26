@@ -27,11 +27,6 @@ pub struct Limits {
     pub max_req_len: u64,
     /// The scheduler's `max_req_input_len`, inclusive; reserved slots are already out of it.
     pub max_req_input_len: u64,
-    /// Output slots reserved on top of the input (eagle draft tokens).
-    pub num_reserved_tokens: u64,
-    /// Truncate a text input and clamp `max_new_tokens` to what fits instead
-    /// of rejecting the request.
-    pub allow_auto_truncate: bool,
     /// The most a request's `return_hidden_states` may ask for.
     pub return_hidden_states_mode: HiddenStatesMode,
     /// Minimum context space left after the prompt (admission only).
@@ -45,8 +40,6 @@ impl From<&ServerArgs> for Limits {
             vocab_size: sa.model_config.vocab_size,
             max_req_len: sa.max_req_len,
             max_req_input_len: sa.max_req_input_len,
-            num_reserved_tokens: sa.num_reserved_tokens,
-            allow_auto_truncate: sa.allow_auto_truncate,
             return_hidden_states_mode: sa.hidden_states_mode(),
             min_output_token_reserve: sa.min_output_token_reserve,
         }
