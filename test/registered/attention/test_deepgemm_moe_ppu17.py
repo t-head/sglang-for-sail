@@ -210,13 +210,12 @@ def check_device(torch, check, deep_gemm, sglang):
     for name in (
         FUSED_API,
         "moe_align_block_size",
-        "silu_and_mul_post_quant_fp8",
-        "silu_and_mul_post_quant_mxfp4",
-        "silu_and_mul_masked_post_quant_fp8",
-        "silu_and_mul_masked_post_quant_mxfp4",
-        "silu_and_mul_masked_post_quant_mxfp8",
+        "activation_and_mul",
+        "activation_and_mul_masked",
     ):
         check.assertTrue(callable(getattr(deep_gemm, name, None)), f"Missing {name}")
+    for name in ("ActivationMode", "QuantMode"):
+        check.assertTrue(hasattr(deep_gemm, name), f"Missing {name}")
     print(
         f"torch={torch.__version__} device={torch.cuda.get_device_name()} "
         f"sm={capability} sglang={sglang.__file__} deep_gemm={deep_gemm.__file__}",
@@ -248,7 +247,7 @@ def run_worker(args):
     from sglang.srt.layers.moe.utils import initialize_moe_config
     from sglang.srt.layers.quantization.fp8 import Fp8Config
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
-    from sglang.srt.runtime_context import publish
+    from sglang.srt.runtime_context import SpawnRanks, publish
     from sglang.srt.server_args import ServerArgs
 
     check = unittest.TestCase()
@@ -269,8 +268,8 @@ def run_worker(args):
         tp_size=world_size,
         ep_size=world_size,
     )
-    publish(server_args, role="scheduler")
-    initialize_moe_config(server_args)
+    publish(server_args, role="scheduler", ranks=SpawnRanks(world_rank=rank))
+    initialize_moe_config()
 
     # A file rendezvous avoids the bind/close race of selecting an unused port.
     with (
@@ -288,12 +287,7 @@ def run_worker(args):
                     "env://" if distributed_ep else Path(rendezvous, "store").as_uri()
                 ),
             )
-            initialize_model_parallel(
-                tensor_model_parallel_size=world_size,
-                pipeline_model_parallel_size=1,
-                expert_model_parallel_size=world_size,
-                moe_data_model_parallel_size=1,
-            )
+            initialize_model_parallel()
             if args.dtype == "fp4_deepep":
                 buffer_lifecycle.enter_context(explicit_deepep_buffer_lifecycle(torch))
                 check_deepep_layout_selection(check)
@@ -494,10 +488,7 @@ def check_runner(check, layer):
 def trace_moe(
     torch, check, deep_gemm, layer, dtype, topk, expect_deepgemm_activation=True
 ):
-    api = {
-        "fp8": "silu_and_mul_post_quant_fp8",
-        "fp4": "silu_and_mul_post_quant_mxfp4",
-    }[dtype]
+    api = "activation_and_mul"
     biases = (
         (layer.w13_weight_bias, layer.w2_weight_bias)
         if layer.with_bias
@@ -508,7 +499,7 @@ def trace_moe(
 
     def traced_activation(*args, **kwargs):
         if dtype == "fp4":
-            check.assertIs(kwargs.get("use_k_major_sf"), True)
+            check.assertEqual(kwargs.get("scale_layout"), "k_major")
         result = original_activation(*args, **kwargs)
         activation_outputs.append(result)
         return result
@@ -615,7 +606,7 @@ def trace_deepep_mxfp4(torch, check, deep_gemm, layer):
     original_ll = deep_ep.Buffer.low_latency_dispatch
     original_combine = deep_ep.Buffer.low_latency_combine
     original_gemm = deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked
-    original_activation = deep_gemm.silu_and_mul_masked_post_quant_mxfp4
+    original_activation = deep_gemm.activation_and_mul_masked
 
     def dispatch(*args, **kwargs):
         result = original_dispatch(*args, **kwargs)
@@ -665,7 +656,7 @@ def trace_deepep_mxfp4(torch, check, deep_gemm, layer):
         patch.object(deep_ep.Buffer, "low_latency_dispatch", low_latency),
         patch.object(deep_ep.Buffer, "low_latency_combine", combine),
         patch.object(deep_gemm, "m_grouped_fp8_fp4_gemm_nt_masked", gemm),
-        patch.object(deep_gemm, "silu_and_mul_masked_post_quant_mxfp4", activation),
+        patch.object(deep_gemm, "activation_and_mul_masked", activation),
         patch.object(
             deep_gemm,
             "transform_sf_into_required_layout",
@@ -982,11 +973,7 @@ def run_masked_activation_cases(torch, check, deep_gemm):
 
     for kind in ("fp8_block", "w4a4", "w4a8"):
         a8w4 = kind == "w4a8"
-        api = {
-            "fp8_block": "silu_and_mul_masked_post_quant_fp8",
-            "w4a4": "silu_and_mul_masked_post_quant_mxfp4",
-            "w4a8": "silu_and_mul_masked_post_quant_mxfp8",
-        }[kind]
+        api = "activation_and_mul_masked"
         if kind == "fp8_block":
             w1, s1, dw1 = block_weight((e, intermediate * 2, h))
             w2, s2, dw2 = block_weight((e, h, intermediate))
@@ -1198,11 +1185,15 @@ def fp4_reference(
     variant,
     routed_scaling_factor=0.75,
 ):
+    import deep_gemm
+
+    from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
+
     experts, two_i, h = w1.shape
     h, intermediate = h * 2, two_i // 2
     m, topk = ids.shape
     valid = (ids >= 0) & (ids < experts)
-    a, sf = runner.downcast_to_mxfp4(hidden, axis=1)
+    a, sf = downcast_to_mxfp4(hidden, axis=1)
     a = unpack_fp4(torch, a, sf)
     w1, w2 = unpack_fp4(torch, w1, s1), unpack_fp4(torch, w2, s2)
     out1 = torch.zeros((m, topk, 2 * intermediate), dtype=torch.bfloat16, device="cuda")
@@ -1214,8 +1205,11 @@ def fp4_reference(
         out1[rows, slots] = product.to(torch.bfloat16)
     out1 = out1.flatten(0, 1)
     if variant in ("plain", "clamp"):
-        a, sf = runner.silu_and_mul_post_quant_mxfp4(
-            out1, swiglu_limit=1.0 if variant == "clamp" else None
+        a, sf = deep_gemm.activation_and_mul(
+            deep_gemm.ActivationMode.SILU,
+            deep_gemm.QuantMode.MXFP4,
+            out1,
+            swiglu_limit=1.0 if variant == "clamp" else None,
         )
     else:
         # torch.compile keeps activation intermediates in FP32 and rounds
@@ -1230,7 +1224,7 @@ def fp4_reference(
         else:
             gate, up = gate.clamp(max=1.0), up.clamp(-1.0, 1.0)
             x = gate * torch.sigmoid(gate * 1.702) * (up + 1)
-        a, sf = runner.downcast_to_mxfp4(x.to(torch.bfloat16), axis=1)
+        a, sf = downcast_to_mxfp4(x.to(torch.bfloat16), axis=1)
     a = unpack_fp4(torch, a, sf).view(m, topk, intermediate)
     out = torch.zeros((m, topk, h), dtype=torch.bfloat16, device="cuda")
     for e in range(experts):
@@ -1251,6 +1245,7 @@ def run_fp4_cases(
     args, torch, check, FusedMoE, Mxfp4Config, StandardTopKOutput, deep_gemm
 ):
     from sglang.srt.layers.moe.moe_runner import ppu_deepgemm_moe as runner
+    from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
 
     native_ep = args.dtype == "fp4_native_ep"
     deepep = args.dtype == "fp4_deepep"
@@ -1312,7 +1307,7 @@ def run_fp4_cases(
                 torch.randn(e, n, packed_k * 2, device="cuda", dtype=torch.bfloat16)
                 * 0.1
             )
-            quant, packed_scale = runner.downcast_to_mxfp4(source, axis=2)
+            quant, packed_scale = downcast_to_mxfp4(source, axis=2)
             weight.copy_(quant)
             # Populate the checkpoint ABI (raw UE8M0 bytes), then let the real
             # quantization method transform it for DeepGemm.

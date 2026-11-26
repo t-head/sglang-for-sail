@@ -167,8 +167,7 @@ fn test_limits() -> Limits {
         skip_tokenizer_init: false,
         vocab_size: 1000,
         context_len: NO_CONTEXT_CEILING,
-        num_reserved_tokens: 0,
-        allow_auto_truncate: false,
+        min_output_token_reserve: 1,
         enable_return_hidden_states: false,
         default_priority: None,
     }
@@ -211,39 +210,43 @@ fn unset_priority_takes_the_default() {
     }
 }
 
-/// `input + max_new_tokens` past the context window is an actionable 400, not a
-/// silently truncated 200 (Python `TokenizerManager._validate_one_request`).
-/// The message names both halves so the client can fix the right one.
 #[test]
-fn total_tokens_over_context_is_rejected() {
-    let limits = Limits {
-        context_len: 10,
-        ..test_limits()
-    };
-    let mut g = GenerateRequest {
-        input_ids: Some(vec![1, 2, 3]),
-        sampling_params: SamplingParams {
-            max_new_tokens: Some(100),
+fn generation_reserves_output_space_and_clamps_to_remaining_context() {
+    for allow_auto_truncate in [false, true] {
+        let mut args = crate::message::config::ServerArgs {
+            num_reserved_tokens: 5,
+            allow_auto_truncate,
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    let err = check_total_tokens(&mut g, &limits).unwrap_err();
-    let msg = err.to_string();
-    assert!(matches!(err, Error::Validation(_)));
-    assert!(msg.contains("total of 103 tokens"), "{msg}");
-    assert!(msg.contains("3 tokens from the input"), "{msg}");
-    assert!(msg.contains("100 tokens for the completion"), "{msg}");
-    // Exactly filling the window is allowed (Python compares with `>`).
-    g.sampling_params.max_new_tokens = Some(7);
-    assert!(check_total_tokens(&mut g, &limits).is_ok());
-    assert_eq!(g.sampling_params.max_new_tokens, Some(7), "left alone");
+        };
+        args.model_config.context_len = 10;
+        let limits = Limits::from(&args);
+        let mut g = GenerateRequest {
+            input_ids: Some(vec![1; 9]),
+            sampling_params: SamplingParams {
+                max_new_tokens: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        check_total_tokens(&mut g, &limits).unwrap();
+        assert_eq!(g.sampling_params.max_new_tokens, Some(1));
+
+        let limits = Limits {
+            min_output_token_reserve: 2,
+            ..limits
+        };
+        assert!(check_total_tokens(&mut g, &limits).is_err());
+        assert_eq!(g.input_ids.as_ref().unwrap().len(), 9);
+        g.input_ids = Some(vec![1; 8]);
+        check_total_tokens(&mut g, &limits).unwrap();
+        assert_eq!(g.sampling_params.max_new_tokens, Some(1));
+    }
 }
 
 /// A launcher whose default for an omitted `max_new_tokens` is `None` (no
 /// limit) under `--context-length` lets a prompt near the window through
 /// untouched; the scheduler clamps the output to the room the window leaves.
-/// A client-sent 128 or context-length value is a 400; the same values marked
+/// Explicit caps are clamped to the remaining space. The same values marked
 /// defaulted are left to the scheduler's clamp.
 #[test]
 fn omitted_max_new_tokens_under_a_context_length_passes_a_near_limit_prompt() {
@@ -266,8 +269,9 @@ fn omitted_max_new_tokens_under_a_context_length_passes_a_near_limit_prompt() {
         "left to the scheduler"
     );
     for max_new_tokens in [Some(128), Some(1000)] {
-        let err = check_total_tokens(&mut request(max_new_tokens), &limits).unwrap_err();
-        assert!(matches!(err, Error::Validation(_)), "{max_new_tokens:?}");
+        let mut explicit = request(max_new_tokens);
+        check_total_tokens(&mut explicit, &limits).unwrap();
+        assert_eq!(explicit.sampling_params.max_new_tokens, Some(10));
         let mut g = GenerateRequest {
             max_new_tokens_defaulted: true,
             ..request(max_new_tokens)
@@ -277,31 +281,8 @@ fn omitted_max_new_tokens_under_a_context_length_passes_a_near_limit_prompt() {
     }
 }
 
-/// The reserved slots (eagle draft tokens) count as input, so a request can be
-/// rejected for them even when the prompt alone would fit.
 #[test]
-fn reserved_tokens_count_toward_the_limit() {
-    let limits = Limits {
-        context_len: 10,
-        num_reserved_tokens: 5,
-        ..test_limits()
-    };
-    let mut g = GenerateRequest {
-        input_ids: Some(vec![1, 2, 3]),
-        sampling_params: SamplingParams {
-            max_new_tokens: Some(3), // 3 + 3 fits, but 3 + 5 + 3 does not
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let msg = check_total_tokens(&mut g, &limits).unwrap_err().to_string();
-    assert!(msg.contains("8 tokens from the input"), "{msg}");
-}
-
-/// `--allow-auto-truncate` opts into clamping instead of rejecting; with no
-/// context length, or no `max_new_tokens` cap, there is nothing to check.
-#[test]
-fn auto_truncate_clamps_and_unknowns_skip() {
+fn explicit_caps_are_clamped_and_unknowns_skip() {
     let sp = |max_new_tokens| SamplingParams {
         max_new_tokens,
         ..Default::default()
@@ -311,12 +292,11 @@ fn auto_truncate_clamps_and_unknowns_skip() {
         sampling_params: sp(Some(100)),
         ..Default::default()
     };
-    let truncating = Limits {
+    let limited = Limits {
         context_len: 10,
-        allow_auto_truncate: true,
         ..test_limits()
     };
-    assert!(check_total_tokens(&mut g, &truncating).is_ok());
+    assert!(check_total_tokens(&mut g, &limited).is_ok());
     assert_eq!(g.sampling_params.max_new_tokens, Some(7), "clamped to fit");
 
     // Unknown context length → no ceiling to enforce.
@@ -339,24 +319,21 @@ fn auto_truncate_clamps_and_unknowns_skip() {
 /// the scheduler as is, which clamps it. The input alone is still checked.
 #[test]
 fn defaulted_max_new_tokens_is_left_to_the_scheduler() {
-    for allow_auto_truncate in [false, true] {
-        let limits = Limits {
-            context_len: 10,
-            allow_auto_truncate,
-            ..test_limits()
-        };
-        let mut g = GenerateRequest {
-            input_ids: Some(vec![1, 2, 3]),
-            sampling_params: SamplingParams {
-                max_new_tokens: Some(10), // the whole window
-                ..Default::default()
-            },
-            max_new_tokens_defaulted: true,
+    let limits = Limits {
+        context_len: 10,
+        ..test_limits()
+    };
+    let mut g = GenerateRequest {
+        input_ids: Some(vec![1, 2, 3]),
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(10), // the whole window
             ..Default::default()
-        };
-        assert!(check_total_tokens(&mut g, &limits).is_ok());
-        assert_eq!(g.sampling_params.max_new_tokens, Some(10), "untouched");
-    }
+        },
+        max_new_tokens_defaulted: true,
+        ..Default::default()
+    };
+    assert!(check_total_tokens(&mut g, &limits).is_ok());
+    assert_eq!(g.sampling_params.max_new_tokens, Some(10), "untouched");
 
     let mut g = GenerateRequest {
         input_ids: Some(vec![1; 10]),
@@ -368,7 +345,7 @@ fn defaulted_max_new_tokens_is_left_to_the_scheduler() {
         ..test_limits()
     };
     let err = check_total_tokens(&mut g, &limits).unwrap_err();
-    assert!(err.to_string().contains("longer than the model's context"));
+    assert!(err.to_string().contains("maximum allowed prompt length"));
 }
 
 /// `max_new_tokens: null` means "no cap", NOT "skip the checks" — the input
@@ -394,7 +371,7 @@ fn input_length_is_checked_unconditionally() {
         let err = check_total_tokens(&mut req(max_new_tokens), &limits)
             .expect_err("input == context_len must be rejected (Python uses >=)");
         assert!(matches!(err, Error::Validation(_)));
-        assert!(err.to_string().contains("longer than the model's context"));
+        assert!(err.to_string().contains("maximum allowed prompt length"));
     }
     // One token shorter fits, with or without a cap.
     let mut g = GenerateRequest {
@@ -404,18 +381,10 @@ fn input_length_is_checked_unconditionally() {
     g.sampling_params.max_new_tokens = None;
     assert!(check_total_tokens(&mut g, &limits).is_ok());
 
-    // Under auto-truncate the input is cut to fit instead of rejected.
-    let truncating = Limits {
-        allow_auto_truncate: true,
-        ..limits.clone()
-    };
     let mut g = req(None);
-    assert!(check_total_tokens(&mut g, &truncating).is_ok());
-    assert_eq!(
-        g.input_ids.as_deref(),
-        Some(&[1, 2, 3][..]),
-        "fits at the cap"
-    );
+    g.input_ids = Some(vec![1, 2, 3, 4]);
+    assert!(check_total_tokens(&mut g, &limits).is_err());
+    assert_eq!(g.input_ids.as_deref(), Some(&[1, 2, 3, 4][..]));
 }
 
 /// The clamp runs AFTER `verify` (which happens in `Normalizing`), so lowering
@@ -423,10 +392,9 @@ fn input_length_is_checked_unconditionally() {
 /// downstream re-checks — `is_normalized: true` makes the scheduler's own
 /// verify early-return — so the clamp has to re-assert it here.
 #[test]
-fn auto_truncate_cannot_invert_min_and_max_new_tokens() {
+fn output_clamp_cannot_invert_min_and_max_new_tokens() {
     let limits = Limits {
         context_len: 10,
-        allow_auto_truncate: true,
         ..test_limits()
     };
     let mut g = GenerateRequest {
@@ -482,9 +450,9 @@ fn hidden_states_gated_on_server_support() {
 
 /// End-to-end through `drive`: an over-context request is rejected on the way
 /// to the channel, after registration -- so it must be deregistered, not leaked.
-/// The same `max_new_tokens` as a default reaches the scheduler unchanged.
+/// A shorter prompt with a default output cap reaches the scheduler unchanged.
 #[test]
-fn over_context_request_deregisters_unless_its_cap_is_defaulted() {
+fn overlong_prompt_deregisters_and_valid_prompt_reaches_scheduler() {
     let (mut intake, detok_rx, consumer, _tm_tx, _mm_rx) = make_intake_with(Limits {
         context_len: 4,
         ..test_limits()
@@ -493,7 +461,12 @@ fn over_context_request_deregisters_unless_its_cap_is_defaulted() {
         max_new_tokens: Some(64),
         ..Default::default()
     };
-    intake.drive(generate_req(33, sampling_params.clone()));
+    let mut overlong = generate_req(33, sampling_params.clone());
+    let RequestKind::Generate(g) = &mut overlong.kind else {
+        unreachable!()
+    };
+    g.input_ids = Some(vec![1; 4]);
+    intake.drive(overlong);
     assert!(
         matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { rid, .. }) if rid.as_str() == "33"),
         "registered before the check",

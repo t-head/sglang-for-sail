@@ -49,7 +49,9 @@ from .tokenizer import (
     _TOKENIZERS_BACKEND,
     _fix_added_tokens_encoding,
     _fix_special_tokens_pattern,
+    _fix_v5_tokenizer_components,
     _install_tokenizer_warnings_filter,
+    _is_step5_checkpoint,
     get_tokenizer,
 )
 
@@ -301,11 +303,14 @@ def get_processor(
     # Checkpoints with language_model_only=True are text-only despite their
     # multimodal-family config; route to tokenizer instead of the mm processor.
     if getattr(config, "language_model_only", False):
-        return AutoTokenizer.from_pretrained(
+
+        return get_tokenizer(
             tokenizer_name,
             *args,
+            tokenizer_mode=tokenizer_mode,
+            tokenizer_backend=tokenizer_backend,
             trust_remote_code=trust_remote_code,
-            revision=revision,
+            tokenizer_revision=revision,
             **kwargs,
         )
 
@@ -396,12 +401,16 @@ def get_processor(
     tokenizer = get_tokenizer_from_processor(processor)
 
     # AutoProcessor may internally create a TokenizersBackend tokenizer
-    # (same issue as get_tokenizer). Replace it with a properly loaded one.
-    if type(tokenizer).__name__ == _TOKENIZERS_BACKEND:
+    # (same issue as get_tokenizer). Step-5 is worse: class selection rebuilds
+    # its serialized byte-level BPE from the declared Llama class and drops the
+    # space prefix, so the processor path must also reload from tokenizer.json.
+    if type(tokenizer).__name__ == _TOKENIZERS_BACKEND or _is_step5_checkpoint(
+        tokenizer_name, revision
+    ):
         logger.warning(
-            "Processor tokenizer for %s is TokenizersBackend, "
-            "reloading via get_tokenizer",
+            "Processor tokenizer for %s is %s, reloading via get_tokenizer",
             tokenizer_name,
+            type(tokenizer).__name__,
         )
         tokenizer = get_tokenizer(
             tokenizer_name,
@@ -416,6 +425,10 @@ def get_processor(
             processor.tokenizer = tokenizer
 
     _install_tokenizer_warnings_filter(tokenizer)
+    # AutoProcessor may return a model-specific tokenizer whose v5 constructor
+    # overwrote the checkpoint's ByteLevel components. Apply the same repair
+    # as the text-only loader before this tokenizer encodes any chat history.
+    _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision)
 
     if tokenizer.chat_template is None:
         local_path = download_from_hf(

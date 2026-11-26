@@ -1133,7 +1133,14 @@ class _BF16GroupedMaskedWarmupExecutor(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_masked(
+        # PPU deep_gemm renamed m_grouped_gemm_bf16_bf16_bf16_nt_masked to
+        # m_grouped_bf16_gemm_nt_masked.
+        gemm_fn = (
+            deep_gemm.m_grouped_bf16_gemm_nt_masked
+            if _is_sail
+            else deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_masked
+        )
+        gemm_fn(
             self.a,
             self.b,
             self.out,

@@ -48,7 +48,7 @@ class TestPpuBf16DenseGate(CustomTestCase):
                 )
 
     def test_rejects_zero_sized_feature_dim(self):
-        # Guards the `x.numel() // x.shape[-1]` in _ppu_bf16_dense_linear.
+        # Guards the `x.numel() // x.shape[-1]` in _sail_bf16_dense_linear.
         self.assertFalse(
             unquant._is_k_major_bf16_dense(_bf16(8, 0), _bf16(32, 0), None)
         )
@@ -92,8 +92,8 @@ class TestPpuBf16DenseSwitch(CustomTestCase):
     @staticmethod
     def _enabled(*, ppu, env_on, jit, sm, compiling, batch_invariant=False):
         with (
-            patch.object(unquant, "_is_ppu", ppu),
-            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", sm),
+            patch.object(unquant, "_is_sail", ppu),
+            patch.object(unquant, "_SAIL_BF16_DENSE_DEVICE_SM", sm),
             patch.object(
                 unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16,
                 "get",
@@ -107,7 +107,7 @@ class TestPpuBf16DenseSwitch(CustomTestCase):
             ),
             patch.object(torch.compiler, "is_compiling", return_value=compiling),
         ):
-            return unquant._ppu_bf16_dense_enabled()
+            return unquant._sail_bf16_dense_enabled()
 
     def test_enabled_when_every_condition_holds(self):
         self.assertTrue(
@@ -138,22 +138,22 @@ class TestPpuBf16DenseSwitch(CustomTestCase):
 
 class TestPpuBf16DenseLinear(CustomTestCase):
     def setUp(self):
-        self._saved_stats = dict(unquant._PPU_BF16_DENSE_STATS)
-        unquant._PPU_BF16_DENSE_STATS.update(hit=0, fallback=0, error=0)
+        self._saved_stats = dict(unquant._SAIL_BF16_DENSE_STATS)
+        unquant._SAIL_BF16_DENSE_STATS.update(hit=0, fallback=0, error=0)
 
     def tearDown(self):
-        unquant._PPU_BF16_DENSE_STATS.update(self._saved_stats)
+        unquant._SAIL_BF16_DENSE_STATS.update(self._saved_stats)
 
     def test_empty_batch_returns_empty_output_without_the_kernel(self):
         kernel = Mock()
         with patch.object(unquant, "_ppu_gemm_nt_bf16", kernel):
-            out = unquant._ppu_bf16_dense_linear(_bf16(0, 64), _bf16(32, 64))
+            out = unquant._sail_bf16_dense_linear(_bf16(0, 64), _bf16(32, 64))
 
         kernel.assert_not_called()
         self.assertEqual(out.shape, (0, 32))
         self.assertEqual(out.dtype, torch.bfloat16)
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["hit"], 0)
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["error"], 0)
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["hit"], 0)
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["error"], 0)
 
     def test_flattens_leading_dims_and_counts_a_hit(self):
         kernel = Mock()
@@ -165,13 +165,13 @@ class TestPpuBf16DenseLinear(CustomTestCase):
 
         kernel.side_effect = _fake_kernel
         with patch.object(unquant, "_ppu_gemm_nt_bf16", kernel):
-            out = unquant._ppu_bf16_dense_linear(_bf16(2, 3, 64), _bf16(32, 64))
+            out = unquant._sail_bf16_dense_linear(_bf16(2, 3, 64), _bf16(32, 64))
 
         kernel.assert_called_once()
         self.assertEqual(out.shape, (2, 3, 32))
         self.assertEqual(out.dtype, torch.bfloat16)
         self.assertTrue(torch.all(out == 1.0))
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["hit"], 1)
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["hit"], 1)
 
     def test_kernel_error_falls_back_to_acblas(self):
         x = torch.randn(4, 64, dtype=torch.bfloat16)
@@ -181,11 +181,11 @@ class TestPpuBf16DenseLinear(CustomTestCase):
             unquant, "_ppu_gemm_nt_bf16", side_effect=RuntimeError("boom")
         ):
             with self.assertLogs(unquant.logger, level="WARNING"):
-                out = unquant._ppu_bf16_dense_linear(x, weight)
+                out = unquant._sail_bf16_dense_linear(x, weight)
 
         self.assertTrue(torch.equal(out, F.linear(x, weight)))
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["error"], 1)
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["hit"], 0)
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["error"], 1)
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["hit"], 0)
 
     def test_output_buffer_dies_before_the_fallback_allocates(self):
         # Recovery must not hold the routed (M, N) buffer while F.linear
@@ -209,13 +209,13 @@ class TestPpuBf16DenseLinear(CustomTestCase):
             patch.object(unquant, "F", SimpleNamespace(linear=_fallback_probe)),
             self.assertLogs(unquant.logger, level="WARNING"),
         ):
-            out = unquant._ppu_bf16_dense_linear(x, weight)
+            out = unquant._sail_bf16_dense_linear(x, weight)
 
         self.assertFalse(probe["alive_at_fallback"])
         self.assertEqual(out.shape, (4, 32))
         self.assertEqual(out.dtype, torch.bfloat16)
         self.assertTrue(torch.equal(out, F.linear(x, weight)))
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["error"], 1)
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["error"], 1)
 
 
 class TestPpuBf16DenseWarmupExecutor(CustomTestCase):
