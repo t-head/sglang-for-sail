@@ -4060,20 +4060,27 @@ def calculate_mla_kv_cache_dim(
     # inactive role may legitimately have a different default backend.
     from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 
+    kernel = get_exec().kernel
     disaggregation_mode = get_disagg().disaggregation_mode
     if disaggregation_mode == "decode":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_decode_backend
-        )
+        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(kernel.dsa_decode_backend)
+        local_backends = (kernel.dsa_decode_backend,)
     elif disaggregation_mode == "prefill":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        )
+        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(kernel.dsa_prefill_backend)
+        local_backends = (kernel.dsa_prefill_backend,)
     else:
         uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
-
+            kernel.dsa_prefill_backend
+        ) or uses_raw_fp8_dsa_kv_layout(kernel.dsa_decode_backend)
+        local_backends = (kernel.dsa_prefill_backend, kernel.dsa_decode_backend)
+    uses_raw_fp8_kv_layout = uses_raw_fp8_kv_layout or (
+        current_platform.is_sail()
+        and get_platform().device_sm == 89
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 0
+        and "flashmla_sparse_q8" in local_backends
+    )
     if uses_raw_fp8_kv_layout:
         return kv_cache_dim
 
