@@ -2247,15 +2247,13 @@ mod tests {
             }
         }
 
-        for (allow_auto_truncate, max_req_input_len) in [(true, 8), (true, 12)] {
+        for max_req_input_len in [8, 12] {
             let processor = Arc::new(Observing(Mutex::new(Vec::new())));
             let ctx = MmContext::with_processor(processor.clone(), false).with_limits(Limits {
                 skip_tokenizer_init: false,
                 vocab_size: 1000,
                 max_req_len: 18,
                 max_req_input_len,
-                num_reserved_tokens: 0,
-                allow_auto_truncate,
                 return_hidden_states_mode: HiddenStatesMode::Null,
                 min_output_token_reserve: 1,
             });
