@@ -40,6 +40,13 @@ class TestValidateInputLength(CustomTestCase):
         self.assertIn("--allow-auto-truncate", msg)
         self.assertEqual(len(req.origin_input_ids), 1500)
 
+    def test_limit_itself_is_accepted(self):
+        self.assertIsNone(
+            validate_input_length(
+                _req(1018), max_req_input_len=1018, allow_auto_truncate=False
+            )
+        )
+
     def test_auto_truncate_unchanged(self):
         req = _req(1500)
         self.assertIsNone(
