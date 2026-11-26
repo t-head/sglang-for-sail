@@ -12,6 +12,17 @@ model:
   model_id: deepseek-ai/DeepSeek-V4-Flash
   base_args: []
 features:
+  one_batch:
+    args:
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.85"
+      - --enable-deepseek-v4-fp4-indexer
+      - --page-size
+      - "64"
+      - --chunked-prefill-size
+      - "8192"
   deepep:
     args:
       - --attn-dp-size
@@ -95,6 +106,17 @@ variants:
       SGLANG_OPT_USE_TOPK_V2: "0"
       SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD: "0"
 presets:
+  one_batch_prefill:
+    hardware: zhenwu_m890
+    variants: [default]
+    select: {features: {deepep: false, one_batch: true}}
+    remove_args: [--disable-prefill-cuda-graph, --reasoning-parser]
+    args: [--cuda-graph-max-bs-decode, "1"]
+  one_batch_decode:
+    hardware: zhenwu_m890
+    variants: [default]
+    select: {features: {deepep: false, one_batch: true}}
+    remove_args: [--disable-prefill-cuda-graph, --reasoning-parser]
   tp8:
     hardware: zhenwu_m890
     variants: [default]
