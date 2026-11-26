@@ -37,6 +37,50 @@ BOARD_BY_HARDWARE: dict[str, str] = {
 SINGLE_NODE_CLUSTER_WIDTHS = frozenset({2, 4, 8})
 ALL_CLUSTER_WIDTHS = frozenset({1, 2, 4, 8, 16})
 
+LIGHT_PERF_BOARDS = {
+    "zhenwu_m890": ("ZW-M890P", {2, 4, 8}),
+    "zhenwu_810e": ("OAM-810E", {1}),
+}
+
+
+def cluster_allocation(policy_path, tier):
+    policy = _load_yaml(policy_path)
+    recipe = REPO_ROOT / policy["recipe"]
+    topology = _load_yaml(recipe)["ppu"]["topology"]
+    if tier == "light_perf":
+        settings = policy["tiers"][tier]
+        _, allowed_widths = LIGHT_PERF_BOARDS[settings["hardware"]]
+        plans = [
+            resolve_recipe(
+                recipe, policy_path=policy_path, tier=tier, preset=case["preset"]
+            )
+            for case in settings["cases"]
+        ]
+        allocations = {(plan["ppu_count"], plan["nodes"]) for plan in plans}
+        if len(allocations) != 1:
+            raise ValueError("light_perf cases must use the same allocation")
+        ((total, nodes),) = allocations
+        if nodes != 1 and (
+            nodes != 2
+            or settings["hardware"] != "zhenwu_m890"
+            or total != 16
+            or any(plan["benchmark_engine"] != "one_batch_server" for plan in plans)
+        ):
+            raise ValueError("multi-node light_perf requires one_batch_server on 2×8 890P")
+        width = total // nodes
+    else:
+        width = resolve_recipe(recipe, policy_path=policy_path, tier=tier)["ppu_count"]
+        nodes = 1
+        allowed_widths = {topology["devices_per_node"]} & {2, 4, 8}
+    if (
+        topology["kind"] != "single_node"
+        or topology["nodes"] != 1
+        or width not in allowed_widths
+    ):
+        raise ValueError(f"unsupported cluster topology for policy {policy_path.stem}")
+    return width, nodes
+
+
 
 def _allowed_cluster_widths(
     max_devices: int | None, *, hardware: str | None = None
@@ -172,6 +216,24 @@ def select(
         if tier in doc.get("tiers", {}):
             models[path.stem] = path
             policy_docs[path.stem] = doc
+
+    if tier == "light_perf":
+        requested = [key.strip() for key in model_filter.split(",")] if model_filter else list(models)
+        if not requested or len(requested) != len(set(requested)) or set(requested) - models.keys():
+            raise ValueError("model filter must contain distinct policy model keys for this tier")
+        include = []
+        for key in requested:
+            settings = policy_docs[key]["tiers"][tier]
+            board_hw = settings["hardware"]
+            width, nodes = cluster_allocation(models[key], tier)
+            if hardware is not None and hardware != board_hw:
+                continue
+            if max_devices is not None and width > max_devices:
+                continue
+            if (topology == "single_node" and nodes != 1) or (topology == "multi_node" and nodes == 1):
+                continue
+            include.append({**_matrix_entry(key, nodes, width, board_hw), "board": BOARD_BY_HARDWARE[board_hw]})
+        return {"include": include}
 
     if model_filter:
         requested = [key.strip() for key in model_filter.split(",")]
@@ -333,7 +395,7 @@ def select(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("tier", choices=("fast_sanity", "model_sanity"))
+    parser.add_argument("tier", choices=("fast_sanity", "model_sanity", "light_perf"))
     parser.add_argument("--model-filter", default="")
     parser.add_argument("--changed-files-file", type=Path, default=None)
     parser.add_argument("--include-all-810e", action="store_true")
