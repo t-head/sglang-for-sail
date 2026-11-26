@@ -496,6 +496,15 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     max_m * ceil_div(k, 128)
                     + num_groups * ceil_div(n, 128) * ceil_div(k, 128)
                 ) * 4
+            elif kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_BF16_FUSED:
+                # Unquant bf16: two bytes per operand, no scale tensors.
+                return (
+                    max_m * k * 2
+                    + num_groups * n * k * 2
+                    + max_m * topk * n * 2
+                    + metadata_bytes
+                    + (num_groups * n * 4 if with_bias else 0)
+                ) / _GB
             else:
                 # FP4 K is the packed byte count. SFA is packed UE8M0; SFB is fp32.
                 scale_bytes = (
@@ -878,7 +887,12 @@ class _NormalWarmupExecutor(_BaseWarmupExecutor):
         self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
 
     def execute(self, m):
-        deep_gemm.fp8_gemm_nt(
+        gemm_fn = (
+            deep_gemm.ppu0017_fp8_gemm_nt
+            if _is_sail and _device_sm == 90
+            else deep_gemm.fp8_gemm_nt
+        )
+        gemm_fn(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
             self.out[:m],
@@ -937,7 +951,12 @@ class _GroupedMaskedWarmupExecutor(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        deep_gemm.fp8_m_grouped_gemm_nt_masked(
+        gemm_fn = (
+            deep_gemm.ppu0017_fp8_m_grouped_gemm_nt_masked
+            if _is_sail and _device_sm == 90
+            else deep_gemm.fp8_m_grouped_gemm_nt_masked
+        )
+        gemm_fn(
             (self.lhs_q, self.lhs_s),
             (self.rhs_q, self.rhs_s),
             self.out,
@@ -984,7 +1003,7 @@ class _GroupedMaskedWarmupExecutor_f8f4(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(
+        deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
             (self.lhs_q, self.lhs_s),
             (self.rhs_q, self.rhs_s),
             self.out,
@@ -1133,13 +1152,16 @@ class _BF16GroupedMaskedWarmupExecutor(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        # PPU deep_gemm renamed m_grouped_gemm_bf16_bf16_bf16_nt_masked to
-        # m_grouped_bf16_gemm_nt_masked.
-        gemm_fn = (
-            deep_gemm.m_grouped_bf16_gemm_nt_masked
-            if _is_sail
-            else deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_masked
-        )
+        # PPU 1.7 exposes ppu0017_m_grouped_bf16_gemm_nt_masked; PPU 1.5 keeps
+        # the renamed m_grouped_bf16_gemm_nt_masked.
+        if _is_sail:
+            gemm_fn = (
+                deep_gemm.ppu0017_m_grouped_bf16_gemm_nt_masked
+                if _device_sm == 90
+                else deep_gemm.m_grouped_bf16_gemm_nt_masked
+            )
+        else:
+            gemm_fn = deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_masked
         gemm_fn(
             self.a,
             self.b,
@@ -1390,6 +1412,18 @@ def _empty_mxfp4_w4a16_mma(size):
     )
 
 
+def _ppu17_fused_routing_from_m_rows(m_rows, a, b):
+    """Fused routing metadata for the nopad warmup shape (topk=1 routes).
+
+    The nopad wrappers rebuild this from m_indices at runtime; warmup only has
+    the per-expert row counts, so expand them into the same topk=1 ids.
+    """
+    num_groups = m_rows.shape[0]
+    expert_ids = torch.arange(num_groups, device=m_rows.device, dtype=torch.int32)
+    topk_ids = torch.repeat_interleave(expert_ids, m_rows.to(torch.int64))
+    return deep_gemm.ppu0017_moe_align_block_size(a, b, topk_ids.view(-1, 1))
+
+
 class _GroupedNopadWarmupExecutor(_BaseWarmupExecutor):
     def __init__(self, max_m: int, n: int, k: int, num_groups: int):
         super().__init__(max_m, n, k, num_groups)
@@ -1408,12 +1442,24 @@ class _GroupedNopadWarmupExecutor(_BaseWarmupExecutor):
             self.m_rows.fill_(base)
             if rem:
                 self.m_rows[:rem] += 1
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_nopad(
-                (self.lhs_q[:m], self.lhs_s[:m]),
+            lhs = (self.lhs_q[:m], self.lhs_s[:m])
+            (
+                block_m,
+                expert_ids_and_cumsum,
+                sorted_token_ids,
+                aligned_num_m_blocks,
+            ) = _ppu17_fused_routing_from_m_rows(
+                self.m_rows, lhs[0], self.rhs_q
+            )
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
+                lhs,
                 (self.rhs_q, self.rhs_s),
                 self.out[:m],
-                self.m_rows,
-                ceil_div(m, self.num_groups),
+                sorted_token_ids,
+                expert_ids_and_cumsum,
+                aligned_num_m_blocks,
+                block_m=block_m,
+                topk=1,
                 disable_ue8m0_cast=True,
             )
         else:
@@ -1436,7 +1482,12 @@ class _NormalWarmupExecutor_channel(_BaseWarmupExecutor):
         self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
 
     def execute(self, m):
-        deep_gemm.fp8_gemm_nt(
+        gemm_fn = (
+            deep_gemm.ppu0017_fp8_gemm_nt
+            if _is_sail and _device_sm == 90
+            else deep_gemm.fp8_gemm_nt
+        )
+        gemm_fn(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
             self.out[:m],
@@ -1475,7 +1526,12 @@ class _GroupedMaskedWarmupExecutor_channel(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        deep_gemm.fp8_m_grouped_gemm_nt_masked(
+        gemm_fn = (
+            deep_gemm.ppu0017_fp8_m_grouped_gemm_nt_masked
+            if _is_sail and _device_sm == 90
+            else deep_gemm.fp8_m_grouped_gemm_nt_masked
+        )
+        gemm_fn(
             (self.lhs_q, self.lhs_s),
             (self.rhs_q, self.rhs_s),
             self.out,
@@ -1503,12 +1559,24 @@ class _GroupedNopadWarmupExecutor_channel(_BaseWarmupExecutor):
             self.m_rows.fill_(base)
             if rem:
                 self.m_rows[:rem] += 1
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_nopad(
-                (self.lhs_q[:m], self.lhs_s[:m]),
+            lhs = (self.lhs_q[:m], self.lhs_s[:m])
+            (
+                block_m,
+                expert_ids_and_cumsum,
+                sorted_token_ids,
+                aligned_num_m_blocks,
+            ) = _ppu17_fused_routing_from_m_rows(
+                self.m_rows, lhs[0], self.rhs_q
+            )
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
+                lhs,
                 (self.rhs_q, self.rhs_s),
                 self.out[:m],
-                self.m_rows,
-                ceil_div(m, self.num_groups),
+                sorted_token_ids,
+                expert_ids_and_cumsum,
+                aligned_num_m_blocks,
+                block_m=block_m,
+                topk=1,
                 disable_ue8m0_cast=True,
             )
         else:
@@ -1672,7 +1740,7 @@ class _GroupedMaskedWarmupExecutor_fp4(_BaseWarmupExecutor):
 
     def execute(self, m):
         if _is_sail and _device_sm == 90:
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
                 (self.lhs_q, self.lhs_s),
                 (self.rhs_q, self.rhs_s),
                 self.out,
@@ -1728,15 +1796,30 @@ class _GroupedNopadWarmupExecutor_fp4(_BaseWarmupExecutor):
 
     def execute(self, m):
         if _is_sail and _device_sm == 90:
-            expected_m = (m + self.rhs_q.shape[0] - 1) // self.rhs_q.shape[0]
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_nopad(
-                # A stays compact [:m]; SFA must carry 128-aligned rows, so
-                # slice round_up(m, 128) (<= max_m, which is 128-aligned).
-                (self.lhs_q[:m], self.lhs_s[: ceil_div(m, 128) * 128]),
+            base, rem = divmod(m, self.rhs_q.shape[0])
+            self.m_rows.fill_(base)
+            if rem:
+                self.m_rows[:rem] += 1
+            # SFA stays raw token-order at 1x32; the fused kernel gathers it
+            # per route, so the old 128-row per-expert padding is gone.
+            lhs = (self.lhs_q[:m], self.lhs_s[:m])
+            (
+                block_m,
+                expert_ids_and_cumsum,
+                sorted_token_ids,
+                aligned_num_m_blocks,
+            ) = _ppu17_fused_routing_from_m_rows(
+                self.m_rows, lhs[0], self.rhs_q
+            )
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
+                lhs,
                 (self.rhs_q, self.rhs_s),
                 self.out[:m],
-                self.m_rows,
-                expected_m,
+                sorted_token_ids,
+                expert_ids_and_cumsum,
+                aligned_num_m_blocks,
+                block_m=block_m,
+                topk=1,
                 # Mirror the runtime wrapper: recipe_a and recipe_b together.
                 recipe_a=(1, 32),
                 recipe_b=(1, 32),
@@ -1778,7 +1861,7 @@ class _NormalWarmupExecutor_fp4(_BaseWarmupExecutor):
 
     def execute(self, m):
         if _is_sail and _device_sm == 90:
-            deep_gemm.fp8_fp4_gemm_nt(
+            deep_gemm.ppu0017_fp8_fp4_gemm_nt(
                 (self.lhs_q[:m], self.lhs_s[:m]),
                 (self.rhs_q, self.rhs_s),
                 self.out[:m],
@@ -1976,7 +2059,7 @@ class _GroupedFusedWarmupExecutor(_BaseWarmupExecutor):
 
     def execute(self, m):
         if _is_sail and _device_sm == 90:
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_fused(
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 (self.lhs_q[:m], self.lhs_s[:m]),
                 (self.rhs_q, self.rhs_s),
                 self.out[: m * self.topk],
@@ -2053,18 +2136,64 @@ class _GroupedFusedWarmupExecutor_int8(_BaseWarmupExecutor):
 class _GroupedFusedWarmupExecutor_bf16(_BaseWarmupExecutor):
     """Warmup executor for GROUPED_GEMM_NT_BF16_FUSED."""
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(
+        self,
+        max_m: int,
+        n: int,
+        k: int,
+        num_groups: int,
+        topk: int = 1,
+        block_m: Optional[int] = None,
+        with_bias: bool = False,
+    ):
+        self.topk = topk
+        self.block_m = block_m
+        self.with_bias = with_bias
+        if _is_sail and _device_sm == 90:
+            assert block_m is not None, "SM90 fused warmup needs the runtime BM"
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs_q = _empty_token_bf16((max_m, k))
         self.rhs_q = _empty_block_bf16((num_groups, n, k))
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
-        self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+        self.out = torch.empty(
+            (max_m * self.topk, n), device="cuda", dtype=torch.bfloat16
         )
+        self.bias = (
+            torch.empty((num_groups, n), device="cuda", dtype=torch.float32)
+            if self.with_bias
+            else None
+        )
+        if _is_sail and _device_sm == 90:
+            # Routing metadata stays empty; the real align runs in the caller.
+            self.sorted_token_ids = torch.zeros(
+                (1, self.block_m), device="cuda", dtype=torch.int32
+            )
+            self.expert_ids_and_cumsum = torch.zeros(
+                (1, 4), device="cuda", dtype=torch.int32
+            )
+            self.aligned_num_m_blocks = torch.zeros(
+                (1,), device="cuda", dtype=torch.int32
+            )
+        else:
+            self.topk_ids = torch.randint(
+                0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            )
 
     def execute(self, m):
+        if _is_sail and _device_sm == 90:
+            deep_gemm.ppu0017_m_grouped_bf16_gemm_nt_fused(
+                self.lhs_q[:m],
+                self.rhs_q,
+                self.out[: m * self.topk],
+                self.sorted_token_ids,
+                self.expert_ids_and_cumsum,
+                self.aligned_num_m_blocks,
+                block_m=self.block_m,
+                topk=self.topk,
+                bias=self.bias,
+            )
+            return
         (
             config,
             m_rows,
@@ -2196,7 +2325,7 @@ class _GroupedFusedWarmupExecutor_fp4(_BaseWarmupExecutor):
 
     def execute(self, m):
         if _is_sail and _device_sm == 90:
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_fused(
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 (self.lhs_q[:m], self.lhs_s[:m]),
                 (self.rhs_q, self.rhs_s),
                 self.out[: m * self.topk],

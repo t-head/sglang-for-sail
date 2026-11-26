@@ -949,6 +949,13 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # dims. Every other device allocates plainly, exactly as before.
         pad_ld_for_xpu = _use_xpu_moe_ld_padding(self.use_triton_kernels)
 
+        # PPU1.7: FusedMoE pads the intermediate partition so the arch-9 fused
+        # bf16 kernel sees K % 64 == 0. The loader only writes the checkpoint
+        # columns, so zero the trailing pad here -- both fused GEMMs read it.
+        intermediate_pad = intermediate_size_per_partition - getattr(
+            layer, "intermediate_size_unpadded", intermediate_size_per_partition
+        )
+
         # Fused gate_up_proj (column parallel)
         w13_up_dim = (
             2 * intermediate_size_per_partition
@@ -966,6 +973,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             w13_weight_data = torch.empty(
                 num_experts, w13_weight_n, w13_weight_k, dtype=params_dtype
             )
+        if intermediate_pad:
+            ip = intermediate_size_per_partition
+            w13_weight_data[:, ip - intermediate_pad : ip].zero_()
+            if layer.moe_runner_config.is_gated:
+                w13_weight_data[:, 2 * ip - intermediate_pad : 2 * ip].zero_()
         w13_weight = torch.nn.Parameter(w13_weight_data, requires_grad=False)
         layer.register_parameter("w13_weight", w13_weight)
         set_weight_attrs(w13_weight, extra_weight_attrs)
@@ -975,6 +987,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 torch.empty(num_experts, w13_up_dim, dtype=torch.float32),
                 requires_grad=False,
             )
+            if intermediate_pad:
+                ip = intermediate_size_per_partition
+                w13_weight_bias[:, ip - intermediate_pad : ip].zero_()
+                if layer.moe_runner_config.is_gated:
+                    w13_weight_bias[:, 2 * ip - intermediate_pad : 2 * ip].zero_()
             layer.register_parameter("w13_weight_bias", w13_weight_bias)
             set_weight_attrs(w13_weight_bias, extra_weight_attrs)
 
@@ -993,6 +1010,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             w2_weight_data = torch.empty(
                 num_experts, w2_weight_n, w2_weight_k, dtype=params_dtype
             )
+        if intermediate_pad and not self.use_triton_kernels:
+            ip = intermediate_size_per_partition
+            w2_weight_data[:, :, ip - intermediate_pad : ip].zero_()
         w2_weight = torch.nn.Parameter(w2_weight_data, requires_grad=False)
         layer.register_parameter("w2_weight", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
@@ -1006,6 +1026,21 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # The SM90 fused runner requires K aligned to 64. Pad the down-projection
+        # at load time; its fused GEMM wrapper pads the activations to match.
+        if (
+            _is_sail
+            and get_device_sm() == 90
+            and self.runner is not None
+            and self.runner.runner_backend.is_deep_gemm()
+            and self.runner.fused_func is not None
+            and layer.w2_weight.dtype == torch.bfloat16
+            and layer.w2_weight.shape[-1] % 64 != 0
+        ):
+            w2 = layer.w2_weight.data
+            k_pad = 64 - w2.shape[-1] % 64
+            copy_or_rebind_param(layer, "w2_weight", F.pad(w2, (0, k_pad)))
+
         _should_use_aiter_moe = (
             _use_aiter
             and (

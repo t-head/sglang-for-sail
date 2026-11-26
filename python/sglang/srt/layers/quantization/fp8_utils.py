@@ -26,6 +26,9 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_quant_fp8,
     static_quant_fp8,
 )
+from sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa import (
+    sglang_per_token_group_quant_fp8_packed_ue8m0,
+)
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper
@@ -1500,6 +1503,55 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
         and input_scale.data_ptr() % 16 == 0
     )
 
+def prepack_block_fp8_weight_scale_for_deepgemm(
+    layer: torch.nn.Module,
+    block_size: Optional[List[int]],
+    ue8m0_scales: bool,
+) -> bool:
+    """Pack a [32, 32] UE8M0 weight scale into DeepGEMM's PPU tile layout once.
+
+    Otherwise the fp32 scale is broadcast and repacked by
+    ``ppu_reshape_permute_and_pack`` on every GEMM. The packed int32 buffer is
+    stored on the layer; DeepGEMM's int32 passthrough then skips the permute
+    (see ``check_ppu_fp4_packed_sf_layout``).
+    """
+    if not (
+        _is_sail
+        and ue8m0_scales
+        and list(block_size or []) == [32, 32]
+        and not getattr(layer, "keep_plain_weight_layout", False)
+    ):
+        return False
+
+    n, k = layer.weight.shape
+    weight_scale = getattr(layer, "weight_scale_inv", None)
+    if (
+        weight_scale is None
+        or weight_scale.dtype != torch.float32
+        or weight_scale.shape != (ceil_div(n, 32), ceil_div(k, 32))
+        or not _deepgemm_block_fp8_supported(
+            layer.weight.shape, block_size, getattr(layer, "orig_dtype", None)
+        )
+    ):
+        return False
+
+    # DeepGEMM packs by shifting the fp32 exponent, so a scale that is not an
+    # exact power of two would be silently truncated. Keep those on fp32.
+    scale = weight_scale.data.contiguous()
+    exact_pow2 = (
+        (scale >= 2.0**-117) & (scale <= 2.0**119) & (torch.frexp(scale)[0] == 0.5)
+    ).all()
+    if not bool(exact_pow2):
+        return False
+
+    import deep_gemm
+
+    packed = deep_gemm.transform_sf_into_required_layout(
+        scale, n, k, (1, 32, 32), is_sfa=False
+    )
+    layer.register_buffer("weight_scale_inv_ppu_packed", packed, persistent=False)
+    return True
+
 
 def deepgemm_w8a8_block_fp8_linear_with_fallback(
     input: torch.Tensor,
@@ -1594,11 +1646,18 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
         )
     elif _is_sail:
-        if list(block_size) == [32, 32]:
+        if list(block_size) == [32, 32] and input_2d.dtype in (
+            torch.bfloat16,
+            torch.float16,
+        ):
             # Block-32 GEMMs on PPU run through the UE8M0-packed 1D1D kernel.
-            # DeepGEMM packs the fp32 scales itself and requires them
-            # row-major contiguous with exact power-of-two values, so
-            # quantize activations with UE8M0 (pow2) scales.
+            # Fuse the quantization with DeepGEMM's scale permutation/packing:
+            # the kernel writes the pow2 exponents straight into the packed
+            # int32 SFA layout, so no separate ppu pack kernel runs.
+            q_input, x_scale = sglang_per_token_group_quant_fp8_packed_ue8m0(
+                input_2d
+            )
+        elif list(block_size) == [32, 32]:
             q_input, x_scale = sglang_per_token_group_quant_fp8(
                 input_2d,
                 block_size[1],
@@ -1622,6 +1681,38 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     if bias is not None:
         output += bias
     return output.to(dtype=output_dtype).view(*output_shape)
+
+
+def _unpack_ppu_tile_ue8m0_scale(
+    sf_packed: torch.Tensor, aligned_mn: int, k_packed: int
+) -> torch.Tensor:
+    """Undo DeepGEMM's PPU tile permutation of a packed UE8M0 scale.
+
+    The buffer is flat uint32 with index ``outer*packed_k*128 + pack*128 +
+    tile*4 + inner``; that word holds the scales of ``global_mn = outer*128 +
+    inner*32 + tile`` for k groups ``pack*4`` to ``pack*4 + 3``.
+    """
+    packed_k = k_packed // 4
+    device = sf_packed.device
+    outer = torch.arange(aligned_mn // 128, device=device)
+    pack = torch.arange(packed_k, device=device)
+    tile = torch.arange(32, device=device)
+    inner = torch.arange(4, device=device)
+    flat_idx = (
+        outer[:, None, None, None] * (packed_k * 128)
+        + pack[None, :, None, None] * 128
+        + tile[None, None, :, None] * 4
+        + inner[None, None, None, :]
+    )
+    words = sf_packed.contiguous().reshape(-1).index_select(0, flat_idx.reshape(-1))
+    values = (words.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
+    values = values.view(len(outer), packed_k, 32, 4, 4)
+
+    out = torch.empty((aligned_mn, k_packed), dtype=torch.float32, device=device)
+    by_inner = out.view(len(outer), 4, 32, packed_k, 4)
+    for i in range(4):
+        by_inner[:, i] = values[:, :, :, i, :].permute(0, 2, 1, 3)
+    return out
 
 
 def _unpack_ue8m0_scale_for_triton(
@@ -1657,6 +1748,11 @@ def _unpack_ue8m0_scale_for_triton(
 
     mn_repeat, k_div_4 = sf_packed.shape
     k_packed = k_div_4 * 4
+
+    if _is_sail and mn_repeat == ceil_div(N, 128) * 128:
+        sf_fp32 = _unpack_ppu_tile_ue8m0_scale(sf_packed, mn_repeat, k_packed)
+        indices = torch.arange(0, N, block_n, device=sf_packed.device)
+        return sf_fp32.index_select(0, indices)[:, :k_groups].contiguous()
 
     # Unpack int32 -> 4x uint8 -> float32
     # Each uint8 represents an exponent in UE8M0 format

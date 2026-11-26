@@ -93,6 +93,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
+    get_device_sm,
     is_cpu,
     is_hip,
     is_npu,
@@ -466,6 +467,29 @@ class FusedMoE(torch.nn.Module):
         )
 
         self.quant_config = quant_config
+        # The PPU1.7 dual-fused MoE runs the down GEMM with K =
+        # intermediate_size / moe_tp_size and the arch-9 grouped fused bf16
+        # kernel requires K % 64 == 0.  Keep the checkpoint value so weight
+        # creation can zero the trailing pad the loader never writes.
+        self.intermediate_size_unpadded = self.intermediate_size_per_partition
+        # Mirror UnquantizedFusedMoEMethod.create_moe_runner: --moe-runner-backend
+        # auto plus the PPU platform hook (SGLANG_SAIL_DEEPGEMM_MOE) also lands
+        # on the DeepGEMM runner.
+        will_use_deep_gemm_runner = self.use_deep_gemm or (
+            get_moe_runner_backend().is_auto()
+            and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
+        )
+        if (
+            will_use_deep_gemm_runner
+            and get_moe_a2a_backend().is_none()
+            and _is_sail
+            and get_device_sm() == 90
+            and quant_config is None
+            and self.intermediate_size_per_partition % 64 != 0
+        ):
+            self.intermediate_size_per_partition = round_up(
+                self.intermediate_size_per_partition, 64
+            )
         self.use_flashinfer_mxfp4_moe = get_moe_runner_backend().is_flashinfer_mxfp4()
         # TODO maybe we should remove this `if`, since `Mxfp4MoEMethod` does another round-up logic
         # Keep the pre-round value: the mxfp4 SM90 CUTLASS post-load processor

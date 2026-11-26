@@ -55,6 +55,11 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers.quantization.unquant import (
+    _is_k_major_bf16_dense,
+    _sail_bf16_dense_enabled,
+    _sail_bf16_dense_linear,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
 from sglang.srt.model_executor.forward_batch_info import (
@@ -1202,6 +1207,15 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif (
+                use_mm_out_dtype
+                and _sail_bf16_dense_enabled()
+                and lm_head.weight.shape[0] > 0
+                and _is_k_major_bf16_dense(
+                    hidden_states, lm_head.weight, embedding_bias
+                )
+            ):
+                logits = _sail_bf16_dense_linear(hidden_states, lm_head.weight)
             else:
                 logits = torch.matmul(
                     hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
