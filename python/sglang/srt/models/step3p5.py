@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import (
@@ -216,9 +217,7 @@ class Step3p5MoEMLP(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
         # router_logits: (num_tokens, n_experts)
         if self.need_fp32_gate:
-            router_logits = torch.matmul(
-                hidden_states.to(torch.float32), self.gate.weight.t().to(torch.float32)
-            )
+            router_logits = linear_bf16_fp32(hidden_states, self.gate.weight)
         else:
             # router_logits: (batch * sequence_length, n_experts)
             router_logits, _ = self.gate(hidden_states)
