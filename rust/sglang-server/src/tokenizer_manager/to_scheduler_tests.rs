@@ -214,8 +214,6 @@ fn test_limits() -> Limits {
         vocab_size: 1000,
         max_req_len: NO_CONTEXT_CEILING,
         max_req_input_len: NO_CONTEXT_CEILING,
-        num_reserved_tokens: 0,
-        allow_auto_truncate: false,
         return_hidden_states_mode: HiddenStatesMode::Null,
         min_output_token_reserve: 1,
     }
@@ -298,7 +296,6 @@ fn omitted_max_new_tokens_under_a_context_length_passes_a_near_limit_prompt() {
 fn draft_scratch_does_not_reduce_the_context_limit() {
     let limits = Limits {
         max_req_len: 10,
-        num_reserved_tokens: 5,
         ..test_limits()
     };
     let mut g = GenerateRequest {
@@ -327,7 +324,6 @@ fn auto_truncate_clamps_and_unknowns_skip() {
     };
     let truncating = Limits {
         max_req_len: 10,
-        allow_auto_truncate: true,
         ..test_limits()
     };
     assert!(check_total_tokens(&mut g, &truncating).is_ok());
@@ -351,10 +347,9 @@ fn auto_truncate_clamps_and_unknowns_skip() {
 /// The remaining context also bounds a default budget. Prompt admission checks still apply.
 #[test]
 fn defaulted_max_new_tokens_is_clamped_before_the_scheduler() {
-    for allow_auto_truncate in [false, true] {
+    {
         let limits = Limits {
             max_req_len: 10,
-            allow_auto_truncate,
             ..test_limits()
         };
         let mut g = GenerateRequest {
@@ -425,26 +420,18 @@ fn input_length_is_checked_unconditionally() {
     assert!(check_total_tokens(&mut g, &limits).is_ok());
 
     // The embedding truncation option does not apply to generation prompts.
-    let truncating = Limits {
-        allow_auto_truncate: true,
-        ..limits
-    };
     let mut g = req(None);
     assert!(matches!(
-        check_total_tokens(&mut g, &truncating),
+        check_total_tokens(&mut g, &limits),
         Err(Error::Validation(_))
     ));
     assert_eq!(g.input_ids.as_deref(), Some(&[1, 2, 3][..]));
-    let reserving = Limits {
-        num_reserved_tokens: 1,
-        ..truncating
-    };
     // Reserved slots are already out of `max_req_input_len`.
     let mut g = GenerateRequest {
         input_ids: Some(vec![1, 2]),
         ..Default::default()
     };
-    assert!(check_total_tokens(&mut g, &reserving).is_ok());
+    assert!(check_total_tokens(&mut g, &limits).is_ok());
     assert_eq!(g.input_ids.as_deref(), Some(&[1, 2][..]), "not cut");
 }
 
@@ -456,7 +443,6 @@ fn input_length_is_checked_unconditionally() {
 fn auto_truncate_cannot_invert_min_and_max_new_tokens() {
     let limits = Limits {
         max_req_len: 10,
-        allow_auto_truncate: true,
         ..test_limits()
     };
     let mut g = GenerateRequest {
@@ -1759,15 +1745,14 @@ fn requested_prompt_ids_are_left_once_final() {
 
 /// A text prompt's ids from the tokenizer pool are final once intake has
 /// fitted them to the context: they are left as it pushes the request, or as
-/// it drops one aborted while in the pool, truncated under auto-truncation.
+/// it drops one aborted while in the pool. Oversized prompts leave no ids.
 #[test]
 fn tokenizer_pool_return_leaves_fitted_prompt_ids() {
-    for (aborted, truncating) in [(false, false), (true, false), (false, true), (true, true)] {
-        let case = format!("aborted={aborted} truncating={truncating}");
+    for (aborted, oversized) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("aborted={aborted} oversized={oversized}");
         let (mut intake, tok_rx, _mm_rx, consumer, _detok_rx) = make_intake_with_tokenizer(false);
-        if truncating {
+        if oversized {
             intake.limits.max_req_input_len = 2;
-            intake.limits.allow_auto_truncate = true;
         }
         let (tx, _rx) = mpsc::channel(8);
         let slot = crate::message::request::PromptTokenIdsSlot::default();
@@ -1793,9 +1778,13 @@ fn tokenizer_pool_return_leaves_fitted_prompt_ids() {
         req.state.apply(Event::TokenizeDone).unwrap();
         intake.drive(req);
 
-        assert_eq!(consumer.drain(16).len(), usize::from(!aborted), "{case}");
-        let expected: &[i64] = if truncating { &[7, 1] } else { &[7, 1, 8] };
-        assert_eq!(slot.get().map(|ids| &ids[..]), Some(expected), "{case}");
+        assert_eq!(
+            consumer.drain(16).len(),
+            usize::from(!aborted && !oversized),
+            "{case}"
+        );
+        let expected = (!oversized).then_some(&[7_i64, 1, 8][..]);
+        assert_eq!(slot.get().map(|ids| &ids[..]), expected, "{case}");
     }
 }
 
