@@ -1594,11 +1594,22 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
         )
     elif _is_sail:
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d,
-            block_size[1],
-            column_major_scales=True,
-        )
+        if list(block_size) == [32, 32]:
+            # Block-32 GEMMs on PPU run through the UE8M0-packed 1D1D kernel.
+            # DeepGEMM packs the fp32 scales itself and requires them
+            # row-major contiguous with exact power-of-two values, so
+            # quantize activations with UE8M0 (pow2) scales.
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d,
+                block_size[1],
+                scale_ue8m0=True,
+            )
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d,
+                block_size[1],
+                column_major_scales=True,
+            )
     else:
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d,

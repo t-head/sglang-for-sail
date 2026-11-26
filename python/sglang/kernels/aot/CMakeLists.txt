@@ -172,11 +172,19 @@ list(APPEND SGL_KERNEL_CUDA_FLAGS
     "--threads=${SGL_KERNEL_COMPILE_THREADS}"
 )
 
+# FlashMLA is enabled by default when CUDA supports sm90a (>= 12.4).
+# Pass -DSGL_KERNEL_ENABLE_FLASHMLA=OFF to skip it.
+set(SGL_KERNEL_FLASHMLA_DEFAULT OFF)
+if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.4")
+    set(SGL_KERNEL_FLASHMLA_DEFAULT ON)
+endif()
+
 option(SGL_KERNEL_ENABLE_BF16             "Enable BF16"             ON)
 option(SGL_KERNEL_ENABLE_FP8              "Enable FP8"              ON)
 option(SGL_KERNEL_ENABLE_FP4              "Enable FP4"              OFF)
 option(SGL_KERNEL_ENABLE_FA3              "Enable FA3"              ${DEFAULT_SGL_KERNEL_ENABLE_FA3})
 option(SGL_KERNEL_ENABLE_FA3_SPARSE_MASK  "Enable FA3 sparse mask kernels" OFF)
+option(SGL_KERNEL_ENABLE_FLASHMLA         "Enable FlashMLA"         ${SGL_KERNEL_FLASHMLA_DEFAULT})
 option(SGL_KERNEL_ENABLE_SM90A            "Enable SM90A"            OFF)
 option(SGL_KERNEL_ENABLE_SM100A           "Enable SM100A"           OFF)
 
@@ -544,7 +552,11 @@ target_link_libraries(spatial_ops PRIVATE ${TORCH_LIBRARIES} c10 cuda)
 install(TARGETS spatial_ops LIBRARY DESTINATION sgl_kernel)
 
 # ============================ Extra Install: FLashMLA ============================= #
-include(${CMAKE_CURRENT_LIST_DIR}/cmake/flashmla.cmake)
+if (SGL_KERNEL_ENABLE_FLASHMLA)
+    include(${CMAKE_CURRENT_LIST_DIR}/cmake/flashmla.cmake)
+else()
+    message(STATUS "FlashMLA is disabled (SGL_KERNEL_ENABLE_FLASHMLA=OFF)")
+endif()
 
 # ============================ Extra Install: triton kernels ============================= #
 install(DIRECTORY "${repo-triton_SOURCE_DIR}/python/triton_kernels/triton_kernels/"
