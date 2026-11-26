@@ -160,6 +160,8 @@ def mega_moe_pre_dispatch(
     shared_block_m: int = 0,
     copy_topk: bool = True,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    expert_offset: int = 0,
+    num_local_experts: int = 2**31 - 1,
 ) -> None:
     if x.shape[0] == 0 and x.stride(0) != x.shape[1]:
         x = x.new_empty(x.shape)
@@ -181,6 +183,8 @@ def mega_moe_pre_dispatch(
         shared_x_sf,
         shared_block_m,
         num_token_non_padded,
+        expert_offset,
+        num_local_experts,
     )
 
 

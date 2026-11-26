@@ -910,8 +910,12 @@ def deep_moe_impl_fused(
         import deep_gemm
 
         assert block_k == 128, "DeepGEMM FP8 activation requires group size 128"
-        a, a_scale = deep_gemm.silu_and_mul_post_quant_fp8(
-            out1, swiglu_limit=swiglu_limit
+        a, a_scale = deep_gemm.activation_and_mul(
+            deep_gemm.ActivationMode.SILU,
+            deep_gemm.QuantMode.FP8_BLOCK,
+            out1,
+            swiglu_limit=swiglu_limit,
+            route_ids=topk_ids,
         )
     elif (
         activation != "situ"
@@ -924,8 +928,13 @@ def deep_moe_impl_fused(
 
             # GEMM2 gathers expanded route rows. Produce its K-major packed
             # SFA directly rather than the native masked MX scale layout.
-            a, a_scale = deep_gemm.silu_and_mul_post_quant_mxfp4(
-                out1, swiglu_limit=swiglu_limit, use_k_major_sf=True
+            a, a_scale = deep_gemm.activation_and_mul(
+                deep_gemm.ActivationMode.SILU,
+                deep_gemm.QuantMode.MXFP4,
+                out1,
+                swiglu_limit=swiglu_limit,
+                scale_layout="k_major",
+                route_ids=topk_ids,
             )
         else:
             from sglang.kernels.ops.elementwise.silu_mul_quant import (
@@ -933,6 +942,25 @@ def deep_moe_impl_fused(
             )
 
             a, a_scale = silu_and_mul_post_quant_mxfp4(out1, swiglu_limit=swiglu_limit)
+    elif (
+        _is_sail_sm90
+        and use_fp8
+        and not per_channel_quant
+        and block_k == 128
+        and not act_scale_col_major
+        and activation != "situ"
+        and gemm1_alpha is None
+        and gemm1_limit is not None
+    ):
+        import deep_gemm
+
+        a, a_scale = deep_gemm.activation_and_mul(
+            deep_gemm.ActivationMode.SILU_STEP,
+            deep_gemm.QuantMode.FP8_BLOCK,
+            out1,
+            swiglu_limit=gemm1_limit,
+            route_ids=topk_ids,
+        )
     else:
         if activation == "situ":
             out2 = situ_and_mul(

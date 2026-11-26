@@ -279,6 +279,20 @@ def _get_compact_all_tokens(
     )
 
 
+def _sail_silu_mode_and_limit(
+    gemm1_clamp_limit: Optional[float], swiglu_limit: Optional[float]
+) -> Tuple[Any, Optional[float]]:
+    """Map swiglu_limit (pre-SiLU) / gemm1_clamp_limit (Step-5, post-SiLU)."""
+    import deep_gemm
+
+    if gemm1_clamp_limit is None:
+        return deep_gemm.ActivationMode.SILU, swiglu_limit
+    assert swiglu_limit is None, (
+        "swiglu_limit and gemm1_clamp_limit are mutually exclusive"
+    )
+    return deep_gemm.ActivationMode.SILU_STEP, gemm1_clamp_limit
+
+
 @dataclass
 class DeepGemmRunnerInput(RunnerInput):
     hidden_states: torch.Tensor
@@ -400,6 +414,23 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         assert self.config.activation in ("silu", "situ")
         assert self.config.is_gated
         self.swiglu_limit = self.config.swiglu_limit
+        # Match the public Triton limit-only SwiGLU contract: clamp AFTER SiLU.
+        # swiglu_limit is a separate pre-SiLU contract used by DSV4.
+        self.silu_clamp = None
+        if (
+            config.activation == "silu"
+            and config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is not None
+        ):
+            from sglang.kernels.ops.activation.silu_clamp_and_mul import (
+                SiluClampAndMulOp,
+            )
+
+            if config.swiglu_limit is not None or config.gate_up_interleaved:
+                raise ValueError(
+                    "Post-SiLU clamp requires split gate/up and no pre-SiLU limit"
+                )
+            self.silu_clamp = SiluClampAndMulOp(limit=config.gemm1_clamp_limit)
         # SM120's contiguous GEMM only consumes standard-layout activations, so
         # it opts out of swizzle regardless of the a2a backend.
         self.use_swizzle = (
@@ -858,14 +889,46 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
             del down_input
+        elif self.silu_clamp is not None:
+            if (
+                _is_sail
+                and _device_sm == 90
+                and scale_block_size == 128
+                and not self.use_swizzle
+            ):
+                import deep_gemm
+
+                mode, limit = _sail_silu_mode_and_limit(
+                    self.config.gemm1_clamp_limit, self.swiglu_limit
+                )
+                down_input_fp8, down_input_scale = deep_gemm.activation_and_mul(
+                    mode,
+                    deep_gemm.QuantMode.FP8_BLOCK,
+                    gateup_output,
+                    swiglu_limit=limit,
+                )
+                del gateup_output
+            else:
+                down_input = self.silu_clamp(gateup_output.view(-1, N))
+                del gateup_output
+                down_input_fp8, down_input_scale = per_token_group_quant(
+                    down_input,
+                    group_size=scale_block_size,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
+                del down_input
         elif _is_sail and _device_sm == 90 and not self.use_swizzle:
             import deep_gemm
 
             assert (
                 scale_block_size == 128
             ), "DeepGEMM FP8 activation requires group size 128"
-            down_input_fp8, down_input_scale = deep_gemm.silu_and_mul_post_quant_fp8(
-                gateup_output, swiglu_limit=self.swiglu_limit
+            down_input_fp8, down_input_scale = deep_gemm.activation_and_mul(
+                deep_gemm.ActivationMode.SILU,
+                deep_gemm.QuantMode.FP8_BLOCK,
+                gateup_output,
+                swiglu_limit=self.swiglu_limit,
             )
             del gateup_output
         elif self.use_swizzle or self.config.silu_mul_keep_fp32:
@@ -1057,6 +1120,18 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 gemm1_clamp_limit=self.config.gemm1_clamp_limit,
                 gate_up_interleaved=self.config.gate_up_interleaved,
             )
+        elif self.silu_clamp is not None:
+            if _is_sail and gateup_output.is_cuda:
+                import deep_gemm
+
+                down_input = deep_gemm.activation_and_mul(
+                    deep_gemm.ActivationMode.SILU_STEP,
+                    deep_gemm.QuantMode.BF16,
+                    gateup_output.view(-1, N),
+                    swiglu_limit=self.config.gemm1_clamp_limit,
+                )
+            else:
+                down_input = self.silu_clamp(gateup_output.view(-1, N))
         else:
             if self.swiglu_limit is not None:
                 gateup_output = _apply_swiglu_limit(
@@ -1499,8 +1574,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del down_input
         else:
-            down_input_fp4, down_input_scale = deep_gemm.silu_and_mul_post_quant_mxfp4(
-                out1, swiglu_limit=self.swiglu_limit, use_k_major_sf=True
+            down_input_fp4, down_input_scale = deep_gemm.activation_and_mul(
+                deep_gemm.ActivationMode.SILU,
+                deep_gemm.QuantMode.MXFP4,
+                out1,
+                swiglu_limit=self.swiglu_limit,
+                scale_layout="k_major",
+                route_ids=topk_ids,
             )
         del out1
 
@@ -1951,24 +2031,38 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 gateup_output, "(grp tok) hidden -> grp tok hidden", grp=num_groups
             )
 
-        down_input = torch.empty(
-            (
-                gateup_output.shape[0],
-                gateup_output.shape[1],
-                gateup_output.shape[2] // 2,
-            ),
-            device=hidden_states_device,
-            dtype=torch.bfloat16,
-        )
+        if self.silu_clamp is not None:
+            if _is_sail and gateup_output.is_cuda:
+                import deep_gemm
 
-        # Act
-        silu_and_mul_masked_fwd(
-            gateup_output,
-            down_input,
-            masked_m,
-            gemm1_alpha=self.config.gemm1_alpha or 0.0,
-            gemm1_clamp_limit=self.config.gemm1_clamp_limit or 0.0,
-        )
+                down_input = deep_gemm.activation_and_mul_masked(
+                    deep_gemm.ActivationMode.SILU_STEP,
+                    deep_gemm.QuantMode.BF16,
+                    gateup_output,
+                    masked_m,
+                    expected_m=expected_m,
+                    swiglu_limit=self.config.gemm1_clamp_limit,
+                )
+            else:
+                down_input = self.silu_clamp(gateup_output.view(-1, n))
+                down_input = down_input.view(*gateup_output.shape[:-1], -1)
+        else:
+            down_input = torch.empty(
+                (
+                    gateup_output.shape[0],
+                    gateup_output.shape[1],
+                    gateup_output.shape[2] // 2,
+                ),
+                device=hidden_states_device,
+                dtype=torch.bfloat16,
+            )
+            silu_and_mul_masked_fwd(
+                gateup_output,
+                down_input,
+                masked_m,
+                gemm1_alpha=self.config.gemm1_alpha or 0.0,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit or 0.0,
+            )
         del gateup_output
 
         # GroupGemm-1
@@ -2302,8 +2396,42 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if self.swiglu_limit is not None:
             swiglu_limit_arg = self.swiglu_limit
 
-        # Act
-        if self.config.activation == "situ":
+        scale_block_size = quant_info.block_shape[1] if quant_info.block_shape else 128
+
+        # Act. DeepGEMM folds the clamp into the quant kernel with FP32
+        # intermediates; the Triton fallback keeps the BF16 product rounding
+        # before FP8 quantization.
+        if self.silu_clamp is not None:
+            if _is_sail and _device_sm == 90 and scale_block_size == 128:
+                import deep_gemm
+
+                mode, limit = _sail_silu_mode_and_limit(
+                    self.config.gemm1_clamp_limit, self.swiglu_limit
+                )
+                down_input, down_input_scale = (
+                    deep_gemm.activation_and_mul_masked(
+                        mode,
+                        deep_gemm.QuantMode.FP8_BLOCK,
+                        gateup_output,
+                        masked_m,
+                        swiglu_limit=limit,
+                        expected_m=expected_m,
+                    )
+                )
+            else:
+                activation = self.silu_clamp(
+                    gateup_output.view(-1, gateup_output.shape[-1])
+                )
+                activation = activation.view(*gateup_output.shape[:-1], -1)
+                down_input, down_input_scale = per_token_group_quant(
+                    activation,
+                    group_size=scale_block_size,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    masked_m=masked_m,
+                    column_major_scales=True,
+                )
+                del activation
+        elif self.config.activation == "situ":
             down_input = torch.empty(
                 (num_groups, m, n // 4),
                 device=hidden_states_device,
@@ -2326,11 +2454,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 import deep_gemm
 
                 down_input, down_input_scale = (
-                    deep_gemm.silu_and_mul_masked_post_quant_mxfp4(
+                    deep_gemm.activation_and_mul_masked(
+                        deep_gemm.ActivationMode.SILU,
+                        deep_gemm.QuantMode.MXFP4,
                         gateup_output,
                         masked_m,
                         swiglu_limit=swiglu_limit_arg,
                         expected_m=expected_m,
+                        scale_layout="native",
                     )
                 )
             else:
@@ -2923,7 +3054,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
     ) = dispatch_output
     assert runner_config.activation in ("silu", "situ")
 
-    if _is_ppu and _device_sm == 90 and quant_info.use_mxfp4:
+    if _is_sail and _device_sm == 90 and quant_info.use_mxfp4:
         # PPU1.7 W4A4 DeepEP normal: skip the expert-contiguous scatter and
         # reuse the TP dual-fused pipeline (moe_align + gather-read fused
         # GEMMs + route-order ep_gather). The dispatched recv layout -- [R, K]
@@ -3264,16 +3395,27 @@ def _varlen_deep_gemm_silu_mul_quant(
             "(silu_and_mul_clamp reads a plain [gate || up] split)"
         )
         assert gemm1_alpha is None, "A8W4 does not support oai-swiglu"
-        return deep_gemm.silu_and_mul_masked_post_quant_mxfp8(
-            gateup_output, masked_m, swiglu_limit
+        mode, limit = _sail_silu_mode_and_limit(gemm1_clamp_limit, swiglu_limit)
+        return deep_gemm.activation_and_mul_masked(
+            mode,
+            deep_gemm.QuantMode.MXFP8,
+            gateup_output,
+            masked_m,
+            swiglu_limit=limit,
+            scale_layout="native",
         )
 
     if _is_sail and _device_sm == 90 and gemm1_alpha is None and not swizzle:
         import deep_gemm
 
         assert group_size == 128, "DeepGEMM FP8 activation requires group size 128"
-        return deep_gemm.silu_and_mul_masked_post_quant_fp8(
-            gateup_output, masked_m, swiglu_limit
+        mode, limit = _sail_silu_mode_and_limit(gemm1_clamp_limit, swiglu_limit)
+        return deep_gemm.activation_and_mul_masked(
+            mode,
+            deep_gemm.QuantMode.FP8_BLOCK,
+            gateup_output,
+            masked_m,
+            swiglu_limit=limit,
         )
 
     # Only a full-width group has the per-token scale contract of the SAIL
