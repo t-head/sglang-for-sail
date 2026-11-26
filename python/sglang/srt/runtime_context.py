@@ -1830,6 +1830,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_cuda": "is_cuda",
     "is_hip": "is_hip",
     "is_ppu": "is_sail",
+    "is_sail": "is_sail",
     "is_npu": "is_npu",
     "is_xpu": "is_xpu",
     "is_musa": "is_musa",

@@ -1692,14 +1692,17 @@ class DeepseekV4AttnBackend(
                 cp_metadata = forward_batch.attn_cp_metadata
             assert cp_metadata is not None
             padded_num_tokens = sum(cp_metadata.per_rank_actual_token)
-            if (
-                swa_replay_start is not None
-                and swa_replay_start.shape[0] < padded_num_tokens
-            ):
-                swa_replay_start = torch.nn.functional.pad(
-                    swa_replay_start,
-                    (0, padded_num_tokens - swa_replay_start.shape[0]),
-                )
+        if (
+            swa_replay_start is not None
+            and swa_replay_start.shape[0] < padded_num_tokens
+        ):
+            # The floor covers the real tail rows only; the expanded positions
+            # carry padding rows (position 0) after them. Floor 0 gives those
+            # rows a single-slot window, matching the padded row count.
+            swa_replay_start = torch.nn.functional.pad(
+                swa_replay_start,
+                (0, padded_num_tokens - swa_replay_start.shape[0]),
+            )
 
         num_write_tokens = (
             out_cache_loc.shape[0] if use_prefill_cuda_graph else num_tokens
@@ -3935,6 +3938,16 @@ class DeepseekV4AttnBackend(
         )
         assert kv_cache is not None
 
+        n = x.shape[0]
+        # Hoisted DP/MLP-sync rows may stop at the live tokens while the
+        # scheduler's out locations still cover the padded batch; the kernel
+        # wants every per-token tensor at the live row count.
+        raw_out_loc = core.raw_out_loc
+        if raw_out_loc is not None and raw_out_loc.shape[0] > n:
+            raw_out_loc = raw_out_loc[:n]
+        if req is not None and req.shape[0] > n:
+            req = req[:n]
+
         if layer.compress_ratio == 1:
             # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.
             if projected is None:
@@ -3943,7 +3956,7 @@ class DeepseekV4AttnBackend(
                 projected,
                 compressor.norm.weight.data,
                 pos,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -3961,7 +3974,7 @@ class DeepseekV4AttnBackend(
                 compressor.norm.weight.data,
                 pos,
                 req,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -3983,6 +3996,9 @@ class DeepseekV4AttnBackend(
                     layout=kv_layout,
                 )
             out_loc = core.c2_out_loc
+
+        if out_loc is not None and out_loc.shape[0] > n:
+            out_loc = out_loc[:n]
 
         indexer = layer.indexer
         if indexer is not None and indexer.owns_k:

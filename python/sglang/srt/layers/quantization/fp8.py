@@ -466,12 +466,15 @@ class Fp8Config(QuantizationConfig):
                 # That kernel only exists in the PPU SM90 build, and only the
                 # deep_gemm runner drives the masked layout it needs.
                 assert _is_sail and get_platform().is_sm90, (
-                    "SGLANG_SAIL_DSV4_W4A8=1 needs PPU SM90; "
+                    "PPU FP4-expert W4A8 (SGLANG_SAIL_DSV4_W4A8 / "
+                    "SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8) needs PPU SM90; "
                     f"got is_sail={_is_sail}, sm90={get_platform().is_sm90}"
                 )
                 assert get_moe_runner_backend().is_deep_gemm(), (
                     f"{get_moe_runner_backend()} is not compatible with "
-                    "SGLANG_SAIL_DSV4_W4A8=1, pass --moe-runner-backend deep_gemm"
+                    "the PPU FP4-expert W4A8 path "
+                    "(SGLANG_SAIL_DSV4_W4A8 / SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8); "
+                    "pass --moe-runner-backend deep_gemm"
                 )
                 return fp8_method
 

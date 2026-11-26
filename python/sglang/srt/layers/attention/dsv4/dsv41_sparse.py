@@ -72,19 +72,31 @@ class RMSNorm(nn.Module):
         return (self.weight * x).to(dtype)
 
 
+def _repeat_requests(req: torch.Tensor, repeats: torch.Tensor, num_tokens) -> torch.Tensor:
+    idx = torch.repeat_interleave(req, repeats)
+    if num_tokens is None or idx.shape[0] == num_tokens:
+        return idx
+    if idx.shape[0] < num_tokens:
+        # MLP-sync token padding (attn_tp alignment) appends rows that belong to
+        # no request; attribute them to the last request so row-aligned consumers
+        # still work. Their outputs are masked by num_token_non_padded.
+        return torch.cat([idx, idx[-1:].expand(num_tokens - idx.shape[0])])
+    return idx[:num_tokens]
+
+
 def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     req = forward_batch.req_pool_indices.to(torch.int64)
     if forward_batch.forward_mode.is_decode():
         return req
     if forward_batch.forward_mode.is_target_verify():
-        return torch.repeat_interleave(
-            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
+        return _repeat_requests(
+            req, int(forward_batch.spec_info.draft_token_num), num_tokens
         )
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
-    return torch.repeat_interleave(
-        req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens
+    return _repeat_requests(
+        req, forward_batch.extend_seq_lens.to(torch.int64), num_tokens
     )
 
 
