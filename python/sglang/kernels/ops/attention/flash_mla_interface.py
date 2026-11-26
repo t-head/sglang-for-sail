@@ -20,7 +20,7 @@ from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
 from sglang.srt.utils import is_sail
 
-_is_sail = is_sail()
+_channelwise_mega = is_sail() and torch.cuda.get_device_capability() != (9, 0)
 
 # MegaAttention only exists from FlashMLA's 2026.09.30 release on; a fork that
 # tracks the pre-Mega interface (e.g. the PPU wheel) exports everything else.
@@ -68,18 +68,15 @@ def _filter_kwargs(fn, kwargs):
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
 
-# The only RoPE / output-cast configuration MegaAttention accepts: both kernel
-# sets assert every one of these values. PPU builds MegaAttention with
-# FLASHMLA_FUSED_OUTPUT_CHANNELWISE=1, which emits one fp32 scale per
-# (token, wv group) over the 8 heads x 512 contraction dim: PPU DeepGEMM has no
-# per-32 UE8M0 fp8_einsum, so wo_a runs on its per-channel path instead.
+# PPU1.7 and Blackwell emit packed per-32 UE8M0 scales. The earlier
+# channelwise PPU build emits one fp32 scale per token and output group.
 _MEGA_FIXED_PARAMS = dict(
     is_rope_neox_style=False,
     rope_dim=64,
-    num_per_channels=4096 if _is_sail else 32,
-    use_tma_aligned_col_major_sf=not _is_sail,
-    round_sf=not _is_sail,
-    use_packed_ue8m0=not _is_sail,
+    num_per_channels=4096 if _channelwise_mega else 32,
+    use_tma_aligned_col_major_sf=not _channelwise_mega,
+    round_sf=not _channelwise_mega,
+    use_packed_ue8m0=not _channelwise_mega,
 )
 
 # The current (use_legacy=False) decode kernel splits the KV only past this

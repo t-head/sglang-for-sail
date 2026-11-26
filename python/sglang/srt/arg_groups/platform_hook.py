@@ -71,9 +71,11 @@ def handle_ppu_backends(server_args: Any):
     envs.SGLANG_SAIL_PLA_CUDA.get()
     if not envs.SGLANG_SAIL_PLA_CUDA.is_set():
         envs.SGLANG_SAIL_PLA_CUDA.set(True)
-    # Disable DeepSeek-V4 topk_v2 on PPU by default.
+    # Disable DeepSeek-V4 topk_v2 on PPU by default. DeepSeek-V4.1's sparse
+    # candidate indexer has no other block-selection kernel, so it keeps it.
     if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-        envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+        if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
+            envs.SGLANG_OPT_USE_TOPK_V2.set(False)
     # K3's Blackwell-specific fused paths cannot run on PPU. Keep the
     # flags false so an explicit environment setting cannot re-enable them.
     # SGLANG_K3_FUSED_FRONT stays at its default (True): the PPU W4A16

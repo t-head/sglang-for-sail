@@ -81,3 +81,28 @@ def build_sparse_indexer_schedule(
         q_dtype,
         CANDIDATE_BLOCK_SIZE,
     )
+
+
+def build_sparse_indexer_schedule_flat(
+    kv_starts: torch.Tensor,
+    kv_ends: torch.Tensor,
+    num_kv_tokens: int,
+    blocks: torch.Tensor,
+    q_dtype: torch.dtype,
+) -> torch.Tensor:
+    """DeepGEMM's schedule for contiguous (flattened-K) sparse blocks:
+    ``kv_starts`` / ``kv_ends`` ``[rows]`` int32 columns into the compact KV of
+    ``num_kv_tokens`` tokens, ``blocks`` ``[rows, num_max_sparse_blocks]`` int32
+    strictly-increasing absolute block ids anchored with ``use_unaligned_ks``
+    (physical token ``id * 8 + kv_starts[row] % 8``)."""
+    import deep_gemm
+
+    return deep_gemm.get_sparse_mqa_logits_metadata(
+        kv_starts,
+        kv_ends,
+        num_kv_tokens,
+        blocks,
+        q_dtype,
+        CANDIDATE_BLOCK_SIZE,
+        True,
+    )
