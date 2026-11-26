@@ -4,10 +4,7 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.utils import is_sail
-
-if is_sail():
-    from acext import int8_gemm as acext_int8_gemm
+from sglang.srt.utils import is_acext_supported
 
 from sgl_kernel import int8_scaled_mm
 from utils import is_sm10x
@@ -36,8 +33,10 @@ def _test_accuracy_once(M, N, K, with_bias, out_dtype, device):
     else:
         bias = None
     ### NOTE: int8_gemm with bias requires acext version >= 1.5.3 or higher.
-    use_acext_gemm = int(os.environ.get("USE_ACEXT_CUDA", 1)) and is_sail()
+    use_acext_gemm = int(os.environ.get("USE_ACEXT_CUDA", 1)) and is_acext_supported()
     if use_acext_gemm:
+        from acext import int8_gemm as acext_int8_gemm
+
         o = acext_int8_gemm(a, b.t(), scale_b, scale_a, bias, out_dtype)
     else:
         o = int8_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)

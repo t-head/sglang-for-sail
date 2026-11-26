@@ -22,10 +22,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
 )
-from sglang.srt.utils import is_sail, set_weight_attrs
-
-if is_sail():
-    import acext
+from sglang.srt.utils import is_acext_supported, set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +167,8 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
     """
 
     def __init__(self, quant_config):
-        assert is_sail(), f"W4AInt8 MoE only supported on ppu now"
+        if not is_acext_supported():
+            raise RuntimeError("W4AInt8 MoE requires acext on SAIL SM80")
         self.quant_config = quant_config
 
     def create_weights(
@@ -267,6 +265,7 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        import acext
         from sglang.srt.layers.moe.moe_runner.acext import (
             _acext_supports_silu_after_clamp,
         )

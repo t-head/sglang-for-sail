@@ -226,6 +226,10 @@ def _get_quantization_config(
 
             quant_config.is_dsv4_fp4_experts = is_deepseek_v4(model_config.hf_config)
             quant_config.dequant_fp4_to_fp8 = envs.SGLANG_DSV4_FP4_DEQUANT.get()
+            quant_config.ppu_w4a8 = (
+                not quant_config.dequant_fp4_to_fp8
+                and envs.SGLANG_SAIL_DSV4_W4A8.get()
+            )
             # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
             nvfp4_meta = model_config.nvfp4_moe_meta
             if nvfp4_meta is not None:

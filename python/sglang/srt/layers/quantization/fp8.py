@@ -281,6 +281,11 @@ class Fp8Config(QuantizationConfig):
         self.is_fp4_experts = is_fp4_experts
         self.dequant_fp4_to_fp8 = False
         self.is_dsv4_fp4_experts = False
+        # PPU SM90 W4A8: keep the experts packed as FP4 and serve MoE through
+        # DeepGEMM's m-grouped masked A8W4 kernel (FP8 activations x FP4
+        # weights). Injected by model_loader; mutually exclusive with
+        # `dequant_fp4_to_fp8`, which wins when both are requested.
+        self.ppu_w4a8 = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
@@ -422,7 +427,17 @@ class Fp8Config(QuantizationConfig):
 
                 return NPUMXFP8OnlineMoEMethod(self)
 
-            if self.is_fp4_experts and _is_sail:
+            # `dequant_fp4_to_fp8` converts the mxfp4 experts to FP8 at load
+            # time and `ppu_w4a8` keeps them packed but still runs them through
+            # Fp8MoEMethod, so in both cases the PPU native-mxfp4 method must
+            # not claim the layer first -- the checks below have to stay
+            # reachable.
+            if (
+                self.is_fp4_experts
+                and _is_sail
+                and not self.dequant_fp4_to_fp8
+                and not self.ppu_w4a8
+            ):
                 from sglang.srt.layers.quantization.mxfp4 import (
                     Mxfp4MoEMethod,
                 )
@@ -432,8 +447,30 @@ class Fp8Config(QuantizationConfig):
             fp8_method = Fp8MoEMethod(self)
 
             if self.is_fp4_experts and self.dequant_fp4_to_fp8:
-                assert get_moe_runner_backend().is_auto(), (
-                    f"{get_moe_runner_backend()} is not compatible with SGLANG_DSV4_FP4_DEQUANT=1"
+                # Post-dequant the experts are plain blockwise-FP8, which the
+                # DeepGEMM runner serves directly (nopad on PPU SM90), so an
+                # explicit deep_gemm backend is as valid as auto here.
+                assert (
+                    get_moe_runner_backend().is_auto()
+                    or get_moe_runner_backend().is_deep_gemm()
+                ), (
+                    f"{get_moe_runner_backend()} is not compatible with "
+                    "SGLANG_DSV4_FP4_DEQUANT=1"
+                )
+                return fp8_method
+
+            if self.is_fp4_experts and self.ppu_w4a8:
+                # True W4A8: FP8 activations against the still-packed FP4
+                # experts, through DeepGEMM's m-grouped masked A8W4 kernel.
+                # That kernel only exists in the PPU SM90 build, and only the
+                # deep_gemm runner drives the masked layout it needs.
+                assert _is_sail and get_platform().is_sm90, (
+                    "SGLANG_SAIL_DSV4_W4A8=1 needs PPU SM90; "
+                    f"got is_sail={_is_sail}, sm90={get_platform().is_sm90}"
+                )
+                assert get_moe_runner_backend().is_deep_gemm(), (
+                    f"{get_moe_runner_backend()} is not compatible with "
+                    "SGLANG_SAIL_DSV4_W4A8=1, pass --moe-runner-backend deep_gemm"
                 )
                 return fp8_method
 
@@ -1509,6 +1546,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.weight_block_size = self.quant_config.weight_block_size
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.dequant_fp4_to_fp8 = self.quant_config.dequant_fp4_to_fp8
+        self.ppu_w4a8 = getattr(self.quant_config, "ppu_w4a8", False)
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;
         # they never call create_moe_runner, so moe_runner_config is unset.
@@ -2255,7 +2293,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
                     return
 
-                if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and will_use_deepgemm:
+                # Both Blackwell mxfp4 and PPU SM90 A8W4 want the FP4 weight
+                # scales pre-packed once at load time into the int32 UE8M0 tile
+                # layout, so the per-forward pack is skipped: `transform_sf_pair_
+                # into_required_layout` then hits the kInt passthrough branch
+                # (`check_ppu_fp4_packed_sf_layout` on PPU) instead of repacking.
+                # The call is arch-dispatched inside deep_gemm, so the same
+                # (1, 32) recipe is correct for both.
+                if (
+                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or self.ppu_w4a8
+                ) and will_use_deepgemm:
                     from deep_gemm import transform_sf_into_required_layout
 
                     for scale_param, weight_param in [
@@ -2264,6 +2311,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     ]:
                         num_experts, n, _ = scale_param.data.shape
                         k = weight_param.shape[2] * 2
+                        if self.ppu_w4a8:
+                            # `get_nv_float4_packed_ue8m0_tensor` silently falls
+                            # back to the SM100 MN-major torch pack when the
+                            # per-group scale count is not a multiple of 4, and
+                            # that layout fails `check_ppu_fp4_packed_sf_layout`
+                            # at run time.
+                            assert num_experts == 1 or (n * (k // 32)) % 4 == 0, (
+                                f"PPU A8W4 needs N*ceil(K/32) % 4 == 0, got "
+                                f"N={n}, K={k}"
+                            )
                         scale_param.data = transform_sf_into_required_layout(
                             scale_param.data,
                             mn=n,
@@ -3010,6 +3067,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
             self._owns_moe_runner = True
+            if self.ppu_w4a8:
+                # W4A8 TP/native EP standard dispatch and DeepEP low-latency
+                # dispatch use the masked runner. The fused FP8xFP8 function
+                # cannot consume packed FP4 expert weights.
+                self.runner.fused_func = None
         else:
             # Direct kernels declare the layout they consume.
             self._moe_runner_backend = moe_runner_backend
@@ -3295,12 +3357,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             quant_info = DeepGemmMoeQuantInfo(
                 w13_weight=w13_weight,
                 w2_weight=w2_weight,
+                b13=getattr(layer, "w13_weight_bias", None),
+                b2=getattr(layer, "w2_weight_bias", None),
                 use_fp8=True,
                 w13_scale=w13_scale,
                 w2_scale=w2_scale,
                 block_shape=block_shape,
                 is_fp4_experts=self.is_fp4_expert,
                 use_mxfp8=self.use_mxfp8,
+                # PPU SM90 A8W4: the kernel pins both scale tensors to a K
+                # granularity of 32, independent of the checkpoint's 128x128
+                # weight blocking carried in `block_shape`.
+                act_gran_k=32 if self.ppu_w4a8 else None,
             )
         elif (
             self.runner.runner_backend.is_flashinfer_trtllm()

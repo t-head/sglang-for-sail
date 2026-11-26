@@ -1791,6 +1791,11 @@ class Envs:
     SGLANG_DSV4_FP4_EXPERTS = EnvBool(True)
     # Set True to dequantize the FP4 experts to FP8 at runtime
     SGLANG_DSV4_FP4_DEQUANT = EnvBool(False)
+    # PPU SM90 only: keep the mxfp4 experts packed and run MoE as true W4A8
+    # (FP8 activations x FP4 weights) through DeepGEMM's m-grouped masked
+    # A8W4 kernel. Mutually exclusive with SGLANG_DSV4_FP4_DEQUANT, which
+    # upconverts the weights instead; DEQUANT wins when both are set.
+    SGLANG_SAIL_DSV4_W4A8 = EnvBool(False)
     # DeepSeek-V4 default when a request carries no reasoning_effort: a
     # deepseek-recipe tier name; unset -> deepseek-recipe's default.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")

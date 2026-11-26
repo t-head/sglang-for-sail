@@ -1910,6 +1910,7 @@ def _fwd_kernel_ep_gather(
     routed_scaling_factor,
     topk_num: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    valid_expert_count: tl.constexpr,
 ):
     cur_block_int32 = tl.program_id(0)
     cur_block = cur_block_int32.to(tl.int64)
@@ -1930,11 +1931,17 @@ def _fwd_kernel_ep_gather(
             expert_id = tl.load(
                 recv_topk_ids + cur_token * recv_topk_ids_stride0 + topk_index
             )
-            if expert_id >= 0:
-                source_token_index_int32 = tl.load(
-                    input_index + cur_token * input_index_stride0 + topk_index
-                )
-                source_token_index = source_token_index_int32.to(tl.int64)
+            valid = expert_id >= 0
+            if valid_expert_count is not None:
+                valid = valid & (expert_id < valid_expert_count)
+            if valid:
+                if input_index is None:
+                    source_token_index = cur_token * topk_num + topk_index
+                else:
+                    source_token_index_int32 = tl.load(
+                        input_index + cur_token * input_index_stride0 + topk_index
+                    )
+                    source_token_index = source_token_index_int32.to(tl.int64)
 
                 acc_weight = tl.load(
                     recv_topk_weight + cur_token * recv_topk_weight_stride0 + topk_index
@@ -1961,10 +1968,12 @@ def ep_gather(
     input_tensor: torch.Tensor,
     recv_topk_ids: torch.Tensor,
     recv_topk_weight: torch.Tensor,
-    input_index: torch.Tensor,
+    input_index: Optional[torch.Tensor],
     output_tensor: torch.Tensor,
     routed_scaling_factor: float = 1.0,
+    valid_expert_count: Optional[int] = None,
 ):
+    """Combine top-k rows, optionally filtering IDs outside the local expert range."""
     num_warps = 2
     num_tokens = output_tensor.shape[0]
     hidden_size = input_tensor.shape[1]
@@ -1989,13 +1998,14 @@ def ep_gather(
         recv_topk_weight.stride(0),
         recv_topk_weight.stride(1),
         input_index,
-        input_index.stride(0),
-        input_index.stride(1),
+        input_index.stride(0) if input_index is not None else 0,
+        input_index.stride(1) if input_index is not None else 0,
         output_tensor,
         output_tensor.stride(0),
         output_tensor.stride(1),
         routed_scaling_factor,
         topk_num=recv_topk_ids.shape[1],
+        valid_expert_count=valid_expert_count,
         num_warps=num_warps,
         BLOCK_D=BLOCK_D,
     )
@@ -2226,6 +2236,7 @@ def moe_ep_deepgemm_preprocess(
     output_dtype: torch.dtype = torch.float8_e4m3fn,
     use_mxfp8: bool = False,
     expert_start: int = 0,
+    act_gran_k: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # For masked grouped GEMM, shape M should be multiple of the block M (current block M: {block_m}) https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/jit_kernels/m_grouped_gemm.py#L165
     m_max = (hidden_states.size(0) // 256 + 1) * 256
@@ -2275,6 +2286,13 @@ def moe_ep_deepgemm_preprocess(
     # scale afterward can change the represented activation by up to 2x.
     from sglang.srt.layers import deep_gemm_wrapper
 
+    if is_fp8 and act_gran_k is not None:
+        assert not (use_mxfp8 or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0), (
+            "A8W4 quantises the activations itself at 1x%d UE8M0 row-major; "
+            "the mxfp8/Blackwell fused scatter emits 1x%d int32 MN-major"
+            % (act_gran_k, block_shape[1] if block_shape else 128)
+        )
+
     if is_fp8 and (use_mxfp8 or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0):
         if block_shape is None:
             block_shape = [128, 128]
@@ -2311,13 +2329,39 @@ def moe_ep_deepgemm_preprocess(
             else:
                 assert len(block_shape) == 2
                 block_k = block_shape[1]
-            hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
+            if act_gran_k is not None:
+                # PPU SM90 A8W4: the kernel's two SF TMA descriptors hardcode a
+                # K granularity of 32 for both operands, so the checkpoint's
+                # weight block_shape (128 for DSV4) cannot be reused for the
+                # activations. UE8M0 fp32 row-major is the only scale flavour
+                # deep_gemm's `get_nv_float4_packed_ue8m0_tensor` will accept
+                # and pack into the int32 layout that selects the A8W4 kernel.
+                from sglang.kernels.ops.quantization.fp8_kernel import (
+                    sglang_per_token_group_quant_fp8,
+                )
+
+                hidden_states, scale = sglang_per_token_group_quant_fp8(
+                    hidden_states,
+                    act_gran_k,
+                    scale_ue8m0=True,
+                    column_major_scales=False,
+                )
+            else:
+                hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
         elif output_dtype == torch.int8:
             assert block_shape is None
             hidden_states, scale = per_token_quant_int8(hidden_states)
         elif output_dtype == torch.uint8:
             # mxfp4
             hidden_states, scale = downcast_to_mxfp(hidden_states, torch.uint8, axis=1)
+            # PPU SM90: leave the scale as raw uint8 E8M0 [T, S] here. The
+            # element-wise fill kernel below can only relocate linearly
+            # strided layouts, while transform_sf_into_required_layout
+            # produces the mn-major int32 GEMM-side SFA layout -- that pack
+            # must happen AFTER the scatter, on the [E, m_max, S] grouped
+            # shape with num_groups=E, which is exactly what
+            # _sm90_mxfp4_activation_scales (deep_gemm_wrapper/entrypoint.py)
+            # does for uint8 inputs. SM89 consumes the raw bytes as before.
         elif output_dtype == torch.bfloat16:
             scale = None
             gateup_input_scale = None
@@ -2327,7 +2371,15 @@ def moe_ep_deepgemm_preprocess(
         # Allocate gateup_input_scale for quantized types
         is_quantized = output_dtype != torch.bfloat16
         if is_quantized:
-            gateup_input_scale = torch.empty(
+            # Rows beyond masked_m are never touched by the scatter below, and
+            # deep_gemm's UE8M0 pack truncates the fp32 exponent field of
+            # whatever it finds there -- uninitialised memory can be NaN/Inf,
+            # whose exponent packs to 255 instead of a regular zero. Mirrors
+            # `DeepGemm/tests/test_ppu_fp8_fp4.py`, which zeroes the SFA padding
+            # rows for the same reason. Costs one memset of the scale buffer
+            # (num_groups * m_max * K/gran_k * 4 bytes) per layer per forward.
+            scale_alloc = torch.zeros if act_gran_k is not None else torch.empty
+            gateup_input_scale = scale_alloc(
                 (gateup_input.size(0), gateup_input.size(1), scale.size(1)),
                 device=hidden_states.device,
                 dtype=scale.dtype,

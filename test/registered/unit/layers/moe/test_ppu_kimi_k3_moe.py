@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.moe.moe_runner import acext as acext_module
+from sglang.srt.utils import common
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,11 +16,23 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestPpuKimiK3Moe(CustomTestCase):
+    def test_acext_skips_version_import_outside_sail_sm80(self):
+        with patch.dict(sys.modules, {"acext": None}):
+            for is_sail, sm in ((False, 80), (True, 86), (True, 89), (True, 90)):
+                with (
+                    self.subTest(is_sail=is_sail, sm=sm),
+                    patch.object(common, "is_sail", return_value=is_sail),
+                    patch.object(common, "get_device_sm", return_value=sm),
+                    common.envs.SGLANG_SAIL_USE_ACEXT_CUDA.override(True),
+                ):
+                    common.check_acext_version_compatibility()
+                    self.assertFalse(common.envs.SGLANG_SAIL_USE_ACEXT_CUDA.get())
+
     def test_acext_situ_falls_back_before_importing_acext(self):
         sentinel = object()
         runner_config = SimpleNamespace(activation="situ")
         with (
-            patch.object(acext_module, "is_sail", return_value=True),
+            patch.object(acext_module, "is_acext_supported", return_value=True),
             patch.object(
                 acext_module,
                 "fused_experts_none_to_triton",

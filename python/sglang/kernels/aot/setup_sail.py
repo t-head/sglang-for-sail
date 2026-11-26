@@ -118,7 +118,7 @@ if compile_threads < 1:
 # emits that itself from the PYTORCH_SAIL_ARCH environment variable (see
 # torch.utils.cpp_extension._get_cuda_arch_flags). Passing a CUDA `-gencode` here
 # makes hgcc fail outright, so the arch selection is left entirely to
-# PYTORCH_SAIL_ARCH (`ppu_10`, `ppu_15`, or a semicolon-separated list).
+# PYTORCH_SAIL_ARCH (`ppu_10`, `ppu_15`, `ppu_17`, or a semicolon-separated list).
 sgl_kernel_cuda_flags = [
     "-DNDEBUG",
     f"-DOPERATOR_NAMESPACE={operator_namespace}",
@@ -236,7 +236,7 @@ extra_link_args = ["-Wl,-rpath,$ORIGIN/../../torch/lib"]
 
 # ======================= Extension Modules ======================= #
 def _make_common_ops():
-    """common_ops for SM80/SM89."""
+    """common_ops for PPU1.0/1.5/1.7 (SM80/SM89/SM90)."""
     nvcc_flags = sgl_kernel_cuda_flags + ["-use_fast_math", "-DSGL_KERNEL_SAIL"]
     return CUDAExtension(
         name="sgl_kernel.common_ops",
