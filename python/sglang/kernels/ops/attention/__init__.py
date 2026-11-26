@@ -404,6 +404,12 @@ for _mod, _fn in [
 del _mod, _fn
 
 _register_op(
+    "attention.dequantize_k_cache_paged_fast_dsa",
+    KernelBackend.TRITON,
+    module="dsa.dequant_k_cache",
+    capabilities=CUDA_ONLY,
+)
+_register_op(
     "attention.pack_prefix_current",
     KernelBackend.TRITON,
     module="dllm_kv_pack",
