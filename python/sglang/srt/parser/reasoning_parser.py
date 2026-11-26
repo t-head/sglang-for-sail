@@ -112,7 +112,6 @@ class BaseReasoningFormatDetector:
 
         # Subclasses can opt into stricter boundary handling without changing
         # the established behavior of detectors that share this base class.
-        self._prefer_tool_start_boundary = False
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
