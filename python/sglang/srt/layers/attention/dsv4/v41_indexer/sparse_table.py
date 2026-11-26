@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.dsv4.topk import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_bf16
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
+from sglang.srt.utils import is_sail
 from sglang.srt.utils.common import async_h2d
 
 from .scoring import (
@@ -123,6 +124,12 @@ class SparseTableBackend:
         candidate_block_size: int,
     ) -> None:
         assert candidate_block_size == CANDIDATE_BLOCK_SIZE
+        # DeepGEMM wants a positive multiple of 4 blocks; the sparse consumer's
+        # top-k reads at most 16384 scores, i.e. 2048 blocks, per row.
+        assert 0 < candidate_topk_blocks <= 2048 and candidate_topk_blocks % 4 == 0, (
+            f"candidate_topk_blocks={candidate_topk_blocks} must be a multiple of 4 "
+            "in [4, 2048]"
+        )
         self.token_to_kv_pool = token_to_kv_pool
         self.page_size = page_size
         self.topk_blocks = candidate_topk_blocks
@@ -285,6 +292,7 @@ class SparseTableBackend:
             table,
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
+            bf16=is_sail(),
             indices=metadata.request_indices,
         )
         main_stream = torch.cuda.current_stream()
@@ -361,6 +369,7 @@ class SparseTableBackend:
                 table,
                 plan,
                 metadata.max_compressed_seq_len,
+                bf16=is_sail(),
                 indices=(
                     metadata.request_indices[rows]
                     if metadata.request_indices is not None

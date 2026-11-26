@@ -20,6 +20,7 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
+from sglang.srt.layers.deep_gemm_wrapper import try_deepgemm_bf16_linear
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -288,6 +289,13 @@ class DSparkAttention(MqaAttentionBase):
 
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
+        # PPU 1.7 (sm90) flashmla supports the standard padded path; older
+        # PPU (!= sm90) skips q padding and lets the backend slice the full
+        # attn_sink per TP rank, so q must keep its local head count there.
+        _ppu_flashmla_unpadded = _is_sail and torch.cuda.get_device_capability() != (
+            9,
+            0,
+        )
         if (
             pool.uniform_fp8
             and not self.q_head_norm
@@ -298,9 +306,7 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        # On PPU q is not padded: the backend slices the full attn_sink per TP
-        # rank to n_local_heads, so q must keep its local head count.
-        elif not _is_sail and self.n_local_heads < _PAD_NUM_HEADS:
+        elif not _ppu_flashmla_unpadded and self.n_local_heads < _PAD_NUM_HEADS:
             q_padded = hidden_states.new_empty(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
@@ -334,9 +340,11 @@ class DSparkAttention(MqaAttentionBase):
 
         if q_padded is not None:
             q = q_padded
-        # PPU expects the full sink and slices it per TP rank itself; feeding it
-        # the rank-local (64-padded) sink would slice twice.
-        attn_sink = self.attn_sink if _is_sail else self._local_attn_sink()
+        # Older PPU (!= sm90) expects the full sink and slices it per TP rank
+        # itself; feeding it the rank-local (64-padded) sink would slice twice.
+        attn_sink = (
+            self.attn_sink if _ppu_flashmla_unpadded else self._local_attn_sink()
+        )
 
         o = attn_backend.forward(
             q=q,
@@ -514,8 +522,15 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     ) -> torch.Tensor:
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
-            return F.linear(latent_states.to(weight.dtype), weight).float()
+            return self._project_bias_bf16(latent_states, weight).float()
         return F.linear(latent_states.float(), weight)
+
+    def _project_bias_bf16(
+        self, latent: torch.Tensor, weight: torch.Tensor
+    ) -> torch.Tensor:
+        latent = latent.to(weight.dtype)
+        bias = try_deepgemm_bf16_linear(latent, weight)
+        return F.linear(latent, weight) if bias is None else bias
 
     def step_bias(
         self,
@@ -534,7 +549,7 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         ]
         if self._opt_markov_w2_bf16:
             # Keep the bias in BF16; the step add upcasts it to FP32.
-            return F.linear(latent.to(weight_local.dtype), weight_local), state
+            return self._project_bias_bf16(latent, weight_local), state
         return F.linear(latent.float(), weight_local), state
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
@@ -1184,7 +1199,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         mapped_rest = mapped_rest.replace(".scale", ".weight_scale_inv")
         if _is_sail:
             if self.quant_config and self.quant_config.get_name() == "fp8":
-                if self.quant_config.is_fp4_experts and "mlp.experts" in mapped_rest:
+                # Only Mxfp4MoEMethod registers w13/w2_weight_scale. PPU SM90
+                # W4A8 serves the still-packed FP4 experts through
+                # Fp8MoEMethod, which registers w13/w2_weight_scale_inv; a
+                # renamed tensor misses params_dict and load_weights drops it
+                # silently, leaving the scales at their torch.ones init.
+                if (
+                    self.quant_config.is_fp4_experts
+                    and "mlp.experts" in mapped_rest
+                    and not getattr(self.quant_config, "ppu_w4a8", False)
+                ):
                     mapped_rest = mapped_rest.replace(
                         ".weight_scale_inv", ".weight_scale"
                     )

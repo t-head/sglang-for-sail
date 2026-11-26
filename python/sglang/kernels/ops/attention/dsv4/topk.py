@@ -6,11 +6,13 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    get_jit_cuda_arch,
     is_arch_support_pdl,
     is_hip_runtime,
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
@@ -35,10 +37,17 @@ def _jit_topk_v2_module(stable_ties: bool = False):
         get_max_active_clusters,
     )
 
-    args = make_cpp_args(is_arch_support_pdl(), stable_ties)
+    use_pdl = is_arch_support_pdl()
+    args = make_cpp_args(use_pdl, stable_ties)
     extra_cuda_cflags = [f"-DSGL_TOPK_STABLE_TIES={int(stable_ties)}"]
-    # Enable each cluster path only when its occupancy probe reports capacity.
-    if is_arch_support_pdl():  # set the persistent cluster size after hopper
+    # PPU1.7 cannot read another CTA's shared memory. Use the same
+    # cluster-free variant for planning and selection, including dense fallback.
+    disable_cluster = is_sail_runtime() and get_jit_cuda_arch().major == 9
+    if disable_cluster:
+        extra_cuda_cflags.extend(
+            ["-DSGL_TOPK_V2_MAX_C8_OCC2=0", "-DSGL_TOPK_V2_MAX_C16_OCC1=0"]
+        )
+    elif use_pdl:  # set the persistent cluster size after hopper
         for cluster_size, occupancy in ((8, 2), (16, 1)):
             try:
                 max_active_clusters = get_max_active_clusters(
@@ -61,7 +70,7 @@ def _jit_topk_v2_module(stable_ties: bool = False):
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
     return load_jit(
-        make_name("topk_v2"),
+        make_name("topk_v2_no_cluster" if disable_cluster else "topk_v2"),
         *args,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],

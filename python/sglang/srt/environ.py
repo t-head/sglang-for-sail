@@ -1919,6 +1919,20 @@ class Envs:
     # candidate structure (block maxima, then only the kept blocks) instead of a
     # full-width pass. 0 restores the dense top-k for A/B.
     SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(True)
+    # Run the DeepSeek-V4.1 ratio-1/2 prefill indexer on the torch path instead
+    # of the DeepGEMM dense fp4 logits kernel (test oracle / fallback).
+    SGLANG_DSV41_TORCH_PREFILL_INDEXER = EnvBool(False)
+    # Score the published candidate blocks with DeepGEMM's contiguous sparse MQA
+    # logits instead of dense per-request scoring (PPU PPU1.7 kernels).
+    SGLANG_SAIL_DSV41_DEEP_GEMM_SPARSE_MQA = EnvBool(True)
+    # Carry the candidates of the ratio-1/2 index layers in DeepGEMM's paged
+    # sparse table (decode scores only the published blocks); off keeps dense
+    # block ids. Only consulted on PPU; SM100 always uses the sparse table.
+    SGLANG_SAIL_DSV41_DEEP_GEMM_PAGED_SPARSE_MQA = EnvBool(True)
+    # DeepSeek-V4.1 ratio-1/2 decode index logits kernel: "deepgemm" (default)
+    # scores with DeepGEMM's paged fp4 logits, "triton" with the in-tree Triton
+    # paged kernel. Any other value keeps the DeepGEMM default.
+    SGLANG_SAIL_DSV41_DECODE_INDEXER = EnvStr("deepgemm")
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
@@ -1958,6 +1972,12 @@ class Envs:
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
+    # Opt-in MegaAttention CP prefill: requires PPU SM90, DeepSeek-V4.1, an
+    # explicit sparse prefill opt-in, and the FlashMLA fused prefill binding.
+    SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL = EnvBool(False)
+    # Fused inverse RoPE and FP8 WO-A with BF16 source weights (FP8_WO_A_GEMM=0).
+    SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL = EnvBool(False)
+    SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE = EnvBool(False)
     # ROCm gfx950: fuse inverse-RoPE into the wo_a mxfp8 quant (aiter
     # inverse_rope_group_quant) instead of a separate fused_rope_inplace + Triton
     # quant. Off by default; requires SGLANG_OPT_FP8_WO_A_GEMM and the aiter op.
@@ -2355,6 +2375,9 @@ class Envs:
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # Fuse the DeepSeek-V4.1 gate GEMM with its sqrtsoftplus top-k routing through
+    # DeepGEMM's bf16_mega_gate kernel (PPU SM90 + deep_gemm MoE runner only).
+    SGLANG_SAIL_USE_MEGA_GATE = EnvBool(True)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
