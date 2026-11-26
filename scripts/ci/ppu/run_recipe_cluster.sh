@@ -549,16 +549,22 @@ PY
     [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
     INPUT_HOST_VOLUMES=""
     case "$mode" in
-        fast_sanity|model_sanity)
-            [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
+        fast_sanity|model_sanity|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
-            case "$PPU_CI_BOARD" in
-                ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
-                OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
-                *) exit 2 ;;
-            esac
-            PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
-                python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+            if [[ "$mode" == unit_test ]]; then
+                [[ "$MODEL_KEY" =~ ^ppu-unit-[01]$ && "$PPU_CI_BOARD" == ZW-M890P &&
+                   "${RECIPE_PPU_COUNT:?}" == 1 && "$RECIPE_NNODES" == 1 &&
+                   -d unit-test-deps && ! -L unit-test-deps ]]
+            else
+                [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
+                case "$PPU_CI_BOARD" in
+                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
+                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
+                    *) exit 2 ;;
+                esac
+                PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
+                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+            fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
             if (( RECIPE_NNODES > 1 )); then
@@ -617,6 +623,8 @@ PY
             if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
                 export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
+            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=130
+            [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=60
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
                 --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \

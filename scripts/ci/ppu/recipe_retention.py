@@ -238,7 +238,7 @@ def retain(environ) -> None:
         "attempt": environ["GITHUB_RUN_ATTEMPT"],
     }
     if (
-        index["tier"] not in {"fast_sanity", "model_sanity"}
+        index["tier"] not in {"fast_sanity", "model_sanity", "light_perf", "unit_test"}
         or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", index["model_key"])
         or not re.fullmatch(r"[0-9a-f]{40}", index["checkout_sha"])
         or not all(re.fullmatch(r"[0-9]+", index[key]) for key in ("run_id", "attempt"))
@@ -371,6 +371,13 @@ def retain(environ) -> None:
                         entries.append(fpath.relative_to(source_dir).as_posix())
             if walk_errors:
                 raise walk_errors[0]
+        if index["tier"] == "light_perf":
+            for results_root in (source_dir / "results", *source_dir.glob("ranks/rank-*/results")):
+                for path in sorted(results_root.glob("one-batch-*/*")):
+                    if path.suffix in (".jsonl", ".log") and _is_safe_relative_regular_file(
+                        source_dir, path
+                    ):
+                        entries.append(path.relative_to(source_dir).as_posix())
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
             staging = Path(staging_dir)
             published = staging / index["model_key"]
@@ -380,7 +387,7 @@ def retain(environ) -> None:
                 source = source_dir / relative_path
                 name = (
                     relative_path
-                    if relative_path.startswith(("results/evalscope/", "ranks/"))
+                    if relative_path.startswith(("results/evalscope/", "results/one-batch-", "ranks/"))
                     else source.name
                 )
                 try:
