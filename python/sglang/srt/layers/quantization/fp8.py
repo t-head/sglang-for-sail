@@ -71,6 +71,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     mxfp8_group_quantize,
     normalize_e4m3fn_to_e4m3fnuz,
     pack_mxfp8_weight_scale_for_deepgemm,
+    prepack_block_fp8_weight_scale_for_deepgemm,
     prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
@@ -791,6 +792,8 @@ class Fp8LinearMethod(LinearMethodBase):
             getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
             is deepgemm_w8a8_block_fp8_linear_with_fallback
         )
+        # Derived from weight_scale_inv; drop it before rebuilding on a reload.
+        layer.register_buffer("weight_scale_inv_ppu_packed", None, persistent=False)
         if self.convert_mxfp8_to_block:
             from sglang.srt.layers.quantization.mxfp8_block_convert import (
                 convert_mxfp8_weight_to_block_fp8,
@@ -951,6 +954,14 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
         if self.block_fp8_as_mxfp8:
             self._prepare_block_fp8_as_mxfp8(layer)
+        elif use_deepgemm_runner:
+            prepack_block_fp8_weight_scale_for_deepgemm(
+                layer,
+                self.weight_block_size,
+                ue8m0_scales=(
+                    getattr(self.quant_config, "scale_fmt", None) == "ue8m0"
+                ),
+            )
 
         # The preshuffle rewrites the weight into a layout only
         # aiter_w8a8_block_fp8_linear can read, so it is correct exactly when
@@ -1459,12 +1470,17 @@ class Fp8LinearMethod(LinearMethodBase):
             extra_kwargs = (
                 {"weight_bf16": cached_weight} if cached_weight is not None else {}
             )
+            # Pre-packed at load time; DeepGEMM then skips the per-call
+            # broadcast + ppu_reshape_permute_and_pack of the weight scale.
+            weight_scale = getattr(layer, "weight_scale_inv_ppu_packed", None)
+            if weight_scale is None:
+                weight_scale = layer.weight_scale_inv
             if isinstance(x, tuple):
                 return self.w8a8_block_fp8_linear(
                     input=x[0],
                     weight=layer.weight,
                     block_size=self.weight_block_size,
-                    weight_scale=layer.weight_scale_inv,
+                    weight_scale=weight_scale,
                     input_scale=x[1],
                     bias=bias,
                     **extra_kwargs,
@@ -1474,7 +1490,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 input=x,
                 weight=layer.weight,
                 block_size=self.weight_block_size,
-                weight_scale=layer.weight_scale_inv,
+                weight_scale=weight_scale,
                 input_scale=None,
                 bias=bias,
                 **extra_kwargs,

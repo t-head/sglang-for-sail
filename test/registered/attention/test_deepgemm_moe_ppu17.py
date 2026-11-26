@@ -54,7 +54,7 @@ DEFAULT_M = (1, 4, 32, 127, 128, 129, 256, 1024)
 # Retain the existing integration test's pointwise FP8 tolerance, with an
 # additional relative L2 bound so a large absolute tolerance cannot hide drift.
 RTOL, ATOL, MAX_REL_L2 = 0.2, 1.0, 0.05
-FUSED_API = "m_grouped_fp8_fp4_gemm_nt_fused"
+FUSED_API = "ppu0017_m_grouped_fp8_fp4_gemm_nt_fused"
 
 
 def positive_int(value):
@@ -209,7 +209,7 @@ def check_device(torch, check, deep_gemm, sglang):
     check.assertEqual(capability[0] * 10 + capability[1], 90)
     for name in (
         FUSED_API,
-        "moe_align_block_size",
+        "ppu0017_moe_align_block_size",
         "activation_and_mul",
         "activation_and_mul_masked",
     ):
@@ -402,7 +402,7 @@ def fill_blockwise_weight(torch, weight, scale):
 def trace_gemms(torch, check, deep_gemm, dtype, topk, biases, activation_outputs=None):
     """Observe the real APIs: one align, two fused GEMMs, shared BM/metadata."""
     calls, align_results = [], []
-    original_align = deep_gemm.moe_align_block_size
+    original_align = deep_gemm.ppu0017_moe_align_block_size
     original_fused = getattr(deep_gemm, FUSED_API)
     operand_dtype = torch.int8 if dtype == "fp4" else torch.float8_e4m3fn
 
@@ -466,7 +466,7 @@ def trace_gemms(torch, check, deep_gemm, dtype, topk, biases, activation_outputs
 
     with (
         patch.object(deep_gemm, FUSED_API, traced_fused),
-        patch.object(deep_gemm, "moe_align_block_size", traced_align),
+        patch.object(deep_gemm, "ppu0017_moe_align_block_size", traced_align),
     ):
         yield calls
     check.assertEqual(len(align_results), 1, "Exactly one align per forward")
@@ -556,7 +556,7 @@ def trace_native_ep(torch, check, deep_gemm, layer, topk, expected_ids):
         ) as reduction,
         patch.object(
             deep_gemm,
-            "m_grouped_fp8_fp4_gemm_nt_masked",
+            "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
             side_effect=AssertionError("Native EP W4A4 must use fused GEMMs"),
         ),
         trace_moe(torch, check, deep_gemm, layer, "fp4", topk) as calls,
@@ -605,7 +605,7 @@ def trace_deepep_mxfp4(torch, check, deep_gemm, layer):
     original_dispatch = layer.dispatcher.dispatch
     original_ll = deep_ep.Buffer.low_latency_dispatch
     original_combine = deep_ep.Buffer.low_latency_combine
-    original_gemm = deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked
+    original_gemm = deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked
     original_activation = deep_gemm.activation_and_mul_masked
 
     def dispatch(*args, **kwargs):
@@ -643,7 +643,7 @@ def trace_deepep_mxfp4(torch, check, deep_gemm, layer):
         check.assertEqual(lhs[1].data_ptr(), expected_scale.data_ptr())
         check.assertEqual(kwargs["recipe_a"], (1, 32))
         check.assertEqual(kwargs["recipe_b"], (1, 32))
-        calls.append(("m_grouped_fp8_fp4_gemm_nt_masked", tuple(rhs[0].shape)))
+        calls.append(("ppu0017_m_grouped_fp8_fp4_gemm_nt_masked", tuple(rhs[0].shape)))
         return original_gemm(lhs, rhs, out, *args, **kwargs)
 
     def activation(*args, **kwargs):
@@ -655,7 +655,7 @@ def trace_deepep_mxfp4(torch, check, deep_gemm, layer):
         patch.object(layer.dispatcher, "dispatch", side_effect=dispatch),
         patch.object(deep_ep.Buffer, "low_latency_dispatch", low_latency),
         patch.object(deep_ep.Buffer, "low_latency_combine", combine),
-        patch.object(deep_gemm, "m_grouped_fp8_fp4_gemm_nt_masked", gemm),
+        patch.object(deep_gemm, "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked", gemm),
         patch.object(deep_gemm, "activation_and_mul_masked", activation),
         patch.object(
             deep_gemm,
@@ -1040,7 +1040,7 @@ def run_masked_activation_cases(torch, check, deep_gemm):
                 def trace():
                     calls, produced = [], []
                     original_act = getattr(deep_gemm, api)
-                    original_gemm = deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked
+                    original_gemm = deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked
 
                     def act(*args, **kwargs):
                         result = original_act(*args, **kwargs)
@@ -1071,7 +1071,9 @@ def run_masked_activation_cases(torch, check, deep_gemm):
                     with (
                         patch.object(deep_gemm, api, act),
                         patch.object(
-                            deep_gemm, "m_grouped_fp8_fp4_gemm_nt_masked", gemm
+                            deep_gemm,
+                            "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
+                            gemm,
                         ),
                     ):
                         yield calls
@@ -1439,7 +1441,7 @@ def run_fp4_cases(
         with trace() as calls:
             output = run()
         torch.cuda.synchronize()
-        gemm_api = "m_grouped_fp8_fp4_gemm_nt_masked" if deepep else FUSED_API
+        gemm_api = "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked" if deepep else FUSED_API
         expected_calls = [(gemm_api, shape) for shape in local_weight_shapes]
         check.assertEqual(calls, expected_calls)
         check.assertEqual(output.shape, hidden.shape)

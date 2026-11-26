@@ -69,6 +69,39 @@ _is_sail = is_sail()
 _device_sm = get_device_sm()  # cached: queried on the per-layer MoE hot path
 
 
+def try_deepgemm_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """BF16 linear on PPU SM90, or None when the caller should use its fallback."""
+    if not (
+        ENABLE_JIT_DEEPGEMM
+        and _is_sail
+        and _device_sm == 90
+        and x.is_cuda
+        and x.device == weight.device
+        and x.ndim == weight.ndim == 2
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.shape[1] == weight.shape[1]
+        and x.stride(1) == weight.stride(1) == 1
+        # TMA outer strides, including the contiguous output, align to 16 bytes.
+        and x.stride(0) % 8 == 0
+        and weight.stride(0) % 8 == 0
+        and weight.shape[0] % 8 == 0
+    ):
+        return None
+
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        return None
+    gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
+    if not callable(gemm):
+        return None
+    out = torch.empty((x.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    gemm(x, weight, out)
+    return out
+
+
 # TODO maybe rename these functions
 def grouped_gemm_nt_f8f8bf16_masked(
     lhs: Tuple[torch.Tensor, torch.Tensor],
@@ -108,8 +141,21 @@ def grouped_gemm_nt_f8f8bf16_masked(
             if recipe_b is not None:
                 fp4_kwargs["recipe_b"] = recipe_b
 
-            # PPU deep_gemm renamed fp8_m_grouped_gemm_nt_masked to
-            # m_grouped_fp8_fp4_gemm_nt_masked
+            if _is_sail and _device_sm == 90:
+                if overlap_args is not None or configs is not None:
+                    raise NotImplementedError(
+                        "PPU 1.7 masked FP8 GEMM does not support overlap or configs"
+                    )
+                return deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
+                    lhs,
+                    rhs,
+                    out,
+                    masked_m,
+                    expected_m,
+                    disable_ue8m0_cast=True,
+                    **fp4_kwargs,
+                )
+
             gemm_fn = (
                 deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked
                 if _is_sail
@@ -169,7 +215,7 @@ def grouped_gemm_nt_f8f4bf16_masked_ue8m0(
     may be row-major fp32 or native packed int32. DeepGEMM checks matching
     SFA/SFB dtypes before packing, so normalize mixed pairs at this boundary.
 
-    The SM90 dispatch in ``m_grouped_fp8_fp4_gemm_nt_masked`` only reaches the
+    The ``ppu0017_m_grouped_fp8_fp4_gemm_nt_masked`` path only reaches the
     A8W4 CUTLASS kernel when the transformed SFA comes back as ``int32``. The
     library produces that for ``gran_k in (16, 32)`` **and**
     ``disable_ue8m0_cast=False`` -- it then packs the caller's fp32 scales into
@@ -203,9 +249,7 @@ def grouped_gemm_nt_f8f4bf16_masked_ue8m0(
 
     num_groups, _, k = lhs[0].shape
     _, n, _ = rhs[0].shape
-    kernel_type = (
-        compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_MASKED_UE8M0
-    )
+    kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_MASKED_UE8M0
 
     _sanity_check_input(lhs)
     _sanity_check_input(rhs)
@@ -234,7 +278,7 @@ def grouped_gemm_nt_f8f4bf16_masked_ue8m0(
         expected_m, n, k, num_groups, kernel_type
     ):
         with configure_deep_gemm_num_sms(None):
-            return deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(
+            return deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
                 lhs,
                 rhs,
                 out,
@@ -345,8 +389,15 @@ def grouped_gemm_nt_bf16_masked(
     with compile_utils.deep_gemm_execution_hook(
         expected_m, n, k, num_groups, kernel_type
     ):
-        # PPU deep_gemm renamed m_grouped_gemm_bf16_bf16_bf16_nt_masked to
-        # m_grouped_bf16_gemm_nt_masked
+        if _is_sail and _device_sm == 90:
+            if overlap_args is not None or configs is not None:
+                raise NotImplementedError(
+                    "PPU 1.7 masked BF16 GEMM does not support overlap or configs"
+                )
+            return deep_gemm.ppu0017_m_grouped_bf16_gemm_nt_masked(
+                a, b, d, masked_m, expected_m
+            )
+
         gemm_fn = (
             deep_gemm.m_grouped_bf16_gemm_nt_masked
             if _is_sail
@@ -425,7 +476,7 @@ def grouped_gemm_nt_f8f8bf16_contig(
                 dict(
                     configs=configs,
                 )
-                if _is_sail and configs is not None
+                if _is_sail and _device_sm != 90 and configs is not None
                 else {}
             ),
         )
@@ -459,7 +510,7 @@ def grouped_gemm_nt_bf16_contig(
                 dict(
                     configs=configs,
                 )
-                if _is_sail and configs is not None
+                if _is_sail and _device_sm != 90 and configs is not None
                 else {}
             ),
         )
@@ -533,19 +584,38 @@ def gemm_nt_f8f8bf16(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _is_sail:
-            # PPU deep_gemm renamed fp8_gemm_nt to fp8_fp4_gemm_nt
+            gemm_fn = (
+                deep_gemm.ppu0017_fp8_fp4_gemm_nt
+                if _device_sm == 90
+                else deep_gemm.fp8_fp4_gemm_nt
+            )
             # Block-32 recipes dispatch to the PPU 1D1D kernel, which only
             # consumes UE8M0-packed scales. DeepGEMM must pack the fp32
             # scales itself (the pack kernel bit-shifts the float exponent,
             # so scales must be exact powers of two), hence the cast stays
             # enabled there. 128-gran recipes keep the pre-packed contract.
-            deep_gemm.fp8_fp4_gemm_nt(
-                lhs,
-                rhs,
-                out,
-                **({"recipe": recipe} if recipe is not None else {}),
-                disable_ue8m0_cast=recipe != (1, 32, 32),
-            )
+            if recipe == (1, 32, 32) and rhs[1].dtype == torch.int:
+                # A pre-packed int32 weight scale only reaches DeepGEMM's int32
+                # passthrough through the A/B recipe pair: the 3-tuple gives the
+                # weight gran_mn=32, and the passthrough requires gran_mn==1, so
+                # the already-packed buffer fails the pre-transform shape check.
+                # Both granularities are 32 here, so the same kernel is selected.
+                gemm_fn(
+                    lhs,
+                    rhs,
+                    out,
+                    recipe_a=(1, 32),
+                    recipe_b=(1, 32),
+                    disable_ue8m0_cast=lhs[1].dtype == torch.int,
+                )
+            else:
+                gemm_fn(
+                    lhs,
+                    rhs,
+                    out,
+                    **({"recipe": recipe} if recipe is not None else {}),
+                    disable_ue8m0_cast=recipe != (1, 32, 32),
+                )
         else:
             deep_gemm.fp8_gemm_nt(
                 lhs,
@@ -572,7 +642,12 @@ def gemm_nt_mxfp8_f8f8bf16(
     disable_cast = lhs[1].dtype == torch.int and rhs[1].dtype == torch.int
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
-        deep_gemm.fp8_fp4_gemm_nt(
+        gemm_fn = (
+            deep_gemm.ppu0017_fp8_fp4_gemm_nt
+            if _is_sail and _device_sm == 90
+            else deep_gemm.fp8_fp4_gemm_nt
+        )
+        gemm_fn(
             lhs,
             rhs,
             out,
@@ -621,12 +696,16 @@ def gemm_nt_bf16bf16bf16(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         # PPU deep_gemm exposes the dense BF16 GEMM as bf16_gemm_nt (the output
-        # dtype follows `out`), and takes configs as a keyword argument.
+        # dtype follows `out`), and takes configs on PPU 1.5.
         deep_gemm.bf16_gemm_nt(
             lhs,
             rhs,
             out,
-            **(dict(configs=configs) if configs is not None else {}),
+            **(
+                dict(configs=configs)
+                if _device_sm != 90 and configs is not None
+                else {}
+            ),
         )
 
 
@@ -640,6 +719,19 @@ def tf32_hc_prenorm_gemm(
     if x.shape[0] == 0:
         return
     deep_gemm.tf32_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=num_splits)
+
+
+def _ppu17_nopad_routing(a: torch.Tensor, b: torch.Tensor, m_indices: torch.Tensor):
+    """Rebuild fused routing metadata for a compact (nopad) expert-sorted A.
+
+    PPU1.7 dropped the nopad kernels, so the compact layout is fed to the
+    fused kernel as topk=1 routes: each A row is one route whose expert id is
+    m_indices[row] (-1 for block-align padding). The fused kernel then skips
+    the -1 rows, which reproduces the old m_rows bound, and scatters D back to
+    the same row order.
+    """
+    topk_ids = m_indices.contiguous().view(-1, 1).to(torch.int32)
+    return deep_gemm.ppu0017_moe_align_block_size(a, b, topk_ids)
 
 
 def grouped_gemm_nt_f8f8bf16_nopad(
@@ -665,15 +757,24 @@ def grouped_gemm_nt_f8f8bf16_nopad(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _is_sail and _device_sm == 90:
-            # PPU1.7 (sm>=89): renamed API, different params, no m_indices/configs
-            # SFA accepts 2D [M, K//128] same as Contiguous (gemm.hpp num_groups_a=nullopt)
-            expected_m = (m + num_groups - 1) // num_groups
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_nopad(
+            # PPU1.7 has no nopad kernel; the fused one accepts the compact
+            # expert-sorted A as topk=1 routes and gathers by the routing ids.
+            # SFA stays raw per-token float, same as the old nopad contract.
+            (
+                block_m,
+                expert_ids_and_cumsum,
+                sorted_token_ids,
+                aligned_num_m_blocks,
+            ) = _ppu17_nopad_routing(lhs[0], rhs[0], m_indices)
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 lhs,
                 rhs,
                 out,
-                m_rows,
-                expected_m,
+                sorted_token_ids,
+                expert_ids_and_cumsum,
+                aligned_num_m_blocks,
+                block_m=block_m,
+                topk=1,
                 disable_ue8m0_cast=True,
             )
         else:
@@ -830,10 +931,10 @@ def gemm_nt_f4f4bf16(
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _device_sm == 90:
             # PPU1.7: gemm_fp4_fp4_bf16_nt is not available;
-            # route through fp8_fp4_gemm_nt which supports FP4xFP4 on SM90.
+            # route through ppu0017_fp8_fp4_gemm_nt for FP4xFP4.
             lhs_scale_fp32 = _unpack_mxfp4_scales_to_fp32(lhs[1])
             rhs_scale_fp32 = _unpack_mxfp4_scales_to_fp32(rhs[1])
-            deep_gemm.fp8_fp4_gemm_nt(
+            deep_gemm.ppu0017_fp8_fp4_gemm_nt(
                 (_as_packed_fp4(lhs[0]), lhs_scale_fp32),
                 (_as_packed_fp4(rhs[0]), rhs_scale_fp32),
                 out,
@@ -879,7 +980,7 @@ def grouped_gemm_nt_f4f4bf16_masked(
             with configure_deep_gemm_num_sms(
                 overlap_args.num_sms if overlap_args is not None else None
             ):
-                deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(
+                deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
                     (_as_packed_fp4(lhs[0]), act_scales),
                     (_as_packed_fp4(rhs[0]), rhs[1]),
                     out,
@@ -923,10 +1024,9 @@ def _unpack_mxfp4_scales_to_fp32(
     """Convert E8M0 MXFP4 scales to fp32 at 1x32 granularity.
 
     Input: uint8 tensor of shape [..., S] (raw E8M0, one byte per 32-element
-           group, e.g. the masked standard-dispatch scatter in
-           moe_ep_deepgemm_preprocess), or uint16 tensor of shape [..., S//2]
-           (pair-packed, output of preprocess_mxfp4_scales, possibly
-           transposed-contiguous).
+           group, e.g. an SM89-style scatter that relocates scales as bytes),
+           or uint16 tensor of shape [..., S//2] (pair-packed, output of
+           preprocess_mxfp4_scales, possibly transposed-contiguous).
     Output: fp32 tensor of shape [..., S] contiguous, where S = logical_k // 32.
 
     Each uint16 packs two adjacent E8M0 exponent bytes (lo = even group, hi = odd
@@ -951,9 +1051,8 @@ def _sm90_mxfp4_activation_scales(scales, m, logical_k, num_groups=None):
         return scales
     # uint8 (raw scatter) and uint16 (pair-packed) inputs share the same
     # pipeline: decode E8M0 to fp32, then pack into the mn-major int32 GEMM
-    # layout here -- after the scatter, on the [num_groups, m, S] grouped
-    # shape, keeping the GEMM-side layout out of the element-wise fill
-    # kernel, which can only relocate linearly strided layouts.
+    # layout here. The PPU masked standard-dispatch scatter already emits
+    # that layout (PACK_UE8M0_SAIL) and takes the passthrough above.
     return deep_gemm.transform_sf_into_required_layout(
         _unpack_mxfp4_scales_to_fp32(scales),
         m,
@@ -961,47 +1060,6 @@ def _sm90_mxfp4_activation_scales(scales, m, logical_k, num_groups=None):
         (1, 32),
         num_groups=num_groups,
     )
-
-
-def _round_up(x: int, y: int) -> int:
-    return ((x + y - 1) // y) * y
-
-
-def _pad_sfa_per_expert_128(sfa: torch.Tensor, m_rows: torch.Tensor) -> torch.Tensor:
-    """Pad a compact expert-sorted SFA into the per-expert 128-aligned layout.
-
-    The SM90 FP4 nopad kernel keeps A compact but requires SFA to carry
-    sum(align(m_rows[e], 128)) rows in expert order, each expert's tail
-    zero-filled (csrc/apis/gemm.hpp L511-527 + tests/test_ppu_fp4.py
-    build_case).  Input ``sfa`` is the compact [sum(m_e), sf_k] activation
-    scale whose rows are already expert-sorted (moe_align stable order); this
-    scatters them to their 128-aligned per-expert offsets.
-
-    All index math is device-side (cumsum/searchsorted/index_copy_) so it is
-    CUDA-graph safe, and the buffer size is a host-computable upper bound
-    round_up(P + 127*min(E, P), 128) >= sum(align(m_e, 128)); the kernel
-    indexes SFA via m_rows, so the extra rows are never read.
-    """
-    total_m, sf_k = sfa.shape
-    num_groups = m_rows.shape[0]
-    device = sfa.device
-    # Host-computable worst case for sum(align(m_e, 128)) -- no .item() sync.
-    sfa_rows = _round_up(total_m + 127 * min(num_groups, total_m), 128)
-    counts = m_rows.to(torch.int64)
-    aligned = (counts + 127) // 128 * 128
-    comp_off = torch.zeros(num_groups, dtype=torch.int64, device=device)
-    pad_off = torch.zeros(num_groups, dtype=torch.int64, device=device)
-    if num_groups > 1:
-        comp_off[1:] = torch.cumsum(counts[:-1], 0)
-        pad_off[1:] = torch.cumsum(aligned[:-1], 0)
-    # Expert id owning each compact row: ends[e] = comp_off[e] + counts[e].
-    ends = comp_off + counts
-    rows = torch.arange(total_m, dtype=torch.int64, device=device)
-    e_of_row = torch.searchsorted(ends, rows, right=True)
-    dest = rows + (pad_off - comp_off)[e_of_row]
-    padded = torch.zeros((sfa_rows, sf_k), dtype=sfa.dtype, device=device)
-    padded.index_copy_(0, dest, sfa)
-    return padded
 
 
 def grouped_gemm_nt_f4f4bf16_nopad(
@@ -1026,37 +1084,39 @@ def grouped_gemm_nt_f4f4bf16_nopad(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _device_sm == 90:
-            # PPU1.7: m_grouped_gemm_fp4_fp4_bf16_nt_nopad is not available;
-            # route through m_grouped_fp8_fp4_gemm_nt_nopad, whose FP4xFP4
-            # branch (csrc/apis/gemm.hpp) natively supports packed FP4 A/B on
-            # SM90. Feed the true 1x32 fp32 scales -- do NOT max-pool the
-            # activation scale to 1x128: the FP4 branch asserts
-            # gran_k_a == gran_k_b in {16, 32}. recipe_a and recipe_b must be
-            # passed together, mirroring the masked wrapper above.
-            # Layout contract (csrc/apis/gemm.hpp L511-527 + tests build_case):
-            # A stays COMPACT [sum(m_e), k/2] (caller keeps block_align=1), but
-            # SFA must carry sum(align(m_rows[e], 128)) zero-padded rows in
-            # expert order (sfa.size(0) % 128 == 0). Pad the compact activation
-            # scale here so a single compact permute feeds both A and SFA.
-            assert (
-                m_rows is not None
-            ), "FP4 nopad on SM90 needs per-expert counts (m_rows) to pad SFA"
+            # PPU1.7 has no FP4 nopad kernel; feed the compact expert-sorted A
+            # to the fused kernel as topk=1 routes. Its FP4 branch
+            # (csrc/apis/gemm.hpp) gathers A and SFA by the routing ids, so SFA
+            # stays raw token-order at the true 1x32 granularity -- the old
+            # per-expert 128-row padding is no longer part of the contract.
+            # recipe_a and recipe_b must be passed together, mirroring the
+            # fused wrapper above.
             act_scale_fp32 = _unpack_mxfp4_scales_to_fp32(lhs[1])  # [m, logical_k//32]
-            act_scale_fp32 = _pad_sfa_per_expert_128(act_scale_fp32, m_rows)
+            a_q = _as_packed_fp4(lhs[0])
+            b_q = _as_packed_fp4(rhs[0])
             # SM90 weights are prepared once at load time.
             assert rhs[1].dtype == torch.int32, "SM90 FP4 weights must be preprocessed"
-            expected_m = (m + num_groups - 1) // num_groups
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_nopad(
-                (_as_packed_fp4(lhs[0]), act_scale_fp32),
-                (_as_packed_fp4(rhs[0]), rhs[1]),
+            (
+                block_m,
+                expert_ids_and_cumsum,
+                sorted_token_ids,
+                aligned_num_m_blocks,
+            ) = _ppu17_nopad_routing(a_q, b_q, m_indices)
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
+                (a_q, act_scale_fp32),
+                (b_q, rhs[1]),
                 out,
-                m_rows,
-                expected_m,
+                sorted_token_ids,
+                expert_ids_and_cumsum,
+                aligned_num_m_blocks,
+                block_m=block_m,
+                topk=1,
                 recipe_a=(1, 32),
                 recipe_b=(1, 32),
                 disable_ue8m0_cast=False,
             )
-            # The fp8_fp4 nopad kernel has no bias epilogue; emulate post-hoc.
+            # The fused call carries no bias here; emulate post-hoc to keep the
+            # nopad contract (per-expert bias added on the compact route rows).
             if bias is not None:
                 out.add_(bias[m_indices])
         else:
@@ -1209,9 +1269,9 @@ def grouped_gemm_nt_bf16bf16bf16_fused(
     configs: Tuple,
 ):
     assert _is_sail, f"only ppu deepgemm support {__name__}"
-    assert isinstance(
-        configs, tuple
-    ), "configs is required for fused variants (provided by moe_align_block_size)"
+    assert isinstance(configs, tuple), (
+        "configs is required for fused variants (provided by moe_align_block_size)"
+    )
 
     m, k = lhs.shape
     num_groups, n, _ = rhs.shape
@@ -1241,9 +1301,9 @@ def grouped_gemm_nt_i8i8bf16_fused(
     configs: Tuple,
 ):
     assert _is_sail, f"only ppu deepgemm support {__name__}"
-    assert isinstance(
-        configs, tuple
-    ), "configs is required for fused variants (provided by moe_align_block_size)"
+    assert isinstance(configs, tuple), (
+        "configs is required for fused variants (provided by moe_align_block_size)"
+    )
 
     m, k = lhs[0].shape
     num_groups, n, _ = rhs[0].shape
@@ -1288,7 +1348,7 @@ if _is_sail and _device_sm == 90:
             block_m=block_m,
             with_bias=bias is not None,
         ):
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_fused(
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 lhs,
                 rhs,
                 out,
@@ -1307,12 +1367,12 @@ if _is_sail and _device_sm == 90:
         topk_ids: torch.Tensor,
         perchannel_quant: bool = False,
     ):
-        assert (
-            not perchannel_quant
-        ), "PPU1.7 moe_align_block_size does not support perchannel_quant"
+        assert not perchannel_quant, (
+            "PPU1.7 moe_align_block_size does not support perchannel_quant"
+        )
         if A.dtype == torch.uint8:
             A, B = _as_packed_fp4(A), _as_packed_fp4(B)
-        return deep_gemm.moe_align_block_size(A, B, topk_ids)
+        return deep_gemm.ppu0017_moe_align_block_size(A, B, topk_ids)
 
     def grouped_gemm_nt_f4f4bf16_fused(
         lhs: Tuple[torch.Tensor, torch.Tensor],
@@ -1352,7 +1412,7 @@ if _is_sail and _device_sm == 90:
                 assert lhs[1].dtype in (torch.uint8, torch.uint16)
                 act_scales = lhs[1].reshape(-1).view(torch.int32).view(m, -1)
             assert rhs[1].dtype == torch.int32, "SM90 FP4 weights must be preprocessed"
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_fused(
+            deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 (_as_packed_fp4(lhs[0]), act_scales),
                 (_as_packed_fp4(rhs[0]), rhs[1]),
                 out,
@@ -1365,6 +1425,51 @@ if _is_sail and _device_sm == 90:
                 recipe_a=(1, 32),
                 recipe_b=(1, 32),
                 disable_ue8m0_cast=False,
+            )
+
+    def grouped_gemm_nt_bf16bf16bf16_fused(
+        lhs: Tuple[torch.Tensor, Optional[torch.Tensor]],
+        rhs: Tuple[torch.Tensor, Optional[torch.Tensor]],
+        out: torch.Tensor,
+        sorted_token_ids: torch.Tensor,
+        expert_ids_and_cumsum: torch.Tensor,
+        aligned_num_m_blocks: torch.Tensor,
+        block_m: int,
+        topk: int,
+        bias: Optional[torch.Tensor] = None,
+    ):
+        # Unquant bf16 rides the arch-9 fused MoE kernel; the scale slots stay
+        # in the signature so the runner shares the FP8/FP4 call shape.
+        assert lhs[1] is None and rhs[1] is None, "bf16 fused MoE has no scales"
+        a, b = lhs[0], rhs[0]
+        m, k = a.shape
+        num_groups, n, bk = b.shape
+        k_aligned = (max(k, bk) + 63) // 64 * 64
+        if k != k_aligned:
+            a = torch.nn.functional.pad(a, (0, k_aligned - k))
+        if bk != k_aligned:
+            b = torch.nn.functional.pad(b, (0, k_aligned - bk))
+        kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_BF16_FUSED
+        with compile_utils.deep_gemm_execution_hook(
+            m,
+            n,
+            k_aligned,
+            num_groups,
+            kernel_type,
+            topk=topk,
+            block_m=block_m,
+            with_bias=bias is not None,
+        ):
+            deep_gemm.ppu0017_m_grouped_bf16_gemm_nt_fused(
+                a,
+                b,
+                out,
+                sorted_token_ids,
+                expert_ids_and_cumsum,
+                aligned_num_m_blocks,
+                block_m=block_m,
+                topk=topk,
+                bias=bias,
             )
 
 else:

@@ -14,6 +14,7 @@ from sglang.benchmark.deepseek_utils import (
 from sglang.kernels.ops.gemm.fp8_kernel import (
     w8a8_block_fp8_matmul_deepgemm as w8a8_block_fp8_matmul,
 )
+from sglang.srt.utils import get_device_sm, is_sail
 
 
 # Adapted from https://github.com/tile-ai/tilelang/blob/a8cfdce92795cb861c9033573534653ee040b5ed/examples/deepseek_deepgemm/example_deepgemm_fp8_2xAcc.py#L1
@@ -106,7 +107,12 @@ def fp8_gemm_deepgemm(
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
 
     # Run DeepGEMM kernel
-    deep_gemm.fp8_gemm_nt((x_fp8, x_scale), (y_fp8, y_scale), out)
+    gemm_fn = (
+        deep_gemm.ppu0017_fp8_gemm_nt
+        if is_sail() and get_device_sm() == 90
+        else deep_gemm.fp8_gemm_nt
+    )
+    gemm_fn((x_fp8, x_scale), (y_fp8, y_scale), out)
     return out
 
 

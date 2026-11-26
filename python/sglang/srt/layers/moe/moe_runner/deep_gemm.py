@@ -519,7 +519,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                         runner_input, quant_info, running_state
                     )
                 elif quant_info.use_fp8:
-                    if not quant_info.per_channel_quant:
+                    if runner_input.use_fused:
+                        hidden_states = self._run_fp8_fused_gemm(
+                            runner_input, quant_info, running_state
+                        )
+                    elif not quant_info.per_channel_quant:
                         hidden_states = self._run_contiguous_gemm(
                             runner_input, quant_info, running_state
                         )
@@ -1588,6 +1592,108 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fused(
             (down_input_fp4, down_input_scale),
             w2_weight_quant,
+            out3,
+            sorted_token_ids,
+            expert_ids_and_cumsum,
+            aligned_num_m_blocks,
+            block_m=block_m,
+            topk=1,
+            bias=quant_info.b2,
+        )
+        return out3
+
+    def _run_fp8_fused_gemm(
+        self,
+        runner_input: DeepGemmRunnerInput,
+        quant_info: DeepGemmMoeQuantInfo,
+        running_state: dict,
+    ) -> torch.Tensor:
+        """PPU SM90 FP8 DeepEP normal: the TP dual-fused pipeline.
+
+        Same layout contract as ``_run_fp4_fused_gemm``: moe_align_block_size
+        regroups the dispatched (token, slot) pairs -- inactive slots carry
+        expert id -1 -- and the gather-read GEMMs write a dense [R * topk, *]
+        route-order output that ep_gather (input_index=None) reduces back to
+        [R, K] with expert_id >= 0 filtering.
+        """
+        import deep_gemm
+
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        hidden_states = runner_input.hidden_states
+        hidden_states_scale = runner_input.hidden_states_scale
+        topk_ids = running_state["topk_ids"].to(torch.int32)
+        num_recv_tokens, K = running_state["hidden_states_shape"]
+        topk = topk_ids.shape[1]
+        rows = num_recv_tokens * topk
+        device = hidden_states.device
+        N = quant_info.w13_weight.size(1)
+        block_k = quant_info.block_shape[1]
+
+        if rows <= 0:
+            return torch.zeros((0, K), dtype=torch.bfloat16, device=device)
+
+        w13_weight_fp8 = (quant_info.w13_weight, quant_info.w13_scale)
+        w2_weight_fp8 = (quant_info.w2_weight, quant_info.w2_scale)
+
+        out1 = torch.empty((rows, N), device=device, dtype=torch.bfloat16)
+        block_m, expert_ids_and_cumsum, sorted_token_ids, aligned_num_m_blocks = (
+            deep_gemm_wrapper.moe_align_block_size(
+                hidden_states, quant_info.w13_weight, topk_ids
+            )
+        )
+        deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_fused(
+            (hidden_states, hidden_states_scale),
+            w13_weight_fp8,
+            out1,
+            sorted_token_ids,
+            expert_ids_and_cumsum,
+            aligned_num_m_blocks,
+            block_m=block_m,
+            topk=topk,
+            bias=quant_info.b13,
+        )
+        dispose_tensor(hidden_states)
+        if hidden_states_scale is not None:
+            dispose_tensor(hidden_states_scale)
+
+        if self.config.activation == "situ":
+            out2 = torch.empty((rows, N // 2), device=device, dtype=torch.bfloat16)
+            self._apply_situ_and_mul(out1, out2)
+            del out1
+        elif self.config.gemm1_alpha is not None:
+            out2 = _apply_oai_swiglu(
+                out1,
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
+                gate_up_interleaved=self.config.gate_up_interleaved,
+            )
+            del out1
+        else:
+            # The fused kernel writes route order; the activation needs the
+            # same (token, slot) ids the align step used.
+            out2 = None
+            down_input_fp8, down_input_scale = deep_gemm.activation_and_mul(
+                deep_gemm.ActivationMode.SILU,
+                deep_gemm.QuantMode.FP8_BLOCK,
+                out1,
+                swiglu_limit=self.swiglu_limit,
+                route_ids=topk_ids,
+            )
+            del out1
+
+        if out2 is not None:
+            down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
+                out2, block_k, column_major_scales=False
+            )
+            del out2
+
+        out3 = torch.empty((rows, K), device=device, dtype=torch.bfloat16)
+        deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_fused(
+            (down_input_fp8, down_input_scale),
+            w2_weight_fp8,
             out3,
             sorted_token_ids,
             expert_ids_and_cumsum,
@@ -3040,7 +3146,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
     if _is_sail and _device_sm == 90 and quant_info.act_gran_k == 32:
         raise NotImplementedError(
             "PPU1.7 W4A8 EP requires masked dispatch; "
-            "DeepEP normal uses contiguous GEMMs. Use low_latency mode."
+            "DeepEP normal uses the fused FP8/W4A4 GEMMs. Use low_latency mode."
         )
 
     from sglang.kernels.ops.moe.ep_moe_kernels import ep_scatter, ep_scatter_sail
@@ -3054,14 +3160,17 @@ def pre_permute_deepep_normal_to_deep_gemm(
     ) = dispatch_output
     assert runner_config.activation in ("silu", "situ")
 
-    if _is_sail and _device_sm == 90 and quant_info.use_mxfp4:
-        # PPU1.7 W4A4 DeepEP normal: skip the expert-contiguous scatter and
+    if _is_sail and _device_sm == 90 and (quant_info.use_fp8 or quant_info.use_mxfp4):
+        # PPU1.7 FP8/W4A4 DeepEP normal: skip the expert-contiguous scatter and
         # reuse the TP dual-fused pipeline (moe_align + gather-read fused
         # GEMMs + route-order ep_gather). The dispatched recv layout -- [R, K]
         # rows plus topk_ids [R, topk] holding local expert ids and -1 for
         # remote slots -- is structurally identical to standard dispatch, and
         # ep_gather filters expert_id < 0 slots, so the garbage rows the
         # fused GEMMs leave at inactive slots never reach the combine input.
+        assert not quant_info.per_channel_quant, (
+            "PPU1.7 fused DeepEP normal requires block-wise activation quant"
+        )
         running_state["hidden_states_shape"] = hidden_states.shape
         running_state["hidden_states_device"] = hidden_states.device
         running_state["hidden_states_dtype"] = hidden_states.dtype
@@ -3415,6 +3524,7 @@ def _varlen_deep_gemm_silu_mul_quant(
             deep_gemm.QuantMode.FP8_BLOCK,
             gateup_output,
             masked_m,
+            expected_m=expected_m,
             swiglu_limit=limit,
         )
 

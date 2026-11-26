@@ -697,11 +697,10 @@ def deep_moe_impl_fused(
         w1_scale = w1_scale.unsqueeze(-1) if w1_scale.ndim != w1.ndim else w1_scale
         w2_scale = w2_scale.unsqueeze(-1) if w2_scale.ndim != w2.ndim else w2_scale
 
-    # PPU1.7 FP8 and W4A4 TP always use dual fused; the TP switch controls legacy paths.
+    # PPU1.7 bf16/FP8/FP4 always use dual fused; the TP switch controls legacy paths.
+    use_sm90_fused = _is_sail_sm90 and not (use_int8 or use_w4a16)
     use_fused_path = (
-        False
-        if _is_sail_sm90 and (use_fp8 or use_mxfp4)
-        else envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+        False if use_sm90_fused else envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
     )
 
     # PPU DeepGEMM 1.7 reads the fp8 activation scales of both the nopad and
@@ -762,13 +761,15 @@ def deep_moe_impl_fused(
             th_nvtx_range_push(f"P_MoE,{_moe_tag}")
         _nvtx_moe_pushed = True
 
-    if _is_sail_sm90 and (use_fp8 or use_mxfp4):
-        # PPU1.7 FP8 and opted-in FP4 share one align and BM across both fused GEMMs.
-        fused_gemm = (
-            deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fused
-            if use_mxfp4
-            else deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_fused
-        )
+    if use_sm90_fused:
+        # PPU1.7 bf16, FP8 and opted-in FP4 share one align and BM across both
+        # fused GEMMs.
+        if use_mxfp4:
+            fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fused
+        elif use_fp8:
+            fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_fused
+        else:
+            fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused
         (
             block_m,
             expert_ids_and_cumsum,
@@ -1014,7 +1015,7 @@ def deep_moe_impl_fused(
         (num_tokens_padded, K), device=hidden_states.device, dtype=torch.bfloat16
     )
 
-    if _is_sail_sm90 and (use_fp8 or use_mxfp4):
+    if use_sm90_fused:
         fused_gemm(
             (a, a_scale),
             (w2, w2_scale),

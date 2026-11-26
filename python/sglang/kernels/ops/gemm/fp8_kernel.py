@@ -700,19 +700,25 @@ def prepare_block_fp8_matmul_inputs(
     block_n, block_k = block_size[0], block_size[1]
 
     assert A.shape[-1] == B.shape[-1]
-    assert A.shape[:-1] == As.shape[:-1]
     assert A.is_contiguous()
 
+    M = A.numel() // A.shape[-1]
+
     if As.dtype == torch.float:
+        assert A.shape[:-1] == As.shape[:-1]
         assert triton.cdiv(A.shape[-1], block_k) == As.shape[-1]
     elif As.dtype == torch.int:
-        assert triton.cdiv(triton.cdiv(A.shape[-1], block_k), 4) == As.shape[-1], (
+        # Packed UE8M0 SFA: one int32 per four group exponents, padded to
+        # whole 128-token tiles.
+        assert As.ndim == 2, f"{A.shape=} {As.shape=} {block_size=}"
+        assert triton.cdiv(M, 128) * 128 == As.shape[0], (
+            f"{A.shape=} {As.shape=} {block_size=}"
+        )
+        assert triton.cdiv(triton.cdiv(A.shape[-1], block_k), 4) == As.shape[1], (
             f"{A.shape=} {As.shape=} {block_size=}"
         )
     else:
         raise NotImplementedError
-
-    M = A.numel() // A.shape[-1]
 
     assert B.ndim == 2
     assert B.is_contiguous()
@@ -723,7 +729,10 @@ def prepare_block_fp8_matmul_inputs(
         assert triton.cdiv(N, block_n) == Bs.shape[0]
         assert triton.cdiv(K, block_k) == Bs.shape[1]
     elif Bs.dtype == torch.int:
-        assert N == Bs.shape[0], f"{B.shape=} {Bs.shape=} {block_size=}"
+        # DeepGEMM pads the packed UE8M0 weight scale to whole 128-row tiles.
+        assert triton.cdiv(N, 128) * 128 == Bs.shape[0], (
+            f"{B.shape=} {Bs.shape=} {block_size=}"
+        )
         assert triton.cdiv(triton.cdiv(K, block_k), 4) == Bs.shape[1], (
             f"{B.shape=} {Bs.shape=} {block_size=}"
         )
