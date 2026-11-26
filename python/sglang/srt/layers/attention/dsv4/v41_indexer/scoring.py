@@ -245,12 +245,22 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
         return None
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     starts_dev = async_h2d(starts, dtype=torch.int32, device=device)
+    # MLP-sync token padding (attn_tp alignment) appends rows that belong to
+    # no request; give them the last request's start (their compress_lens is
+    # 0, so they select nothing).
+    request_starts = torch.repeat_interleave(
+        starts_dev,
+        inputs.rows_per_request_device.to(torch.int64),
+    )
+    if request_starts.shape[0] < num_tokens:
+        request_starts = torch.cat(
+            [
+                request_starts,
+                request_starts[-1:].expand(num_tokens - request_starts.shape[0]),
+            ]
+        )
     return PrefillIndexPlan(
-        request_starts=torch.repeat_interleave(
-            starts_dev,
-            inputs.rows_per_request_device.to(torch.int64),
-            output_size=num_tokens,
-        ),
+        request_starts=request_starts,
         lens_per_request=lens_per_request,
         compress_lens=((pos + 1) // ratio).to(torch.int32),
     )
@@ -275,11 +285,19 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
     )
+    num_tokens = inputs.positions.shape[0]
+    # MLP-sync token padding (attn_tp alignment) appends rows that belong to no
+    # request. Give them a trailing pseudo-request so every rows_per_request
+    # consumer that zips against lens_per_request still walks only real
+    # requests; their compress_lens is 0, so they select nothing.
+    rows_per_request = list(inputs.rows_per_request)
+    if sum(rows_per_request) < num_tokens:
+        rows_per_request.append(num_tokens - sum(rows_per_request))
     return DeepGEMMPrefillData(
         k_slots=inputs.k_slots,
         request_starts=plan.request_starts,
         lens_per_request=plan.lens_per_request,
-        rows_per_request=inputs.rows_per_request,
+        rows_per_request=rows_per_request,
         compress_lens=plan.compress_lens,
         q_fp4=q_fp4,
         q_sf=q_sf,
@@ -462,9 +480,11 @@ def prefill_requests(
             repeats = async_h2d(
                 inputs.rows_per_request, dtype=torch.int32, device=pos.device
             )
-        req = torch.repeat_interleave(
-            inputs.req_pool_indices, repeats, output_size=pos.numel()
-        )
+        req = torch.repeat_interleave(inputs.req_pool_indices, repeats)
+        if req.shape[0] < pos.numel():
+            # MLP-sync padding rows belong to no request; the last request's
+            # scores are discarded by num_token_non_padded.
+            req = torch.cat([req, req[-1:].expand(pos.numel() - req.shape[0])])
     assert inputs.seq_lens_cpu is not None
     # First flattened-K column of each request row, as inputs.k_slots lays them out.
     k_starts = dict(

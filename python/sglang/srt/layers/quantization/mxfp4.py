@@ -1181,21 +1181,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
                     mma_type = self._mega_moe_mma_type
                     transform = deep_gemm.transform_weights_for_mega_moe
-                    if mma_type == "fp8xfp4":
-                        transform = deep_gemm.transform_weights_for_w4a8_mega_moe
-                    elif mma_type == "bf16xfp4":
-                        transform = deep_gemm.transform_weights_for_w4a16_mega_moe
 
-                    # PPU MegaMoE consumes raw uint8 scales, before preprocessing.
+                    w13 = layer.w13_weight.data
+                    w2 = layer.w2_weight.data
+                    if w13.dtype not in (torch.int8, torch.uint8):
+                        w13 = w13.view(torch.int8)
+                    if w2.dtype not in (torch.int8, torch.uint8):
+                        w2 = w2.view(torch.int8)
+
+                    # The transform wants contiguous FP32 scales shaped
+                    # (E, N, K/32); the checkpoint stores UE8M0 bytes.
+                    def _scales_fp32(scales):
+                        sf = torch.stack(list(scales))
+                        if sf.dtype == torch.float32:
+                            return sf
+                        if sf.dtype == torch.uint8:
+                            sf = sf.view(torch.float8_e8m0fnu)
+                        return sf.to(torch.float32)
+
                     l1_pair, l2_pair = transform(
-                        (
-                            layer.w13_weight.data,
-                            torch.stack(list(layer.w13_weight_scale)),
-                        ),
-                        (
-                            layer.w2_weight.data,
-                            torch.stack(list(layer.w2_weight_scale)),
-                        ),
+                        (w13, _scales_fp32(layer.w13_weight_scale)),
+                        (w2, _scales_fp32(layer.w2_weight_scale)),
+                        activation="swiglu",
+                        mma_type=mma_type,
                     )
                     layer.mega_l1_weights = l1_pair
                     layer.mega_l2_weights = l2_pair

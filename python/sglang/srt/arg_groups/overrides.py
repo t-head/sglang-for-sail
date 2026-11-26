@@ -1778,6 +1778,13 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
             "Use flashinfer_cutlass as MoE runner backend on SM110/SM120 for "
             "modelopt_fp4 (trtllm-gen MoE kernels are SM100-only)"
         )
+    if moe_runner_backend == "auto" and view.moe_a2a_backend == "megamoe":
+        from sglang.srt.utils.common import get_device_sm, is_sail
+
+        if is_sail() and get_device_sm() == 90:
+            # The PPU1.7 MegaMoE FP4 experts are served by the W4A8 DeepGEMM
+            # grouped GEMM when a layer overflows the mega token budget.
+            moe_runner_backend = "deep_gemm"
     if moe_runner_backend != view.moe_runner_backend:
         return {"moe_runner_backend": moe_runner_backend}
     return {}
@@ -1814,6 +1821,23 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
 @register_post_process
 def _a2a_fusion_adjustments(view: Any) -> dict:
     """Set shared-expert fusion requirements for the selected A2A backend."""
+    if view.moe_a2a_backend == "megamoe":
+        from sglang.srt.utils.common import get_device_sm, is_sail
+
+        if is_sail() and get_device_sm() == 90:
+            # The PPU1.7 mega kernels have no in-kernel shared expert; the
+            # shared expert must stay a separate module added after the route.
+            if view.enable_waterfill:
+                raise ValueError(
+                    "Waterfill requires shared-expert fusion, which the PPU "
+                    "MegaMoE path does not implement; disable --enable-waterfill."
+                )
+            if not view.disable_shared_experts_fusion:
+                logger.warning(
+                    "PPU MegaMoE is enabled. --disable-shared-experts-fusion "
+                    "is automatically set."
+                )
+            return {"disable_shared_experts_fusion": True}
     if view.moe_a2a_backend in ("deepep", "megamoe") and view.enable_waterfill:
         if view.disable_shared_experts_fusion:
             logger.warning(

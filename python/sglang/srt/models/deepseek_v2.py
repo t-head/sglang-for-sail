@@ -113,6 +113,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+from sglang.srt.layers.moe.mega_gate import maybe_mega_gate_topk
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     CombineInput,
@@ -1200,39 +1201,47 @@ class DeepseekV2MoE(nn.Module):
             hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
         )
 
-        # router_logits: (num_tokens, n_experts)
-        if _is_hip:
-            router_logits, router_logits_partials = _hip_moe.forward_gate(
-                self,
-                hidden_states,
-                gemm_output_zero_allocator,
-                fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
-            )
+        mega_gate_output = maybe_mega_gate_topk(
+            self,
+            hidden_states,
+            input_ids_global if use_vision_topk else None,
+        )
+        if mega_gate_output is not None:
+            topk_output = mega_gate_output
         else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            router_logits_partials = None
-        if use_flashinfer_trtllm_bypass:
-            topk_output = self.topk.forward_cuda(hidden_states, router_logits)
-        else:
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
+            # router_logits: (num_tokens, n_experts)
+            if _is_hip:
+                router_logits, router_logits_partials = _hip_moe.forward_gate(
                     self,
-                    router_logits,
-                    input_ids_global,
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
                 )
             else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                router_logits_partials = None
+            if use_flashinfer_trtllm_bypass:
+                topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         # Issued after the router so the main chain stays on the main stream at replay.
         routed_pre_quant_input = pre_quant_input
         if should_quant_routed_input_mxfp8:
@@ -1374,36 +1383,44 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            # router_logits: (num_tokens, n_experts)
-            if _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
-                    hidden_states,
-                    gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
-                )
-            else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
+            mega_gate_output = maybe_mega_gate_topk(
+                self,
+                hidden_states,
+                input_ids_global if use_vision_topk else None,
             )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
-                )
+            if mega_gate_output is not None:
+                topk_output = mega_gate_output
             else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                # router_logits: (num_tokens, n_experts)
+                if _is_hip:
+                    router_logits, router_logits_partials = _hip_moe.forward_gate(
+                        self,
+                        hidden_states,
+                        gemm_output_zero_allocator,
+                        fused_gate=not use_vision_topk,
+                    )
+                else:
+                    router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                    router_logits_partials = None
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         else:
             pre_quant_input = None
             shared_output = None

@@ -155,6 +155,18 @@ _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
 
+def _ppu_megamoe_experts() -> bool:
+    """True when PPU1.7 MegaMoE owns the packed FP4 experts on this rank."""
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.utils.common import get_device_sm, is_sail
+
+    return (
+        is_sail()
+        and get_device_sm() == 90
+        and get_moe_a2a_backend().is_megamoe()
+    )
+
+
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
     if target_device.type == "cpu":
@@ -229,7 +241,17 @@ def _get_quantization_config(
             quant_config.dequant_fp4_to_fp8 = envs.SGLANG_DSV4_FP4_DEQUANT.get()
             quant_config.ppu_w4a8 = (
                 not quant_config.dequant_fp4_to_fp8
-                and envs.SGLANG_SAIL_DSV4_W4A8.get()
+                and (
+                    envs.SGLANG_SAIL_DSV4_W4A8.get()
+                    # PPU MegaMoE runs MXFP4 experts either as W4A8
+                    # (fp8xfp4) or native W4A4 (fp4xfp4). Only the W4A8
+                    # selector keeps them on the FP8 expert path; unset falls
+                    # through to Mxfp4MoEMethod's native fp4xfp4.
+                    or (
+                        _ppu_megamoe_experts()
+                        and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+                    )
+                )
             )
             # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
             nvfp4_meta = model_config.nvfp4_moe_meta

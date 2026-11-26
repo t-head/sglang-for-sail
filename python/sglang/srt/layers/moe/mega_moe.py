@@ -60,10 +60,13 @@ def _use_amd_flydsl_mega_moe() -> bool:
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
-    if _is_sail and experts is not None:
+    if _is_sail:
+        # The PPU quant layer records the kernel family it packed the weights
+        # for: fp4xfp4 (W4A4, the default) or fp8xfp4 when
+        # SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 is set. The forward must match the
+        # layout the weights were transformed into.
         mma_type = getattr(experts, "_mega_moe_mma_type", None)
-        if mma_type is not None:
-            return mma_type
+        return mma_type if mma_type is not None else "fp8xfp4"
     # Per layer: a draft may differ from the target (draft_model_build_scope).
     return "mxf4xmxf4" if experts._mega_moe_w4a4 else "fp8xfp4"
 
@@ -113,8 +116,14 @@ def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None
     # PPU channelwise FP8 uses one FP32 SF per token, not grouped SF rows;
     # its GEMMs require H % 256 == 0 and I % 128 == 0.
     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
-    align = 128 if mma_type in ("fp8xfp4", "fp8xfp8") else 16 * scale_group
-    hidden_align = 256 if mma_type == "fp8xfp8" else 16 * scale_group
+    if mma_type == "fp4xfp4":
+        # PPU native MXFP4 x MXFP4 needs H and I multiples of 256.
+        align = hidden_align = 256
+    elif mma_type in ("fp8xfp4", "fp8xfp8"):
+        align = 128
+        hidden_align = 256 if mma_type == "fp8xfp8" else 16 * scale_group
+    else:
+        align = hidden_align = 16 * scale_group
     if hidden % hidden_align != 0 or intermediate % align != 0:
         raise ValueError(
             f"DeepGEMM MegaMoE ({mma_type}) needs hidden_size to be a multiple "
@@ -182,6 +191,10 @@ def _get_mega_moe_symm_buffer(
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
+    if _is_sail and _device_sm == 90:
+        from sglang.srt.layers.moe.mega_moe_ppu import is_ppu_mega_moe_available
+
+        return is_ppu_mega_moe_available(experts)
     if _is_sail:
         return _device_sm >= 89
     if _device_sm == 90:
@@ -530,6 +543,26 @@ def run_mega_routed_experts(
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
 
+    if _is_sail and _device_sm == 90 and not routing_in_buffer:
+        if num_shared_experts:
+            raise ValueError(
+                "PPU MegaMoE does not fuse shared experts (num_shared_experts=0 "
+                "required); keep shared-expert fusion disabled."
+            )
+        from sglang.srt.layers.moe.mega_moe_ppu import run_ppu_mega_routed
+
+        return run_ppu_mega_routed(
+            experts,
+            hidden_states,
+            topk_ids_in,
+            topk_weights_in,
+            buf,
+            num_tokens,
+            hidden_size=hidden_size,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+
     if not _is_sail and _device_sm == 90:
         return run_sm90_mega_routed(
             experts,
@@ -723,6 +756,14 @@ def build_mega_moe_experts_weights(experts) -> None:
         )
 
         build_flydsl_mega_moe_weights(experts)
+        return
+
+    if _is_sail and _device_sm == 90:
+        from sglang.srt.layers.moe.mega_moe_ppu import (
+            build_ppu_mega_moe_experts_weights,
+        )
+
+        build_ppu_mega_moe_experts_weights(experts)
         return
 
     from deep_gemm import (

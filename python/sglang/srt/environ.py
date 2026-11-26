@@ -2333,8 +2333,12 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16 = EnvBool(False)
     # Opt into the direct MXFP4 W4A16 MMA weight layout instead of VALU.  # codespell:ignore
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
-    # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
-    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Opt into MXFP4 W4A8 (fp8xfp4) MoE/MegaMoE; unset selects the native
+    # MXFP4 x MXFP4 (fp4xfp4) PPU path. Replaces the retired
+    # SGLANG_PPU_DSV4_W4A8 selector.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_PPU_DSV4_W4A8"
+    )
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
