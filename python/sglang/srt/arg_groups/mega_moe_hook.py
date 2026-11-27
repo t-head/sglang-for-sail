@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils import is_sail
 from sglang.srt.utils.common import parse_connector_type
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,23 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
+    if is_sail():
+        model = model_config_of(server_args)
+        if (
+            model.hf_config.architectures[0]
+            not in ("Step5ForCausalLM", "Step5ForConditionalGeneration")
+            or model.quantization != "mxfp4"
+            or platform.device_sm < 89
+        ):
+            raise ValueError("PPU MegaMoE requires Step5 MXFP4 on SM89 or newer")
+        from deep_gemm import (
+            fp4_fp4_mega_moe,  # noqa: F401
+            get_symm_buffer_for_mega_moe,  # noqa: F401
+            mega_moe_pre_dispatch,  # noqa: F401
+            transform_weights_for_mega_moe,  # noqa: F401
+        )
+
+        return
     if not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip

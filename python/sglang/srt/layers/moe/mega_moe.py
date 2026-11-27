@@ -34,7 +34,7 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils import is_hip, is_sail, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -126,6 +126,7 @@ def _get_mega_moe_symm_buffer(
     num_shared_experts: int = 0,
     *,
     mma_type: str,
+    activation: str = "swiglu",
 ) -> SymmBuffer:
     import deep_gemm
 
@@ -138,6 +139,7 @@ def _get_mega_moe_symm_buffer(
             hidden,
             intermediate_hidden,
             mma_type,
+            activation,
             num_shared_experts,
             deep_gemm.get_num_sms(),
         )
@@ -152,7 +154,7 @@ def _get_mega_moe_symm_buffer(
                 intermediate_hidden,
                 num_shared_experts=num_shared_experts,
                 mma_type=mma_type,
-                activation="swiglu",
+                activation=activation,
             )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
     return buf
@@ -702,6 +704,7 @@ def forward_mega_moe_local_experts(
                 for start in range(0, num_tokens, cap)
             ]
         )
+    ppu = is_sail()
     buf = _get_mega_moe_symm_buffer(
         group,
         num_experts=num_local,
@@ -710,7 +713,34 @@ def forward_mega_moe_local_experts(
         hidden=hidden_size,
         intermediate_hidden=experts.intermediate_size_per_partition,
         mma_type=experts.mega_moe_mma_type,
+        activation="swiglu_step" if ppu else "swiglu",
     )
+    if ppu:
+        local_ids = topk_ids.to(torch.int32) - experts._expert_storage_rank * num_local
+        local_ids = torch.where((local_ids >= 0) & (local_ids < num_local), local_ids, -1)
+        deep_gemm.mega_moe_pre_dispatch(
+            hidden_states.contiguous(),
+            local_ids.contiguous(),
+            topk_weights.to(torch.float32).contiguous(),
+            buf.x,
+            buf.x_sf,
+            buf.topk_idx,
+            buf.topk_weights,
+            num_tokens=num_tokens,
+            group_size=32,
+            mma_type=experts.mega_moe_mma_type,
+        )
+        output = hidden_states.new_empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+        deep_gemm.fp4_fp4_mega_moe(
+            output,
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            buf,
+            activation="swiglu_step",
+            activation_clamp=activation_clamp,
+            fast_math=True,
+        )
+        return output
     mega_moe_pre_dispatch(
         hidden_states,
         topk_ids.to(torch.int32),

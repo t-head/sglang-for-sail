@@ -986,6 +986,31 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # nopad f8f8 kernel compares physical K and asserts
             # m/k/n mismatch (weight K is packed K/2).
             if _is_sail:
+                if self.use_mega_moe:
+                    if getattr(layer, "_mega_moe_weights_built", False):
+                        return
+                    from deep_gemm import transform_weights_for_mega_moe
+
+                    l1, l2 = transform_weights_for_mega_moe(
+                        (
+                            layer.w13_weight.data,
+                            torch.stack(list(layer.w13_weight_scale)),
+                        ),
+                        (
+                            layer.w2_weight.data,
+                            torch.stack(list(layer.w2_weight_scale)),
+                        ),
+                        activation="swiglu_step",
+                    )
+                    layer.mega_l1_weights = l1
+                    layer.mega_l2_weights = l2
+                    layer.w13_weight.data, layer.w13_weight_scale.data = l1
+                    layer.w2_weight.data, layer.w2_weight_scale.data = l2
+                    layer.mega_moe_mma_type = "fp4xfp4"
+                    layer._mega_moe_weights_built = True
+                    layer._mxfp4_backend = "deep_gemm"
+                    torch.cuda.empty_cache()
+                    return
                 if self.with_bias:
                     w13_weight_bias = layer.w13_weight_bias.to(torch.float32)
                     w2_weight_bias = layer.w2_weight_bias.to(torch.float32)
@@ -1795,6 +1820,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     ):
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
+        if _is_sail and self.use_mega_moe:
+            if (
+                moe_runner_config.activation != "silu"
+                or moe_runner_config.silu_clamp_mode != "post"
+                or not moe_runner_config.is_gated
+                or moe_runner_config.gate_up_interleaved
+                or moe_runner_config.gemm1_alpha is not None
+                or moe_runner_config.gemm1_clamp_limit is None
+                or moe_runner_config.swiglu_limit is not None
+                or moe_runner_config.apply_router_weight_on_input
+                or moe_runner_config.no_combine
+                or self.with_bias
+                or self.use_deepgemm_mxfp4_w4a16_mma
+                or self.use_deepgemm_mxfp4_w4a16_valu
+                or layer.moe_tp_size != 1
+            ):
+                raise ValueError(
+                    "Step5 PPU MegaMoE requires W4A4 post-SiLU experts with "
+                    "split, unbiased gate/up weights and a singleton MoE TP group"
+                )
+            return
         if self.use_mega_moe and moe_runner_backend.is_flashinfer_mxfp4():
             # MegaMoE uses this method for weight preparation only and calls
             # DeepGEMM directly instead of dispatching through a MoeRunner.
