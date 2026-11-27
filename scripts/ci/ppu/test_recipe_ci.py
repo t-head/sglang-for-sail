@@ -3441,6 +3441,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ("fp8", "pd_decode", "zhenwu_m890"),
                 ("bf16_810e", None, "zhenwu_810e"),
                 ("w8a8_810e", None, "zhenwu_810e"),
+                ("w8a8_810e", "dp_ep_low_latency", "zhenwu_810e"),
             ],
         )
         report = validate_paths(
@@ -3449,7 +3450,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 14)
+        self.assertEqual(report["checked_combinations"], 15)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -6640,13 +6641,15 @@ class PresetCatalogContractTest(unittest.TestCase):
             by_golden,
         )
 
-        # Explicit model_filter or include_all_810e=True exposes all 7 fast_sanity 810E policies.
+        # Explicit selection can reach 810E policies outside the default PR subset.
         all_fast_810e = [
             item
             for item in select("fast_sanity", "", include_all_810e=True)["include"]
             if item.get("board") == "OAM-810E"
         ]
-        self.assertEqual(len(all_fast_810e), 7)
+        self.assertEqual(len(all_fast_810e), 8)
+        glm_810e = {"model": "glm-5.3-810e-w8a8", "ppu_count": 16, "board": "OAM-810E"}
+        self.assertIn(glm_810e, all_fast_810e)
         self.assertEqual(
             select("fast_sanity", "deepseek-v4.1-flash-810e-w8a8"),
             {
@@ -6660,11 +6663,12 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # Nightly/model_sanity runs all 21 policies (13 M890 + 8 810E).
+        # Nightly/model_sanity includes the 810E GLM policy.
         all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 21)
+        self.assertIn(glm_810e, all_nightly)
+        self.assertEqual(len(all_nightly), 22)
         self.assertEqual(
-            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 8
+            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 9
         )
         self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 13)
 
@@ -9756,10 +9760,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     for k in ("models", "models_810e", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 12 M890P + 8 OAM-810E single-node + 0 multi-node.
+            # 1) Nightly label schedules 12 M890P + 9 OAM-810E single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 8, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 9, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -9776,7 +9780,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 9, 1])
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
@@ -9846,7 +9850,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 9, 1])
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
         self,

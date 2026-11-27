@@ -179,6 +179,24 @@ hardware_overrides:
       - "0.90"
     extra_env: {}
 presets:
+  dp_ep_low_latency:
+    hardware: zhenwu_810e
+    variants: [w8a8_810e]
+    args:
+      - --dist-timeout
+      - "24000"
+      - --watchdog-timeout
+      - "24000"
+      - --moe-dense-tp-size
+      - "1"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --disable-custom-all-reduce
+      - --attn-dp-size
+      - "8"
   prefill:
     hardware: zhenwu_m890
     select:
