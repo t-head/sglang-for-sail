@@ -41,6 +41,7 @@ def verify_sail_kernel_wheel(wheel_dir):
         entries = {
             row[0]: row[1:]
             for row in csv.reader(archive.read(records[0]).decode().splitlines())
+            if row
         }
         for name in names:
             if not name.startswith("triton_kernels/") or not name.endswith(".py"):
