@@ -315,7 +315,7 @@ class TestPPUCIDependencies(unittest.TestCase):
             self.assertEqual(mxfp.read_text(), "# newer\n")
 
 
-class TestPPUCIDevSailDependencies(CustomTestCase):
+class TestPPUCIDevSailDependencies(unittest.TestCase):
     def setUp(self):
         super().setUp()
         spec = importlib.util.spec_from_file_location("ppu_dependencies", SCRIPT)
