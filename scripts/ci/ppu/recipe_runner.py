@@ -492,6 +492,11 @@ def run(policy_path, tier, queue_s):
     allowed_widths = (
         {1, 4, 8, 16} if effective["hardware"] == "zhenwu_810e" else {2, 4, 8}
     )
+    expected_board = (
+        "OAM-810E" if effective["hardware"] == "zhenwu_810e" else "ZW-M890P"
+    )
+    if os.environ.get("PPU_CI_BOARD", "ZW-M890P") != expected_board:
+        raise ValueError("incorrect recipe board for policy hardware")
     if (
         eff_topo["devices_per_node"] != expected_width
         or int(effective["ppu_count"]) != expected_width

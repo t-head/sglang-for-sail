@@ -6294,11 +6294,22 @@ class PresetCatalogContractTest(unittest.TestCase):
         )
         validate(base)
 
-        # Reject claiming golden comparison while baseline_established is False.
-        with self.assertRaisesRegex(ValueError, "must not claim a golden comparison"):
+        # Reject claiming golden comparison or baseline_established=True while checked-in golden is absent.
+        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
             validate({**base, "golden_score": 0.91})
+        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+            validate(
+                {
+                    **base,
+                    "baseline_established": True,
+                    "golden_score": round(1200 / 1319, 4),
+                    "accuracy_within_band": True,
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+            validate({**base, "baseline_established": True})
 
-        # Reject baseline_established: False on ZW-M890P or wrong board.
+        # Reject baseline_established: False or spoofed golden_score on ZW-M890P with checked-in golden.
         with self.assertRaisesRegex(ValueError, "unexpected Recipe board"):
             validate(
                 {
@@ -6315,10 +6326,106 @@ class PresetCatalogContractTest(unittest.TestCase):
             validate(
                 {
                     **m890_record,
-                    "golden_score": round(1200 / 1319, 4),
+                    "golden_score": 0.9689,
                     "accuracy_within_band": True,
                 }
             )
+        # Passing M890 with exact checked-in golden passes; spoofed golden_score fails.
+        m890_pass = {
+            **m890_record,
+            "gsm8k_correct": 1278,
+            "gsm8k_score": 0.9689,
+            "golden_score": 0.9689,
+            "accuracy_within_band": True,
+            "baseline_established": True,
+        }
+        validate(m890_pass)
+        with self.assertRaisesRegex(ValueError, "did not meet golden gate"):
+            validate({**m890_pass, "golden_score": 0.95})
+
+        # Verify _policy_contract matches resolve_recipe across all registered policies and handles quoted YAML keys.
+        import recipe_publish as rp_mod
+        from recipe_publish import _policy_contract
+
+        for pol_path in sorted((REPO_ROOT / "test/ppu/policy/models").glob("*.yaml")):
+            pol_doc = _load_yaml(pol_path)
+            resolved = resolve_recipe(
+                REPO_ROOT / pol_doc["recipe"],
+                policy_path=pol_path,
+                tier=next(iter(pol_doc["tiers"])),
+            )
+            contract = _policy_contract(pol_path)
+            exp_board = (
+                "OAM-810E" if resolved["hardware"] == "zhenwu_810e" else "ZW-M890P"
+            )
+            self.assertEqual(contract["expected_board"], exp_board, pol_path.name)
+            self.assertEqual(
+                contract["golden_model_key"],
+                resolved.get("golden_model_key"),
+                pol_path.name,
+            )
+            if contract["golden_model_key"]:
+                g_rel, g_chip = golden_path_for(resolved)
+                g_file = REPO_ROOT / g_rel
+                self.assertEqual(contract["chip"], g_chip, pol_path.name)
+                if g_file.is_file():
+                    self.assertEqual(
+                        contract["expected_golden_score"],
+                        float(json.loads(g_file.read_text())["score"]),
+                        pol_path.name,
+                    )
+                else:
+                    self.assertIsNone(contract["expected_golden_score"], pol_path.name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            qroot = Path(tmp)
+            qpol_dir = qroot / "test/ppu/policy/models"
+            qrec_dir = qroot / "test/ppu/recipes/Qwen"
+            qpol_dir.mkdir(parents=True)
+            qrec_dir.mkdir(parents=True)
+            qpol_path = qpol_dir / "quoted.yaml"
+            qrec_path = qrec_dir / "Quoted.yaml"
+            qrec_path.write_text(
+                "ppu:\n  'golden_model_key': 'qwen3.8_27b_bf16'\nvariants:\n  bf16_810e:\n    precision: bf16\n"
+            )
+            qpol_path.write_text(
+                '\'hardware\': "zhenwu_810e"\nrecipe: test/ppu/recipes/Qwen/Quoted.yaml\nvariant: "bf16_810e"\n'
+            )
+            with patch.object(rp_mod, "MODEL_POLICY_ROOT", qpol_dir):
+                qcontract = rp_mod._policy_contract(qpol_path)
+            self.assertEqual(qcontract["expected_board"], "OAM-810E")
+            self.assertEqual(qcontract["golden_model_key"], "qwen3.8_27b_bf16")
+
+        # P1-1 direct launcher & runner board mismatch rejections.
+        script = str(REPO_ROOT / "scripts/ci/ppu/recipe_publish.py")
+        for args, ok in (
+            (["--check-board", "deepseek-v4-flash-810e-w8a8", "OAM-810E"], True),
+            (["--check-board", "deepseek-v4-flash-810e-w8a8", "ZW-M890P"], False),
+            (["--check-board", "glm-5.3", "OAM-810E"], False),
+        ):
+            proc = subprocess.run([sys.executable, "-B", script, *args], check=False)
+            self.assertEqual(proc.returncode == 0, ok, args)
+
+        with patch.dict(
+            os.environ,
+            {"RECIPE_PPU_COUNT": "8", "PPU_CI_BOARD": "ZW-M890P"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "incorrect recipe board for policy hardware"
+            ):
+                run(
+                    REPO_ROOT
+                    / "test/ppu/policy/models/deepseek-v4-flash-810e-w8a8.yaml",
+                    "fast_sanity",
+                    0,
+                )
+
+        cluster_sh = (REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('--check-board "$MODEL_KEY" "$PPU_CI_BOARD"', cluster_sh)
+        self.assertIn('"PPU_CI_BOARD"', cluster_sh)
 
         # Verify nightly workflow wires --changed-files-file and PPU_CI_BOARD.
         workflow_text = (
