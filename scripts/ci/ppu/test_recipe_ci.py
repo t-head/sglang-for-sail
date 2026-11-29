@@ -6481,7 +6481,6 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-
     def test_cluster_keepalive_emits_safe_heartbeat_and_cleans_up_sleep(self):
         import signal
         import time
@@ -6619,7 +6618,9 @@ class PresetCatalogContractTest(unittest.TestCase):
                 text=True,
                 timeout=5,
             )
-            self.assertEqual(fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr)
+            self.assertEqual(
+                fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr
+            )
             self.assertLess(time.monotonic() - started_fast, 4.0)
 
             # Cancel (SIGTERM) while submit.sh traps TERM for 1.6s: finish() must
@@ -6629,7 +6630,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 f"trap '{real_sleep} 1.6; exit 0' TERM\n"
                 f'touch "{term_flag}"\n'
                 f'"{real_sleep}" 10 &\n'
-                'wait $!\n'
+                "wait $!\n"
             )
             export_env["GITHUB_RUN_ID"] = "101"
             export_env["PPU_CI_KEEPALIVE_INTERVAL_SECONDS"] = "1"
@@ -6666,11 +6667,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             Loader=yaml.BaseLoader,
         )
         recipe_job = nightly_wf["jobs"]["recipe-sanity"]
-        self.assertIn("steps.evidence.outputs.approved == 'true'", recipe_job["outputs"]["result"])
+        self.assertIn(
+            "steps.evidence.outputs.approved == 'true'", recipe_job["outputs"]["result"]
+        )
         nightly_step = next(
-            step
-            for step in recipe_job["steps"]
-            if step.get("id") == "evidence"
+            step for step in recipe_job["steps"] if step.get("id") == "evidence"
         )
         pr_wf = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(
@@ -6748,23 +6749,183 @@ class PresetCatalogContractTest(unittest.TestCase):
                 self.assertEqual(cli_proc.returncode, 1, omitted_key)
 
         cases = (
-            ("nightly_missing_on_success", nightly_step["run"], "ppu-public/recipe.json", None, "success", "glm-5.3", False, 1, False),
-            ("nightly_fail_on_success", nightly_step["run"], "ppu-public/recipe.json", fail_recipe, "success", "glm-5.3", False, 1, False),
-            ("nightly_wrong_model_on_success", nightly_step["run"], "ppu-public/recipe.json", pass_recipe, "success", "kimi-k2.6", False, 1, False),
-            ("nightly_pass_on_success", nightly_step["run"], "ppu-public/recipe.json", pass_recipe, "success", "glm-5.3", False, 0, True),
-            ("nightly_fail_on_failure", nightly_step["run"], "ppu-public/recipe.json", fail_recipe, "failure", "glm-5.3", False, 0, True),
-            ("nightly_missing_on_failure", nightly_step["run"], "ppu-public/recipe.json", None, "failure", "glm-5.3", False, 0, False),
-            ("nightly_old_candidate_pass", nightly_step["run"], "ppu-public/recipe.json", pass_recipe, "success", "glm-5.3", True, 0, True),
-            ("nightly_old_candidate_fail_upload", nightly_step["run"], "ppu-public/recipe.json", fail_recipe, "failure", "glm-5.3", True, 0, True),
-            ("legacy_missing_on_success", legacy_step["run"], "ppu-public/legacy.json", None, "success", "glm-5.3", False, 1, False),
-            ("legacy_fail_on_success", legacy_step["run"], "ppu-public/legacy.json", fail_legacy, "success", "glm-5.3", False, 1, False),
-            ("legacy_pass_on_success", legacy_step["run"], "ppu-public/legacy.json", pass_legacy, "success", "glm-5.3", False, 0, True),
-            ("legacy_fail_on_failure", legacy_step["run"], "ppu-public/legacy.json", fail_legacy, "failure", "glm-5.3", False, 0, True),
-            ("legacy_missing_on_failure", legacy_step["run"], "ppu-public/legacy.json", None, "failure", "glm-5.3", False, 0, False),
-            ("legacy_old_candidate_pass", legacy_step["run"], "ppu-public/legacy.json", pass_legacy, "success", "glm-5.3", True, 0, True),
-            ("legacy_old_candidate_fail_upload", legacy_step["run"], "ppu-public/legacy.json", fail_legacy, "failure", "glm-5.3", True, 0, True),
+            (
+                "nightly_missing_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                None,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "nightly_fail_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                fail_recipe,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "nightly_wrong_model_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "success",
+                "kimi-k2.6",
+                False,
+                1,
+                False,
+            ),
+            (
+                "nightly_pass_on_success",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "success",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "nightly_fail_on_failure",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                fail_recipe,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "nightly_missing_on_failure",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                None,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+            ),
+            (
+                "nightly_old_candidate_pass",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "success",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+            (
+                "nightly_old_candidate_fail_upload",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                fail_recipe,
+                "failure",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+            (
+                "legacy_missing_on_success",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                None,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "legacy_fail_on_success",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                fail_legacy,
+                "success",
+                "glm-5.3",
+                False,
+                1,
+                False,
+            ),
+            (
+                "legacy_pass_on_success",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                pass_legacy,
+                "success",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "legacy_fail_on_failure",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                fail_legacy,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                True,
+            ),
+            (
+                "legacy_missing_on_failure",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                None,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+            ),
+            (
+                "legacy_old_candidate_pass",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                pass_legacy,
+                "success",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
+            (
+                "legacy_old_candidate_fail_upload",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                fail_legacy,
+                "failure",
+                "glm-5.3",
+                True,
+                0,
+                True,
+            ),
         )
-        for label, script_body, rel_path, payload, cluster_outcome, model_key, use_old_stub, expect_rc, expect_approved in cases:
+        for (
+            label,
+            script_body,
+            rel_path,
+            payload,
+            cluster_outcome,
+            model_key,
+            use_old_stub,
+            expect_rc,
+            expect_approved,
+        ) in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
                 ws = Path(temp)
                 scripts_dir = ws / "scripts/ci/ppu"
@@ -6772,7 +6933,9 @@ class PresetCatalogContractTest(unittest.TestCase):
                 shutil.copytree(REPO_ROOT / "test/ppu/policy", ws / "test/ppu/policy")
                 for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
                     (scripts_dir / mod).write_text(
-                        (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(encoding="utf-8"),
+                        (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(
+                            encoding="utf-8"
+                        ),
                         encoding="utf-8",
                     )
                 if use_old_stub:
@@ -6786,7 +6949,9 @@ class PresetCatalogContractTest(unittest.TestCase):
                 gh_out = ws / "gh-output"
                 gh_out.write_text("", encoding="utf-8")
                 proc_env = {
-                    "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
                     "CLUSTER_OUTCOME": cluster_outcome,
                     "PPU_CI_SOURCE_SHA": "a" * 40,
                     "PPU_CI_BOARD": "ZW-M890P",
