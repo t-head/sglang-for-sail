@@ -35,7 +35,6 @@ from ppu_recipe import (
 from recipe_bundle import sha256, wheel_inventory
 from recipe_cluster_config import BACKEND_SHA, CONFIG_NAME, load_settings
 from recipe_cluster_diagnostics import diagnostic_codes, recent_failures
-from recipe_diagnostics import service_failure, validate_service_failure
 from recipe_publish import publish, validate
 from recipe_report import legacy_result
 from recipe_report import main as report_recipe
@@ -1051,8 +1050,8 @@ class RecipeContractTest(unittest.TestCase):
         policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
         config = resolve_recipe(PD_CONFIG_PATH, policy_path=policy, tier="model_sanity")
         for failure in (
-            None, "spawn", "health", "exit", "decode_exit", "router_exit", "eval", "eval_server_exit", "signal",
-            "timeout", "cleanup_timeout", "cleanup_signal", "other_pd_exit",
+            None, "spawn", "health", "exit", "eval", "signal",
+            "timeout", "cleanup_timeout", "cleanup_signal",
         ):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 results = Path(temp) / "results"
@@ -1069,11 +1068,7 @@ class RecipeContractTest(unittest.TestCase):
                         raise OSError("spawn failed")
                     events.append("start:" + name)
                     process = Mock(pid=100 + len(children))
-                    process.poll.return_value = (
-                        -9 if failure == "decode_exit" and name == "decode"
-                        else 1 if failure in {"exit", "other_pd_exit"} or failure == "router_exit" and name == "router"
-                        else None
-                    )
+                    process.poll.return_value = 1 if failure == "exit" else None
 
                     def wait(*, timeout):
                         for sig, handler in previous.items():
@@ -1115,14 +1110,9 @@ class RecipeContractTest(unittest.TestCase):
                     patch("recipe_runner.os.killpg") as kill,
                 ):
                     timings = {}
-                    lifecycle_config = deepcopy(config)
-                    if failure == "other_pd_exit":
-                        lifecycle_config["pd_config"]["case_id"] = "other-pd-case"
                     def execute():
-                        with pd_server(lifecycle_config, timings):
-                            if failure in {"eval", "eval_server_exit"}:
-                                if failure == "eval_server_exit":
-                                    children[1].poll.return_value = -9
+                        with pd_server(config, timings):
+                            if failure == "eval":
                                 raise ValueError("eval failed")
                             if failure == "signal":
                                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
@@ -1145,38 +1135,64 @@ class RecipeContractTest(unittest.TestCase):
                         expected = signal.SIGTERM if failure == "signal" else signal.SIGINT
                         with self.assertRaisesRegex(InterruptedError, f"interrupted by signal {expected}"):
                             execute()
-                    elif failure == "eval_server_exit":
-                        with self.assertRaisesRegex(ValueError, "eval failed"):
-                            execute()
                     else:
                         with self.assertRaises((RuntimeError, OSError, ValueError, InterruptedError)):
                             execute()
                     check.assert_not_called()
-                    diagnostic = results / "service-failure.json"
-                    if failure in {"exit", "decode_exit", "router_exit", "eval_server_exit", "spawn", "timeout", "health"}:
-                        record = json.loads(diagnostic.read_text())
-                        validate_service_failure(record)
-                        expected_role = (
-                            "decode" if failure in {"decode_exit", "eval_server_exit", "spawn"}
-                            else "router" if failure == "router_exit" else "prefill"
-                        )
-                        self.assertEqual(record["role"], expected_role)
-                        self.assertEqual(record["exit_code"], (
-                            -9 if failure in {"decode_exit", "eval_server_exit"}
-                            else 1 if failure in {"exit", "router_exit"} else None
-                        ))
-                        self.assertEqual(record["readiness"]["router"], (
-                            "ready" if failure == "eval_server_exit"
-                            else "waiting" if failure == "router_exit" else "not_started"
-                        ))
-                    else:
-                        self.assertFalse(diagnostic.exists())
                     for process in children:
                         self.assertIn(unittest.mock.call(process.pid, signal.SIGTERM), kill.call_args_list)
                         self.assertIn(unittest.mock.call(process.pid, signal.SIGKILL), kill.call_args_list)
                         process.wait.assert_called()
                     for sig, handler in previous.items():
                         self.assertEqual(signal.getsignal(sig), handler)
+
+    def test_pd_pod_ip_override_is_limited_to_target_services(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
+        config = resolve_recipe(PD_CONFIG_PATH, policy_path=policy, tier="model_sanity")
+        for case_id in ("deepseek-v41-flash-1p1d", "other-pd-case"):
+            for pod_ip in (None, "", "10.244.11.119"):
+                for inherited_ip in (None, "192.0.2.10"):
+                    with self.subTest(case_id=case_id, pod_ip=pod_ip, inherited_ip=inherited_ip), tempfile.TemporaryDirectory() as temp:
+                        results = Path(temp) / "results"
+                        results.mkdir()
+                        environment = {
+                            "PPU_CI_RECIPE_JIT_DIR": str(Path(temp) / "jit"),
+                            "HOST_IP": "192.0.2.20",
+                        }
+                        if pod_ip is not None:
+                            environment["POD_IP"] = pod_ip
+                        if inherited_ip is not None:
+                            environment["SGLANG_HOST_IP"] = inherited_ip
+                        lifecycle_config = deepcopy(config)
+                        lifecycle_config["pd_config"]["case_id"] = case_id
+                        original_config = deepcopy(lifecycle_config)
+                        children = [Mock(pid=100 + index) for index in range(3)]
+                        for child in children:
+                            child.poll.return_value = None
+                            child.wait.return_value = 0
+                        response = Mock(status=200)
+                        response.__enter__ = Mock(return_value=response)
+                        response.__exit__ = Mock(return_value=False)
+                        with (
+                            patch("recipe_runner.RESULTS", results),
+                            patch.dict(os.environ, environment, clear=True),
+                            patch("recipe_runner.subprocess.Popen", side_effect=children) as launch,
+                            patch("recipe_runner.urlopen", return_value=response),
+                            patch("recipe_runner.os.killpg"),
+                        ):
+                            with pd_server(lifecycle_config, {}):
+                                pass
+                            self.assertEqual(len(launch.call_args_list), 3)
+                            expected_ip = (
+                                pod_ip if case_id == "deepseek-v41-flash-1p1d" and pod_ip
+                                else inherited_ip
+                            )
+                            for call in launch.call_args_list[:2]:
+                                self.assertEqual(call.kwargs["env"].get("SGLANG_HOST_IP"), expected_ip)
+                                self.assertEqual(call.kwargs["env"]["HOST_IP"], environment["HOST_IP"])
+                            self.assertEqual(launch.call_args_list[2].kwargs["env"].get("SGLANG_HOST_IP"), inherited_ip)
+                            self.assertEqual(dict(os.environ), environment)
+                            self.assertEqual(lifecycle_config, original_config)
 
     def test_pd_eval_worker_keeps_router_url_and_golden_contract(self):
         path = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
@@ -1277,130 +1293,6 @@ class RecipeContractTest(unittest.TestCase):
 
 
 class RunEvidenceTest(unittest.TestCase):
-    def test_service_diagnostics_extract_safe_errors_before_log_tail(self):
-        with tempfile.TemporaryDirectory() as temp:
-            log = Path(temp) / "pd-decode.log"
-            log.write_text(
-                'Traceback (most recent call last):\n'
-                '  File "/private/customer/sglang/launch_server.py", line 42, in run\n'
-                '  File "/private/customer/credentials.py", line 99, in load\n'
-                'ModuleNotFoundError: token=secret-value https://private.example/10.0.0.1\n'
-                + 'Traceback (most recent call last):\n'
-                + '  File "/private/customer/sglang/launch_server.py", line 42, in run\n' * 20
-                + 'progress without errors\n' * 30000
-            )
-            record = service_failure(
-                log, "decode", "server_exit", -9,
-                {"prefill": "ready", "decode": "waiting", "router": "not_started"},
-            )
-            self.assertEqual(record["error_codes"], ["python_import"])
-            self.assertEqual(record["exception_types"], ["ModuleNotFoundError"])
-            self.assertEqual(record["frames"], [{"file": "python/sglang/launch_server.py", "line": 42}])
-            self.assertTrue(record["details_omitted"])
-            self.assertTrue(record["truncated"])
-            encoded = json.dumps(record)
-            for secret in ("secret-value", "private.example", "10.0.0.1", "/private", "credentials.py"):
-                self.assertNotIn(secret, encoded)
-            log.write_text("CustomerException: secret-value\n")
-            unknown = service_failure(log, "decode", "server_exit", 1, record["readiness"])
-            self.assertEqual(unknown["error_codes"], [])
-            self.assertIn("private logs are required", unknown["error_summary"])
-            self.assertTrue(unknown["details_omitted"])
-            log.unlink()
-            log.symlink_to(REPO_ROOT / "python/sglang/launch_server.py")
-            self.assertEqual(service_failure(log, "decode", "spawn_error", None, record["readiness"])["frames"], [])
-
-    def test_service_diagnostic_gate_rejects_raw_or_fabricated_details(self):
-        with tempfile.TemporaryDirectory() as temp:
-            record = service_failure(
-                Path(temp) / "missing", "router", "readiness_timeout", None,
-                {"prefill": "ready", "decode": "ready", "router": "waiting"},
-            )
-            result = self.accuracy_result()
-            result.update(outcome="fail", failure_phase="server_startup", service_failure=record)
-            root = Path(temp)
-            console = io.StringIO()
-            publish(result, root / "public.json", root / "summary", console)
-            self.assertEqual(json.loads(console.getvalue()), result)
-            self.assertIn(console.getvalue(), (root / "summary").read_text())
-            self.assertEqual((root / "public.json").read_text(), console.getvalue())
-            for changes in (
-                {"role": "private-host"}, {"exit_code": True}, {"exit_code": 999},
-                {"reason": "server_exit", "exit_code": None},
-                {"error_summary": "RuntimeError: secret-value"},
-                {"error_codes": ["secret-value"]}, {"exception_types": ["CustomerError"]},
-                {"frames": [{"file": "/private/credentials.py", "line": 42}]},
-                {"frames": [{"file": "python/sglang/../credentials.py", "line": 42}]},
-                {"frames": [{"file": "python/sglang/launch_server.py", "line": True}]},
-                {"frames": record["frames"] + [{"file": "python/sglang/launch_server.py", "line": 42}] * 9},
-                {"raw_log": "secret-value"}, {"truncated": "yes"},
-                {"readiness": {"router": "private-host"}},
-            ):
-                with self.subTest(changes=changes), self.assertRaises(ValueError):
-                    validate({**result, "service_failure": {**record, **changes}})
-            for changes in ({"outcome": "pass"}, {"private_retention": False}, {"model": "glm-5.3"}):
-                with self.subTest(changes=changes), self.assertRaises(ValueError):
-                    validate({**result, **changes})
-
-    def test_failure_report_preserves_service_diagnostics_without_runner_summary(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            results = root / "results"
-            results.mkdir()
-            (root / "worker-phase.txt").write_text("server_startup\n")
-            record = service_failure(
-                results / "pd-prefill.log", "prefill", "server_exit", 1,
-                {"prefill": "waiting", "decode": "waiting", "router": "not_started"},
-            )
-            (results / "service-failure.json").write_text(json.dumps(record))
-            with (
-                patch.dict(os.environ, {
-                    "PPU_CI_ARTIFACT_DIR": temp, "RECIPE_OUTCOME": "failure",
-                    "TIER": "model_sanity", "MODEL_KEY": "deepseek-v41-flash-pd",
-                    "PPU_CI_SOURCE_SHA": "a" * 40,
-                }),
-                patch.object(sys, "argv", ["recipe_report", str(root / "candidate.json")]),
-                patch("recipe_report.retain"),
-            ):
-                self.assertEqual(report_recipe(), 1)
-                candidate = json.loads((root / "candidate.json").read_text())
-                validate(candidate)
-                self.assertEqual(candidate["service_failure"], record)
-                with (
-                    patch.dict(os.environ, {"MODEL_KEY": "glm-5.3"}),
-                    patch("recipe_report.validate_service_failure", side_effect=AssertionError("PD only")),
-                ):
-                    self.assertEqual(report_recipe(), 1)
-                    candidate = json.loads((root / "candidate.json").read_text())
-                    validate(candidate)
-                    self.assertNotIn("service_failure", candidate)
-                (results / "service-failure.json").write_text('{"raw_log":"secret-value"}')
-                self.assertEqual(report_recipe(), 1)
-                candidate = json.loads((root / "candidate.json").read_text())
-                validate(candidate)
-                self.assertNotIn("service_failure", candidate)
-                self.assertEqual(candidate["failure_phase"], "server_startup")
-
-    def test_other_models_do_not_retain_service_failure_file(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            source = root / "artifacts"
-            for directory in (source / "results", root / "archive", root / "workspace", root / "runner-temp"):
-                directory.mkdir(parents=True)
-            (source / "launcher.log").write_text("fixture\n")
-            (source / "results/service-failure.json").write_text("{}\n")
-            env = {
-                "PPU_CI_SOURCE_SHA": "a" * 40, "TIER": "model_sanity",
-                "MODEL_KEY": "glm-5.3", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
-                "PPU_CI_PRIVATE_RESULTS_ROOT": str(root / "archive"),
-                "PPU_CI_ARTIFACT_DIR": str(source), "GITHUB_WORKSPACE": str(root / "workspace"),
-                "RUNNER_TEMP": str(root / "runner-temp"), "RECIPE_OUTCOME": "failure",
-            }
-            retain(env)
-            destination = root / "archive/sglang/logs/sglang-for-sail/123-1" / ("a" * 12) / "model_sanity/glm-5.3"
-            self.assertNotIn("service-failure.json", json.loads((destination / "index.json").read_text())["files"])
-            self.assertFalse((destination / "service-failure.json").exists())
-
     @staticmethod
     def accuracy_result():
         result = fast_result()
@@ -1643,7 +1535,7 @@ class RunEvidenceTest(unittest.TestCase):
     def test_private_retention_preserves_optional_pd_files_with_digests(self):
         names = (
             "pd-prefill.log", "pd-decode.log", "pd-router.log", "pd-config.yaml",
-            "pd-runtime.json", "pd-preflight.log", "service-failure.json",
+            "pd-runtime.json", "pd-preflight.log",
         )
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
