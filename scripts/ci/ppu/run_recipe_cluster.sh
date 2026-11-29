@@ -158,6 +158,10 @@ case "$mode" in
         export INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
         export PPU_CI_RECIPE_IMAGE_KEY
         export CONTAINER_OPTIONS='shm_size: "128Gi"'
+        if [[ "$mode" == model_sanity && "$MODEL_KEY" == deepseek-v41-flash-pd ]]; then
+            INPUT_HOST_VOLUMES+=",/dev/infiniband:/dev/infiniband"
+            CONTAINER_OPTIONS+=$'\nprivileged: true\nhost_network: true'
+        fi
         phase wheel_verification
         if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
             [[ -n "${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]

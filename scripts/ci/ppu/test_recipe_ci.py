@@ -452,12 +452,16 @@ class RecipeContractTest(unittest.TestCase):
                     },
                 ),
                 patch("recipe_runner.RESULTS", Path(temp) / "results"),
+                patch("check_ppu_environment.check_rdma", side_effect=AssertionError(
+                    "non-PD fast sanity must not check RDMA"
+                )) as rdma,
                 patch("recipe_runner.server", side_effect=ready) as server,
                 patch("recipe_runner.probes") as probes,
             ):
                 result = run(
                     DEFAULT_POLICY_ROOT / f"models/{model}.yaml", "fast_sanity", 0
                 )
+                rdma.assert_not_called()
                 self.assertEqual(server.call_count, 1)
                 config, label, _, timeout = server.call_args.args
                 self.assertEqual((label, timeout), ("fast_full", ready_timeout))
@@ -492,6 +496,9 @@ class RecipeContractTest(unittest.TestCase):
                     },
                 ),
                 patch("recipe_runner.RESULTS", Path(temp) / "results"),
+                patch("check_ppu_environment.check_rdma", side_effect=AssertionError(
+                    "non-PD model sanity must not check RDMA"
+                )) as rdma,
                 patch(
                     "recipe_runner.server", side_effect=RuntimeError("stop at launch")
                 ) as launch,
@@ -502,6 +509,7 @@ class RecipeContractTest(unittest.TestCase):
                         "model_sanity",
                         0,
                     )
+                rdma.assert_not_called()
                 config, tier, _, timeout = launch.call_args.args
                 self.assertEqual((tier, timeout), ("model_sanity", expected_timeout))
                 self.assertNotIn("dummy", config["flags"])
@@ -1009,9 +1017,15 @@ class RecipeContractTest(unittest.TestCase):
             "gsm8k_count": 1319, "golden_score": 0.96,
             "accuracy_within_band": True, "baseline_established": True,
         }
+        events = []
 
         @contextlib.contextmanager
         def lifecycle(config, result):
+            self.assertEqual(events, ["platform_check", "rdma"])
+            rdma.assert_called_once_with(
+                "mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3", 3
+            )
+            events.append("lifecycle")
             self.assertEqual(config["resolved_model"], "/fixture/model")
             self.assertEqual(config["api_url"], "http://127.0.0.1:8008")
             self.assertFalse(config["dummy_weights"])
@@ -1024,6 +1038,8 @@ class RecipeContractTest(unittest.TestCase):
             patch.dict(os.environ, {
                 "PPU_RECIPE_CONTAINER_MODEL": "/fixture/model", "RECIPE_PPU_COUNT": "8"
             }, clear=True),
+            patch("recipe_runner.phase", side_effect=events.append),
+            patch("check_ppu_environment.check_rdma", side_effect=lambda *args: events.append("rdma")) as rdma,
             patch("recipe_runner.pd_server", side_effect=lifecycle) as start,
             patch("recipe_runner.server") as old_server,
             patch("recipe_runner.probes") as probe,
@@ -1043,8 +1059,84 @@ class RecipeContractTest(unittest.TestCase):
                 "sse_verified", "kv_gauge_zero_verified", "c1_passed", "c16_passed",
                 "bench_s", "cache_mode",
             })
+            events.clear()
+            rdma.reset_mock()
             evaluation.return_value = {**accuracy, "accuracy_within_band": False}
             self.assertEqual(run(policy, "model_sanity", 0)["outcome"], "fail")
+
+    def test_pd_runner_rdma_failure_prevents_services_and_evaluation(self):
+        from check_ppu_environment import CheckFailure
+
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
+        for error in (OSError("RDMA device unavailable"), CheckFailure("RDMA GID invalid")):
+            with (
+                self.subTest(error=type(error).__name__),
+                tempfile.TemporaryDirectory() as temp,
+                patch("recipe_runner.RESULTS", Path(temp)),
+                patch.dict(os.environ, {
+                    "PPU_RECIPE_CONTAINER_MODEL": "/fixture/model", "RECIPE_PPU_COUNT": "8"
+                }, clear=True),
+                patch("recipe_runner.phase") as phase,
+                patch("check_ppu_environment.check_rdma", side_effect=error) as rdma,
+                patch("recipe_runner.pd_server") as lifecycle,
+                patch("recipe_runner.server") as server,
+                patch("recipe_runner.subprocess.Popen") as launch,
+                patch("recipe_runner.run_evaluation") as evaluation,
+                patch("recipe_runner.probes") as probe,
+                patch("recipe_runner.bench") as bench,
+            ):
+                with self.assertRaises(type(error)) as caught:
+                    run(policy, "model_sanity", 0)
+                self.assertIs(caught.exception, error)
+                phase.assert_called_once_with("platform_check")
+                rdma.assert_called_once_with(
+                    "mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3", 3
+                )
+                for mock in (lifecycle, server, launch, evaluation, probe, bench):
+                    mock.assert_not_called()
+
+    def test_pd_runner_rdma_overrides_and_non_target_case(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
+        default_devices = "mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3"
+        for case_id, overrides, expected in (
+            ("deepseek-v41-flash-1p1d", {"IB_DEVICE": "mlx5_0,mlx5_1"}, ("mlx5_0,mlx5_1", 3)),
+            ("deepseek-v41-flash-1p1d", {"NCCL_IB_GID_INDEX": "7"}, (default_devices, 7)),
+            ("deepseek-v41-flash-1p1d", {"IB_DEVICE": "mlx5_2", "NCCL_IB_GID_INDEX": "0"}, ("mlx5_2", 0)),
+            ("other-pd-case", {"IB_DEVICE": "invalid/device", "NCCL_IB_GID_INDEX": "not-an-int"}, None),
+        ):
+            def resolve(*args, **kwargs):
+                config = resolve_recipe(*args, **kwargs)
+                config["pd_config"]["case_id"] = case_id
+                return config
+
+            with (
+                self.subTest(case_id=case_id, overrides=overrides),
+                tempfile.TemporaryDirectory() as temp,
+                patch("recipe_runner.RESULTS", Path(temp)),
+                patch.dict(os.environ, {
+                    "PPU_RECIPE_CONTAINER_MODEL": "/fixture/model", "RECIPE_PPU_COUNT": "8",
+                    **overrides,
+                }, clear=True),
+                patch("recipe_runner.resolve_recipe", side_effect=resolve),
+                patch("recipe_runner.phase") as phase,
+                patch("check_ppu_environment.check_rdma") as rdma,
+                patch("recipe_runner.pd_server", return_value=contextlib.nullcontext()) as lifecycle,
+                patch("recipe_runner.server") as server,
+                patch("recipe_runner.run_evaluation", return_value={"accuracy_within_band": True}) as evaluation,
+            ):
+                result = run(policy, "model_sanity", 0)
+                self.assertEqual(result["outcome"], "pass")
+                self.assertEqual(result["measurement"], "accuracy_only")
+                lifecycle.assert_called_once()
+                evaluation.assert_called_once()
+                server.assert_not_called()
+                if expected is None:
+                    rdma.assert_not_called()
+                    phase.assert_not_called()
+                else:
+                    rdma.assert_called_once_with(*expected)
+                    self.assertIs(type(rdma.call_args.args[1]), int)
+                    phase.assert_called_once_with("platform_check")
 
     def test_pd_lifecycle_orders_readiness_and_cleans_partial_startup(self):
         policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
@@ -1061,6 +1153,8 @@ class RecipeContractTest(unittest.TestCase):
                 previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
 
                 def spawn(command, **kwargs):
+                    self.assertEqual(kwargs["env"]["HOST_IP"], "192.0.2.20")
+                    self.assertNotIn("SGLANG_HOST_IP", kwargs["env"])
                     name = "router" if "sglang_router.launch_router" in command else (
                         "prefill" if "2000" in command else "decode"
                     )
@@ -1097,6 +1191,7 @@ class RecipeContractTest(unittest.TestCase):
                     patch.dict(os.environ, {
                         "PPU_CI_RECIPE_JIT_DIR": str(Path(temp) / "jit"),
                         "CUDA_VISIBLE_DEVICES": "7,6,5,4,3,2,1,0", "PYTHONPATH": "/untrusted",
+                        "HOST_IP": "192.0.2.20", "POD_IP": "192.0.2.20",
                     }, clear=True),
                     patch("recipe_runner.subprocess.run", side_effect=AssertionError(
                         "PD must not invoke a separate preflight"
@@ -1145,54 +1240,6 @@ class RecipeContractTest(unittest.TestCase):
                         process.wait.assert_called()
                     for sig, handler in previous.items():
                         self.assertEqual(signal.getsignal(sig), handler)
-
-    def test_pd_pod_ip_override_is_limited_to_target_services(self):
-        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
-        config = resolve_recipe(PD_CONFIG_PATH, policy_path=policy, tier="model_sanity")
-        for case_id in ("deepseek-v41-flash-1p1d", "other-pd-case"):
-            for pod_ip in (None, "", "10.244.11.119"):
-                for inherited_ip in (None, "192.0.2.10"):
-                    with self.subTest(case_id=case_id, pod_ip=pod_ip, inherited_ip=inherited_ip), tempfile.TemporaryDirectory() as temp:
-                        results = Path(temp) / "results"
-                        results.mkdir()
-                        environment = {
-                            "PPU_CI_RECIPE_JIT_DIR": str(Path(temp) / "jit"),
-                            "HOST_IP": "192.0.2.20",
-                        }
-                        if pod_ip is not None:
-                            environment["POD_IP"] = pod_ip
-                        if inherited_ip is not None:
-                            environment["SGLANG_HOST_IP"] = inherited_ip
-                        lifecycle_config = deepcopy(config)
-                        lifecycle_config["pd_config"]["case_id"] = case_id
-                        original_config = deepcopy(lifecycle_config)
-                        children = [Mock(pid=100 + index) for index in range(3)]
-                        for child in children:
-                            child.poll.return_value = None
-                            child.wait.return_value = 0
-                        response = Mock(status=200)
-                        response.__enter__ = Mock(return_value=response)
-                        response.__exit__ = Mock(return_value=False)
-                        with (
-                            patch("recipe_runner.RESULTS", results),
-                            patch.dict(os.environ, environment, clear=True),
-                            patch("recipe_runner.subprocess.Popen", side_effect=children) as launch,
-                            patch("recipe_runner.urlopen", return_value=response),
-                            patch("recipe_runner.os.killpg"),
-                        ):
-                            with pd_server(lifecycle_config, {}):
-                                pass
-                            self.assertEqual(len(launch.call_args_list), 3)
-                            expected_ip = (
-                                pod_ip if case_id == "deepseek-v41-flash-1p1d" and pod_ip
-                                else inherited_ip
-                            )
-                            for call in launch.call_args_list[:2]:
-                                self.assertEqual(call.kwargs["env"].get("SGLANG_HOST_IP"), expected_ip)
-                                self.assertEqual(call.kwargs["env"]["HOST_IP"], environment["HOST_IP"])
-                            self.assertEqual(launch.call_args_list[2].kwargs["env"].get("SGLANG_HOST_IP"), inherited_ip)
-                            self.assertEqual(dict(os.environ), environment)
-                            self.assertEqual(lifecycle_config, original_config)
 
     def test_pd_eval_worker_keeps_router_url_and_golden_contract(self):
         path = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
@@ -2464,21 +2511,36 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
 class ClusterTransportTest(unittest.TestCase):
     def test_scheduler_streams_stay_private(self):
         injected = "/" + "nas" + "_aisw/fixture " + ".".join(("10", "4", "5", "6"))
-        for model, width, tampered in (
-            ("glm-5.3", 8, False),
-            ("glm-5.3-tp4", 4, False),
-            ("deepseek-v4-flash", 8, False),
-            ("deepseek-v4-flash-tp8", 8, False),
-            ("deepseek-v4.1-flash", 8, False),
-            ("qwen3.8-27b", 2, False),
-            ("qwen3.8-flash-next-tp4", 4, False),
-            ("glm-5.3", 8, True),
+        for tier, model, width, tampered in (
+            ("fast_sanity", "glm-5.3", 8, False),
+            ("fast_sanity", "glm-5.3-tp4", 4, False),
+            ("fast_sanity", "deepseek-v4-flash", 8, False),
+            ("fast_sanity", "deepseek-v4-flash-tp8", 8, False),
+            ("fast_sanity", "deepseek-v4.1-flash", 8, False),
+            ("fast_sanity", "qwen3.8-27b", 2, False),
+            ("fast_sanity", "qwen3.8-flash-next-tp4", 4, False),
+            ("fast_sanity", "glm-5.3", 8, True),
+            ("model_sanity", "deepseek-v41-flash-pd", 8, False),
+            ("fast_sanity", "deepseek-v41-flash-pd", 8, False),
+            ("model_sanity", "glm-5.3", 8, False),
         ):
             with (
-                self.subTest(model=model, tampered=tampered),
+                self.subTest(tier=tier, model=model, tampered=tampered),
                 tempfile.TemporaryDirectory() as temp,
             ):
-                result = dict(fast_result(), model=model)
+                target_pd = tier == "model_sanity" and model == "deepseek-v41-flash-pd"
+                result = dict(fast_result(), model=model, tier=tier)
+                if tier == "model_sanity":
+                    result = dict(RunEvidenceTest.accuracy_result(), model=model)
+                    if not target_pd:
+                        result.pop("measurement")
+                        result.update(
+                            sse_verified=True, kv_gauge_zero_verified=True,
+                            c1_passed=True, c16_passed=True, bench_s=4,
+                            cache_mode="sanity_throughput_guard",
+                        )
+                # The target PD policy deliberately has no publishable fast tier.
+                rejected = tampered or (model == "deepseek-v41-flash-pd" and not target_pd)
                 root = Path(temp)
                 workspace = root / "checkout"
                 staging = root / "staging"
@@ -2495,15 +2557,18 @@ class ClusterTransportTest(unittest.TestCase):
                 (payloads / "recipe-manifest.json").write_text(
                     json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
                 )
-                summary = {
-                    "outcome": "pass",
-                    "parser_checked": True,
-                    "sse_verified": True,
-                    "cold_start_s": 3.0,
-                    "queue_s": 0,
-                    "layer_override": None,
-                    "config_digest": result["config_digest"],
-                }
+                summary = {key: value for key, value in result.items() if key not in {
+                    "schema", "model", "tier", "source_sha", "recipe_tree_sha256",
+                    "runtime_image", "route", "private_retention",
+                }}
+                summary["queue_s"] = 0
+                if tier == "model_sanity":
+                    shutil.copytree(REPO_ROOT / "test/ppu/golden", workspace / "test/ppu/golden")
+                    eval_wheels = workspace / "evalscope-wheels"
+                    eval_wheels.mkdir()
+                    wheel = eval_wheels / "evalscope-fixture.whl"
+                    wheel.write_bytes(b"fixture")
+                    (eval_wheels / "SHA256SUMS").write_text(f"{sha256(wheel)}  {wheel.name}\n")
                 if tampered:
                     summary["diagnostic"] = injected
                 (workspace / "fixture.json").write_text(json.dumps(summary))
@@ -2533,6 +2598,8 @@ class ClusterTransportTest(unittest.TestCase):
                 (backend / "submit.sh").write_text(
                     f'test "$INPUT_NNODES/$INPUT_NPROC_PER_NODE/$INPUT_NODE_SELECTOR" = "0/{width}/board-type=ZW-M890P" || exit 1\n'
                     'test -f "$SOURCE_STAGE_DIR" || exit 1\n'
+                    'jq -n --arg volumes "$INPUT_HOST_VOLUMES" --arg options "$CONTAINER_OPTIONS" '
+                    "'{volumes:$volumes, options:$options}' > transport.json\n"
                     'jq -e --arg cache "$PPU_CI_HF_CACHE_ROOT" --arg model "$MODEL_KEY" '
                     '--arg width "$INPUT_NPROC_PER_NODE" --arg revision "$EXPECTED_REVISION" '
                     "'.PPU_CI_HF_CACHE_ROOT == $cache and .MODEL_KEY == $model and "
@@ -2561,7 +2628,7 @@ class ClusterTransportTest(unittest.TestCase):
                             os.environ["PATH"],
                         )
                     ),
-                    "TIER": "fast_sanity",
+                    "TIER": tier,
                     "MODEL_KEY": model,
                     "RECIPE_PPU_COUNT": str(width),
                     "GITHUB_OUTPUT": str(root / "gha-output"),
@@ -2578,6 +2645,8 @@ class ClusterTransportTest(unittest.TestCase):
                     "PPU_CI_SOURCE_SHA": result["source_sha"],
                     "PPU_CI_JIT_ROOT": str(root / "jit"),
                     "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                    "PPU_CI_GSM8K_PATH": str(root / "gsm8k"),
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "false",
                     "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
                     "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
                     "EXPECTED_REVISION": {
@@ -2601,11 +2670,19 @@ class ClusterTransportTest(unittest.TestCase):
                 artifact = workspace / "ppu-public/recipe.json"
                 job_summary = root / "gha-summary"
                 self.assertEqual(
-                    process.returncode, int(tampered), process.stdout + process.stderr
+                    process.returncode, int(rejected), process.stdout + process.stderr
                 )
+                transport = json.loads((workspace / "transport.json").read_text())
+                expected_volumes = f"{root / 'jit'}:/recipe-jit"
+                expected_options = 'shm_size: "128Gi"'
+                if target_pd:
+                    expected_volumes += ",/dev/infiniband:/dev/infiniband"
+                    expected_options += "\nprivileged: true\nhost_network: true"
+                self.assertEqual(transport["volumes"], expected_volumes)
+                self.assertEqual(transport["options"], expected_options)
                 self.assertNotIn(injected, process.stdout + process.stderr)
                 self.assertEqual(list(staging.iterdir()), [])
-                if tampered:
+                if rejected:
                     self.assertFalse(artifact.exists())
                     self.assertFalse(job_summary.exists())
                     self.assertFalse((root / "gha-output").exists())
@@ -2627,10 +2704,10 @@ class ClusterTransportTest(unittest.TestCase):
                     )
                 (original_log,) = retained.glob("cluster.*/launcher.log")
                 self.assertIn(injected, original_log.read_text())
-                if not tampered:
+                if not rejected:
                     archived_index = (
                         retained
-                        / "sglang/logs/sglang-for-sail/12-1/aaaaaaaaaaaa/fast_sanity"
+                        / f"sglang/logs/sglang-for-sail/12-1/aaaaaaaaaaaa/{tier}"
                         / model
                         / "index.json"
                     )

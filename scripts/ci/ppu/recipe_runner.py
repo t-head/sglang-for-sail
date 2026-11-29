@@ -175,12 +175,6 @@ def pd_server(config, timings):
             signal.signal(sig, handler)
 
     def start_process(stack, name, process_env):
-        if (
-            pd["case_id"] == "deepseek-v41-flash-1p1d"
-            and name in ("prefill", "decode")
-            and os.environ.get("POD_IP")
-        ):
-            process_env["SGLANG_HOST_IP"] = os.environ["POD_IP"]
         log = stack.enter_context((RESULTS / f"pd-{name}.log").open("wb"))
         process = subprocess.Popen(
             commands[name], env=process_env, stdout=log,
@@ -663,6 +657,15 @@ def run(policy_path, tier, queue_s):
             raise ValueError("PD requires accuracy_only measurement")
         result["measurement"] = "accuracy_only"
         (stage,) = policy["tiers"][tier]["stages"]
+        if config["pd_config"]["case_id"] == "deepseek-v41-flash-1p1d":
+            from check_ppu_environment import check_rdma
+
+            phase("platform_check")
+            environment = config["pd_config"]["environment"]
+            check_rdma(
+                os.environ.get("IB_DEVICE", environment["ib_device"]),
+                int(os.environ.get("NCCL_IB_GID_INDEX", environment["gid_index"])),
+            )
         with pd_server(config, result):
             start = time.monotonic()
             result.update(run_evaluation(stage, config))
