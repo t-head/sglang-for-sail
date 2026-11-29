@@ -138,11 +138,6 @@ class RecipeContractTest(unittest.TestCase):
             select("fast_sanity", ""),
             {
                 "include": [
-                    {
-                        "model": "deepseek-v4-flash-810e-w8a8",
-                        "ppu_count": 8,
-                        "board": "OAM-810E",
-                    },
                     {"model": "deepseek-v4-flash-tp8", "ppu_count": 8},
                     {"model": "deepseek-v4-flash", "ppu_count": 8},
                     {"model": "deepseek-v4-pro", "ppu_count": 8},
@@ -6157,11 +6152,6 @@ class PresetCatalogContractTest(unittest.TestCase):
             core_810e,
             [
                 {
-                    "model": "deepseek-v4-flash-810e-w8a8",
-                    "ppu_count": 8,
-                    "board": "OAM-810E",
-                },
-                {
                     "model": "kimi-k2.6-810e-w4a8",
                     "ppu_count": 8,
                     "board": "OAM-810E",
@@ -6211,13 +6201,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             by_golden,
         )
 
-        # Explicit model_filter or include_all_810e=True exposes all 8 810E policies.
+        # Explicit model_filter or include_all_810e=True exposes all 7 fast_sanity 810E policies.
         all_fast_810e = [
             item
             for item in select("fast_sanity", "", include_all_810e=True)["include"]
             if item.get("board") == "OAM-810E"
         ]
-        self.assertEqual(len(all_fast_810e), 8)
+        self.assertEqual(len(all_fast_810e), 7)
         self.assertEqual(
             select("fast_sanity", "deepseek-v4.1-flash-810e-w8a8"),
             {
@@ -6250,6 +6240,10 @@ class PresetCatalogContractTest(unittest.TestCase):
             fourth_doc = _load_yaml(fourth)
             fourth_doc["tiers"]["fast_sanity"]["pr_default"] = True
             fourth.write_text(yaml.safe_dump(fourth_doc, sort_keys=False))
+            extra = root / "test/ppu/policy/models/glm-5.3-flash-810e-w8a8.yaml"
+            extra_doc = _load_yaml(extra)
+            extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
+            extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
             with (
                 patch("ppu_recipe.REPO_ROOT", root),
                 patch("recipe_select.REPO_ROOT", root),
@@ -6417,7 +6411,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 run(
                     REPO_ROOT
                     / "test/ppu/policy/models/deepseek-v4-flash-810e-w8a8.yaml",
-                    "fast_sanity",
+                    "model_sanity",
                     0,
                 )
 
@@ -6434,58 +6428,45 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertIn("--changed-files-file", workflow_text)
         self.assertIn("PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}", workflow_text)
 
-    def test_810e_fast_sanity_precompile_and_probe_isolation(self):
-        @contextlib.contextmanager
-        def ready(config, label, timings, timeout):
-            timings["cold_start_s"] = 3.0
-            yield
-
+    def test_810e_dsv4_nightly_only_and_qwen_probe_isolation(self):
         dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
         dsv4_810e_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-810e-w8a8.yaml"
         dsv4_890p_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
         qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e-bf16.yaml"
 
-        fast_810e = resolve_recipe(
-            dsv4_recipe, policy_path=dsv4_810e_pol, tier="fast_sanity"
-        )
+        dsv4_810e_doc = _load_yaml(dsv4_810e_pol)
+        self.assertEqual(sorted(dsv4_810e_doc["tiers"]), ["model_sanity"])
+        self.assertNotIn("fast_sanity", dsv4_810e_doc["tiers"])
+
+        all_fast_keys = [
+            item["model"]
+            for item in select("fast_sanity", "", include_all_810e=True)["include"]
+        ]
+        self.assertNotIn("deepseek-v4-flash-810e-w8a8", all_fast_keys)
+        changed_fast_keys = [
+            item["model"]
+            for item in select(
+                "fast_sanity",
+                "",
+                changed_files=[
+                    "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml",
+                    "test/ppu/policy/models/deepseek-v4-flash-810e-w8a8.yaml",
+                ],
+            )["include"]
+        ]
+        self.assertNotIn("deepseek-v4-flash-810e-w8a8", changed_fast_keys)
+        self.assertIn("deepseek-v4-flash", changed_fast_keys)
+        nightly_keys = [item["model"] for item in select("model_sanity", "")["include"]]
+        self.assertIn("deepseek-v4-flash-810e-w8a8", nightly_keys)
+
         nightly_810e = resolve_recipe(
             dsv4_recipe, policy_path=dsv4_810e_pol, tier="model_sanity"
         )
         fast_890p = resolve_recipe(
             dsv4_recipe, policy_path=dsv4_890p_pol, tier="fast_sanity"
         )
-        self.assertEqual(
-            fast_810e["server_env"].get("SGLANG_JIT_DEEPGEMM_PRECOMPILE"), "0"
-        )
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", nightly_810e["server_env"])
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", fast_890p["server_env"])
-
-        with (
-            tempfile.TemporaryDirectory() as temp,
-            patch.dict(
-                os.environ,
-                {
-                    "PPU_CI_HF_CACHE_ROOT": temp,
-                    "PPU_CI_BOARD": "OAM-810E",
-                    "RECIPE_PPU_COUNT": "8",
-                },
-            ),
-            patch("recipe_runner.RESULTS", Path(temp) / "results"),
-            patch(
-                "recipe_runner.cached_model_path",
-                return_value=(temp, "a" * 40),
-            ),
-            patch("recipe_runner.server", side_effect=ready) as server,
-            patch("recipe_runner.probes") as probes,
-        ):
-            run(dsv4_810e_pol, "fast_sanity", 0)
-            self.assertEqual(server.call_count, 1)
-            config, label, _, timeout = server.call_args.args
-            self.assertEqual((label, timeout), ("fast_full", 1350))
-            self.assertEqual(
-                config["server_env"].get("SGLANG_JIT_DEEPGEMM_PRECOMPILE"), "0"
-            )
-            probes.assert_called_once()
 
         qwen_doc = _load_yaml(qwen_810e_pol)
         self.assertEqual(
