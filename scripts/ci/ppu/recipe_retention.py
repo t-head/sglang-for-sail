@@ -166,6 +166,8 @@ def retain(environ) -> None:
     if not partial:
         required.update(RESULT_FILES)
     entries = ["launcher.log", *RESULT_FILES, *OPTIONAL_FILES]
+    if environ["MODEL_KEY"] == "deepseek-v41-flash-pd":
+        entries.append("results/service-failure.json")
     review_root = source_dir / "results/evalscope"
     if review_root.is_dir() and not review_root.is_symlink():
         entries.extend(

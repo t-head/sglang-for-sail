@@ -16,6 +16,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from ppu_recipe import REPO_ROOT, _load_yaml, resolve_recipe
+from recipe_diagnostics import SERVICE_ROLES, service_failure
 
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
@@ -143,10 +144,22 @@ def pd_server(config, timings):
         "--prometheus-port", str(router["metrics_port"]),
         "--request-timeout-secs", str(pd["request_timeout_s"]),
     ]
-    processes = []
+    processes = {}
+    readiness = dict.fromkeys(SERVICE_ROLES, "not_started")
     handlers = {}
     cleaning_up = False
     cleanup_signal = None
+
+    def record_failure(name, reason, exit_code=None):
+        if pd["case_id"] != "deepseek-v41-flash-1p1d":
+            return
+        try:
+            record = service_failure(
+                RESULTS / f"pd-{name}.log", name, reason, exit_code, readiness.copy()
+            )
+            (RESULTS / "service-failure.json").write_text(json.dumps(record) + "\n")
+        except (OSError, ValueError):
+            pass
 
     def stop(process):
         try:
@@ -176,28 +189,43 @@ def pd_server(config, timings):
 
     def start_process(stack, name, process_env):
         log = stack.enter_context((RESULTS / f"pd-{name}.log").open("wb"))
-        process = subprocess.Popen(
-            commands[name], env=process_env, stdout=log,
-            stderr=subprocess.STDOUT, start_new_session=True,
-        )
-        processes.append(process)
+        try:
+            process = subprocess.Popen(
+                commands[name], env=process_env, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except OSError:
+            record_failure(name, "spawn_error")
+            raise
+        processes[name] = process
+        readiness[name] = "waiting"
         stack.callback(stop, process)
 
     def check_processes():
-        if any(process.poll() is not None for process in processes):
-            raise StartupError("server_exit")
+        for name, process in processes.items():
+            exit_code = process.poll()
+            if exit_code is not None:
+                record_failure(name, "server_exit", exit_code)
+                raise StartupError("server_exit")
 
-    def wait_ready(url, deadline):
+    def wait_ready(name, url, deadline):
         while time.monotonic() < deadline:
             check_processes()
             try:
                 with urlopen(url + "/health", timeout=3) as response:
                     if response.status == 200:
                         check_processes()
+                        readiness[name] = "ready"
                         return
             except (URLError, TimeoutError):
                 pass
+            except (StartupError, InterruptedError):
+                raise
+            except (OSError, ValueError, RuntimeError):
+                record_failure(name, "health_check_error", processes[name].poll())
+                raise
             time.sleep(1)
+        record_failure(name, "readiness_timeout", processes[name].poll())
         raise StartupError("readiness_timeout")
 
     with contextlib.ExitStack() as stack:
@@ -216,12 +244,20 @@ def pd_server(config, timings):
                     "CUDA_VISIBLE_DEVICES": ",".join(devices[index] for index in role["devices"]),
                     "SERVING_PORT": str(role["port"]),
                 })
-            for url in config["control_urls"]:
-                wait_ready(url, deadline)
+            for name, url in zip(("prefill", "decode"), config["control_urls"]):
+                wait_ready(name, url, deadline)
             start_process(stack, "router", env)
-            wait_ready(config["api_url"], deadline)
+            wait_ready("router", config["api_url"], deadline)
             timings["cold_start_s"] = round(time.monotonic() - start, 3)
-            yield
+            try:
+                yield
+            except Exception:
+                for name, process in processes.items():
+                    exit_code = process.poll()
+                    if exit_code is not None:
+                        record_failure(name, "server_exit", exit_code)
+                        break
+                raise
             check_processes()
         finally:
             cleaning_up = True

@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 
-from recipe_diagnostics import PHASES
+from recipe_diagnostics import PHASES, validate_service_failure
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL_POLICY_ROOT = REPO_ROOT / "test/ppu/policy/models"
@@ -142,7 +142,10 @@ def validate(payload):
     base_fields = ACCURACY_BASE if accuracy_only else BASE
     if accuracy_only and tier == "model_sanity":
         tier_fields = ACCURACY
-    if tier_fields is None or set(payload) - (meta | base_fields | tier_fields):
+    diagnostic_fields = {"service_failure"} if accuracy_only else set()
+    if tier_fields is None or set(payload) - (
+        meta | base_fields | tier_fields | diagnostic_fields
+    ):
         raise ValueError("unexpected result field")
     if (
         payload["schema"] != "ppu-sanity/v1"
@@ -159,6 +162,14 @@ def validate(payload):
             raise ValueError("accuracy-only policy requires model_sanity")
         if payload.get("measurement", "accuracy_only") != "accuracy_only":
             raise ValueError("invalid accuracy-only measurement profile")
+    if "service_failure" in payload:
+        if (
+            not accuracy_only
+            or payload["outcome"] != "fail"
+            or not payload["private_retention"]
+        ):
+            raise ValueError("service diagnostics require a retained PD failure")
+        validate_service_failure(payload["service_failure"])
     for key in ("recipe_tree_sha256", "config_digest"):
         if key in payload and not re.fullmatch(r"[0-9a-f]{64}", payload[key]):
             raise ValueError("invalid digest")

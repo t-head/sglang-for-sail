@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from recipe_diagnostics import failure_reason
+from recipe_diagnostics import failure_reason, validate_service_failure
 from recipe_publish import LEGACY_CASES, LEGACY_SCHEMA
 from recipe_retention import retain
 
@@ -70,6 +70,21 @@ def main():
         result["failure_phase"] = (
             failure_reason(source) if retained else "private_retention"
         )
+    diagnostic = source / "results/service-failure.json"
+    if (
+        retained
+        and outcome != "success"
+        and env["MODEL_KEY"] == "deepseek-v41-flash-pd"
+        and diagnostic.is_file()
+        and not diagnostic.is_symlink()
+        and diagnostic.stat().st_size <= 4096
+    ):
+        try:
+            record = json.loads(diagnostic.read_text())
+            validate_service_failure(record)
+            result["service_failure"] = record
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
     skip_wheel_install = env.get("PPU_CI_SKIP_WHEEL_INSTALL") == "true"
     result.update(
         schema="ppu-sanity/v1",
