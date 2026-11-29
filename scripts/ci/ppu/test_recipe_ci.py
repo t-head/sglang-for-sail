@@ -2377,15 +2377,42 @@ exit 1
             validate({**base, "runtime_versions": {"torch": "2.13.0"}})
         with self.assertRaises(ValueError):
             validate({**base, "runtime_versions": {"sglang": "/private/path"}})
-        # PEP 440 local suffixes containing domains or IPv4 addresses must fail closed.
+        # PEP 440 versions like 0.5.23.post1 and 2.13.0 must remain accepted, while
+        # bare IPv4 dotted quads and local suffixes containing domains/IPv4s must fail closed.
+        for ok_ver in ("0.5.23+sail", "0.5.23.post1", "2.13.0"):
+            with self.subTest(ok_ver=ok_ver):
+                validate({**base, "runtime_versions": {"sglang": ok_ver}})
         for bad_ver in (
             "0.5.23+registry.internal",
             "0.5.23+10.1.2.3",
             "0.5.23+corp.example.com",
+            "10.20.30.40",
+            "192.168.1.1",
+            "10.20.30.40+sail",
         ):
             with self.subTest(bad_ver=bad_ver):
                 with self.assertRaises(ValueError):
                     validate({**base, "runtime_versions": {"sglang": bad_ver}})
+        container_src = (REPO_ROOT / "scripts/ci/ppu/recipe_container.sh").read_text(
+            encoding="utf-8"
+        )
+        safe_re = re.search(
+            r"SAFE_VERSION_RE\s*=\s*re\.compile\(\s*r\"([^\"]+)\"\s*\)",
+            container_src,
+        )
+        base_re = re.search(
+            r"BASE_VERSION_RE\s*=\s*re\.compile\(\s*r\"([^\"]+)\"\s*\)",
+            container_src,
+        )
+        self.assertIsNotNone(safe_re)
+        self.assertIsNotNone(base_re)
+        safe_pat = re.compile(safe_re.group(1))
+        base_pat = re.compile(base_re.group(1))
+        self.assertIsNotNone(safe_pat.fullmatch("0.5.23+sail"))
+        self.assertIsNotNone(base_pat.fullmatch("2.13.0"))
+        for bad_ip_ver in ("10.20.30.40", "10.20.30.40+sail"):
+            self.assertIsNone(safe_pat.fullmatch(bad_ip_ver))
+            self.assertIsNone(base_pat.fullmatch(bad_ip_ver.split("+", 1)[0]))
 
     def test_recipe_image_does_not_fallback_to_legacy_runtime_image(self):
         import recipe_image
@@ -4652,6 +4679,51 @@ class PresetCatalogContractTest(unittest.TestCase):
                 untracked_storage_parser,
                 secret_field_names=frozenset({"api_key"}),
             )
+        # Legacy release/v0.5.23 branch compatibility: ServerArgs without
+        # SERVER_ARGS_SECRET_FIELD_NAMES must still build parser and enforce drift checks.
+        legacy_sa_mod = SimpleNamespace(
+            ServerArgs=SimpleNamespace(
+                add_cli_args=lambda p: (
+                    p.add_argument("--model-path", dest="model_path"),
+                    p.add_argument("--served-model-name", dest="served_model_name"),
+                    p.add_argument("--attention-backend", dest="attention_backend"),
+                    p.add_argument("--api-key", dest="api_key"),
+                    p.add_argument("--admin-api-key", dest="admin_api_key"),
+                    p.add_argument("--ssl-ca-certs", dest="ssl_ca_certs"),
+                    p.add_argument(
+                        "--ssl-keyfile-password", dest="ssl_keyfile_password"
+                    ),
+                    p.add_argument("--watermark-config", dest="watermark_config"),
+                    p.add_argument(
+                        "--watermark-default-enabled",
+                        dest="watermark_default_enabled",
+                    ),
+                )
+            )
+        )
+        with patch("ppu_recipe.importlib.import_module", return_value=legacy_sa_mod):
+            from ppu_recipe import _build_sglang_serve_parser
+
+            built_parser = _build_sglang_serve_parser()
+            self.assertIn("--api-key", built_parser._option_string_actions)
+            legacy_report = verify_secret_flag_registry_parity()
+            self.assertIn("api_key", legacy_report["secret_dests"])
+
+        legacy_drift_mod = SimpleNamespace(
+            ServerArgs=SimpleNamespace(
+                add_cli_args=lambda p: (
+                    p.add_argument("--api-key", dest="api_key"),
+                    p.add_argument(
+                        "--hicache-storage-auth-token",
+                        dest="hicache_storage_auth_token",
+                    ),
+                )
+            )
+        )
+        with patch("ppu_recipe.importlib.import_module", return_value=legacy_drift_mod):
+            with self.assertRaisesRegex(ValidationError, "sensitive option drift"):
+                verify_secret_flag_registry_parity()
+
         try:
             import sglang.srt.server_args as real_sa
         except ImportError:
@@ -4659,7 +4731,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         if real_sa is not None:
             parity_report = verify_secret_flag_registry_parity()
             self.assertTrue(
-                set(real_sa.SERVER_ARGS_SECRET_FIELD_NAMES).issubset(
+                set(getattr(real_sa, "SERVER_ARGS_SECRET_FIELD_NAMES", ())).issubset(
                     SGLANG_SENSITIVE_DEST_NAMES
                 )
             )

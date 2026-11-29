@@ -1021,7 +1021,9 @@ def verify_secret_flag_registry_parity(
     if parser is None or secret_field_names is None:
         sa_mod = importlib.import_module("sglang.srt.server_args")
         if secret_field_names is None:
-            secret_field_names = frozenset(sa_mod.SERVER_ARGS_SECRET_FIELD_NAMES)
+            secret_field_names = frozenset(
+                getattr(sa_mod, "SERVER_ARGS_SECRET_FIELD_NAMES", ())
+            )
         if parser is None:
             parser = argparse.ArgumentParser(prog="sglang serve", allow_abbrev=True)
             sa_mod.ServerArgs.add_cli_args(parser)
@@ -4124,7 +4126,9 @@ def _build_sglang_serve_parser() -> argparse.ArgumentParser:
     sa_mod.ServerArgs.add_cli_args(parser)
     verify_secret_flag_registry_parity(
         parser,
-        secret_field_names=frozenset(sa_mod.SERVER_ARGS_SECRET_FIELD_NAMES),
+        secret_field_names=frozenset(
+            getattr(sa_mod, "SERVER_ARGS_SECRET_FIELD_NAMES", ())
+        ),
     )
     return parser
 
