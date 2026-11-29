@@ -8,7 +8,6 @@ import math
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -16,13 +15,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from ppu_recipe import (
-    REPO_ROOT,
-    _build_sglang_serve_parser,
-    _load_yaml,
-    resolve_recipe,
-    validate_flags_with_parser,
-)
+from ppu_recipe import REPO_ROOT, _load_yaml, resolve_recipe
 
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
@@ -114,13 +107,10 @@ def pd_server(config, timings):
     env = {
         **os.environ,
         **pd["common_env"],
-        "PD_TEST_CODE_SOURCE": "installed",
-        "PD_TEST_DUMMY_WEIGHTS": "0",
         "MODEL_PATH": config["resolved_model"],
         "SERVED_MODEL_NAME": config["served_name"],
         "SGLANG_CACHE_DIR": str(jit),
         "SGLANG_JIT_CACHE_DIR": str(jit / "jit"),
-        "PD_TEST_ARTIFACT_DIR": str(RESULTS),
         "NCCL_IB_GID_INDEX": os.environ.get(
             "NCCL_IB_GID_INDEX", str(environment["gid_index"])
         ),
@@ -128,19 +118,7 @@ def pd_server(config, timings):
     env.pop("PYTHONPATH", None)
     config_path = RESULTS / "pd-config.yaml"
     config_path.write_text(yaml.safe_dump(pd, sort_keys=False))
-    phase("platform_check")
-    with (RESULTS / "pd-preflight.log").open("wb") as log:
-        subprocess.run(
-            [
-                sys.executable, "-I", "-B",
-                str(Path(__file__).with_name("check_ppu_environment.py")),
-                "--pd-case", pd["case_id"], "--pd-config", str(config_path),
-            ],
-            env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180, check=True,
-        )
-    (RESULTS / "runtime.json").rename(RESULTS / "pd-runtime.json")
     roles = pd["roles"]
-    parser = _build_sglang_serve_parser()
     commands = {}
     for name in ("prefill", "decode"):
         role = roles[name]
@@ -154,14 +132,8 @@ def pd_server(config, timings):
             "--host", role["host"], "--port", str(role["port"]),
             "--disaggregation-ib-device", os.environ.get("IB_DEVICE", environment["ib_device"]),
         ]
-        validate_flags_with_parser(parser, flags, context=f"PD {name}")
         commands[name] = [sys.executable, "-I", "-B", "-m", "sglang.launch_server", *flags]
     router = pd["router"]
-    ports = [router["port"], router["metrics_port"]]
-    ports.extend(role[key] for role in roles.values() for key in ("port", "nccl_port", "bootstrap_port"))
-    for port in ports:
-        with socket.socket() as listener:
-            listener.bind(("0.0.0.0", port))
     prefill_url, decode_url = config["control_urls"]
     commands["router"] = [
         sys.executable, "-I", "-B", "-m", "sglang_router.launch_router",

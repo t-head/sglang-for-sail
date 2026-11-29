@@ -1050,8 +1050,8 @@ class RecipeContractTest(unittest.TestCase):
         policy = DEFAULT_POLICY_ROOT / "models/deepseek-v41-flash-pd.yaml"
         config = resolve_recipe(PD_CONFIG_PATH, policy_path=policy, tier="model_sanity")
         for failure in (
-            None, "spawn", "health", "exit", "eval", "signal", "preflight", "parser",
-            "timeout", "ports", "cleanup_timeout", "cleanup_signal",
+            None, "spawn", "health", "exit", "eval", "signal",
+            "timeout", "cleanup_timeout", "cleanup_signal",
         ):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 results = Path(temp) / "results"
@@ -1059,11 +1059,6 @@ class RecipeContractTest(unittest.TestCase):
                 events = []
                 children = []
                 previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
-
-                def preflight(*args, **kwargs):
-                    if failure == "preflight":
-                        raise subprocess.CalledProcessError(1, args[0])
-                    (results / "runtime.json").write_text("{}")
 
                 def spawn(command, **kwargs):
                     name = "router" if "sglang_router.launch_router" in command else (
@@ -1103,15 +1098,10 @@ class RecipeContractTest(unittest.TestCase):
                         "PPU_CI_RECIPE_JIT_DIR": str(Path(temp) / "jit"),
                         "CUDA_VISIBLE_DEVICES": "7,6,5,4,3,2,1,0", "PYTHONPATH": "/untrusted",
                     }, clear=True),
-                    patch("recipe_runner.subprocess.run", side_effect=preflight) as check,
-                    patch("recipe_runner._build_sglang_serve_parser", return_value=Mock()),
-                    patch("recipe_runner.validate_flags_with_parser", side_effect=(
-                        ValueError("bad flags") if failure == "parser" else None
-                    )) as flags,
+                    patch("recipe_runner.subprocess.run", side_effect=AssertionError(
+                        "PD must not invoke a separate preflight"
+                    )) as check,
                     patch("recipe_runner.subprocess.Popen", side_effect=spawn) as launch,
-                    patch("recipe_runner.socket.socket", side_effect=(
-                        OSError("port busy") if failure == "ports" else None
-                    )),
                     patch("recipe_runner.urlopen", side_effect=health),
                     patch("recipe_runner.time.monotonic", side_effect=(
                         [0, config["pd_config"]["ready_timeout_s"] + 1]
@@ -1134,21 +1124,21 @@ class RecipeContractTest(unittest.TestCase):
                             "start:router", "http://127.0.0.1:8008/health",
                         ])
                         self.assertIn("cold_start_s", timings)
-                        self.assertEqual(flags.call_count, 2)
                         for call, devices in zip(launch.call_args_list, ("7,6,5,4", "3,2,1,0")):
                             self.assertEqual(call.kwargs["env"]["CUDA_VISIBLE_DEVICES"], devices)
                             self.assertNotIn("PYTHONPATH", call.kwargs["env"])
                             self.assertEqual(call.args[0][:3], [sys.executable, "-I", "-B"])
                             self.assertTrue(call.kwargs["start_new_session"])
-                        self.assertEqual(check.call_args.kwargs["env"]["PD_TEST_CODE_SOURCE"], "installed")
-                        self.assertTrue((results / "pd-runtime.json").is_file())
+                        self.assertEqual(_load_yaml(results / "pd-config.yaml"), config["pd_config"])
+                        self.assertEqual((results.parent / "worker-phase.txt").read_text(), "server_startup\n")
                     elif failure in ("signal", "cleanup_signal"):
                         expected = signal.SIGTERM if failure == "signal" else signal.SIGINT
                         with self.assertRaisesRegex(InterruptedError, f"interrupted by signal {expected}"):
                             execute()
                     else:
-                        with self.assertRaises((RuntimeError, OSError, ValueError, InterruptedError, subprocess.CalledProcessError)):
+                        with self.assertRaises((RuntimeError, OSError, ValueError, InterruptedError)):
                             execute()
+                    check.assert_not_called()
                     for process in children:
                         self.assertIn(unittest.mock.call(process.pid, signal.SIGTERM), kill.call_args_list)
                         self.assertIn(unittest.mock.call(process.pid, signal.SIGKILL), kill.call_args_list)
