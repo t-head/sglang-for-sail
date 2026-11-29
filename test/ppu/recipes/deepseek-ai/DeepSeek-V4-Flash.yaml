@@ -109,6 +109,8 @@ presets:
     select:
       features:
         deepep: false
+    env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
   model_sanity:
     hardware: zhenwu_810e
     variants: [w8a8_810e]

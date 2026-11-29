@@ -6434,6 +6434,72 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertIn("--changed-files-file", workflow_text)
         self.assertIn("PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}", workflow_text)
 
+    def test_810e_fast_sanity_precompile_and_probe_isolation(self):
+        @contextlib.contextmanager
+        def ready(config, label, timings, timeout):
+            timings["cold_start_s"] = 3.0
+            yield
+
+        dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+        dsv4_810e_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-810e-w8a8.yaml"
+        dsv4_890p_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
+        qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e-bf16.yaml"
+
+        fast_810e = resolve_recipe(
+            dsv4_recipe, policy_path=dsv4_810e_pol, tier="fast_sanity"
+        )
+        nightly_810e = resolve_recipe(
+            dsv4_recipe, policy_path=dsv4_810e_pol, tier="model_sanity"
+        )
+        fast_890p = resolve_recipe(
+            dsv4_recipe, policy_path=dsv4_890p_pol, tier="fast_sanity"
+        )
+        self.assertEqual(
+            fast_810e["server_env"].get("SGLANG_JIT_DEEPGEMM_PRECOMPILE"), "0"
+        )
+        self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", nightly_810e["server_env"])
+        self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", fast_890p["server_env"])
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(
+                os.environ,
+                {
+                    "PPU_CI_HF_CACHE_ROOT": temp,
+                    "PPU_CI_BOARD": "OAM-810E",
+                    "RECIPE_PPU_COUNT": "8",
+                },
+            ),
+            patch("recipe_runner.RESULTS", Path(temp) / "results"),
+            patch(
+                "recipe_runner.cached_model_path",
+                return_value=(temp, "a" * 40),
+            ),
+            patch("recipe_runner.server", side_effect=ready) as server,
+            patch("recipe_runner.probes") as probes,
+        ):
+            run(dsv4_810e_pol, "fast_sanity", 0)
+            self.assertEqual(server.call_count, 1)
+            config, label, _, timeout = server.call_args.args
+            self.assertEqual((label, timeout), ("fast_full", 1350))
+            self.assertEqual(
+                config["server_env"].get("SGLANG_JIT_DEEPGEMM_PRECOMPILE"), "0"
+            )
+            probes.assert_called_once()
+
+        qwen_doc = _load_yaml(qwen_810e_pol)
+        self.assertEqual(
+            qwen_doc["tiers"]["fast_sanity"]["probe"],
+            {
+                "prompt": "Compute 6 * 7 and reply with the integer only.",
+                "max_tokens": 16,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+                "seed": 42,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
