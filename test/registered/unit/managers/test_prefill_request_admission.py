@@ -102,12 +102,16 @@ class TestPrefillRequestAdmission(CustomTestCase):
             bootstrap_port=1,
         )
 
-    def dispatch(self, scheduler, request, *, truncate=False, embedding=False):
+    def dispatch(
+        self, scheduler, request, *, truncate=False, embedding=False, queued=True
+    ):
         with (
             patch.object(
                 scheduler_module,
                 "get_serving",
-                return_value=SimpleNamespace(allow_auto_truncate=truncate),
+                return_value=SimpleNamespace(
+                    allow_auto_truncate=truncate, weight_version="default"
+                ),
             ),
             patch.object(
                 scheduler_module,
@@ -121,6 +125,9 @@ class TestPrefillRequestAdmission(CustomTestCase):
                 else scheduler.handle_generate_request
             )
             handler(request)
+        if not queued:
+            self.assertFalse(scheduler.queued)
+            return
         self.assertEqual(len(scheduler.queued), 1)
         return scheduler.queued[0]
 
@@ -142,15 +149,23 @@ class TestPrefillRequestAdmission(CustomTestCase):
         self.assertEqual(scheduler.budget_input_lengths, [1])
 
     def test_embedding_rejects_oversized_prompt_instead_of_queueing_work(self):
-        for length in (7681, 7936):
-            with self.subTest(length=length):
+        for field in ("token_indices_to_pool", "multi_item_delimiter_indices"):
+            with self.subTest(field=field):
                 scheduler = self.scheduler()
-                req = self.dispatch(
-                    scheduler, self.request(length, embedding=True), embedding=True
-                )
+                scheduler.send_abort_output = Mock()
+                request = self.request(7681, embedding=True, token_type_ids=[0] * 7681)
+                setattr(request, field, [7680])
+                self.dispatch(scheduler, request, embedding=True, queued=False)
+                scheduler.send_abort_output.assert_called_once()
+                response, req = scheduler.send_abort_output.call_args.args
+                self.assertEqual(response.rid, request.rid)
+                self.assertEqual(response.finished_reason["status_code"], 400)
+                self.assertIn("Input length", response.finished_reason["message"])
                 self.assertIsInstance(req.to_finish, FINISH_ABORT)
-                self.assertIn("Input length", req.to_finish.message)
-                self.assertEqual(list(req.origin_input_ids), [0])
+                valid = self.dispatch(
+                    scheduler, self.request(2, embedding=True), embedding=True
+                )
+                self.assertIsNone(valid.to_finish)
 
     def test_embedding_auto_truncates_strictly_below_limit(self):
         scheduler = self.scheduler()

@@ -3842,7 +3842,11 @@ class Scheduler(
         )
         if error_msg:
             req.set_finish_with_abort(error_msg)
-            self._add_request_to_queue(req)
+            # Segment IDs and pooling indices still describe the rejected
+            # prompt. Return the error without forwarding the one-token stub.
+            abort_req = _make_abort_req(req, finished_reason=req.to_finish.to_json())
+            req.time_stats.trace_ctx.abort(abort_info=abort_req.finished_reason)
+            self.send_abort_output(abort_req, req)
             return
 
         # Copy more attributes

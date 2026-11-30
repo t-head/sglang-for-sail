@@ -3,7 +3,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sglang.srt.entrypoints import warmup
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -56,6 +56,33 @@ class FakeManager:
 
 
 class TestPrefillWarmupBounds(CustomTestCase):
+    def test_http_worker_uses_scheduler_cold_limit(self):
+        from sglang.srt.entrypoints import http_server
+
+        for extra, maximum in (({"warmup_max_req_input_len": 3585}, 3584), ({}, 7680)):
+            with self.subTest(extra=extra):
+                info = {"max_req_input_len": 7681, "startup_time": 0, **extra}
+                worker = FakeManager(context_len=8192, set_startup_time=Mock())
+                with (
+                    patch.multiple(
+                        http_server,
+                        get_main_process_id=Mock(return_value=1),
+                        read_from_shared_memory=Mock(
+                            return_value=(SimpleNamespace(), SimpleNamespace(), info)
+                        ),
+                        publish=Mock(),
+                        get_serving=Mock(return_value=Mock(api_key=None)),
+                        get_model=Mock(),
+                        get_tokenizer_worker_class=Mock(return_value=lambda *_: worker),
+                        TemplateManager=Mock(),
+                        set_global_state=Mock(),
+                    ),
+                    patch.object(http_server.tempfile, "NamedTemporaryFile"),
+                ):
+                    asyncio.run(http_server.init_multi_tokenizer())
+                self.assertEqual(worker.max_req_input_len, 7681)
+                self.assertEqual(warmup._prefill_warmup_sizes(worker)[-1], maximum)
+
     def test_large_context_preserves_original_domain(self):
         manager = SimpleNamespace(
             context_len=131072, num_reserved_tokens=8, max_req_input_len=131065
