@@ -42,6 +42,43 @@ def _runner(*, is_draft_worker, quantization=None):
 
 
 class TestDeepGemmBudgetParticipation(CustomTestCase):
+    def test_memory_probe_uses_launch_pp_even_in_single_stage_draft_scope(self):
+        for launch_pp, tp_size in ((2, 4), (2, 1), (1, 4), (1, 1)):
+            with (
+                self.subTest(launch_pp=launch_pp, tp_size=tp_size),
+                get_context().override_server_args(tp_size=tp_size, pp_size=launch_pp),
+                get_parallel().override(
+                    pp_size=1,
+                    tp_group=SimpleNamespace(world_size=tp_size, cpu_group="tp-cpu"),
+                    world_group=SimpleNamespace(cpu_group="world-cpu"),
+                ),
+                cuda_graph_setup.envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.override("auto"),
+                mock.patch.object(
+                    cuda_graph_setup,
+                    "_deep_gemm_layout_memory_budget_initialized",
+                    True,
+                ),
+                mock.patch.object(
+                    cuda_graph_setup, "get_available_gpu_memory", return_value=2
+                ) as memory,
+                mock.patch(
+                    "sglang.srt.layers.moe.moe_runner.deep_gemm.set_masked_standard_layout_memory_budget",
+                    return_value=1 << 30,
+                ) as budget,
+            ):
+                self.assertEqual(get_parallel().pp_size, 1)
+                self.assertEqual(get_parallel().launch_pp_size, launch_pp)
+                cuda_graph_setup.refresh_deep_gemm_layout_memory_budget(
+                    SimpleNamespace(device="cuda", gpu_id=0), only_if_initialized=True
+                )
+                memory.assert_called_once_with(
+                    "cuda",
+                    0,
+                    distributed=tp_size > 1,
+                    cpu_group="tp-cpu" if launch_pp > 1 else "world-cpu",
+                )
+                budget.assert_called_once_with(2 << 30)
+
     def _world_reductions(
         self,
         *,
