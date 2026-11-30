@@ -7,7 +7,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[3]
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+ROOT = Path(__file__).resolve().parents[4]
 
 
 def extract(path, name):
@@ -77,9 +82,9 @@ class Quant:
         self.ignored_layers = mapper.apply_list(self.ignored_layers)
 
 
-class MappingTest(unittest.TestCase):
+class MappingTest(CustomTestCase):
     def test_dynamic_layer_and_isolation(self):
-        for n in (12, 45, 61):
+        for n in (12, 45, 61, 62):
             with self.subTest(n=n):
                 target = Quant(n)
                 before = deepcopy(target.__dict__)
@@ -106,6 +111,35 @@ class MappingTest(unittest.TestCase):
                 None, SimpleNamespace(num_hidden_layers=45), None
             )
         )
+
+    def test_standalone_prefers_layer_zero_over_unrelated_layer_one(self):
+        target = Quant(0)
+        target.fp8_channelwise_layers += ["model.layers.1.self_attn.k_proj"]
+        draft = scope["_resolve_nextn_quant_config"](
+            None, SimpleNamespace(num_hidden_layers=1), target
+        )
+        self.assertEqual(draft.fp8_channelwise_layers[0], "model.decoder.self_attn.q_b_proj")
+        self.assertEqual(draft.fp8_channelwise_layers[-1], "model.layers.1.self_attn.k_proj")
+
+    def test_standalone_accepts_legacy_layer_61_metadata(self):
+        draft = scope["_resolve_nextn_quant_config"](
+            None, SimpleNamespace(num_hidden_layers=1), Quant(61)
+        )
+        self.assertEqual(draft.ignored_layers[0], "model.decoder.mlp.gate")
+
+    def test_translate_fixed_regex_layer_prefix(self):
+        target = Quant(62)
+        target.fp8_channelwise_layers += [
+            r"re:model\.layers\.61\.self_attn\.q_b_proj",
+            r"re:^model\.layers\.62\.self_attn\.q_b_proj$",
+        ]
+        target.ignored_layers += [r"re:model\.layers\.62\.eh_proj$"]
+        draft = scope["_resolve_nextn_quant_config"](
+            None, SimpleNamespace(num_hidden_layers=62), target
+        )
+        self.assertEqual(draft.fp8_channelwise_layers[-2], target.fp8_channelwise_layers[-2])
+        self.assertEqual(draft.fp8_channelwise_layers[-1], r"re:^model\.decoder\.self_attn\.q_b_proj$")
+        self.assertEqual(draft.ignored_layers[-1], r"re:model\.eh_proj$")
 
     def test_special_weights_follow_loader_root_mapping(self):
         target = Quant(45)
