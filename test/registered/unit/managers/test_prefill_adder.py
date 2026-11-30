@@ -2015,6 +2015,48 @@ class TestPrefillAdder(CustomTestCase):
             adder.memory_budget.swa_never_fits(extend_input_len=256, max_new_tokens=64)
         )
 
+    def test_unchunked_swa_rejection_uses_matched_extension_not_free_space(self):
+        adder = self.create_swa_adder(size_swa=4096, sliding_window=128, page_size=256)
+        adder.rem_chunk_tokens = None
+        allocator = adder.memory_budget.allocator
+        allocator.full_available_size.return_value = 8192
+        allocator.swa_available_size.return_value = 4096
+        req = self._create_delayer_req(3585, max_new_tokens=1)
+
+        def select(host=0):
+            return adder._select_prefill_admission(
+                req,
+                total_tokens=3585 + 1 + 256,
+                host_hit_length=host,
+                swa_host_hit_length=0,
+                truncation_align_size=None,
+            )
+
+        self.assertIs(select(), AddReqResult.REJECT_SWA)
+        for device, host in ((3584, 0), (0, 3584)):
+            req.prefix_len = device
+            self.assertEqual(select(host).extend_len, 1)
+        req.prefix_len = 0
+        req.full_untruncated_fill_ids = req.full_untruncated_fill_ids[:3584]
+        allocator.swa_available_size.return_value = 0
+        self.assertIs(select(), AddReqResult.NO_TOKEN)
+        req.full_untruncated_fill_ids.append(1)
+        adder.rem_chunk_tokens = 512
+        self.assertIs(select(), AddReqResult.NO_TOKEN)
+
+    def test_ignore_eos_unchunked_swa_allows_exact_capacity_after_pressure(self):
+        adder = self.create_swa_adder(size_swa=4096, sliding_window=128, page_size=256)
+        adder.rem_chunk_tokens = None
+        # The ignore-EOS fast path charges the raw extension plus one page.
+        for tokens, verdict in (
+            (3840, AddReqResult.NO_TOKEN),
+            (3841, AddReqResult.REJECT_SWA),
+        ):
+            with self.subTest(tokens=tokens):
+                req = self._create_delayer_req(tokens, max_new_tokens=1)
+                req.sampling_params.ignore_eos = True
+                self.assertIs(adder.add_one_req_ignore_eos(req), verdict)
+
     def test_swa_never_fits_true_when_budget_exceeds_whole_pool(self):
         # A large host-hit load-back charge pushes the budget past the entire
         # pool: it can never fit however far the pool drains -> hatch.

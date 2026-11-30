@@ -235,6 +235,62 @@ class TestPrefillRequestAdmission(CustomTestCase):
                 self.assertIsNotNone(validate_input_length(req, limit, True))
                 self.assertEqual(list(req.origin_input_ids), [1, 2])
 
+    def test_scoring_positions_are_not_truncated(self):
+        for field in ("token_indices_to_pool", "multi_item_delimiter_indices"):
+            for embedding in (False, True):
+                with self.subTest(field=field, embedding=embedding):
+                    scheduler = self.scheduler()
+                    scheduler.max_req_input_len = 64
+                    scheduler.send_abort_output = Mock()
+                    scheduler.retire_unadmitted_request = Mock()
+                    request = self.request(64, embedding=embedding)
+                    setattr(request, field, [63])
+                    self.dispatch(
+                        scheduler,
+                        request,
+                        truncate=True,
+                        embedding=embedding,
+                        queued=False,
+                    )
+                    if embedding:
+                        reason = scheduler.send_abort_output.call_args.args[
+                            0
+                        ].finished_reason
+                    else:
+                        reason = scheduler.retire_unadmitted_request.call_args.args[
+                            0
+                        ].to_finish.to_json()
+                    self.assertEqual(reason["status_code"], 400)
+                    self.assertIn("position-dependent", reason["message"])
+                    self.assertEqual(len(request.input_ids), 64)
+
+    def test_truncation_detaches_prompt_history_and_carried_fill(self):
+        for alias in (True, False):
+            with self.subTest(alias=alias):
+                prompt = array("q", range(64))
+                history = prompt if alias else array("q", range(100, 164))
+                carry = prompt[:]
+                req = SimpleNamespace(
+                    origin_input_ids=prompt,
+                    origin_input_ids_unpadded=history,
+                    full_untruncated_fill_ids=carry,
+                    token_type_ids=[0] * 64,
+                    token_indices_to_pool=None,
+                    multi_item_delimiter_indices=None,
+                )
+                self.assertIsNone(validate_input_length(req, 64, True))
+                self.assertEqual(req.origin_input_ids, prompt[:63])
+                self.assertEqual(req.origin_input_ids_unpadded, history[:63])
+                self.assertEqual(
+                    req.origin_input_ids is req.origin_input_ids_unpadded, alias
+                )
+                self.assertEqual(len(req.token_type_ids), 63)
+                self.assertFalse(req.full_untruncated_fill_ids)
+                self.assertEqual((len(prompt), len(history), len(carry)), (64, 64, 64))
+                req.origin_input_ids_unpadded = history
+                self.assertIn("padded prompt", validate_input_length(req, 63, True))
+                self.assertEqual(len(req.origin_input_ids), 63)
+
     def test_scheduler_uses_same_effective_chunk_limit_as_publisher(self):
         for configured in (None, 0, -1, 2048):
             for multimodal in (False, True):

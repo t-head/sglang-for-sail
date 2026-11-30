@@ -3336,6 +3336,14 @@ class Scheduler(
         )
         if error_msg:
             req.set_finish_with_abort(error_msg)
+            if (
+                req.token_indices_to_pool is not None
+                or req.multi_item_delimiter_indices is not None
+            ):
+                # Scoring can also use the generation endpoint. Its original
+                # readout positions are not valid on a one-token abort stub.
+                self.retire_unadmitted_request(req)
+                return
             # Normalize the one-token abort request before queue processing.
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
@@ -4298,6 +4306,7 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
+        impossible = []
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
@@ -4370,6 +4379,10 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
 
+            if res is AddReqResult.REJECT_SWA:
+                impossible.append(req)
+                continue
+
             if self.enable_lora:
                 running_loras.add(req.lora_id)
 
@@ -4398,6 +4411,21 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+
+        if impossible:
+            rejected = set(impossible)
+            self.waiting_queue = [
+                req for req in self.waiting_queue if req not in rejected
+            ]
+            for req in impossible:
+                self._abort_waiting_req(
+                    req,
+                    {
+                        "type": "abort",
+                        "status_code": HTTPStatus.BAD_REQUEST,
+                        "message": "Uncached prompt extension exceeds the entire SWA KV pool with chunked prefill disabled.",
+                    },
+                )
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5769,6 +5797,25 @@ class Scheduler(
             inflight_batches.extend(batch for batch, _ in self.result_queue)
         return inflight_batches
 
+    def _abort_waiting_req(self, req: Req, finished_reason: Optional[FinishReasonDict]):
+        self._release_aborted_request(req)
+        self.beam_coordinator.retire_group(req)
+        self.send_abort_output(
+            _make_abort_req(req, finished_reason=finished_reason), req
+        )
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+                discard_kv_cache_backup(req, self.tree_cache, "host_pool")
+            if self.enable_hisparse:
+                self.hisparse_coordinator.request_finished(req)
+            if req.finished_reason is None:
+                req.finished_reason = FINISH_ABORT()
+            release_kv_cache(req, self.tree_cache, checkpoint=True)
+        elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.release_aborted_prefill_waiting_req(req)
+        elif req.kv.holds_mamba:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+
     def abort_request(self, recv_req: AbortReq):
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
@@ -5791,31 +5838,9 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
-            self._release_aborted_request(req)
-            self.beam_coordinator.retire_group(req)
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.
-            self.send_abort_output(
-                _make_abort_req(req, finished_reason=recv_req.finished_reason), req
-            )
-            # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
-            if self.disaggregation_mode == DisaggregationMode.DECODE:
-                if get_disagg().disaggregation_decode_host_receive_threshold < 1:
-                    discard_kv_cache_backup(req, self.tree_cache, "host_pool")
-                if self.enable_hisparse:
-                    self.hisparse_coordinator.request_finished(req)
-                if req.finished_reason is None:
-                    req.finished_reason = FINISH_ABORT()
-                release_kv_cache(req, self.tree_cache, checkpoint=True)
-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.release_aborted_prefill_waiting_req(req)
-
-            # For mamba radix cache
-            if req.kv.holds_mamba and self.disaggregation_mode not in (
-                DisaggregationMode.PREFILL,
-                DisaggregationMode.DECODE,
-            ):
-                release_kv_cache(req, self.tree_cache, checkpoint=False)
+            self._abort_waiting_req(req, recv_req.finished_reason)
             logger.debug(f"Abort queued request. {req.rid=}")
 
         if self.dllm_config is not None:

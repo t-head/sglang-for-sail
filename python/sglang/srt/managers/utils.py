@@ -271,6 +271,15 @@ def validate_input_length(
     """
     if len(req.origin_input_ids) >= max_req_input_len:
         if allow_auto_truncate and max_req_input_len > 1:
+            if (
+                req.token_indices_to_pool is not None
+                or req.multi_item_delimiter_indices is not None
+            ):
+                return "Cannot auto-truncate a prompt with position-dependent scoring."
+            prompt = req.origin_input_ids
+            unpadded = req.origin_input_ids_unpadded
+            if len(unpadded) != len(prompt):
+                return "Cannot auto-truncate a padded prompt without a token-position mapping."
             logger.warning(
                 "Request length is longer than the KV cache pool size or "
                 "the max context length. Truncated. "
@@ -278,7 +287,14 @@ def validate_input_length(
             )
             # The admission limit is exclusive, including after truncation.
             limit = max_req_input_len - 1
-            req.origin_input_ids = req.origin_input_ids[:limit]
+            # Session turns may share arrays. Rebind rather than mutate history
+            # and invalidate the carried fill so refresh_fill_ids rebuilds it.
+            req.origin_input_ids = prompt[:limit]
+            req.origin_input_ids_unpadded = (
+                req.origin_input_ids if unpadded is prompt else unpadded[:limit]
+            )
+            if req.full_untruncated_fill_ids:
+                req.full_untruncated_fill_ids = req.full_untruncated_fill_ids[:0]
             # Segment IDs pair with the prompt row by row; truncating only the
             # input IDs would leave BertEmbeddings with mismatched rows.
             if req.token_type_ids is not None:
