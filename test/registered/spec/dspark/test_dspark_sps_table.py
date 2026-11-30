@@ -1,7 +1,9 @@
 import argparse
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import Mock, patch
 
 from sglang.srt.speculative.dspark_components.dspark_sps import (
@@ -24,6 +26,38 @@ def _make_table() -> SpsCostTable:
         sample_steps_per_sec=[1000.0, 950.0, 500.0, 480.0],
         max_batch_tokens=128,
     )
+
+
+class TestProfilerModuleLoader(CustomTestCase):
+    def test_failed_load_restores_module_cache(self):
+        from sglang.benchmark.dspark_sps_profiler import _load_module_by_path
+
+        name = "_dspark_test_profiler_module"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules):
+            path = Path(tmp) / "broken.py"
+            path.write_text("raise RuntimeError('broken module')\n")
+            sys.modules.pop(name, None)
+            with self.assertRaisesRegex(RuntimeError, "broken module"):
+                _load_module_by_path(name, path)
+            self.assertNotIn(name, sys.modules)
+
+            for previous in (ModuleType(name), None):
+                with self.subTest(previous=previous):
+                    sys.modules[name] = previous
+                    with self.assertRaisesRegex(RuntimeError, "broken module"):
+                        _load_module_by_path(name, path)
+                    self.assertIs(sys.modules[name], previous)
+
+    def test_successful_load_keeps_module_registered(self):
+        from sglang.benchmark.dspark_sps_profiler import _load_module_by_path
+
+        name = "_dspark_test_profiler_module"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules):
+            path = Path(tmp) / "working.py"
+            path.write_text("import sys\nregistered = sys.modules[__name__]\n")
+            loaded = _load_module_by_path(name, path)
+            self.assertIs(sys.modules[name], loaded)
+            self.assertIs(loaded.registered, loaded)
 
 
 class TestSpsCostTableInvariants(CustomTestCase):
