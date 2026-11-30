@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.transport.memory_pool import (
+    CONTROL_WORD_BYTES,
     DEFAULT_MAX_INFLIGHT_SLICES,
     StreamOrderedMmFeaturePool,
     StreamOrderedPoolConsumerMixin,
@@ -150,6 +151,7 @@ class MmItemMemoryPool:
             ack_byte_offset=lease.ack_byte_offset,
             generation=lease.generation,
             total_consumer_count=self.consumer_count,
+            control_word_bytes=self._pool.control_word_bytes,
             use_pool_handle_cache=use_pool_handle_cache,
         )
 
@@ -201,6 +203,7 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
         generation: int,
         total_consumer_count: int,
         use_pool_handle_cache: bool,
+        control_word_bytes: int = CONTROL_WORD_BYTES,
     ):
         if (not isinstance(data, torch.Tensor)) or (
             not isinstance(info_data, torch.Tensor)
@@ -215,6 +218,7 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
             generation=generation,
             total_consumer_count=total_consumer_count,
             transport_name="CUDA IPC",
+            control_word_bytes=control_word_bytes,
         )
 
         self.proxy_state = {

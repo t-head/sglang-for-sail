@@ -3,6 +3,7 @@
 import logging
 import threading
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -15,6 +16,9 @@ CONTROL_WORD_BYTES = 4
 DATA_ALIGNMENT = 256
 DEFAULT_MAX_INFLIGHT_SLICES = 4096
 
+# PPU (ZW) sm80/sm89 rejects remote 32-bit stream waits but accepts 64-bit ones.
+_PPU_WIDE_CONTROL_CAPABILITIES = ((8, 0), (8, 9))
+
 
 def get_mm_feature_consumer_count() -> int:
     """Number of scheduler ranks receiving one routed multimodal request."""
@@ -26,6 +30,20 @@ def get_mm_feature_consumer_count() -> int:
 
 def align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
+
+
+@lru_cache(maxsize=16)
+def resolve_control_word_bytes(device_id: int) -> int:
+    """Control-word width for a pool owned by this device; 4 bytes elsewhere."""
+    from sglang.srt.utils import get_device_capability, is_sail
+
+    # Same platform gate as the PPU sm8x path in layers/attn_residual.py.
+    wide = (
+        is_sail()
+        and torch.version.hip is None
+        and get_device_capability(device_id) in _PPU_WIDE_CONTROL_CAPABILITIES
+    )
+    return 8 if wide else CONTROL_WORD_BYTES
 
 
 def _driver_modules():
@@ -58,6 +76,35 @@ def stream_write_value32(
     )
 
 
+def stream_wait_value64(
+    device_id: int, address: int, value: int, transport_name: str
+) -> None:
+    cuda, check_drv = _driver_modules()
+    stream = torch.cuda.current_stream(device_id)
+    check_drv(
+        cuda.cuStreamWaitValue64(stream.cuda_stream, address, value, 0),
+        f"cuStreamWaitValue64(mm {transport_name})",
+    )
+
+
+def stream_write_value64(
+    device_id: int, address: int, value: int, transport_name: str
+) -> None:
+    cuda, check_drv = _driver_modules()
+    stream = torch.cuda.current_stream(device_id)
+    check_drv(
+        cuda.cuStreamWriteValue64(stream.cuda_stream, address, value, 0),
+        f"cuStreamWriteValue64(mm {transport_name})",
+    )
+
+
+def _stream_ops(word_bytes: int):
+    """Memop pair matching the control-word width."""
+    if word_bytes == 8:
+        return stream_wait_value64, stream_write_value64
+    return stream_wait_value32, stream_write_value32
+
+
 def resolve_consumer_rank(
     total_consumer_count: int,
     consumer_rank: Optional[int] = None,
@@ -87,6 +134,9 @@ def resolve_consumer_rank(
 class StreamOrderedPoolConsumerMixin:
     """Ready/wait/ack protocol for stream-ordered GPU feature proxies."""
 
+    # Width of the producer's pool layout; consumers inherit it, never re-derive it.
+    control_word_bytes = CONTROL_WORD_BYTES
+
     def _init_stream_ordered_consumer(
         self,
         *,
@@ -95,6 +145,7 @@ class StreamOrderedPoolConsumerMixin:
         generation: int,
         total_consumer_count: int,
         transport_name: str,
+        control_word_bytes: int = CONTROL_WORD_BYTES,
     ) -> None:
         if total_consumer_count <= 0:
             raise ValueError("total_consumer_count must be positive")
@@ -103,10 +154,12 @@ class StreamOrderedPoolConsumerMixin:
         self.generation = generation
         self.total_consumer_count = total_consumer_count
         self.transport_name = transport_name
+        self.control_word_bytes = control_word_bytes
         self._consumer_acknowledged = False
 
     def _wait_until_ready(self, base_address: int, device_id: int) -> None:
-        stream_wait_value32(
+        wait, _ = _stream_ops(self.control_word_bytes)
+        wait(
             device_id,
             base_address + self.ready_byte_offset,
             self.generation,
@@ -139,10 +192,11 @@ class StreamOrderedPoolConsumerMixin:
                 f"{consumer_count}/{self.total_consumer_count}"
             )
 
+        _, write = _stream_ops(self.control_word_bytes)
         for rank in consumer_ranks:
-            stream_write_value32(
+            write(
                 device_id,
-                base_address + self.ack_byte_offset + rank * CONTROL_WORD_BYTES,
+                base_address + self.ack_byte_offset + rank * self.control_word_bytes,
                 self.generation,
                 self.transport_name,
             )
@@ -162,6 +216,9 @@ class PoolLease:
 
 class StreamOrderedMmFeaturePool:
     """Bounded GPU pool with generation-safe producer/consumer leases."""
+
+    # Overridden per device in __init__; the class default keeps the 32-bit layout.
+    control_word_bytes = CONTROL_WORD_BYTES
 
     def __init__(
         self,
@@ -201,10 +258,14 @@ class StreamOrderedMmFeaturePool:
         self.device_id = device_id
         self.consumer_count = consumer_count
         self.control_words_per_slot = 1 + consumer_count
+        self.control_word_bytes = resolve_control_word_bytes(device_id)
+        self._control_word_dtype = (
+            torch.int64 if self.control_word_bytes == 8 else torch.int32
+        )
         self.max_inflight_slices = max_inflight_slices
         self.transport_name = transport_name
         control_bytes = (
-            max_inflight_slices * self.control_words_per_slot * CONTROL_WORD_BYTES
+            max_inflight_slices * self.control_words_per_slot * self.control_word_bytes
         )
         self.data_start = align_up(control_bytes, DATA_ALIGNMENT)
         if memory_size <= self.data_start:
@@ -215,8 +276,8 @@ class StreamOrderedMmFeaturePool:
 
         control_word_count = max_inflight_slices * self.control_words_per_slot
         self._control_words = (
-            byte_tensor[: control_word_count * CONTROL_WORD_BYTES]
-            .view(torch.int32)
+            byte_tensor[: control_word_count * self.control_word_bytes]
+            .view(self._control_word_dtype)
             .view(max_inflight_slices, self.control_words_per_slot)
         )
         self._control_words.zero_()
@@ -263,7 +324,7 @@ class StreamOrderedMmFeaturePool:
         if generation > 0x7FFFFFFF:
             raise RuntimeError(f"{self.transport_name} pool slot generation exhausted")
         self._slot_generations[slot] = generation
-        ready_byte_offset = slot * self.control_words_per_slot * CONTROL_WORD_BYTES
+        ready_byte_offset = slot * self.control_words_per_slot * self.control_word_bytes
         lease = PoolLease(
             start=start,
             end=start + allocation_bytes,
@@ -271,7 +332,7 @@ class StreamOrderedMmFeaturePool:
             slot=slot,
             generation=generation,
             ready_byte_offset=ready_byte_offset,
-            ack_byte_offset=ready_byte_offset + CONTROL_WORD_BYTES,
+            ack_byte_offset=ready_byte_offset + self.control_word_bytes,
         )
         self._occupied[slot] = lease
         return lease
@@ -307,7 +368,7 @@ class StreamOrderedMmFeaturePool:
         )
         expected = torch.tensor(
             [lease.generation for lease in leases],
-            dtype=torch.int32,
+            dtype=self._control_word_dtype,
             device=f"cuda:{self.device_id}",
         ).unsqueeze(1)
         completed = (
@@ -355,7 +416,8 @@ class StreamOrderedMmFeaturePool:
                 destination.copy_(
                     source.view(torch.uint8).reshape(-1), non_blocking=True
                 )
-                stream_write_value32(
+                _, write = _stream_ops(self.control_word_bytes)
+                write(
                     self.device_id,
                     self.base_address + lease.ready_byte_offset,
                     lease.generation,
@@ -376,10 +438,10 @@ class StreamOrderedMmFeaturePool:
         generation: int,
     ) -> None:
         """Acknowledge every consumer for a lease that was not dispatched."""
-        slot_stride = self.control_words_per_slot * CONTROL_WORD_BYTES
+        slot_stride = self.control_words_per_slot * self.control_word_bytes
         if (
             ready_byte_offset % slot_stride != 0
-            or ack_byte_offset != ready_byte_offset + CONTROL_WORD_BYTES
+            or ack_byte_offset != ready_byte_offset + self.control_word_bytes
         ):
             raise RuntimeError(f"Invalid {self.transport_name} pool lease offsets")
         slot = ready_byte_offset // slot_stride
@@ -398,16 +460,19 @@ class StreamOrderedMmFeaturePool:
                 )
 
             with torch.cuda.device(self.device_id):
-                stream_wait_value32(
+                wait, write = _stream_ops(self.control_word_bytes)
+                wait(
                     self.device_id,
                     self.base_address + ready_byte_offset,
                     generation,
                     self.transport_name,
                 )
                 for rank in range(self.consumer_count):
-                    stream_write_value32(
+                    write(
                         self.device_id,
-                        self.base_address + ack_byte_offset + rank * CONTROL_WORD_BYTES,
+                        self.base_address
+                        + ack_byte_offset
+                        + rank * self.control_word_bytes,
                         generation,
                         self.transport_name,
                     )
