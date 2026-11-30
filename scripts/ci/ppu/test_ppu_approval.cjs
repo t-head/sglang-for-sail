@@ -109,7 +109,7 @@ test("maintainer-approved fork PRs work for both label workflows and stay SHA-pi
       return {data: {permission: username === "maintainer" ? "maintain" : "triage"}};
     };
 
-    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: base});
     assert.deepEqual(activityCalls, [
       {owner: "contributor", repo: "sglang-fork", ref: "refs/heads/feature/topic"},
     ]);
@@ -161,7 +161,7 @@ test("an unrequested yuhe check is optional; release and revoked requests stay r
     }
     f.context.payload.action = "synchronize";
     f.pr.labels = [{name: "run-ci"}, {name: f.label}];
-    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head}); // Approved since the event.
+    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: branch}); // Approved since the event.
     f.pr.labels = [];
     f.context.payload.pull_request.labels = [{name: "run-ci"}, {name: f.label}];
     assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""}); // Withdrawn since the event.
@@ -201,7 +201,7 @@ function fastSanityFixture(branch = base) {
     return jobs;
   };
   f.needs = {
-    "pr-gate": {result: "success", outputs: {approved: "true", sha: head}},
+    "pr-gate": {result: "success", outputs: {approved: "true", sha: head, target_branch: branch}},
     [target]: {result: "success"},
   };
   return {...f, jobs, artifacts, target};
@@ -263,6 +263,8 @@ test("approval and the delegated job alone cannot satisfy the release check", as
     f => { f.needs["pr-gate"].outputs.approved = "false"; },
     f => { f.needs["pr-gate"].result = "cancelled"; },
     f => { f.needs["pr-gate"].outputs.sha = other; },
+    f => { delete f.needs["pr-gate"].outputs.target_branch; },
+    f => { f.needs["pr-gate"].outputs.target_branch = "yuhe/v1.0.0"; },
     f => { f.needs[f.target].result = "skipped"; },
     f => { f.jobs.length = 0; },
     f => { f.jobs.splice(2, 1); },
@@ -311,6 +313,65 @@ test("reject stale, missing and withdrawn approvals", async () => {
     const f = fixture();
     update(f);
     assert.equal(await approved(f), false, String(update));
+  }
+});
+
+test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked", async () => {
+  for (const stackRoot of [base, "yuhe/v1.0.0"]) {
+    for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+      const f = fixture(label);
+      f.pr.base.ref = f.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+      f.pr.stack = {base: {ref: stackRoot}};
+      f.context.payload.pull_request.stack = {base: {ref: stackRoot}};
+
+      assert.deepEqual(await approved.resolve(f), {
+        approved: true,
+        sha: head,
+        targetBranch: stackRoot,
+      });
+
+      // Mismatch between webhook payload stack root and live PR stack root must fail closed.
+      f.context.payload.pull_request.stack = {base: {ref: "main"}};
+      assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
+      f.context.payload.pull_request.stack = {base: {ref: stackRoot}};
+    }
+
+    // Unrequested stacked PR inherits stack root's optional/required check policy.
+    const unrequested = fixture("run-ci-ppu");
+    unrequested.pr.base.ref = unrequested.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+    unrequested.pr.stack = {base: {ref: stackRoot}};
+    unrequested.context.payload.action = "opened";
+    unrequested.pr.labels = unrequested.context.payload.pull_request.labels = [];
+    const res = await approved.resolve(unrequested);
+    assert.equal(res.approved, false);
+    assert.equal(res.skipOptionalCheck === true, stackRoot === "yuhe/v1.0.0");
+  }
+
+  // Stacked PR Fast Sanity succeeds when dispatched to the stack root target branch.
+  for (const stackRoot of [base, "yuhe/v1.0.0"]) {
+    const f = fastSanityFixture(stackRoot);
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+    f.pr.stack = {base: {ref: stackRoot}};
+    await requireFastSanity(f);
+
+    // Changing or removing the stack root mid-run must fail the final re-verification.
+    const moved = fastSanityFixture(stackRoot);
+    moved.pr.base.ref = moved.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+    moved.pr.stack = {base: {ref: stackRoot === base ? "yuhe/v1.0.0" : base}};
+    await assert.rejects(requireFastSanity(moved), /target branch changed/);
+
+    const detached = fastSanityFixture(stackRoot);
+    detached.pr.base.ref = detached.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+    detached.pr.stack = null;
+    await assert.rejects(requireFastSanity(detached), /target branch changed/);
+  }
+
+  // Non-stacked feature PRs and stacks targeting unsupported branches remain denied.
+  for (const stack of [null, undefined, {base: {ref: "main"}}]) {
+    const f = fixture("run-ci-ppu");
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+    f.pr.stack = stack;
+    assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
   }
 });
 

@@ -96,7 +96,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request_target' &&
       needs.pr-gate.outputs.approved == 'true' &&
-      github.base_ref == 'release/v0.5.23'
+      needs.pr-gate.outputs.target_branch == 'release/v0.5.23'
     uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@release/v0.5.23
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
@@ -112,7 +112,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request_target' &&
       needs.pr-gate.outputs.approved == 'true' &&
-      github.base_ref == 'yuhe/v1.0.0'
+      needs.pr-gate.outputs.target_branch == 'yuhe/v1.0.0'
     uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@yuhe/v1.0.0
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}

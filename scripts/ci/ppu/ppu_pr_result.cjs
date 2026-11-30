@@ -28,8 +28,9 @@ function latestExecutions(jobs, target) {
 
 module.exports = async function requireFastSanity({github, context, needs}) {
   const pr = context.payload.pull_request;
-  const target = targets.get(pr.base.ref);
   const gate = needs["pr-gate"];
+  const targetBranch = gate?.outputs?.target_branch;
+  const target = targets.get(targetBranch);
   if (gate.result !== "success" || gate.outputs.approved !== "true" ||
       gate.outputs.sha !== pr.head.sha || !/^[0-9a-f]{40}$/.test(pr.head.sha)) {
     throw new Error("Fast Sanity requires run-ci and fresh run-ci-ppu approval for the current PR head.");
@@ -78,7 +79,7 @@ module.exports = async function requireFastSanity({github, context, needs}) {
   }
 
   const current = await approval.resolve({github, context, label: "run-ci-ppu", ref: pr.head.sha});
-  if (!current.approved || current.sha !== pr.head.sha) {
-    throw new Error("PR approval changed while Fast Sanity was running.");
+  if (!current.approved || current.sha !== pr.head.sha || current.targetBranch !== targetBranch) {
+    throw new Error("PR approval or target branch changed while Fast Sanity was running.");
   }
 };
