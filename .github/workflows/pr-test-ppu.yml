@@ -11,6 +11,7 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened]
   pull_request_target:
+    # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
     branches: ['yuhe/v1.0.0', 'release/v0.5.23']
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
   workflow_dispatch:

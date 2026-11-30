@@ -373,6 +373,31 @@ test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked"
     f.pr.stack = stack;
     assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
   }
+
+  // Stack root takes strict precedence over a whitelisted direct base, malformed stack fails closed,
+  // and explicit eventPR.stack=null mismatch is rejected.
+  const overridden = fixture("run-ci-ppu");
+  overridden.pr.base.ref = overridden.context.payload.pull_request.base.ref = "yuhe/v1.0.0";
+  overridden.pr.stack = {base: {ref: "main"}};
+  overridden.context.payload.pull_request.stack = {base: {ref: "main"}};
+  assert.deepEqual(await approved.resolve(overridden), {approved: false, sha: ""});
+
+  const malformed = fixture("run-ci-ppu");
+  malformed.pr.base.ref = malformed.context.payload.pull_request.base.ref = base;
+  malformed.pr.stack = {};
+  assert.deepEqual(await approved.resolve(malformed), {approved: false, sha: ""});
+
+  const eventNullStack = fixture("run-ci-ppu");
+  eventNullStack.pr.base.ref = eventNullStack.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
+  eventNullStack.pr.stack = {base: {ref: base}};
+  eventNullStack.context.payload.pull_request.stack = null;
+  assert.deepEqual(await approved.resolve(eventNullStack), {approved: false, sha: ""});
+
+  const liveNullStack = fixture("run-ci-ppu");
+  liveNullStack.pr.base.ref = liveNullStack.context.payload.pull_request.base.ref = base;
+  liveNullStack.pr.stack = null;
+  liveNullStack.context.payload.pull_request.stack = {base: {ref: base}};
+  assert.deepEqual(await approved.resolve(liveNullStack), {approved: false, sha: ""});
 });
 
 test("same-repo dispatch binds the tested revision and checks both actors", async t => {

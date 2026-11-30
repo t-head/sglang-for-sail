@@ -6,6 +6,7 @@ name: Nightly Test (PPU)
 # target branch's reusable workflow.
 on:
   pull_request_target:
+    # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
     branches: ['yuhe/v1.0.0', 'release/v0.5.23']
     types: [labeled, synchronize, reopened, ready_for_review]
   workflow_dispatch:

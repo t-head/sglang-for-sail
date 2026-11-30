@@ -68,7 +68,9 @@ class TestWorkflowTriggers(unittest.TestCase):
             (ROOT / ".github/workflows/ppu-approval.yml").read_text(),
             Loader=WorkflowLoader,
         )
-        self.assertIn("target_branch", approval_workflow["on"]["workflow_call"]["outputs"])
+        self.assertIn(
+            "target_branch", approval_workflow["on"]["workflow_call"]["outputs"]
+        )
         self.assertIn("target_branch", approval_workflow["jobs"]["approval"]["outputs"])
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
@@ -81,7 +83,9 @@ class TestWorkflowTriggers(unittest.TestCase):
                     f"t-head/sglang-for-sail/.github/workflows/{name}-test-ppu.yml@{branch}",
                 )
                 job_if = jobs[job]["if"]
-                self.assertIn(f"needs.pr-gate.outputs.target_branch == '{branch}'", job_if)
+                self.assertIn(
+                    f"needs.pr-gate.outputs.target_branch == '{branch}'", job_if
+                )
                 self.assertNotIn("github.base_ref", job_if)
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
         expected_secrets = {

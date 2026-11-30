@@ -10,9 +10,8 @@ function isSha(value) {
 }
 
 function resolveTargetBranch(pr) {
-  if (TARGET_BRANCHES.has(pr?.base?.ref)) return pr.base.ref;
-  if (TARGET_BRANCHES.has(pr?.stack?.base?.ref)) return pr.stack.base.ref;
-  return "";
+  const effectiveBase = pr?.stack != null ? pr.stack.base?.ref : pr?.base?.ref;
+  return TARGET_BRANCHES.has(effectiveBase) ? effectiveBase : "";
 }
 
 function parseAllowedDispatchBots(raw) {
@@ -71,9 +70,10 @@ async function approvedPullRequest(github, context, label, ref) {
   const {data: pr} = await github.rest.pulls.get({
     ...context.repo, pull_number: eventPR.number,
   });
+  const hasEventStack = Object.prototype.hasOwnProperty.call(eventPR, "stack");
   if (pr.state !== "open" || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
-      (eventPR.stack?.base?.ref && pr.stack?.base?.ref !== eventPR.stack.base.ref) ||
+      (hasEventStack && (pr.stack?.base?.ref ?? null) !== (eventPR.stack?.base?.ref ?? null)) ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return DENIED;
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return DENIED;
