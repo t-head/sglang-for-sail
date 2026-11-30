@@ -83,6 +83,25 @@ def _dsv41_dspark_pd_parallelism_supported(cfg) -> bool:
     return True
 
 
+def _dsv41_dspark_pd_verify_supported(cfg) -> bool:
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+        uses_ppu_dspark_megamoe_compact,
+    )
+
+    mode = read_ragged_verify_mode()
+    if mode is RaggedVerifyMode.STATIC:
+        return True
+    # Verify is decode-local. Prefill still writes the same target/draft KV
+    # layout and runs static; the DSpark hook validates the decode topology.
+    return (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_transfer_backend == "mooncake"
+        and uses_ppu_dspark_megamoe_compact(mode, cfg=cfg)
+    )
+
+
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
@@ -402,18 +421,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
-        from sglang.srt.speculative.ragged_verify import (
-            RaggedVerifyMode,
-            read_ragged_verify_mode,
-        )
-
         if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            not _dsv41_dspark_pd_verify_supported(cfg)
             or cfg.disaggregation_transfer_backend not in ("mooncake", "nixl")
             or not _dsv41_dspark_pd_parallelism_supported(cfg)
         ):
             raise ValueError(
-                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake or NIXL, "
+                "DeepSeek-V4.1 DSpark PD requires static verify (except "
+                "PPU MegaMoE Compact on a Mooncake decode worker), Mooncake or NIXL, "
                 "DCP=1, and CP=1 on decode. Prefill CP requires "
                 "--enable-prefill-cp with the interleave strategy. "
                 "DP attention is supported when "

@@ -31,6 +31,26 @@ def ragged_verify_compact_enabled() -> bool:
     return read_ragged_verify_mode() == RaggedVerifyMode.COMPACT
 
 
+def uses_ppu_dspark_megamoe_compact(mode: RaggedVerifyMode, *, cfg=None) -> bool:
+    if mode is not RaggedVerifyMode.COMPACT:
+        return False
+    from sglang.srt.utils.common import is_sail
+
+    if not is_sail():
+        return False
+    if cfg is not None:  # Argument resolution, before runtime publication.
+        return (
+            cfg.speculative_algorithm == "DSPARK" and cfg.moe_a2a_backend == "megamoe"
+        )
+
+    from sglang.srt.runtime_context import get_exec, get_spec
+
+    return (
+        get_spec().speculative_algorithm == "DSPARK"
+        and get_exec().moe.moe_a2a_backend == "megamoe"
+    )
+
+
 def round_up_grid(total: int, grid: Sequence[int]) -> int:
     if not grid:
         raise ValueError("round_up_grid requires a non-empty grid")
@@ -223,6 +243,19 @@ def resolve_ragged_verify_layout(forward_batch) -> Optional[RaggedVerifyLayout]:
     if spec_info is None:
         return None
     return spec_info.ragged_verify_layout
+
+
+def ragged_verify_token_rows(
+    layout: RaggedVerifyLayout, num_tokens: int
+) -> torch.Tensor:
+    """Request row of each of ``num_tokens`` packed verify tokens.
+
+    Fixed-size, so it is CUDA-graph safe. Empty rows own no tokens, and graph
+    padding past ``qo_indptr[-1]`` maps to row ``bs``.
+    """
+    qo_indptr = layout.qo_indptr_device
+    tokens = torch.arange(num_tokens, dtype=qo_indptr.dtype, device=qo_indptr.device)
+    return torch.searchsorted(qo_indptr[1:], tokens, right=True)
 
 
 class RaggedTargetVerifyGeometry(msgspec.Struct):
