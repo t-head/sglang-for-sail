@@ -6,7 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_override,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -36,10 +41,10 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 class TestPrefillRequestAdmission(CustomTestCase):
     def setUp(self):
-        self.enterContext(
-            get_context().override_server_args(speculative_algorithm=None)
+        enter_override(
+            self, get_context().override_server_args(speculative_algorithm=None)
         )
-        self.enterContext(get_parallel().override(tp_rank=0, pp_rank=0))
+        enter_scope(self, get_parallel().override(tp_rank=0, pp_rank=0))
 
     def scheduler(self):
         scheduler = Scheduler.__new__(Scheduler)

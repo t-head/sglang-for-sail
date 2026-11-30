@@ -111,7 +111,11 @@ class TestDcpLogicalCapacity(CustomTestCase):
         for config in (
             patch(
                 "sglang.srt.managers.tp_worker.get_schedule",
-                return_value=NS(max_prefill_tokens=16384, max_queued_requests=None),
+                return_value=NS(
+                    max_prefill_tokens=16384,
+                    max_queued_requests=None,
+                    chunked_prefill_size=None,
+                ),
             ),
         ):
             config.start()
@@ -123,13 +127,18 @@ class TestDcpLogicalCapacity(CustomTestCase):
         runner.max_total_num_tokens = 64
         allocator = PageInterleavePoolAllocator.__new__(PageInterleavePoolAllocator)
         allocator.shard_size = 3
+        allocator.page_size = 8
+        worker.sliding_window_size = None
         runner.token_to_kv_pool_allocator = allocator
 
         info = TpModelWorker.get_worker_info(worker)
 
         self.assertEqual(info[0], 64)
         self.assertEqual(info[4], 64 * 3 - 1)
-        self.assertEqual(info[5], 64 * 3 - 6)
+        # 24 logical pages, minus one per shard and one to allow generation.
+        # The largest prompt is 20 pages; the advertised limit is exclusive.
+        self.assertEqual(info[5], 20 * 8 + 1)
+        self.assertEqual(info[-1], info[5])  # No SWA: cold and online limits agree.
 
     def test_logical_capacity(self):
         for dcp_size in (1, 2, 8):
