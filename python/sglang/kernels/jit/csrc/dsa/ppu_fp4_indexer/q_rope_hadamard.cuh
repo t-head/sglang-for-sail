@@ -286,9 +286,9 @@ struct KgQRopeHadMxfp4 {
     auto device_ = SymbolicDevice{};
     auto id_type = SymbolicDType{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({N, 128}).with_strides({R, 1}).with_dtype<bf16_t>().with_device(device_).verify(x);
+    TensorMatcher({N, 128}).with_strides({R, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(x);
     TensorMatcher({T}).with_dtype<int32_t, int64_t>(id_type).with_device(device_).verify(positions);
-    TensorMatcher({-1, 64}).with_strides({64, 1}).with_dtype<float>().with_device(device_).verify(cos_sin);
+    TensorMatcher({-1, 64}).with_strides({64, 1}).with_dtype<float>().with_device(device_).ensure_alignment(16).verify(cos_sin);
     TensorMatcher({N, 64}).with_dtype<uint8_t>().with_device(device_).verify(packed);
     TensorMatcher({N}).with_dtype<int32_t>().with_device(device_).verify(scale);
     const int64_t n = N.unwrap();

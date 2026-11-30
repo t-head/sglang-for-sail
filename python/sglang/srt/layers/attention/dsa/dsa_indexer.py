@@ -1481,7 +1481,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             from sglang.kernels.ops.attention.dsa.ppu_index_q import pack_q
 
             # The stock joint RoPE kernel requires a Q tensor to rotate K.
-            dummy_q = key.new_zeros((positions.numel(), self.rope_head_dim))
+            dummy_q = torch.zeros_like(k_rope, memory_format=torch.contiguous_format)
             _, k_rope = self.rotary_emb(positions, dummy_q, k_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
             packed_q = pack_q(query, positions, self._indexer_cos_sin_cache)
@@ -1527,8 +1527,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
     def _use_ppu_index_q(self, forward_batch, enable_dual_stream):
         if not (
-            envs.SGLANG_PPU_FUSED_NEOX_FP4_INDEX_Q.get()
-            and is_sail()
+            is_sail()
             and get_device_sm() == 89
             and self.use_fp4
             and self.apply_hadamard
@@ -1561,6 +1560,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and cache.ndim == 2
             and cache.shape[1] == 64
             and cache.is_contiguous()
+            and cache.data_ptr() % 16 == 0
         )
 
     def _get_k_bf16(
@@ -3384,8 +3384,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 positions,
                 enable_dual_stream,
                 forward_batch=forward_batch,
-                fuse_ppu_index_q=self._use_ppu_index_q(
-                    forward_batch, enable_dual_stream
+                fuse_ppu_index_q=(
+                    envs.SGLANG_ENABLE_SAIL_FUSED_NEOX_FP4_INDEX_Q.get()
+                    and self._use_ppu_index_q(forward_batch, enable_dual_stream)
                 ),
             )
 

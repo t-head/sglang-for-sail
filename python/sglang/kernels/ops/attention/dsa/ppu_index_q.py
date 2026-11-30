@@ -1,14 +1,13 @@
 """Fused NeoX RoPE, Hadamard and FP4 packing for the PPU indexer."""
 
-from functools import lru_cache
-
 import torch
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.utils import is_sail
 
-@lru_cache(maxsize=1)
+
+@cache_once
 def _kernel():
-    from sglang.kernels.jit.utils import load_jit
-
     return load_jit(
         "ppu_fp4_indexer_q",
         "fixed",
@@ -24,10 +23,13 @@ def _kernel():
 
 
 def pack_q(query, positions, cos_sin_cache):
+    if not is_sail() or torch.cuda.get_device_capability(query.device) != (8, 9):
+        raise RuntimeError("Fused NeoX FP4 indexer queries require an M890 PPU")
     tokens, heads, _ = query.shape
     flat = query.reshape(-1, 128)
     if flat.stride(1) != 1 or flat.stride(0) % 8 or flat.data_ptr() % 16:
-        flat = flat.contiguous()
+        # A contiguous view may still have a misaligned storage offset.
+        flat = flat.clone(memory_format=torch.contiguous_format)
     packed = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=query.device)
     scales = torch.empty((tokens, heads), dtype=torch.int32, device=query.device)
     _kernel()(
