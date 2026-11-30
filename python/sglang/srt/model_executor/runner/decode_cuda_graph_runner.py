@@ -1587,7 +1587,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     f"{ragged_layout.graph_num_tokens}"
                 )
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
-                if envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.get():
+                if self.model_runner.ppu_dspark_megamoe_compact:
                     # Both the pre-plan and replay paths must refresh this
                     # slot, including on active -> idle transitions.
                     self.buffers.num_token_non_padded.copy_(

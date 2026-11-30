@@ -41,6 +41,7 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
     round_up_grid,
+    uses_ppu_dspark_megamoe_compact,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.utils.common import require_mlp_tp_gather
@@ -135,7 +136,9 @@ class DSparkVerifyPlanner:
         self._graph_cost_table: Optional[SpsAdditiveCostTable] = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
-        self._ppu_megamoe_compact = envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.get()
+        self._ppu_megamoe_compact = uses_ppu_dspark_megamoe_compact(
+            self._ragged_verify_mode
+        )
         self._is_verify_all = True
         self._sync_verify_budget = False
         self._budget_sync_tensor: Optional[torch.Tensor] = None
@@ -200,6 +203,10 @@ class DSparkVerifyPlanner:
                 and get_parallel().pp_size == 1
                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
             )
+            if self._ppu_megamoe_compact and not self._dp_tier_gather_enabled:
+                raise ValueError(
+                    "PPU DSpark MegaMoE Compact requires cross-rank verify graph coordination."
+                )
             if (
                 isinstance(sps_table, SpsAdditiveCostTable)
                 and sps_table.m_axis == "graph_tokens"

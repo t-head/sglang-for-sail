@@ -190,7 +190,8 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, backend):
                         _handle_dspark(self._dp_server_args(moe_a2a_backend=backend))
 
-    def test_a2a_backend_warns_for_non_static_ragged_verify(self):
+    @patch("sglang.srt.utils.common.is_sail", return_value=False)
+    def test_non_ppu_a2a_backend_warns_for_non_static_ragged_verify(self, _is_sail):
         for mode in ("compact", "cap-accept"):
             with envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
                 for backend in ("deepep", "megamoe"):
@@ -211,20 +212,25 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
         with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
             _handle_dspark(self._dp_server_args(moe_a2a_backend="none"))
 
-    def test_ppu_megamoe_pd_compact_is_decode_only(self):
+    def test_ppu_megamoe_compact_requires_supported_topology(self):
+        from sglang.srt.arg_groups.cuda_graph_hook import parse_cuda_graph_config
+
         with (
             patch("sglang.srt.utils.common.is_sail", return_value=True),
-            patch("sglang.srt.arg_groups.deepseek_v4_hook.is_sail", return_value=True),
             envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
-            envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.override(True),
         ):
-            for role, transport, nnodes, accepted in (
-                ("decode", "mooncake", 1, True),
-                ("prefill", "mooncake", 1, False),
-                ("decode", "nixl", 1, False),
-                ("decode", "mooncake", 2, False),
+            for role, transport, nnodes, graph, accepted in (
+                ("null", "mooncake", 1, "full", True),
+                ("decode", "mooncake", 1, "full", True),
+                ("decode", "mooncake", 1, "disabled", False),
+                ("prefill", "mooncake", 1, "full", False),
+                ("decode", "nixl", 1, "full", False),
+                ("decode", "mori", 1, "full", False),
+                ("decode", "mooncake", 2, "full", False),
             ):
-                with self.subTest(role=role, transport=transport, nnodes=nnodes):
+                with self.subTest(
+                    role=role, transport=transport, nnodes=nnodes, graph=graph
+                ):
                     args = self._dp_server_args(moe_a2a_backend="megamoe")
                     args.ep_size = 8
                     args.moe_dense_tp_size = 1
@@ -232,8 +238,12 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
                     args.disaggregation_mode = role
                     args.disaggregation_transfer_backend = transport
                     args.speculative_draft_model_path = args.model_path
+                    args.disable_prefill_cuda_graph = True
+                    args.cuda_graph_backend_decode = graph
+                    parse_cuda_graph_config(args)
                     if accepted:
-                        self.assertTrue(_dsv41_dspark_pd_verify_supported(args))
+                        if role == "decode":
+                            self.assertTrue(_dsv41_dspark_pd_verify_supported(args))
                         _handle_dspark(args)
                     else:
                         with self.assertRaisesRegex(ValueError, "PPU DSpark MegaMoE"):
@@ -242,10 +252,42 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
             decode = self._dp_server_args(moe_a2a_backend="megamoe")
             decode.disaggregation_mode = "decode"
             decode.disaggregation_transfer_backend = "mooncake"
-            with envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.override(False):
+            with patch("sglang.srt.utils.common.is_sail", return_value=False):
                 self.assertFalse(_dsv41_dspark_pd_verify_supported(decode))
             with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
                 self.assertTrue(_dsv41_dspark_pd_verify_supported(decode))
+
+    def test_ppu_compact_selection_matches_published_runtime(self):
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            uses_ppu_dspark_megamoe_compact,
+        )
+
+        for ppu, algo, backend, mode, expected in (
+            (True, "DSPARK", "megamoe", "compact", True),
+            (True, "DSPARK", "megamoe", "static", False),
+            (True, "DSPARK", "megamoe", "cap-accept", False),
+            (True, "DFLASH", "megamoe", "compact", False),
+            (True, "DSPARK", "deepep", "compact", False),
+            (False, "DSPARK", "megamoe", "compact", False),
+        ):
+            cfg = SimpleNamespace(speculative_algorithm=algo, moe_a2a_backend=backend)
+            with (
+                self.subTest(ppu=ppu, algorithm=algo, backend=backend, mode=mode),
+                patch("sglang.srt.utils.common.is_sail", return_value=ppu),
+                patch("sglang.srt.runtime_context.get_spec", return_value=cfg),
+                patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    return_value=SimpleNamespace(moe=cfg),
+                ),
+            ):
+                self.assertEqual(
+                    uses_ppu_dspark_megamoe_compact(RaggedVerifyMode(mode), cfg=cfg),
+                    expected,
+                )
+                self.assertEqual(
+                    uses_ppu_dspark_megamoe_compact(RaggedVerifyMode(mode)), expected
+                )
 
     def test_prefill_coordination_requires_static_verify(self):
         with envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.override(True):
