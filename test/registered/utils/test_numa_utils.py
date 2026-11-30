@@ -19,8 +19,10 @@ from sglang.srt.utils.numa_utils import (
     configure_subprocess,
     get_numa_node_if_available,
     numa_bind_to_node,
+    should_disable_auto_numa_binding,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
@@ -652,6 +654,53 @@ class TestConfigureSubprocessProbeFailure(unittest.TestCase):
             self.assertIn("Invalid argument", str(cm.exception))
             mock_create.assert_not_called()
             mock_mp.assert_not_called()
+
+
+class TestAutoNumaBindingDistribution(CustomTestCase):
+    def _detect(self, gpu_nodes, cpus, memory):
+        with (
+            patch(
+                "sglang.srt.utils.numa_utils.get_numa_node_if_available",
+                side_effect=lambda args, gpu_id: gpu_nodes[gpu_id],
+            ),
+            patch(
+                "sglang.srt.utils.numa_utils._numa_cpu_memory_distribution",
+                return_value=(cpus, memory),
+            ),
+        ):
+            return should_disable_auto_numa_binding(
+                server_args=MagicMock(), gpu_ids=set(gpu_nodes)
+            )
+
+    def test_unused_nodes_keep_auto_binding(self):
+        """闲置 NUMA 节点不能让仅使用 node0 的作业失去绑定。"""
+        self.assertFalse(
+            self._detect(
+                gpu_nodes={0: 0, 1: 0},
+                cpus={0: 32, 1: 32},
+                memory={0: 1024, 1: 1024, 2: 2048},
+            )
+        )
+
+    def test_gpu_nodes_missing_resources_disable_binding(self):
+        for cpus, memory in (
+            ({0: 32}, {0: 1024, 1: 1024}),
+            ({0: 32, 1: 32}, {0: 1024}),
+        ):
+            with self.subTest(cpus=cpus, memory=memory):
+                self.assertTrue(
+                    self._detect(gpu_nodes={0: 0, 1: 1}, cpus=cpus, memory=memory)
+                )
+
+    def test_asymmetric_resources_on_gpu_nodes_disable_binding(self):
+        for cpus, memory in (
+            ({0: 10, 1: 90}, {0: 1024, 1: 1024}),
+            ({0: 32, 1: 32}, {0: 1024, 1: 4096}),
+        ):
+            with self.subTest(cpus=cpus, memory=memory):
+                self.assertTrue(
+                    self._detect(gpu_nodes={0: 0, 1: 1}, cpus=cpus, memory=memory)
+                )
 
 
 if __name__ == "__main__":
