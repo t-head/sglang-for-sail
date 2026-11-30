@@ -172,6 +172,26 @@ def _three_token_extend(runner, **fields):
 
 
 class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
+    def test_qwen_mtp_rejects_full_capture_before_initialization(self):
+        """FULL currently bypasses MTP fusion and must fail before capture."""
+        runner = SimpleNamespace(
+            is_draft_worker=True,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["Qwen4ExpForConditionalGeneration"]
+                )
+            ),
+        )
+        with (
+            get_context().override_server_args(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=Backend.FULL)
+                ),
+            ),
+            self.assertRaisesRegex(ValueError, "retain target-state fusion"),
+        ):
+            PrefillCudaGraphRunner(runner)
+
     def test_dummy_batch_sharding_tracks_forward_token_width(self):
         """Warmup must use the runner's SP policy, including embedding widths."""
 
