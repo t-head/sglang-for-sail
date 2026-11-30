@@ -34,6 +34,7 @@ class TestPpuMegaMhcCp(CustomTestCase):
         platform = SimpleNamespace(is_ppu=True, is_blackwell=False)
         forward = SimpleNamespace(sp_active=False)
         fused = Mock(return_value=("residual", "normalized", "stats"))
+
         # This matrix covers the PPU BF16 dispatch only. Make a surprise entry
         # into Blackwell or quantized dispatch fail with a diagnostic, rather
         # than a missing global in the isolated production function.

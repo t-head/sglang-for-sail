@@ -5758,9 +5758,13 @@ class DeepseekV4ForCausalLM(nn.Module):
             and hc.cfg.pre_from_prev
             and hc.norm.weight.dtype == torch.bfloat16
             and (
-                runtime is None or runtime.attn_cp_size != 1 or hc.cfg.sinkhorn_iters == 20
+                runtime is None
+                or runtime.attn_cp_size != 1
+                or hc.cfg.sinkhorn_iters == 20
             )
-            and _can_use_mega_mhc(hc.cfg, SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+            and _can_use_mega_mhc(
+                hc.cfg, SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+            )
         ):
             return
         tic = time.perf_counter()

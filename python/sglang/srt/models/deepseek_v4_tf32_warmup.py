@@ -87,9 +87,7 @@ def prepare_tf32_prenorm_startup(fn, *, max_rows, stream, num_splits):
                     # No values are read in compile-only mode. Allocate once,
                     # and keep the serving dtype, contiguity and prefix strides.
                     x = torch.empty((max_rows, k), dtype=torch.bfloat16, device=device)
-                    out = torch.empty(
-                        (max_rows, n), dtype=torch.float32, device=device
-                    )
+                    out = torch.empty((max_rows, n), dtype=torch.float32, device=device)
                     sqrsum = torch.empty(
                         (max_rows,), dtype=torch.float32, device=device
                     )

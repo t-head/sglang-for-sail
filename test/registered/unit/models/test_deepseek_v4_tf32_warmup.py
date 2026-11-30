@@ -42,9 +42,7 @@ def runtime(*, mode=0):
     weight = SimpleNamespace(
         device=device, dtype="fp32", shape=(24, 20480), is_contiguous=lambda: True
     )
-    stream = SimpleNamespace(
-        device=device, wait_stream=Mock(), synchronize=Mock()
-    )
+    stream = SimpleNamespace(device=device, wait_stream=Mock(), synchronize=Mock())
     previous = object()
     module = SimpleNamespace(
         device=lambda _: nullcontext(),
@@ -129,8 +127,7 @@ class TestTf32PrenormWarmup(CustomTestCase):
         self.assertEqual(rt.deep_gemm.get_compile_mode(), 0)
         # Descending row visits; the exact serving signature is precompiled.
         rows = [
-            c.args[0].shape[0]
-            for c in rt.deep_gemm.tf32_hc_prenorm_gemm.call_args_list
+            c.args[0].shape[0] for c in rt.deep_gemm.tf32_hc_prenorm_gemm.call_args_list
         ]
         self.assertEqual(rows, [3, 2, 1])
         self.assertTrue(

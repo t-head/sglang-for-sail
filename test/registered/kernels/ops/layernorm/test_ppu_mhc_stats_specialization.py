@@ -55,7 +55,9 @@ class TestPpuMhcStatsSpecialization(CustomTestCase):
                         if first_row is None:
                             first_row = out[0].clone()
                         else:
-                            torch.testing.assert_close(out[0], first_row, atol=0, rtol=0)
+                            torch.testing.assert_close(
+                                out[0], first_row, atol=0, rtol=0
+                            )
                         # Check the last row as well: that reaches the mask in
                         # every non-aligned batch, and weight/scale are unchanged.
                         ref_x = x[rows - 1].cpu().double()
