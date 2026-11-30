@@ -263,6 +263,15 @@ def _lora_backend_skips_inactive(model_runner) -> bool:
     return manager is not None and manager.lora_backend.skip_inactive_dense_lora
 
 
+def _agree_on_dspark_graph4_setup(local_error: Optional[str]) -> bool:
+    """Keep every TP rank out of the optional graph if local setup fails."""
+    errors = get_parallel().tp_group.all_gather_object(local_error)
+    if any(error is not None for error in errors):
+        logger.warning("Keeping native DSpark Draft Graph4: %s", errors)
+        return False
+    return True
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -1514,9 +1523,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Do not enter a collective-bearing CUDA graph capture if either TP
         # rank could not load the identical specialization.
-        errors = get_parallel().tp_group.all_gather_object(local_error)
-        if any(error is not None for error in errors):
-            logger.warning("Keeping native DSpark Draft Graph4: %s", errors)
+        if not _agree_on_dspark_graph4_setup(local_error):
             return None
         return wrappers
 
@@ -1537,9 +1544,26 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "Breakable CUDA graph is required for --debug-cuda-graph"
             )
 
-        forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
-            bs, stream_idx=stream_idx, num_tokens=num_tokens
+        candidate = self._dspark_q64_kv4
+        is_dspark_q64_kv4 = (
+            candidate is not None and attention_variant == candidate.GRAPH_VARIANT
         )
+        try:
+            prepared = self.capture_prepare(
+                bs, stream_idx=stream_idx, num_tokens=num_tokens
+            )
+            local_error = None
+        except Exception as error:
+            if not is_dspark_q64_kv4:
+                raise
+            prepared = None
+            local_error = f"Capture inputs: {type(error).__name__}: {error}"
+
+        # Input construction is rank-local. Check it before a peer starts
+        # installing the optional wrapper or enters a graph collective.
+        if is_dspark_q64_kv4 and not _agree_on_dspark_graph4_setup(local_error):
+            return
+        forward_batch, attn_backend, pp_proxy_tensors = prepared
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1552,10 +1576,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
-            candidate = self._dspark_q64_kv4
-            is_dspark_q64_kv4 = (
-                candidate is not None and attention_variant == candidate.GRAPH_VARIANT
-            )
             if is_dspark_q64_kv4:
                 candidate_wrappers = self._prepare_dspark_draft_graph4_capture(
                     forward_batch, attn_backend

@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,7 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -188,6 +190,126 @@ class TestDSparkDraftQ64KV4(CustomTestCase):
                         )
                         self.assertIsNone(peer_result)
                         self.assertEqual(errors[1], None)
+
+    def test_capture_input_failure_keeps_native_graph_on_both_ranks(self):
+        self.runner.captured_req_width = 5
+        self.runner.ragged_verify_mode = False
+        self.runner.capture_one_shape = partial(
+            DecodeCudaGraphRunner.capture_one_shape, self.runner
+        )
+        self.runner.capture_prepare = Mock(return_value=(self.batch, self.attn, None))
+        self.runner.tbo_plugin = Mock()
+        self.attn.prefill_cuda_graph_metadata = {4: self.wrappers}
+        workspace = self.attn.workspace_buffer
+        error = torch.OutOfMemoryError("could not prepare graph inputs")
+        failure = f"Capture inputs: OutOfMemoryError: {error}"
+        gather = Mock(return_value=[failure, None])
+        parallel = SimpleNamespace(tp_group=SimpleNamespace(all_gather_object=gather))
+
+        with (
+            patch.object(graph_runner, "get_parallel", return_value=parallel),
+            patch.object(
+                graph_runner,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    graph=SimpleNamespace(debug_cuda_graph=False)
+                ),
+            ),
+        ):
+            for local_error in (error, None):
+                self.runner.capture_prepare.side_effect = local_error
+                DecodeCudaGraphRunner._capture_dspark_draft_graph4(self.runner, Mock())
+                self.assertIs(self.attn.prefill_cuda_graph_metadata[4], self.wrappers)
+                self.assertIs(self.attn.workspace_buffer, workspace)
+
+            self.runner.capture_prepare.side_effect = error
+            with self.assertRaises(torch.OutOfMemoryError):
+                self.runner.capture_one_shape(4, Mock())
+
+        self.assertEqual(
+            [call.args[0] for call in gather.call_args_list], [failure, None]
+        )
+        self.runner.tbo_plugin.capture_one_batch_size.assert_not_called()
+        self.attn.init_forward_metadata_out_graph.assert_not_called()
+
+    def test_host_plan_forwards_width_only_for_specialized_wrapper(self):
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferIndicesUpdaterPrefill,
+            fast_prefill_plan,
+        )
+
+        lengths = torch.tensor([6, 9, 24, 64], dtype=torch.int32)
+        kv_indptr = torch.cat(
+            (torch.zeros(1, dtype=torch.int32), lengths.cumsum(0).int())
+        )
+        qo_indptr = torch.arange(5, dtype=torch.int32) * 5
+        indices = torch.arange(int(kv_indptr[-1]), dtype=torch.int32)
+        spec = Mock(spec=DFlashVerifyInput)
+        spec.spec_input_type = SpecInputType.DFLASH_VERIFY
+        spec.num_tokens_per_req = 5
+        spec.generate_attn_arg_prefill.return_value = (
+            indices,
+            kv_indptr,
+            qo_indptr,
+            None,
+        )
+        updater = SimpleNamespace(
+            attn_backend=SimpleNamespace(kv_index_translator=object()),
+            kv_last_page_len=torch.ones(4, dtype=torch.int32),
+            num_qo_heads=16,
+            num_kv_heads=4,
+            head_dim=128,
+            q_data_type=torch.bfloat16,
+            data_type=torch.float8_e4m3fn,
+        )
+
+        for specialized in (False, True):
+            with self.subTest(specialized=specialized):
+
+                def plan(*args):
+                    torch.testing.assert_close(args[3], qo_indptr)
+                    torch.testing.assert_close(args[4], kv_indptr)
+                    torch.testing.assert_close(args[5], lengths)
+                    return (64 if args[-1] == 5 else 128, args[-1])
+
+                wrapper = SimpleNamespace(
+                    _backend="fa2",
+                    device=torch.device("cpu"),
+                    is_cuda_graph_enabled=True,
+                    _custom_mask_buf=None,
+                    _max_total_num_rows=20,
+                    _float_workspace_buffer=object(),
+                    _int_workspace_buffer=object(),
+                    _pin_memory_int_workspace_buffer=object(),
+                    _qo_indptr_buf=torch.empty_like(qo_indptr),
+                    _paged_kv_indptr_buf=torch.empty_like(kv_indptr),
+                    _paged_kv_last_page_len_buf=torch.empty_like(lengths),
+                    _paged_kv_indices_buf=torch.empty_like(indices),
+                    _cached_module=SimpleNamespace(plan=plan),
+                )
+                if specialized:
+                    wrapper._sglang_use_uniform_q_len = True
+                wrapper.begin_forward = partial(fast_prefill_plan, wrapper)
+                FlashInferIndicesUpdaterPrefill.call_begin_forward(
+                    updater,
+                    None,
+                    wrapper,
+                    torch.arange(4),
+                    lengths,
+                    len(indices),
+                    lengths,
+                    None,
+                    None,
+                    kv_indptr,
+                    qo_indptr,
+                    False,
+                    spec,
+                    seq_lens_cpu=lengths,
+                    plan=None,
+                )
+                self.assertEqual(
+                    wrapper._plan_info, (64, 5) if specialized else (128, 0)
+                )
 
     def test_missing_capture_wrapper_selects_native(self):
         """查找候选 wrapper 的错误也必须进入 rank 协商。"""
