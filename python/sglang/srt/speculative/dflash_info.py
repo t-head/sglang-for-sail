@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind, WindowRead
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -47,6 +48,7 @@ class DFlashVerifyInput(SpecInput):
     # Seed for ForwardBatch.ragged_verify_layout (handed over in
     # prepare_for_verify); set at construction, never reassigned after.
     ragged_verify_layout: Optional[RaggedVerifyLayout] = None
+    ragged_verify_is_idle: bool = False
     # Committed/live lengths before the verify caller temporarily expands
     # batch.seq_lens_cpu to the target-attention KV lengths.
     live_seq_lens_cpu: Optional[torch.Tensor] = None
@@ -121,6 +123,16 @@ class DFlashVerifyInput(SpecInput):
             iteration_ids=self.iteration_ids,
             write_cols=self.iteration_cols,
         )
+        if (
+            envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.get()
+            and (layout := self.ragged_verify_layout) is not None
+        ):
+            # The fixed graph geometry includes padding. MoE routing needs the
+            # packed real prefix instead; an idle participant owns no tokens.
+            index = 0 if self.ragged_verify_is_idle else -1
+            verify_forward_batch.global_num_token_non_padded = layout.qo_indptr_device[
+                index
+            ]
 
         can_run_cuda_graph = bool(
             target_worker.model_runner.decode_cuda_graph_runner
