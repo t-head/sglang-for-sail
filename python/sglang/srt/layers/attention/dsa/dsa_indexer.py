@@ -2630,6 +2630,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.index_topk == 2048
             and q_offset >= 2048
             and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.ppu_prefill_topk_pure_extend
             and not self.dsa_enable_prefill_cp
             and not is_cp_active(forward_batch)
             and not dsa_shards_index_k()
