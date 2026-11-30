@@ -498,7 +498,11 @@ def run(policy_path, tier, queue_s):
         start = time.monotonic()
         has_layer_override = config["layer_override"] is not None
         full_ready_timeout = 1000
-        if policy["model_id"] in {"zai-org/GLM-5.3", "Qwen/Qwen3.8-Flash-Next"}:
+        if policy["model_id"] in {
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "Qwen/Qwen3.8-Flash-Next",
+            "zai-org/GLM-5.3",
+        }:
             # Cold graph capture and the first kernel compilation need extra time.
             full_ready_timeout = 1350
         try:
