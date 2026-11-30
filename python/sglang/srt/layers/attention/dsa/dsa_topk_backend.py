@@ -202,6 +202,12 @@ class DSATopKBackend(Enum):
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
+            if _can_use_ppu_bf16_paged_topk(
+                logits, lengths, topk, attn_metadata, row_starts, batch_idx_list
+            ):
+                return _topk_transform_v2_paged_bf16(
+                    logits, lengths, topk, attn_metadata
+                )
             if is_sail() and logits.dtype == torch.bfloat16:
                 logits = _sail_topk_fp32(logits)
             return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
@@ -288,6 +294,17 @@ class DSATopKBackend(Enum):
                     and envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
                     and logits.dtype == torch.bfloat16
                 ):
+                    if _can_use_ppu_bf16_paged_topk(
+                        logits,
+                        lengths,
+                        topk,
+                        attn_metadata,
+                        row_starts,
+                        batch_idx_list,
+                    ):
+                        return _topk_transform_v2_paged_bf16(
+                            logits, lengths, topk, attn_metadata
+                        )
                     return self._topk_transform_dsv4_bf16(
                         logits=logits,
                         seq_lens_topk=lengths,
@@ -415,6 +432,77 @@ def _topk_unfused(
     topk_indices[:, :valid_topk] = topk_local_indices
 
     return topk_indices
+
+
+def _can_use_ppu_bf16_paged_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+    row_starts: Optional[torch.Tensor],
+    batch_idx_list: Optional[List[int]],
+) -> bool:
+    if (
+        not is_sail()
+        or not envs.SGLANG_PPU_DSA_PAGED_TOPK_BF16.get()
+        or logits.dtype != torch.bfloat16
+        or logits.dim() != 2
+        or row_starts is not None
+        or batch_idx_list is not None
+        or not (0 < topk <= 2048)
+        or attn_metadata is None
+    ):
+        return False
+    page_table = getattr(attn_metadata, "real_page_table", None)
+    page_size = getattr(attn_metadata, "page_size", 0)
+    if (
+        page_table is None
+        or page_table.dim() != 2
+        or page_table.dtype != torch.int32
+        or page_table.stride(1) != 1
+        or not isinstance(page_size, int)
+        or page_size <= 0
+        or (page_size & (page_size - 1)) != 0
+        or lengths.dim() != 1
+        or lengths.dtype != torch.int32
+        or not lengths.is_contiguous()
+        or lengths.shape[0] != logits.shape[0]
+        or page_table.shape[0] != logits.shape[0]
+    ):
+        return False
+    return (
+        logits.stride(1) == 1
+        and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+        and logits.data_ptr() % 16 == 0
+    )
+
+
+def _topk_transform_v2_paged_bf16(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+) -> torch.Tensor:
+    """Native BF16 paged top-k directly over compact ``real_page_table`` on PPU.
+
+    Avoids expanding the wide ``page_table_1`` per query and avoids casting BF16
+    logits to FP32. Produces ``(num_rows, topk)`` int32 physical KV slots padded
+    with ``-1``.
+    """
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2_bf16
+
+    num_rows = logits.shape[0]
+    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if num_rows == 0:
+        return out
+    topk_transform_paged_v2_bf16(
+        logits,
+        lengths,
+        attn_metadata.real_page_table,
+        out,
+        attn_metadata.page_size,
+    )
+    return out
 
 
 def _topk_transform_v2_paged(

@@ -69,6 +69,15 @@ def _jit_topk_v2_module(stable_ties: bool = False):
     )
 
 
+@cache_once
+def _jit_topk_v2_bf16_module():
+    return load_jit(
+        make_name("topk_v2_bf16"),
+        cuda_files=["deepseek_v4/topk_v2_bf16.cuh"],
+        cuda_wrappers=[("transform_paged", "BF16PagedTopKKernel::transform_paged")],
+    )
+
+
 def _topk_v2_module(stable_ties: bool):
     # one cache entry per variant, whichever way callers spell the default
     return (
@@ -312,6 +321,26 @@ def topk_transform_candidates_v2(
     """
     _topk_v2_module(stable_ties).topk_transform_candidates_dcp(
         scores, seq_lens, row_starts, out_candidates, world, rank
+    )
+
+
+def topk_transform_paged_v2_bf16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_tables: Optional[torch.Tensor],
+    out_page_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Select exact BF16 top-k and map indices through a compact page table.
+
+    ``page_tables=None`` emits logical token positions without page-table
+    translation. Score rows must have unit column stride, 16-byte aligned base
+    pointer, and 8-element aligned row stride (when ``batch_size > 1``). Each
+    length must be non-negative and within the score width, with enough pages
+    in ``page_tables`` to cover that length.
+    """
+    _jit_topk_v2_bf16_module().transform_paged(
+        scores, seq_lens, page_tables, out_page_indices, page_size
     )
 
 
