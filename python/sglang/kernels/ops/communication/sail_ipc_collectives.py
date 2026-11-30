@@ -3,8 +3,9 @@
 
 import ctypes
 import socket
+import warnings
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -144,10 +145,17 @@ class SailIpcWorkspace:
         max_shard_bytes: int = MAX_SHARD_BYTES,
         tiles: int = DEFAULT_TILES,
         device: Optional[torch.device] = None,
+        preload_fn: Optional[Callable[[], None]] = None,
     ):
         from sglang.srt.distributed.device_communicators.cuda_wrapper import (
             CudaRTLibrary,
         )
+
+        # Initialize teardown state first so __del__ never sees missing attributes
+        # if validation below raises.
+        self.closed = True
+        self.pointer = None
+        self.raw_ptrs: List[int] = []
 
         self.group = cpu_group
         self.world_size = dist.get_world_size(cpu_group)
@@ -174,14 +182,13 @@ class SailIpcWorkspace:
         # Fixed per-slot stride: world_size * max_shard_bytes (dtype- and shape-agnostic)
         self.slot_stride_bytes = self.world_size * max_shard_bytes
         self.workspace_bytes = FLAG_AND_EPOCH_PREFIX_BYTES + 2 * self.slot_stride_bytes
-        self.pointer = None
-        self.raw_ptrs: List[int] = []
-        self.closed = True
 
         with torch.cuda.device(self.device):
             local_err: Optional[str] = None
             handle = None
             try:
+                if preload_fn is not None:
+                    preload_fn()
                 self.pointer = self.lib.cudaMalloc(self.workspace_bytes)
                 self.lib.cudaMemset(self.pointer, 0, self.workspace_bytes)
                 handle = self.lib.cudaIpcGetMemHandle(self.pointer)
@@ -289,4 +296,10 @@ class SailIpcWorkspace:
 
     def __del__(self):
         # Never call collective barriers inside GC; explicit close() handles teardown.
-        pass
+        if not self.closed:
+            warnings.warn(
+                "SailIpcWorkspace was garbage collected without being explicitly closed. "
+                "This can leak CUDA memory and IPC handles.",
+                ResourceWarning,
+                stacklevel=2,
+            )

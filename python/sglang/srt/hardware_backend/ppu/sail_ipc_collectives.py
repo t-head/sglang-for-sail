@@ -5,6 +5,7 @@ import logging
 from typing import Dict, Optional, Set, Tuple
 
 import torch
+import torch.distributed as dist
 
 from sglang.kernels.ops.communication.sail_ipc_collectives import (
     DEFAULT_TILES,
@@ -84,10 +85,10 @@ class SailIpcCollectiveManager:
         group_id = id(group)
         if group_id in self._disabled_groups:
             return None
-        cpu_group = getattr(group, "cpu_group", None)
+        cpu_group = group.cpu_group
         if cpu_group is None:
             return None
-        world_size = getattr(group, "world_size", 0)
+        world_size = group.world_size
         if not is_supported_world_size(world_size):
             return None
         device_idx = (
@@ -102,7 +103,6 @@ class SailIpcCollectiveManager:
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
-            self._preload_kernels(kind, world_size, dtype_tag)
             max_bytes = (
                 self.max_allreduce_bytes
                 if kind == "all_reduce"
@@ -113,6 +113,7 @@ class SailIpcCollectiveManager:
                 max_shard_bytes=max_bytes,
                 tiles=self.tiles,
                 device=device,
+                preload_fn=lambda: self._preload_kernels(kind, world_size, dtype_tag),
             )
             self._workspaces[key] = ws
             return ws
@@ -127,14 +128,37 @@ class SailIpcCollectiveManager:
             return None
 
     def _ensure_kernel_ready(
-        self, kind: str, world_size: int, dtype_tag: int, threads: int
+        self,
+        ws: SailIpcWorkspace,
+        group_id: int,
+        kind: str,
+        world_size: int,
+        dtype_tag: int,
+        threads: int,
     ) -> bool:
         kernel_key = (kind, world_size, dtype_tag, self.tiles, threads)
         if kernel_key in self._preloaded_kernels:
             return True
         if torch.cuda.is_current_stream_capturing():
             return False
-        self._preload_kernels(kind, world_size, dtype_tag)
+        local_err: Optional[str] = None
+        try:
+            self._preload_kernels(kind, world_size, dtype_tag)
+        except Exception as exc:
+            local_err = str(exc)
+        errors = [None] * world_size
+        dist.all_gather_object(errors, local_err, group=ws.group)
+        first_err = next((e for e in errors if e is not None), None)
+        if first_err is not None:
+            logger.warning(
+                "Sail IPC kernel preload failed for (%s, world=%d, dtype_tag=%d), falling back to PCCL: %s",
+                kind,
+                world_size,
+                dtype_tag,
+                first_err,
+            )
+            self._disabled_groups.add(group_id)
+            return False
         return True
 
     def try_all_gather(
@@ -142,7 +166,7 @@ class SailIpcCollectiveManager:
     ) -> bool:
         if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
             return False
-        world_size = getattr(group, "world_size", 0)
+        world_size = group.world_size
         if not is_supported_world_size(world_size):
             return False
         if not (
@@ -157,7 +181,7 @@ class SailIpcCollectiveManager:
         if ws is None:
             return False
         if not self._ensure_kernel_ready(
-            "all_gather", world_size, -1, select_threads(input_.nbytes)
+            ws, id(group), "all_gather", world_size, -1, select_threads(input_.nbytes)
         ):
             return False
         ws.all_gather(output, input_)
@@ -168,11 +192,8 @@ class SailIpcCollectiveManager:
     ) -> bool:
         if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
             return False
-        world_size = getattr(group, "world_size", 0)
+        world_size = group.world_size
         if not is_supported_world_size(world_size):
-            return False
-        dtype_tag = REDUCE_DTYPE_TO_TAG.get(getattr(input_, "dtype", None))
-        if dtype_tag is None:
             return False
         if not (
             _is_eligible_buffer(input_)
@@ -183,11 +204,19 @@ class SailIpcCollectiveManager:
             and input_.nbytes == world_size * output.nbytes
         ):
             return False
+        dtype_tag = REDUCE_DTYPE_TO_TAG.get(input_.dtype)
+        if dtype_tag is None:
+            return False
         ws = self._get_workspace("reduce_scatter", group, input_.device, dtype_tag)
         if ws is None:
             return False
         if not self._ensure_kernel_ready(
-            "reduce_scatter", world_size, dtype_tag, select_threads(output.nbytes)
+            ws,
+            id(group),
+            "reduce_scatter",
+            world_size,
+            dtype_tag,
+            select_threads(output.nbytes),
         ):
             return False
         ws.reduce_scatter(output, input_)
@@ -198,16 +227,16 @@ class SailIpcCollectiveManager:
     ) -> Optional[torch.Tensor]:
         if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
             return None
-        world_size = getattr(group, "world_size", 0)
+        world_size = group.world_size
         if not is_supported_world_size(world_size):
-            return None
-        dtype_tag = REDUCE_DTYPE_TO_TAG.get(getattr(input_, "dtype", None))
-        if dtype_tag is None:
             return None
         if not (
             _is_eligible_buffer(input_)
             and input_.nbytes <= self.max_allreduce_bytes
         ):
+            return None
+        dtype_tag = REDUCE_DTYPE_TO_TAG.get(input_.dtype)
+        if dtype_tag is None:
             return None
         if out is not None and not (
             _is_eligible_buffer(out)
@@ -220,7 +249,12 @@ class SailIpcCollectiveManager:
         if ws is None:
             return None
         if not self._ensure_kernel_ready(
-            "all_reduce", world_size, dtype_tag, select_threads(input_.nbytes)
+            ws,
+            id(group),
+            "all_reduce",
+            world_size,
+            dtype_tag,
+            select_threads(input_.nbytes),
         ):
             return None
         result = torch.empty_like(input_) if out is None else out
