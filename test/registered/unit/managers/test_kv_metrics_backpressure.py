@@ -7,11 +7,12 @@ import zmq
 from sglang.srt.managers.io_struct import sock_recv
 from sglang.srt.managers.scheduler_components import kv_events_publisher as module
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-class TestKvMetricsBackpressure(unittest.TestCase):
+class TestKvMetricsBackpressure(CustomTestCase):
     def setUp(self):
         self.context = zmq.Context()
         self.sender = self.context.socket(zmq.PUSH)
