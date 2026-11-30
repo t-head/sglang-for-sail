@@ -33,6 +33,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_global_topk,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
@@ -186,7 +187,7 @@ from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -2346,9 +2347,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = k_fp8.shape[0]
+        ppu_logical_split = self._use_ppu_prefill_query_shard(
+            forward_batch, metadata, q_offset
+        )
         # TP row split: this rank computes rows [row_lo, row_hi) only.
         tp_split = self._indexer_tp_split(
-            forward_batch=forward_batch, q_offset=q_offset
+            forward_batch=forward_batch,
+            q_offset=q_offset,
+            min_rows_override=2048 if ppu_logical_split else None,
         )
         row_lo, row_hi = (0, q_offset) if tp_split is None else tp_split[1:3]
         compressed_logits = is_sail() and self.use_fp4
@@ -2539,15 +2545,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     row_offset=start,
                 )
 
-            raw_topk_chunk = metadata.topk_transform(
-                logits_chunk,
-                self.index_topk,
-                ks=score_ks[start:end],
-                cu_seqlens_q=cu_seqlens_q_chunk,
-                ke_offset=(ke - ks)[start:end] if compressed_logits else lengths_chunk,
-                batch_idx_list=batch_idx_chunk,
-                topk_indices_offset_override=topk_offset_chunk,
+            selection_lengths = (
+                score_ke[start:end] if compressed_logits else lengths_chunk
             )
+            if tp_split is not None and ppu_logical_split:
+                raw_topk_chunk = metadata.topk_backend.topk_func(
+                    logits_chunk, selection_lengths, self.index_topk
+                )
+            else:
+                raw_topk_chunk = metadata.topk_transform(
+                    logits_chunk,
+                    self.index_topk,
+                    ks=score_ks[start:end],
+                    cu_seqlens_q=cu_seqlens_q_chunk,
+                    ke_offset=selection_lengths,
+                    batch_idx_list=batch_idx_chunk,
+                    topk_indices_offset_override=topk_offset_chunk,
+                )
             dst[start - dst_base : end - dst_base] = raw_topk_chunk
             # Release scratch before allocating the next chunk or gathering top-k.
             del logits_chunk
@@ -2556,7 +2570,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if tp_split is not None:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
             group, _, _, sizes = tp_split
-            group.all_gatherv(dst, sizes=sizes, output=topk_result[:q_offset])
+            output = topk_result[:q_offset]
+            if ppu_logical_split:
+                # Physical KV slots need not be identical across ranks.
+                raw = torch.empty_like(output)
+                group.all_gatherv(dst, sizes=sizes, output=raw)
+                pages = metadata.attn_metadata.page_table_1
+                owners = token_to_batch_idx[:q_offset]
+                if (
+                    envs.SGLANG_DSA_PPU_PREFILL_TOPK_MAP.get()
+                    and 4096 <= q_offset <= 8192
+                ):
+                    from sglang.kernels.ops.attention.dsa.ppu_prefill_topk_map import (
+                        try_map_raw,
+                    )
+
+                    if try_map_raw(raw, owners.to(torch.int32).contiguous(), pages, output):
+                        print_info_once("PPU DSA prefill rank-local Top-K map active")
+                        return topk_result
+                physical = pages[owners.long()[:, None], raw.clamp_min(0).long()]
+                output.copy_(physical.masked_fill_(raw < 0, -1))
+            else:
+                group.all_gatherv(dst, sizes=sizes, output=output)
         return topk_result
 
     @staticmethod
@@ -2587,13 +2622,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         k_fp8, k_scale = gathered.split([k_bytes.shape[1], s_bytes.shape[1]], dim=-1)
         return k_fp8.contiguous(), k_scale.contiguous()
 
+    def _use_ppu_prefill_query_shard(self, forward_batch, metadata, q_offset):
+        if not (
+            envs.SGLANG_DSA_PPU_PREFILL_QUERY_SHARD.get()
+            and is_sail()
+            and self.use_fp4
+            and self.index_topk == 2048
+            and q_offset >= 2048
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not self.dsa_enable_prefill_cp
+            and not is_cp_active(forward_batch)
+            and not dsa_shards_index_k()
+            and not _is_in_piecewise_or_breakable_cuda_graph()
+            and metadata.topk_transform_method == TopkTransformMethod.PAGED
+            and metadata.attn_metadata.page_table_1 is not None
+            and metadata.attn_metadata.topk_indices_offset is None
+            and metadata.topk_backend.is_sgl_kernel()
+            and not metadata.force_unfused_topk
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and not envs.SGLANG_DSA_TOPK_BROADCAST.get()
+        ):
+            return False
+        parallel = get_parallel()
+        return parallel.attn_tp_size == 2 and parallel.attn_cp_size == 1
+
     def _indexer_tp_split(
-        self, forward_batch: ForwardBatch, q_offset: int
+        self,
+        forward_batch: ForwardBatch,
+        q_offset: int,
+        min_rows_override: Optional[int] = None,
     ) -> Optional[Tuple[Any, int, int, List[int]]]:
         # (attn-TP group, lo, hi, rows per rank), or None for the replicated path.
         # Every input here is identical on all ranks of the group (same batch and
         # mode), so all ranks take the same branch and the all-gather cannot diverge.
-        if not _is_cuda or self.tp_split_min_rows is None:
+        min_rows = (
+            self.tp_split_min_rows if min_rows_override is None else min_rows_override
+        )
+        if not _is_cuda or min_rows is None:
             return None
         if self.dsa_enable_prefill_cp or is_cp_active(forward_batch):
             return None
@@ -2601,7 +2666,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return None
         group = get_parallel().attn_tp_group
         tp = group.world_size
-        min_rows = max(tp, self.tp_split_min_rows)
+        min_rows = max(tp, min_rows)
         if (
             tp <= 1
             or q_offset < min_rows
