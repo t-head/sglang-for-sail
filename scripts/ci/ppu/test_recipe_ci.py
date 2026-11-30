@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 from ppu_recipe import (
+    ALLOWED_PRESET_SLOTS,
     DEFAULT_AUTHORING_DOC,
     DEFAULT_MATRIX_DOC,
     DEFAULT_POLICY_ROOT,
@@ -3005,7 +3006,24 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertIn("`multi_node_ep` (4x8)", catalog_section)
         self.assertIn("`pd_disagg` (prefill)", catalog_section)
         self.assertIn("`pd_disagg` (decode)", catalog_section)
+        self.assertIn("| — (baseline) |", catalog_section)
+        self.assertNotIn("`default` (baseline)", catalog_section)
+        self.assertNotIn("| `fast_sanity` |", catalog_section)
+        self.assertNotIn("| `model_sanity` |", catalog_section)
         self.assertEqual(ppu_recipe_main(["render-matrix", "--check"]), 0)
+
+    def test_rejects_ci_tier_names_as_preset_slots(self):
+        self.assertTrue(
+            {"fast_sanity", "model_sanity"}.isdisjoint(ALLOWED_PRESET_SLOTS)
+        )
+        base = _load_yaml(REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+        for bad_slot in ("fast_sanity", "model_sanity"):
+            doc = copy.deepcopy(base)
+            doc["presets"] = {bad_slot: {"args": ["--mem-fraction-static", "0.85"]}}
+            with self.assertRaisesRegex(
+                ValidationError, rf"unknown preset slot '{bad_slot}'"
+            ):
+                validate_serving_recipe_structure(doc, context="bad_preset_slot")
 
     def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
@@ -3545,7 +3563,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 16},
                 "tp": 16,
             }
-            glm_doc["presets"]["model_sanity"] = {
+            glm_doc["presets"]["eval_longctx"] = {
                 "hardware": "zhenwu_m890",
                 "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 1},
                 "tp": 1,
@@ -3561,7 +3579,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "preset": None,
                 },
                 "glm-5.3-tp16": {"preset": "tp8"},
-                "glm-5.3-tp1": {"preset": "model_sanity"},
+                "glm-5.3-tp1": {"preset": "eval_longctx"},
             }
             for slug, overrides in extra_policies.items():
                 pol = copy.deepcopy(base_pol)
