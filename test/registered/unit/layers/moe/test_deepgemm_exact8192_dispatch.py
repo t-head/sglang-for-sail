@@ -10,7 +10,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[3]
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+ROOT = Path(__file__).resolve().parents[5]
 SOURCE = ROOT / "python/sglang/srt/layers/moe/moe_runner/ppu_deepgemm_moe.py"
 ENVIRON = ROOT / "python/sglang/srt/environ.py"
 FUSED = "SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED"
@@ -46,7 +51,7 @@ def dispatch_prefix():
     return compile(ast.fix_missing_locations(tree), str(SOURCE), "exec")
 
 
-class TestDeepGemmExact8192Dispatch(unittest.TestCase):
+class TestDeepGemmExact8192Dispatch(CustomTestCase):
     def run_dispatch(
         self, rows, *, fused=True, exact=True, dtypes=None, packed=65536, **quant
     ):
