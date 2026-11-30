@@ -2361,10 +2361,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         logits_width = int(max_seq_len) if compressed_logits else k_offset
         score_ks = torch.zeros_like(ks) if compressed_logits else ks
         score_ke = ke - ks if compressed_logits else ke
+        bytes_per_row = mqa_logits_row_bytes(logits_width)
+        if ppu_logical_split and tp_split is not None:
+            # Raw selection casts the BF16 scores to FP32 while the input is live.
+            bytes_per_row += bytes_per_row // 2
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
             num_rows=row_hi - row_lo,
             num_cols=(
-                mqa_logits_row_bytes(logits_width) // 4 if is_sail() else logits_width
+                bytes_per_row // 4 if is_sail() else logits_width
             ),
             get_budget_bytes=lambda: self._get_mqa_logits_budget_bytes(device_index),
             rocm=_is_hip,
@@ -2443,7 +2447,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_result[:q_offset] = raw_topk_result
             return topk_result
 
-        bytes_per_row = mqa_logits_row_bytes(logits_width)
         max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
         max_rows = min(max_rows, q_offset)
 
@@ -2564,7 +2567,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst[start - dst_base : end - dst_base] = raw_topk_chunk
             # Release scratch before allocating the next chunk or gathering top-k.
-            del logits_chunk
+            del logits_chunk, raw_topk_chunk
             start = end
 
         if tp_split is not None:
@@ -2572,24 +2575,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             group, _, _, sizes = tp_split
             output = topk_result[:q_offset]
             if ppu_logical_split:
+                from sglang.kernels.ops.attention.dsa.ppu_prefill_topk_map import (
+                    map_raw_in_chunks,
+                    try_map_raw,
+                )
+
                 # Physical KV slots need not be identical across ranks.
                 raw = torch.empty_like(output)
                 group.all_gatherv(dst, sizes=sizes, output=raw)
+                del dst
                 pages = metadata.attn_metadata.page_table_1
                 owners = token_to_batch_idx[:q_offset]
                 if (
-                    envs.SGLANG_DSA_PPU_PREFILL_TOPK_MAP.get()
+                    envs.SGLANG_ENABLE_DSA_PPU_PREFILL_TOPK_MAP.get()
                     and 4096 <= q_offset <= 8192
                 ):
-                    from sglang.kernels.ops.attention.dsa.ppu_prefill_topk_map import (
-                        try_map_raw,
-                    )
-
                     if try_map_raw(raw, owners.to(torch.int32).contiguous(), pages, output):
                         print_info_once("PPU DSA prefill rank-local Top-K map active")
                         return topk_result
-                physical = pages[owners.long()[:, None], raw.clamp_min(0).long()]
-                output.copy_(physical.masked_fill_(raw < 0, -1))
+                map_raw_in_chunks(raw, owners, pages, output)
             else:
                 group.all_gatherv(dst, sizes=sizes, output=output)
         return topk_result
@@ -2624,7 +2628,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
     def _use_ppu_prefill_query_shard(self, forward_batch, metadata, q_offset):
         if not (
-            envs.SGLANG_DSA_PPU_PREFILL_QUERY_SHARD.get()
+            envs.SGLANG_ENABLE_DSA_PPU_PREFILL_QUERY_SHARD.get()
             and is_sail()
             and self.use_fp4
             and self.index_topk == 2048

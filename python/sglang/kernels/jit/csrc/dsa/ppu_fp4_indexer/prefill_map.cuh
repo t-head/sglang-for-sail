@@ -20,15 +20,16 @@ __global__ void ppu_prefill_topk_map(
   const auto row = static_cast<int64_t>(blockIdx.x) / kTilesPerRow;
   const auto tile = blockIdx.x % kTilesPerRow;
   const int32_t owner = owners[row];
-  assert(owner >= 0 && owner < page_count);
-  const auto* request_pages = pages + owner * page_stride;
+  const auto* request_pages =
+      owner >= 0 && owner < page_count ? pages + owner * page_stride : nullptr;
   const auto offset = row * kTopK + tile * kThreads * kItemsPerThread;
 #pragma unroll
   for (int item = 0; item < kItemsPerThread; ++item) {
     const auto index = offset + item * kThreads + threadIdx.x;
     const auto logical = raw[index];
-    assert(logical < page_width);
-    output[index] = logical < 0 ? -1 : request_pages[logical];
+    output[index] = !request_pages || logical < 0 || logical >= page_width
+                        ? -1
+                        : request_pages[logical];
   }
 }
 
