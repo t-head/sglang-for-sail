@@ -623,34 +623,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._dspark_q64_kv4_wrappers = None
         self._dspark_q64_kv4_key = None
         self._dspark_q64_kv4_planned_batch = None
-        if (
-            envs.SGLANG_PPU_DSPARK_DRAFT_Q64_KV4.get()
-            and model_runner.is_draft_worker
-            and model_runner.spec_algorithm.is_dspark()
-            and is_sail()
-            and torch.cuda.get_device_name(model_runner.gpu_id) == "ZW-M890P"
-            and isinstance(self.backend, FullCudaGraphBackend)
-            and get_parallel().attn_tp_size == get_parallel().tp_group.world_size == 2
-            and get_parallel().num_dp_ranks == get_parallel().pp_size == 1
-            and not self.require_gathered_buffer
-            and not self.enable_pdmux
-            and not self.enable_two_batch_overlap
-            and not self.ragged_verify_mode
-            and self._metadata_glue is None
-            and self.attention_graph_variants is None
-            and self.model_runner.lora_manager is None
-            and self.attn_backend is model_runner.attn_backend
-        ):
-            from sglang.srt.layers.attention import flashinfer_dspark_q64_kv4
-            from sglang.srt.layers.attention.flashinfer_backend import (
-                FlashInferAttnBackend,
-            )
-
-            attn = self.attn_backend
-            if type(attn) is FlashInferAttnBackend and (
-                flashinfer_dspark_q64_kv4.matches_backend(attn)
-            ):
-                self._dspark_q64_kv4 = flashinfer_dspark_q64_kv4
+        self._dspark_q64_kv4_workspace = None
+        self._configure_dspark_draft_graph4(model_runner)
 
         # --- capture --------------------------------------------------
         try:
@@ -660,6 +634,58 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raise Exception(
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
+
+    def _configure_dspark_draft_graph4(self, model_runner):
+        """Choose the candidate only when every draft TP rank is eligible."""
+        dspark_draft_tp2 = (
+            model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dspark()
+            and get_parallel().tp_group.world_size == 2
+        )
+        eligibility_error = None
+        if dspark_draft_tp2:
+            try:
+                if (
+                    envs.SGLANG_SAIL_OPT_DSPARK_DRAFT_Q64_KV4.get()
+                    and is_sail()
+                    and torch.cuda.get_device_name(model_runner.gpu_id) == "ZW-M890P"
+                    and isinstance(self.backend, FullCudaGraphBackend)
+                    and get_parallel().attn_tp_size == 2
+                    and get_parallel().num_dp_ranks == get_parallel().pp_size == 1
+                    and not self.require_gathered_buffer
+                    and not self.enable_pdmux
+                    and not self.enable_two_batch_overlap
+                    and not self.ragged_verify_mode
+                    and self._metadata_glue is None
+                    and self.attention_graph_variants is None
+                    and self.model_runner.lora_manager is None
+                    and self.attn_backend is model_runner.attn_backend
+                ):
+                    from sglang.srt.layers.attention import flashinfer_dspark_q64_kv4
+                    from sglang.srt.layers.attention.flashinfer_backend import (
+                        FlashInferAttnBackend,
+                    )
+
+                    attn = self.attn_backend
+                    if type(attn) is FlashInferAttnBackend and (
+                        flashinfer_dspark_q64_kv4.matches_backend(attn)
+                    ):
+                        self._dspark_q64_kv4 = flashinfer_dspark_q64_kv4
+            except Exception as e:
+                eligibility_error = f"{type(e).__name__}: {e}"
+
+        # Every DSpark draft TP2 rank votes, even when its local flag is off.
+        # Otherwise a qualified peer can hang in the capture setup collective.
+        if dspark_draft_tp2:
+            eligibility = get_parallel().tp_group.all_gather_object(
+                (self._dspark_q64_kv4 is not None, eligibility_error)
+            )
+            if not all(qualified for qualified, _ in eligibility):
+                if any(qualified or error for qualified, error in eligibility):
+                    logger.warning(
+                        "Keeping native DSpark Draft Graph4: %s", eligibility
+                    )
+                self._dspark_q64_kv4 = None
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
@@ -1315,6 +1341,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._dspark_q64_kv4_wrappers = None
         self._dspark_q64_kv4_key = None
         self._dspark_q64_kv4_planned_batch = None
+        self._dspark_q64_kv4_workspace = None
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
@@ -1327,6 +1354,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.captured_req_width,
                 gathered_buffer_required=self.require_gathered_buffer,
             )
+        if self._dspark_q64_kv4 is not None:
+            bs = self._dspark_q64_kv4.BATCH_SIZE
+            capture_eligible = bs in self.capture_bs and bs not in self.compile_bs
+            capture_votes = get_parallel().tp_group.all_gather_object(capture_eligible)
+            if not all(capture_votes):
+                logger.warning("Keeping native DSpark Draft Graph4: %s", capture_votes)
+                self._dspark_q64_kv4 = None
         profile_context = empty_context()
         # Holds the active torch profiler during capture so the backend can
         # advance its schedule (profiler.step()) per batch size. Only the
@@ -1471,7 +1505,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
             wrappers = attn_backend.prefill_cuda_graph_metadata[candidate.BATCH_SIZE]
             module = candidate.load_module(
-                envs.SGLANG_PPU_DSPARK_DRAFT_Q64_KV4_LIBRARY.get()
+                envs.SGLANG_SAIL_DSPARK_DRAFT_Q64_KV4_LIBRARY.get()
             )
             candidate.install_wrapper(wrappers[0], forward_batch, module)
             local_error = None
@@ -1638,6 +1672,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 self.deepep_adapter.capture_complete()
                 if is_dspark_q64_kv4:
+                    # Capture records this buffer's address even after the
+                    # backend is restored to its native workspace.
+                    self._dspark_q64_kv4_workspace = attn_backend.workspace_buffer
                     self._dspark_q64_kv4_wrappers = candidate_wrappers
                     self._dspark_q64_kv4_key = shape_key
                     logger.info("Captured PPU DSpark Draft Graph4 with Q64/KV4")

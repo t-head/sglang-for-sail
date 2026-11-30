@@ -576,8 +576,8 @@ class Envs:
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     # Requires the qualified PPU FlashInfer FA2 shared library on each rank.
-    SGLANG_PPU_DSPARK_DRAFT_Q64_KV4 = EnvBool(False)
-    SGLANG_PPU_DSPARK_DRAFT_Q64_KV4_LIBRARY = EnvStr("")
+    SGLANG_SAIL_OPT_DSPARK_DRAFT_Q64_KV4 = EnvBool(False)
+    SGLANG_SAIL_DSPARK_DRAFT_Q64_KV4_LIBRARY = EnvStr("")
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
     # With the TP-sharded markov_w2, run the draft's vocab all-gathers (each

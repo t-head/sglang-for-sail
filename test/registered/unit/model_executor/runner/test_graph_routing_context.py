@@ -172,7 +172,13 @@ class TestGraphRoutingContext(CustomTestCase):
     def _debug_runner(self):
         model = _RoutingModel(proxy_output=True)
         model_runner = self._model_runner(device="cuda", model=model)
+        model_runner.expert_location_updater = None
         runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner._dspark_q64_kv4 = None
+        runner._dspark_q64_kv4_key = None
+        runner._dspark_q64_kv4_wrappers = None
+        runner._dspark_q64_kv4_planned_batch = None
+        runner._dspark_q64_kv4_workspace = None
         runner.model_runner = model_runner
         runner.captured_req_width = 1
         runner.ragged_verify_mode = False
@@ -191,7 +197,9 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.tbo_plugin = SimpleNamespace(
             capture_one_batch_size=lambda *args, **kw: None
         )
-        runner.deepep_adapter = SimpleNamespace(capture=lambda **kwargs: None)
+        runner.deepep_adapter = SimpleNamespace(
+            capture=lambda **kwargs: None, capture_complete=lambda: None
+        )
         stream = _CpuStream()
         runner.device_module = SimpleNamespace(
             Stream=_CpuStream,

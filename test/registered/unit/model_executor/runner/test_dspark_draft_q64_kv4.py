@@ -16,7 +16,11 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
 )
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 class TestDSparkDraftQ64KV4(CustomTestCase):
@@ -62,11 +66,29 @@ class TestDSparkDraftQ64KV4(CustomTestCase):
 
     def test_disabled_by_default(self):
         with patch.dict(os.environ):
-            os.environ.pop("SGLANG_PPU_DSPARK_DRAFT_Q64_KV4", None)
-            self.assertFalse(envs.SGLANG_PPU_DSPARK_DRAFT_Q64_KV4.get())
+            os.environ.pop("SGLANG_SAIL_OPT_DSPARK_DRAFT_Q64_KV4", None)
+            self.assertFalse(envs.SGLANG_SAIL_OPT_DSPARK_DRAFT_Q64_KV4.get())
         self.runner._dspark_q64_kv4_key = None
         self.assertIsNone(self.try_replay())
         self.attn.init_forward_metadata_out_graph.assert_not_called()
+
+    def test_ineligible_local_rank_still_votes_in_tp_group(self):
+        model = SimpleNamespace(
+            is_draft_worker=True,
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: True),
+        )
+        vote = Mock(return_value=[(False, None), (True, None)])
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=2, all_gather_object=vote)
+        )
+        self.runner._dspark_q64_kv4 = None
+        with (
+            patch.object(graph_runner, "get_parallel", return_value=parallel),
+            envs.SGLANG_SAIL_OPT_DSPARK_DRAFT_Q64_KV4.override(False),
+        ):
+            DecodeCudaGraphRunner._configure_dspark_draft_graph4(self.runner, model)
+        vote.assert_called_once_with((False, None))
+        self.assertIsNone(self.runner._dspark_q64_kv4)
 
     def test_qualified_replay_prepares_candidate_metadata(self):
         self.assertIs(self.try_replay(), self.key)

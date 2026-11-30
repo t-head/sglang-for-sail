@@ -5,7 +5,6 @@ import types
 from pathlib import Path
 
 import torch
-
 from sglang.srt.speculative.spec_info import SpecInputType
 
 GRAPH_VARIANT = "ppu_dspark_draft_q64_kv4"
@@ -78,7 +77,7 @@ def load_module(path):
     ):
         raise UnsupportedGraph4("unqualified FlashInfer Python ABI")
     if not path:
-        raise UnsupportedGraph4("SGLANG_PPU_DSPARK_DRAFT_Q64_KV4_LIBRARY is unset")
+        raise UnsupportedGraph4("SGLANG_SAIL_DSPARK_DRAFT_Q64_KV4_LIBRARY is unset")
 
     library = Path(path).resolve(strict=True)
     if _sha256(library) != _LIBRARY_SHA:
@@ -116,10 +115,16 @@ def load_module(path):
         return Builder()
 
     namespace = dict(factory.__globals__, gen_batch_prefill_module=generate)
-    factory = types.FunctionType(
-        factory.__code__, namespace, argdefs=factory.__defaults__
+    private_factory = types.FunctionType(
+        factory.__code__,
+        namespace,
+        name=factory.__name__,
+        argdefs=factory.__defaults__,
+        closure=factory.__closure__,
     )
-    return factory("fa2", *specialization)
+    private_factory.__kwdefaults__ = factory.__kwdefaults__
+    private_factory.__annotations__ = factory.__annotations__
+    return private_factory("fa2", *specialization)
 
 
 def install_wrapper(wrapper, forward_batch, module):
