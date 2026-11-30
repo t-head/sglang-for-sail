@@ -7,6 +7,7 @@ test/registered/kernels/ops/gemm/test_ppu_bf16_dense_gemm.py, which is
 registered for the PPU suite instead.
 """
 
+import os
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -81,13 +82,23 @@ class TestPpuBf16DenseGate(CustomTestCase):
 
 
 class TestPpuBf16DenseSwitch(CustomTestCase):
-    def test_switch_declares_default_off(self):
+    def test_switch_declares_default_on(self):
         # Assert the declared default rather than the resolved value: this file
-        # must stay valid when the suite runs with the switch exported as 1.
+        # must stay valid when the suite runs with the switch exported as 0.
         self.assertIs(
             unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.default,
-            False,
+            True,
         )
+
+    def test_default_resolves_on_and_opt_out_still_off(self):
+        # Positive/negative pair for the default flip: unset resolves to the new
+        # default, and an explicit "=0" keeps the documented opt-out working.
+        field = unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(field.get())
+        for value in ("0", "false", "no", "n", "N"):
+            with patch.dict(os.environ, {"SGLANG_SAIL_DEEPGEMM_DENSE_BF16": value}):
+                self.assertFalse(field.get())
 
     @staticmethod
     def _enabled(*, ppu, env_on, jit, sm, compiling, batch_invariant=False):

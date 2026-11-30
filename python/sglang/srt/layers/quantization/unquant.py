@@ -122,10 +122,12 @@ _PPU_BF16_DENSE_DEVICE_SM = get_device_sm() if _is_ppu else 0
 def _ppu_bf16_dense_enabled() -> bool:
     """Whether the unquantized BF16 dense GEMM may take the PPU DeepGEMM path.
 
-    OFF by default (see envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16): on 810E the
-    DeepGEMM path is slower than the acblas/vendor GEMM it replaces (see the
-    linked issue), so it stays opt-in pending DeepGEMM-side tuning. The env is
-    read per call so the value can also come from ServerArgs after import.
+    ON by default since the 890P GLM-5.3-Flash MXFP4 prefill measurement (see
+    envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16, which also records the 810E/SM80
+    counter-evidence and the "=0" opt-out): on 810E the DeepGEMM path is slower
+    than the acblas/vendor GEMM it replaces, so this default stays unvalidated
+    there until DeepGEMM-side SM80 tuning passes the 11-shape baseline. The env
+    is read per call so the value can also come from ServerArgs after import.
     """
     return (
         _is_ppu
