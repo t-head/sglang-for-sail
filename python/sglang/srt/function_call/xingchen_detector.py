@@ -18,6 +18,11 @@ class XingchenDetector(PoolsideV1Detector):
     arg_value_start = "<param_value>"
     arg_value_end = "</param_value>"
     stream_string_values = True
+    tool_call_regex = re.compile(
+        r"<tool_call>((?:<param_value>.*?</param_value>|"
+        r"(?!<param_value>|</tool_call>).)*?)</tool_call>",
+        re.DOTALL,
+    )
     arg_pair_regex = re.compile(
         r"<param_key>([^<]*?)</param_key>\s*<param_value>(.*?)</param_value>",
         re.DOTALL,

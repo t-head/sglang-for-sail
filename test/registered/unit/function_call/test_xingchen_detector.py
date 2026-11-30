@@ -6,11 +6,12 @@ import unittest
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(1.0, "base-a-test-cpu")
 
 
-class TestXingchenDetector(unittest.TestCase):
+class TestXingchenDetector(CustomTestCase):
     def setUp(self):
         self.tools = [
             Tool(
@@ -67,7 +68,13 @@ class TestXingchenDetector(unittest.TestCase):
         )
 
     def test_template_values_and_all_stream_boundaries(self):
-        for value in ("00123", "true", '"quoted"', "\n中文 <b>内容</b>\n"):
+        for value in (
+            "00123",
+            "true",
+            '"quoted"',
+            "\n中文 <b>内容</b>\n",
+            "before </tool_call> after",
+        ):
             args = {
                 "text": value,
                 "count": 2,
@@ -115,15 +122,44 @@ class TestXingchenDetector(unittest.TestCase):
         )
         self.assertEqual(parser.parse_stream_end(), ("", []))
 
-    def test_truncated_announced_call_is_rejected(self):
+    def test_truncated_announced_call_is_reported(self):
         for tail in ("unfinished", "done</param_value>"):
             with self.subTest(tail=tail):
                 parser = self.parser()
                 parser.parse_stream_chunk(
                     "<tool_call>record<param_key>text</param_key><param_value>" + tail
                 )
-                with self.assertRaisesRegex(ValueError, "Unclosed streaming tool call"):
-                    parser.parse_stream_end()
+                self.assertEqual(parser.parse_stream_end(), ("", []))
+                self.assertEqual(parser.detector.incomplete_tool_call_indices, {0})
+
+    def test_finish_flushes_plain_text_suffix(self):
+        parser = self.parser()
+        start, _ = parser.parse_stream_chunk("2 <")
+        end, calls = parser.parse_stream_end()
+        self.assertEqual(start + end, "2 <")
+        self.assertEqual(calls, [])
+
+    def test_string_schema_forms_preserve_json_looking_values(self):
+        for schema in (
+            {"enum": ["true", "false"]},
+            {"type": ["string"]},
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            {"allOf": [{"type": "string"}, {"minLength": 1}]},
+        ):
+            with self.subTest(schema=schema):
+                self.tools[0].function.parameters["properties"]["text"] = schema
+                content = "prefix" + self.wire("record", {"text": "true"})
+                _, calls = self.parser().parse_non_stream(content)
+                self.assertEqual(json.loads(calls[0].parameters), {"text": "true"})
+                self.assert_stream(list(content), [("record", {"text": "true"})])
+
+    def test_mixed_schema_preserves_number_and_null(self):
+        self.tools[0].function.parameters["properties"]["text"] = {
+            "type": ["string", "integer", "null"]
+        }
+        for value in (9, None, "true"):
+            content = "prefix" + self.wire("record", {"text": value})
+            self.assert_stream(list(content), [("record", {"text": value})])
 
     def test_no_tools_preserves_text(self):
         text = self.wire("now", {})
