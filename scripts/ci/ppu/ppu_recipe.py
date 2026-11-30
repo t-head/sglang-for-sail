@@ -249,8 +249,6 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "decode_nographs",
         "dp_ep_low_latency",
         "eval_longctx",
-        "fast_sanity",
-        "model_sanity",
         "pd_decode",
         "pd_prefill",
         "prefill",
@@ -4871,9 +4869,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
                 tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
                 preset_cell = (
-                    _md_code(preset_name)
-                    if preset_name is not None
-                    else f"{_md_code('default')} (baseline)"
+                    _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
                 catalog_rows.append(
                     [
@@ -4946,7 +4942,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "## Configuration Resolution Rules",
         "",
         "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
-        "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, `tp8`, or `model_sanity`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
+        "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",
         "- **2-machine `OAM-810E` PR gate**: General code PRs run only the `pr_default: true` `OAM-810E` core subset (<=3 policies covering W8A8 MoE, W4A8, and BF16); PRs modifying a model's recipe/policy/golden also run that model's `OAM-810E` `fast_sanity`.",
