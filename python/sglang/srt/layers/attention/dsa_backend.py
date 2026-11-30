@@ -88,6 +88,9 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.layers.attention.dsa.indexer_request_sharding import (
+    IndexerRequestShardMetadata,
+)
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
@@ -352,6 +355,7 @@ class DSAMetadata:
     # DeepSeek-V4 top-k v2 plan (cluster-threshold metadata) for the folded
     # decode top-k transform. None unless the SGL top-k v2 path is enabled.
     topk_v2_plan: Optional[torch.Tensor] = None
+    indexer_request_shard: Optional[IndexerRequestShardMetadata] = None
     # The sum of sequence lengths for key, prefill only
     seq_lens_sum: Optional[int] = None
     # The flattened 1D page table with shape (seq_lens_sum,), prefill only
@@ -706,6 +710,9 @@ class DeepseekSparseAttnBackend(
             deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
+        self.indexer_request_sharding_enabled: bool = (
+            _is_sail and envs.SGLANG_PPU_DSA_VERIFY_TP_SHARD.get()
+        )
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         # trtllm (Kimi-K3.1): fp8 q built by one fused concat-cast into a buffer
         # whose pad heads stay zero; under sharded DCP decode attends with the
@@ -1255,6 +1262,149 @@ class DeepseekSparseAttnBackend(
 
         metadata.topk_v2_plan.copy_(plan_topk_v2(metadata.dsa_seqlens_expanded))
 
+    def _use_indexer_request_sharding(
+        self, forward_mode: ForwardMode, batch_size: int
+    ) -> bool:
+        # Static topology/geometry gate only; every attention-TP rank must agree.
+        if not (
+            getattr(self, "indexer_request_sharding_enabled", False)
+            and _is_sail
+            and not envs.SGLANG_SAIL_BF16_INDEXER.get()
+            and forward_mode.is_target_verify()
+            and (self.speculative_num_draft_tokens or 0) >= 1
+            and 0 < (self.dsa_index_topk or 0) <= 2048
+            and self.dsa_index_kpool == 1
+            and self.use_fused_topk
+            and self.dsa_topk_backend.is_sgl_kernel()
+            and not self.dsa_topk_backend.should_use_topk_v2()
+            and envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
+            and self.physical_page_size == 64
+            and self.hisparse_coordinator is None
+            and get_exec().kernel.dsa_paged_mqa_logits_backend in ("auto", "deepgemm")
+        ):
+            return False
+        indexer_pool = getattr(
+            self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+        )
+        if not getattr(indexer_pool, "use_fp4_indexer", False):
+            return False
+        parallel = get_parallel()
+        return (
+            parallel.attn_tp_size > 1
+            and batch_size >= parallel.attn_tp_size
+            and batch_size % parallel.attn_tp_size == 0
+            and parallel.attn_cp_size == 1
+            and parallel.attn_dcp_size == 1
+        )
+
+    @staticmethod
+    def _indexer_shard_context_lengths(
+        seqlens_expanded: torch.Tensor,
+        full_batch_size: int,
+        next_n: int,
+        tp_rank: int,
+        tp_size: int,
+        num_padding: int,
+    ) -> torch.Tensor:
+        # num_padding counts padded requests (not query rows). Graph runners pad
+        # seq_lens with 1, so zeroing padded requests requires the explicit count.
+        if not 0 <= num_padding <= full_batch_size:
+            raise ValueError("Indexer shard padding must be a valid request count")
+        local_bs = full_batch_size // tp_size
+        request_start = tp_rank * local_bs
+        ctx = seqlens_expanded[: full_batch_size * next_n].view(
+            full_batch_size, next_n
+        )[request_start : request_start + local_bs].clone()
+        valid_local_bs = max(
+            0, min(local_bs, full_batch_size - num_padding - request_start)
+        )
+        if valid_local_bs < local_bs:
+            ctx[valid_local_bs:].zero_()
+        return ctx
+
+    def _build_indexer_request_shard(
+        self,
+        forward_mode: ForwardMode,
+        batch_size: int,
+        seqlens_expanded: torch.Tensor,
+        *,
+        in_capture: bool = False,
+        num_padding: int = 0,
+    ) -> Optional[IndexerRequestShardMetadata]:
+        if not self._use_indexer_request_sharding(forward_mode, batch_size):
+            return None
+        parallel = get_parallel()
+        next_n = self.speculative_num_draft_tokens
+        ctx = self._indexer_shard_context_lengths(
+            seqlens_expanded,
+            batch_size,
+            next_n,
+            parallel.attn_tp_rank,
+            parallel.attn_tp_size,
+            num_padding,
+        )
+        local_q = ctx.numel()
+        request_indices = (
+            torch.arange(local_q, dtype=torch.int32, device=ctx.device) // next_n
+        )
+        # Reserve max-context schedule capacity during capture so replay copies in place.
+        schedule_ctx = (
+            torch.full(
+                (local_q, 1),
+                self.req_to_token.shape[1],
+                dtype=torch.int32,
+                device=ctx.device,
+            )
+            if in_capture
+            else ctx.reshape(-1, 1)
+        )
+        schedule_metadata = self._build_paged_mqa_schedule_metadata(
+            schedule_ctx, request_indices=request_indices
+        )
+        return IndexerRequestShardMetadata(
+            full_batch_size=batch_size,
+            next_n=next_n,
+            tp_rank=parallel.attn_tp_rank,
+            tp_size=parallel.attn_tp_size,
+            ctx_lens_2d=ctx,
+            request_indices=request_indices,
+            schedule_metadata=schedule_metadata,
+        )
+
+    def _refresh_indexer_request_shard(
+        self, metadata: DSAMetadata, *, num_padding: int
+    ) -> None:
+        shard = metadata.indexer_request_shard
+        if shard is None:
+            return
+        ctx = self._indexer_shard_context_lengths(
+            metadata.dsa_seqlens_expanded,
+            shard.full_batch_size,
+            shard.next_n,
+            shard.tp_rank,
+            shard.tp_size,
+            num_padding,
+        )
+        shard.ctx_lens_2d.copy_(ctx)
+        new_schedule = self._build_paged_mqa_schedule_metadata(
+            shard.ctx_lens_2d.reshape(-1, 1), request_indices=shard.request_indices
+        )
+        captured = shard.schedule_metadata
+        if captured is None:
+            object.__setattr__(shard, "schedule_metadata", new_schedule)
+        elif isinstance(captured, SailPagedMQAMetadata):
+            captured.copy_(new_schedule)
+        elif captured.shape == new_schedule.shape:
+            captured.copy_(new_schedule)
+        else:
+            if new_schedule.shape[0] > captured.shape[0]:
+                raise ValueError(
+                    "Indexer request shard schedule exceeds captured capacity: "
+                    f"captured={tuple(captured.shape)}, replay={tuple(new_schedule.shape)}"
+                )
+            captured.zero_()
+            captured[: new_schedule.shape[0]].copy_(new_schedule)
+
     def _get_fused_topk_page_table(self, topk_indices: torch.Tensor) -> torch.Tensor:
         if (
             self.dsa_topk_backend.is_sgl_kernel()
@@ -1361,6 +1511,7 @@ class DeepseekSparseAttnBackend(
             spec_info=forward_batch.spec_info,
             out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
             actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
+            num_padding=getattr(forward_batch, "num_padding", 0) or 0,
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -1709,6 +1860,12 @@ class DeepseekSparseAttnBackend(
             indexer_seq_lens=indexer_seq_lens,
             token_to_batch_idx=token_to_batch_idx,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
+            indexer_request_shard=self._build_indexer_request_shard(
+                forward_batch.forward_mode,
+                forward_batch.batch_size,
+                seqlens_expanded,
+                num_padding=getattr(forward_batch, "num_padding", 0) or 0,
+            ),
         )
         metadata = self._init_kpool_metadata(
             metadata,
@@ -2106,6 +2263,12 @@ class DeepseekSparseAttnBackend(
             dsa_extend_seq_lens_list=dsa_extend_seq_lens_list,
             token_to_batch_idx=request_indices,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
+            indexer_request_shard=self._build_indexer_request_shard(
+                forward_mode,
+                bs,
+                seqlens_expanded,
+                in_capture=True,
+            ),
         )
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
         self.decode_cuda_graph_metadata[bs] = metadata
@@ -2121,6 +2284,7 @@ class DeepseekSparseAttnBackend(
         spec_info: Optional[SpecInput],
         out_cache_loc: Optional[torch.Tensor] = None,
         actual_forward_mode: Optional[ForwardMode] = None,
+        num_padding: int = 0,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -2139,6 +2303,9 @@ class DeepseekSparseAttnBackend(
                 spec_info,
                 out_cache_loc,
                 actual_forward_mode,
+            )
+            self._refresh_indexer_request_shard(
+                self.forward_metadata, num_padding=num_padding
             )
             return
 
@@ -2385,6 +2552,7 @@ class DeepseekSparseAttnBackend(
                     object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
                 else:
                     metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
+            self._refresh_indexer_request_shard(metadata, num_padding=num_padding)
         seqlens_expanded_size = seqlens_expanded.shape[0]
         assert (
             metadata.dsa_cache_seqlens_int32 is not None
@@ -4766,6 +4934,7 @@ class DeepseekSparseAttnBackend(
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
             packed_extend_topk=self.dsa_packed_extend_topk,
+            indexer_request_shard=self.forward_metadata.indexer_request_shard,
         )
 
     def _compute_flashmla_metadata(

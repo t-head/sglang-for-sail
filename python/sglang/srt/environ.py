@@ -2341,6 +2341,9 @@ class Envs:
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
     SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)
+    # Opt-in: shard PPU DSA TARGET_VERIFY indexer requests across attention-TP ranks,
+    # gather logical TopK indices, and map through each rank's compact page table.
+    SGLANG_PPU_DSA_VERIFY_TP_SHARD = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 
