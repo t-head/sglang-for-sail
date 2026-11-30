@@ -186,7 +186,7 @@ from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -1414,6 +1414,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         positions: torch.Tensor,
         enable_dual_stream: bool,
         forward_batch: ForwardBatch,
+        *,
+        fuse_ppu_index_q: bool = False,
     ):
         # fused_rms_fp8_group_quant with output_unquantized_inp1=True produces a
         # (fp8, scale, bf16) 3-tuple; extract the bf16 for the unquantized wk layer.
@@ -1469,6 +1471,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 key, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
             )
 
+        if (
+            fuse_ppu_index_q
+            and query.dtype == torch.bfloat16
+            and query.shape[0] == positions.numel() > 0
+            and positions.ndim == 1
+            and positions.dtype in (torch.int32, torch.int64)
+        ):
+            from sglang.kernels.ops.attention.dsa.ppu_index_q import pack_q
+
+            # The stock joint RoPE kernel requires a Q tensor to rotate K.
+            dummy_q = key.new_zeros((positions.numel(), self.rope_head_dim))
+            _, k_rope = self.rotary_emb(positions, dummy_q, k_rope)
+            self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
+            packed_q = pack_q(query, positions, self._indexer_cos_sin_cache)
+            print_info_once("PPU fused NeoX FP4 indexer query active")
+            return packed_q, self._maybe_rotate(key), weights_raw
+
         if not self.skip_rope:
             q_rope, k_rope = self.rotary_emb(positions, q_rope, k_rope)
 
@@ -1505,6 +1524,44 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if is_cp_active(forward_batch):
             key = get_cp_strategy().materialize_full_indexer_k_cache(key, forward_batch)
         return query, key, weights_raw
+
+    def _use_ppu_index_q(self, forward_batch, enable_dual_stream):
+        if not (
+            envs.SGLANG_PPU_FUSED_NEOX_FP4_INDEX_Q.get()
+            and is_sail()
+            and get_device_sm() == 89
+            and self.use_fp4
+            and self.apply_hadamard
+            and not self.use_dsa_indexer_fusion
+            and not self.use_aiter_fused_fp8_writer
+            and (self.n_heads, self.head_dim, self.rope_head_dim) == (64, 128, 64)
+            and not enable_dual_stream
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not self.dsa_enable_prefill_cp
+            and not is_cp_active(forward_batch)
+            and not get_is_capture_mode()
+            and not _is_in_piecewise_or_breakable_cuda_graph()
+        ):
+            return False
+
+        from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+
+        rope = self.rotary_emb
+        if not isinstance(rope, RotaryEmbedding):
+            return False
+        cache = rope.cos_sin_cache
+        return (
+            type(rope).forward_cuda is RotaryEmbedding.forward_cuda
+            and not rope._force_native
+            and not rope.use_fallback_kernel
+            and rope.is_neox_style
+            and rope.head_size == rope.rotary_dim == 64
+            and cache.is_cuda
+            and cache.dtype == torch.float32
+            and cache.ndim == 2
+            and cache.shape[1] == 64
+            and cache.is_contiguous()
+        )
 
     def _get_k_bf16(
         self,
@@ -3327,6 +3384,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 positions,
                 enable_dual_stream,
                 forward_batch=forward_batch,
+                fuse_ppu_index_q=self._use_ppu_index_q(
+                    forward_batch, enable_dual_stream
+                ),
             )
 
             if self.use_fp4:
@@ -3342,8 +3402,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     downcast_to_mxfp4_indexer,
                 )
 
-                q_packed, q_sf = downcast_to_mxfp4_indexer(query, -1)
-                q_fp8 = (q_packed, q_sf)
+                q_fp8 = (
+                    query
+                    if isinstance(query, tuple)
+                    else downcast_to_mxfp4_indexer(query, -1)
+                )
                 q_scale = None
                 k_fp8, k_scale = None, None
                 store_on_alt_stream = enable_dual_stream and use_paged_topk
