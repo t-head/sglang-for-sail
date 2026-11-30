@@ -467,6 +467,11 @@ def expand_index_page_table(
     index_page_size, which after this expansion is the c1/c2 pool slot of the same
     position."""
     slots_per_page = full_page_size // compress_ratio
+    if slots_per_page < index_page_size:
+        raise ValueError(
+            f"A compressed page must contain at least one index block: "
+            f"{slots_per_page=}, {index_page_size=}"
+        )
     assert slots_per_page % index_page_size == 0, (
         f"{full_page_size = } / {compress_ratio = } must be a multiple of "
         f"{index_page_size = }"

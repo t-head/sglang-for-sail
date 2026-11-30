@@ -603,6 +603,25 @@ def test_hopper_indexer_backends_replay(ratio):
                 assert (out.raw_indices[batch] == -1).all().item()
 
 
+@pytest.mark.parametrize("full_page_size", [1, 4])
+def test_expand_index_page_table_rejects_sub_block_page(full_page_size):
+    from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
+
+    table = torch.zeros((1, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="at least one index block"):
+        expand_index_page_table(
+            table, full_page_size=full_page_size, compress_ratio=4, index_page_size=64
+        )
+
+
+def test_expand_index_page_table_triton_rejects_zero_blocks():
+    from sglang.kernels.ops.attention.dsv4.attn_glue_hip import expand_index_page_table
+
+    table = torch.zeros((1, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="blocks_per_page must be positive"):
+        expand_index_page_table(table, 0)
+
+
 @pytest.mark.parametrize(
     "bs,n,bpp",
     [(1024, 2049, 4), (1024, 2049, 2), (3, 17, 2), (0, 10, 4), (5, 9, 3)],

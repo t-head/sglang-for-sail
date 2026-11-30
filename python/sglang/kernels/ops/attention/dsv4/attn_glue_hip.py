@@ -127,6 +127,8 @@ def expand_index_page_table(
     """(page_table.to(int64) * bpp).unsqueeze(-1) + arange(bpp) reshaped to
     [bs, n * bpp] int32: the block table of a low-ratio indexer-K pool that
     pages at a fraction of a FULL page (candidate_indexer.expand_index_page_table)."""
+    if blocks_per_page < 1:
+        raise ValueError(f"blocks_per_page must be positive, got {blocks_per_page}")
     if blocks_per_page == 1:
         return page_table
     assert blocks_per_page & (blocks_per_page - 1) == 0, blocks_per_page
