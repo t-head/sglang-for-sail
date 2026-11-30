@@ -256,6 +256,9 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "tp8",
     }
 )
+# Retired CI tier slot names accepted only when expanding historical non-strict
+# base snapshots in ``ppu_recipe.py diff`` (always rejected on head validation).
+_LEGACY_DIFF_PRESET_SLOTS = frozenset({"fast_sanity", "model_sanity"})
 CANONICAL_PRESET_TOPOLOGY_KIND: dict[str, str] = {
     "prefill": "single_node",
     "decode": "single_node",
@@ -3292,6 +3295,7 @@ def validate_serving_recipe_structure(
     context: str,
     allow_internal_visibility: bool = False,
     validate_expansions: bool = True,
+    allowed_preset_slots: frozenset[str] | None = None,
 ) -> None:
     """Validate structure, env allowlist, JSON flags, and redaction for ``ppu-serving/v1``."""
     _check_keys(
@@ -3611,8 +3615,11 @@ def validate_serving_recipe_structure(
         raise ValidationError(
             f"{context}.presets: pd_prefill and pd_decode must be declared as a pair"
         )
+    effective_preset_slots = (
+        ALLOWED_PRESET_SLOTS if allowed_preset_slots is None else allowed_preset_slots
+    )
     for pname, pcfg in presets_blk.items():
-        if pname not in ALLOWED_PRESET_SLOTS:
+        if pname not in effective_preset_slots:
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
         _check_keys(
             pcfg,
@@ -4191,6 +4198,7 @@ def iter_recipe_catalog_entries(
     recipe: dict[str, Any] | None = None,
     *,
     allow_internal_visibility: bool = False,
+    allowed_preset_slots: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
@@ -4199,6 +4207,7 @@ def iter_recipe_catalog_entries(
         context=str(recipe_path),
         allow_internal_visibility=allow_internal_visibility,
         validate_expansions=False,
+        allowed_preset_slots=allowed_preset_slots,
     )
     entries: list[dict[str, Any]] = []
     pd_prefill_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -5213,6 +5222,11 @@ def _collect_resolved_diff_entries(
                     }
 
         if recipes_dir.is_dir():
+            recipe_preset_slots = (
+                ALLOWED_PRESET_SLOTS
+                if strict
+                else (ALLOWED_PRESET_SLOTS | _LEGACY_DIFF_PRESET_SLOTS)
+            )
             for rec_path in sorted(
                 (p for p in recipes_dir.rglob("*.yaml") if not p.name.startswith(".")),
                 key=lambda p: p.relative_to(snapshot_root).as_posix(),
@@ -5225,7 +5239,11 @@ def _collect_resolved_diff_entries(
                         or rec_doc.get("ppu", {}).get("framework") != "sglang"
                     ):
                         continue
-                    for item in iter_recipe_catalog_entries(rec_path, rec_doc):
+                    for item in iter_recipe_catalog_entries(
+                        rec_path,
+                        rec_doc,
+                        allowed_preset_slots=recipe_preset_slots,
+                    ):
                         resolved = item["resolved"]
                         gate_key = (
                             rec_rel,
