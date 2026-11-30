@@ -3025,6 +3025,75 @@ class PresetCatalogContractTest(unittest.TestCase):
             ):
                 validate_serving_recipe_structure(doc, context="bad_preset_slot")
 
+    def test_resolved_diff_reads_legacy_base_preset_slots_while_rejecting_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "base"
+            head_dir = root / "head"
+            shutil.copytree(REPO_ROOT / "test/ppu", base_dir / "test/ppu")
+            shutil.copytree(REPO_ROOT / "test/ppu", head_dir / "test/ppu")
+
+            base_rec_path = base_dir / "test/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            base_rec = _load_yaml(base_rec_path)
+            w8a8_args = list(base_rec["variants"]["w8a8_810e"]["extra_args"])
+            self.assertEqual(w8a8_args[-2:], ["--mem-fraction-static", "0.9"])
+            base_rec["variants"]["w8a8_810e"]["extra_args"] = w8a8_args[:-2]
+            dp_ep_preset = copy.deepcopy(base_rec["presets"]["dp_ep_low_latency"])
+            base_rec["presets"] = {
+                "fast_sanity": {
+                    "hardware": "zhenwu_810e",
+                    "variants": ["w8a8_810e"],
+                    "args": ["--mem-fraction-static", "0.9"],
+                },
+                "model_sanity": dp_ep_preset,
+            }
+            base_rec_path.write_text(
+                yaml.safe_dump(base_rec, sort_keys=False), encoding="utf-8"
+            )
+
+            base_pol_path = (
+                base_dir / "test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"
+            )
+            base_pol = _load_yaml(base_pol_path)
+            base_pol["tiers"]["fast_sanity"]["preset"] = "fast_sanity"
+            for stage in base_pol["tiers"]["model_sanity"]["stages"]:
+                stage["preset"] = "model_sanity"
+            base_pol_path.write_text(
+                yaml.safe_dump(base_pol, sort_keys=False), encoding="utf-8"
+            )
+
+            diff_md = render_resolved_diff_markdown(
+                base_root=base_dir,
+                head_root=head_dir,
+                only_when_changed=True,
+            )
+            self.assertNotIn("<unresolved:", diff_md)
+            self.assertNotIn("`invalid`", diff_md)
+            self.assertNotIn(
+                "MiniMax-M3.yaml (default, zhenwu_m890, baseline)", diff_md
+            )
+            self.assertNotIn("policy:minimax-m3-810e-w8a8", diff_md)
+            self.assertIn(
+                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, fast_sanity)", diff_md
+            )
+            self.assertIn(
+                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, model_sanity)", diff_md
+            )
+            self.assertIn(
+                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, dp_ep_low_latency)", diff_md
+            )
+
+            bad_head = root / "bad_head"
+            shutil.copytree(base_dir / "test/ppu", bad_head / "test/ppu")
+            with self.assertRaisesRegex(
+                ValidationError, r"unknown preset slot '(fast_sanity|model_sanity)'"
+            ):
+                render_resolved_diff_markdown(
+                    base_root=base_dir,
+                    head_root=bad_head,
+                    only_when_changed=False,
+                )
+
     def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         entries = iter_recipe_catalog_entries(glm_path)
