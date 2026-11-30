@@ -346,6 +346,8 @@ __global__ void merge_attention_warp(Decode p) {
     dst[d * 32] = __floats2bfloat162_rn(result[d].x, result[d].y);
 }
 
+#include "sparse_decode_stream_890p.cuh"
+
 template <int Warps, bool Direct = false>
 void launch(Decode p, DLDevice device) {
   constexpr int TG = Warps == 1 ? 4 : 2;
@@ -427,7 +429,12 @@ void run(
   };
   const auto target = device.unwrap();
   const tvm::ffi::CUDADeviceGuard guard(target.device_id);
-  if (n >= kDirectRows)
+  if (n == 64 && h == 16 && selected == 513 && s > 0 && c >= kStreamSplits) {
+    constexpr int warps = 4;
+    host::LaunchKernel(n * kStreamSplits / warps, 32 * warps, target)(stream_attention, p);
+    host::LaunchKernel(n * (kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, target)(
+        merge_attention_fragments, p);
+  } else if (n >= kDirectRows)
     launch<2, true>(p, target);
   else if (n <= kSingleWarpRows)
     launch<1>(p, target);
