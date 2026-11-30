@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind, WindowRead
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -124,9 +123,8 @@ class DFlashVerifyInput(SpecInput):
             write_cols=self.iteration_cols,
         )
         if (
-            envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.get()
-            and (layout := self.ragged_verify_layout) is not None
-        ):
+            layout := self.ragged_verify_layout
+        ) is not None and target_worker.model_runner.ppu_dspark_megamoe_compact:
             # The fixed graph geometry includes padding. MoE routing needs the
             # packed real prefix instead; an idle participant owns no tokens.
             index = 0 if self.ragged_verify_is_idle else -1

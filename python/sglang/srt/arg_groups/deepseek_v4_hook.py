@@ -28,7 +28,7 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
-from sglang.srt.utils.device import is_gfx95_supported, is_npu, is_sail
+from sglang.srt.utils.device import is_gfx95_supported, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -140,6 +140,7 @@ def _dsv41_dspark_pd_verify_supported(cfg) -> bool:
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,
         read_ragged_verify_mode,
+        uses_ppu_dspark_megamoe_compact,
     )
 
     mode = read_ragged_verify_mode()
@@ -148,12 +149,9 @@ def _dsv41_dspark_pd_verify_supported(cfg) -> bool:
     # Verify is decode-local. Prefill still writes the same target/draft KV
     # layout and runs static; the DSpark hook validates the decode topology.
     return (
-        mode is RaggedVerifyMode.COMPACT
-        and cfg.disaggregation_mode == "decode"
+        cfg.disaggregation_mode == "decode"
         and cfg.disaggregation_transfer_backend == "mooncake"
-        and cfg.moe_a2a_backend == "megamoe"
-        and envs.SGLANG_ENABLE_PPU_DSPARK_MEGAMOE_COMPACT.get()
-        and is_sail()
+        and uses_ppu_dspark_megamoe_compact(mode, cfg=cfg)
     )
 
 
@@ -497,7 +495,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             or not _dsv41_dspark_pd_parallelism_supported(cfg)
         ):
             raise ValueError(
-                "DeepSeek-V4.1 DSpark PD requires static verify (except opt-in "
+                "DeepSeek-V4.1 DSpark PD requires static verify (except "
                 "PPU MegaMoE Compact on a Mooncake decode worker), Mooncake, NIXL or MoRI, "
                 "DCP=1, and CP=1 on decode. Prefill CP requires "
                 "--enable-prefill-cp with the interleave strategy. "
