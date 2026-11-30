@@ -30,6 +30,7 @@ import dataclasses
 import inspect
 import logging
 import os
+import weakref
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -96,6 +97,9 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
+from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+    FullCudaGraphBackend,
+)
 from sglang.srt.model_executor.runner_backend.utils import resolve_decode_backend
 from sglang.srt.model_executor.runner_backend_utils import CUDA_GRAPH_CAPTURE_FAILED_MSG
 from sglang.srt.model_executor.runner_utils.buffers import DecodeInputBuffers
@@ -122,6 +126,7 @@ from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from sglang.srt.utils import (
     empty_context,
     get_available_gpu_memory,
+    is_sail,
     require_attn_tp_gather,
     require_mlp_tp_gather,
 )
@@ -613,6 +618,39 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # --- backend ---------------------------------------------------
         self.backend = resolve_decode_backend(self)
+
+        self._dspark_q64_kv4 = None
+        self._dspark_q64_kv4_wrappers = None
+        self._dspark_q64_kv4_key = None
+        self._dspark_q64_kv4_planned_batch = None
+        if (
+            envs.SGLANG_PPU_DSPARK_DRAFT_Q64_KV4.get()
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dspark()
+            and is_sail()
+            and torch.cuda.get_device_name(model_runner.gpu_id) == "ZW-M890P"
+            and isinstance(self.backend, FullCudaGraphBackend)
+            and get_parallel().attn_tp_size == get_parallel().tp_group.world_size == 2
+            and get_parallel().num_dp_ranks == get_parallel().pp_size == 1
+            and not self.require_gathered_buffer
+            and not self.enable_pdmux
+            and not self.enable_two_batch_overlap
+            and not self.ragged_verify_mode
+            and self._metadata_glue is None
+            and self.attention_graph_variants is None
+            and self.model_runner.lora_manager is None
+            and self.attn_backend is model_runner.attn_backend
+        ):
+            from sglang.srt.layers.attention import flashinfer_dspark_q64_kv4
+            from sglang.srt.layers.attention.flashinfer_backend import (
+                FlashInferAttnBackend,
+            )
+
+            attn = self.attn_backend
+            if type(attn) is FlashInferAttnBackend and (
+                flashinfer_dspark_q64_kv4.matches_backend(attn)
+            ):
+                self._dspark_q64_kv4 = flashinfer_dspark_q64_kv4
 
         # --- capture --------------------------------------------------
         try:
@@ -1274,6 +1312,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._capture()
 
     def _capture(self) -> None:
+        self._dspark_q64_kv4_wrappers = None
+        self._dspark_q64_kv4_key = None
+        self._dspark_q64_kv4_planned_batch = None
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
@@ -1386,7 +1427,64 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 variant_label,
                                 attention_variant,
                             )
+                            candidate = self._dspark_q64_kv4
+                            if (
+                                candidate is not None
+                                and bs == candidate.BATCH_SIZE
+                                and bs not in self.compile_bs
+                            ):
+                                self._capture_dspark_draft_graph4(forward)
         _set_capture_attention_variant(None)
+
+    def _capture_dspark_draft_graph4(self, forward: Callable) -> None:
+        candidate = self._dspark_q64_kv4
+        attn = self.attn_backend
+        bs = candidate.BATCH_SIZE
+        native_wrappers = attn.prefill_cuda_graph_metadata.get(bs)
+
+        workspace = attn.workspace_buffer
+        old_metadata = attn.forward_metadata
+        try:
+            self.capture_one_shape(
+                bs, forward, attention_variant=candidate.GRAPH_VARIANT
+            )
+        finally:
+            attn.workspace_buffer = workspace
+            if native_wrappers is None:
+                attn.prefill_cuda_graph_metadata.pop(bs, None)
+            else:
+                attn.prefill_cuda_graph_metadata[bs] = native_wrappers
+            attn.forward_metadata = old_metadata
+
+    def _prepare_dspark_draft_graph4_capture(self, forward_batch, attn_backend):
+        candidate = self._dspark_q64_kv4
+        try:
+            if not candidate.matches_batch(forward_batch, capture=True):
+                raise candidate.UnsupportedGraph4("unqualified Draft capture shape")
+            if candidate.BATCH_SIZE not in attn_backend.prefill_cuda_graph_metadata:
+                raise candidate.UnsupportedGraph4("missing native Draft Graph4 wrapper")
+            # The optional graph needs separate plan/merge storage. A rank
+            # that cannot allocate it must still reach the TP agreement.
+            attn_backend.workspace_buffer = torch.empty_like(
+                attn_backend.workspace_buffer
+            )
+            attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+            wrappers = attn_backend.prefill_cuda_graph_metadata[candidate.BATCH_SIZE]
+            module = candidate.load_module(
+                envs.SGLANG_PPU_DSPARK_DRAFT_Q64_KV4_LIBRARY.get()
+            )
+            candidate.install_wrapper(wrappers[0], forward_batch, module)
+            local_error = None
+        except Exception as e:
+            local_error = f"{type(e).__name__}: {e}"
+
+        # Do not enter a collective-bearing CUDA graph capture if either TP
+        # rank could not load the identical specialization.
+        errors = get_parallel().tp_group.all_gather_object(local_error)
+        if any(error is not None for error in errors):
+            logger.warning("Keeping native DSpark Draft Graph4: %s", errors)
+            return None
+        return wrappers
 
     def capture_one_shape(
         self,
@@ -1420,7 +1518,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
-            attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+            candidate = self._dspark_q64_kv4
+            is_dspark_q64_kv4 = (
+                candidate is not None and attention_variant == candidate.GRAPH_VARIANT
+            )
+            if is_dspark_q64_kv4:
+                candidate_wrappers = self._prepare_dspark_draft_graph4_capture(
+                    forward_batch, attn_backend
+                )
+                if candidate_wrappers is None:
+                    return
+            else:
+                attn_backend.init_forward_metadata_out_graph(
+                    forward_batch, in_capture=True
+                )
 
             def run_once():
                 # Debug replay retains this callback beyond the capture scope.
@@ -1526,6 +1637,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     post_warmup_hook=post_warmup_hook,
                 )
                 self.deepep_adapter.capture_complete()
+                if is_dspark_q64_kv4:
+                    self._dspark_q64_kv4_wrappers = candidate_wrappers
+                    self._dspark_q64_kv4_key = shape_key
+                    logger.info("Captured PPU DSpark Draft Graph4 with Q64/KV4")
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
@@ -1616,6 +1731,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.buffers.input_embeds[: self.raw_num_token].copy_(
                     forward_batch.input_embeds
                 )
+            if (
+                self._dspark_q64_kv4_planned_batch is not None
+                and self._dspark_q64_kv4_planned_batch() is forward_batch
+            ):
+                return
             variant_label = self._resolve_lora_variant(forward_batch)
             attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
             stream_idx = get_current_stream_idx() if self.enable_pdmux else None
@@ -1703,7 +1823,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             forward_batch.spec_info.custom_mask = buffers.custom_mask
 
-        self._init_replay_attn_metadata(
+        dspark_graph4_key = self._init_replay_attn_metadata(
             forward_batch,
             raw_bs=raw_bs,
             bs=bs,
@@ -1730,7 +1850,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 attention_variant, taken=early_staged
             )
         stream_idx = get_current_stream_idx() if self.enable_pdmux else None
-        self._replay_graph_key = self._make_graph_key(
+        self._dspark_q64_kv4_planned_batch = (
+            weakref.ref(forward_batch) if dspark_graph4_key is not None else None
+        )
+        self._replay_graph_key = dspark_graph4_key or self._make_graph_key(
             graph_size_key, stream_idx, variant_label, attention_variant
         )
 
@@ -1759,8 +1882,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key: tuple,
         early_staged: bool,
         attention_variant,
-    ) -> None:
-        """The attention backend's out-of-graph metadata prep for this replay."""
+    ) -> Optional[ShapeKey]:
+        """Prepare attention metadata and return a specialized replay key if used."""
         # Glue-graph fast path: pointer-stable prep (static buffers + pool
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
@@ -1785,7 +1908,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # replay view, no out_cache_loc re-point.
             self._metadata_glue.replay(glue_key)
         else:
-            self._init_replay_attn_metadata_from_view(
+            return self._init_replay_attn_metadata_from_view(
                 forward_batch,
                 raw_bs=raw_bs,
                 bs=bs,
@@ -1793,6 +1916,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 glue_key=glue_key if glue_route else None,
                 attention_variant=attention_variant,
             )
+        return None
 
     def _init_replay_attn_metadata_from_view(
         self,
@@ -1803,7 +1927,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         num_tokens: int,
         glue_key: Optional[tuple],
         attention_variant,
-    ) -> None:
+    ) -> Optional[ShapeKey]:
         """The replay metadata prep through the replay ForwardBatch view: the glue
         graph's warm-ups and capture (``glue_key``), or the eager prep (None)."""
         attn_backend = self._replay_attn_backend()
@@ -1825,6 +1949,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.lora_manager.prepare_lora_batch(
                 cast(ForwardBatch, fb_view)
             )
+        graph_key = self._try_dspark_draft_graph4_replay(
+            attn_backend, fb_view, raw_bs, bs
+        )
+        if graph_key is not None:
+            return graph_key
         if glue_key is not None:
             self._glue_draft_inputs(fb_view)
             with self._prep_attention_variant(attention_variant):
@@ -1834,6 +1963,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._metadata_glue.note_not_routed()
             with self._prep_attention_variant(attention_variant):
                 attn_backend.init_forward_metadata_out_graph(fb_view)
+        return None
 
     def _wants_early_verify_metadata(self) -> bool:
         """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
@@ -1997,6 +2127,36 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             n = fb_view.out_cache_loc.shape[0]
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:n]
 
+    def _try_dspark_draft_graph4_replay(self, attn_backend, batch, raw_bs, graph_size):
+        key = self._dspark_q64_kv4_key
+        if key is None:
+            return None
+        candidate = self._dspark_q64_kv4
+        if raw_bs != candidate.BATCH_SIZE or graph_size != candidate.BATCH_SIZE:
+            return None
+
+        # Every rank with the captured Graph4 enters this decision for the
+        # same BS4 replay. Even a locally ineligible rank must vote.
+        failed = True
+        try:
+            if attn_backend is self.attn_backend and candidate.matches_batch(batch):
+                attn_backend.init_forward_metadata_out_graph(
+                    batch, verify_wrappers=self._dspark_q64_kv4_wrappers
+                )
+                failed = False
+        except Exception as e:
+            logger.debug("Using native DSpark Draft Graph4: %s", e)
+
+        # The draft's captured TP collectives must launch from the same graph
+        # on every rank. Keep this decision off the graph's device group.
+        fallback = torch.tensor(failed, dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            fallback,
+            op=torch.distributed.ReduceOp.MAX,
+            group=get_parallel().tp_group.cpu_group,
+        )
+        return None if fallback.item() else key
+
     def _ragged_graph_num_tokens(self, total_verify_tokens: int) -> int:
         from sglang.srt.speculative.ragged_verify import round_up_grid
 
@@ -2027,7 +2187,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.load_batch(forward_batch, pp_proxy_tensors)
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
-                    "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d%s",
+                    "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d%s%s",
                     "draft" if self.model_runner.is_draft_worker else "target",
                     self._replay_graph_key.size,
                     "num_tokens" if self.ragged_verify_mode else "bs",
@@ -2036,6 +2196,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     (
                         f" slots={self._ragged_capture_slots(self._replay_graph_key.size)}"
                         if self.ragged_verify_mode
+                        else ""
+                    ),
+                    (
+                        f" attention_variant={self._replay_graph_key.attention_variant}"
+                        if self._dspark_q64_kv4 is not None
                         else ""
                     ),
                 )
