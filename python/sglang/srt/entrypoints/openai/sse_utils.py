@@ -4,7 +4,26 @@ from __future__ import annotations
 
 from typing import List, Optional, Union
 
+import anyio
 import msgspec
+from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
+
+
+class CleanupStreamingResponse(StreamingResponse):
+    """Run request cleanup even when sending a stream fails."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Starlette runs background tasks only after a successful stream. A
+        # closed transport can raise before that point, skipping request abort.
+        background, self.background = self.background, None
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if background is not None:
+                with anyio.CancelScope(shield=True):
+                    await background()
+
 
 _SSE_DATA_B = b"data: "
 _SSE_NL_B = b"\n\n"

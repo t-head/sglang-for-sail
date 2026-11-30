@@ -85,7 +85,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     TopLogprob,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
-from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.sse_utils import (
+    CleanupStreamingResponse,
+    build_sse_content,
+)
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -2490,7 +2493,7 @@ class OpenAIServingChat(OpenAIServingBase):
             async for chunk in generator:
                 yield chunk
 
-        return StreamingResponse(
+        return CleanupStreamingResponse(
             prepend_first_chunk(),
             media_type="text/event-stream",
             background=self.tokenizer_manager.create_abort_task(adapted_request),
