@@ -664,6 +664,9 @@ class Resources(_FlagGroupBase):
     tcp_store: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Sail/PPU lock-free symmetric IPC collective manager (created lazily by
+    # hardware_backend.ppu.sail_ipc_collectives).
+    sail_ipc_collective_manager: Any = None
 
 
 class LoRABatchLayout(Enum):

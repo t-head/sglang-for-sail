@@ -86,18 +86,14 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_sail = is_sail()
-_SAIL_IPC_MANAGER = None
 
 
 def _get_sail_ipc_manager():
-    global _SAIL_IPC_MANAGER
-    if _SAIL_IPC_MANAGER is None:
-        from sglang.srt.hardware_backend.ppu.sail_ipc_collectives import (
-            get_sail_ipc_collective_manager,
-        )
+    from sglang.srt.hardware_backend.ppu.sail_ipc_collectives import (
+        get_sail_ipc_collective_manager,
+    )
 
-        _SAIL_IPC_MANAGER = get_sail_ipc_collective_manager()
-    return _SAIL_IPC_MANAGER
+    return get_sail_ipc_collective_manager()
 
 # Under CUDA-graph capture, stage aiter custom all-gather / reduce-scatter inputs
 # through the pre-registered IPC pool instead of registering graph-pool tensors:
@@ -1040,7 +1036,7 @@ class GroupCoordinator:
                 # pymscclpp reduces in place and returns its input; feed it a
                 # clone to honor the op's no-mutation contract.
                 input_ = input_.clone()
-            elif outplace_all_reduce_method is None:
+            elif outplace_all_reduce_method in (None, "pynccl"):
                 if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
                     out = _get_sail_ipc_manager().try_all_reduce(self, input_)
                     if out is not None:

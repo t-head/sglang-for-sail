@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
-import time
 import unittest
 from types import SimpleNamespace
 
@@ -9,9 +8,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.utils import is_sail
+from sglang.test.ci.ci_register import register_ppu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_ppu_ci(est_time=180, suite="stage-b-test-4-gpu-ppu")
 
 
-def _worker_verify_and_bench(rank: int, world_size: int, port: int, do_bench: bool):
+def _worker_verify(rank: int, world_size: int, port: int):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
@@ -26,13 +29,13 @@ def _worker_verify_and_bench(rank: int, world_size: int, port: int, do_bench: bo
         MAX_ALLREDUCE_BYTES,
         PRELOAD_THREADS,
         REDUCE_DTYPE_TO_TAG,
-        SailIpcWorkspace,
         load_sail_ipc_allgather,
         load_sail_ipc_allreduce,
         load_sail_ipc_reduce_scatter,
     )
     from sglang.srt.hardware_backend.ppu.sail_ipc_collectives import (
         SailIpcCollectiveManager,
+        SailIpcWorkspace,
     )
 
     for threads in PRELOAD_THREADS:
@@ -310,115 +313,6 @@ def _worker_verify_and_bench(rank: int, world_size: int, port: int, do_bench: bo
             fallback_res = manager.try_all_reduce(group_stub, m_ar_in)
             dummy.add_(1)
         assert fallback_res is None
-
-        # 7. Optional paired A/B benchmark (PCCL vs Sail IPC)
-        if do_bench:
-            if rank == 0:
-                print(
-                    f"\n=== Sail IPC TP{world_size} A/B Benchmark (PCCL vs Sail Lock-Free IPC) ===",
-                    flush=True,
-                )
-                print(
-                    f"{'Op & Shape':<32} {'PCCL(us)':>10} {'IPC(us)':>10} {'Speedup':>9} {'90x_save(ms)':>13}",
-                    flush=True,
-                )
-            iters = 200
-            for hidden_size in (4096, 6144):
-                for local_rows in (1, 2, 4, 8):
-                    x_ag = torch.randn(
-                        (local_rows, hidden_size), dtype=torch.bfloat16, device="cuda"
-                    )
-                    o_ag = torch.empty(
-                        (world_size * local_rows, hidden_size),
-                        dtype=torch.bfloat16,
-                        device="cuda",
-                    )
-                    for _ in range(10):
-                        dist.all_gather_into_tensor(o_ag, x_ag)
-                        ws_ag.all_gather(o_ag, x_ag)
-                    torch.cuda.synchronize()
-                    dist.barrier(group=cpu_group)
-                    t0 = time.perf_counter()
-                    for _ in range(iters):
-                        dist.all_gather_into_tensor(o_ag, x_ag)
-                    torch.cuda.synchronize()
-                    t_pccl = (time.perf_counter() - t0) * 1e6 / iters
-
-                    dist.barrier(group=cpu_group)
-                    t0 = time.perf_counter()
-                    for _ in range(iters):
-                        ws_ag.all_gather(o_ag, x_ag)
-                    torch.cuda.synchronize()
-                    t_ipc = (time.perf_counter() - t0) * 1e6 / iters
-                    if rank == 0:
-                        save = (t_pccl - t_ipc) * 90 / 1000.0
-                        print(
-                            f"AllGather     H={hidden_size} B={world_size*local_rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl/t_ipc:8.2f}x {save:12.3f}ms",
-                            flush=True,
-                        )
-
-                    x_rs = torch.randn(
-                        (world_size * local_rows, hidden_size),
-                        dtype=torch.bfloat16,
-                        device="cuda",
-                    )
-                    o_rs = torch.empty(
-                        (local_rows, hidden_size), dtype=torch.bfloat16, device="cuda"
-                    )
-                    for _ in range(10):
-                        dist.reduce_scatter_tensor(o_rs, x_rs)
-                        ws_rs.reduce_scatter(o_rs, x_rs)
-                    torch.cuda.synchronize()
-                    dist.barrier(group=cpu_group)
-                    t0 = time.perf_counter()
-                    for _ in range(iters):
-                        dist.reduce_scatter_tensor(o_rs, x_rs)
-                    torch.cuda.synchronize()
-                    t_pccl = (time.perf_counter() - t0) * 1e6 / iters
-
-                    dist.barrier(group=cpu_group)
-                    t0 = time.perf_counter()
-                    for _ in range(iters):
-                        ws_rs.reduce_scatter(o_rs, x_rs)
-                    torch.cuda.synchronize()
-                    t_ipc = (time.perf_counter() - t0) * 1e6 / iters
-                    if rank == 0:
-                        save = (t_pccl - t_ipc) * 90 / 1000.0
-                        print(
-                            f"ReduceScatter H={hidden_size} B={world_size*local_rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl/t_ipc:8.2f}x {save:12.3f}ms",
-                            flush=True,
-                        )
-
-                for rows in (1, 2, 4, 8, 16):
-                    if rows * hidden_size * 2 > MAX_ALLREDUCE_BYTES:
-                        continue
-                    x_ar = torch.randn(
-                        (rows, hidden_size), dtype=torch.bfloat16, device="cuda"
-                    )
-                    o_ar = torch.empty_like(x_ar)
-                    for _ in range(10):
-                        dist.all_reduce(x_ar)
-                        ws_ar.all_reduce(o_ar, x_ar)
-                    torch.cuda.synchronize()
-                    dist.barrier(group=cpu_group)
-                    t0 = time.perf_counter()
-                    for _ in range(iters):
-                        dist.all_reduce(x_ar)
-                    torch.cuda.synchronize()
-                    t_pccl = (time.perf_counter() - t0) * 1e6 / iters
-
-                    dist.barrier(group=cpu_group)
-                    t0 = time.perf_counter()
-                    for _ in range(iters):
-                        ws_ar.all_reduce(o_ar, x_ar)
-                    torch.cuda.synchronize()
-                    t_ipc = (time.perf_counter() - t0) * 1e6 / iters
-                    if rank == 0:
-                        save = (t_pccl - t_ipc) * 90 / 1000.0
-                        print(
-                            f"AllReduce     H={hidden_size} B={rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl/t_ipc:8.2f}x {save:12.3f}ms",
-                            flush=True,
-                        )
     finally:
         manager.close_group(group_stub)
         ws_ag.close()
@@ -436,6 +330,7 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
     from sglang.srt.hardware_backend.ppu.sail_ipc_collectives import (
         get_sail_ipc_collective_manager,
     )
+    from sglang.srt.runtime_context import reset_context
 
     torch.cuda.set_device(rank)
     init_distributed_environment(
@@ -518,6 +413,8 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
     finally:
         tp.destroy()
         assert len(mgr._workspaces) == 0, f"Workspaces leaked: {mgr._workspaces}"
+        reset_context()
+        assert get_sail_ipc_collective_manager() is not mgr
         destroy_distributed_environment()
 
 
@@ -525,11 +422,11 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
     torch.cuda.is_available() and is_sail() and torch.cuda.device_count() >= 2,
     "Requires >= 2 Sail/PPU devices",
 )
-class TestSailIpcCollectives(unittest.TestCase):
+class TestSailIpcCollectives(CustomTestCase):
     def test_tp2_ipc_collectives(self):
         mp.spawn(
-            _worker_verify_and_bench,
-            args=(2, 29541, False),
+            _worker_verify,
+            args=(2, 29541),
             nprocs=2,
             join=True,
         )
@@ -540,8 +437,8 @@ class TestSailIpcCollectives(unittest.TestCase):
     )
     def test_tp3_non_pow2_ipc_collectives(self):
         mp.spawn(
-            _worker_verify_and_bench,
-            args=(3, 29542, False),
+            _worker_verify,
+            args=(3, 29542),
             nprocs=3,
             join=True,
         )
@@ -551,10 +448,9 @@ class TestSailIpcCollectives(unittest.TestCase):
         "Requires >= 4 Sail/PPU devices",
     )
     def test_tp4_ipc_collectives_and_cuda_graph(self):
-        do_bench = os.environ.get("RUN_PR3_BENCH", "0") == "1"
         mp.spawn(
-            _worker_verify_and_bench,
-            args=(4, 29543, do_bench),
+            _worker_verify,
+            args=(4, 29543),
             nprocs=4,
             join=True,
         )
