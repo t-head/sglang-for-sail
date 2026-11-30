@@ -4,30 +4,42 @@
 import ctypes
 import socket
 from functools import lru_cache
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
 from sglang.kernels.jit.utils import load_jit
 
-SUPPORTED_WORLD_SIZES = (4, 8)
-MAX_LOCAL_ROWS = 16
-MAX_ALLREDUCE_ROWS = 32
+MIN_WORLD_SIZE = 2
+MAX_WORLD_SIZE = 16
+MAX_SHARD_BYTES = 256 * 1024  # 256 KiB per-rank shard cap for AllGather / ReduceScatter
 MAX_ALLREDUCE_BYTES = 128 * 1024  # 128 KiB crossover measured on ZW-M890P vs PCCL
 DEFAULT_TILES = 32
 FLAG_AND_EPOCH_PREFIX_BYTES = 131072  # 64 KiB flags + 64 KiB epoch counters
 PRELOAD_THREADS: Tuple[int, ...] = (128, 256)
+
+REDUCE_DTYPE_TO_TAG: Dict[torch.dtype, int] = {
+    torch.bfloat16: 0,
+    torch.float16: 1,
+    torch.float32: 2,
+}
+
+
+def is_supported_world_size(world_size: int) -> bool:
+    return MIN_WORLD_SIZE <= world_size <= MAX_WORLD_SIZE
 
 
 @lru_cache(maxsize=None)
 def load_sail_ipc_allgather(
     world_size: int, tiles: int = DEFAULT_TILES, threads: int = 128
 ):
-    if world_size not in SUPPORTED_WORLD_SIZES:
-        raise ValueError(f"Unsupported world_size={world_size} (expected 4 or 8)")
-    if tiles not in (16, 32, 64):
-        raise ValueError(f"Unsupported tiles={tiles}")
+    if not is_supported_world_size(world_size):
+        raise ValueError(
+            f"Unsupported world_size={world_size} (expected {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE})"
+        )
+    if tiles not in (16, 32, 64) or tiles * world_size * 128 > 65536:
+        raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
     if threads not in (128, 256, 512):
         raise ValueError(f"Unsupported threads={threads}")
     return load_jit(
@@ -47,24 +59,32 @@ def load_sail_ipc_allgather(
 
 @lru_cache(maxsize=None)
 def load_sail_ipc_reduce_scatter(
-    world_size: int, tiles: int = DEFAULT_TILES, threads: int = 128
+    world_size: int,
+    dtype_tag: int = 0,
+    tiles: int = DEFAULT_TILES,
+    threads: int = 128,
 ):
-    if world_size not in SUPPORTED_WORLD_SIZES:
-        raise ValueError(f"Unsupported world_size={world_size} (expected 4 or 8)")
-    if tiles not in (16, 32, 64):
-        raise ValueError(f"Unsupported tiles={tiles}")
+    if not is_supported_world_size(world_size):
+        raise ValueError(
+            f"Unsupported world_size={world_size} (expected {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE})"
+        )
+    if dtype_tag not in (0, 1, 2):
+        raise ValueError(f"Unsupported dtype_tag={dtype_tag}")
+    if tiles not in (16, 32, 64) or tiles * world_size * 128 > 65536:
+        raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
     if threads not in (128, 256, 512):
         raise ValueError(f"Unsupported threads={threads}")
     return load_jit(
         "sail_ipc_reduce_scatter",
         str(world_size),
+        str(dtype_tag),
         str(tiles),
         str(threads),
         cuda_files=["distributed/sail_ipc_collectives.cuh"],
         cuda_wrappers=[
             (
                 "run",
-                f"sglang::sail_ipc::SailIpcReduceScatter<{world_size}, {tiles}, {threads}, 128>::run",
+                f"sglang::sail_ipc::SailIpcReduceScatter<{world_size}, {dtype_tag}, {tiles}, {threads}, 128>::run",
             )
         ],
     )
@@ -72,32 +92,40 @@ def load_sail_ipc_reduce_scatter(
 
 @lru_cache(maxsize=None)
 def load_sail_ipc_allreduce(
-    world_size: int, tiles: int = DEFAULT_TILES, threads: int = 128
+    world_size: int,
+    dtype_tag: int = 0,
+    tiles: int = DEFAULT_TILES,
+    threads: int = 128,
 ):
-    if world_size not in SUPPORTED_WORLD_SIZES:
-        raise ValueError(f"Unsupported world_size={world_size} (expected 4 or 8)")
-    if tiles not in (16, 32, 64):
-        raise ValueError(f"Unsupported tiles={tiles}")
+    if not is_supported_world_size(world_size):
+        raise ValueError(
+            f"Unsupported world_size={world_size} (expected {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE})"
+        )
+    if dtype_tag not in (0, 1, 2):
+        raise ValueError(f"Unsupported dtype_tag={dtype_tag}")
+    if tiles not in (16, 32, 64) or tiles * world_size * 128 > 65536:
+        raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
     if threads not in (128, 256, 512):
         raise ValueError(f"Unsupported threads={threads}")
     return load_jit(
         "sail_ipc_allreduce",
         str(world_size),
+        str(dtype_tag),
         str(tiles),
         str(threads),
         cuda_files=["distributed/sail_ipc_collectives.cuh"],
         cuda_wrappers=[
             (
                 "run",
-                f"sglang::sail_ipc::SailIpcAllReduce<{world_size}, {tiles}, {threads}, 128>::run",
+                f"sglang::sail_ipc::SailIpcAllReduce<{world_size}, {dtype_tag}, {tiles}, {threads}, 128>::run",
             )
         ],
     )
 
 
-def select_threads(rows: int) -> int:
-    """Select block thread count for a fixed-tile workspace."""
-    return 256 if rows >= 4 else 128
+def select_threads(shard_bytes: int) -> int:
+    """Select block thread count for a fixed-tile workspace from shard byte size."""
+    return 256 if shard_bytes >= 32768 else 128
 
 
 class SailIpcWorkspace:
@@ -105,15 +133,15 @@ class SailIpcWorkspace:
 
     Uses a fixed tile count and fixed per-slot stride so all tiles advance in
     lockstep across epochs and Slot 0 / Slot 1 remain strictly disjoint across
-    mixed batch shapes. All allocation and peer IPC handle checks complete
-    symmetrically across ranks so a failure on one rank never deadlocks peers.
+    mixed message sizes and dtypes. All allocation and peer IPC handle checks
+    complete symmetrically across ranks so a failure on one rank never deadlocks
+    peers.
     """
 
     def __init__(
         self,
         cpu_group: dist.ProcessGroup,
-        max_hidden_size: int = 8192,
-        max_local_rows: int = MAX_LOCAL_ROWS,
+        max_shard_bytes: int = MAX_SHARD_BYTES,
         tiles: int = DEFAULT_TILES,
         device: Optional[torch.device] = None,
     ):
@@ -124,14 +152,17 @@ class SailIpcWorkspace:
         self.group = cpu_group
         self.world_size = dist.get_world_size(cpu_group)
         self.rank = dist.get_rank(cpu_group)
-        if self.world_size not in SUPPORTED_WORLD_SIZES:
+        if not is_supported_world_size(self.world_size):
             raise ValueError(
-                f"SailIpcWorkspace requires world_size in {SUPPORTED_WORLD_SIZES}, got {self.world_size}"
+                f"SailIpcWorkspace requires world_size in {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE}, "
+                f"got {self.world_size}"
             )
-        if tiles not in (16, 32, 64):
-            raise ValueError(f"Unsupported tiles={tiles}")
-        self.max_hidden_size = max_hidden_size
-        self.max_local_rows = max_local_rows
+        if tiles not in (16, 32, 64) or tiles * self.world_size * 128 > 65536:
+            raise ValueError(f"Unsupported tiles={tiles} for world_size={self.world_size}")
+        if max_shard_bytes <= 0 or max_shard_bytes % 16 != 0:
+            raise ValueError(f"max_shard_bytes must be a positive multiple of 16, got {max_shard_bytes}")
+
+        self.max_shard_bytes = max_shard_bytes
         self.tiles = tiles
         self.device = (
             torch.device("cuda", torch.cuda.current_device())
@@ -140,8 +171,8 @@ class SailIpcWorkspace:
         )
         self.lib = CudaRTLibrary()
 
-        # Fixed per-slot stride: world_size * max_local_rows * max_hidden_size * sizeof(bf16)
-        self.slot_stride_bytes = self.world_size * max_local_rows * max_hidden_size * 2
+        # Fixed per-slot stride: world_size * max_shard_bytes (dtype- and shape-agnostic)
+        self.slot_stride_bytes = self.world_size * max_shard_bytes
         self.workspace_bytes = FLAG_AND_EPOCH_PREFIX_BYTES + 2 * self.slot_stride_bytes
         self.pointer = None
         self.raw_ptrs: List[int] = []
@@ -222,21 +253,22 @@ class SailIpcWorkspace:
             self.lib.CUDART_CHECK(close_fn(ctypes.c_void_p(ptr)))
 
     def all_gather(self, output: torch.Tensor, input_: torch.Tensor) -> None:
-        local_rows = input_.shape[0]
-        threads = select_threads(local_rows)
+        threads = select_threads(input_.nbytes)
         mod = load_sail_ipc_allgather(self.world_size, self.tiles, threads)
         mod.run(input_, output, self.peers, self.rank, self.slot_stride_bytes)
 
     def reduce_scatter(self, output: torch.Tensor, input_: torch.Tensor) -> None:
-        local_rows = input_.shape[0] // self.world_size
-        threads = select_threads(local_rows)
-        mod = load_sail_ipc_reduce_scatter(self.world_size, self.tiles, threads)
+        dtype_tag = REDUCE_DTYPE_TO_TAG[output.dtype]
+        threads = select_threads(output.nbytes)
+        mod = load_sail_ipc_reduce_scatter(
+            self.world_size, dtype_tag, self.tiles, threads
+        )
         mod.run(input_, output, self.peers, self.rank, self.slot_stride_bytes)
 
     def all_reduce(self, output: torch.Tensor, input_: torch.Tensor) -> None:
-        rows = input_.shape[0]
-        threads = select_threads(rows)
-        mod = load_sail_ipc_allreduce(self.world_size, self.tiles, threads)
+        dtype_tag = REDUCE_DTYPE_TO_TAG[input_.dtype]
+        threads = select_threads(input_.nbytes)
+        mod = load_sail_ipc_allreduce(self.world_size, dtype_tag, self.tiles, threads)
         mod.run(input_, output, self.peers, self.rank, self.slot_stride_bytes)
 
     def close(self) -> None:
