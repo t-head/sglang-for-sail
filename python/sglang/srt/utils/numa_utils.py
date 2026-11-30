@@ -86,7 +86,7 @@ def should_disable_auto_numa_binding(
 
     try:
         resources = _numa_cpu_memory_distribution()
-    except (OSError, ValueError, StopIteration, IndexError) as exc:
+    except (OSError, ValueError, StopIteration, IndexError, AttributeError) as exc:
         logger.debug("Unable to read NUMA resource distribution: %s", exc)
         return False
     if resources is None:

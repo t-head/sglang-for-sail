@@ -1,7 +1,9 @@
 import ctypes
 import os
+import tempfile
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -11,6 +13,7 @@ from sglang.srt.utils.numa_utils import (
     _handle_numa_bind_failure,
     _is_numa_available,
     _node_cpus,
+    _numa_cpu_memory_distribution,
     _numactl_cpu_mem_args,
     _probe_numactl_args,
     _query_numa_node_for_gpu,
@@ -657,6 +660,80 @@ class TestConfigureSubprocessProbeFailure(unittest.TestCase):
 
 
 class TestAutoNumaBindingDistribution(CustomTestCase):
+    def _topology(self, allowed_cpus, memory_nodes="0,2-3"):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name) / "nodes"
+        root.mkdir()
+        for node in range(4):
+            node_dir = root / f"node{node}"
+            node_dir.mkdir()
+            (node_dir / "meminfo").write_text(
+                f"Node {node} MemTotal: {1024 * (node + 1)} kB\n"
+            )
+        status = Path(directory.name) / "status"
+        status.write_text(f"Name:\ttest\nMems_allowed_list:\t{memory_nodes}\n")
+        node_cpus = {0: {0, 1, 2}, 1: {3, 4, 5}, 2: {6, 7}, 3: {8, 9}}
+
+        def resolve_path(path):
+            if path == "/sys/devices/system/node":
+                return root
+            if path == "/proc/self/status":
+                return status
+            return Path(path)
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("sglang.srt.utils.numa_utils.Path", resolve_path))
+        stack.enter_context(
+            patch.object(
+                os, "sched_getaffinity", return_value=allowed_cpus, create=True
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._node_cpus",
+                side_effect=lambda node: node_cpus[node],
+            )
+        )
+        return root, status
+
+    def test_affinity_intersection_and_allowed_memory_ranges(self):
+        self._topology({0, 1, 3, 4, 6})
+        self.assertEqual(
+            _numa_cpu_memory_distribution(),
+            ({0: 2, 1: 2, 2: 1}, {0: 1024, 2: 3072, 3: 4096}),
+        )
+
+    def test_incomplete_affinity_topology_keeps_binding(self):
+        self._topology({0, 1, 42})
+        self.assertIsNone(_numa_cpu_memory_distribution())
+        with patch(
+            "sglang.srt.utils.numa_utils.get_numa_node_if_available", return_value=0
+        ):
+            self.assertFalse(should_disable_auto_numa_binding(MagicMock(), {0}))
+
+    def test_unreadable_memory_topology_keeps_binding(self):
+        root, status = self._topology({0, 1, 3, 4, 6})
+        with patch(
+            "sglang.srt.utils.numa_utils.get_numa_node_if_available", return_value=0
+        ):
+            (root / "node2" / "meminfo").unlink()
+            self.assertFalse(should_disable_auto_numa_binding(MagicMock(), {0}))
+            status.write_text("Name:\ttest\n")
+            self.assertFalse(should_disable_auto_numa_binding(MagicMock(), {0}))
+
+    def test_unavailable_affinity_api_keeps_binding(self):
+        with (
+            patch(
+                "sglang.srt.utils.numa_utils.get_numa_node_if_available", return_value=0
+            ),
+            patch.object(
+                os, "sched_getaffinity", side_effect=AttributeError, create=True
+            ),
+        ):
+            self.assertFalse(should_disable_auto_numa_binding(MagicMock(), {0}))
+
     def _detect(self, gpu_nodes, cpus, memory):
         with (
             patch(

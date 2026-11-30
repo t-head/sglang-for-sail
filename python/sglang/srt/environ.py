@@ -1782,7 +1782,7 @@ class Envs:
     SGLANG_SET_CPU_AFFINITY = EnvBool(False)
     SGLANG_NUMA_BIND_V2 = EnvBool(True)
     SGLANG_AUTO_NUMA_BIND = EnvBool(True)
-    SGLANG_PPU_AUTO_NUMA_ASYMMETRIC_DETECTION = EnvBool(False)
+    SGLANG_SAIL_ENABLE_AUTO_NUMA_ASYMMETRIC_DETECTION = EnvBool(False)
     SGLANG_CRASH_ON_NUMA_BIND_FAILURE = EnvBool(False)
 
     # ===================================================================

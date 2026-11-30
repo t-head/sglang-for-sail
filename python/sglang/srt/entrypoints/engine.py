@@ -923,9 +923,9 @@ class Engine(EngineScoreMixin, EngineBase):
         numa_scope = nullcontext
         if (
             is_sail()
-            and envs.SGLANG_PPU_AUTO_NUMA_ASYMMETRIC_DETECTION.get()
+            and envs.SGLANG_SAIL_ENABLE_AUTO_NUMA_ASYMMETRIC_DETECTION.get()
             and envs.SGLANG_AUTO_NUMA_BIND.get()
-            and server_args.numa_node is None
+            and get_device().numa_node is None
         ):
             parallel = get_parallel()
             device = get_device()
