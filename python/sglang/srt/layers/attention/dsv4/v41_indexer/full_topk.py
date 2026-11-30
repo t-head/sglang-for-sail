@@ -94,9 +94,7 @@ class FullTopKIndexer:
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
-        use_bf16_v2 = (
-            is_sail() and not inputs.is_verify and envs.SGLANG_OPT_DSV41_TOPK_V2.get()
-        )
+        use_bf16_v2 = is_sail() and envs.SGLANG_OPT_DSV41_TOPK_V2.get()
         if isinstance(metadata.deep_gemm_metadata, list):
             topk_plans = metadata.topk_metadata_chunks
             assert not metadata.use_topk_v2 or topk_plans is not None

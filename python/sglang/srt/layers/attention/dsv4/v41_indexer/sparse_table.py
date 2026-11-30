@@ -58,11 +58,10 @@ if TYPE_CHECKING:
 
 
 def _sparse_topk_transform(
-    logits: torch.Tensor, *, is_verify: bool = False
+    logits: torch.Tensor,
 ) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None]:
     if (
-        not is_verify
-        and logits.dtype == torch.bfloat16
+        logits.dtype == torch.bfloat16
         and is_sail()
         and envs.SGLANG_OPT_DSV41_TOPK_V2.get()
     ):
@@ -450,7 +449,7 @@ class SparseTableBackend:
             published.schedule,
             published.blocks.shape[1],
         )
-        select_topk = _sparse_topk_transform(logits, is_verify=inputs.is_verify)
+        select_topk = _sparse_topk_transform(logits)
         select_topk(
             logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
         )

@@ -104,7 +104,9 @@ class TestPPUDecodeTopKV2(CustomTestCase):
             for enabled, sail, verify, dtype, provider in (
                 (False, True, False, torch.bfloat16, "legacy_bf16"),
                 (True, True, False, torch.bfloat16, "native_bf16"),
-                (True, True, True, torch.bfloat16, "legacy_bf16"),
+                (True, True, True, torch.bfloat16, "native_bf16"),
+                (False, True, True, torch.bfloat16, "legacy_bf16"),
+                (True, True, True, torch.float32, "legacy_fp32"),
                 (True, False, False, torch.bfloat16, "legacy_bf16"),
                 (True, True, False, torch.float32, "legacy_fp32"),
             ):
@@ -160,6 +162,115 @@ class TestPPUDecodeTopKV2(CustomTestCase):
                         )
                     if provider == "native_bf16":
                         self.check_selection(scores, lengths, pages, output, page_size)
+
+    @torch.inference_mode()
+    def test_verify_graph_replay_multiple_requests_and_rows(self):
+        width, k = 2048, 512
+        owners = torch.tensor([0, 0, 0, 1, 1, 1], device="cuda", dtype=torch.int32)
+        lens = torch.tensor(
+            [0, 1, 513, 511, 1024, width], device="cuda", dtype=torch.int32
+        )
+        # Distinct BF16 values avoid imposing a tie order on either kernel.
+        scores = torch.stack([torch.randperm(width) for _ in range(len(owners))])
+        scores = (scores + 0x3000).to(torch.int16).view(torch.bfloat16).cuda()
+
+        def make_tables(size):
+            # Disjoint physical pages make a wrong request owner observable.
+            return torch.arange(
+                2 * (width // size), device="cuda", dtype=torch.int32
+            ).reshape(2, -1)
+
+        pages, blocks = make_tables(128), make_tables(8)
+        full_out = torch.empty((len(owners), k), device="cuda", dtype=torch.int32)
+        sparse_out = torch.empty_like(full_out)
+        metadata = SimpleNamespace(
+            rows_per_request=3,
+            request_indices=owners,
+            compressed_seq_lens=lens[:, None],
+            compressed_page_size=128,
+            max_compressed_seq_len=width,
+            deep_gemm_metadata=None,
+        )
+        full = full_topk.FullTopKIndexer(
+            token_to_kv_pool=None,
+            req_to_token=None,
+            use_deep_gemm_prefill=False,
+            use_deep_gemm_decode=True,
+        )
+        full_inputs = SimpleNamespace(
+            is_verify=True, paged_metadata=metadata, out_page_indices=full_out
+        )
+        sparse_inputs = SimpleNamespace(
+            is_verify=True, req_rows=owners, out_page_indices=sparse_out
+        )
+        sparse = SimpleNamespace(token_to_kv_pool=None)
+        ready = torch.cuda.Event()
+        ready.record()
+        # Stub only the scoring stage; run real per-row TopK and slot mapping.
+        data = scoring.DeepGEMMDecodeData(
+            q_fp4=scores, q_sf=scores, weights=scores, k_cache=scores
+        )
+
+        def run():
+            row_ids = sparse_table.SparseTableBackend._get_request_ids(
+                sparse, sparse_inputs, len(owners), owners.device
+            )
+            metadata.page_table = pages.index_select(0, owners)
+            physical = blocks.index_select(0, row_ids)
+            published = SimpleNamespace(
+                ready=ready,
+                schedule=None,
+                blocks=physical,
+                phys_blocks=physical,
+                valid_lens=lens,
+            )
+            full.topk_decode(full_inputs)
+            sparse_table.SparseTableBackend.consume_decode(
+                sparse, sparse_inputs, published
+            )
+
+        def check():
+            host_scores = scores.cpu().float()
+            for table, size, out in (
+                (pages.cpu(), 128, full_out.cpu()),
+                (blocks.cpu(), 8, sparse_out.cpu()),
+            ):
+                for row, (owner, length) in enumerate(
+                    zip(owners.tolist(), lens.tolist())
+                ):
+                    idx = host_scores[row, :length].topk(min(length, k)).indices
+                    slots = table[owner, idx // size] * size + idx % size
+                    expected = torch.full((k,), -1, dtype=torch.int32)
+                    expected[: len(idx)] = slots.int()
+                    self.assertEqual(
+                        out[row].sort().values.tolist(), expected.sort().values.tolist()
+                    )
+
+        with (
+            envs.SGLANG_OPT_DSV41_TOPK_V2.override(True),
+            patch.object(full_topk, "get_deep_gemm_decode_data", return_value=data),
+            patch.object(
+                full_topk,
+                "deep_gemm_fp4_paged_mqa_logits",
+                side_effect=lambda q, *a, **kw: q[0],
+            ),
+            patch.object(sparse_table, "get_deep_gemm_decode_data", return_value=data),
+            patch.object(sparse_table, "sparse_logits", return_value=scores),
+        ):
+            run()
+            check()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run()
+            graph.replay()
+            check()
+            owners.copy_(1 - owners)
+            lens.copy_(lens.flip([0]))
+            pages.copy_(pages.flip([1]))
+            blocks.copy_(blocks.flip([1]))
+            graph.replay()
+            check()
 
     @torch.inference_mode()
     def test_full_paged_bf16_graph_replays_lengths_and_page_table(self):
@@ -228,7 +339,7 @@ class TestPPUDecodeTopKV2(CustomTestCase):
         self.check_selection(*args)
 
     @torch.inference_mode()
-    def test_decode_opt_in_does_not_change_verify_or_other_platforms(self):
+    def test_sparse_decode_and_verify_share_ppu_opt_in(self):
         with envs.SGLANG_OPT_DSV41_TOPK_V2.override(False):
             envs.SGLANG_OPT_DSV41_TOPK_V2.clear()
             self.assertFalse(envs.SGLANG_OPT_DSV41_TOPK_V2.get())
@@ -247,7 +358,8 @@ class TestPPUDecodeTopKV2(CustomTestCase):
         for enabled, sail, verify, expected_v2 in (
             (False, True, False, False),
             (True, True, False, True),
-            (True, True, True, False),
+            (True, True, True, True),
+            (False, True, True, False),
             (True, False, False, False),
         ):
             with (

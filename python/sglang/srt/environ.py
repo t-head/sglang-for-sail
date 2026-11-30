@@ -1902,7 +1902,7 @@ class Envs:
     SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(True)
     # PPU V4.1 BF16 TopK v2 for sparse-table Prefill/Decode and full/paged
     # DeepGEMM Decode; ragged Prefill uses it only without the DeepSelect wheel.
-    # Target verification is unchanged.
+    # Target verification uses the same Full/Paged and sparse consumer dispatch.
     SGLANG_OPT_DSV41_TOPK_V2 = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_OPT_DSV41_DECODE_TOPK_V2"
     )
