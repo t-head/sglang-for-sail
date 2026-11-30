@@ -3,9 +3,15 @@
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
+const TARGET_BRANCHES = new Set(["release/v0.5.23", "yuhe/v1.0.0"]);
 
 function isSha(value) {
   return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+}
+
+function resolveTargetBranch(pr) {
+  const effectiveBase = pr?.stack != null ? pr.stack.base?.ref : pr?.base?.ref;
+  return TARGET_BRANCHES.has(effectiveBase) ? effectiveBase : "";
 }
 
 function parseAllowedDispatchBots(raw) {
@@ -64,15 +70,19 @@ async function approvedPullRequest(github, context, label, ref) {
   const {data: pr} = await github.rest.pulls.get({
     ...context.repo, pull_number: eventPR.number,
   });
+  const hasEventStack = Object.prototype.hasOwnProperty.call(eventPR, "stack");
   if (pr.state !== "open" || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
+      (hasEventStack && (pr.stack?.base?.ref ?? null) !== (eventPR.stack?.base?.ref ?? null)) ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return DENIED;
+  const targetBranch = resolveTargetBranch(pr);
+  if (!targetBranch) return DENIED;
   const requested = labels => labels.some(item => item.name === "run-ci") && labels.some(item => item.name === label);
   if (!requested(pr.labels)) {
     // Leave ordinary opt-in PRs neutral. A request withdrawn since this event,
     // a label removal, or a draft conversion must still invalidate the check.
     const ordinary = ["opened", "synchronize", "reopened", "ready_for_review", "labeled"].includes(context.payload.action);
-    if (label === "run-ci-ppu" && pr.base.ref === "yuhe/v1.0.0" && ordinary &&
+    if (label === "run-ci-ppu" && targetBranch === "yuhe/v1.0.0" && ordinary &&
         Array.isArray(eventPR.labels) && !requested(eventPR.labels)) {
       return {...DENIED, skipOptionalCheck: true};
     }
@@ -108,7 +118,7 @@ async function approvedPullRequest(github, context, label, ref) {
   if (change?.ref !== branchRef || change.after !== pr.head.sha ||
       !(Date.parse(lastLabel.created_at) > Date.parse(change.timestamp))) return DENIED;
   return await canWrite(github, context.repo, lastLabel.actor?.login)
-    ? {approved: true, sha: pr.head.sha}
+    ? {approved: true, sha: pr.head.sha, targetBranch}
     : DENIED;
 }
 
