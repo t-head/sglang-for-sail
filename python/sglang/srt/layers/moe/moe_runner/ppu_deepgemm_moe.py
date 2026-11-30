@@ -759,6 +759,15 @@ def deep_moe_impl_fused(
 
     # Hybrid fused path: requires DeepGemm commit 53ea8ff (refactor fused MoE API)
     use_fused_path = envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+    if envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED_BF16_8192_ONLY.get():
+        # Compare original input rows, before top-k expansion/expert padding.
+        # Row count is a shape restriction, not an assertion of forward mode.
+        use_fused_path = (
+            use_fused_path
+            and num_tokens == 8192
+            and not (use_fp8 or use_int8 or use_mxfp4 or use_mxfp4_w4a8 or use_w4a16)
+            and hidden_states.dtype == w1.dtype == w2.dtype == torch.bfloat16
+        )
 
     # Only the FP8 block-wise path emits column-major activation scales.
     act_scale_col_major = False
