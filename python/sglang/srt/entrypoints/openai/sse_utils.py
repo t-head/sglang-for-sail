@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from typing import List, Optional, Union
 
 import anyio
@@ -13,6 +15,12 @@ from starlette.types import Receive, Scope, Send
 class CleanupStreamingResponse(StreamingResponse):
     """Run request cleanup even when sending a stream fails."""
 
+    def __init__(
+        self, *args, close_stream: Callable[[], Awaitable[None]] | None = None, **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self._close_stream = close_stream
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Starlette runs background tasks only after a successful stream. A
         # closed transport can raise before that point, skipping request abort.
@@ -20,9 +28,31 @@ class CleanupStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            if background is not None:
-                with anyio.CancelScope(shield=True):
-                    await background()
+
+            async def cleanup():
+                close_iterator = getattr(self.body_iterator, "aclose", None)
+                try:
+                    if close_iterator is not None:
+                        await close_iterator()
+                finally:
+                    if self._close_stream is not None:
+                        await self._close_stream()
+                    if background is not None:
+                        await background()
+
+            # The child owns cleanup even when a direct Task.cancel() arrives
+            # after the first disconnect or while Starlette unwinds its scope.
+            with anyio.CancelScope(shield=True):
+                task = asyncio.create_task(cleanup())
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                task.result()
+                if cancelled:
+                    raise asyncio.CancelledError
 
 
 _SSE_DATA_B = b"data: "

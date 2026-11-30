@@ -5,10 +5,15 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
-class TestStreamDisconnect(unittest.IsolatedAsyncioTestCase):
+class TestStreamDisconnect(unittest.IsolatedAsyncioTestCase, CustomTestCase):
     def setup_request(self, *, stream=True, background=False):
         manager = object.__new__(TokenizerManager)
         manager.incremental_streaming_output = False
@@ -52,6 +57,21 @@ class TestStreamDisconnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await anext(gen))["text"], "unfinished tool argument")
         request.is_disconnected.assert_not_called()
         manager.abort_request.assert_not_called()
+        await gen.aclose()
+
+    async def test_background_batch_children_keep_running(self):
+        manager, state, _, request = self.setup_request()
+        batch = GenerateReqInput(
+            text=["first", "second"], rid=["request", "second"],
+            stream=True, background=True,
+        )
+        batch.normalize_batch_and_arguments()
+        child = batch[0]
+        self.assertTrue(child.background)
+        self.enqueue(state)
+        gen = manager._wait_one_response(child, request)
+        self.assertEqual((await anext(gen))["text"], "unfinished tool argument")
+        request.is_disconnected.assert_not_called()
         await gen.aclose()
 
     async def test_live_stream_checks_at_most_once_per_second(self):

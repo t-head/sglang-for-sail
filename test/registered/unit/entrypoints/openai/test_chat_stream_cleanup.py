@@ -5,10 +5,14 @@ import unittest
 from unittest.mock import AsyncMock
 
 from sglang.srt.entrypoints.openai.sse_utils import CleanupStreamingResponse
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 from starlette.requests import ClientDisconnect
 
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
-class TestChatStreamCleanup(unittest.IsolatedAsyncioTestCase):
+
+class TestChatStreamCleanup(unittest.IsolatedAsyncioTestCase, CustomTestCase):
     async def make_response(self, send_error=None, generator_error=None):
         async def generate():
             yield b"data: first\n\n"
@@ -44,6 +48,27 @@ class TestChatStreamCleanup(unittest.IsolatedAsyncioTestCase):
             await response(scope, AsyncMock(), send)
         cleanup.assert_awaited_once()
 
+    async def test_failed_headers_close_the_already_started_stream(self):
+        released = asyncio.Event()
+
+        async def generate():
+            try:
+                yield b"data: first\n\n"
+            finally:
+                released.set()
+
+        stream = generate()
+        first = await anext(stream)
+
+        async def body():
+            yield first
+
+        response = CleanupStreamingResponse(body(), close_stream=stream.aclose)
+        scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+        with self.assertRaises(ClientDisconnect):
+            await response(scope, AsyncMock(), AsyncMock(side_effect=OSError()))
+        self.assertTrue(released.is_set())
+
     async def test_generator_error_runs_cleanup(self):
         response, cleanup, scope, send = await self.make_response(
             generator_error=ValueError("parser failure")
@@ -69,6 +94,25 @@ class TestChatStreamCleanup(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         cleanup.assert_awaited_once()
+
+    async def test_direct_cancel_during_cleanup_waits_for_finalizer(self):
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def close():
+            entered.set()
+            await finish.wait()
+
+        response, _, scope, send = await self.make_response()
+        response._close_stream = close
+        task = asyncio.create_task(response(scope, AsyncMock(), send))
+        await entered.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        finish.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
     async def test_cleanup_failure_is_not_retried(self):
         response, cleanup, scope, send = await self.make_response()
