@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.ops.attention.qsa.deep_gemm_avg import (
     can_use_deep_gemm_fp8_avg_mqa,
     deep_gemm_fp8_avg_mqa_prefill,
+    prepare_deep_gemm_fp8_avg_mqa_k,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
@@ -516,6 +517,10 @@ class QSAIndexer(MultiPlatformOp):
         else:
             logits_width = max_row_keys if relative else compressed_keys.shape[0]
         row_chunk_size = _qsa_prefill_row_chunk_size(rows, logits_width, q.shape[1])
+        # The tiles slice Q and its row windows, and all score against the same K.
+        prepared_k = (
+            prepare_deep_gemm_fp8_avg_mqa_k(compressed_keys) if use_native else None
+        )
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -537,6 +542,7 @@ class QSAIndexer(MultiPlatformOp):
                         chunk_starts,
                         chunk_ends,
                         max_seqlen_k=native_capacity,
+                        prepared_k=prepared_k,
                     )
                 elif relative:
                     logits = qsa_mqa_prefill_relative(
