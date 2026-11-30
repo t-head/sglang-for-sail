@@ -770,7 +770,7 @@ _KIMI_K31_DSA_BACKEND = "flashmla_kv"
 # Opt-in: raw FP8 KV (scale 1.0) and FP8 q, so numerics differ from the reference.
 _KIMI_K31_DSA_BACKENDS = ("flashmla_kv", "trtllm")
 if is_sail():
-    _KIMI_K31_DSA_BACKENDS += ("flashmla_sparse",)
+    _KIMI_K31_DSA_BACKENDS += ("flashmla_sparse", "flashmla_sparse_q8")
 
 
 def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
@@ -1500,6 +1500,12 @@ def _ppu_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     from sglang.srt.utils.common import is_sail
 
     if not (is_sail() and view.kv_cache_dtype == "fp8_e4m3"):
+        return {}
+    if (
+        get_platform().device_sm == 89
+        and attention_backends_of(view) == ("dsa", "dsa")
+        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+    ):
         return {}
     dsa_flashmla_backends = ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
     if view.decode_attention_backend != "flashmla":
