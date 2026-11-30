@@ -205,7 +205,6 @@ class TestPPUDecodeTopKV2(CustomTestCase):
         )
         sparse = SimpleNamespace(token_to_kv_pool=None)
         ready = torch.cuda.Event()
-        ready.record()
         # Stub only the scoring stage; run real per-row TopK and slot mapping.
         data = scoring.DeepGEMMDecodeData(
             q_fp4=scores, q_sf=scores, weights=scores, k_cache=scores
@@ -217,6 +216,7 @@ class TestPPUDecodeTopKV2(CustomTestCase):
             )
             metadata.page_table = pages.index_select(0, owners)
             physical = blocks.index_select(0, row_ids)
+            ready.record()
             published = SimpleNamespace(
                 ready=ready,
                 schedule=None,
