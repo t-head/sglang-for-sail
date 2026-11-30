@@ -38,11 +38,13 @@ def test_resolver_checks_native_schema(monkeypatch, legacy):
         mqa._resolve_fp8_avg_mqa_logits.cache_clear()
 
 
-def test_native_helper_passes_capacity_and_omits_removed_keyword(monkeypatch):
+@pytest.mark.parametrize("reuse_k", [False, True])
+def test_native_helper_passes_capacity_and_omits_removed_keyword(monkeypatch, reuse_k):
     captured = {}
     expected = object()
 
     def native(*args, **kwargs):
+        captured["keys"] = args[1]
         captured.update(kwargs)
         return expected
 
@@ -50,10 +52,26 @@ def test_native_helper_passes_capacity_and_omits_removed_keyword(monkeypatch):
     q = torch.ones(3, 4, 128, dtype=torch.bfloat16)
     k = torch.ones(7, 1, 128, dtype=torch.bfloat16)
     bounds = torch.zeros(3, dtype=torch.int32)
+    prepared_k = mqa.prepare_deep_gemm_fp8_avg_mqa_k(k) if reuse_k else None
+    quant_rows = []
+    quantize = mqa._fp8_e4m3_per_row_quant
+
+    def record_quantization(x):
+        quant_rows.append(x.shape[0])
+        return quantize(x)
+
+    monkeypatch.setattr(mqa, "_fp8_e4m3_per_row_quant", record_quantization)
     assert (
-        mqa.deep_gemm_fp8_avg_mqa_prefill(q, k, bounds, bounds, max_seqlen_k=5)
+        mqa.deep_gemm_fp8_avg_mqa_prefill(
+            q, k, bounds, bounds, max_seqlen_k=5, prepared_k=prepared_k
+        )
         is expected
     )
+    assert quant_rows == ([3] if reuse_k else [3, 7])
+    if reuse_k:
+        assert all(
+            sent is prepared for sent, prepared in zip(captured["keys"], prepared_k)
+        )
     assert "clean_logits" not in captured
     assert captured["max_seqlen_k"] == 5
     assert captured["logits_dtype"] == torch.float32
@@ -94,12 +112,20 @@ def test_selector_preserves_request_local_indices_and_accounts_for_stride(
     )
     monkeypatch.setattr(indexer_module, "can_use_deep_gemm_fp8_avg_mqa", lambda q: True)
     widths, capacities = [], []
+    prepared_keys = []
+    prepare_k = indexer_module.prepare_deep_gemm_fp8_avg_mqa_k
+
+    def prepare(keys):
+        assert keys is k
+        prepared_keys.append(prepare_k(keys))
+        return prepared_keys[-1]
 
     def chunk_size(rows, width, heads):
         widths.append(width)
         return 2
 
-    def scorer(q_chunk, keys, ks, ke, *, max_seqlen_k):
+    def scorer(q_chunk, keys, ks, ke, *, max_seqlen_k, prepared_k):
+        assert prepared_k is prepared_keys[0]
         capacities.append(max_seqlen_k)
         global_scores = mqa.torch_qsa_mqa_prefill(q_chunk, keys, ks, ke)
         storage = torch.full((q_chunk.shape[0], max_seqlen_k + 37), float("nan"))
@@ -109,6 +135,7 @@ def test_selector_preserves_request_local_indices_and_accounts_for_stride(
         return compressed
 
     monkeypatch.setattr(indexer_module, "_qsa_prefill_row_chunk_size", chunk_size)
+    monkeypatch.setattr(indexer_module, "prepare_deep_gemm_fp8_avg_mqa_k", prepare)
     monkeypatch.setattr(indexer_module, "deep_gemm_fp8_avg_mqa_prefill", scorer)
     actual = indexer_module.QSAIndexer.select_prefill_tokens(
         indexer,
@@ -165,8 +192,16 @@ def test_selector_reuses_host_bound_and_keeps_relative_fallback(
     indexer = SimpleNamespace(block_topk=512, token_topk=2048, compress_ratio=4)
     calls = []
 
-    def native(query, keys, ks, ke, *, max_seqlen_k):
+    expected_prepared_k = object()
+
+    def prepare(keys):
+        assert expected_backend == "native"
+        assert keys is k
+        return expected_prepared_k
+
+    def native(query, keys, ks, ke, *, max_seqlen_k, prepared_k):
         calls.append(("native", max_seqlen_k))
+        assert prepared_k is expected_prepared_k
         return torch.zeros(query.shape[0], max_seqlen_k)
 
     def relative(query, keys, ks, ke, max_row_keys):
@@ -186,6 +221,7 @@ def test_selector_reuses_host_bound_and_keeps_relative_fallback(
         indexer_module, "can_use_deep_gemm_fp8_avg_mqa", lambda _: native_requested
     )
     monkeypatch.setattr(indexer_module, "deep_gemm_fp8_avg_mqa_prefill", native)
+    monkeypatch.setattr(indexer_module, "prepare_deep_gemm_fp8_avg_mqa_k", prepare)
     monkeypatch.setattr(indexer_module, "qsa_mqa_prefill_relative", relative)
     monkeypatch.setattr(indexer_module, "qsa_mqa_prefill", reject_global)
     monkeypatch.setattr(indexer_module, "qsa_fast_topk", topk)

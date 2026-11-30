@@ -209,6 +209,14 @@ def _fp8_e4m3_per_row_quant(x: torch.Tensor):
     return (xf / scale.unsqueeze(-1)).to(torch.float8_e4m3fn), scale
 
 
+def prepare_deep_gemm_fp8_avg_mqa_k(
+    k: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize the BF16 compressed keys once for the query tiles that share them."""
+    _validate_k(k)
+    return _fp8_e4m3_per_row_quant(k[:, 0])
+
+
 def deep_gemm_fp8_avg_mqa_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -217,6 +225,7 @@ def deep_gemm_fp8_avg_mqa_prefill(
     score_scale: Optional[float] = None,
     *,
     max_seqlen_k: int,
+    prepared_k: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """SAIL DeepGEMM avg-MQA logits for the QSA indexer prefill scoring.
 
@@ -224,6 +233,7 @@ def deep_gemm_fp8_avg_mqa_prefill(
     quantized per query row and the compressed keys per token, with the
     dequant scales passed through the kernel's q_scale / k_scales arguments,
     so the result matches the BF16 weight-free formula up to FP8 rounding.
+    When provided, prepared_k must come from the same k for this forward.
     The kernel hardcodes the 1/sqrt(head_dim) score scale.
 
     Returns FP32 [rows, max_seqlen_k] with possibly padded row stride.
@@ -257,7 +267,9 @@ def deep_gemm_fp8_avg_mqa_prefill(
         return torch.empty((rows, max_seqlen_k), dtype=torch.float32, device=q.device)
     q_fp8, q_scale = _fp8_e4m3_per_row_quant(q.reshape(rows, -1))
     q_fp8 = q_fp8.view(rows, q.shape[1], head_dim)
-    k_fp8, k_scales = _fp8_e4m3_per_row_quant(k[:, 0])
+    k_fp8, k_scales = (
+        prepare_deep_gemm_fp8_avg_mqa_k(k) if prepared_k is None else prepared_k
+    )
     print_info_once(
         "Using SAIL DeepGEMM fp8_mqa_avg_logits for QSA prefill scoring "
         "(FP8 Q/K, FP32 compressed logits, bounded strided top-k)."
@@ -832,6 +844,7 @@ def qsa_mqa_decode(
 __all__ = [
     "HAS_TILELANG",
     "deep_gemm_fp8_avg_mqa_prefill",
+    "prepare_deep_gemm_fp8_avg_mqa_k",
     "qsa_mqa_decode",
     "qsa_mqa_prefill",
     "qsa_mqa_prefill_relative",
