@@ -2835,6 +2835,7 @@ exit 1
         conc_group = workflow["concurrency"]["group"]
         self.assertIn("sglang-ppu-nightly-m890", conc_group)
         self.assertIn("sglang-ppu-nightly-810e", conc_group)
+        self.assertIn("sglang-ppu-nightly-unpooled-", conc_group)
         self.assertNotIn(
             "recipe-sanity-810e", workflow["jobs"]["recipe-sanity-multinode"]["needs"]
         )
@@ -9970,7 +9971,15 @@ class MultiNodeRecipeTest(unittest.TestCase):
             ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
         ).strip()
 
-        def exec_plan(hw_filter: str) -> tuple[subprocess.CompletedProcess, dict]:
+        def exec_plan(
+            hw_filter: str,
+            *,
+            event_name: str = "workflow_dispatch",
+            tier: str = "model_sanity",
+            model_filter: str = "",
+            pr_head: str = "",
+            workflow_ref: str = "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
+        ) -> tuple[subprocess.CompletedProcess, dict]:
             with tempfile.TemporaryDirectory() as raw_root:
                 out = Path(raw_root) / "out"
                 out.write_text("", encoding="utf-8")
@@ -9979,16 +9988,18 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "PATH": os.pathsep.join(
                         (str(Path(sys.executable).parent), os.environ["PATH"])
                     ),
-                    "TIER": "model_sanity",
+                    "TIER": tier,
                     "INPUT_REF": "",
                     "INPUT_TARGET_REF": "",
-                    "MODEL_FILTER": "",
+                    "MODEL_FILTER": model_filter,
                     "HARDWARE_FILTER": hw_filter,
                     "IMAGE_TAG": "v1.0.0-test",
                     "IMAGE_DIGEST": "",
                     "APPROVED_SHA": sha,
-                    "PR_HEAD": "",
-                    "EVENT_NAME": "workflow_dispatch",
+                    "PR_HEAD": pr_head,
+                    "PR_NUMBER": "",
+                    "EVENT_NAME": event_name,
+                    "WORKFLOW_REF": workflow_ref,
                     "EVENT_ACTION": "",
                     "TRIGGER_LABEL": "",
                     "MULTINODE_APPROVED": "true",
@@ -10020,6 +10031,47 @@ class MultiNodeRecipeTest(unittest.TestCase):
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("Invalid hardware_filter", bad_proc.stderr)
 
+        # Nightly dispatches (even with model_filter) without an explicit pool must fail closed.
+        nightly_refs = (
+            "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
+            "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd",
+        )
+        for unpooled_hw in ("", "all"):
+            for ev in ("workflow_dispatch", "schedule"):
+                for mf in ("", " , ", "deepseek-v4-flash-810e-w8a8"):
+                    for wref in nightly_refs:
+                        with self.subTest(
+                            unpooled_hw=unpooled_hw, ev=ev, mf=mf, wref=wref
+                        ):
+                            unpooled_proc, _ = exec_plan(
+                                unpooled_hw,
+                                event_name=ev,
+                                model_filter=mf,
+                                workflow_ref=wref,
+                            )
+                            self.assertNotEqual(unpooled_proc.returncode, 0)
+                            self.assertIn(
+                                "require hardware_filter", unpooled_proc.stderr
+                            )
+
+        # pr-test-ppu.yml workflow_dispatch (run_model_sanity) and PR runs keep both pools.
+        pr_disp_proc, pr_disp_out = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
+        )
+        self.assertEqual(
+            pr_disp_proc.returncode, 0, pr_disp_proc.stdout + pr_disp_proc.stderr
+        )
+        self.assertEqual(pr_disp_out["has_single_node"], "true")
+        self.assertEqual(pr_disp_out["has_810e"], "true")
+
+        pr_proc, pr_out = exec_plan("", event_name="pull_request_target", pr_head=sha)
+        self.assertEqual(pr_proc.returncode, 0, pr_proc.stdout + pr_proc.stderr)
+        self.assertEqual(pr_out["has_single_node"], "true")
+        self.assertEqual(pr_out["has_810e"], "true")
+        self.assertEqual(pr_out["has_multi_node"], "true")
+
         e810_proc, e810_out = exec_plan("zhenwu_810e")
         self.assertEqual(e810_proc.returncode, 0, e810_proc.stdout + e810_proc.stderr)
         self.assertEqual(e810_out["has_single_node"], "false")
@@ -10037,6 +10089,15 @@ class MultiNodeRecipeTest(unittest.TestCase):
         self.assertEqual(m890_out["has_810e"], "false")
         self.assertEqual(m890_out["has_multi_node"], "true")
         self.assertEqual(json.loads(m890_out["models_810e"])["include"], [])
+        m890_models = {
+            m["model"] for m in json.loads(m890_out["all_models"])["include"]
+        }
+        e810_models = {
+            m["model"] for m in json.loads(e810_out["all_models"])["include"]
+        }
+        self.assertTrue(m890_models)
+        self.assertTrue(e810_models)
+        self.assertTrue(m890_models.isdisjoint(e810_models))
 
         # Legacy un-rebased PR compat: blank hardware_filter must NOT pass --hardware.
         with tempfile.TemporaryDirectory() as raw_root:
