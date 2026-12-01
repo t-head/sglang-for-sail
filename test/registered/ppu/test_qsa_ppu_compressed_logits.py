@@ -81,7 +81,10 @@ def test_native_helper_rejects_invalid_capacity(monkeypatch, capacity):
         )
 
 
-def test_selector_preserves_request_local_indices_and_accounts_for_stride(monkeypatch):
+@pytest.mark.parametrize("defer_expansion", [False, True])
+def test_selector_preserves_request_local_indices_and_accounts_for_stride(
+    monkeypatch, defer_expansion
+):
     # Two packed requests, including nonzero K starts and an empty window.
     torch.manual_seed(19)
     q = torch.randn(6, 4, 128, dtype=torch.bfloat16)
@@ -116,10 +119,24 @@ def test_selector_preserves_request_local_indices_and_accounts_for_stride(monkey
     monkeypatch.setattr(indexer_module, "_qsa_prefill_row_chunk_size", chunk_size)
     monkeypatch.setattr(indexer_module, "deep_gemm_fp8_avg_mqa_prefill", scorer)
     actual = indexer_module.QSAIndexer.select_prefill_tokens(
-        indexer, q, k, starts, ends, positions, lengths, max_seqlen_k=8
+        indexer,
+        q,
+        k,
+        starts,
+        ends,
+        positions,
+        None if defer_expansion else lengths,
+        max_seqlen_k=8,
+        defer_expansion=defer_expansion,
     )
     assert widths == [256]  # FP32 native stride, not total packed K=14.
     assert capacities == [8, 8, 8]
+    assert len(prepared_keys) == 1
+    if defer_expansion:
+        assert actual.shape == (6, 512)
+        actual = indexer_module.expand_qsa_block_indices(
+            actual, positions, lengths, 4, 2048
+        )
     torch.testing.assert_close(actual, expected)
 
 

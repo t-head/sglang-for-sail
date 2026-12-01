@@ -463,20 +463,27 @@ class QSAIndexer(MultiPlatformOp):
         row_starts: torch.Tensor,
         row_ends: torch.Tensor,
         query_positions: torch.Tensor,
-        sequence_lengths_for_rows: torch.Tensor,
+        sequence_lengths_for_rows: Optional[torch.Tensor],
         max_row_keys: Optional[int] = None,
         *,
         max_seqlen_k: int | None = None,
+        defer_expansion: bool = False,
     ) -> torch.Tensor:
         """Select request-local blocks from native or original scorer layouts.
 
         Keep request-relative TileLang scoring when native scoring is
         disabled. Its host-known max_row_keys also bounds native output; callers
         of the earlier adapter may still supply max_seqlen_k explicitly.
+        Deferred expansion returns ordered block IDs for the FA3 prefill consumer.
         """
         rows = q.shape[0]
+        output_width = (
+            self.block_topk
+            if defer_expansion
+            else self.token_topk + self.compress_ratio - 1
+        )
         output = torch.empty(
-            (rows, self.token_topk + self.compress_ratio - 1),
+            (rows, output_width),
             dtype=torch.int32,
             device=q.device,
         )
@@ -554,13 +561,17 @@ class QSAIndexer(MultiPlatformOp):
                 block_indices = qsa_fast_topk(
                     logits, topk_starts, topk_ends, topk=self.block_topk
                 )
-            selected = expand_qsa_block_indices(
-                block_indices,
-                query_positions[chunk_slice],
-                sequence_lengths_for_rows[chunk_slice],
-                compress_ratio=self.compress_ratio,
-                token_topk=self.token_topk,
-            )
+            if defer_expansion:
+                selected = block_indices
+            else:
+                assert sequence_lengths_for_rows is not None
+                selected = expand_qsa_block_indices(
+                    block_indices,
+                    query_positions[chunk_slice],
+                    sequence_lengths_for_rows[chunk_slice],
+                    compress_ratio=self.compress_ratio,
+                    token_topk=self.token_topk,
+                )
             output[chunk_slice].copy_(selected)
             del logits, block_indices, selected
         return output
@@ -875,8 +886,11 @@ class QSAIndexer(MultiPlatformOp):
             indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
         )
         query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
-        row_sequence_lengths = sequence_lengths.index_select(
-            0, query_sequence_ids.long()
+        defer_expansion = indexer_metadata.defer_prefill_block_expansion
+        row_sequence_lengths = (
+            None
+            if defer_expansion
+            else sequence_lengths.index_select(0, query_sequence_ids.long())
         )
         return self.select_prefill_tokens(
             q,
@@ -888,6 +902,7 @@ class QSAIndexer(MultiPlatformOp):
             max_row_keys=indexer_metadata.prefill_max_row_keys(
                 getattr(forward_batch, "seq_lens_cpu", None)
             ),
+            defer_expansion=defer_expansion,
         )
 
     def forward_cuda(
