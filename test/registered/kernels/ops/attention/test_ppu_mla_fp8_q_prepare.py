@@ -121,6 +121,7 @@ class TestPPUFP8QueryPrepare(CustomTestCase):
 
         backend = SimpleNamespace(
             _indexer_is_draft_worker=False,
+            forward_metadata=None,
             dsa_kv_cache_store_fp8=True,
             dsa_prefill_impl="flashmla_kv",
             dsa_decode_impl="flashmla_kv",
@@ -205,7 +206,7 @@ class TestPPUFP8QueryPrepare(CustomTestCase):
         rope = torch.randn((4096, 64), device="cuda", dtype=torch.bfloat16)
         rows[:, 528:656].view(torch.bfloat16).copy_(rope)
         indices = torch.randint(0, 4096, (1024, 2048), device="cuda", dtype=torch.int32)
-        backend = SimpleNamespace(_indexer_is_draft_worker=False)
+        backend = SimpleNamespace(_indexer_is_draft_worker=False, forward_metadata=None)
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         args = (api, backend, batch, q, packed, indices, 1.0 / (576**0.5), 512)
 

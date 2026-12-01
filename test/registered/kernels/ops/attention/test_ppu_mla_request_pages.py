@@ -21,7 +21,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -144,7 +144,7 @@ class TestFlashMLARequestPageKernels(CustomTestCase):
         indices = torch.empty((8192, 2048), dtype=torch.int32, device="cuda")
         seq_cpu = torch.tensor([8256], dtype=torch.int64)
         seq_lens = seq_cpu.cuda()
-        table = torch.empty((1, 8256), dtype=torch.int32, device="cuda")
+        table = torch.zeros((1, 8256), dtype=torch.int32, device="cuda")
         length_i32 = seq_lens.to(torch.int32)
         cu_lens = torch.tensor([0, 8192], dtype=torch.int32, device="cuda")
         metadata = DSAMetadata(
@@ -204,9 +204,9 @@ class TestFlashMLARequestPageKernels(CustomTestCase):
         full_graph = CudaGraphConfig(prefill=PhaseConfig(backend=Backend.FULL))
         flag = envs.SGLANG_SAIL_ENABLE_FLASHMLA_PREFILL_REQUEST_PAGES
         with (
+            get_context().override_server_args(tp_size=2, cuda_graph_config=disabled),
+            get_parallel().override(attn_tp_rank=0),
             flag.override(True),
-            get_parallel().override(attn_cp_size=1, attn_tp_size=2, attn_tp_rank=0),
-            get_exec().graph.override(cuda_graph_config=disabled),
             patch.object(ppu_mla_q_fp8, "prepare_q"),
             patch.object(ppu_mla_fp8, "convert_pool") as full,
             patch.object(ppu_mla_request_pages, "convert_request_pages") as pages,
@@ -234,7 +234,9 @@ class TestFlashMLARequestPageKernels(CustomTestCase):
             full.assert_not_called()
             self.assertIs(run(), full.return_value)
             for guard in (
-                get_parallel().override(attn_tp_size=1),
+                get_context().override_server_args(
+                    tp_size=1, cuda_graph_config=disabled
+                ),
                 get_exec().graph.override(cuda_graph_config=full_graph),
                 patch.object(batch, "extend_prefix_lens_cpu", [0]),
                 patch.object(batch, "req_pool_indices", batch.req_pool_indices.int()),
