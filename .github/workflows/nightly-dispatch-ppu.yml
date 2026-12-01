@@ -3,6 +3,7 @@ name: Nightly Dispatch (PPU)
 on:
   schedule:
     - cron: '0 16 * * *'
+    - cron: '5 16 * * *'
   workflow_dispatch:
     inputs:
       target_ref:
@@ -25,15 +26,26 @@ on:
         description: 'Skip wheel build and run directly inside the prebuilt runtime image'
         type: boolean
         default: false
+      hardware_filter:
+        description: 'Target hardware pool (zhenwu_m890 or zhenwu_810e; default: zhenwu_m890)'
+        type: string
+        default: 'zhenwu_m890'
 
 permissions:
   actions: read
   contents: read
   pull-requests: read
 
-# One dispatcher run owns the queue until both versions have finished.
+# Isolate Nightly dispatch queues per hardware pool across cron and manual/bot runs.
 concurrency:
-  group: sglang-ppu-nightly-dispatch
+  group: >-
+    ${{ (github.event_name == 'schedule' &&
+         (github.event.schedule == '5 16 * * *' && 'sglang-ppu-nightly-dispatch-810e' ||
+          'sglang-ppu-nightly-dispatch-m890')) ||
+        (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-dispatch-810e') ||
+        ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') &&
+         'sglang-ppu-nightly-dispatch-m890') ||
+        format('sglang-ppu-nightly-dispatch-invalid-{0}', github.run_id) }}
   queue: max
 
 jobs:
@@ -45,6 +57,7 @@ jobs:
     outputs:
       v0523: ${{ steps.refs.outputs.v0523 }}
       v100: ${{ steps.refs.outputs.v100 }}
+      hardware: ${{ steps.refs.outputs.hardware }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,9 +68,16 @@ jobs:
         env:
           TARGET: ${{ inputs.target_ref }}
           ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
+          HARDWARE_FILTER: ${{ inputs.hardware_filter }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
         with:
           script: |
-            const {selectRefs} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const {resolveHardwarePool, selectRefs} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const hardware = resolveHardwarePool({
+              event: context.eventName,
+              scheduleCron: process.env.SCHEDULE_CRON,
+              hardwareFilter: process.env.HARDWARE_FILTER,
+            });
             const getHead = async branch => {
               try {
                 const {data} = await github.rest.repos.getBranch({...context.repo, branch});
@@ -73,6 +93,7 @@ jobs:
             });
             core.setOutput("v0523", refs.v0523);
             core.setOutput("v100", refs.v100);
+            core.setOutput("hardware", hardware);
 
   release-v0523:
     needs: plan
@@ -81,6 +102,7 @@ jobs:
     with:
       target_ref: ${{ needs.plan.outputs.v0523 }}
       model_filter: ${{ inputs.model_filter || '' }}
+      hardware_filter: ${{ needs.plan.outputs.hardware }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
@@ -103,6 +125,7 @@ jobs:
     with:
       target_ref: ${{ needs.plan.outputs.v100 }}
       model_filter: ${{ inputs.model_filter || '' }}
+      hardware_filter: ${{ needs.plan.outputs.hardware }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}

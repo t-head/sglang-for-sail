@@ -4,6 +4,33 @@ const v0523 = "release/v0.5.23";
 const transition = "yuhe/v1.0.0";
 const v100 = "release/v1.0.0";
 const supported = [v0523, transition, v100];
+const schedulePoolByCron = Object.freeze({
+  "0 16 * * *": "zhenwu_m890",
+  "5 16 * * *": "zhenwu_810e",
+});
+const concreteHardwarePools = new Set(["zhenwu_m890", "zhenwu_810e"]);
+
+function validateHardwareFilter(hardwareFilter) {
+  if (hardwareFilter === undefined || hardwareFilter === "") return "zhenwu_m890";
+  if (typeof hardwareFilter !== "string" || !concreteHardwarePools.has(hardwareFilter)) {
+    throw new Error("hardware_filter must be zhenwu_m890 or zhenwu_810e (blank defaults to zhenwu_m890)");
+  }
+  return hardwareFilter;
+}
+
+function resolveHardwarePool({event, scheduleCron = "", hardwareFilter}) {
+  if (event === "schedule") {
+    if (!scheduleCron) return "zhenwu_m890";
+    if (Object.hasOwn(schedulePoolByCron, scheduleCron)) {
+      return schedulePoolByCron[scheduleCron];
+    }
+    throw new Error("Unsupported Nightly schedule cron");
+  }
+  if (event === "workflow_dispatch") {
+    return validateHardwareFilter(hardwareFilter);
+  }
+  throw new Error("Unsupported Nightly dispatch event");
+}
 
 async function headOrNull(getHead, branch) {
   try {
@@ -40,4 +67,4 @@ async function selectRefs({event, activeRefs, target, getHead}) {
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");
 }
 
-module.exports = {selectRefs};
+module.exports = {resolveHardwarePool, schedulePoolByCron, selectRefs, validateHardwareFilter};

@@ -4,16 +4,18 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {resolve} = require("node:path");
 const test = require("node:test");
-const {selectRefs} = require("./nightly_dispatch.cjs");
+const {resolveHardwarePool, schedulePoolByCron, selectRefs, validateHardwareFilter} = require("./nightly_dispatch.cjs");
+const ppuApproved = require("./ppu_approval.cjs");
 
-function extractPlannerScript() {
+function extractPlannerScript(stepId = "refs") {
   const workflow = readFileSync(
     resolve(__dirname, "../../../.github/workflows/nightly-dispatch-ppu.yml"),
     "utf8",
   );
   const lines = workflow.split("\n");
-  const step = lines.findIndex(line => /^\s*id:\s*refs\s*$/.test(line));
-  assert.notEqual(step, -1, "Missing refs step in nightly-dispatch-ppu.yml");
+  const stepRe = new RegExp(`^\\s*id:\\s*${stepId}\\s*$`);
+  const step = lines.findIndex(line => stepRe.test(line));
+  assert.notEqual(step, -1, `Missing ${stepId} step in nightly-dispatch-ppu.yml`);
   for (let i = step + 1; i < lines.length; i++) {
     const header = /^( *)script: \|\s*$/.exec(lines[i]);
     if (!header) continue;
@@ -102,15 +104,23 @@ test("workflow planner script treats 404 branch lookup as absent and rethrows ot
 
   const prevTarget = process.env.TARGET;
   const prevActive = process.env.ACTIVE_REFS;
+  const prevHw = process.env.HARDWARE_FILTER;
+  const prevModel = process.env.MODEL_FILTER;
   t.after(() => {
     if (prevTarget === undefined) delete process.env.TARGET;
     else process.env.TARGET = prevTarget;
     if (prevActive === undefined) delete process.env.ACTIVE_REFS;
     else process.env.ACTIVE_REFS = prevActive;
+    if (prevHw === undefined) delete process.env.HARDWARE_FILTER;
+    else process.env.HARDWARE_FILTER = prevHw;
+    if (prevModel === undefined) delete process.env.MODEL_FILTER;
+    else process.env.MODEL_FILTER = prevModel;
   });
 
   const v1Sha = "e".repeat(40);
   process.env.TARGET = v1Sha;
+  process.env.HARDWARE_FILTER = "zhenwu_m890";
+  delete process.env.MODEL_FILTER;
   delete process.env.ACTIVE_REFS;
 
   const outputs = {};
@@ -130,7 +140,7 @@ test("workflow planner script treats 404 branch lookup as absent and rethrows ot
     },
   };
   await runPlanner(github404, context, core, localRequire);
-  assert.deepEqual(outputs, {v0523: "", v100: v1Sha});
+  assert.deepEqual(outputs, {v0523: "", v100: v1Sha, hardware: "zhenwu_m890"});
 
   const github503 = {
     rest: {
@@ -304,4 +314,146 @@ test("extractJobSecrets detects missing binding moved to another job or plan.env
     "      PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}\n      PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}\n",
   );
   assert.throws(() => extractJobSecrets(duplicatedInJob, "release-v0523"), /Duplicate secret/);
+});
+
+test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enforce native dual-pool isolation", async t => {
+  assert.equal(validateHardwareFilter(undefined), "zhenwu_m890");
+  assert.equal(validateHardwareFilter(""), "zhenwu_m890");
+  assert.equal(validateHardwareFilter("zhenwu_m890"), "zhenwu_m890");
+  assert.equal(validateHardwareFilter("zhenwu_810e"), "zhenwu_810e");
+  for (const bad of ["all", "810e", "m890", "ZHENWU_810E", " zhenwu_810e ", 123]) {
+    assert.throws(() => validateHardwareFilter(bad), /hardware_filter/);
+  }
+
+  assert.deepEqual(schedulePoolByCron, {
+    "0 16 * * *": "zhenwu_m890",
+    "5 16 * * *": "zhenwu_810e",
+  });
+  assert.equal(resolveHardwarePool({event: "schedule", scheduleCron: "0 16 * * *"}), "zhenwu_m890");
+  assert.equal(resolveHardwarePool({event: "schedule", scheduleCron: "5 16 * * *"}), "zhenwu_810e");
+  assert.equal(resolveHardwarePool({event: "schedule"}), "zhenwu_m890");
+  assert.throws(() => resolveHardwarePool({event: "schedule", scheduleCron: "10 16 * * *"}), /schedule cron/);
+  assert.equal(resolveHardwarePool({event: "workflow_dispatch", hardwareFilter: ""}), "zhenwu_m890");
+  assert.equal(resolveHardwarePool({event: "workflow_dispatch", hardwareFilter: "zhenwu_810e"}), "zhenwu_810e");
+  assert.throws(() => resolveHardwarePool({event: "workflow_dispatch", hardwareFilter: "all"}), /hardware_filter/);
+
+  const workflow = readFileSync(
+    resolve(__dirname, "../../../.github/workflows/nightly-dispatch-ppu.yml"),
+    "utf8",
+  );
+  assert.match(workflow, /^\s+hardware_filter:\s*$/m);
+  assert.match(workflow, /^\s+- cron:\s*'0 16 \* \* \*'\s*$/m);
+  assert.match(workflow, /^\s+- cron:\s*'5 16 \* \* \*'\s*$/m);
+  assert.match(workflow, /sglang-ppu-nightly-dispatch-m890/);
+  assert.match(workflow, /sglang-ppu-nightly-dispatch-810e/);
+  assert.match(workflow, /sglang-ppu-nightly-dispatch-invalid-/);
+  assert.doesNotMatch(workflow, /'sglang-ppu-nightly-dispatch'/);
+  assert.doesNotMatch(workflow, /actions:\s*write/);
+  assert.doesNotMatch(workflow, /createWorkflowDispatch/);
+  const hwForwards = workflow.match(/^\s+hardware_filter:\s+\$\{\{\s*needs\.plan\.outputs\.hardware\s*\}\}\s*$/gm) || [];
+  assert.equal(hwForwards.length, 2, "both release-v0523 and release-v100 must forward needs.plan.outputs.hardware");
+
+  const runPlanner = new (Object.getPrototypeOf(async function () {}).constructor)(
+    "github", "context", "core", "require", extractPlannerScript("refs"),
+  );
+  const repoRoot = resolve(__dirname, "../../..");
+  const localRequire = id => require(resolve(repoRoot, id));
+
+  const envKeys = ["TARGET", "ACTIVE_REFS", "HARDWARE_FILTER", "SCHEDULE_CRON", "GITHUB_REF_PROTECTED", "GITHUB_TRIGGERING_ACTOR"];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  t.after(() => {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  });
+  const resetEnv = (overrides = {}) => {
+    for (const k of envKeys) delete process.env[k];
+    Object.assign(process.env, overrides);
+  };
+
+  const outputs = {};
+  const core = {setOutput: (k, v) => { outputs[k] = v; }};
+  const shaV0523 = "a".repeat(40);
+  const shaV100 = "b".repeat(40);
+  const shaDispatch = "c".repeat(40);
+  const githubStub = {
+    request: async () => ({
+      data: [{ref: "refs/heads/sail_ci_cd", after: shaDispatch, actor: {login: "maintainer"}}],
+    }),
+    rest: {
+      repos: {
+        get: async () => ({data: {default_branch: "sail_ci_cd"}}),
+        getBranch: async ({branch}) => ({
+          data: {
+            name: branch,
+            protected: true,
+            commit: {sha: branch === "release/v0.5.23" ? shaV0523 : shaV100},
+          },
+        }),
+        getCollaboratorPermissionLevel: async ({username}) => ({
+          data: {permission: username === "maintainer" ? "write" : "read"},
+        }),
+      },
+    },
+  };
+
+  const dispatchCtx = {
+    eventName: "workflow_dispatch",
+    repo: {owner: "t-head", repo: "sglang-for-sail"},
+  };
+  for (const badHw of ["bad_hw", "all"]) {
+    resetEnv({TARGET: "release/v0.5.23", HARDWARE_FILTER: badHw});
+    await assert.rejects(() => runPlanner(githubStub, dispatchCtx, core, localRequire), /hardware_filter/);
+  }
+
+  for (const [hw, expectedPool] of [["", "zhenwu_m890"], ["zhenwu_m890", "zhenwu_m890"], ["zhenwu_810e", "zhenwu_810e"]]) {
+    resetEnv({TARGET: "release/v0.5.23", HARDWARE_FILTER: hw});
+    await runPlanner(githubStub, dispatchCtx, core, localRequire);
+    assert.deepEqual(
+      {v0523: outputs.v0523, v100: outputs.v100, hardware: outputs.hardware},
+      {v0523: "release/v0.5.23", v100: "", hardware: expectedPool},
+    );
+  }
+
+  for (const [cron, expectedPool] of [["0 16 * * *", "zhenwu_m890"], ["5 16 * * *", "zhenwu_810e"]]) {
+    resetEnv({SCHEDULE_CRON: cron});
+    await runPlanner(githubStub, {...dispatchCtx, eventName: "schedule"}, core, localRequire);
+    assert.deepEqual(
+      {v0523: outputs.v0523, v100: outputs.v100, hardware: outputs.hardware},
+      {v0523: "release/v0.5.23", v100: "yuhe/v1.0.0", hardware: expectedPool},
+    );
+  }
+
+  // Native actors (schedule, allowlisted t-head-pr-security-bot[bot], and write maintainer) pass ppu_approval.resolve().
+  for (const branch of ["release/v0.5.23", "yuhe/v1.0.0"]) {
+    resetEnv({GITHUB_REF_PROTECTED: "true"});
+    const cronRes = await ppuApproved.resolve({
+      github: githubStub,
+      context: {eventName: "schedule", ref: "refs/heads/sail_ci_cd", sha: shaDispatch, repo: dispatchCtx.repo},
+      label: "run-ci-ppu-nightly",
+      ref: branch,
+    });
+    assert.equal(cronRes.approved, true);
+
+    resetEnv({GITHUB_TRIGGERING_ACTOR: "t-head-pr-security-bot[bot]"});
+    const botRes = await ppuApproved.resolve({
+      github: githubStub,
+      context: {eventName: "workflow_dispatch", actor: "t-head-pr-security-bot[bot]", ref: "refs/heads/sail_ci_cd", sha: shaDispatch, repo: dispatchCtx.repo},
+      label: "run-ci-ppu-nightly",
+      ref: branch,
+      allowedDispatchBots: "t-head-pr-security-bot[bot]",
+    });
+    assert.equal(botRes.approved, true);
+
+    resetEnv({GITHUB_TRIGGERING_ACTOR: "maintainer"});
+    const humanRes = await ppuApproved.resolve({
+      github: githubStub,
+      context: {eventName: "workflow_dispatch", actor: "maintainer", ref: "refs/heads/sail_ci_cd", sha: shaDispatch, repo: dispatchCtx.repo},
+      label: "run-ci-ppu-nightly",
+      ref: branch,
+      allowedDispatchBots: "t-head-pr-security-bot[bot]",
+    });
+    assert.equal(humanRes.approved, true);
+  }
 });
