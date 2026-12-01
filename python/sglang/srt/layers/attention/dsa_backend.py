@@ -843,15 +843,10 @@ class DeepseekSparseAttnBackend(
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self._indexer_is_draft_worker = model_runner.is_draft_worker
         self._ppu_native_flashmla = None
-        if (
-            _is_sail
-            and not self._indexer_is_draft_worker
-            and envs.SGLANG_PPU_FLASHMLA_NATIVE_PREFILL.get()
-        ):
+        if _is_sail and not self._indexer_is_draft_worker:
             from sglang.srt.hardware_backend.ppu.attention import native_flash_mla
 
-            if native_flash_mla.supports_backend(self):
-                self._ppu_native_flashmla = native_flash_mla.get_api()
+            self._ppu_native_flashmla = native_flash_mla.get_prefill_api(self)
 
         # Unsupported flashmla_sparse_q8 configs must fail at launch, not mid-forward.
         _validate_flashmla_sparse_q8_backend(
