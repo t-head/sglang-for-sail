@@ -392,6 +392,7 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.check-changes.outputs.source-sha }}
           persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
       - name: Download the matching PPU wheel artifact
         uses: actions/download-artifact@v4
         with:
