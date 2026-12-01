@@ -1,4 +1,4 @@
-"""CPU checks for QSA's zigzag-only context parallel entrypoints."""
+"""CPU checks for QSA context parallel entrypoints."""
 
 import sys
 from contextlib import contextmanager
@@ -9,22 +9,54 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend
+from sglang.srt.layers.attention.qsa import qsa_indexer
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp import zigzag
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mem_cache_utils import routed
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
-def _cpu_sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale):
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        None,
+        SimpleNamespace(
+            name="unsupported", kind=cp_base.ContextParallelStrategyKind.NONE
+        ),
+    ],
+)
+@pytest.mark.parametrize("entrypoint", ["indexer", "attention"])
+def test_qsa_cp_rejects_unsupported_strategy_before_metadata_or_collectives(
+    monkeypatch, strategy, entrypoint
+):
+    module = qsa_indexer if entrypoint == "indexer" else qwen_sparse_attn_backend
+    monkeypatch.setattr(module, "get_cp_strategy", lambda: strategy)
+    gather = Mock(side_effect=AssertionError("unsupported CP must not communicate"))
+    monkeypatch.setattr(module, "cp_materialize_global_token_order", gather)
+    # None metadata and tensors ensure rejection precedes CP-specific access.
+    with pytest.raises(NotImplementedError, match="Unsupported QSA prefill CP"):
+        if entrypoint == "indexer":
+            qsa_indexer.QSAIndexer.forward_cuda_cp(None, None, None, None, None, None)
+        else:
+            QwenSparseAttnBackend._forward_extend_cp(
+                None, None, None, None, None, None, None, False
+            )
+    gather.assert_not_called()
+
+
+def _cpu_sparse_chunk_attention(
+    q, k, v, indices, cu_q, cu_k, kv_lens, scale, q_stride=1
+):
     """CPU oracle for the chunk kernel's packed K/V and causal conventions."""
     output = torch.empty_like(q)
     for entry in range(kv_lens.numel()):
         start, end = int(cu_q[entry]), int(cu_q[entry + 1])
         for row in range(start, end):
-            visible = int(kv_lens[entry]) - (end - start) + row - start + 1
+            visible = int(kv_lens[entry]) - (end - 1 - row) * q_stride
             selected = indices[row]
             selected = selected[selected >= 0].long()
             assert (selected < visible).all()
@@ -173,7 +205,9 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
         qwen_sparse_attn_backend, "cp_materialize_global_token_order", gather_new_kv
     )
 
-    def sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q):
+    def sparse_chunk_attention(
+        q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q, q_stride=1
+    ):
         # The last local query in each block identifies its absolute causal end.
         expected_ends = local_positions[cu_q[1:].long() - 1] + 1
         torch.testing.assert_close(kv_lens.long(), expected_ends)
@@ -181,7 +215,9 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
         # The host max_q sizes the kernel grid; a short one would skip query rows.
         assert max_q == int((cu_q[1:] - cu_q[:-1]).max())
         events.append("attention")
-        return _cpu_sparse_chunk_attention(q, k, v, indices, cu_q, cu_k, kv_lens, scale)
+        return _cpu_sparse_chunk_attention(
+            q, k, v, indices, cu_q, cu_k, kv_lens, scale, q_stride=q_stride
+        )
 
     monkeypatch.setattr(
         qwen_sparse_attn_backend,
@@ -259,6 +295,97 @@ def test_qsa_cp_cached_prefix_matches_full_context_attention(
         pool.set_kv_buffer.assert_not_called()
     torch.testing.assert_close(k_cache.float(), initial_k.float(), equal_nan=True)
     torch.testing.assert_close(v_cache.float(), initial_v.float(), equal_nan=True)
+
+
+@pytest.mark.parametrize("fa3_enabled", [False, True])
+@pytest.mark.parametrize(
+    "prefix_lens,extend_lens",
+    [
+        ([16, 32], [1, 2]),
+        ([16, 32], [5, 6]),
+        ([0, 0], [5, 6]),
+    ],
+)
+def test_fp8_prefill_without_active_cp_uses_triton(
+    monkeypatch, fa3_enabled, prefix_lens, extend_lens
+):
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", str(int(fa3_enabled)))
+    monkeypatch.setattr(qwen_sparse_attn_backend, "is_sail", lambda: True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    resolve_fa3 = Mock(return_value=Mock())
+    monkeypatch.setattr(
+        qwen_sparse_attn_backend, "_resolve_ppu_fa3_qsa_with_kvcache", resolve_fa3
+    )
+    rows = sum(extend_lens)
+    q = torch.zeros((rows, 4, 256), dtype=torch.bfloat16)
+    k = torch.empty((rows, 1, 256), dtype=q.dtype)
+    v = torch.empty_like(k)
+    k_cache = torch.empty((128, 1, 256), dtype=torch.float8_e4m3fn)
+    v_cache = torch.empty_like(k_cache)
+    paged = Mock(return_value=q)
+    packed = Mock(return_value=q)
+    pack_kv = Mock(side_effect=AssertionError("cached prefill must read the KV pool"))
+    monkeypatch.setattr(
+        qwen_sparse_attn_backend, "sparse_gqa_paged_prefill_triton", paged
+    )
+    monkeypatch.setattr(
+        qwen_sparse_attn_backend, "sparse_gqa_fwd_interface_triton", packed
+    )
+    monkeypatch.setattr(qwen_sparse_attn_backend, "pack_qsa_prefill_kv", pack_kv)
+    pool = SimpleNamespace(
+        get_kv_buffer=lambda _: (k_cache, v_cache),
+        get_key_buffer=lambda _: k_cache,
+        get_value_buffer=lambda _: v_cache,
+        set_kv_buffer=Mock(),
+    )
+
+    class _PrefillBackend(SimpleNamespace):
+        _forward_extend = QwenSparseAttnBackend._forward_extend
+        _fa3_qsa_supported = QwenSparseAttnBackend._fa3_qsa_supported
+        _finish_output = staticmethod(QwenSparseAttnBackend._finish_output)
+        _pad_extend_output = staticmethod(QwenSparseAttnBackend._pad_extend_output)
+        _is_speculative_paged_mode = staticmethod(
+            QwenSparseAttnBackend._is_speculative_paged_mode
+        )
+
+    backend = _PrefillBackend(qsa_profile=None, _fp4_kv=lambda _: None)
+    backend.token_to_kv_pool = routed(pool)
+    backend.kv_layers = pool.layer_router
+    backend._kv_shard_pool = None
+    backend._try_fused_kv_attention = Mock(return_value=None)
+    backend._resolve_metadata = Mock(
+        return_value=SimpleNamespace(
+            token_slot_table=torch.arange(128, dtype=torch.int32).reshape(2, 64),
+            is_cuda_graph=False,
+        )
+    )
+    batch = SimpleNamespace(
+        attn_cp_metadata=None,
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens_cpu=extend_lens,
+        seq_lens_cpu=[p + n for p, n in zip(prefix_lens, extend_lens)],
+        extend_seq_lens=torch.tensor(extend_lens),
+        out_cache_loc=torch.arange(rows),
+    )
+    layer = SimpleNamespace(layer_id=0, tp_q_head_num=4, head_dim=256, scaling=0.0625)
+    topk = torch.zeros((rows, 1), dtype=torch.int32)
+
+    backend.forward_metadata = backend._resolve_metadata(batch)
+    result = QwenSparseAttnBackend.forward_extend(
+        backend, q, k, v, layer, batch, topk_indices=topk
+    )
+
+    torch.testing.assert_close(result, q.flatten(1))
+    resolve_fa3.assert_not_called()
+    pack_kv.assert_not_called()
+    if any(prefix_lens):
+        packed.assert_not_called()
+        paged.assert_called_once()
+        assert paged.call_args.args[1] is k_cache
+        assert paged.call_args.args[2] is v_cache
+    else:
+        paged.assert_not_called()
+        packed.assert_called_once()
 
 
 if __name__ == "__main__":
