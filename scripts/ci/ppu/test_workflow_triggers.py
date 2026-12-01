@@ -88,6 +88,17 @@ class TestWorkflowTriggers(unittest.TestCase):
                 )
                 self.assertNotIn("github.base_ref", job_if)
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
+        finish_steps = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"]
+        result_step = next(
+            step
+            for step in finish_steps
+            if step.get("name")
+            == "Require Fast Sanity results for the approved PR head"
+        )
+        self.assertEqual(
+            result_step["env"]["PPU_RUN_ATTEMPT"], "${{ github.run_attempt }}"
+        )
+        self.assertGreaterEqual(int(result_step["with"]["retries"]), 1)
         expected_secrets = {
             key: f"${{{{ secrets.{key} }}}}"
             for key in (

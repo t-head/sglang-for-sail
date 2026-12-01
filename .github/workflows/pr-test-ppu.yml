@@ -176,7 +176,14 @@ jobs:
         uses: actions/github-script@v8
         env:
           PPU_NEEDS: ${{ toJSON(needs) }}
+          PPU_RUN_ATTEMPT: ${{ github.run_attempt }}
         with:
+          retries: 3
           script: |
             const finish = require('./scripts/ci/ppu/ppu_pr_result.cjs');
-            await finish({github, context, needs: JSON.parse(process.env.PPU_NEEDS)});
+            await finish({
+              github,
+              context,
+              needs: JSON.parse(process.env.PPU_NEEDS),
+              runAttempt: Number(process.env.PPU_RUN_ATTEMPT),
+            });
