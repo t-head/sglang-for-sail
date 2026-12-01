@@ -75,6 +75,7 @@ from sglang.srt.utils import (
     is_mlu,
     is_musa,
     is_npu,
+    is_sail,
     is_shm_available,
     is_xpu,
 )
@@ -87,6 +88,16 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
+_is_sail = is_sail()
+
+
+def _get_sail_ipc_manager():
+    from sglang.srt.hardware_backend.sail.sail_ipc_collectives import (
+        get_sail_ipc_collective_manager,
+    )
+
+    return get_sail_ipc_collective_manager()
+
 
 TensorMetadata = namedtuple(
     "TensorMetadata", ["device", "dtype", "size"], module=__name__
@@ -1059,7 +1070,11 @@ class GroupCoordinator:
                 # pymscclpp reduces in place and returns its input; feed it a
                 # clone to honor the op's no-mutation contract.
                 input_ = input_.clone()
-            elif outplace_all_reduce_method is None:
+            elif outplace_all_reduce_method in (None, "pynccl"):
+                if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
+                    out = _get_sail_ipc_manager().try_all_reduce(self, input_)
+                    if out is not None:
+                        return out
                 # Force pynccl over the in-place fallback: it is graph-capture
                 # safe and NCCL is natively out-of-place, avoiding the clone
                 # the in-place fallback needs.
@@ -1095,6 +1110,9 @@ class GroupCoordinator:
         return out
 
     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
+        if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
+            if _get_sail_ipc_manager().try_all_reduce(self, input_, out=input_) is not None:
+                return
         pynccl_comm = self.get_available_pynccl_comm()
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
@@ -1150,6 +1168,9 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
+            if _get_sail_ipc_manager().try_reduce_scatter(self, output, input):
+                return output
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1321,6 +1342,9 @@ class GroupCoordinator:
             return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
+        if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
+            if _get_sail_ipc_manager().try_all_gather(self, output, input):
+                return
         # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
         # Aiter's should_custom_ag still owns shape/layout validation:
         # 16B alignment, weak-contiguous, supported topology, and per-rank
@@ -2123,8 +2147,10 @@ class GroupCoordinator:
         return tensor
 
     def destroy(self):
-        # Must precede destroy_process_group(): FlashInfer's workspace
-        # teardown collectives on the group it was built with.
+        # Must precede destroy_process_group(): workspace teardown collectives
+        # on the group it was built with.
+        if _is_sail:
+            _get_sail_ipc_manager().close_group(self)
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
