@@ -3,7 +3,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["CONTEXT", "CACHE_ROWS"])
+@triton.jit(do_not_specialize=["CONTEXT", "TABLE_STRIDE", "CACHE_ROWS"])
 def _prepare_qsa(
     Q,
     Indices,
@@ -17,14 +17,16 @@ def _prepare_qsa(
     QWIDTH: tl.constexpr,
     WIDTH: tl.constexpr,
     CONTEXT,
+    TABLE_STRIDE,
     CACHE_ROWS,
     MAPPED: tl.constexpr,
-    FP8: tl.constexpr,
+    LIVE_TABLE: tl.constexpr,
+    CAST_Q: tl.constexpr,
     QBLOCK: tl.constexpr,
     IBLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    if FP8:
+    if CAST_Q:
         d = tl.arange(0, QBLOCK)
         q = tl.load(Q + row * QWIDTH + d, d < QWIDTH, other=0)
         tl.store(
@@ -37,14 +39,75 @@ def _prepare_qsa(
     valid = (col < WIDTH) & (idx >= 0)
     if MAPPED:
         batch = tl.load(RowBatch + row)
-        req = tl.load(ReqIds + batch).to(tl.int64)
+        if LIVE_TABLE:
+            table_row = tl.load(ReqIds + batch).to(tl.int64)
+        else:
+            table_row = batch.to(tl.int64)
         length = tl.load(SeqLens + batch)
         valid &= (idx < length) & (idx < CONTEXT)
-        idx = tl.load(Table + req * CONTEXT + tl.maximum(idx, 0), valid, other=-1)
+        idx = tl.load(
+            Table + table_row * TABLE_STRIDE + tl.maximum(idx, 0), valid, other=-1
+        )
     valid &= (idx >= 0) & (idx < CACHE_ROWS)
     dest = tl.maximum(tl.cumsum(valid.to(tl.int32)) - 1, 0)
     tl.store(Slots + row * WIDTH + dest, idx, valid)
     tl.store(Counts + row, tl.sum(valid.to(tl.int32)))
+
+
+@triton.jit
+def _quantize_fa3_fp8_query(
+    q,
+    out,
+    descale,
+    kv_descale,
+    row_stride: tl.constexpr,
+    head_stride: tl.constexpr,
+    dim_stride: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    GROUP: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    lane = tl.arange(0, BLOCK)
+    head = kv_head * GROUP + lane // DIM
+    values = tl.load(
+        q + row * row_stride + head * head_stride + (lane % DIM) * dim_stride,
+        lane < GROUP * DIM,
+        other=0,
+    ).to(tl.float32)
+    scale = tl.maximum(tl.max(tl.abs(values), 0) / 448.0, 1e-12)
+    quantized = tl.minimum(tl.maximum(values / scale, -448.0), 448.0)
+    tl.store(
+        out + (row * KV_HEADS + kv_head) * GROUP * DIM + lane,
+        quantized,
+        lane < GROUP * DIM,
+    )
+    scale_offset = row * KV_HEADS + kv_head
+    tl.store(descale + scale_offset, scale)
+    tl.store(kv_descale + scale_offset, 1.0)
+
+
+def quantize_fa3_query(q, kv_heads):
+    """Use a descale per query token and KV head, shared by its GQA group."""
+    rows, heads, dim = q.shape
+    group = heads // kv_heads
+    q8 = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
+    descale = torch.empty((rows, kv_heads), dtype=torch.float32, device=q.device)
+    kv_descale = torch.empty_like(descale)
+    _quantize_fa3_fp8_query[(rows, kv_heads)](
+        q,
+        q8,
+        descale,
+        kv_descale,
+        *q.stride(),
+        kv_heads,
+        group,
+        dim,
+        triton.next_power_of_2(group * dim),
+    )
+    return q8, descale, kv_descale
 
 
 def qsa_flashattn_supported(q, k_cache, v_cache, kv_head_base=-1):
@@ -82,19 +145,23 @@ def sparse_qsa_flashattn(
     req_indices=None,
     seq_lens=None,
     flash_attn_with_kvcache=None,
+    cu_seqlens_q=None,
+    dynamic_q_scale: bool = False,
 ):
     """Run sparse attention with a QSA-enabled SAIL FlashAttention build.
 
     Q is BF16 [rows, q_heads, 256]. K/V are contiguous [slots, kv_heads, 256]
     on the same device, with matching BF16 or E4M3FN dtype and slots divisible
     by 64. Q heads divide evenly into at most 32 query heads per KV head.
-    With FP8 K/V, Q is rounded to E4M3FN and Q/K/V use unit scales.
+    With FP8 K/V, Q is rounded to E4M3FN. Q uses unit scale by default or
+    a per-token, per-KV-head scale when dynamic_q_scale is enabled.
+    K/V use unit scales in both cases.
 
     The indexer supplies causal selections. Indices are physical slots unless
-    all four logical request-mapping tensors are supplied. The adapter compacts
-    valid slots at the front of each query row, preserving their order, and
-    passes the valid count for each one-token sequence to FlashAttention.
-    Mapping tensors stay live during CUDA graph replay.
+    req_to_token, row_to_batch and seq_lens are supplied. Without req_indices,
+    req_to_token is the eager slot table indexed by batch row. With req_indices,
+    batch rows map to request IDs in the live slot table for CUDA graph replay.
+    Valid slots are compacted in order for each one-token sequence.
     """
     if flash_attn_with_kvcache is None:
         from flash_attn_interface import flash_attn_with_kvcache
@@ -111,22 +178,33 @@ def sparse_qsa_flashattn(
         )
     mapping = (req_to_token, row_to_batch, req_indices, seq_lens)
     mapped = req_to_token is not None
-    if any(x is not None for x in mapping) != all(x is not None for x in mapping):
-        raise ValueError("Logical QSA addressing requires all four mapping tensors")
+    if (row_to_batch is not None) != mapped or (seq_lens is not None) != mapped:
+        raise ValueError(
+            "Logical QSA addressing requires a slot table, rows and lengths"
+        )
+    if req_indices is not None and not mapped:
+        raise ValueError("QSA request IDs require a slot table")
     if mapped and (
         req_to_token.ndim != 2
-        or not req_to_token.is_contiguous()
-        or any(x.ndim != 1 or not x.is_contiguous() for x in mapping[1:])
-        or any(x.device != q.device for x in mapping)
+        or req_to_token.stride(1) != 1
+        or any(
+            x is not None and (x.ndim != 1 or not x.is_contiguous())
+            for x in mapping[1:]
+        )
+        or any(x is not None and x.device != q.device for x in mapping)
         or row_to_batch.numel() < rows
     ):
-        raise ValueError("Invalid live QSA request mapping")
+        raise ValueError("Invalid QSA slot mapping")
     if rows == 0 or indices.shape[1] == 0:
         return torch.zeros_like(q)
-    q, indices = q.contiguous(), indices.contiguous()
+    indices = indices.contiguous()
     width = indices.shape[1]
     fp8 = k_cache.dtype == torch.float8_e4m3fn
-    query = torch.empty_like(q, dtype=torch.float8_e4m3fn) if fp8 else q
+    dynamic_q_scale = fp8 and dynamic_q_scale
+    cast_q = fp8 and not dynamic_q_scale
+    if not dynamic_q_scale:
+        q = q.contiguous()
+    query = torch.empty_like(q, dtype=torch.float8_e4m3fn) if cast_q else q
     slots = torch.empty_like(indices, dtype=torch.int32)
     counts = torch.empty(rows, device=q.device, dtype=torch.int32)
     _prepare_qsa[(rows,)](
@@ -139,26 +217,31 @@ def sparse_qsa_flashattn(
         heads * dim,
         width,
         req_to_token.shape[1] if mapped else 0,
+        req_to_token.stride(0) if mapped else 0,
         k_cache.shape[0],
         mapped,
-        fp8,
+        req_indices is not None,
+        cast_q,
         triton.next_power_of_2(heads * dim),
         triton.next_power_of_2(width),
         num_warps=4,
     )
-    cu = torch.arange(rows + 1, device=q.device, dtype=torch.int32)
-    scales = (
-        torch.ones((rows, kv_heads), device=q.device, dtype=torch.float32)
-        if fp8
-        else None
-    )
+    if cu_seqlens_q is None:
+        cu_seqlens_q = torch.arange(rows + 1, device=q.device, dtype=torch.int32)
+    q_descale = kv_descale = None
+    if dynamic_q_scale:
+        query, q_descale, kv_descale = quantize_fa3_query(q, kv_heads)
+    elif cast_q:
+        q_descale = kv_descale = torch.ones(
+            (rows, kv_heads), device=q.device, dtype=torch.float32
+        )
     return flash_attn_with_kvcache(
         query,
         k_cache.view(-1, 64, kv_heads, dim),
         v_cache.view(-1, 64, kv_heads, dim),
         cache_seqlens=counts,
         page_table=slots[:, None, :],
-        cu_seqlens_q=cu,
+        cu_seqlens_q=cu_seqlens_q,
         max_seqlen_q=1,
         max_seqlen_k=width,
         softmax_scale=softmax_scale if softmax_scale is not None else dim**-0.5,
@@ -166,7 +249,7 @@ def sparse_qsa_flashattn(
         num_splits=0,
         pack_gqa=True,
         qsa_allow_aiu=False,
-        q_descale=scales,
-        k_descale=scales,
-        v_descale=scales,
+        q_descale=q_descale,
+        k_descale=kv_descale,
+        v_descale=kv_descale,
     )
