@@ -507,6 +507,71 @@ def test_qsa_prefill_expands_compressed_bridge_on_fa3_fallback(monkeypatch):
     assert torch.equal(actual, q.flatten(1))
 
 
+def test_qsa_gate_fp8_matches_bf16_gate_then_native_quant():
+    _require_890p()
+    from sglang.kernels.ops.elementwise.elementwise import (
+        fused_sigmoid_mul,
+        fused_sigmoid_mul_fp8,
+    )
+    from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    options = dict(device="cuda", dtype=torch.bfloat16, generator=generator)
+    attention = torch.randn(17, 1536, **options)
+    gate = torch.randn(17, 6, 512, **options)[..., 256:]
+    attention[0].zero_()
+    attention[0, 0] = -0.0
+    attention[1].mul_(1e-20)
+    gate[2].fill_(80)
+    gate[3].fill_(-80)
+    gated = fused_sigmoid_mul(attention, gate)
+    expected_fp8, expected_scale = scaled_fp8_quant(gated, use_per_token_if_dynamic=True)
+    actual_fp8, actual_scale = fused_sigmoid_mul_fp8(attention, gate)
+
+    assert torch.equal(actual_fp8.view(torch.uint8), expected_fp8.view(torch.uint8))
+    assert torch.equal(actual_scale.view(torch.int32), expected_scale.view(torch.int32))
+    assert actual_scale[0].item() == 0.0
+
+
+def test_qsa_gate_fp8_is_opt_in_for_channelwise_prefill(monkeypatch):
+    _require_890p()
+    from compressed_tensors.quantization import QuantizationStrategy
+
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsLinearMethod,
+    )
+    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW8A8Fp8,
+    )
+    from sglang.srt.models import qwen4_exp
+
+    projection = SimpleNamespace(
+        quant_method=CompressedTensorsLinearMethod(None),
+        scheme=CompressedTensorsW8A8Fp8(
+            SimpleNamespace(strategy=QuantizationStrategy.CHANNEL, block_structure=None),
+            is_static_input_scheme=False,
+        ),
+        input_scale=None,
+        input_is_parallel=True,
+        bias=None,
+        weight=torch.empty((1536, 2560), dtype=torch.float8_e4m3fn, device="cuda"),
+        weight_scale=torch.ones((2560, 1), device="cuda"),
+    )
+    layer = SimpleNamespace(is_qsa=True, o_proj=projection)
+    flags = SimpleNamespace(sp_active=False)
+    monkeypatch.setattr(qwen4_exp, "get_forward", lambda: flags)
+    batch = SimpleNamespace(forward_mode=qwen4_exp.ForwardMode.EXTEND)
+    x = torch.empty((17, 1536), dtype=torch.bfloat16, device="cuda")
+    can_fuse = qwen4_exp.Qwen4ExpAttentionDecoderLayer._can_fuse_qsa_gate_fp8
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.delenv("SGLANG_SAIL_QSA_FUSED_GATE_FP8", raising=False)
+    assert not can_fuse(layer, x, x, batch)
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FUSED_GATE_FP8", "1")
+    assert can_fuse(layer, x, x, batch)
+    flags.sp_active = True
+    assert not can_fuse(layer, x, x, batch)
+
+
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize(
     "fused_slots", [None, "0", "1"], ids=["unset", "baseline", "fused"]
