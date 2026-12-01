@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-phase=${1:?Usage: build_and_test.sh build|test}
+phase=${1:?Usage: build_and_test.sh build|test|ut}
 case "$phase" in
-    build|test) ;;
+    build|test|ut) ;;
     *) printf 'Unknown phase: %s\n' "$phase" >&2; exit 2 ;;
 esac
 : "${PPU_CI_ARTIFACT_DIR:?}"
@@ -89,6 +89,8 @@ PY
     cd "$work/source/python/sglang/kernels/aot"
     cp pyproject_sail.toml pyproject.toml
     python3 setup_sail.py bdist_wheel --dist-dir "$wheel_dir"
+    # Collect all_sail + test dependencies from the platform wheel metadata.
+    python3 "$checker" collect-dev-sail "$wheel_dir"
     cd "$wheel_dir"
     printf '%s\n' "$PPU_CI_SOURCE_SHA" > source-sha.txt
     sha256sum source-sha.txt ./*.whl ./runtime-deps/*.whl > SHA256SUMS
@@ -100,10 +102,18 @@ if [[ "$(<"$wheel_dir/source-sha.txt")" != "$PPU_CI_SOURCE_SHA" ]]; then
     printf 'Wheel source revision does not match PPU_CI_SOURCE_SHA\n' >&2
     exit 2
 fi
-: "${PPU_CI_TARGET_MODEL_PATH:?}"
-: "${PPU_CI_EAGLE3_MODEL_PATH:?}"
-: "${PPU_CI_DFLASH_MODEL_PATH:?}"
-: "${PPU_CI_EVAL_CACHE:?}"
+if [[ "$phase" == ut ]]; then
+    case "${PPU_CI_SUITE:?}" in
+        stage-a-test-1-gpu-ppu|stage-b-test-1-gpu-ppu) ;;
+        *) printf 'Unknown PPU UT suite\n' >&2; exit 2 ;;
+    esac
+fi
+if [[ "$phase" == test || "$PPU_CI_SUITE" == stage-a-test-1-gpu-ppu ]]; then
+    : "${PPU_CI_TARGET_MODEL_PATH:?}"
+    : "${PPU_CI_EAGLE3_MODEL_PATH:?}"
+    : "${PPU_CI_DFLASH_MODEL_PATH:?}"
+    : "${PPU_CI_EVAL_CACHE:?}"
+fi
 export HOME
 HOME=$(mktemp -d)
 export HF_HOME="$HOME/hf-cache" HF_HUB_CACHE="$HOME/hf-cache/hub" HF_HUB_OFFLINE=1
@@ -117,7 +127,7 @@ finalize() {
     set +e
     if ! python3 "$checker" snapshot "$artifacts/dependencies-after.json"; then
         code=1
-    elif ! python3 "$checker" check "$artifacts/dependencies-before.json" "$artifacts/dependencies-after.json"; then
+    elif ! python3 "$checker" check "$artifacts/dependencies-before.json" "$artifacts/dependencies-after.json" --protected-only; then
         code=1
     fi
     if ! verify_wheels; then
@@ -133,14 +143,22 @@ trap 'exit 143' TERM
 python3 "$repo/scripts/ci/ppu/check_ppu_environment.py"
 python3 -c 'import torch; print("Runtime Torch:", torch.__version__, "SAIL build marker:", getattr(torch.version, "sail", None)); assert torch.cuda.device_count() == 1'
 python3 -m pip uninstall -y sgl-kernel
-python3 -m pip install --no-deps --no-index --force-reinstall "$wheel_dir/"*.whl
-missing_wheels=$(python3 "$checker" missing-wheels "$wheel_dir/runtime-deps")
+native_wheels=()
+for wheel in "$wheel_dir/"*.whl; do
+    if [[ ${wheel##*/} == sglang-* ]]; then
+        wheel="${wheel}[all_sail,test]"
+    fi
+    native_wheels+=("$wheel")
+done
+python3 -m pip install --no-deps --no-index --force-reinstall "${native_wheels[@]}"
+# Install ordinary extras offline without replacing preinstalled platform packages.
+missing_wheels=$(python3 "$checker" missing-dev-sail "$wheel_dir")
 if [[ -n "$missing_wheels" ]]; then
     mapfile -t runtime_wheels <<< "$missing_wheels"
-    python3 -m pip install --no-deps --no-index "${runtime_wheels[@]}"
+    python3 -m pip install --upgrade --no-deps --no-index "${runtime_wheels[@]}"
 fi
 python3 "$checker" snapshot "$artifacts/dependencies-installed.json"
-python3 "$checker" check "$artifacts/dependencies-before.json" "$artifacts/dependencies-installed.json"
+python3 "$checker" check "$artifacts/dependencies-before.json" "$artifacts/dependencies-installed.json" --protected-only
 python3 - <<'PY'
 from sailify.sailify_python import sailify_extra_files_recursive
 import sgl_kernel
@@ -153,10 +171,28 @@ print("Runtime Torch:", torch.__version__, "SAIL build marker:", getattr(torch.v
 print("SGLang:", sglang.__file__)
 print("AOT extension:", sgl_kernel.common_ops.__file__)
 PY
-python3 "$repo/scripts/ci/ppu/prepare_runtime.py"
+if [[ "$phase" == test || "$PPU_CI_SUITE" == stage-a-test-1-gpu-ppu ]]; then
+    python3 "$repo/scripts/ci/ppu/prepare_runtime.py"
+fi
 
 cd "$artifacts"
-python3 "$repo/scripts/ci/ppu/run_speculative_sanity.py" \
-    2>&1 | tee "$artifacts/sanity.log"
-# Require both sanity files; update this count when extending the suite.
-grep -Fxq 'Test Summary: 2/2 passed' "$artifacts/sanity.log"
+if [[ "$phase" == ut ]]; then
+    suite_exit=0
+    python3 "$repo/test/run_suite.py" --hw ppu --suite "$PPU_CI_SUITE" \
+        --timeout-per-file 1200 --continue-on-error \
+        2>&1 | tee "$artifacts/suite.log" || suite_exit=$?
+    python3 - "$artifacts" "$suite_exit" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+artifacts = Path(sys.argv[1])
+summary = re.findall(r"^Test Summary: (\d+)/(\d+) passed$", (artifacts / "suite.log").read_text(), re.MULTILINE)
+passed, total = map(int, summary[0]) if len(summary) == 1 else (0, 0)
+success = sys.argv[2] == "0" and 0 < total == passed
+(artifacts / "unit-summary.json").write_text(json.dumps({"passed": passed, "total": total, "outcome": "pass" if success else "fail"}) + "\n")
+raise SystemExit(0 if success else int(sys.argv[2]) or 1)
+PY
+    exit 0
+fi

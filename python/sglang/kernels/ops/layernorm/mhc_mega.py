@@ -146,10 +146,14 @@ def mhc_mega_boundary(
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
     )
-    return updated, normalized, (
-        next_pre.squeeze(-1) if next_pre is not None else None,
-        next_post.squeeze(-1),
-        next_comb,
+    return (
+        updated,
+        normalized,
+        (
+            next_pre.squeeze(-1) if next_pre is not None else None,
+            next_post.squeeze(-1),
+            next_comb,
+        ),
     )
 
 

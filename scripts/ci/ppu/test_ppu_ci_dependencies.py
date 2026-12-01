@@ -5,7 +5,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
+
+import check_dependencies as dependencies
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ci/ppu/check_dependencies.py"
 ADDITIONS = {
@@ -27,13 +31,13 @@ WHEELS = {
 
 
 class TestPPUCIDependencies(unittest.TestCase):
-    def check_snapshots(self, before, after):
+    def check_snapshots(self, before, after, *options):
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / name for name in ("before.json", "after.json")]
             for path, snapshot in zip(paths, (before, after)):
                 path.write_text(json.dumps(snapshot))
             return subprocess.run(
-                [sys.executable, str(SCRIPT), "check", *map(str, paths)],
+                [sys.executable, str(SCRIPT), "check", *map(str, paths), *options],
                 capture_output=True,
                 text=True,
             )
@@ -98,6 +102,126 @@ class TestPPUCIDependencies(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Unexpected dependency changes", result.stderr)
                 self.assertIn(name, result.stderr)
+
+    def test_protected_only_allows_extras_but_preserves_platform_packages(self):
+        before = {
+            "torch": {"version": "2.13.0", "record": "sail"},
+            "sailify": {"version": "vendor-version", "record": "vendor"},
+            "transformers": {"version": "5.18.0", "record": "old"},
+        }
+        after = {
+            **before,
+            "transformers": {"version": "5.19.0", "record": "new"},
+            "tabulate": {"version": "0.9.0", "record": "test"},
+        }
+        self.assertEqual(
+            self.check_snapshots(before, after, "--protected-only").returncode, 0
+        )
+        for name in (
+            "acext",
+            "torch",
+            "sailify",
+            "triton-for-sail",
+            "nvidia-cublas-cu13",
+        ):
+            with self.subTest(name=name):
+                changed = {**after, name: {"version": "2.13.0", "record": "replaced"}}
+                result = self.check_snapshots(before, changed, "--protected-only")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+        self.assertNotEqual(
+            self.check_snapshots(before, {}, "--protected-only").returncode, 0
+        )
+
+    @staticmethod
+    def write_wheel(directory, name, version, requires=(), extras=()):
+        normalized = name.replace("-", "_")
+        path = directory / f"{normalized}-{version}-py3-none-any.whl"
+        content = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        content += "".join(f"Provides-Extra: {extra}\n" for extra in extras)
+        content += "".join(f"Requires-Dist: {value}\n" for value in requires)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"{normalized}-{version}.dist-info/METADATA", content)
+            archive.writestr("vendored/other.dist-info/METADATA", "Name: unrelated\n")
+        return path
+
+    def test_collects_all_sail_and_test_transitively_and_installs_offline(self):
+        from packaging.requirements import Requirement
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime-deps"
+            runtime.mkdir()
+            self.write_wheel(
+                root,
+                "sglang",
+                "0.5.23",
+                [
+                    'sglang[srt_sail]; extra == "all-sail"',
+                    'probe-runtime==2.0; extra == "srt-sail"',
+                    'torch-for-sail; extra == "srt-sail"',
+                    'deep_gemm>=1.1.0; extra == "srt-sail"',
+                    'acext>=1.1.0; extra == "srt-sail"',
+                    'tabulate>=0.9.0; extra == "test"',
+                    'not-selected; extra == "diffusion"',
+                    'windows-only; sys_platform == "win32"',
+                ],
+                ["all-sail", "srt-sail", "test"],
+            )
+            for name, version in ADDITIONS.items():
+                self.write_wheel(runtime, name, version)
+            old = self.write_wheel(runtime, "tabulate", "0.8.0")
+            versions = {
+                "probe-runtime": "2.0",
+                "tabulate": "0.9.0",
+                "probe-transitive": "1.0",
+            }
+
+            def download(args, **kwargs):
+                self.assertTrue(kwargs["check"])
+                self.assertIn("--no-deps", args)
+                self.assertIn("--no-build-isolation", args)
+                offset = args.index("--wheel-dir")
+                destination = Path(args[offset + 1])
+                for name in {Requirement(value).name for value in args[offset + 2 :]}:
+                    self.assertFalse(dependencies.is_platform_package(name))
+                    requires = ["probe-transitive==1.0"] if name == "tabulate" else []
+                    self.write_wheel(destination, name, versions[name], requires)
+
+            with patch.object(
+                dependencies.subprocess, "run", side_effect=download
+            ) as pip:
+                dependencies.collect_dev_sail(root)
+                self.assertEqual(pip.call_count, 2)
+                dependencies.collect_dev_sail(root)
+                self.assertEqual(pip.call_count, 2)
+            self.assertFalse(old.exists())
+            self.assertEqual(
+                set(dependencies.wheel_inventory(runtime)),
+                set(ADDITIONS) | set(versions),
+            )
+            self.write_wheel(runtime, "torch", "2.14.1")
+            installed = {
+                "sailify": {"version": "vendor-version"},
+                "tabulate": {"version": "0.9.0"},
+                "probe-runtime": {"version": "1.0"},
+                **{
+                    name: {"version": version}
+                    for name, version in ADDITIONS.items()
+                    if name != "sailify"
+                },
+            }
+            selected = dependencies.missing_dev_sail(root, installed)
+            self.assertCountEqual(
+                [Path(path).name for path in selected],
+                [
+                    "probe_runtime-2.0-py3-none-any.whl",
+                    "probe_transitive-1.0-py3-none-any.whl",
+                ],
+            )
+            self.write_wheel(runtime, "tabulate", "0.10.0")
+            with self.assertRaisesRegex(ValueError, "Multiple wheels for tabulate"):
+                dependencies.missing_dev_sail(root, installed)
 
     def run_isolated_cli(self, command, installed=None, wheel_names=()):
         with tempfile.TemporaryDirectory() as directory:

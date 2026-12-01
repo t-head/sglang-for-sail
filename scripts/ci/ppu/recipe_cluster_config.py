@@ -163,7 +163,7 @@ def main():
             fallback_root=retained.resolve(strict=True),
         )
         return
-    if os.environ.get("TIER") != "legacy":
+    if os.environ.get("TIER") not in ("legacy", "unit_tests"):
         _verify_retention_root(retention_root_raw, retention_source, os.environ)
     os.execvpe(
         "bash",

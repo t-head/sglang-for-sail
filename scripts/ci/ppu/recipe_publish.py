@@ -20,6 +20,8 @@ VERSION_KEYS = {"sglang", "sgl_kernel", "torch"}
 VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,2}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}(?:\+[A-Za-z0-9_-]{1,24})?"
 )
+UT_SCHEMA = "ppu-unit-tests/v1"
+UT_SUITES = {"stage-a-test-1-gpu-ppu", "stage-b-test-1-gpu-ppu"}
 LEGACY_SCHEMA = "ppu-legacy-sanity/v1"
 LEGACY_CASES = {
     "test_basic_sanity_dflash.py": "dflash",
@@ -87,6 +89,35 @@ def validate_legacy(payload):
         or any(case["status"] != "pass" for case in payload["cases"].values())
     ):
         raise ValueError("legacy pass lacks evidence")
+
+
+def validate_ut(payload):
+    if set(payload) != {
+        "schema",
+        "source_sha",
+        "board",
+        "suite",
+        "outcome",
+        "private_retention",
+        "passed",
+        "total",
+    } or (
+        payload["schema"] != UT_SCHEMA
+        or not re.fullmatch(r"[0-9a-f]{40}", payload["source_sha"])
+        or payload["board"] not in {"ZW-M890P", "OAM-810E"}
+        or payload["suite"] not in UT_SUITES
+        or payload["outcome"] not in {"pass", "fail"}
+        or type(payload["private_retention"]) is not bool
+        or type(payload["passed"]) is not int
+        or type(payload["total"]) is not int
+        or not 0 <= payload["passed"] <= payload["total"] <= 10000
+    ):
+        raise ValueError("invalid PPU UT evidence")
+    if payload["outcome"] == "pass" and (
+        not payload["private_retention"]
+        or not 0 < payload["total"] == payload["passed"]
+    ):
+        raise ValueError("PPU UT pass lacks complete nonempty suite evidence")
 
 
 def _unquote_yaml_scalar(raw: str) -> str:
@@ -326,6 +357,9 @@ def validate(payload):
     if payload.get("schema") == LEGACY_SCHEMA:
         validate_legacy(payload)
         return
+    if payload.get("schema") == UT_SCHEMA:
+        validate_ut(payload)
+        return
     meta = {
         "schema",
         "model",
@@ -525,6 +559,8 @@ def publish(payload, artifact, summary, console):
             if payload["schema"] == LEGACY_SCHEMA
             else "PPU Recipe Sanity"
         )
+        if payload["schema"] == UT_SCHEMA:
+            title = "PPU Unit Tests"
         output.write(f"## {title}\n\n```json\n" + canonical + "\n```\n")
     print(canonical, file=console)
 
@@ -562,12 +598,22 @@ def main():
             raise ValueError("invalid result file")
         record = json.loads(args.source.read_text())
         if args.verify_only:
+            if (
+                os.environ.get("TIER") == "unit_tests"
+                and record.get("schema") != UT_SCHEMA
+            ):
+                raise ValueError("expected PPU UT evidence schema")
             validate(record)
             if record["source_sha"] != os.environ["PPU_CI_SOURCE_SHA"]:
                 raise ValueError("unmatched evidence source revision")
-            if record["schema"] == LEGACY_SCHEMA:
+            if record["schema"] in (LEGACY_SCHEMA, UT_SCHEMA):
                 if record["board"] != os.environ["PPU_CI_BOARD"]:
-                    raise ValueError("unmatched legacy board")
+                    raise ValueError("unmatched single-device board")
+                if record["schema"] == UT_SCHEMA and (
+                    record["suite"] != os.environ["PPU_CI_SUITE"]
+                    or os.environ["TIER"] != "unit_tests"
+                ):
+                    raise ValueError("unmatched PPU UT suite")
             else:
                 if record.get("board", "ZW-M890P") != os.environ.get(
                     "PPU_CI_BOARD", "ZW-M890P"

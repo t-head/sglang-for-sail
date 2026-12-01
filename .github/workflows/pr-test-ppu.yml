@@ -177,7 +177,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           BASE_REPO: ${{ github.repository }}
         run: |
-          python3 -m pip install --quiet PyYAML huggingface-hub
+          python3 -m pip install --quiet PyYAML huggingface-hub tabulate
           python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
           python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
           if [[ "$EVENT_NAME" == "pull_request_target" && -n "$BASE_SHA" ]]; then
@@ -368,6 +368,77 @@ jobs:
           path: ppu-public/legacy.json
           if-no-files-found: error
 
+  ppu-unit-tests:
+    name: ${{ matrix.suite }} (${{ matrix.board }})
+    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: >-
+      inputs.preflight_only != true && inputs.run_legacy_sanity != true &&
+      needs.check-changes.outputs.ppu == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        suite: [stage-a-test-1-gpu-ppu, stage-b-test-1-gpu-ppu]
+        board: [ZW-M890P, OAM-810E]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 105
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TIER: unit_tests
+      PPU_CI_SUITE: ${{ matrix.suite }}
+      PPU_CI_BOARD: ${{ matrix.board }}
+      PPU_CI_SOURCE_SHA: ${{ needs.check-changes.outputs.source-sha }}
+    steps:
+      - name: Checkout the triggering source revision
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.check-changes.outputs.source-sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+      - name: Download the matching PPU wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+          merge-multiple: true
+          path: wheels
+      - name: Fetch pinned Cluster Run backend
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
+          path: .ppu-infra
+          persist-credentials: false
+      - name: Run registered PPU suite with private logs
+        id: cluster
+        run: |
+          export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+          exec bash scripts/ci/ppu/run_recipe_cluster.sh
+      - name: Verify suite evidence
+        id: evidence
+        if: always() && steps.cluster.outcome != 'skipped'
+        env:
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+        run: |
+          if python3 -B scripts/ci/ppu/recipe_publish.py --verify-only \
+            --cluster-outcome "$CLUSTER_OUTCOME" ppu-public/unit-tests.json; then
+            printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::PPU UT evidence is missing or invalid.'
+            exit 1
+          fi
+      - name: Upload checked suite evidence
+        if: always() && steps.evidence.outputs.approved == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-ut-${{ matrix.suite }}-${{ matrix.board }}-${{ github.run_attempt }}
+          path: ppu-public/unit-tests.json
+          if-no-files-found: error
+
   ppu-fast-sanity:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
@@ -397,14 +468,14 @@ jobs:
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
             !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity]
+    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-unit-tests, ppu-fast-sanity]
     if: >-
       always() && inputs.run_legacy_sanity != true && (needs.pr-gate.result == 'failure' || needs.pr-gate.result == 'cancelled' ||
        needs.check-changes.result != 'skipped')
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Require successful Linux selftests, native build, runner preflight and Recipe Fast Sanity
+      - name: Require successful Linux selftests, native build, runner preflight, PPU UT and Recipe Fast Sanity
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
@@ -417,17 +488,17 @@ jobs:
           fi
           if [[ "$PPU_IN_SCOPE" == "true" ]]; then
             if [[ "$PREFLIGHT_ONLY" == true ]]; then
-              jq -e '.["ppu-build"].result == "skipped" and (del(.["ppu-build"]) | all(.[]; .result == "success"))' <<< "$NEEDS_JSON" >/dev/null
+              jq -e '.["ppu-build"].result == "skipped" and .["ppu-unit-tests"].result == "skipped" and (del(.["ppu-build"], .["ppu-unit-tests"]) | all(.[]; .result == "success"))' <<< "$NEEDS_JSON" >/dev/null
               [[ "$SANITY_RESULT" == success ]]
               echo 'Linux selftests and cluster preflights passed.'
               exit 0
             fi
             [[ "$SANITY_RESULT" == success ]]
             if ! jq -e 'all(.[]; .result == "success")' <<< "$NEEDS_JSON" >/dev/null; then
-              printf '%s\n' '::error::PPU scope requires successful Linux selftests, native build, runner preflight and Recipe Fast Sanity.'
+              printf '%s\n' '::error::PPU scope requires successful Linux selftests, native build, runner preflight, PPU UT and Recipe Fast Sanity.'
               exit 1
             fi
-            printf '%s\n' 'Linux selftests, native build, runner preflight and Recipe Fast Sanity passed.'
+            printf '%s\n' 'Linux selftests, native build, runner preflight, PPU UT and Recipe Fast Sanity passed.'
           else
             printf '%s\n' 'PPU is outside this run scope; no PPU tests were requested.'
           fi
