@@ -244,6 +244,7 @@ SKIP_WHEEL_INSTALL=${PPU_CI_SKIP_WHEEL_INSTALL:-false}
 EXPECTED_IMAGE_REPO=""
 EXPECTED_IMAGE_DIGEST=""
 RECIPE_TREE_SHA256=""
+EXEC_TIMEOUT_MINUTES=""
 RECIPE_NNODES=${RECIPE_NNODES:-1}
 [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
 case "$mode" in
@@ -272,13 +273,21 @@ case "$mode" in
             done
             export CONTAINER_OPTIONS=$'privileged: true\nhost_ipc: true\nhost_network: true\nshm_size: "128Gi"'
             INPUT_TIMEOUT_MINUTES=330
-            [[ "$mode" != fast_sanity ]] || INPUT_TIMEOUT_MINUTES=60
+            if [[ "$mode" == fast_sanity ]]; then
+                INPUT_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
+                EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
+                [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+            fi
         else
             [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
             INPUT_NNODES=0
             export CONTAINER_OPTIONS='shm_size: "128Gi"'
             INPUT_TIMEOUT_MINUTES=330
-            [[ "$mode" != fast_sanity ]] || INPUT_TIMEOUT_MINUTES=30
+            if [[ "$mode" == fast_sanity ]]; then
+                INPUT_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
+                EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+                [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+            fi
         fi
         if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
             export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
@@ -428,6 +437,11 @@ export JOB_START_TIME JOB_DEADLINE
 JOB_START_TIME=$(read_output start_time)
 JOB_DEADLINE=$(read_output deadline)
 [[ "$JOB_START_TIME" =~ ^[0-9]+$ && "$JOB_DEADLINE" =~ ^[0-9]+$ ]]
+if [[ -n "$EXEC_TIMEOUT_MINUTES" ]]; then
+    scheduled_now=$(date +%s)
+    [[ "$scheduled_now" =~ ^[0-9]+$ ]] || exit 1
+    JOB_DEADLINE=$(( scheduled_now + EXEC_TIMEOUT_MINUTES * 60 ))
+fi
 
 phase cluster_worker
 run_backend cluster_worker "$infra/monitor.sh"
