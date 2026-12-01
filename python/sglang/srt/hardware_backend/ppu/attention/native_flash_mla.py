@@ -133,7 +133,7 @@ def try_prefill(
     from sglang.kernels.ops.quantization.ppu_mla_q_fp8 import prepare_q
 
     table = None
-    if envs.SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES.get():
+    if envs.SGLANG_SAIL_ENABLE_FLASHMLA_PREFILL_REQUEST_PAGES.get():
         from sglang.srt.hardware_backend.ppu.attention.flashmla_request_pages import (
             select_request_table,
         )
@@ -145,8 +145,10 @@ def try_prefill(
         flat = convert_pool(kv_cache)
     else:
         from sglang.kernels.ops.attention.dsa.ppu_mla_request_pages import (
-            convert_request_pages,
             mark_request_pages,
+        )
+        from sglang.kernels.ops.kvcache.ppu_mla_request_pages import (
+            convert_request_pages,
         )
 
         flags = mark_request_pages(table, kv_cache.shape[0])

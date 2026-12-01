@@ -104,3 +104,15 @@ register_kernel(
         ),
     )
 )
+
+
+register_kernel(
+    KernelSpec(
+        op="kvcache.convert_ppu_mla_request_pages",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.kvcache.ppu_mla_request_pages:convert_request_pages",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)

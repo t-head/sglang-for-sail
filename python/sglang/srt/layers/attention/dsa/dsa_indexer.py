@@ -2352,7 +2352,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
         row_lo, row_hi = (0, q_offset) if tp_split is None else tp_split[1:3]
         record_replicated_topk = None
-        if tp_split is None and envs.SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES.get():
+        if tp_split is None and envs.SGLANG_SAIL_ENABLE_FLASHMLA_PREFILL_REQUEST_PAGES.get():
             from sglang.srt.hardware_backend.ppu.attention.flashmla_request_pages import (
                 record_replicated_paged_topk,
             )

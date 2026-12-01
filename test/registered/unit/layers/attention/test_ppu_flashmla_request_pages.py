@@ -1,14 +1,13 @@
 """Regression tests for request-page Prefill provenance and fallback."""
 
-import os
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from sglang.kernels.ops.attention.dsa import ppu_mla_fp8
-from sglang.srt import runtime_context
+from sglang.kernels.ops.kvcache import ppu_mla_fp8
+from sglang.kernels.ops.quantization import ppu_mla_q_fp8
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.ppu.attention import (
     flashmla_request_pages,
@@ -16,12 +15,12 @@ from sglang.srt.hardware_backend.ppu.attention import (
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-FLAG = "SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES"
 KERNEL_MODULE = "sglang.kernels.ops.attention.dsa.ppu_mla_request_pages"
 
 
@@ -93,6 +92,7 @@ class TestPPUFlashMLARequestPages(CustomTestCase):
                     ("packed_extend_topk", True),
                     ("topk_transform_method", TopkTransformMethod.RAGGED),
                     ("topk_backend", Mock(is_sgl_kernel=Mock(return_value=False))),
+                    ("attn_metadata", None),
                 ):
                     with self.subTest(attr=attr), patch.object(metadata, attr, value):
                         record()
@@ -108,21 +108,22 @@ class TestPPUFlashMLARequestPages(CustomTestCase):
         backend = Mock(_indexer_is_draft_worker=False, forward_metadata=self.metadata)
         q = torch.empty((8192, 64, 576), dtype=torch.bfloat16, device="meta")
         packed = torch.empty((64, 1, 656), dtype=torch.float8_e4m3fn, device="meta")
-        parallel = SimpleNamespace(attn_cp_size=1)
         flat = Mock()
         with (
-            patch.dict(os.environ),
             patch.dict(sys.modules, {KERNEL_MODULE: None}),
-            patch.object(runtime_context, "get_parallel", return_value=parallel),
+            get_parallel().override(attn_cp_size=1),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
             patch.object(ppu_mla_fp8, "convert_pool", return_value=flat) as convert,
-            patch.object(ppu_mla_fp8, "prepare_q"),
+            patch.object(ppu_mla_q_fp8, "prepare_q"),
             patch.object(native_flash_mla, "_log_once") as log,
         ):
-            os.environ.pop(FLAG, None)
-            self.assertFalse(envs.SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES.get())
             for enabled in (False, True):
-                with self.subTest(enabled=enabled):
-                    envs.SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES.set(enabled)
+                with (
+                    self.subTest(enabled=enabled),
+                    envs.SGLANG_SAIL_ENABLE_FLASHMLA_PREFILL_REQUEST_PAGES.override(
+                        enabled
+                    ),
+                ):
                     convert.reset_mock()
                     returned = native_flash_mla.try_prefill(
                         api,

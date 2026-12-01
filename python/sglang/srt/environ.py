@@ -2066,7 +2066,8 @@ class Envs:
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
     # Eager M890P D576/H64 prefill with a bounded packed656 KV pool.
     SGLANG_SAIL_ENABLE_FLASHMLA_NATIVE_PREFILL = EnvBool(False)
-    SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES = EnvBool(False)
+    # Request-page conversion for qualified single-request eager 8K extends.
+    SGLANG_SAIL_ENABLE_FLASHMLA_PREFILL_REQUEST_PAGES = EnvBool(False)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
     # HIP analog of CUDA SGLANG_DISABLE_DSA_INDEXER_FUSION (default on).
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.

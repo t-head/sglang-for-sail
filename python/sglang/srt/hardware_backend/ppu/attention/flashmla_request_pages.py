@@ -1,6 +1,6 @@
 """Check the provenance and layout of eager PPU FlashMLA Prefill operands.
 
-Set SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES=1 on a qualified TP2/CP1
+Set SGLANG_SAIL_ENABLE_FLASHMLA_PREFILL_REQUEST_PAGES=1 on a qualified TP2/CP1
 deployment to enable this route. The default uses the full-pool converter.
 """
 
@@ -42,6 +42,7 @@ def record_replicated_paged_topk(forward_batch, metadata, indices, layer_id):
         and envs.SGLANG_DSA_FUSE_TOPK.get()
         and not metadata.force_unfused_topk
         and not metadata.packed_extend_topk
+        and metadata.attn_metadata is not None
         and metadata.attn_metadata.page_table_1 is not None
     ):
         record_paged_topk(forward_batch, metadata.attn_metadata, indices, layer_id)
@@ -89,7 +90,7 @@ def select_request_table(api, backend, batch, q, packed, indices, d_v, layer_id)
     from sglang.srt.runtime_context import get_exec, get_parallel
 
     metadata = backend.forward_metadata
-    if type(metadata) is not DSAMetadata or not _consume_source(
+    if not isinstance(metadata, DSAMetadata) or not _consume_source(
         batch, metadata, indices, layer_id
     ):
         return None
