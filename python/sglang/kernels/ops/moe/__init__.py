@@ -25,6 +25,12 @@ if TYPE_CHECKING:
     import torch
 
 
+_register_op(
+    "moe.sigmoid_gate_mul_add_bf16",
+    KernelBackend.TRITON,
+    module="shared_gate_finalize",
+    capabilities=CUDA_OR_HIP,
+)
 for _ep_op in ("ep_scatter_sail", "ep_gather"):
     _register_op(
         f"moe.{_ep_op}",
