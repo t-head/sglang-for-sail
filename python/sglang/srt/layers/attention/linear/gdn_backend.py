@@ -1507,25 +1507,37 @@ class GDNAttnBackend(MambaAttnBackendBase):
             state_cache_indices = cache_indices
 
         if is_target_verify:
-            batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            mixed_qkv_reshaped = mixed_qkv.view(
-                batch_size, draft_token_num, -1
-            ).transpose(1, 2)
-            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-            )
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+            batch_size = seq_len // draft_token_num
+            # Only complete packed groups can update state on a DP-padded rank.
+            num_conv_tokens = batch_size * draft_token_num
+            if num_conv_tokens:
+                mixed_qkv_reshaped = (
+                    mixed_qkv[:num_conv_tokens]
+                    .view(batch_size, draft_token_num, -1)
+                    .transpose(1, 2)
+                )
+                mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
+                processed = mixed_qkv_processed.transpose(1, 2).view(
+                    num_conv_tokens, -1
+                )
+                mixed_qkv = (
+                    processed
+                    if num_conv_tokens == seq_len
+                    else torch.cat((processed, mixed_qkv[num_conv_tokens:]))
+                )
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[

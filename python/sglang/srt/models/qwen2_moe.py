@@ -455,6 +455,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             config, is_nextn=self.is_nextn, use_mega_moe=self._use_mega_moe
         )
         self.gate._ppu_decode_small_bf16 = self._decode_shared_gate_fusion
+        self._ppu_shared_expert_overlap = (
+            is_sail()
+            and self._use_mega_moe
+            and getattr(config, "model_type", None) == "qwen4_exp_text"
+            and config.hidden_size == 2560
+            and config.num_experts == 512
+            and config.num_experts_per_tok == 10
+        )
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
@@ -686,6 +694,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         # Same contract as _forward_deepep: combined rows, no TP all-reduce.
         from sglang.srt.layers.moe.mega_moe import (
+            _mega_moe_mma_type,
             is_mega_moe_experts_ready,
             run_mega_routed_experts,
         )
@@ -713,13 +722,40 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         shared_output = None
         topk_ids = None
         topk_weights = None
+        overlap = (
+            hidden_states.is_cuda
+            and self._ppu_shared_expert_overlap
+            and envs.SGLANG_PPU_QWEN_MEGAMOE_OVERLAP.get()
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and 0 < num_tokens <= 192
+            and not self.enable_shared_expert_fusion
+            and self.alt_stream is not None
+            and self.shared_expert is not None
+            and self.shared_expert_gate is not None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and self.shared_expert_gate.weight.dtype == torch.bfloat16
+            and self.shared_expert_gate.weight.is_contiguous()
+            and not is_in_breakable_cuda_graph()
+            and not torch.compiler.is_compiling()
+            and _mega_moe_mma_type(self.experts) in ("fp4xfp4", "mxf4xmxf4")
+        )
         if num_tokens > 0:
-            router_logits, _ = self.gate(hidden_states)
-            shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not defer_shared_gate
-            )
-            if defer_shared_gate and shared_output is not None:
-                shared_gate = self.shared_expert_gate(hidden_states)
+            if overlap:
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+            else:
+                router_logits, _ = self.gate(hidden_states)
+            with torch.cuda.stream(self.alt_stream) if overlap else nullcontext():
+                shared_output = self._forward_shared_experts(
+                    hidden_states, apply_gate=not defer_shared_gate
+                )
+                if defer_shared_gate and shared_output is not None:
+                    shared_gate = self.shared_expert_gate(hidden_states)
+            if overlap:
+                hidden_states.record_stream(self.alt_stream)
+                router_logits, _ = self.gate(hidden_states)
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
@@ -745,6 +781,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             top_k=self._mega_top_k,
             num_tokens=num_tokens,
         )
+        if overlap:
+            current_stream.wait_stream(self.alt_stream)
+            if shared_output is not None:
+                shared_output.record_stream(current_stream)
+            if shared_gate is not None:
+                shared_gate.record_stream(current_stream)
         if shared_output is not None:
             if shared_gate is not None:
                 from sglang.kernels.ops.moe.shared_gate_finalize import (
