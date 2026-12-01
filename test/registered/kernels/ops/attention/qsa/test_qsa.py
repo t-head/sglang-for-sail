@@ -1088,6 +1088,7 @@ class _FakeQSAPool:
 class _DispatchIndexer:
     layer_id = 3
     index_n_heads = 4
+    index_head_dim = 128
     compress_ratio = 4
     _pending_ring_slots = QSAIndexer._pending_ring_slots
     # forward_cuda (the code under test) delegates to _forward_impl; bind the
@@ -1107,7 +1108,14 @@ class _DispatchIndexer:
         self.selected = "prefill"
         return torch.tensor([1])
 
-    def select_decode_tokens(self, *args, defer_expansion=False, rows_per_request=1):
+    def select_decode_tokens(
+        self,
+        *args,
+        defer_expansion=False,
+        rows_per_request=1,
+        verify_query_group_size=1,
+    ):
+        assert verify_query_group_size == 1
         self.selected = "decode"
         return torch.tensor([2])
 
