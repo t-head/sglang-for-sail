@@ -368,10 +368,10 @@ def _prepare_ple_batch(
 
     # The forward's resolved slots: the request table may already be reused here.
     # Graph replay marks padded rows -1; the clamp sends them to dummy slot 0.
+    state_slots = get_attn_backend().forward_state_slots(sequence_count, None)
     state_indices = (
-        get_attn_backend()
-        .forward_state_slots(sequence_count, None)
-        .working.long()
+        (state_slots.working if state_slots.ple is None else state_slots.ple)
+        .long()
         .clamp(min=0)
     )
 

@@ -520,6 +520,7 @@ class ReqToTokenPool:
 
 
 class MambaPool:
+    slot_indirection = False
     host_capacity_tokens: Optional[int] = None
     host_capacity_bytes: Optional[int] = None
 
@@ -670,6 +671,7 @@ class MambaPool:
         enable_linear_replayssm_spec: bool = False,
         replayssm_request_ring: bool = False,
         allocate_intermediate_ssm: bool = True,
+        enable_slot_indirection: bool = False,
     ):
         conv_state_shape = cache_params.shape.conv
         temporal_state_shape = cache_params.shape.temporal
@@ -698,6 +700,36 @@ class MambaPool:
         _replayssm_on = enable_linear_replayssm or enable_linear_replayssm_spec
         self.replayssm_request_ring = False
 
+        # With slot indirection, speculative rows share the main state tensors.
+        # Committing an accepted step then becomes a mapping update instead of a
+        # full-state copy. Keep newer layouts with independent indexing/rings on
+        # their existing paths.
+        self.slot_indirection = bool(
+            enable_slot_indirection
+            and speculative_num_draft_tokens is not None
+            and not _is_npu
+            and not _is_cpu
+            and get_parallel().pp_size == 1
+            and not cache_params.is_kda
+            and allocate_intermediate_ssm
+            and speculative_eagle_topk in (None, 1)
+            and not envelope_layout
+            and not _replayssm_on
+        )
+        self.persistent_rows = size + 1
+        if self.slot_indirection:
+            self.draft_rows_per_group = speculative_num_draft_tokens
+            self.spec_num_groups = spec_state_size + 1
+            self.spec_row_base = self.persistent_rows
+            num_rows = self.persistent_rows + (
+                self.spec_num_groups * self.draft_rows_per_group
+            )
+        else:
+            self.draft_rows_per_group = 0
+            self.spec_num_groups = 0
+            self.spec_row_base = 0
+            num_rows = self.persistent_rows
+
         # for disagg with nvlink
         self.enable_custom_mem_pool, self.custom_mem_pool, _ = (
             maybe_init_custom_mem_pool(device=self.device)
@@ -719,7 +751,7 @@ class MambaPool:
                 assert not _is_npu and not (_is_cpu and _cpu_has_amx_support), (
                     "envelope_layout mamba is only supported on the CUDA path"
                 )
-                max_slots = size + 1
+                max_slots = self.persistent_rows
                 entry_bytes = mamba_entry_bytes(
                     layer_num=num_mamba_layers,
                     conv_state_shapes=conv_state_shape,
@@ -742,7 +774,7 @@ class MambaPool:
             else:
                 conv_state = [
                     torch.zeros(
-                        size=(num_mamba_layers, size + 1) + conv_shape,
+                        size=(num_mamba_layers, num_rows) + conv_shape,
                         dtype=conv_dtype,
                         device=device,
                     )
@@ -768,7 +800,7 @@ class MambaPool:
                     conv_state = _init_amx_conv_state(conv_state)
 
                 temporal_state = torch.zeros(
-                    size=(num_mamba_layers, size + 1) + temporal_state_shape,
+                    size=(num_mamba_layers, num_rows) + temporal_state_shape,
                     dtype=ssm_dtype,
                     device=device,
                 )
@@ -920,7 +952,9 @@ class MambaPool:
                 # KDA verify kernel takes intermediate_states_buffer=None (skips the
                 # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit
                 # replays the ring into the checkpoint instead. This is the memory win.
-                if enable_linear_replayssm_spec or not allocate_intermediate_ssm:
+                if self.slot_indirection:
+                    intermediate_ssm_state_cache = self._spec_group_view(temporal_state)
+                elif enable_linear_replayssm_spec or not allocate_intermediate_ssm:
                     intermediate_ssm_state_cache = None
                 else:
                     intermediate_ssm_state_cache = torch.zeros(
@@ -958,13 +992,19 @@ class MambaPool:
                 # `fused_conv_window_scatter_with_mask` scatter is layout-agnostic,
                 # so the dense fallback reads correctly through the same code path.
                 dedup_conv_window = (
-                    not cache_params.shape.disable_conv_window_dedup
+                    not self.slot_indirection
+                    and not cache_params.shape.disable_conv_window_dedup
                     and conv_window_dedup_enabled(
                         _is_npu, _is_cpu, speculative_eagle_topk, cache_params.is_kda
                     )
                 )
                 self._intermediate_conv_window_phys = []
-                if dedup_conv_window:
+                if self.slot_indirection:
+                    intermediate_conv_window_cache = [
+                        self._spec_group_view(conv) for conv in conv_state
+                    ]
+                    self._intermediate_conv_window_phys = intermediate_conv_window_cache
+                elif dedup_conv_window:
                     win_len = cache_params.shape.conv_kernel - 1
                     self.conv_window_axis = self._detect_conv_window_axis(
                         conv_state_shape, win_len
@@ -1027,12 +1067,13 @@ class MambaPool:
                 logger.info(
                     f"Mamba Cache is allocated. "
                     f"max_mamba_cache_size: {size}, "
+                    f"slot_indirection: {self.slot_indirection}, "
                     f"conv_state size: {get_tensor_size_bytes(conv_state) / GB:.2f}GB, "
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
-                    f"intermediate_ssm_state_cache size: {intermediate_ssm_gb:.2f}GB "
+                    f"intermediate_ssm_state_cache size: {0.0 if self.slot_indirection else intermediate_ssm_gb:.2f}GB "
                     # Report the deduplicated PHYSICAL conv-window buffers (the view
                     # over-reports its logical, un-deduplicated size).
-                    f"intermediate_conv_window_cache size: {get_tensor_size_bytes(self._intermediate_conv_window_phys) / GB:.2f}GB "
+                    f"intermediate_conv_window_cache size: {0.0 if self.slot_indirection else get_tensor_size_bytes(self._intermediate_conv_window_phys) / GB:.2f}GB "
                 )
             else:
                 self.mamba_cache = self.State(
@@ -1096,8 +1137,10 @@ class MambaPool:
                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
                 else None
             )
-            mem_usage_bytes = self.mamba_cache.mem_usage_bytes()
-            if isinstance(self.mamba_cache, self.SpeculativeState):
+            mem_usage_bytes = self.mem_usage_bytes_unique()
+            if not self.slot_indirection and isinstance(
+                self.mamba_cache, self.SpeculativeState
+            ):
                 # `intermediate_conv_window` is an as_strided view whose logical
                 # shape over-reports its real footprint; charge the physical buffers
                 # instead. No-op for the dense layout, where the view and the
@@ -1133,8 +1176,17 @@ class MambaPool:
                 indices_from_pool=PoolName.MAMBA,
                 layer_ids=tuple(self.mamba_layer_ids),
                 buffer_info=MambaStateBufferInfo(
-                    temporal=self.mamba_cache.temporal,
-                    conv=tuple(self.mamba_cache.conv),
+                    temporal=(
+                        self.mamba_cache.temporal[:, : self.persistent_rows]
+                        if self.slot_indirection
+                        else self.mamba_cache.temporal
+                    ),
+                    conv=tuple(
+                        conv[:, : self.persistent_rows]
+                        if self.slot_indirection
+                        else conv
+                        for conv in self.mamba_cache.conv
+                    ),
                     extra_checkpoint_buffers=tuple(
                         buffer
                         for sibling in self._slot_siblings
@@ -1142,6 +1194,25 @@ class MambaPool:
                     ),
                 ),
             ),
+        )
+
+    def _spec_group_view(self, state: torch.Tensor) -> torch.Tensor:
+        """View the speculative tail as [layers, groups, draft, ...]."""
+        assert state.is_contiguous(), "slot indirection needs contiguous state tensors"
+        view = state[:, self.spec_row_base :].unflatten(
+            1, (self.spec_num_groups, self.draft_rows_per_group)
+        )
+        assert (
+            view.untyped_storage().data_ptr() == state.untyped_storage().data_ptr()
+        ), "speculative group view must alias the state pool"
+        return view
+
+    def mem_usage_bytes_unique(self) -> int:
+        """Return allocated bytes without double-counting aliased spec views."""
+        if not self.slot_indirection:
+            return self.mamba_cache.mem_usage_bytes()
+        return get_tensor_size_bytes(self.mamba_cache.conv) + get_tensor_size_bytes(
+            self.mamba_cache.temporal
         )
 
     def get_speculative_mamba2_params_all_layers(self) -> SpeculativeState:
@@ -1273,7 +1344,7 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
-    def get_cpu_copy(self, indices):
+    def get_cpu_copy(self, indices, *, sibling_indices=None):
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1282,7 +1353,9 @@ class MambaPool:
         temporal_cpu = self.mamba_cache.temporal[:, indices].to(
             "cpu", non_blocking=True
         )
-        siblings_cpu = [s.get_cpu_slots(indices) for s in self._slot_siblings]
+        if sibling_indices is None:
+            sibling_indices = indices
+        siblings_cpu = [s.get_cpu_slots(sibling_indices) for s in self._slot_siblings]
         current_platform.synchronize()
         if self._slot_siblings:
             return conv_cpu, temporal_cpu, siblings_cpu
@@ -1348,6 +1421,8 @@ class MambaPool:
         data_ptrs, data_lens, item_lens = [], [], []
 
         for _, state_tensor, _, _ in self._iter_transfer_state_entries():
+            if self.slot_indirection:
+                state_tensor = state_tensor[: self.persistent_rows]
             data_ptrs.append(state_tensor.data_ptr())
             data_lens.append(state_tensor.nbytes)
             item_lens.append(state_tensor[0].nbytes)
@@ -1417,7 +1492,7 @@ class MambaPool:
         return subdims_per_tensor
 
     def get_kv_size_bytes(self):
-        return self.mamba_cache.mem_usage_bytes()
+        return self.mem_usage_bytes_unique()
 
 
 class HybridReqToTokenPool(ReqToTokenPool):
@@ -1456,6 +1531,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        enable_slot_indirection: bool = False,
     ):
         super().__init__(
             size=size,
@@ -1496,6 +1572,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             ngram_context_len=ngram_context_len,
             ngram_eos_token_id=ngram_eos_token_id,
             replayssm_request_ring=replayssm_request_ring,
+            enable_slot_indirection=enable_slot_indirection,
         )
 
     def _init_mamba_pool(
@@ -1518,6 +1595,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        enable_slot_indirection: bool = False,
     ):
         self.state = StateStorage.empty(self.state_sub_pool)
         self.mamba_pool = self.mamba_pool_cls(
@@ -1535,6 +1613,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            enable_slot_indirection=enable_slot_indirection,
         )
         self.mamba_allocator = MambaSlotAllocator(
             size=mamba_size,
@@ -1597,9 +1676,37 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
         self.device = device
         req_pool_size = self.req_to_token.shape[0]
+        self.mamba_mapping_stream = None
+        self.mamba_mapping_dependency = None
+        self.mamba_slot_generations = None
+        if self.mamba_pool.slot_indirection:
+            assert req_pool_size <= self.mamba_pool.spec_num_groups, (
+                "mamba slot indirection needs one speculative group per request "
+                f"pool slot: {req_pool_size=} > {self.mamba_pool.spec_num_groups=}"
+            )
+            self.mamba_slot_generations = torch.zeros(
+                req_pool_size, dtype=torch.int64, device=self.device
+            )
         self.req_index_to_mamba_index_mapping: torch.Tensor = torch.zeros(
             req_pool_size, dtype=torch.int32, device=self.device
         )
+        # Allocator-owned ids also seed independent recurrent draft pools.
+        self._persistent_mamba_indices = (
+            torch.zeros(req_pool_size, dtype=torch.int32, device=self.device)
+            if self.mamba_pool.slot_indirection
+            else None
+        )
+        # Qwen4-Exp PLE side states are addressed by a *persistent* slot id that
+        # must never move. Under slot indirection the mamba mapping is rewritten
+        # to speculative rows on commit, so PLE gets its own table written only at
+        # alloc and never on commit. When this is None (no indirection, or no PLE)
+        # the accessors fall back to the mamba mapping, keeping every other model
+        # byte-identical.
+        self.req_index_to_ple_index_mapping: Optional[torch.Tensor] = None
+        if self.mamba_pool.slot_indirection and (
+            self.short_conv_pool.enabled or self.ngram_pool.enabled
+        ):
+            self.req_index_to_ple_index_mapping = self._persistent_mamba_indices
         if enable_mamba_extra_buffer:
             self.req_index_to_mamba_ping_pong_track_buffer_mapping: torch.Tensor = (
                 torch.zeros(
@@ -1607,6 +1714,13 @@ class HybridReqToTokenPool(ReqToTokenPool):
                     dtype=torch.int64,
                     device=self.device,
                 )
+            )
+        if self.mamba_slot_indirection:
+            # Compile before serving: the invalid row warms the masked kernel
+            # without changing any request's mapping or generation.
+            invalid = torch.full((1,), -1, dtype=torch.int64, device=self.device)
+            self.commit_mamba_accept_steps(
+                invalid, invalid, invalid, source_groups=invalid.to(torch.int32)
             )
 
     def clone_with_new_mamba(
@@ -1636,8 +1750,13 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_mamba_extra_buffer=enable_mamba_extra_buffer,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
             speculative_eagle_topk=speculative_eagle_topk,
+            enable_slot_indirection=False,
         )
-        clone.req_index_to_mamba_index_mapping = self.req_index_to_mamba_index_mapping
+        clone.req_index_to_mamba_index_mapping = (
+            self._persistent_mamba_indices
+            if self.mamba_slot_indirection
+            else self.req_index_to_mamba_index_mapping
+        )
         if enable_mamba_extra_buffer:
             clone.req_index_to_mamba_ping_pong_track_buffer_mapping = (
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping
@@ -1696,6 +1815,119 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
     def get_mamba_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
         return self.req_index_to_mamba_index_mapping[req_indices]
+
+    def get_ple_state_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
+        """Persistent slot ids for Qwen4-Exp PLE side states. Identical to
+        ``get_mamba_indices`` unless slot indirection is on: there the mamba
+        mapping is rewritten to speculative rows on commit, but PLE only ever has
+        ``size + 1`` persistent rows, so it must keep addressing its own
+        never-moved slot via the dedicated table."""
+        if self.req_index_to_ple_index_mapping is None:
+            return self.get_mamba_indices(req_indices)
+        return self.req_index_to_ple_index_mapping[req_indices]
+
+    def get_mamba_indices_for_backup(self, req_pool_index: int) -> torch.Tensor:
+        if self.mamba_slot_indirection and self.mamba_mapping_dependency is not None:
+            torch.get_device_module(self.device).current_stream().wait_event(
+                self.mamba_mapping_dependency
+            )
+        if self.mamba_mapping_stream is not None and self.mamba_slot_indirection:
+            device_module = torch.get_device_module(self.device)
+            device_module.current_stream().wait_stream(self.mamba_mapping_stream)
+        rows = torch.tensor([req_pool_index], dtype=torch.int64, device=self.device)
+        return self.get_mamba_indices(rows)
+
+    def materialize_mamba_state(
+        self, req_pool_index: int, persistent_slot: torch.Tensor
+    ):
+        """Export a live state at a cache/transfer boundary, never each MTP round.
+
+        The PLE siblings already occupy persistent_slot and must not be read at
+        the speculative SSM slot. Extra-buffer radix checkpoints bypass this
+        operation: their accepted states were copied directly to track slots.
+        """
+        source = self.get_mamba_indices_for_backup(req_pool_index).long()
+        target = persistent_slot.reshape(-1).long()
+        pool = self.mamba_pool
+        for conv in pool.mamba_cache.conv:
+            conv[:, target] = conv[:, source]
+        pool._copy_temporal_slots(src_indices=source, dst_indices=target)
+        return persistent_slot.reshape(-1)
+
+    @property
+    def mamba_slot_indirection(self) -> bool:
+        return self.mamba_pool.slot_indirection
+
+    def register_forward_stream(self, forward_stream) -> None:
+        """Order mapping reuse after any in-flight verify commit."""
+        # Main and full-attention draft runners can share this pool. Retain the
+        # stream of its first owner rather than letting draft init replace it.
+        if getattr(self, "mamba_mapping_stream", None) is None:
+            self.mamba_mapping_stream = forward_stream
+
+    def _publish_mamba_index_mapping(
+        self,
+        select_index: Union[List[int], torch.Tensor],
+        mamba_index_tensor: torch.Tensor,
+    ) -> None:
+        stream = self.mamba_mapping_stream
+        if not self.mamba_slot_indirection:
+            self.req_index_to_mamba_index_mapping[select_index] = mamba_index_tensor
+            return
+
+        indices = torch.as_tensor(select_index, dtype=torch.int64, device=self.device)
+        module = torch.get_device_module(self.device)
+        if stream is not None:
+            stream.wait_stream(module.current_stream())
+        writer = module.current_stream() if stream is None else stream
+        if self.mamba_mapping_dependency is not None:
+            writer.wait_event(self.mamba_mapping_dependency)
+        with module.stream(stream) if stream is not None else nullcontext():
+            self.req_index_to_mamba_index_mapping[indices] = mamba_index_tensor
+            self._persistent_mamba_indices[indices] = mamba_index_tensor
+            self.mamba_slot_generations[indices] += 1
+        if stream is not None:
+            indices.record_stream(stream)
+            mamba_index_tensor.record_stream(stream)
+            # PD admission reads the mapping on the allocating stream, before
+            # any forward. Include publication in that stream's completion.
+            module.current_stream().wait_stream(stream)
+
+    def commit_mamba_accept_steps(
+        self,
+        req_pool_indices: torch.Tensor,
+        accept_steps: torch.Tensor,
+        generations: Optional[torch.Tensor] = None,
+        source_groups: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Move each request mapping to its accepted speculative state row."""
+        assert self.mamba_slot_indirection
+        module = torch.get_device_module(self.device)
+        stream = self.mamba_mapping_stream
+        if stream is not None:
+            stream.wait_stream(module.current_stream())
+        with module.stream(stream) if stream is not None else nullcontext():
+            from sglang.kernels.ops.mamba.mamba_slot_mapping import commit_slots
+
+            commit_slots(
+                self.req_index_to_mamba_index_mapping,
+                self.mamba_slot_generations,
+                req_pool_indices,
+                accept_steps,
+                req_pool_indices if source_groups is None else source_groups,
+                generations,
+                spec_base=self.mamba_pool.spec_row_base,
+                draft_rows=self.mamba_pool.draft_rows_per_group,
+                num_groups=self.mamba_pool.spec_num_groups,
+            )
+        if stream is not None:
+            for tensor in (req_pool_indices, accept_steps, generations, source_groups):
+                if tensor is not None:
+                    tensor.record_stream(stream)
+            # A side-stream CUDA graph capturing this method must rejoin its
+            # capture stream after forking to the mapping writer.
+            if stream != module.current_stream():
+                module.current_stream().wait_stream(stream)
 
     def translate_mamba_indices(self, mamba_indices: torch.Tensor) -> torch.Tensor:
         """The state pool's slot ids for ``mamba_indices``: the same ids, since a
@@ -1761,6 +1993,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
         super().clear()
         self.state.clear()
         self.req_index_to_mamba_index_mapping.zero_()
+        if self._persistent_mamba_indices is not None:
+            self._persistent_mamba_indices.zero_()
         if self.enable_mamba_extra_buffer:
             self.req_index_to_mamba_ping_pong_track_buffer_mapping.zero_()
 

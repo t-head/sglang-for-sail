@@ -36,6 +36,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_kimi_k31,
     is_minimax_sparse,
+    is_qwen4_exp,
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
@@ -133,6 +134,7 @@ from sglang.srt.utils.device import (
     is_float4_e2m1fn_x2,
     is_hip,
     is_npu,
+    is_sail,
 )
 
 logger = logging.getLogger(__name__)
@@ -1684,6 +1686,19 @@ class KVCacheConfigurator:
             "ngram_eos_token_id": int(self.mambaish_config.eos_token_id),
         }
 
+    def _use_mamba_slot_indirection(self) -> bool:
+        # Other linear-attention models keep their original state layout even
+        # when a launcher exports the switch for every model.
+        return (
+            envs.SGLANG_ENABLE_MAMBA_SLOT_INDIRECTION.get()
+            and is_sail()
+            and not self.is_draft_worker
+            and is_qwen4_exp(self.model_config.hf_config)
+            and self.hybrid_gdn_config is not None
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_memory().enable_unified_memory
+        )
+
     def _build_hybrid_mamba_decode_req_pool(
         self,
         *,
@@ -1727,6 +1742,7 @@ class KVCacheConfigurator:
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            enable_slot_indirection=self._use_mamba_slot_indirection(),
         )
         return req_to_token_pool
 
@@ -1797,6 +1813,7 @@ class KVCacheConfigurator:
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            enable_slot_indirection=self._use_mamba_slot_indirection(),
         )
         return req_to_token_pool
 

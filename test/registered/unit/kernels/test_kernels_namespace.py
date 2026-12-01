@@ -27,6 +27,30 @@ _HIP = PlatformInfo(device_type="hip")
 _MUSA = PlatformInfo(device_type="musa")
 
 
+@pytest.mark.parametrize(
+    "op,target",
+    [
+        (
+            "mamba.commit_slots",
+            "sglang.kernels.ops.mamba.mamba_slot_mapping:commit_slots",
+        ),
+    ],
+)
+def test_decode_state_and_gate_kernels_are_discoverable(op, target):
+    """New callable kernels must remain visible to inventory and selectors."""
+    spec = K.select_kernel(op)
+    assert spec.target == target
+    assert spec.backend is KernelBackend.TRITON
+    assert K.capabilities_satisfied(spec.capabilities, _HIP)
+    assert K.capabilities_satisfied(
+        spec.capabilities,
+        PlatformInfo(device_type="cuda", cuda_arch_major=8, cuda_arch_minor=9),
+    )
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+    module, attr = target.split(":")
+    assert attr in _module_level_names(module)
+
+
 def test_single_backend_resolves_without_backend():
     assert (
         K.select_kernel("kvcache.reshape_and_cache_flash").backend

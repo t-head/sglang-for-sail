@@ -186,7 +186,10 @@ class StateStorage:
             if mids is not None and len(needing) == len(reqs)
             else torch.stack([req.kv.mamba_pool_idx for req in reqs])
         ).to(dtype=torch.int32)
-        table.req_index_to_mamba_index_mapping[row_ids] = mamba_index_tensor
+        if getattr(table, "mamba_slot_indirection", False):
+            table._publish_mamba_index_mapping(row_ids, mamba_index_tensor)
+        else:
+            table.req_index_to_mamba_index_mapping[row_ids] = mamba_index_tensor
         if tracking:
             ping_pong_tensor = (
                 buffers

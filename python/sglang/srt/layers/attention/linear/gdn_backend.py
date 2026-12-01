@@ -1473,6 +1473,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
                 self.req_to_token_pool.size,
             )
+            if forward_metadata.mamba_intermediate_indices is not None:
+                intermediate_state_indices = forward_metadata.mamba_intermediate_indices
             mamba_pool = self.state_pool
             use_replayssm_fold = (
                 mamba_cache_params.replayssm_rawv is not None
@@ -1512,6 +1514,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
+            conv_update_kwargs = (
+                {"skip_state_update": True} if self.mamba_slot_indirection else {}
+            )
             mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
                 mixed_qkv_reshaped,
                 conv_states,
@@ -1524,6 +1529,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_next_token=retrieve_next_token,
                 retrieve_next_sibling=retrieve_next_sibling,
                 retrieve_parent_token=retrieve_parent_token,
+                **conv_update_kwargs,
             )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:

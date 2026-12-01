@@ -354,6 +354,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        enable_slot_indirection: bool = False,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -409,6 +410,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             replayssm_request_ring=replayssm_request_ring,
+            enable_slot_indirection=enable_slot_indirection,
             ngram_context_len=ngram_context_len,
             ngram_eos_token_id=ngram_eos_token_id,
         )

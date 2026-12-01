@@ -37,6 +37,11 @@ class ForwardStateSlots(NamedTuple):
     # A request-scoped ReplaySSM ring's row per request: the request row, or its
     # request sub-pool unit under unified memory.
     ring: Optional[torch.Tensor] = None
+    # Request-owned speculative groups and persistent PLE slots, snapshotted
+    # alongside working slots before request-table rows may be reused.
+    intermediate: Optional[torch.Tensor] = None
+    ple: Optional[torch.Tensor] = None
+    generation: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)
@@ -45,6 +50,9 @@ class ForwardMetadata:
     # int64 copy of query_start_loc for extend kernels that need it; None otherwise.
     query_start_loc_i64: Optional[torch.Tensor] = None
     mamba_cache_indices: torch.Tensor
+    mamba_intermediate_indices: Optional[torch.Tensor] = None
+    ple_cache_indices: Optional[torch.Tensor] = None
+    mamba_slot_generations: Optional[torch.Tensor] = None
     conv_block_table: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
     # Trusted PLA offsets for an unpadded extend batch with live state slots.
