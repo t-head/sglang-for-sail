@@ -131,7 +131,14 @@ class StateStorage:
             + int(req.kv.mamba_cow_src_index is not None)
         )
 
-    def acquire(self, table, reqs: List[Req], rows: List[int]) -> None:
+    def acquire(
+        self,
+        table,
+        reqs: List[Req],
+        rows: List[int],
+        *,
+        fresh_rows: Optional[List[bool]] = None,
+    ) -> None:
         """Gives each request of newly bound ``rows`` its state slot and, with
         the extra buffer, its ping-pong tracking slots, and writes them into
         the table's columns. A request that already holds a slot (a radix hit,
@@ -139,6 +146,10 @@ class StateStorage:
         those. Every slot taken comes from one allocation, so a shortfall
         hands out nothing."""
         assert len(rows) == len(reqs)
+        indirect = getattr(table, "mamba_slot_indirection", False)
+        if indirect:
+            # Only the row allocator knows whether a request retained its row.
+            assert fresh_rows is not None and len(fresh_rows) == len(rows)
         tracking = table.enable_mamba_extra_buffer
         needing = [req for req in reqs if not req.kv.holds_mamba]
         needing_rows = [row for req, row in zip(reqs, rows) if not req.kv.holds_mamba]
@@ -186,7 +197,26 @@ class StateStorage:
             if mids is not None and len(needing) == len(reqs)
             else torch.stack([req.kv.mamba_pool_idx for req in reqs])
         ).to(dtype=torch.int32)
-        table.req_index_to_mamba_index_mapping[row_ids] = mamba_index_tensor
+        if indirect:
+            # A retained row may point at an accepted speculative state rather
+            # than the request's persistent slot. Keep that alias and generation
+            # unless this admission binds a new row or allocates a new state.
+            needing_rows_set = set(needing_rows)
+            publish = [
+                i
+                for i, (row, fresh) in enumerate(zip(rows, fresh_rows))
+                if fresh or row in needing_rows_set
+            ]
+            if len(publish) == len(rows):
+                table._publish_mamba_index_mapping(row_ids, mamba_index_tensor)
+            elif publish:
+                indices = async_h2d(publish, dtype=torch.int64, device=table.device)
+                table._publish_mamba_index_mapping(
+                    row_ids.index_select(0, indices),
+                    mamba_index_tensor.index_select(0, indices),
+                )
+        else:
+            table.req_index_to_mamba_index_mapping[row_ids] = mamba_index_tensor
         if tracking:
             ping_pong_tensor = (
                 buffers

@@ -100,6 +100,8 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/kvcache/test_mooncake_head_slice_packing.py",
                 "kernels/ops/gemm/test_ppu_bf16_router_gemm.py",
                 "kernels/ops/moe/test_shared_gate_finalize.py",
+                "kernels/ops/mamba/test_causal_conv1d_slot_indirection.py",
+                "unit/mem_cache/test_mamba_slot_indirection.py",
             ],
         )
 

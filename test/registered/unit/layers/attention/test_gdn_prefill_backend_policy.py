@@ -571,6 +571,50 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
 
+    def test_slot_indirection_rejects_batch_indexed_flashinfer_verify(self):
+        backend = GDNAttnBackend.__new__(GDNAttnBackend)
+        # Only the external FlashInfer constructor and hardware detection are
+        # substituted; exercise the real dispatcher and backend startup guard.
+        for indirect in (False, True):
+            for supports_verify in (False, True):
+                for verify in (None, LinearAttnKernelBackend.TRITON):
+                    with (
+                        self.subTest(
+                            indirect=indirect,
+                            supports_verify=supports_verify,
+                            verify=verify,
+                        ),
+                        patch.object(gdn_backend, "is_cuda", return_value=True),
+                        patch(
+                            "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer."
+                            "FlashInferGDNKernel",
+                            return_value=MagicMock(
+                                supports_target_verify=supports_verify
+                            ),
+                        ),
+                    ):
+                        backend.mamba_slot_indirection = indirect
+                        backends = SimpleNamespace(
+                            decode=LinearAttnKernelBackend.TRITON,
+                            prefill=LinearAttnKernelBackend.FLASHINFER,
+                            verify=verify,
+                        )
+                        if indirect and supports_verify and verify is None:
+                            with self.assertRaisesRegex(
+                                ValueError, "--linear-attn-verify-backend triton"
+                            ):
+                                backend._create_kernel_dispatcher(backends)
+                        else:
+                            dispatcher = backend._create_kernel_dispatcher(backends)
+                            self.assertEqual(
+                                dispatcher.verify_kernel_is_flashinfer,
+                                supports_verify and verify is None,
+                            )
+                            if indirect:
+                                self.assertIsInstance(
+                                    dispatcher.verify_kernel, TritonGDNKernel
+                                )
+
     def test_tree_verify_uses_triton_kernel(self):
         flashinfer_kernel = MagicMock(
             supports_target_verify=True,
