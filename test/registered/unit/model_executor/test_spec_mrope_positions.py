@@ -8,12 +8,16 @@ import pytest
 import torch
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.spec_mrope_delta_cache import SpecMropeDeltaCache
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-_CPU = types.SimpleNamespace(device=torch.device("cpu"))
+_CPU = types.SimpleNamespace(
+    device=torch.device("cpu"),
+    spec_mrope_delta_cache=SpecMropeDeltaCache(model_type="cpu_test"),
+)
 
 
 def _mrope_positions(*, positions, mm_inputs, verify_lens=None):

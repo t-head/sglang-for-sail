@@ -71,7 +71,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
-    async_h2d_stack,
     is_pin_memory_available,
 )
 
@@ -1558,7 +1557,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             for i in range(batch_size)
         ]
         token_deltas = spec_mrope_token_deltas(
-            deltas=async_h2d_stack(mrope_deltas, device=device).reshape(-1),
+            deltas=model_runner.spec_mrope_delta_cache.resolve(
+                deltas=mrope_deltas, device=device
+            ),
             num_tokens=seq_positions.numel(),
             verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )

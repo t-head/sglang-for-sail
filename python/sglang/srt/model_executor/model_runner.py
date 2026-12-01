@@ -466,6 +466,7 @@ class ModelRunner:
 
         # Auxiliary hidden capture: from the draft, or --enable-return-aux-hidden-states.
         self.init_spec_aux_hidden_state()
+        self.init_spec_mrope_delta_cache()
         self.init_nvtx_profiler()
 
         misc_utils.maybe_disable_chunked_prefix_cache(
@@ -634,6 +635,13 @@ class ModelRunner:
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
+        )
+
+    def init_spec_mrope_delta_cache(self):
+        from sglang.srt.model_executor.spec_mrope_delta_cache import SpecMropeDeltaCache
+
+        self.spec_mrope_delta_cache = SpecMropeDeltaCache(
+            model_type=self.model_config.hf_text_config.model_type
         )
 
     def init_nvtx_profiler(self):
