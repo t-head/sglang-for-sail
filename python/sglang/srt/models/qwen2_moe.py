@@ -113,6 +113,7 @@ from sglang.srt.models.utils import (
     silu_and_mul_fp4_quant,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_stream,
@@ -124,6 +125,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
+    is_sail,
     use_intel_amx_backend,
 )
 
@@ -284,6 +286,16 @@ def _smallm_router_topk_output(block, hidden_states):
     return StandardTopKOutput(out[0], out[1], None)
 
 
+def _use_ppu_decode_moe_optimizations(config, *, is_nextn, use_mega_moe):
+    return (
+        getattr(config, "model_type", None) == "qwen4_exp_text"
+        and is_sail()
+        and use_mega_moe
+        and not is_nextn
+        and get_disagg().disaggregation_mode == "decode"
+    )
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -439,6 +451,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
         self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        self.gate._ppu_decode_small_bf16 = _use_ppu_decode_moe_optimizations(
+            config, is_nextn=self.is_nextn, use_mega_moe=self._use_mega_moe
+        )
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size

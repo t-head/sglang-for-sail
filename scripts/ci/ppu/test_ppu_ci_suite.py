@@ -96,6 +96,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/communication/test_engram_gather_peer.py",
                 "kernels/ops/gemm/test_ppu_bf16_dense_gemm.py",
                 "kernels/ops/attention/qsa/test_qsa_shared_k_verify.py",
+                "kernels/ops/gemm/test_ppu_bf16_router_gemm.py",
                 "kernels/ops/mamba/test_causal_conv1d_slot_indirection.py",
                 "unit/mem_cache/test_mamba_slot_indirection.py",
                 "unit/model_executor/test_spec_mrope_delta_cache.py",
