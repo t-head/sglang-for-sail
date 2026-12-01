@@ -2060,6 +2060,10 @@ class Envs:
     # Opt-in PPU DeepSelect kernel route for GLM5.3 DSA top-k (default OFF
     # keeps 0.5.23 auto dispatch).
     SGLANG_DSA_DEEPSELECT = EnvBool(False)
+    # Opt-in PPU DeepSelect fused page-table top-k for decode (PAGED bf16).
+    # Serves the wheel selection through a single page-table gather instead of
+    # the per-query index_select expansion the dsv4 path pays for.
+    SGLANG_DSA_DEEPSELECT_DECODE = EnvBool(False)
     # Enabled for supported CUDA KPool geometry; set to 0 to use ordinary metadata.
     SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
