@@ -4,7 +4,8 @@ const v0523 = "release/v0.5.23";
 const transition = "yuhe/v1.0.0";
 const v100 = "release/v1.0.0";
 const supported = [v0523, transition, v100];
-const supportedHardwareFilters = new Set(["", "all", "zhenwu_m890", "zhenwu_810e"]);
+const concreteHardwarePools = ["zhenwu_m890", "zhenwu_810e"];
+const supportedHardwareFilters = new Set(["", "all", ...concreteHardwarePools]);
 
 function validateHardwareFilter(hardwareFilter) {
   if (hardwareFilter === undefined) return "";
@@ -49,4 +50,46 @@ async function selectRefs({event, activeRefs, target, getHead}) {
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");
 }
 
-module.exports = {selectRefs, validateHardwareFilter};
+async function planDispatchRuns({
+  event,
+  activeRefs,
+  target,
+  hardwareFilter,
+  modelFilter = "",
+  imageTag = "",
+  scheduleImageTagV0523 = "",
+  scheduleImageTagV100 = "",
+  imageDigest = "",
+  skipWheelBuild = false,
+  getHead,
+}) {
+  const normalizedHardware = validateHardwareFilter(hardwareFilter);
+  const normalizedModel = typeof modelFilter === "string" ? modelFilter.replace(/[\s,]+/g, "") : "";
+  const isFanout = event === "schedule" || normalizedHardware === "";
+  if (isFanout && normalizedModel !== "") {
+    throw new Error("model_filter requires explicit hardware_filter (zhenwu_m890 or zhenwu_810e)");
+  }
+  const refs = await selectRefs({event, activeRefs, target, getHead});
+  if (!isFanout) {
+    return {mode: "direct", hardware: normalizedHardware, refs, runs: []};
+  }
+  const runs = [];
+  for (const [version, branch] of [["v0523", refs.v0523], ["v100", refs.v100]]) {
+    if (!branch) continue;
+    for (const hardware of concreteHardwarePools) {
+      const inputs = {target_ref: branch, hardware_filter: hardware};
+      const effectiveImageTag = imageTag || (
+        event === "schedule"
+          ? (version === "v0523" ? scheduleImageTagV0523 : scheduleImageTagV100)
+          : ""
+      );
+      if (effectiveImageTag) inputs.image_tag = effectiveImageTag;
+      if (imageDigest) inputs.image_digest = imageDigest;
+      if (skipWheelBuild === true || skipWheelBuild === "true") inputs.skip_wheel_build = "true";
+      runs.push({version, target_ref: branch, hardware_filter: hardware, inputs});
+    }
+  }
+  return {mode: "fanout", hardware: "", refs, runs};
+}
+
+module.exports = {planDispatchRuns, selectRefs, validateHardwareFilter};
