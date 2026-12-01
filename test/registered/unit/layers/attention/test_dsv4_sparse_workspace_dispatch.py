@@ -162,7 +162,7 @@ class TestDsv4SparseWorkspaceDispatch(CustomTestCase):
                 ordinary.assert_not_called()
             self.assertEqual(
                 buffer.get.call_args.kwargs["retain_for_graph"],
-                ppu and case in ("capture", "breakable", "piecewise"),
+                ppu and case in ("capture", "piecewise"),
             )
 
 

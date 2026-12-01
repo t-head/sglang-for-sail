@@ -129,6 +129,7 @@ class TestSparsePrefillGraphLifetimePPU(CustomTestCase):
         self.assertGreater(expected.abs().max().item(), 0)
         a_ref = weakref.ref(buffer._buffer)
         a_ptr = buffer._buffer.data_ptr()
+        a_bytes = buffer._buffer.numel() * buffer._buffer.element_size()
         torch.cuda.reset_peak_memory_stats(dev)
         break_calls = 0
         self.assertIn(mode, ("standard", "breakable"))
@@ -163,10 +164,13 @@ class TestSparsePrefillGraphLifetimePPU(CustomTestCase):
             self.assertEqual(len(graph._segments), 2)
             self.assertEqual(break_calls, 1)
         after_capture = memory("after_capture")
-        self.assertTrue(buffer._buffer_used_by_graph)
-        self.assertEqual(len(buffer._graph_buffers), 1)
-        self.assertIs(buffer._graph_buffers[0], a_ref())
-        self.assertEqual(buffer._graph_buffers[0].data_ptr(), a_ptr)
+        retained_count = int(mode == "standard")
+        self.assertEqual(buffer._buffer_used_by_graph, bool(retained_count))
+        self.assertEqual(len(buffer._graph_buffers), retained_count)
+        self.assertIsNotNone(a_ref())
+        if retained_count:
+            self.assertIs(buffer._graph_buffers[0], a_ref())
+            self.assertEqual(buffer._graph_buffers[0].data_ptr(), a_ptr)
         eager_output = run(1)
         self.assertFalse(torch.equal(eager_output, expected))
         del eager_output
@@ -176,16 +180,28 @@ class TestSparsePrefillGraphLifetimePPU(CustomTestCase):
         b_bytes = buffer._buffer.numel() * buffer._buffer.element_size()
         self.assertNotEqual(b_ptr, a_ptr)
         self.assertFalse(buffer._buffer_used_by_graph)
-        self.assertEqual(len(buffer._graph_buffers), 1)
-        self.assertGreaterEqual(after_growth - after_capture, b_bytes)
+        self.assertEqual(len(buffer._graph_buffers), retained_count)
+        if retained_count:
+            self.assertIs(buffer._graph_buffers[0], a_ref())
+            self.assertGreaterEqual(after_growth - after_capture, b_bytes)
+        else:
+            self.assertIsNone(a_ref())
+            # Growth replaces A rather than adding B on top of it. Allow
+            # 1 MiB for runtime rounding, less than A's 4 MiB allocation.
+            self.assertAlmostEqual(
+                after_growth - after_capture, b_bytes - a_bytes, delta=1 << 20
+            )
 
         compacted = run(2)
         after_compact = memory("after_compaction")
         self.assertIsNone(buffer._buffer)
         self.assertIsNone(b_ref())
-        self.assertEqual(len(buffer._graph_buffers), 1)
-        self.assertIs(buffer._graph_buffers[0], a_ref())
-        self.assertEqual(buffer._graph_buffers[0].data_ptr(), a_ptr)
+        self.assertEqual(len(buffer._graph_buffers), retained_count)
+        if retained_count:
+            self.assertIs(buffer._graph_buffers[0], a_ref())
+            self.assertEqual(buffer._graph_buffers[0].data_ptr(), a_ptr)
+        else:
+            self.assertIsNone(a_ref())
         # The compacted result remains live; allow 1 MiB for it and runtime rounding.
         self.assertGreaterEqual(after_growth - after_compact, b_bytes - (1 << 20))
         torch.testing.assert_close(compacted, expected, atol=0, rtol=0)
@@ -199,10 +215,13 @@ class TestSparsePrefillGraphLifetimePPU(CustomTestCase):
             torch.testing.assert_close(output, expected, atol=0, rtol=0)
         memory("after_replay")
         self.assertIsNone(b_ref())
-        self.assertEqual(len(buffer._graph_buffers), 1)
-        self.assertEqual(buffer._graph_buffers[0].data_ptr(), a_ptr)
+        self.assertEqual(len(buffer._graph_buffers), retained_count)
+        if retained_count:
+            self.assertEqual(buffer._graph_buffers[0].data_ptr(), a_ptr)
         if mode == "breakable":
             self.assertEqual(break_calls, 3)
+            self.assertIsNone(a_ref())
+            self.assertFalse(buffer._buffer_used_by_graph)
 
 
 if __name__ == "__main__":

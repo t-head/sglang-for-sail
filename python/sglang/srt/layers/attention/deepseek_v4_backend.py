@@ -4748,10 +4748,15 @@ class DeepseekV4AttnBackend(
 
         workspace_rows = n_compressed + cache.swa_token_ids.shape[0]
         is_ppu = get_platform().is_ppu
-        workspace_used_by_graph = is_ppu and (
+        retain_workspace_for_graph = is_ppu and (
             torch.cuda.is_current_stream_capturing()
-            or _current_capture_var.get() is not None
             or is_in_tc_piecewise_cuda_graph()
+        )
+        # Breakable Prefill executes attention eagerly and copies its output to
+        # the next graph segment. Keep its capture path free of dynamic
+        # compaction without pinning scratch that no captured segment reads.
+        skip_dynamic_compaction = retain_workspace_for_graph or (
+            is_ppu and _current_capture_var.get() is not None
         )
         if (
             # MegaAttention owns the FP8 output and scale contract.
@@ -4764,7 +4769,7 @@ class DeepseekV4AttnBackend(
             and not self.sparse_prefill_kv_buffer.can_reuse_bf16(workspace_rows)
             and is_ppu
             and not use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
-            and not workspace_used_by_graph
+            and not skip_dynamic_compaction
         ):
             self.sparse_prefill_kv_buffer.release_eager_bf16()
             kv, indices = compact_sparse_prefill_kv(
@@ -4795,7 +4800,7 @@ class DeepseekV4AttnBackend(
 
         if compress_ratio == 0:
             workspace = self.sparse_prefill_kv_buffer.get(
-                workspace_rows, retain_for_graph=workspace_used_by_graph
+                workspace_rows, retain_for_graph=retain_workspace_for_graph
             )
             swa_slice = workspace
         else:
@@ -4808,7 +4813,7 @@ class DeepseekV4AttnBackend(
                     flat_token_ids.data_ptr(),
                     n_compressed,
                 ),
-                retain_for_graph=workspace_used_by_graph,
+                retain_for_graph=retain_workspace_for_graph,
             )
             if not compressed_filled:
                 compressed_slice = workspace[:n_compressed]
