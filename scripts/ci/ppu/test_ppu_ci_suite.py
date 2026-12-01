@@ -104,6 +104,8 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/communication/test_engram_gather_peer.py",
                 "kernels/ops/gemm/test_ppu_bf16_dense_gemm.py",
                 "kernels/ops/kvcache/test_mooncake_head_slice_packing.py",
+                "kernels/ops/gemm/test_ppu_bf16_router_gemm.py",
+                "kernels/ops/moe/test_shared_gate_finalize.py",
             ],
         )
 
@@ -158,13 +160,13 @@ class TestPPUCISuite(unittest.TestCase):
                 (
                     "test",
                     (
-                        ("Test Summary: 22/22 passed", 0, 0),
-                        ("Test Summary: 21/21 passed", 0, 1),
-                        ("Test Summary: 20/20 passed", 0, 1),
+                        ("Test Summary: 24/24 passed", 0, 0),
+                        ("Test Summary: 23/23 passed", 0, 1),
+                        ("Test Summary: 22/22 passed", 0, 1),
                         ("Test Summary: 9/9 passed", 0, 1),
                         ("Test Summary: 9/10 passed", 0, 1),
-                        ("Test Summary: 22/22 passed", 7, 7),
-                        ("Test Summary: 22/22 passed (incomplete)", 0, 1),
+                        ("Test Summary: 24/24 passed", 7, 7),
+                        ("Test Summary: 24/24 passed (incomplete)", 0, 1),
                         ("", 0, 1),
                     ),
                 ),
