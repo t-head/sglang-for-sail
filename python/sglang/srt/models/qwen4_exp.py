@@ -150,10 +150,25 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
         # layers. For 8 buckets / 16K tokens / topk512 / 12 layers: 3 GiB -> 384 MiB
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
-        output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
+        width = topk.shape[1]
+        indexer = getattr(layer, "indexer", None)
+        if (
+            indexer is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and width == indexer.block_topk
+        ):
+            # Both logical and compressed-format batches can replay this graph.
+            width = indexer.token_topk + indexer.compress_ratio - 1
+        output = topk.new_empty((hidden_states.shape[0], width))
         layer._qsa_prefill_topk_bridges.insert(0, output)
-    output.fill_(0)
-    output[: topk.shape[0]].copy_(topk)
+    if topk.shape[1] == output.shape[1]:
+        output.fill_(0)
+        output[: topk.shape[0]].copy_(topk)
+    else:
+        # The backend reads only this prefix for a compressed-format batch.
+        assert topk.shape[1] == layer.indexer.block_topk < output.shape[1]
+        output[: topk.shape[0], : topk.shape[1]].copy_(topk)
+        output[topk.shape[0] :].zero_()
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:

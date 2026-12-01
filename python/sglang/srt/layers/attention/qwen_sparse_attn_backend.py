@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     compressed_decode_view,
 )
 from sglang.srt.layers.attention.qsa.sparse_attn import (
+    expand_qsa_blocks_to_physical_slots,
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
@@ -57,6 +58,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_spec, get_stream
 from sglang.srt.utils import (
+    get_device_sm,
     is_hip,
     is_sail,
     is_sm100_supported,
@@ -839,6 +841,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 self._can_defer_block_expansion(forward_batch.forward_mode)
                 and decode_logical_positions is not None
             ),
+            defer_prefill_block_expansion=self._can_defer_prefill_block_expansion(
+                forward_batch, token_slot_table
+            ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
         )
         return QwenSparseAttnMetadata(
@@ -1442,6 +1447,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             and (forward_mode.is_decode() or forward_mode.is_target_verify())
         )
 
+    def _can_defer_prefill_block_expansion(self, forward_batch, slot_table):
+        return (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and getattr(forward_batch, "_original_forward_mode", None) is None
+            and getattr(forward_batch, "attn_cp_metadata", None) is None
+            and self._mtp_shared_sparse_indices is None
+            and self.qsa_profile is not None
+            and self.compress_ratio == 4
+            and self.qsa_profile.block_topk == 512
+            and slot_table.is_cuda
+            and slot_table.shape[1] > 0
+            and envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get()
+            and envs.SGLANG_SAIL_QSA_FA3_FUSED_SLOTS.get()
+            and is_sail()
+            and get_device_sm() == 89
+            and _resolve_ppu_fa3_qsa_with_kvcache() is not None
+        )
+
     def _uses_block_indices(self, indices):
         return (
             self.qsa_profile is not None
@@ -1584,6 +1607,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         max_seqlen_q: int,
         *,
         use_fused_slot_mapping: bool = False,
+        block_query_positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
@@ -1609,7 +1633,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             slot_table = metadata.token_slot_table
             table_rows = sequence_ids
-        if (
+        if block_query_positions is not None:
+            slots = expand_qsa_blocks_to_physical_slots(
+                topk_indices,
+                block_query_positions,
+                metadata.sequence_lengths,
+                metadata.token_to_batch_idx,
+                metadata.token_slot_table,
+            )
+        elif (
             use_fused_slot_mapping
             and topk_indices.is_cuda
             and slot_table is not None
@@ -1699,7 +1731,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
 
-        topk_indices = topk_indices.to(torch.int32).contiguous()
+        metadata = self.forward_metadata
+        indexer = metadata.indexer_metadata if metadata is not None else None
+        block_query_positions = None
+        if indexer is not None and indexer.defer_prefill_block_expansion:
+            block_query_positions = forward_batch.positions.flatten()[:num_valid_rows]
+            # The breakable graph bridge has a fixed width. Only its prefix
+            # contains selections when this batch uses the compressed format.
+            topk_indices = topk_indices[:, : self.qsa_profile.block_topk]
+        else:
+            topk_indices = topk_indices.to(torch.int32).contiguous()
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
         sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
         prefix_lens = [
@@ -1730,8 +1771,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                         not metadata.is_cuda_graph
                         and envs.SGLANG_SAIL_QSA_FA3_FUSED_SLOTS.get()
                     ),
+                    block_query_positions=block_query_positions,
                 )
                 return self._pad_extend_output(output, num_output_rows)
+        if block_query_positions is not None:
+            topk_indices = expand_qsa_block_indices(
+                topk_indices,
+                block_query_positions,
+                indexer.get_seqlens_expanded(),
+                self.compress_ratio,
+                self.qsa_profile.budget,
+            )
         if not any(prefix_lens):
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),

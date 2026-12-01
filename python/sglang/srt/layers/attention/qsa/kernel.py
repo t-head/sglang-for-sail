@@ -142,27 +142,19 @@ def torch_expand_qsa_block_indices(
 
 
 @triton.jit
-def _expand_qsa_block_indices_kernel(
-    block_indices,
-    query_positions,
-    sequence_lengths,
-    output,
-    block_stride: tl.constexpr,
-    output_stride: tl.constexpr,
+def _expand_qsa_block_row(
+    block_row,
+    query_position,
+    sequence_length,
+    cols,
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     TOKEN_TOPK: tl.constexpr,
-    FINAL_TOPK: tl.constexpr,
-    OUTPUT_BLOCK_SIZE: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    cols = tl.arange(0, OUTPUT_BLOCK_SIZE)
-    sequence_length = tl.load(sequence_lengths + row)
-
     source_block_cols = cols // COMPRESS_RATIO
     offsets = cols % COMPRESS_RATIO
     blocks = tl.load(
-        block_indices + row * block_stride + source_block_cols,
+        block_row + source_block_cols,
         mask=(cols < TOKEN_TOPK) & (source_block_cols < BLOCK_TOPK),
         other=-1,
     )
@@ -179,7 +171,7 @@ def _expand_qsa_block_indices_kernel(
             (cols < BLOCK_TOPK)
             & (
                 tl.load(
-                    block_indices + row * block_stride + cols,
+                    block_row + cols,
                     mask=cols < BLOCK_TOPK,
                     other=-1,
                 )
@@ -190,7 +182,6 @@ def _expand_qsa_block_indices_kernel(
     )
     valid_token_count = tl.minimum(valid_block_count * COMPRESS_RATIO, TOKEN_TOPK)
 
-    query_position = tl.load(query_positions + row)
     visible_tokens = query_position + 1
     tail_start = (visible_tokens // COMPRESS_RATIO) * COMPRESS_RATIO
     tail_offset = cols - valid_token_count
@@ -203,10 +194,37 @@ def _expand_qsa_block_indices_kernel(
         & (tail < sequence_length)
     )
 
-    result = tl.where(
+    return tl.where(
         expanded_valid & (cols < valid_token_count),
         expanded,
         tl.where(tail_valid, tail, -1),
+    )
+
+
+@triton.jit
+def _expand_qsa_block_indices_kernel(
+    block_indices,
+    query_positions,
+    sequence_lengths,
+    output,
+    block_stride: tl.constexpr,
+    output_stride: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    TOKEN_TOPK: tl.constexpr,
+    FINAL_TOPK: tl.constexpr,
+    OUTPUT_BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, OUTPUT_BLOCK_SIZE)
+    result = _expand_qsa_block_row(
+        block_indices + row * block_stride,
+        tl.load(query_positions + row),
+        tl.load(sequence_lengths + row),
+        cols,
+        BLOCK_TOPK,
+        COMPRESS_RATIO,
+        TOKEN_TOPK,
     )
     tl.store(
         output + row * output_stride + cols,

@@ -190,6 +190,39 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         self.assertEqual(len(layer._qsa_prefill_topk_bridges), 1)
         self.assertEqual(captured.tolist(), [[5, 5]] * 2 + [[0, 0]] * 4)
 
+    def test_qsa_bridge_accepts_both_prefill_selection_formats(self):
+        from sglang.srt.models import qwen4_exp
+
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        layer = SimpleNamespace(
+            _qsa_prefill_topk_bridges=[],
+            indexer=SimpleNamespace(block_topk=512, token_topk=2048, compress_ratio=4),
+            _compute_qsa_topk_indices_eager=Mock(),
+        )
+        compressed = torch.full((2, 512), 3, dtype=torch.int32)
+        expanded = torch.full((3, 2051), 5, dtype=torch.int32)
+        layer._compute_qsa_topk_indices_eager.side_effect = [
+            compressed,
+            expanded,
+            compressed,
+        ]
+        with patch.object(
+            qwen4_exp,
+            "get_tc_piecewise_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ):
+            call = qwen4_exp._breakable_qsa_indexer.run_eager
+            hidden_states = torch.empty(4, 8)
+            call(layer, hidden_states, None, None)
+            (bridge,) = layer._qsa_prefill_topk_bridges
+            self.assertEqual(bridge.shape, (4, 2051))
+            self.assertTrue(torch.equal(bridge[:2, :512], compressed))
+            call(layer, hidden_states, None, bridge)
+            self.assertTrue(torch.equal(bridge[:3], expanded))
+            call(layer, hidden_states, None, bridge)
+            self.assertTrue(torch.equal(bridge[:2, :512], compressed))
+            self.assertEqual(torch.count_nonzero(bridge[2:]).item(), 0)
+
     def test_qsa_idle_replay_clears_bridge_without_reading_stale_metadata(self):
         from sglang.srt.models import qwen4_exp
 

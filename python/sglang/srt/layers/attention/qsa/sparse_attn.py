@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.attention.qsa.kernel import _expand_qsa_block_row
 from sglang.srt.utils import get_device_sm, is_sail
 
 _H20_CONFIGS = [
@@ -586,6 +587,94 @@ def resolve_qsa_physical_slots(
             BLOCK=triton.next_power_of_2(width),
             SHARED_ROW_IDS=table_rows is sequence_ids,
             num_warps=4,
+        )
+    return output
+
+
+@triton.jit
+def _expand_qsa_blocks_to_physical_slots_kernel(
+    block_indices,
+    query_positions,
+    sequence_lengths,
+    sequence_ids,
+    slot_table,
+    output,
+    num_sequences,
+    table_height,
+    table_width,
+    table_row_stride,
+    table_col_stride,
+    block_row_stride: tl.constexpr,
+    position_stride: tl.constexpr,
+    length_stride: tl.constexpr,
+    sequence_id_stride: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    sequence_id = tl.load(sequence_ids + row * sequence_id_stride).to(tl.int64)
+    valid_sequence = (
+        (sequence_id >= 0) & (sequence_id < num_sequences) & (sequence_id < table_height)
+    )
+    length = tl.load(
+        sequence_lengths + sequence_id * length_stride, mask=valid_sequence, other=0
+    ).to(tl.int32)
+    logical = _expand_qsa_block_row(
+        block_indices + row * block_row_stride,
+        tl.load(query_positions + row * position_stride),
+        length,
+        cols,
+        512,
+        4,
+        2048,
+    )
+    safe_col = tl.minimum(logical, table_width - 1).to(tl.int64)
+    physical = tl.load(
+        slot_table + sequence_id * table_row_stride + safe_col * table_col_stride,
+        mask=valid_sequence & (cols < WIDTH) & (logical >= 0) & (logical < length),
+        other=-1,
+    )
+    tl.store(output + row * WIDTH + cols, physical, mask=cols < WIDTH)
+
+
+def expand_qsa_blocks_to_physical_slots(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    slot_table: torch.Tensor,
+) -> torch.Tensor:
+    """Expand 512 ordered ratio-4 blocks and map directly to native FA3 slots."""
+    rows, block_topk = block_indices.shape
+    if block_topk != 512 or block_indices.stride(1) != 1 or slot_table.shape[1] == 0:
+        raise ValueError(
+            "QSA FA3 slot expansion requires 512 ordered blocks and a slot table"
+        )
+    if query_positions.numel() != rows or sequence_ids.numel() != rows:
+        raise ValueError(
+            "QSA positions and request mapping must match selected block rows"
+        )
+    width = 2051  # 2048 tokens from complete blocks and up to three tail tokens.
+    output = torch.empty((rows, width), dtype=torch.int32, device=block_indices.device)
+    if rows:
+        _expand_qsa_blocks_to_physical_slots_kernel[(rows,)](
+            block_indices,
+            query_positions,
+            sequence_lengths,
+            sequence_ids,
+            slot_table,
+            output,
+            sequence_lengths.numel(),
+            *slot_table.shape,
+            *slot_table.stride(),
+            block_indices.stride(0),
+            query_positions.stride(0),
+            sequence_lengths.stride(0),
+            sequence_ids.stride(0),
+            WIDTH=width,
+            BLOCK=triton.next_power_of_2(width),
+            num_warps=8,
         )
     return output
 

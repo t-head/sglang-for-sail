@@ -413,6 +413,100 @@ def test_qsa_fused_slots_long_prefill_matches_reference():
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+def test_compact_prefill_follows_fused_slot_setting(monkeypatch, setting):
+    backend = QwenSparseAttnBackend()
+    backend.qsa_profile = SimpleNamespace(block_topk=512)
+    batch = SimpleNamespace(forward_mode=backend_module.ForwardMode.EXTEND)
+    table = SimpleNamespace(is_cuda=True, shape=(1, 4096))
+    monkeypatch.setattr(backend_module, "is_sail", lambda: True)
+    monkeypatch.setattr(backend_module, "get_device_sm", lambda: 89)
+    monkeypatch.setattr(backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", lambda: True)
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    if setting is None:
+        monkeypatch.delenv("SGLANG_SAIL_QSA_FA3_FUSED_SLOTS", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_FUSED_SLOTS", setting)
+    assert backend._can_defer_prefill_block_expansion(batch, table) is (setting == "1")
+
+
+def test_qsa_prefill_expands_strided_blocks_to_physical_slots():
+    _require_890p()
+    device = "cuda"
+    # Match the compact prefix of a legacy-width breakable graph bridge.
+    blocks = torch.full((6, 2051), -1, dtype=torch.int32, device=device)[:, :512]
+    blocks[3, :2] = torch.tensor([1, 0], device=device)
+    blocks[4] = torch.arange(511, -1, -1, device=device)
+    blocks[5, :2] = torch.tensor([0, 0], device=device)
+    positions = torch.tensor([0, 1, 2, 10, 2050, 5], device=device)
+    lengths = torch.tensor([11, 2051], dtype=torch.int32, device=device)
+    sequence_ids = torch.tensor([0, 0, 0, 0, 1, 0], dtype=torch.int32, device=device)
+    table = torch.arange(4100, dtype=torch.int32, device=device).reshape(2, 2050)
+    table = table.flip(1)
+    expanded = backend_module.expand_qsa_block_indices(
+        blocks, positions, lengths[sequence_ids.long()], 4, 2048
+    )
+    metadata = QwenSparseAttnMetadata(
+        sequence_lengths=lengths,
+        token_to_batch_idx=sequence_ids,
+        token_slot_table=table,
+        indexer_metadata=None,
+    )
+    expected = QwenSparseAttnBackend()._logical_to_physical(expanded, metadata)
+    actual = backend_module.expand_qsa_blocks_to_physical_slots(
+        blocks, positions, lengths, sequence_ids, table
+    )
+    assert actual.dtype == torch.int32 and actual.is_contiguous()
+    assert torch.equal(actual, expected)
+
+
+def test_qsa_prefill_expands_compressed_bridge_on_fa3_fallback(monkeypatch):
+    _require_890p()
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    backend = QwenSparseAttnBackend()
+    backend.compress_ratio = 4
+    backend.qsa_profile = SimpleNamespace(block_topk=512, budget=2048)
+    monkeypatch.setattr(backend, "_fa3_qsa_supported", lambda *args: False)
+    device = "cuda"
+    q = torch.zeros(2, 6, 256, dtype=torch.bfloat16, device=device)
+    kv = torch.zeros(2, 1, 256, dtype=q.dtype, device=device)
+    backend.token_to_kv_pool = SimpleNamespace(
+        get_key_buffer=lambda _: kv, get_value_buffer=lambda _: kv
+    )
+    lengths = torch.tensor([2], dtype=torch.int32, device=device)
+    backend.forward_metadata = QwenSparseAttnMetadata(
+        sequence_lengths=lengths,
+        token_to_batch_idx=torch.zeros(2, dtype=torch.int32, device=device),
+        token_slot_table=torch.arange(2, dtype=torch.int32, device=device)[None, :],
+        indexer_metadata=SimpleNamespace(
+            defer_prefill_block_expansion=True,
+            get_seqlens_expanded=lambda: lengths.expand(2),
+        ),
+    )
+    # The unused suffix intentionally carries stale logical indices.
+    bridge = torch.zeros(2, 2051, dtype=torch.int32, device=device)
+    bridge[:, :512] = -1
+    expected = torch.full_like(bridge, -1)
+    expected[0, 0] = expected[1, 0] = 0
+    expected[1, 1] = 1
+
+    def triton_fallback(q, k, v, max_seqlen, indices, cu_q, scale):
+        assert torch.equal(indices, expected)
+        return q
+
+    monkeypatch.setattr(backend_module, "sparse_gqa_fwd_interface_triton", triton_fallback)
+    layer = SimpleNamespace(tp_q_head_num=6, head_dim=256, layer_id=3, scaling=1 / 16)
+    batch = SimpleNamespace(
+        positions=torch.arange(2, device=device),
+        forward_mode=None,
+        extend_seq_lens=lengths,
+        extend_seq_lens_cpu=[2],
+        seq_lens_cpu=[2],
+    )
+    actual = backend.forward_extend(q, kv, kv, layer, batch, False, bridge)
+    assert torch.equal(actual, q.flatten(1))
+
+
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize(
     "fused_slots", [None, "0", "1"], ids=["unset", "baseline", "fused"]
