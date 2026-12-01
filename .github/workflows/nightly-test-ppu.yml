@@ -32,7 +32,7 @@ on:
         type: string
         default: ''
       hardware_filter:
-        description: Optional target hardware pool (all, zhenwu_m890, or zhenwu_810e; blank = all)
+        description: Target hardware pool (zhenwu_m890 or zhenwu_810e required for Nightly dispatches)
         type: string
         default: ''
   workflow_call:
@@ -92,14 +92,15 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Share the Nightly lock across releases per hardware pool, including direct dispatch.
+  # Serialize Nightly runs per hardware pool; unpooled Nightly dispatches get a
+  # per-run group and fail closed in plan before submitting any cluster jobs.
   group: ${{ (inputs.tier || 'model_sanity') == 'model_sanity' &&
     (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
     (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
     ((inputs.hardware_filter == 'zhenwu_m890' && 'sglang-ppu-nightly-m890') ||
      (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
-     'sglang-ppu-nightly') ||
+     format('sglang-ppu-nightly-unpooled-{0}', github.run_id)) ||
     format('ppu-{0}-{1}-{2}', inputs.tier || 'model_sanity', github.ref, github.run_id) }}
   queue: max
 
@@ -177,6 +178,8 @@ jobs:
         id: plan
         env:
           APPROVED_SHA: ${{ needs.pr-gate.outputs.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
           INPUT_REF: ${{ inputs.ref || '' }}
           INPUT_TARGET_REF: ${{ inputs.target_ref || '' }}
           MODEL_FILTER: ${{ inputs.model_filter || '' }}
@@ -207,6 +210,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [[ "$TIER" == model_sanity && -z "$EFFECTIVE_HARDWARE" && ( "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ) && ( "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@* || "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@* ) ]]; then
+            echo "::error::Nightly model_sanity dispatches require hardware_filter=zhenwu_m890 or zhenwu_810e (use nightly-dispatch-ppu.yml to fan out across pools)" >&2
+            exit 1
+          fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
             select_args+=(--hardware "$EFFECTIVE_HARDWARE")
