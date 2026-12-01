@@ -4,6 +4,15 @@ const v0523 = "release/v0.5.23";
 const transition = "yuhe/v1.0.0";
 const v100 = "release/v1.0.0";
 const supported = [v0523, transition, v100];
+const supportedHardwareFilters = new Set(["", "all", "zhenwu_m890", "zhenwu_810e"]);
+
+function validateHardwareFilter(hardwareFilter) {
+  if (hardwareFilter === undefined) return "";
+  if (typeof hardwareFilter !== "string" || !supportedHardwareFilters.has(hardwareFilter)) {
+    throw new Error("hardware_filter must be empty, all, zhenwu_m890, or zhenwu_810e");
+  }
+  return hardwareFilter === "all" ? "" : hardwareFilter;
+}
 
 async function headOrNull(getHead, branch) {
   try {
@@ -40,4 +49,4 @@ async function selectRefs({event, activeRefs, target, getHead}) {
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");
 }
 
-module.exports = {selectRefs};
+module.exports = {selectRefs, validateHardwareFilter};

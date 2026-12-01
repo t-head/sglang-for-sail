@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {resolve} = require("node:path");
 const test = require("node:test");
-const {selectRefs} = require("./nightly_dispatch.cjs");
+const {selectRefs, validateHardwareFilter} = require("./nightly_dispatch.cjs");
 
 function extractPlannerScript() {
   const workflow = readFileSync(
@@ -304,4 +304,60 @@ test("extractJobSecrets detects missing binding moved to another job or plan.env
     "      PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}\n      PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}\n",
   );
   assert.throws(() => extractJobSecrets(duplicatedInJob, "release-v0523"), /Duplicate secret/);
+});
+
+test("validateHardwareFilter and nightly-dispatch-ppu enforce hardware-isolated concurrency", async t => {
+  assert.equal(validateHardwareFilter(undefined), "");
+  assert.equal(validateHardwareFilter(""), "");
+  assert.equal(validateHardwareFilter("all"), "");
+  assert.equal(validateHardwareFilter("zhenwu_m890"), "zhenwu_m890");
+  assert.equal(validateHardwareFilter("zhenwu_810e"), "zhenwu_810e");
+  for (const bad of ["810e", "m890", "ZHENWU_810E", " zhenwu_810e ", 123]) {
+    assert.throws(() => validateHardwareFilter(bad), /hardware_filter/);
+  }
+
+  const workflow = readFileSync(
+    resolve(__dirname, "../../../.github/workflows/nightly-dispatch-ppu.yml"),
+    "utf8",
+  );
+  assert.match(workflow, /^\s+hardware_filter:\s*$/m);
+  assert.match(workflow, /sglang-ppu-nightly-dispatch-m890/);
+  assert.match(workflow, /sglang-ppu-nightly-dispatch-810e/);
+  const hwForwards = workflow.match(/^\s+hardware_filter:\s+\$\{\{\s*inputs\.hardware_filter \|\| ''\s*\}\}\s*$/gm) || [];
+  assert.equal(hwForwards.length, 2, "both release-v0523 and release-v100 must forward hardware_filter");
+
+  const script = extractPlannerScript();
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runPlanner = new AsyncFunction("github", "context", "core", "require", script);
+  const repoRoot = resolve(__dirname, "../../..");
+  const localRequire = id => require(resolve(repoRoot, id));
+
+  const prevTarget = process.env.TARGET;
+  const prevActive = process.env.ACTIVE_REFS;
+  const prevHw = process.env.HARDWARE_FILTER;
+  t.after(() => {
+    if (prevTarget === undefined) delete process.env.TARGET;
+    else process.env.TARGET = prevTarget;
+    if (prevActive === undefined) delete process.env.ACTIVE_REFS;
+    else process.env.ACTIVE_REFS = prevActive;
+    if (prevHw === undefined) delete process.env.HARDWARE_FILTER;
+    else process.env.HARDWARE_FILTER = prevHw;
+  });
+
+  const outputs = {};
+  const core = {setOutput: (k, v) => { outputs[k] = v; }};
+  const context = {
+    eventName: "workflow_dispatch",
+    repo: {owner: "t-head", repo: "sglang-for-sail"},
+  };
+  const githubStub = {rest: {repos: {getBranch: async () => ({data: {commit: {sha: "a".repeat(40)}}})}}};
+
+  process.env.TARGET = "release/v0.5.23";
+  delete process.env.ACTIVE_REFS;
+  process.env.HARDWARE_FILTER = "bad_hw";
+  await assert.rejects(() => runPlanner(githubStub, context, core, localRequire), /hardware_filter/);
+
+  process.env.HARDWARE_FILTER = "zhenwu_810e";
+  await runPlanner(githubStub, context, core, localRequire);
+  assert.deepEqual(outputs, {v0523: "release/v0.5.23", v100: ""});
 });

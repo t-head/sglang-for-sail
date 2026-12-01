@@ -25,15 +25,22 @@ on:
         description: 'Skip wheel build and run directly inside the prebuilt runtime image'
         type: boolean
         default: false
+      hardware_filter:
+        description: 'Optional target hardware pool (all, zhenwu_m890, or zhenwu_810e; blank = all)'
+        type: string
+        default: ''
 
 permissions:
   actions: read
   contents: read
   pull-requests: read
 
-# One dispatcher run owns the queue until both versions have finished.
+# Isolate Nightly dispatch queues per hardware pool while serializing same-pool runs.
 concurrency:
-  group: sglang-ppu-nightly-dispatch
+  group: >-
+    ${{ inputs.hardware_filter == 'zhenwu_m890' && 'sglang-ppu-nightly-dispatch-m890' ||
+        (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-dispatch-810e' ||
+         'sglang-ppu-nightly-dispatch') }}
   queue: max
 
 jobs:
@@ -55,9 +62,11 @@ jobs:
         env:
           TARGET: ${{ inputs.target_ref }}
           ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
+          HARDWARE_FILTER: ${{ inputs.hardware_filter }}
         with:
           script: |
-            const {selectRefs} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const {selectRefs, validateHardwareFilter} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            validateHardwareFilter(process.env.HARDWARE_FILTER);
             const getHead = async branch => {
               try {
                 const {data} = await github.rest.repos.getBranch({...context.repo, branch});
@@ -81,6 +90,7 @@ jobs:
     with:
       target_ref: ${{ needs.plan.outputs.v0523 }}
       model_filter: ${{ inputs.model_filter || '' }}
+      hardware_filter: ${{ inputs.hardware_filter || '' }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
@@ -103,6 +113,7 @@ jobs:
     with:
       target_ref: ${{ needs.plan.outputs.v100 }}
       model_filter: ${{ inputs.model_filter || '' }}
+      hardware_filter: ${{ inputs.hardware_filter || '' }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
