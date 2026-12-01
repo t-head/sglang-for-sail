@@ -2460,16 +2460,36 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
         from sglang.srt.layers import deep_gemm_wrapper
 
-        assert self.config.gemm1_alpha is None or self.config.activation == "situ", (
-            "oai-swiglu (MiniMax-M3 / gpt-oss) is not supported on the masked "
-            "mxfp4 path: silu_and_mul_masked_post_quant_mxfp4 has no "
-            "alpha/clamp-limit variant, and neither the Triton alpha branch "
-            "nor downcast_to_mxfp4 produces the e2m1 + [E, S//2, T] scale "
-            "layout that grouped_gemm_nt_f4f4bf16_masked expects. Use "
-            "--deepep-mode normal, or disable the deep_gemm MoE runner. "
-            "(SiTU / Kimi-K3 is exempt: it reuses gemm1_alpha as situ_beta and "
-            "is served by the dedicated situ branch further below.)"
+        use_oai = (
+            self.config.gemm1_alpha is not None and self.config.activation != "situ"
         )
+        if use_oai:
+            if not _is_sail:
+                raise NotImplementedError(
+                    "masked MXFP4 OAI is only supported on SAIL; use "
+                    "--deepep-mode normal, or disable the deep_gemm MoE runner."
+                )
+            if self.config.gate_up_interleaved:
+                raise NotImplementedError(
+                    "masked MXFP4 OAI only supports the [gate | up] layout."
+                )
+            if self.config.gemm1_clamp_limit is None or self.swiglu_limit is not None:
+                raise ValueError(
+                    "OAI requires gemm1_clamp_limit and cannot be combined with swiglu_limit."
+                )
+            if self.config.gemm1_clamp_limit < 0:
+                raise ValueError("OAI requires a non-negative gemm1_clamp_limit.")
+            # The fused kernel's OAI branch hardcodes (up + 1).
+            if self.config.gemm1_beta not in (None, 1.0):
+                raise ValueError(
+                    "masked MXFP4 OAI only supports gemm1_beta=None or 1.0."
+                )
+        elif (
+            _is_sail
+            and self.config.activation != "situ"
+            and self.config.gemm1_clamp_limit is not None
+        ):
+            raise ValueError("masked MXFP4 gemm1_clamp_limit requires gemm1_alpha.")
 
         hidden_states = runner_input.hidden_states
         hidden_states_scale = runner_input.hidden_states_scale
@@ -2532,6 +2552,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 masked_m,
                 swiglu_limit=swiglu_limit_arg,
                 expected_m=expected_m,
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
             )
         else:
             from sglang.kernels.ops.moe.ep_moe_kernels import (
@@ -3852,10 +3874,9 @@ def _apply_oai_swiglu(
         up   = clamp(u, min=-L, max=L)
         out  = gate * sigmoid(gate * alpha) * (up + 1)
 
-    Neither the JIT silu+mul(+quant) kernels nor _legacy_silu_and_mul carries
-    alpha / L, so falling through to them silently computes plain silu(g)*u and
-    corrupts every MoE output. Each runner branch must route through here
-    whenever config.gemm1_alpha is set.
+    Generic SiLU branches and _legacy_silu_and_mul do not carry alpha / L.
+    Each runner must choose an explicit OAI path: SAIL masked MXFP4 uses the
+    fused OAI JIT, while contiguous paths quantize this BF16 result separately.
 
     Computed in fp32 to match the masked Triton kernel that serves the same
     activation on the standard / DeepEP-LL paths. Plain torch ops rather than
