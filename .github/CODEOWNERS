@@ -123,6 +123,7 @@
 # --- PPU Recipe CI Infrastructure & Gate Policies (auto-request review) ---
 /scripts/ci/ppu/                                     @Yunzshi310 @zhuyonghong5117
 /test/ppu/policy/                                    @Yunzshi310 @zhuyonghong5117
+/test/ppu/golden/                                    @Yunzshi310 @zhuyonghong5117
 /test/ppu/AUTHORING.md                               @Yunzshi310 @zhuyonghong5117
 /.github/workflows/*ppu*                             @Yunzshi310 @zhuyonghong5117
 
