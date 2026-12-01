@@ -841,6 +841,17 @@ class DeepseekSparseAttnBackend(
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._indexer_is_draft_worker = model_runner.is_draft_worker
+        self._ppu_native_flashmla = None
+        if (
+            _is_sail
+            and not self._indexer_is_draft_worker
+            and envs.SGLANG_PPU_FLASHMLA_NATIVE_PREFILL.get()
+        ):
+            from sglang.srt.hardware_backend.ppu.attention import native_flash_mla
+
+            if native_flash_mla.supports_backend(self):
+                self._ppu_native_flashmla = native_flash_mla.get_api()
 
         # Unsupported flashmla_sparse_q8 configs must fail at launch, not mid-forward.
         _validate_flashmla_sparse_q8_backend(
@@ -2857,6 +2868,23 @@ class DeepseekSparseAttnBackend(
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
                 q_all = self._flashmla_kv_q(q_nope, q_rope)
+            if self._ppu_native_flashmla is not None and attn_sink is None:
+                from sglang.srt.hardware_backend.ppu.attention.native_flash_mla import (
+                    try_prefill,
+                )
+
+                output = try_prefill(
+                    self._ppu_native_flashmla,
+                    self,
+                    forward_batch,
+                    q_all,
+                    kv_cache,
+                    page_table_1,
+                    layer.scaling,
+                    layer.v_head_dim,
+                )
+                if output is not None:
+                    return output
             return self._forward_flashmla_kv(
                 q_all=q_all,
                 kv_cache=kv_cache,
