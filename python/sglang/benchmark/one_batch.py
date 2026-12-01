@@ -495,6 +495,8 @@ def prepare_synthetic_inputs_for_latency_test(
 
 
 class TreeCacheNamespace(SimpleNamespace):
+    metrics_collector = None
+
     def supports_swa(self) -> bool:
         return False
 
