@@ -95,6 +95,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/activation/test_situ_and_mul.py",
                 "kernels/ops/moe/test_mask_topk_ids_to_int64.py",
                 "kernels/ops/quantization/test_sail_mxfp4.py",
+                "kernels/ops/attention/test_dsa_sail_flashmla_q8.py",
                 "kernels/ops/attention/test_dsa_tilelang_sparse_layout.py",
                 "kernels/ops/attention/test_gdn_pla_prefill.py",
                 "kernels/ops/attention/dsv4/test_index_q_rope_pack_weights.py",
@@ -102,6 +103,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/attention/test_minimax_m3_msa_ppu_page_table_tail.py",
                 "kernels/ops/communication/test_engram_gather_peer.py",
                 "kernels/ops/gemm/test_ppu_bf16_dense_gemm.py",
+                "kernels/ops/kvcache/test_mooncake_head_slice_packing.py",
             ],
         )
 
@@ -156,13 +158,13 @@ class TestPPUCISuite(unittest.TestCase):
                 (
                     "test",
                     (
-                        ("Test Summary: 20/20 passed", 0, 0),
-                        ("Test Summary: 19/19 passed", 0, 1),
-                        ("Test Summary: 18/18 passed", 0, 1),
+                        ("Test Summary: 22/22 passed", 0, 0),
+                        ("Test Summary: 21/21 passed", 0, 1),
+                        ("Test Summary: 20/20 passed", 0, 1),
                         ("Test Summary: 9/9 passed", 0, 1),
                         ("Test Summary: 9/10 passed", 0, 1),
-                        ("Test Summary: 20/20 passed", 7, 7),
-                        ("Test Summary: 20/20 passed (incomplete)", 0, 1),
+                        ("Test Summary: 22/22 passed", 7, 7),
+                        ("Test Summary: 22/22 passed (incomplete)", 0, 1),
                         ("", 0, 1),
                     ),
                 ),
