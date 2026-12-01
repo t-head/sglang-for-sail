@@ -71,9 +71,23 @@ tiers:
     hardware: zhenwu_m890
     variant: default
     dummy_weights: true
+    benchmark:
+      remove_args:
+        - --context-length
+        - --attention-backend
+        - --max-running-requests
+        - --speculative-algorithm
+        - --speculative-num-steps
+        - --speculative-eagle-topk
+        - --reasoning-parser
     cases:
       - id: qwen3_8_next_flash_mxfp4_fp8_tp_prefill
-        preset: one_batch_prefill
+        benchmark:
+          remove_args:
+            - --chunked-prefill-size
+          args:
+            - --max-total-tokens
+            - "106496"
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         threshold:
           metric: prefill_throughput
@@ -84,7 +98,12 @@ tiers:
             65536: 17510.27718812699
             102400: 16166.086209793917
       - id: qwen3_8_next_flash_mxfp4_fp8_tp_decode
-        preset: one_batch_decode
+        benchmark:
+          args:
+            - --cuda-graph-max-bs-decode
+            - "64"
+            - --max-total-tokens
+            - "360448"
         engine: one_batch_server
         cache: disabled
         input: {batch_size: 64, input_len: [4096], output_len: 1536}

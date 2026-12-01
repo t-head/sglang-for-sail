@@ -15,6 +15,7 @@ PHASES = {
     "platform_check",
     "recipe_validation",
     "unit_test",
+    "light_perf",
     "model_cache_check",
     "page_cache_warm",
     "server_startup",

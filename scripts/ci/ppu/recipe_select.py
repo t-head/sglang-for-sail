@@ -52,7 +52,7 @@ def cluster_allocation(policy_path, tier):
         _, allowed_widths = LIGHT_PERF_BOARDS[settings["hardware"]]
         plans = [
             resolve_recipe(
-                recipe, policy_path=policy_path, tier=tier, preset=case["preset"]
+                recipe, policy_path=policy_path, tier=tier, case_id=case["id"]
             )
             for case in settings["cases"]
         ]
@@ -66,7 +66,9 @@ def cluster_allocation(policy_path, tier):
             or total != 16
             or any(plan["benchmark_engine"] != "one_batch_server" for plan in plans)
         ):
-            raise ValueError("multi-node light_perf requires one_batch_server on 2×8 890P")
+            raise ValueError(
+                "multi-node light_perf requires one_batch_server on 2×8 890P"
+            )
         width = total // nodes
     else:
         width = resolve_recipe(recipe, policy_path=policy_path, tier=tier)["ppu_count"]
@@ -79,7 +81,6 @@ def cluster_allocation(policy_path, tier):
     ):
         raise ValueError(f"unsupported cluster topology for policy {policy_path.stem}")
     return width, nodes
-
 
 
 def _allowed_cluster_widths(
@@ -218,9 +219,19 @@ def select(
             policy_docs[path.stem] = doc
 
     if tier == "light_perf":
-        requested = [key.strip() for key in model_filter.split(",")] if model_filter else list(models)
-        if not requested or len(requested) != len(set(requested)) or set(requested) - models.keys():
-            raise ValueError("model filter must contain distinct policy model keys for this tier")
+        requested = (
+            [key.strip() for key in model_filter.split(",")]
+            if model_filter
+            else list(models)
+        )
+        if (
+            not requested
+            or len(requested) != len(set(requested))
+            or set(requested) - models.keys()
+        ):
+            raise ValueError(
+                "model filter must contain distinct policy model keys for this tier"
+            )
         include = []
         for key in requested:
             settings = policy_docs[key]["tiers"][tier]
@@ -230,9 +241,16 @@ def select(
                 continue
             if max_devices is not None and width > max_devices:
                 continue
-            if (topology == "single_node" and nodes != 1) or (topology == "multi_node" and nodes == 1):
+            if (topology == "single_node" and nodes != 1) or (
+                topology == "multi_node" and nodes == 1
+            ):
                 continue
-            include.append({**_matrix_entry(key, nodes, width, board_hw), "board": BOARD_BY_HARDWARE[board_hw]})
+            include.append(
+                {
+                    **_matrix_entry(key, nodes, width, board_hw),
+                    "board": BOARD_BY_HARDWARE[board_hw],
+                }
+            )
         return {"include": include}
 
     if model_filter:

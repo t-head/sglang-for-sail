@@ -15,9 +15,35 @@ tiers:
     hardware: zhenwu_m890
     variant: default
     dummy_weights: true
+    benchmark:
+      remove_args:
+        - --context-length
+        - --dist-timeout
+        - --watchdog-timeout
+        - --soft-watchdog-timeout
+        - --log-level
+        - --stream-interval
+        - --cuda-graph-max-bs-decode
+        - --decode-log-interval
+        - --reasoning-parser
+      args:
+        - --attention-backend
+        - fa3
+        - --page-size
+        - "64"
+        - --disable-shared-experts-fusion
+        - --mamba-ssm-dtype
+        - bfloat16
+        - --dtype
+        - bfloat16
     cases:
       - id: qwen3_8_27b_bf16_tp2_prefill
-        preset: one_batch_prefill
+        benchmark:
+          args:
+            - --mem-fraction-static
+            - "0.7"
+            - --max-total-tokens
+            - "106496"
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         threshold:
           metric: prefill_throughput
@@ -28,6 +54,9 @@ tiers:
             65536: 8809.585611002887
             102400: 7789.545812878436
       - id: qwen3_8_27b_bf16_tp2_decode
-        preset: one_batch_decode
+        benchmark:
+          args:
+            - --mem-fraction-static
+            - "0.8"
         input: {batch_size: 16, input_len: [4096], output_len: 1536}
         threshold: {metric: median_decode_throughput, min_tokens_per_s: 723.4784336602493, allowed_drop_ratio: 0.10}

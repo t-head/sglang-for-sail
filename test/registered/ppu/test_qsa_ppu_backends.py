@@ -492,5 +492,4 @@ def test_fa3_sparse_padded_production_width(rows):
 
 
 if __name__ == "__main__":
-
     sys.exit(pytest.main([__file__]))

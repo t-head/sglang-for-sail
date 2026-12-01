@@ -107,9 +107,7 @@ def main():
                     versions_fields = {}
     if env["TIER"] == "light_perf" and "cases" in result:
         cases = result.pop("cases")
-        result["case_status"] = {
-            name: case["passed"] for name, case in cases.items()
-        }
+        result["case_status"] = {name: case["passed"] for name, case in cases.items()}
         throughput = {
             name: case["throughput"]
             for name, case in cases.items()

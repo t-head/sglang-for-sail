@@ -13,8 +13,8 @@ import sys
 import unittest
 
 from sglang.srt.utils.device import is_sail
-from sglang.test.test_utils import CustomTestCase
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 # Re-enable in base-a-test-cpu-ppu once its runner can import pla.

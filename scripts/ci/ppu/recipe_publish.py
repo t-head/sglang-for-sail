@@ -463,15 +463,20 @@ def validate(payload):
         raise ValueError("invalid correct count")
     if tier == "light_perf" and "case_status" in payload:
         cases = payload["case_status"]
-        if not isinstance(cases, dict) or not cases or any(
-            not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", name)
-            or type(passed) is not bool
-            for name, passed in cases.items()
+        if (
+            not isinstance(cases, dict)
+            or not cases
+            or any(
+                not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", name)
+                or type(passed) is not bool
+                for name, passed in cases.items()
+            )
         ):
             raise ValueError("invalid light performance evidence")
     if payload["outcome"] == "pass" and tier in {"light_perf", "unit_test"}:
         required = (meta - {"failure_phase", "runtime_versions"}) | {
-            "queue_s", "outcome"
+            "queue_s",
+            "outcome",
         }
         if tier == "light_perf":
             required.add("case_status")
@@ -604,7 +609,9 @@ def validate_light_perf_throughput(throughput, case_status):
             if (
                 type(row) is not dict
                 or set(row) != {*shape_fields, "tokens_per_s"}
-                or any(type(row[key]) is not int or row[key] <= 0 for key in shape_fields)
+                or any(
+                    type(row[key]) is not int or row[key] <= 0 for key in shape_fields
+                )
                 or type(row["tokens_per_s"]) not in (int, float)
                 or not 0 <= row["tokens_per_s"] < math.inf
             ):

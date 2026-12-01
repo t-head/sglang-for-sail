@@ -16,7 +16,7 @@ on:
           - light_perf
           - unit_test
       target_ref:
-        description: Target branch or 40-char commit SHA (blank uses default/caller ref)
+        description: Supported target branch or its current 40-char head SHA (blank uses selected branch)
         type: string
         default: ''
       model_filter:
@@ -129,6 +129,7 @@ jobs:
     with:
       label: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'unit_test') }}
 
   pr-gate-multinode:
     if: >-
@@ -138,6 +139,7 @@ jobs:
     with:
       label: run-ci-ppu-multinode
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'unit_test') }}
 
   cluster-preflight:
     outputs:
@@ -273,6 +275,10 @@ jobs:
           fi
           # Call the existing selector interface once so older PR heads remain compatible.
           if [[ "$TIER" == unit_test ]]; then
+            if [[ ! -f scripts/ci/ppu/run_unit_suite.sh ]]; then
+              echo "::error::The target revision must contain the PPU unit-test runner" >&2
+              exit 1
+            fi
             all_models='{"include":[{"model":"ppu-unit-0","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-1","ppu_count":1,"board":"ZW-M890P"}]}'
           else
             all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
@@ -390,6 +396,10 @@ jobs:
                   '[.[].artifacts[] | select(.expired | not) | select(.name | startswith($prefix))] |
                     max_by(.id).id')
             else
+              if [[ -n "$INPUT_TARGET_REF" && ( "$TIER" == light_perf || "$TIER" == unit_test ) ]]; then
+                echo "::error::Testing target_ref requires building its wheel or supplying its wheel artifact" >&2
+                exit 1
+              fi
               [[ -z "$PR_HEAD" ]]
               [[ -n "$IMAGE_TAG" || -n "$IMAGE_DIGEST" ]]
               SKIP_WHEEL_INSTALL=true

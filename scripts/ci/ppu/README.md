@@ -19,11 +19,12 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 
 ## Registered Unit Tests
 
-In GitHub Actions, open **Nightly Dispatch (PPU)**, click **Run workflow**,
-select the branch to test, and set `tier` to `unit_test`. It runs both registered
+In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
+select the workflow branch, and set `tier` to `unit_test`. It runs both registered
 suites with two shards each. CPU shards use hosted Linux runners. Each PPU shard
 uses one 890P card and keeps its raw logs in the private results archive under
-`unit_test`. The `target_ref` and `model_filter` fields are for model workloads.
+`unit_test`. Use `target_ref` to test another supported branch as described
+below. `model_filter` applies to model workloads.
 
 From the repository root, use the standard suite runner in an environment with
 the test dependencies installed. Select `base-a-test-cpu-ppu` to run the CPU
@@ -53,8 +54,11 @@ validation of the legacy ABI.
 ## Light Performance Pilot
 
 Light Perf runs prefill and decode with full-layer dummy weights. Each policy
-selects serving recipe presets and declares the benchmark engine, input shapes,
-and minimum throughput. Cases retain their original `one_batch` or
+selects a serving recipe variant and optionally a serving preset. It also
+declares the benchmark engine, input shapes, and minimum throughput. The
+optional `benchmark` blocks apply only to Light Perf. The tier block can
+disable recipe features, set the benchmark topology, and add or remove flags.
+Each case can then add or remove flags for its own workload. Cases retain their original `one_batch` or
 `one_batch_server` engine. The server benchmark uses synthetic `random-ids`
 prompts. Each shape uses the lowest throughput measured for that shape in the
 three reference CI runs as its baseline
@@ -78,24 +82,29 @@ cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
 | `glm-5.3-flash` | 890P | 8 cards, TP8 |
 | `glm-5.3` | 890P | 8 cards, TP8 |
 
-In GitHub Actions, open **Nightly Dispatch (PPU)** and click **Run workflow**.
-Select the branch containing the pilot, set `tier` to `light_perf`, and
-enter one or more comma-separated `model_filter` values from the table.
-Light Perf uses the selected branch
-revision. The `target_ref` field is for Model Sanity. The standalone
-**Light Performance (PPU)** workflow
-also runs the pilot once its entry file is available on the default branch.
-Both entries use the PPU manual dispatch approval, build the candidate wheel,
-and schedule the allocation for each selected policy. Each Pod uses the existing offline Hugging Face
-cache for the model configuration and tokenizer.
+In GitHub Actions, open **Nightly Test (PPU)** and click **Run workflow**.
+Select a branch with the Light Perf changes, set `tier` to `light_perf`,
+and optionally enter comma-separated `model_filter` values from the table.
+A blank filter runs all eight policies. CI builds the candidate wheel
+from the approved target revision and schedules the allocation for each policy. Each Pod
+uses the offline Hugging Face cache for the model configuration and tokenizer.
 The job summary shows case status and measured throughput for each input shape.
 Benchmark logs and JSONL measurements are retained in the private results
 directory under the `light_perf` tier.
 
+For manual Light Perf and Unit Tests, **Use workflow from** selects the
+workflow revision. Leave `target_ref` blank to test that revision, or enter
+`yuhe/v1.0.0`, a protected `release/*` branch, or the current head SHA of
+one of those branches. Cross-branch dispatch requires repository write access.
+The target revision must already contain the selected tests and their CI
+scripts. CI pins the approved SHA for checkout, wheel build, and test execution.
+When setting `target_ref`, build the wheel or supply a wheel artifact built
+from that SHA.
+
 To dispatch the same workload from the CLI, use the branch containing the pilot:
 
 ```bash
-gh workflow run nightly-dispatch-ppu.yml --repo t-head/sglang-for-sail \
+gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
   --ref ci/ut_perf -f tier=light_perf -f model_filter=qwen3.8-27b-810e
 ```
 
@@ -120,7 +129,7 @@ The runner writes each case's log and JSONL measurements under `results/`.
 It checks that every declared shape produced a result and that each result
 meets the policy threshold. See `results/summary.json` for the overall outcome.
 If the execution environment sets `RECIPE_PPU_COUNT`, the runner checks it
-against the device count resolved from the recipe.
+against the device count resolved for each case.
 
 ## Trigger Quick Reference
 
