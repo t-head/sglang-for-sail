@@ -1645,7 +1645,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _fa3_qsa_supported(
-        self, q, layer, k_buffer, v_buffer, *, compact_slots: bool = False
+        self,
+        q,
+        layer,
+        k_buffer,
+        v_buffer,
+        *,
+        compact_slots: bool = False,
+        allow_fp8: bool = False,
     ) -> bool:
         """Shape/capability gate for the SAIL FA3 QSA sparse-attention path."""
         if not envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get():
@@ -1663,16 +1670,26 @@ class QwenSparseAttnBackend(AttentionBackend):
                     "QSA dtype, head mapping or page layout; falling back."
                 )
                 return False
-        elif (
-            q.dtype not in (torch.bfloat16, torch.float16)
-            or k_buffer.dtype != q.dtype
-            or v_buffer.dtype != q.dtype
-        ):
-            print_warning_once(
-                "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN requires matching BF16/FP16 "
-                "Q/K/V; falling back for quantized or mismatched KV caches."
+        else:
+            fp16_or_bf16 = (
+                q.dtype in (torch.bfloat16, torch.float16)
+                and k_buffer.dtype == v_buffer.dtype == q.dtype
             )
-            return False
+            fp8 = (
+                allow_fp8
+                and q.dtype == torch.bfloat16
+                and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+                and k_buffer.shape == v_buffer.shape
+                and k_buffer.shape[0] % 64 == 0
+                and k_buffer.is_contiguous()
+                and v_buffer.is_contiguous()
+            )
+            if not (fp16_or_bf16 or fp8):
+                print_warning_once(
+                    "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN falling back for an unsupported "
+                    "Q/K/V dtype or layout."
+                )
+                return False
         if (
             layer.head_dim != 256
             or k_buffer.shape[-1] != 256
@@ -2358,7 +2375,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        if self._fa3_qsa_supported(q, layer, k_buffer, v_buffer):
+        if self._fa3_qsa_supported(q, layer, k_buffer, v_buffer, allow_fp8=True):
             if metadata.is_cuda_graph:
                 cu_seqlens_q = metadata.fa2_cu_seqlens_q
                 if cu_seqlens_q is None:
@@ -2367,6 +2384,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cu_seqlens_q = torch.arange(
                     topk_indices.shape[0] + 1, dtype=torch.int32, device=q.device
                 )
+            if k_buffer.dtype == torch.float8_e4m3fn:
+                from sglang.kernels.ops.attention.qsa_fa3_fp8 import (
+                    fa3_fp8_sparse_attention,
+                )
+
+                output = fa3_fp8_sparse_attention(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    topk_indices,
+                    metadata,
+                    cu_seqlens_q,
+                    layer.scaling,
+                    _resolve_ppu_fa3_qsa_with_kvcache(),
+                )
+                return output.reshape(q.shape[0], layer.tp_q_head_num * layer.head_dim)
             return self._forward_fa3_qsa_sparse(
                 q,
                 k_buffer,
