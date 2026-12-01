@@ -32,7 +32,7 @@ on:
         type: string
         default: ''
       hardware_filter:
-        description: Target hardware pool (zhenwu_m890 or zhenwu_810e required for Nightly dispatches)
+        description: Target hardware pool (zhenwu_m890 or zhenwu_810e; blank defaults to zhenwu_m890 on Nightly)
         type: string
         default: ''
   workflow_call:
@@ -92,15 +92,15 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Serialize Nightly runs per hardware pool; unpooled Nightly dispatches get a
-  # per-run group and fail closed in plan before submitting any cluster jobs.
+  # Serialize Nightly runs per hardware pool; omitted hardware_filter on Nightly
+  # defaults to zhenwu_m890 so legacy callers share sglang-ppu-nightly-m890.
   group: ${{ (inputs.tier || 'model_sanity') == 'model_sanity' &&
     (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
     (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
-    ((inputs.hardware_filter == 'zhenwu_m890' && 'sglang-ppu-nightly-m890') ||
-     (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
-     format('sglang-ppu-nightly-unpooled-{0}', github.run_id)) ||
+    ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
+     ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890') ||
+     format('sglang-ppu-nightly-invalid-{0}', github.run_id)) ||
     format('ppu-{0}-{1}-{2}', inputs.tier || 'model_sanity', github.ref, github.run_id) }}
   queue: max
 
@@ -168,6 +168,7 @@ jobs:
       has-single-node: ${{ steps.plan.outputs.has_single_node }}
       models-810e: ${{ steps.plan.outputs.models_810e }}
       has-810e: ${{ steps.plan.outputs.has_810e }}
+      hardware: ${{ steps.plan.outputs.hardware }}
       multinode-models: ${{ steps.plan.outputs.multinode_models }}
       has-multi-node: ${{ steps.plan.outputs.has_multi_node }}
       input-artifact-id: ${{ steps.plan.outputs.artifact }}
@@ -219,17 +220,28 @@ jobs:
           fi
           python3 -B scripts/ci/ppu/recipe_image.py validate-inputs \
             --image-tag "$IMAGE_TAG" --image-digest "$IMAGE_DIGEST"
-          case "${HARDWARE_FILTER:-}" in
-            ''|all) EFFECTIVE_HARDWARE='' ;;
-            zhenwu_m890|zhenwu_810e) EFFECTIVE_HARDWARE="$HARDWARE_FILTER" ;;
-            *)
-              echo "::error::Invalid hardware_filter '$HARDWARE_FILTER' (expected all, zhenwu_m890, or zhenwu_810e)" >&2
-              exit 1
-              ;;
-          esac
-          if [[ "$TIER" == model_sanity && -z "$EFFECTIVE_HARDWARE" && ( "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ) && ( "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@* || "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@* ) ]]; then
-            echo "::error::Nightly model_sanity dispatches require hardware_filter=zhenwu_m890 or zhenwu_810e (use nightly-dispatch-ppu.yml to fan out across pools)" >&2
-            exit 1
+          is_nightly_dispatch=false
+          if [[ "$TIER" == model_sanity && ( "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ) && ( "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@* || "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@* ) ]]; then
+            is_nightly_dispatch=true
+          fi
+          if [[ "$is_nightly_dispatch" == true ]]; then
+            case "${HARDWARE_FILTER:-}" in
+              ''|zhenwu_m890) EFFECTIVE_HARDWARE='zhenwu_m890' ;;
+              zhenwu_810e) EFFECTIVE_HARDWARE='zhenwu_810e' ;;
+              *)
+                echo "::error::Nightly model_sanity dispatches require hardware_filter=zhenwu_m890 or zhenwu_810e (blank defaults to zhenwu_m890; got '${HARDWARE_FILTER:-}')" >&2
+                exit 1
+                ;;
+            esac
+          else
+            case "${HARDWARE_FILTER:-}" in
+              ''|all) EFFECTIVE_HARDWARE='' ;;
+              zhenwu_m890|zhenwu_810e) EFFECTIVE_HARDWARE="$HARDWARE_FILTER" ;;
+              *)
+                echo "::error::Invalid hardware_filter '${HARDWARE_FILTER:-}' (expected all, zhenwu_m890, or zhenwu_810e)" >&2
+                exit 1
+                ;;
+            esac
           fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
@@ -356,8 +368,8 @@ jobs:
               done
             fi
           fi
-          printf 'source=%s\nall_models=%s\nmodels=%s\nhas_single_node=%s\nmodels_810e=%s\nhas_810e=%s\nmultinode_models=%s\nhas_multi_node=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\n' \
-            "$source" "$all_models" "$models" "$has_single_node" "$models_810e" "$has_810e" "$multinode_models" "$has_multi_node" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" >> "$GITHUB_OUTPUT"
+          printf 'source=%s\nall_models=%s\nmodels=%s\nhas_single_node=%s\nmodels_810e=%s\nhas_810e=%s\nhardware=%s\nmultinode_models=%s\nhas_multi_node=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\n' \
+            "$source" "$all_models" "$models" "$has_single_node" "$models_810e" "$has_810e" "$EFFECTIVE_HARDWARE" "$multinode_models" "$has_multi_node" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" >> "$GITHUB_OUTPUT"
 
   ppu-build:
     needs: plan
@@ -910,7 +922,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTIFY_VERSION: 'v1.0.0'
-          NOTIFY_HARDWARE: ${{ inputs.hardware_filter || '' }}
+          NOTIFY_HARDWARE: ${{ needs.plan.outputs.hardware || inputs.hardware_filter || 'zhenwu_m890' }}
           NOTIFY_REF: ${{ inputs.target_ref || inputs.ref || github.ref_name }}
           NOTIFY_GATE_RESULT: ${{ needs.pr-gate.result }}
           NOTIFY_GATE_APPROVED: ${{ needs.pr-gate.outputs.approved }}

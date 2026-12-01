@@ -2835,7 +2835,7 @@ exit 1
         conc_group = workflow["concurrency"]["group"]
         self.assertIn("sglang-ppu-nightly-m890", conc_group)
         self.assertIn("sglang-ppu-nightly-810e", conc_group)
-        self.assertIn("sglang-ppu-nightly-unpooled-", conc_group)
+        self.assertIn("sglang-ppu-nightly-invalid-", conc_group)
         self.assertNotIn(
             "recipe-sanity-810e", workflow["jobs"]["recipe-sanity-multinode"]["needs"]
         )
@@ -9978,6 +9978,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
             tier: str = "model_sanity",
             model_filter: str = "",
             pr_head: str = "",
+            wheel_id: str = "",
             workflow_ref: str = "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
         ) -> tuple[subprocess.CompletedProcess, dict]:
             with tempfile.TemporaryDirectory() as raw_root:
@@ -10006,7 +10007,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "MULTINODE_APPROVED_SHA": sha,
                     "SKIP_BUILD": "true",
                     "WHEEL_RUN": "",
-                    "WHEEL_ID": "",
+                    "WHEEL_ID": wheel_id,
                     "GITHUB_RUN_ID": "123",
                     "GITHUB_SHA": sha,
                     "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
@@ -10029,51 +10030,30 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
         bad_proc, _ = exec_plan("810e")
         self.assertNotEqual(bad_proc.returncode, 0)
-        self.assertIn("Invalid hardware_filter", bad_proc.stderr)
+        self.assertIn("require hardware_filter", bad_proc.stderr)
 
-        # Nightly dispatches (even with model_filter) without an explicit pool must fail closed.
+        # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
         nightly_refs = (
             "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
             "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd",
         )
-        for unpooled_hw in ("", "all"):
+        for bad_hw in ("all", "810e"):
             for ev in ("workflow_dispatch", "schedule"):
                 for mf in ("", " , ", "deepseek-v4-flash-810e-w8a8"):
                     for wref in nightly_refs:
-                        with self.subTest(
-                            unpooled_hw=unpooled_hw, ev=ev, mf=mf, wref=wref
-                        ):
-                            unpooled_proc, _ = exec_plan(
-                                unpooled_hw,
+                        with self.subTest(bad_hw=bad_hw, ev=ev, mf=mf, wref=wref):
+                            bad_nightly, _ = exec_plan(
+                                bad_hw,
                                 event_name=ev,
                                 model_filter=mf,
                                 workflow_ref=wref,
                             )
-                            self.assertNotEqual(unpooled_proc.returncode, 0)
-                            self.assertIn(
-                                "require hardware_filter", unpooled_proc.stderr
-                            )
-
-        # pr-test-ppu.yml workflow_dispatch (run_model_sanity) and PR runs keep both pools.
-        pr_disp_proc, pr_disp_out = exec_plan(
-            "",
-            event_name="workflow_dispatch",
-            workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
-        )
-        self.assertEqual(
-            pr_disp_proc.returncode, 0, pr_disp_proc.stdout + pr_disp_proc.stderr
-        )
-        self.assertEqual(pr_disp_out["has_single_node"], "true")
-        self.assertEqual(pr_disp_out["has_810e"], "true")
-
-        pr_proc, pr_out = exec_plan("", event_name="pull_request_target", pr_head=sha)
-        self.assertEqual(pr_proc.returncode, 0, pr_proc.stdout + pr_proc.stderr)
-        self.assertEqual(pr_out["has_single_node"], "true")
-        self.assertEqual(pr_out["has_810e"], "true")
-        self.assertEqual(pr_out["has_multi_node"], "true")
+                            self.assertNotEqual(bad_nightly.returncode, 0)
+                            self.assertIn("require hardware_filter", bad_nightly.stderr)
 
         e810_proc, e810_out = exec_plan("zhenwu_810e")
         self.assertEqual(e810_proc.returncode, 0, e810_proc.stdout + e810_proc.stderr)
+        self.assertEqual(e810_out["hardware"], "zhenwu_810e")
         self.assertEqual(e810_out["has_single_node"], "false")
         self.assertEqual(e810_out["has_810e"], "true")
         self.assertEqual(e810_out["has_multi_node"], "false")
@@ -10085,10 +10065,58 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
         m890_proc, m890_out = exec_plan("zhenwu_m890")
         self.assertEqual(m890_proc.returncode, 0, m890_proc.stdout + m890_proc.stderr)
+        self.assertEqual(m890_out["hardware"], "zhenwu_m890")
         self.assertEqual(m890_out["has_single_node"], "true")
         self.assertEqual(m890_out["has_810e"], "false")
         self.assertEqual(m890_out["has_multi_node"], "true")
         self.assertEqual(json.loads(m890_out["models_810e"])["include"], [])
+
+        # Blank hardware_filter on Nightly defaults to zhenwu_m890 (matches concurrency group)
+        # and rejects an 810E-only model_filter rather than crossing pools.
+        for ev in ("workflow_dispatch", "schedule"):
+            for wref in nightly_refs:
+                with self.subTest(ev=ev, wref=wref):
+                    blank_proc, blank_out = exec_plan(
+                        "", event_name=ev, workflow_ref=wref
+                    )
+                    self.assertEqual(
+                        blank_proc.returncode,
+                        0,
+                        blank_proc.stdout + blank_proc.stderr,
+                    )
+                    self.assertEqual(blank_out["hardware"], "zhenwu_m890")
+                    self.assertEqual(blank_out["has_810e"], "false")
+                    self.assertEqual(blank_out["all_models"], m890_out["all_models"])
+        cross_pool_proc, _ = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            model_filter="deepseek-v4-flash-810e-w8a8",
+        )
+        self.assertNotEqual(cross_pool_proc.returncode, 0)
+
+        # pr-test-ppu.yml workflow_dispatch and PR runs (with numeric wheel_id) keep both pools.
+        pr_disp_proc, pr_disp_out = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
+        )
+        self.assertEqual(
+            pr_disp_proc.returncode, 0, pr_disp_proc.stdout + pr_disp_proc.stderr
+        )
+        self.assertEqual(pr_disp_out["hardware"], "")
+        self.assertEqual(pr_disp_out["has_single_node"], "true")
+        self.assertEqual(pr_disp_out["has_810e"], "true")
+
+        pr_proc, pr_out = exec_plan(
+            "", event_name="pull_request_target", pr_head=sha, wheel_id="111"
+        )
+        self.assertEqual(pr_proc.returncode, 0, pr_proc.stdout + pr_proc.stderr)
+        self.assertEqual(pr_out["artifact"], "111")
+        self.assertEqual(pr_out["skip_wheel_install"], "false")
+        self.assertEqual(pr_out["hardware"], "")
+        self.assertEqual(pr_out["has_single_node"], "true")
+        self.assertEqual(pr_out["has_810e"], "true")
+        self.assertEqual(pr_out["has_multi_node"], "true")
         m890_models = {
             m["model"] for m in json.loads(m890_out["all_models"])["include"]
         }

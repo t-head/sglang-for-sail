@@ -1073,7 +1073,8 @@ class SGLangNotificationTest(unittest.TestCase):
             if step.get("name") == "Send one Markdown notification"
         )
         self.assertEqual(
-            "${{ inputs.hardware_filter || '' }}", send["env"]["NOTIFY_HARDWARE"]
+            "${{ needs.plan.outputs.hardware || inputs.hardware_filter || 'zhenwu_m890' }}",
+            send["env"]["NOTIFY_HARDWARE"],
         )
         report = {"results": [{"model": "atlas", "status": "pass"}]}
         for hw, expected_label in (
