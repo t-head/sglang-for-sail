@@ -18,7 +18,54 @@ import sglang.srt.layers.quantization.unquant as unquant
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+class TestRouterCompileBoundaries(CustomTestCase):
+    def test_decode_router_uses_installed_backend_without_bulk_warmup(self):
+        import inspect
+
+        backend = Mock()
+        x = torch.randn(3, 2560, dtype=torch.bfloat16)
+        w = torch.randn(512, 2560, dtype=x.dtype)
+        out = x.new_empty((3, 512))
+        with patch.dict("sys.modules", {"deep_gemm": backend}):
+            inspect.unwrap(unquant._ppu_decode_router_gemm_nt_bf16)(x, w, out)
+        backend.bf16_gemm_nt.assert_called_once_with(x, w, out)
+
+    def test_export_accepts_rows_on_both_sides_of_router_boundary(self):
+        """Compiled fallback must not inherit the eager router's row-count guards."""
+
+        class Router(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.randn(512, 2560, dtype=torch.bfloat16), requires_grad=False
+                )
+                self._ppu_decode_small_bf16 = True
+                self.method = unquant.UnquantizedLinearMethod()
+
+            def forward(self, x):
+                return self.method.apply(self, x)
+
+        module = Router()
+        example = torch.randn(3, 2560, dtype=torch.bfloat16)
+        with (
+            patch.object(unquant, "_is_ppu", False),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant, "_BF16_GEMM_BACKEND", unquant.Bf16GemmBackend.AUTO),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+        ):
+            exported = torch.export.export(
+                module,
+                (example,),
+                dynamic_shapes={"x": {0: torch.export.Dim("rows", min=2, max=64)}},
+            ).module()
+        for rows in [2, 33, 64]:
+            x = torch.randn(rows, 2560, dtype=torch.bfloat16)
+            torch.testing.assert_close(
+                exported(x), F.linear(x, module.weight), rtol=0, atol=0
+            )
 
 
 def _bf16(*shape):

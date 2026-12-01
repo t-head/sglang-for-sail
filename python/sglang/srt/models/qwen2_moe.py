@@ -116,6 +116,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     get_stream,
@@ -126,6 +127,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
+    is_sail,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -141,7 +143,7 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
-# Only enable the measured Qwen3.8 shape; other shapes have not been validated.
+# Only enable the measured router shape; other shapes have not been validated.
 _FUSED_FINALIZE_GATE_HIDDEN_DIM = 2560
 _FUSED_FINALIZE_GATE_TOP_K = 10
 
@@ -368,6 +370,16 @@ def _smallm_router_topk_output(block, hidden_states):
     return StandardTopKOutput(out[0], out[1], None)
 
 
+def _use_ppu_decode_moe_optimizations(config, *, is_nextn, use_mega_moe):
+    return (
+        getattr(config, "model_type", None) == "qwen4_exp_text"
+        and is_sail()
+        and use_mega_moe
+        and not is_nextn
+        and get_disagg().disaggregation_mode == "decode"
+    )
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -507,6 +519,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.top_k = config.num_experts_per_tok
         self.is_nextn = is_nextn
         self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        self._decode_shared_gate_fusion = _use_ppu_decode_moe_optimizations(
+            config, is_nextn=self.is_nextn, use_mega_moe=self._use_mega_moe
+        )
+        self.gate._ppu_decode_small_bf16 = self._decode_shared_gate_fusion
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
@@ -751,12 +767,27 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
 
         num_tokens = hidden_states.shape[0]
+        defer_shared_gate = (
+            self._decode_shared_gate_fusion
+            and self.shared_expert_gate is not None
+            and hidden_states.dtype == torch.bfloat16
+            and forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        )
+        shared_gate = None
         shared_output = None
         topk_ids = None
         topk_weights = None
         if num_tokens > 0:
             router_logits, _ = self.gate(hidden_states)
-            shared_output = self._forward_shared_experts(hidden_states)
+            shared_output = self._forward_shared_experts(
+                hidden_states, apply_gate=not defer_shared_gate
+            )
+            if defer_shared_gate and shared_output is not None:
+                shared_gate = self.shared_expert_gate(hidden_states)
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
@@ -783,7 +814,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             num_tokens=num_tokens,
         )
         if shared_output is not None:
-            final_hidden_states.add_(shared_output)
+            if shared_gate is not None:
+                from sglang.kernels.ops.moe.shared_gate_finalize import (
+                    sigmoid_gate_mul_add_bf16,
+                )
+
+                sigmoid_gate_mul_add_bf16(
+                    final_hidden_states, shared_output, shared_gate
+                )
+            else:
+                final_hidden_states.add_(shared_output)
         return final_hidden_states
 
     @property
