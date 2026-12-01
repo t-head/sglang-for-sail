@@ -794,7 +794,7 @@ class HYV4ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 )
                 if name.endswith((".hc_fn", ".hc_head_fn")):
                     name += ".weight"
-                if name.endswith(".weight_scale") and not get_platform().is_ppu:
+                if name.endswith(".weight_scale") and not get_platform().is_sail:
                     name += "_inv"
                 yield name, loaded_weight
 
