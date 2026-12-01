@@ -1276,7 +1276,9 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
             engine == "one_batch_server"
             and row.get("total_output_tokens") != key[0] * key[2]
         ):
-            raise ValueError(f"{case['id']}: server did not generate the requested tokens")
+            raise ValueError(
+                f"{case['id']}: server did not generate the requested tokens"
+            )
         measured.add(key)
         value = row.get(threshold["metric"])
         valid_throughput = type(value) in (int, float) and 0 <= value < math.inf
@@ -1332,15 +1334,7 @@ def run_light_perf_peer(argv, env, log, leader_done, peer_done):
     try:
         wait_for_light_perf_marker(leader_done, 3700)
     finally:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=5)
+        _stop_process_group(process)
     peer_done.touch()
 
 
@@ -1357,7 +1351,7 @@ def run_light_perf(policy_path, assets_map, queue_s):
             recipe,
             policy_path=policy_path,
             tier="light_perf",
-            preset=cases[0]["preset"],
+            case_id=cases[0]["id"],
         )
         model_path, snapshot_revision = cached_model_path(
             config["hf_model_id"],
@@ -1368,12 +1362,13 @@ def run_light_perf(policy_path, assets_map, queue_s):
         assets_map.write_text(
             json.dumps({name: model_path for name in config["assets"].values()})
         )
+    phase("light_perf")
     plans = [
         resolve_recipe(
             recipe,
             policy_path=policy_path,
             tier="light_perf",
-            preset=case["preset"],
+            case_id=case["id"],
             assets_map_path=assets_map,
             cache_revision=snapshot_revision,
         )
@@ -1388,13 +1383,16 @@ def run_light_perf(policy_path, assets_map, queue_s):
             raise ValueError("light_perf requires the policy model")
         if expected_width is not None and total != expected_width * nodes:
             raise ValueError(
-                f"light_perf preset {config['preset']!r} requires "
+                f"light_perf case {config['case_id']!r} requires "
                 f"{total} PPU devices, allocation has {expected_width * nodes}"
             )
         if not all(
-            Path(config[key]).is_dir() for key in ("resolved_model", "resolved_tokenizer")
+            Path(config[key]).is_dir()
+            for key in ("resolved_model", "resolved_tokenizer")
         ):
-            raise ValueError("light_perf requires local model and tokenizer directories")
+            raise ValueError(
+                "light_perf requires local model and tokenizer directories"
+            )
 
     output_dir = Path(tempfile.mkdtemp(prefix="one-batch-", dir=RESULTS.resolve()))
     results = {}
@@ -1409,7 +1407,6 @@ def run_light_perf(policy_path, assets_map, queue_s):
             peer_done = shared_results / f"{case_id}.peer-done"
         shape = case["input"]
         output = output_dir / f"{case_id}.jsonl"
-        phase(case_id)
         log_path = output.with_suffix(".log")
         if node_rank:
             with log_path.open("wb") as log:
@@ -1432,14 +1429,19 @@ def run_light_perf(policy_path, assets_map, queue_s):
             argv.extend(["--dataset-name", "random-ids"])
         try:
             with log_path.open("wb") as log:
-                subprocess.run(
+                process = subprocess.Popen(
                     argv,
                     env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
-                    timeout=3600,
-                    check=True,
+                    start_new_session=True,
                 )
+                try:
+                    returncode = process.wait(timeout=3600)
+                    if returncode:
+                        raise subprocess.CalledProcessError(returncode, argv)
+                finally:
+                    _stop_process_group(process)
         finally:
             if multi_node:
                 leader_done.touch()
@@ -1460,7 +1462,9 @@ def run_light_perf(policy_path, assets_map, queue_s):
     return {
         "queue_s": queue_s,
         "cases": results,
-        "outcome": "pass" if all(case["passed"] for case in results.values()) else "fail",
+        "outcome": "pass"
+        if all(case["passed"] for case in results.values())
+        else "fail",
     }
 
 
@@ -1720,13 +1724,17 @@ def main():
     parser.add_argument("tier", choices=("fast_sanity", "model_sanity", "light_perf"))
     parser.add_argument("--queue-s", type=float, required=True)
     parser.add_argument(
-        "--assets-map", type=Path, help="Local assets for light_perf (default: offline cache)"
+        "--assets-map",
+        type=Path,
+        help="Local assets for light_perf (default: offline cache)",
     )
     args = parser.parse_args()
     if args.assets_map is not None and args.tier != "light_perf":
         parser.error("--assets-map is only supported for light_perf")
-    if args.tier == "light_perf" and args.assets_map is None and not os.environ.get(
-        "HF_HUB_CACHE"
+    if (
+        args.tier == "light_perf"
+        and args.assets_map is None
+        and not os.environ.get("HF_HUB_CACHE")
     ):
         parser.error("light_perf requires --assets-map or an offline HF_HUB_CACHE")
     os.umask(0o077)

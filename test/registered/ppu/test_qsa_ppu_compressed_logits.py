@@ -319,5 +319,4 @@ def test_native_compressed_logits_and_poisoned_padding(rows, keys, dim, tmp_path
 
 
 if __name__ == "__main__":
-
     sys.exit(pytest.main([__file__]))

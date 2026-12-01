@@ -35,7 +35,11 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     parse_dspark_draft_config,
 )
 from sglang.srt.utils import BumpAllocator
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci, register_ppu_ci
+from sglang.test.ci.ci_register import (
+    register_cpu_ci,
+    register_cuda_ci,
+    register_ppu_ci,
+)
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 

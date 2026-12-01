@@ -274,6 +274,40 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   });
 });
 
+test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
+  const f = fixture();
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  f.context.eventName = "workflow_dispatch";
+  f.context.ref = "refs/heads/ci/ut_perf";
+  f.context.actor = "maintainer";
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+
+  const denied = {approved: false, sha: ""};
+  assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
+  for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
+    const request = {...f, label, allowReleaseTarget: true};
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
+    for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha});
+    }
+    for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), denied);
+    }
+  }
+  const request = {...f, ref: base, allowReleaseTarget: true};
+  assert.deepEqual(await approved.resolve({...request, label: "run-ci-ppu-nightly"}), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "contributor";
+  assert.deepEqual(await approved.resolve(request), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "trusted-app[bot]";
+  assert.deepEqual(await approved.resolve({
+    ...request, allowedDispatchBots: "trusted-app[bot]",
+  }), denied);
+});
+
 test("allowlisted GitHub App bots can dispatch trusted release targets without weakening PR or feature-branch gates", async t => {
   const f = fixture("run-ci-ppu-nightly");
   const originalActor = process.env.GITHUB_TRIGGERING_ACTOR;

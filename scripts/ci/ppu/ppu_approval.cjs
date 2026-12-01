@@ -149,7 +149,10 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
     : DENIED;
 }
 
-async function resolve({github, context, label, ref = "", workflowSha = "", allowedDispatchBots = ""}) {
+async function resolve({
+  github, context, label, ref = "", workflowSha = "", allowedDispatchBots = "",
+  allowReleaseTarget = false,
+}) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
       !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"].includes(label)) return DENIED;
@@ -183,6 +186,12 @@ async function resolve({github, context, label, ref = "", workflowSha = "", allo
       return target.approved && target.sha === context.sha
         ? {approved: true, sha: context.sha}
         : DENIED;
+    }
+    if (allowReleaseTarget && ["run-ci-ppu", "run-ci-ppu-multinode"].includes(label) &&
+        !actorAuth.isBot && !rerunnerIsBot) {
+      // A manual UT or Light Perf run can select an approved release head from
+      // a different workflow branch. Do not accept historical workflow SHAs here.
+      return approvedCrossBranchTarget(github, context.repo, ref);
     }
     if (!["main", "sail_ci_cd"].includes(branch)) return DENIED;
     const {data: repository} = await github.rest.repos.get(context.repo);

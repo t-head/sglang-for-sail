@@ -205,19 +205,29 @@ class TestLightPerf(unittest.TestCase):
         config = {
             "nodes": 2,
             "argv": [
-                "python3", "-I", "-B", "-m", "sglang.benchmark.one_batch_server",
-                "--node-rank", "0", "--dist-init-addr", "node0:29500",
+                "python3",
+                "-I",
+                "-B",
+                "-m",
+                "sglang.benchmark.one_batch_server",
+                "--node-rank",
+                "0",
+                "--dist-init-addr",
+                "node0:29500",
             ],
         }
         for rank, module in enumerate(
             ("sglang.benchmark.one_batch_server", "sglang.launch_server")
         ):
-            argv, actual_rank = light_perf_worker_args(config, {
-                "NNODES": "2",
-                "NODE_RANK": str(rank),
-                "MASTER_ADDR": "worker-0",
-                "MASTER_PORT": "29500",
-            })
+            argv, actual_rank = light_perf_worker_args(
+                config,
+                {
+                    "NNODES": "2",
+                    "NODE_RANK": str(rank),
+                    "MASTER_ADDR": "worker-0",
+                    "MASTER_PORT": "29500",
+                },
+            )
             self.assertEqual(actual_rank, rank)
             self.assertEqual(argv[4], module)
             self.assertEqual(argv[argv.index("--dist-init-addr") + 1], "worker-0:29500")
@@ -260,22 +270,21 @@ class TestLightPerf(unittest.TestCase):
                 check_one_batch_results(output, case, engine="one_batch_server")
 
     def test_manual_workflow_selects_the_light_perf_board_and_width(self):
-        import yaml
-
-        workflow = yaml.load(
-            (REPO_ROOT / ".github/workflows/light-perf-ppu.yml").read_text(),
-            Loader=yaml.BaseLoader,
-        )
-        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
-        job = workflow["jobs"]["light-perf"]
-        self.assertEqual(job["uses"], "./.github/workflows/nightly-test-ppu.yml")
         self.assertEqual(
-            select(job["with"]["tier"], job["with"]["model_filter"]),
-            {"include": [{"model": "qwen3.8-27b", "ppu_count": 2, "board": "ZW-M890P"}]},
+            select("light_perf", "qwen3.8-27b"),
+            {
+                "include": [
+                    {"model": "qwen3.8-27b", "ppu_count": 2, "board": "ZW-M890P"}
+                ]
+            },
         )
         self.assertEqual(
             select("light_perf", "qwen3.8-27b-810e"),
-            {"include": [{"model": "qwen3.8-27b-810e", "ppu_count": 1, "board": "OAM-810E"}]},
+            {
+                "include": [
+                    {"model": "qwen3.8-27b-810e", "ppu_count": 1, "board": "OAM-810E"}
+                ]
+            },
         )
         policy_path = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e.yaml"
         policy = _load_yaml(policy_path)
@@ -284,7 +293,7 @@ class TestLightPerf(unittest.TestCase):
                 REPO_ROOT / policy["recipe"],
                 policy_path=policy_path,
                 tier="light_perf",
-                preset=case["preset"],
+                case_id=case["id"],
             )
             self.assertEqual(resolved["ppu_count"], 1)
             self.assertEqual(resolved["hardware"], "zhenwu_810e")
@@ -298,20 +307,6 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(dispatch["tier"]["default"], "model_sanity")
         self.assertIn("light_perf", dispatch["tier"]["options"])
         self.assertIn("model_filter", dispatch)
-        dispatcher = yaml.load(
-            (REPO_ROOT / ".github/workflows/nightly-dispatch-ppu.yml").read_text(),
-            Loader=yaml.BaseLoader,
-        )
-        dispatch = dispatcher["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch["tier"]["default"], "model_sanity")
-        self.assertIn("light_perf", dispatch["tier"]["options"])
-        jobs = dispatcher["jobs"]
-        light_perf = jobs["light-perf"]
-        self.assertEqual(light_perf["uses"], job["uses"])
-        self.assertEqual(light_perf["with"]["ref"], "${{ github.sha }}")
-        self.assertEqual(light_perf["with"]["tier"], "light_perf")
-        self.assertEqual(light_perf["with"]["model_filter"], "${{ inputs.model_filter || '' }}")
-        self.assertEqual(dispatch["model_filter"]["default"], "")
         self.assertEqual(
             {entry["model"] for entry in select("light_perf", "")["include"]},
             {
@@ -320,16 +315,28 @@ class TestLightPerf(unittest.TestCase):
                 if "light_perf" in _load_yaml(path).get("tiers", {})
             },
         )
-        self.assertIn("github.event_name == 'workflow_dispatch'", light_perf["if"])
-        self.assertIn("inputs.tier != 'light_perf'", jobs["plan"]["if"])
-
-        unit_test = jobs["unit-test"]
         self.assertIn("unit_test", dispatch["tier"]["options"])
-        self.assertEqual(unit_test["uses"], light_perf["uses"])
-        self.assertEqual(unit_test["with"]["ref"], "${{ github.sha }}")
-        self.assertEqual(unit_test["with"]["tier"], "unit_test")
-        self.assertIn("github.event_name == 'workflow_dispatch'", unit_test["if"])
-        self.assertIn("inputs.tier != 'unit_test'", jobs["plan"]["if"])
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch'", nightly["jobs"]["pr-gate"]["if"]
+        )
+        self.assertEqual(dispatch["target_ref"]["default"], "")
+        for gate in ("pr-gate", "pr-gate-multinode"):
+            inputs = nightly["jobs"][gate]["with"]
+            self.assertEqual(
+                inputs["ref"], "${{ inputs.target_ref || inputs.ref || '' }}"
+            )
+            self.assertIn(
+                "github.event_name == 'workflow_dispatch'",
+                inputs["allow_release_target"],
+            )
+            for tier in ("light_perf", "unit_test"):
+                self.assertIn(
+                    f"inputs.tier == '{tier}'", inputs["allow_release_target"]
+                )
+        plan_checkout = nightly["jobs"]["plan"]["steps"][0]["with"]
+        self.assertTrue(
+            plan_checkout["ref"].startswith("${{ needs.pr-gate.outputs.sha ||")
+        )
         self.assertEqual(
             nightly["jobs"]["cpu-unit-test"]["strategy"]["matrix"]["shard"],
             ["0", "1"],
@@ -343,10 +350,14 @@ class TestLightPerf(unittest.TestCase):
             measurements.mkdir(parents=True)
             root.joinpath("archive").mkdir(mode=0o700)
             source.joinpath("launcher.log").touch()
-            source.joinpath("provenance.json").write_text(json.dumps({
-                "runtime_image": "@sha256:" + "b" * 64,
-                "recipe_tree_sha256": "c" * 64,
-            }))
+            source.joinpath("provenance.json").write_text(
+                json.dumps(
+                    {
+                        "runtime_image": "@sha256:" + "b" * 64,
+                        "recipe_tree_sha256": "c" * 64,
+                    }
+                )
+            )
             case_id = "qwen3_8_27b_bf16_tp2_prefill"
             relative = f"one-batch-fixture/{case_id}.jsonl"
             row = {
@@ -359,30 +370,39 @@ class TestLightPerf(unittest.TestCase):
             measurements.joinpath(f"{case_id}.jsonl").write_text(
                 json.dumps({**row, "private_detail": "/private/benchmark"}) + "\n"
             )
-            source.joinpath("results/summary.json").write_text(json.dumps({
-                "outcome": "pass",
-                "queue_s": 0,
-                "cases": {case_id: {
-                    "passed": True,
-                    "results": relative,
-                    "throughput": throughput,
-                }},
-            }))
+            source.joinpath("results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "queue_s": 0,
+                        "cases": {
+                            case_id: {
+                                "passed": True,
+                                "results": relative,
+                                "throughput": throughput,
+                            }
+                        },
+                    }
+                )
+            )
             public = root / "public.json"
             with (
-                patch.dict(os.environ, {
-                    "TIER": "light_perf",
-                    "MODEL_KEY": "qwen3.8-27b",
-                    "PPU_CI_SOURCE_SHA": "a" * 40,
-                    "GITHUB_RUN_ID": "12345",
-                    "GITHUB_RUN_ATTEMPT": "1",
-                    "GITHUB_WORKSPACE": str(root / "workspace"),
-                    "RUNNER_TEMP": str(root / "runner-temp"),
-                    "PPU_CI_PRIVATE_RESULTS_ROOT": str(root / "archive"),
-                    "PPU_CI_ARTIFACT_DIR": str(source),
-                    "PPU_CI_SKIP_WHEEL_INSTALL": "false",
-                    "RECIPE_OUTCOME": "success",
-                }),
+                patch.dict(
+                    os.environ,
+                    {
+                        "TIER": "light_perf",
+                        "MODEL_KEY": "qwen3.8-27b",
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                        "GITHUB_RUN_ID": "12345",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "GITHUB_WORKSPACE": str(root / "workspace"),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(root / "archive"),
+                        "PPU_CI_ARTIFACT_DIR": str(source),
+                        "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                        "RECIPE_OUTCOME": "success",
+                    },
+                ),
                 patch.object(sys, "argv", ["recipe_report", str(public)]),
             ):
                 self.assertEqual(report_recipe(), 0)
@@ -402,7 +422,9 @@ class TestLightPerf(unittest.TestCase):
                 summary.read_text(),
             )
             self.assertNotIn("/private/benchmark", summary.read_text())
-            with self.assertRaisesRegex(ValueError, "invalid Light Perf throughput measurement"):
+            with self.assertRaisesRegex(
+                ValueError, "invalid Light Perf throughput measurement"
+            ):
                 publish(
                     {
                         **payload,
@@ -417,7 +439,10 @@ class TestLightPerf(unittest.TestCase):
                     summary,
                     console,
                 )
-            retained = root / "archive/sglang/logs/sglang-for-sail/12345-1/aaaaaaaaaaaa/light_perf"
+            retained = (
+                root
+                / "archive/sglang/logs/sglang-for-sail/12345-1/aaaaaaaaaaaa/light_perf"
+            )
             self.assertTrue((retained / "qwen3.8-27b/results" / relative).is_file())
             with self.assertRaisesRegex(ValueError, "lacks evidence"):
                 validate({**evidence, "case_status": {case_id: False}})
@@ -432,7 +457,9 @@ class TestLightPerf(unittest.TestCase):
                 results = root / outcome
                 results.mkdir()
 
-                def benchmark(argv, **kwargs):
+                def benchmark(argv, *, start_new_session, **kwargs):
+                    self.assertTrue(start_new_session)
+
                     def values(flag):
                         index = argv.index(flag) + 1
                         return list(
@@ -450,7 +477,10 @@ class TestLightPerf(unittest.TestCase):
                     self.assertEqual(values("--page-size"), ["64"])
                     self.assertEqual(values("--mamba-ssm-dtype"), ["bfloat16"])
                     for flag in (
-                        "--quantization", "--context-length", "--host", "--enable-metrics"
+                        "--quantization",
+                        "--context-length",
+                        "--host",
+                        "--enable-metrics",
                     ):
                         self.assertNotIn(flag, argv)
                     (run_name,) = values("--run-name")
@@ -481,14 +511,22 @@ class TestLightPerf(unittest.TestCase):
                         for length in input_lengths
                     ]
                     output.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    process = Mock()
+
+                    process.wait.return_value = 0
+                    return process
 
                 with (
                     patch("recipe_runner.RESULTS", results),
                     patch.dict(os.environ, {"RECIPE_PPU_COUNT": "2"}),
-                    patch("recipe_runner.subprocess.run", side_effect=benchmark) as launch,
+                    patch(
+                        "recipe_runner.subprocess.Popen", side_effect=benchmark
+                    ) as launch,
+                    patch("recipe_runner._stop_process_group") as cleanup,
                 ):
                     summary = run_light_perf(policy, assets, 0)
                 self.assertEqual(launch.call_count, 2)
+                self.assertEqual(cleanup.call_count, 2)
                 self.assertEqual(summary["outcome"], outcome)
                 self.assertEqual(
                     [result["passed"] for result in summary["cases"].values()],
@@ -496,7 +534,10 @@ class TestLightPerf(unittest.TestCase):
                 )
                 self.assertEqual(
                     [
-                        (result["throughput"]["metric"], len(result["throughput"]["rows"]))
+                        (
+                            result["throughput"]["metric"],
+                            len(result["throughput"]["rows"]),
+                        )
                         for result in summary["cases"].values()
                     ],
                     [("prefill_throughput", 4), ("median_decode_throughput", 1)],
@@ -511,11 +552,53 @@ class TestLightPerf(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, {"RECIPE_PPU_COUNT": "1"}),
-                patch("recipe_runner.subprocess.run") as launch,
+                patch("recipe_runner.RESULTS", results),
+                patch("recipe_runner.subprocess.Popen") as launch,
             ):
                 with self.assertRaisesRegex(ValueError, "allocation has 1"):
                     run_light_perf(policy, assets, 0)
                 launch.assert_not_called()
+
+    def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
+        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            results = root / "results"
+            results.mkdir()
+            assets = root / "assets.json"
+            assets.write_text(json.dumps({"qwen3.8-27b": directory}))
+            process = Mock()
+
+            process.wait.side_effect = subprocess.TimeoutExpired("one_batch", 3600)
+            with (
+                patch("recipe_runner.RESULTS", results),
+                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "2"}),
+                patch("recipe_runner.subprocess.Popen", return_value=process),
+                patch("recipe_runner._stop_process_group") as cleanup,
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    run_light_perf(policy, assets, 0)
+                cleanup.assert_called_once_with(process)
+
+            public = root / "public.json"
+            with (
+                patch("recipe_report.retain"),
+                patch.dict(
+                    os.environ,
+                    {
+                        "TIER": "light_perf",
+                        "MODEL_KEY": "qwen3.8-27b",
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                        "PPU_CI_ARTIFACT_DIR": directory,
+                        "RECIPE_OUTCOME": "failure",
+                    },
+                ),
+                patch.object(sys, "argv", ["recipe_report", str(public)]),
+            ):
+                self.assertEqual(report_recipe(), 1)
+            self.assertEqual(
+                json.loads(public.read_text())["failure_phase"], "light_perf"
+            )
 
     def test_missing_prefill_shape_fails(self):
         policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml")
@@ -3760,15 +3843,13 @@ class PresetCatalogContractTest(unittest.TestCase):
                     only_when_changed=False,
                 )
 
-    def test_glm53_reference_exemplar_expands_all_variants_and_presets(self):
+    def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         entries = iter_recipe_catalog_entries(glm_path)
         self.assertEqual(
             [(e["variant"], e["preset"], e["hardware"]) for e in entries],
             [
                 ("default", None, "zhenwu_m890"),
-                ("default", "one_batch_prefill", "zhenwu_m890"),
-                ("default", "one_batch_decode", "zhenwu_m890"),
                 ("default", "prefill", "zhenwu_m890"),
                 ("default", "decode", "zhenwu_m890"),
                 ("default", "decode_ep", "zhenwu_m890"),
@@ -3790,7 +3871,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 16)
+        self.assertEqual(report["checked_combinations"], 14)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -3850,11 +3931,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries],
             [
                 ("default", None, "zhenwu_m890"),
-                ("default", "one_batch_prefill", "zhenwu_m890"),
-                ("default", "one_batch_decode", "zhenwu_m890"),
                 ("bf16_810e", None, "zhenwu_810e"),
-                ("bf16_810e", "one_batch_prefill", "zhenwu_810e"),
-                ("bf16_810e", "one_batch_decode", "zhenwu_810e"),
             ],
         )
 

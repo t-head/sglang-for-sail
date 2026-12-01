@@ -18,8 +18,8 @@ from sglang.kernels.jit.utils.compile.flags import filter_hgcc_cuda_flags
 from sglang.kernels.ops.attention import rope
 from sglang.kernels.ops.attention.dsa import tilelang_kernel as dsa
 from sglang.srt.utils import is_sail
-from sglang.test.test_utils import CustomTestCase
 from sglang.test.ci.ci_register import register_ppu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=120, suite="extra-unit-test-1-gpu-ppu")
 

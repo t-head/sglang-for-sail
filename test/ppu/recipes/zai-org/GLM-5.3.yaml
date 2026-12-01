@@ -36,17 +36,6 @@ model:
     HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
     SGLANG_NSA_DUAL_STREAM: "1"
 features:
-  one_batch:
-    args:
-      - --mem-fraction-static
-      - "0.75"
-      - --prefill-attention-backend
-      - fa3
-      - --decode-attention-backend
-      - flashmla
-      - --disable-shared-experts-fusion
-      - --cuda-graph-backend-prefill
-      - disabled
   tool_calling:
     args:
       - --tool-call-parser
@@ -190,24 +179,6 @@ hardware_overrides:
       - "0.90"
     extra_env: {}
 presets:
-  one_batch_prefill:
-    hardware: zhenwu_m890
-    variants: [default]
-    select: {features: {one_batch: true}}
-    remove_args:
-      - --context-length
-      - --page-size
-      - --chunked-prefill-size
-      - --cuda-graph-max-bs-decode
-  one_batch_decode:
-    hardware: zhenwu_m890
-    variants: [default]
-    select: {features: {one_batch: true}}
-    remove_args:
-      - --context-length
-      - --page-size
-      - --chunked-prefill-size
-      - --cuda-graph-max-bs-decode
   prefill:
     hardware: zhenwu_m890
     select:

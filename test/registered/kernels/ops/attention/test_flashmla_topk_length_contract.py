@@ -10,10 +10,7 @@ exact bug this contract detects.
 """
 
 import ast
-import inspect
-import os
 import sys
-import textwrap
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
