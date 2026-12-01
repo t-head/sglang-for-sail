@@ -152,3 +152,15 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+
+register_kernel(
+    KernelSpec(
+        op="quantization.prepare_ppu_mla_q_fp8",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.ppu_mla_q_fp8:prepare_q",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)

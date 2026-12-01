@@ -2,11 +2,13 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.kernels.ops.attention.dsa import ppu_mla_fp8 as mla_fp8
+from sglang.kernels.ops.kvcache import ppu_mla_fp8 as mla_cache
+from sglang.kernels.ops.quantization import ppu_mla_q_fp8 as mla_fp8
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -83,6 +85,105 @@ class TestPPUFP8QueryPrepare(CustomTestCase):
                 torch.empty((2, 64, 512), device="cuda", dtype=torch.bfloat16)
             )
 
+    def test_packed_pool_conversion_matches_independent_reference(self):
+        count = 192
+        rows = torch.arange(count, device="cuda")
+        features = torch.arange(512, device="cuda")
+        latent = (((rows[:, None] * 3 + features) % 31 - 15) / 4).to(
+            torch.float8_e4m3fn
+        )
+        scales = (rows[:, None] % 7 + 1) * torch.tensor(
+            [0.125, 0.25, 0.5, 0.75], device="cuda"
+        )
+        rope = (((rows[:, None] * 11 + features[:64]) % 95 - 47) / 7).to(torch.bfloat16)
+        packed = torch.empty((count, 1, 656), device="cuda", dtype=torch.float8_e4m3fn)
+        packed[:, 0, :512].copy_(latent)
+        packed[:, 0, 512:528].view(torch.float32).copy_(scales)
+        packed[:, 0, 528:].view(torch.bfloat16).copy_(rope)
+
+        reference = torch.cat(
+            (latent.float() * scales.repeat_interleave(128, dim=1), rope.float()),
+            dim=1,
+        ).to(torch.float8_e4m3fn)
+        actual = mla_cache.convert_pool(packed)
+        torch.testing.assert_close(
+            actual[:, 0].view(torch.uint8), reference.view(torch.uint8)
+        )
+
+    def test_prefill_api_and_eager_eligibility(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.ppu.attention import native_flash_mla
+        from sglang.srt.layers.attention.dsa import dsa_prefill_cuda_graph
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            prefill_graph_scope,
+        )
+
+        backend = SimpleNamespace(
+            _indexer_is_draft_worker=False,
+            dsa_kv_cache_store_fp8=True,
+            dsa_prefill_impl="flashmla_kv",
+            dsa_decode_impl="flashmla_kv",
+            device_capability=(8, 9),
+            physical_page_size=64,
+            attn_dcp_size=1,
+            dsa_index_kpool=1,
+            dsa_index_topk=2048,
+            kv_cache_dim=656,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            num_q_heads=64,
+            hisparse_coordinator=None,
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        q = torch.empty((1024, 64, 576), dtype=torch.bfloat16, device="meta")
+        kv = torch.empty((64, 1, 656), dtype=torch.float8_e4m3fn, device="meta")
+        indices = torch.empty((1024, 2048), dtype=torch.int32, device="meta")
+        api = Mock(__name__="test_flashmla")
+        output = Mock()
+        api.flash_mla_sparse_quantized_fwd.return_value = (output, None, None)
+
+        def run(query=q, cache=kv):
+            return native_flash_mla.try_prefill(
+                api, backend, batch, query, cache, indices, 0.1, 512
+            )
+
+        with (
+            get_parallel().override(attn_cp_size=1, attn_tp_rank=0),
+            patch.object(native_flash_mla, "get_api", return_value=api) as load,
+            patch.object(mla_cache, "convert_pool") as convert,
+            patch.object(mla_fp8, "prepare_q"),
+        ):
+            flag = envs.SGLANG_SAIL_ENABLE_FLASHMLA_NATIVE_PREFILL
+            with flag.override(False):
+                self.assertIsNone(native_flash_mla.get_prefill_api(backend))
+                load.assert_not_called()
+            with flag.override(True):
+                self.assertIs(native_flash_mla.get_prefill_api(backend), api)
+                with patch.object(backend, "physical_page_size", 32):
+                    self.assertIsNone(native_flash_mla.get_prefill_api(backend))
+            self.assertIs(run(), output.unsqueeze.return_value)
+            convert.assert_called_once_with(kv)
+            convert.reset_mock()
+
+            self.assertIsNone(run(query=q[:1023]))
+            self.assertIsNone(run(cache=kv[..., :640]))
+            oversized = torch.empty((1_500_032, 1, 656), dtype=kv.dtype, device="meta")
+            self.assertIsNone(run(cache=oversized))
+            with prefill_graph_scope(full_graph=True):
+                self.assertIsNone(run())
+            with patch.object(
+                dsa_prefill_cuda_graph,
+                "_is_in_piecewise_or_breakable_cuda_graph",
+                return_value=True,
+            ):
+                self.assertIsNone(run())
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ):
+                self.assertIsNone(run())
+            convert.assert_not_called()
+
     def test_native_prefill_matches_original_q_conversion(self):
         try:
             import flash_mla as api
@@ -106,7 +207,6 @@ class TestPPUFP8QueryPrepare(CustomTestCase):
         indices = torch.randint(0, 4096, (1024, 2048), device="cuda", dtype=torch.int32)
         backend = SimpleNamespace(_indexer_is_draft_worker=False)
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
-        parallel = SimpleNamespace(attn_cp_size=1, attn_tp_rank=0)
         args = (api, backend, batch, q, packed, indices, 1.0 / (576**0.5), 512)
 
         def original(x):
@@ -114,11 +214,7 @@ class TestPPUFP8QueryPrepare(CustomTestCase):
 
         with (
             torch.inference_mode(),
-            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
-            patch(
-                "sglang.srt.model_executor.runner.get_is_capture_mode",
-                return_value=False,
-            ),
+            get_parallel().override(attn_cp_size=1, attn_tp_rank=0),
         ):
             with patch.object(mla_fp8, "prepare_q", side_effect=original):
                 expected = native_flash_mla.try_prefill(*args)
