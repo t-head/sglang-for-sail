@@ -73,9 +73,12 @@ def try_prefill(
     indices,
     sm_scale,
     d_v,
+    *,
+    layer_id=None,
 ):
     """Return None outside ordinary large main-prefill; do not alter fallback."""
     import torch
+    from sglang.srt.environ import envs
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
     from sglang.srt.model_executor.runner import get_is_capture_mode
     from sglang.srt.runtime_context import get_parallel
@@ -100,7 +103,26 @@ def try_prefill(
 
     from sglang.kernels.ops.attention.dsa.ppu_mla_fp8 import convert_pool, prepare_q
 
-    flat = convert_pool(kv_cache)
+    table = None
+    if envs.SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES.get():
+        from sglang.srt.hardware_backend.ppu.attention.flashmla_request_pages import (
+            select_request_table,
+        )
+
+        table = select_request_table(
+            api, backend, forward_batch, q_all, kv_cache, indices, d_v, layer_id
+        )
+    if table is None:
+        flat = convert_pool(kv_cache)
+    else:
+        from sglang.kernels.ops.attention.dsa.ppu_mla_request_pages import (
+            convert_request_pages,
+            mark_request_pages,
+        )
+
+        flags = mark_request_pages(table, kv_cache.shape[0])
+        flat = convert_request_pages(kv_cache, flags)
+
     q = prepare_q(q_all)
     output, _, _ = api.flash_mla_sparse_quantized_fwd(
         q=q,
@@ -115,7 +137,9 @@ def try_prefill(
         trusted_full_topk=False,
     )
     _log_once(
-        "FP8 sparse prefill",
+        "FP8 sparse prefill request pages"
+        if table is not None
+        else "FP8 sparse prefill",
         runtime=api.__name__,
         rows=q.shape[0],
         physical_rows=kv_cache.shape[0],

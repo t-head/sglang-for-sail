@@ -2351,6 +2351,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             forward_batch=forward_batch, q_offset=q_offset
         )
         row_lo, row_hi = (0, q_offset) if tp_split is None else tp_split[1:3]
+        record_replicated_topk = None
+        if tp_split is None and envs.SGLANG_PPU_FLASHMLA_PREFILL_REQUEST_PAGES.get():
+            from sglang.srt.hardware_backend.ppu.attention.flashmla_request_pages import (
+                record_replicated_paged_topk,
+            )
+
+            record_replicated_topk = record_replicated_paged_topk
         compressed_logits = is_sail() and self.use_fp4
         logits_width = int(max_seq_len) if compressed_logits else k_offset
         score_ks = torch.zeros_like(ks) if compressed_logits else ks
@@ -2435,6 +2442,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ke_offset=ke - ks if compressed_logits else None,
             )
             topk_result[:q_offset] = raw_topk_result
+            if record_replicated_topk is not None:
+                record_replicated_topk(forward_batch, metadata, topk_result, layer_id)
             return topk_result
 
         bytes_per_row = mqa_logits_row_bytes(logits_width)
@@ -2557,6 +2566,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
             group, _, _, sizes = tp_split
             group.all_gatherv(dst, sizes=sizes, output=topk_result[:q_offset])
+        elif record_replicated_topk is not None:
+            record_replicated_topk(forward_batch, metadata, topk_result, layer_id)
         return topk_result
 
     @staticmethod

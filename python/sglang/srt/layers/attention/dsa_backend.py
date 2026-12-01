@@ -2882,6 +2882,7 @@ class DeepseekSparseAttnBackend(
                     page_table_1,
                     layer.scaling,
                     layer.v_head_dim,
+                    layer_id=layer.layer_id,
                 )
                 if output is not None:
                     return output
