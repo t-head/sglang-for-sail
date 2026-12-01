@@ -414,6 +414,101 @@ if HAS_TILELANG:
 
         return kernel
 
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+        }
+    )
+    def _tilelang_qsa_mqa_verify_kernel_ppu(
+        page_size: int = 16,
+        group_ctas: int = 16,
+        threads: int = 128,
+        min_scored_len: int = 0,
+        pack: int = 3,
+    ):
+        """Share K across a request's three or four causal verify queries."""
+        GROUP, HEADS, PACK, PADDED_HEADS, DIM = 64, 4, pack, 16, 128
+        assert PACK in (3, 4)
+        assert GROUP % page_size == 0
+        sub_pages = GROUP // page_size
+        rows = T.dynamic("rows")
+        pages = T.dynamic("pages")
+        max_pages = T.dynamic("max_pages")
+        width = T.dynamic("width")
+
+        @T.prim_func
+        def kernel(
+            Q: T.Tensor([rows, PADDED_HEADS, DIM], T.bfloat16),  # type: ignore
+            KCache: T.Tensor([pages, page_size, 1, DIM], T.bfloat16),  # type: ignore
+            PageTable: T.Tensor([rows, max_pages], T.int32),  # type: ignore
+            ContextLens: T.Tensor([rows], T.int32),  # type: ignore
+            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
+            Scale: T.float32,
+        ):
+            with T.Kernel(T.ceildiv(rows, PACK), group_ctas, threads=threads) as (
+                bx,
+                gx,
+            ):
+                q_shared = T.alloc_shared([PADDED_HEADS, DIM], T.bfloat16)
+                k_shared = T.alloc_shared([GROUP, DIM], T.bfloat16)
+                scores = T.alloc_fragment([GROUP, PADDED_HEADS], T.float32)
+                scores_3d = T.reshape(scores, (GROUP, 4, HEADS))
+                reduced = T.alloc_fragment([GROUP, 4], T.float32)
+                row_base = bx * PACK
+                row_end = rows
+                max_len = T.alloc_var(T.int32)
+                page_row = T.alloc_var(T.int32)
+                max_len = 0
+                page_row = row_base
+                for j in T.serial(PACK):
+                    if row_base + j < row_end:
+                        if ContextLens[row_base + j] > max_len:
+                            max_len = ContextLens[row_base + j]
+                            page_row = row_base + j
+                if max_len > min_scored_len:
+                    for h, d in T.Parallel(PADDED_HEADS, DIM):
+                        if h < PACK * HEADS and row_base + h // HEADS < row_end:
+                            q_shared[h, d] = Q[row_base + h // HEADS, h % HEADS, d]
+                        else:
+                            q_shared[h, d] = 0
+                    num_groups = T.ceildiv(max_len, GROUP)
+                    # Match the validated PPU path: conditional sub-page copies
+                    # and GEMM are serial, avoiding the pipeliner's shared race.
+                    for gi in T.serial(
+                        T.ceildiv(T.max(num_groups - gx, 0), group_ctas)
+                    ):
+                        group = gx + gi * group_ctas
+                        for sp in range(sub_pages):
+                            if (group * sub_pages + sp) * page_size < max_len:
+                                T.copy(
+                                    KCache[
+                                        PageTable[page_row, group * sub_pages + sp],
+                                        :,
+                                        0,
+                                        :,
+                                    ],
+                                    k_shared[sp * page_size : (sp + 1) * page_size, :],
+                                )
+                        T.gemm(
+                            k_shared,
+                            q_shared,
+                            scores,
+                            transpose_B=True,
+                            clear_accum=True,
+                            policy=T.GemmWarpPolicy.FullCol,
+                        )
+                        for n, j, h in T.Parallel(GROUP, 4, HEADS):
+                            scores_3d[n, j, h] = T.max(scores_3d[n, j, h], 0.0)
+                        T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
+                        for n, j in T.Parallel(GROUP, PACK):
+                            pos = group * GROUP + n
+                            if row_base + j < row_end:
+                                if pos < ContextLens[row_base + j]:
+                                    Logits[row_base + j, pos] = reduced[n, j] / Scale
+
+        return kernel
+
 
 def tilelang_qsa_mqa_prefill(
     q: torch.Tensor,
@@ -599,13 +694,21 @@ def tilelang_qsa_mqa_decode(
     score_scale: Optional[float] = None,
     *,
     min_scored_len: int = 0,
+    verify_query_group_size: int = 1,
 ) -> torch.Tensor:
     """Validated TileLang paged decode kernel with weights removed.
 
     With ``min_scored_len`` > 0, rows whose context length is at most that are not
     scored and the logits past each row's context length are left unset: only for
     a top-k that selects every block of a row that fits k and reads nothing past
-    the length."""
+    the length.
+
+    ``verify_query_group_size`` is the uniform number of queries per request,
+    sharing a page-table prefix, with four real heads (optionally padded to 16).
+    Only widths 3 and 4 use shared K; all others keep the ordinary scorer.
+    A partial trailing request is bounded by the physical row count. The model
+    caller excludes ragged/tree verify.
+    """
 
     if not HAS_TILELANG:
         raise RuntimeError("TileLang is unavailable")
@@ -643,6 +746,40 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
+    if (
+        is_sail()
+        and scoring_dtype == torch.bfloat16
+        and verify_query_group_size in (3, 4)
+        and query_heads in (4, 16)
+        and head_dim == 128
+        and (q.shape[0] >= 24 or max_model_len >= 4096)
+    ):
+        tiles = (q.shape[0] + verify_query_group_size - 1) // verify_query_group_size
+        group_ctas = (
+            256
+            if tiles <= 1
+            else 128
+            if tiles <= 2
+            else 64
+            if tiles <= 4
+            else 32
+            if tiles <= 8
+            else 16
+        )
+        _tilelang_qsa_mqa_verify_kernel_ppu(
+            page_size=page_size,
+            group_ctas=group_ctas,
+            min_scored_len=min_scored_len,
+            pack=verify_query_group_size,
+        )(
+            q_kernel.contiguous(),
+            k_cache.to(scoring_dtype).contiguous(),
+            page_table.to(device=q.device, dtype=torch.int32).contiguous(),
+            context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+            logits,
+            float(score_scale or math.sqrt(head_dim)),
+        )
+        return logits
     _tilelang_qsa_mqa_decode_kernel(
         heads=kernel_heads,
         head_dim=head_dim,
@@ -710,6 +847,7 @@ def qsa_mqa_decode(
     score_scale: Optional[float] = None,
     *,
     min_scored_len: int = 0,
+    verify_query_group_size: int = 1,
 ) -> torch.Tensor:
     if _is_npu:
         if score_scale is not None:
@@ -726,6 +864,7 @@ def qsa_mqa_decode(
             max_model_len,
             score_scale,
             min_scored_len=min_scored_len,
+            verify_query_group_size=verify_query_group_size,
         )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale

@@ -95,6 +95,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
                 "kernels/ops/communication/test_engram_gather_peer.py",
                 "kernels/ops/gemm/test_ppu_bf16_dense_gemm.py",
+                "kernels/ops/attention/qsa/test_qsa_shared_k_verify.py",
             ],
         )
 
