@@ -3,6 +3,7 @@ name: Nightly Dispatch (PPU)
 on:
   schedule:
     - cron: '0 16 * * *'
+    - cron: '5 16 * * *'
   workflow_dispatch:
     inputs:
       target_ref:
@@ -26,95 +27,37 @@ on:
         type: boolean
         default: false
       hardware_filter:
-        description: 'Optional target hardware pool (all, zhenwu_m890, or zhenwu_810e; blank/all fans out per pool)'
+        description: 'Target hardware pool (zhenwu_m890 or zhenwu_810e; default: zhenwu_m890)'
         type: string
-        default: ''
+        default: 'zhenwu_m890'
 
 permissions:
   actions: read
   contents: read
   pull-requests: read
 
-# Isolate Nightly dispatch queues per hardware pool while giving fanout runs unique locks.
+# Isolate Nightly dispatch queues per hardware pool across cron and manual/bot runs.
 concurrency:
   group: >-
-    ${{ (github.event_name != 'schedule' && (inputs.hardware_filter == 'zhenwu_m890' || inputs.hardware_filter == 'zhenwu_810e')) &&
-        (inputs.hardware_filter == 'zhenwu_m890' && 'sglang-ppu-nightly-dispatch-m890' || 'sglang-ppu-nightly-dispatch-810e') ||
-        format('sglang-ppu-nightly-dispatch-fanout-{0}', github.run_id) }}
+    ${{ (github.event_name == 'schedule' &&
+         (github.event.schedule == '5 16 * * *' && 'sglang-ppu-nightly-dispatch-810e' ||
+          'sglang-ppu-nightly-dispatch-m890')) ||
+        (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-dispatch-810e') ||
+        ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') &&
+         'sglang-ppu-nightly-dispatch-m890') ||
+        format('sglang-ppu-nightly-dispatch-invalid-{0}', github.run_id) }}
   queue: max
 
 jobs:
-  dispatch-pools:
-    if: >-
-      github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
-      ((github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||
-       (github.event_name == 'workflow_dispatch' &&
-        inputs.hardware_filter != 'zhenwu_m890' && inputs.hardware_filter != 'zhenwu_810e'))
-    permissions:
-      actions: write
-      contents: read
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: scripts/ci/ppu
-          persist-credentials: false
-      - uses: actions/github-script@v8
-        id: fanout
-        env:
-          TARGET: ${{ inputs.target_ref }}
-          ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
-          HARDWARE_FILTER: ${{ inputs.hardware_filter }}
-          MODEL_FILTER: ${{ inputs.model_filter }}
-          IMAGE_TAG: ${{ inputs.image_tag }}
-          SCHEDULE_IMAGE_TAG_V0523: ${{ github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523 || '' }}
-          SCHEDULE_IMAGE_TAG_V100: ${{ github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100 || '' }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
-          SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build == true }}
-        with:
-          script: |
-            const {planDispatchRuns} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
-            const getHead = async branch => {
-              try {
-                const {data} = await github.rest.repos.getBranch({...context.repo, branch});
-                return data.commit.sha;
-              } catch (error) {
-                if (error?.status === 404) return null;
-                throw error;
-              }
-            };
-            const plan = await planDispatchRuns({
-              event: context.eventName,
-              activeRefs: process.env.ACTIVE_REFS,
-              target: process.env.TARGET,
-              hardwareFilter: process.env.HARDWARE_FILTER,
-              modelFilter: process.env.MODEL_FILTER,
-              imageTag: process.env.IMAGE_TAG,
-              scheduleImageTagV0523: process.env.SCHEDULE_IMAGE_TAG_V0523,
-              scheduleImageTagV100: process.env.SCHEDULE_IMAGE_TAG_V100,
-              imageDigest: process.env.IMAGE_DIGEST,
-              skipWheelBuild: process.env.SKIP_WHEEL_BUILD,
-              getHead,
-            });
-            for (const item of plan.runs) {
-              await github.rest.actions.createWorkflowDispatch({
-                ...context.repo,
-                workflow_id: "nightly-dispatch-ppu.yml",
-                ref: "sail_ci_cd",
-                inputs: item.inputs,
-              });
-            }
-            core.setOutput("runs", JSON.stringify(plan.runs));
-
   plan:
     if: >-
       github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
-      github.event_name == 'workflow_dispatch' &&
-      (inputs.hardware_filter == 'zhenwu_m890' || inputs.hardware_filter == 'zhenwu_810e')
+      (github.event_name != 'schedule' || vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true')
     runs-on: ubuntu-latest
     outputs:
       v0523: ${{ steps.refs.outputs.v0523 }}
       v100: ${{ steps.refs.outputs.v100 }}
+      hardware: ${{ steps.refs.outputs.hardware }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -126,10 +69,15 @@ jobs:
           TARGET: ${{ inputs.target_ref }}
           ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
           HARDWARE_FILTER: ${{ inputs.hardware_filter }}
-          MODEL_FILTER: ${{ inputs.model_filter }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
         with:
           script: |
-            const {planDispatchRuns} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const {resolveHardwarePool, selectRefs} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const hardware = resolveHardwarePool({
+              event: context.eventName,
+              scheduleCron: process.env.SCHEDULE_CRON,
+              hardwareFilter: process.env.HARDWARE_FILTER,
+            });
             const getHead = async branch => {
               try {
                 const {data} = await github.rest.repos.getBranch({...context.repo, branch});
@@ -139,19 +87,13 @@ jobs:
                 throw error;
               }
             };
-            const plan = await planDispatchRuns({
-              event: context.eventName,
-              activeRefs: process.env.ACTIVE_REFS,
-              target: process.env.TARGET,
-              hardwareFilter: process.env.HARDWARE_FILTER,
-              modelFilter: process.env.MODEL_FILTER,
-              getHead,
+            const refs = await selectRefs({
+              event: context.eventName, activeRefs: process.env.ACTIVE_REFS,
+              target: process.env.TARGET, getHead,
             });
-            if (plan.mode !== "direct") {
-              throw new Error("plan job requires workflow_dispatch with explicit hardware_filter");
-            }
-            core.setOutput("v0523", plan.refs.v0523);
-            core.setOutput("v100", plan.refs.v100);
+            core.setOutput("v0523", refs.v0523);
+            core.setOutput("v100", refs.v100);
+            core.setOutput("hardware", hardware);
 
   release-v0523:
     needs: plan
@@ -160,7 +102,7 @@ jobs:
     with:
       target_ref: ${{ needs.plan.outputs.v0523 }}
       model_filter: ${{ inputs.model_filter || '' }}
-      hardware_filter: ${{ inputs.hardware_filter || '' }}
+      hardware_filter: ${{ needs.plan.outputs.hardware }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
@@ -183,7 +125,7 @@ jobs:
     with:
       target_ref: ${{ needs.plan.outputs.v100 }}
       model_filter: ${{ inputs.model_filter || '' }}
-      hardware_filter: ${{ inputs.hardware_filter || '' }}
+      hardware_filter: ${{ needs.plan.outputs.hardware }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}

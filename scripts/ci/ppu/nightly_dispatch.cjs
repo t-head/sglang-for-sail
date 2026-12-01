@@ -4,15 +4,32 @@ const v0523 = "release/v0.5.23";
 const transition = "yuhe/v1.0.0";
 const v100 = "release/v1.0.0";
 const supported = [v0523, transition, v100];
-const concreteHardwarePools = ["zhenwu_m890", "zhenwu_810e"];
-const supportedHardwareFilters = new Set(["", "all", ...concreteHardwarePools]);
+const schedulePoolByCron = Object.freeze({
+  "0 16 * * *": "zhenwu_m890",
+  "5 16 * * *": "zhenwu_810e",
+});
+const concreteHardwarePools = new Set(["zhenwu_m890", "zhenwu_810e"]);
 
 function validateHardwareFilter(hardwareFilter) {
-  if (hardwareFilter === undefined) return "";
-  if (typeof hardwareFilter !== "string" || !supportedHardwareFilters.has(hardwareFilter)) {
-    throw new Error("hardware_filter must be empty, all, zhenwu_m890, or zhenwu_810e");
+  if (hardwareFilter === undefined || hardwareFilter === "") return "zhenwu_m890";
+  if (typeof hardwareFilter !== "string" || !concreteHardwarePools.has(hardwareFilter)) {
+    throw new Error("hardware_filter must be zhenwu_m890 or zhenwu_810e (blank defaults to zhenwu_m890)");
   }
-  return hardwareFilter === "all" ? "" : hardwareFilter;
+  return hardwareFilter;
+}
+
+function resolveHardwarePool({event, scheduleCron = "", hardwareFilter}) {
+  if (event === "schedule") {
+    if (!scheduleCron) return "zhenwu_m890";
+    if (Object.hasOwn(schedulePoolByCron, scheduleCron)) {
+      return schedulePoolByCron[scheduleCron];
+    }
+    throw new Error("Unsupported Nightly schedule cron");
+  }
+  if (event === "workflow_dispatch") {
+    return validateHardwareFilter(hardwareFilter);
+  }
+  throw new Error("Unsupported Nightly dispatch event");
 }
 
 async function headOrNull(getHead, branch) {
@@ -50,46 +67,4 @@ async function selectRefs({event, activeRefs, target, getHead}) {
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");
 }
 
-async function planDispatchRuns({
-  event,
-  activeRefs,
-  target,
-  hardwareFilter,
-  modelFilter = "",
-  imageTag = "",
-  scheduleImageTagV0523 = "",
-  scheduleImageTagV100 = "",
-  imageDigest = "",
-  skipWheelBuild = false,
-  getHead,
-}) {
-  const normalizedHardware = validateHardwareFilter(hardwareFilter);
-  const normalizedModel = typeof modelFilter === "string" ? modelFilter.replace(/[\s,]+/g, "") : "";
-  const isFanout = event === "schedule" || normalizedHardware === "";
-  if (isFanout && normalizedModel !== "") {
-    throw new Error("model_filter requires explicit hardware_filter (zhenwu_m890 or zhenwu_810e)");
-  }
-  const refs = await selectRefs({event, activeRefs, target, getHead});
-  if (!isFanout) {
-    return {mode: "direct", hardware: normalizedHardware, refs, runs: []};
-  }
-  const runs = [];
-  for (const [version, branch] of [["v0523", refs.v0523], ["v100", refs.v100]]) {
-    if (!branch) continue;
-    for (const hardware of concreteHardwarePools) {
-      const inputs = {target_ref: branch, hardware_filter: hardware};
-      const effectiveImageTag = imageTag || (
-        event === "schedule"
-          ? (version === "v0523" ? scheduleImageTagV0523 : scheduleImageTagV100)
-          : ""
-      );
-      if (effectiveImageTag) inputs.image_tag = effectiveImageTag;
-      if (imageDigest) inputs.image_digest = imageDigest;
-      if (skipWheelBuild === true || skipWheelBuild === "true") inputs.skip_wheel_build = "true";
-      runs.push({version, target_ref: branch, hardware_filter: hardware, inputs});
-    }
-  }
-  return {mode: "fanout", hardware: "", refs, runs};
-}
-
-module.exports = {planDispatchRuns, selectRefs, validateHardwareFilter};
+module.exports = {resolveHardwarePool, schedulePoolByCron, selectRefs, validateHardwareFilter};
