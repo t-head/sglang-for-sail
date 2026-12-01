@@ -15,7 +15,10 @@ import triton
 import triton.language as tl
 from torch import nn
 
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.elementwise.elementwise import (
+    fused_sigmoid_mul,
+    fused_sigmoid_mul_fp8,
+)
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -109,6 +112,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils.device import get_device_sm, is_sail
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -2184,6 +2188,52 @@ class Qwen4ExpAttentionDecoderLayer(
             )
         return topk_indices
 
+    def _can_fuse_qsa_gate_fp8(self, attn_output, gate, forward_batch):
+        if not (
+            self.is_qsa
+            and envs.SGLANG_SAIL_QSA_FUSED_GATE_FP8.get()
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and getattr(forward_batch, "_original_forward_mode", None) is None
+            and attn_output.is_cuda
+            and attn_output.dtype == gate.dtype == torch.bfloat16
+            and attn_output.ndim == 2
+            and attn_output.shape[1] == 1536
+            and attn_output.shape == gate.shape
+            and attn_output.is_contiguous()
+            and gate.is_contiguous()
+            and attn_output.shape[0] >= 17  # The reference can pad smaller inputs.
+            and envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get()
+            and is_sail()
+            and get_device_sm() == 89
+            and not get_forward().sp_active
+        ):
+            return False
+
+        from compressed_tensors.quantization import QuantizationStrategy
+
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsLinearMethod,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW8A8Fp8,
+        )
+
+        projection = self.o_proj
+        scheme = getattr(projection, "scheme", None)
+        return (
+            isinstance(projection.quant_method, CompressedTensorsLinearMethod)
+            and isinstance(scheme, CompressedTensorsW8A8Fp8)
+            and scheme.strategy == QuantizationStrategy.CHANNEL
+            and scheme.weight_block_size is None
+            and not scheme.is_static_input_scheme
+            and projection.input_scale is None
+            and projection.input_is_parallel
+            and projection.bias is None
+            and projection.weight.dtype == torch.float8_e4m3fn
+            and projection.weight.shape[0] == attn_output.shape[1]
+            and projection.weight_scale.numel() == projection.weight.shape[1]
+        )
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -2238,7 +2288,10 @@ class Qwen4ExpAttentionDecoderLayer(
 
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
-            if attn_output.is_cuda:
+            if self._can_fuse_qsa_gate_fp8(attn_output, gate, forward_batch):
+                fp8, scale = fused_sigmoid_mul_fp8(attn_output, gate)
+                attn_output = (fp8, scale, attn_output.dtype)
+            elif attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)

@@ -148,6 +148,82 @@ def fused_sigmoid_mul(
 
 
 @triton.jit
+def _qsa_bf16_gate_segment(
+    x_ptr, gate_ptr, x_offset, gate_row, cols, HEAD_STRIDE: tl.constexpr
+):
+    x = tl.load(x_ptr + x_offset + cols).to(tl.float32)
+    gate_offset = gate_row + (cols // 256) * HEAD_STRIDE + cols % 256
+    gate = tl.load(gate_ptr + gate_offset).to(tl.float32)
+    # The separate gate writes BF16 before the quantizer reads the result.
+    return (x * tl.sigmoid(gate)).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _store_qsa_row_fp8(q_ptr, offset, y, inverse):
+    # Use the native FP32-to-E4M3 conversion to avoid FP16 double rounding.
+    bits = tl.inline_asm_elementwise(
+        "{ .reg .b16 packed; cvt.rn.satfinite.e4m3x2.f32 packed, $1, $1; "
+        "cvt.u32.u16 $0, packed; }",
+        constraints="=r,f",
+        args=[y * inverse],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+    tl.store(q_ptr + offset, bits.to(tl.uint8).to(q_ptr.dtype.element_ty, bitcast=True))
+
+
+@triton.jit
+def _fused_qsa_gate_fp8_kernel(
+    x_ptr, gate_ptr, q_ptr, scales, gate_row_stride, GATE_HEAD_STRIDE: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, 512)
+    x_row = row * 1536
+    gate_row = row * gate_row_stride
+    a = _qsa_bf16_gate_segment(x_ptr, gate_ptr, x_row, gate_row, cols, GATE_HEAD_STRIDE)
+    b = _qsa_bf16_gate_segment(
+        x_ptr, gate_ptr, x_row, gate_row, cols + 512, GATE_HEAD_STRIDE
+    )
+    c = _qsa_bf16_gate_segment(
+        x_ptr, gate_ptr, x_row, gate_row, cols + 1024, GATE_HEAD_STRIDE
+    )
+    max_pair = tl.maximum(
+        tl.where(a == a, tl.abs(a), 0.0), tl.where(b == b, tl.abs(b), 0.0)
+    )
+    amax = tl.max(tl.maximum(max_pair, tl.where(c == c, tl.abs(c), 0.0)), 0)
+    # Match the native SAIL quantizer compiled with --use_fast_math.
+    scale = amax * (1.0 / 448.0)
+    inverse = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+    _store_qsa_row_fp8(q_ptr, x_row + cols, a, inverse)
+    _store_qsa_row_fp8(q_ptr, x_row + 512 + cols, b, inverse)
+    _store_qsa_row_fp8(q_ptr, x_row + 1024 + cols, c, inverse)
+    tl.store(scales + row, scale)
+
+
+def fused_sigmoid_mul_fp8(
+    attn_output: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gate and quantize six 256-element QSA heads per BF16 row on SAIL SM89."""
+    rows, width = attn_output.shape
+    assert width == 1536 and attn_output.is_contiguous()
+    assert attn_output.dtype == gate.dtype == torch.bfloat16
+    if gate.ndim == 3:
+        assert gate.shape == (rows, 6, 256) and gate.stride(2) == 1
+        gate_head_stride = gate.stride(1)
+    else:
+        assert gate.shape == (rows, width) and gate.stride(1) == 1
+        gate_head_stride = 256
+    fp8 = torch.empty_like(attn_output, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, 1), dtype=torch.float32, device=attn_output.device)
+    if rows:
+        _fused_qsa_gate_fp8_kernel[(rows,)](
+            attn_output, gate, fp8, scales, gate.stride(0), gate_head_stride, num_warps=2
+        )
+    return fp8, scales
+
+
+@triton.jit
 def _sigmoid_gate_mul_broadcast_kernel(
     out_ptr,
     gate_ptr,
