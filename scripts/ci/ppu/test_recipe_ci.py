@@ -2722,6 +2722,7 @@ exit 1
             "image_tag",
             "image_digest",
             "skip_wheel_build",
+            "hardware_filter",
         ):
             self.assertIn(key, dispatch_inputs)
             default = str(dispatch_inputs[key].get("default", ""))
@@ -2735,6 +2736,7 @@ exit 1
             "image_tag",
             "image_digest",
             "skip_wheel_build",
+            "hardware_filter",
         ):
             self.assertIn(key, call_inputs)
             default = str(call_inputs[key].get("default", ""))
@@ -2747,6 +2749,7 @@ exit 1
         )
         call_secrets = workflow["on"]["workflow_call"]["secrets"]
         recipe_env = workflow["jobs"]["recipe-sanity"]["env"]
+        recipe_810e_env = workflow["jobs"]["recipe-sanity-810e"]["env"]
         pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(
                 encoding="utf-8"
@@ -2760,6 +2763,7 @@ exit 1
             )
             expected_expr = f"${{{{ secrets.{secret_key} }}}}"
             self.assertEqual(recipe_env[secret_key], expected_expr)
+            self.assertEqual(recipe_810e_env[secret_key], expected_expr)
             self.assertEqual(pr_fast_secrets[secret_key], expected_expr)
 
     def test_nightly_model_sanity_throttles_concurrency(self):
@@ -2775,6 +2779,19 @@ exit 1
         self.assertEqual(
             strategy["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 32 || 4 }}",
+        )
+        strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
+        self.assertEqual(
+            strategy_810e["max-parallel"],
+            "${{ inputs.tier == 'fast_sanity' && 32 || 2 }}",
+        )
+        conc_group = workflow["concurrency"]["group"]
+        self.assertIn("sglang-ppu-nightly-m890", conc_group)
+        self.assertIn("sglang-ppu-nightly-810e", conc_group)
+        self.assertIn("recipe-sanity-finish", workflow["jobs"])
+        self.assertIn(
+            "jobs.recipe-sanity-finish.outputs.result",
+            workflow["on"]["workflow_call"]["outputs"]["sanity-result"]["value"],
         )
 
     def test_ppu_workflows_declare_minimal_secrets_and_fork_checkout_policy(self):
@@ -2797,7 +2814,7 @@ exit 1
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 3}
+        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 4}
         for filename, expected_candidate_count in expected_counts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
@@ -7051,6 +7068,216 @@ class PresetCatalogContractTest(unittest.TestCase):
                     self.assertIn("approved=true", out_text)
                 else:
                     self.assertNotIn("approved=true", out_text)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_hardware_filter_selector_plan_and_finish_isolation(self):
+        import yaml
+
+        def run_select(*extra_args: str) -> dict:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "scripts/ci/ppu/recipe_select.py"),
+                    *extra_args,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        all_items = run_select("model_sanity")["include"]
+        m890_items = run_select("model_sanity", "--hardware", "zhenwu_m890")["include"]
+        e810_items = run_select("model_sanity", "--hardware", "zhenwu_810e")["include"]
+        self.assertEqual(
+            run_select("model_sanity", "--hardware", "all")["include"], all_items
+        )
+        self.assertTrue(m890_items)
+        self.assertTrue(e810_items)
+        self.assertTrue(all(item.get("board") != "OAM-810E" for item in m890_items))
+        self.assertTrue(all(item.get("board") == "OAM-810E" for item in e810_items))
+        self.assertEqual(len(m890_items) + len(e810_items), len(all_items))
+        with self.assertRaisesRegex(ValueError, "unsupported hardware filter"):
+            select("model_sanity", "", hardware="invalid")
+
+        wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        plan_step = next(
+            s["run"] for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "plan"
+        )
+        finish_step = next(
+            s["run"]
+            for s in wf["jobs"]["recipe-sanity-finish"]["steps"]
+            if s.get("id") == "summary"
+        )
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+
+        def exec_plan(hw_filter: str) -> tuple[subprocess.CompletedProcess, dict]:
+            with tempfile.TemporaryDirectory() as raw_root:
+                out = Path(raw_root) / "out"
+                out.write_text("", encoding="utf-8")
+                env = {
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TIER": "model_sanity",
+                    "INPUT_REF": "",
+                    "INPUT_TARGET_REF": "",
+                    "MODEL_FILTER": "",
+                    "HARDWARE_FILTER": hw_filter,
+                    "IMAGE_TAG": "v0.5.23-test",
+                    "IMAGE_DIGEST": "",
+                    "APPROVED_SHA": sha,
+                    "PR_HEAD": "",
+                    "EVENT_NAME": "workflow_dispatch",
+                    "SKIP_BUILD": "true",
+                    "WHEEL_RUN": "",
+                    "WHEEL_ID": "",
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                    "GITHUB_OUTPUT": str(out),
+                }
+                proc = subprocess.run(
+                    ["bash", "-c", plan_step],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                parsed = (
+                    dict(line.split("=", 1) for line in out.read_text().splitlines())
+                    if out.read_text().strip()
+                    else {}
+                )
+                return proc, parsed
+
+        bad_proc, _ = exec_plan("810e")
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("Invalid hardware_filter", bad_proc.stderr)
+
+        e810_proc, e810_out = exec_plan("zhenwu_810e")
+        self.assertEqual(e810_proc.returncode, 0, e810_proc.stdout + e810_proc.stderr)
+        self.assertEqual(e810_out["has_m890"], "false")
+        self.assertEqual(e810_out["has_810e"], "true")
+        self.assertEqual(json.loads(e810_out["models"])["include"], [])
+        self.assertEqual(
+            json.loads(e810_out["models_810e"])["include"],
+            json.loads(e810_out["all_models"])["include"],
+        )
+
+        m890_proc, m890_out = exec_plan("zhenwu_m890")
+        self.assertEqual(m890_proc.returncode, 0, m890_proc.stdout + m890_proc.stderr)
+        self.assertEqual(m890_out["has_m890"], "true")
+        self.assertEqual(m890_out["has_810e"], "false")
+        self.assertEqual(json.loads(m890_out["models_810e"])["include"], [])
+
+        # Legacy un-rebased PR compat: blank hardware_filter must NOT pass --hardware.
+        with tempfile.TemporaryDirectory() as raw_root:
+            ws = Path(raw_root) / "ws"
+            (ws / "scripts/ci/ppu").mkdir(parents=True)
+            (ws / "scripts/ci/ppu/recipe_image.py").write_text(
+                (REPO_ROOT / "scripts/ci/ppu/recipe_image.py").read_text(
+                    encoding="utf-8"
+                ),
+                encoding="utf-8",
+            )
+            (ws / "scripts/ci/ppu/recipe_select.py").write_text(
+                "import sys\n"
+                "assert '--hardware' not in sys.argv, f'unexpected --hardware: {sys.argv}'\n"
+                'print(\'{"include":[{"model":"glm-5.3","ppu_count":8}]}\')\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "ci@example.com"], cwd=ws, check=True
+            )
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=ws, check=True)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "--no-gpg-sign", "-q", "-m", "stub"],
+                cwd=ws,
+                check=True,
+            )
+            stub_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+            out = Path(raw_root) / "out"
+            out.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", plan_step],
+                cwd=ws,
+                env={
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TIER": "fast_sanity",
+                    "INPUT_REF": "",
+                    "INPUT_TARGET_REF": "",
+                    "MODEL_FILTER": "",
+                    "HARDWARE_FILTER": "",
+                    "IMAGE_TAG": "",
+                    "IMAGE_DIGEST": "",
+                    "APPROVED_SHA": stub_sha,
+                    "PR_HEAD": "",
+                    "PR_NUMBER": "",
+                    "EVENT_NAME": "workflow_dispatch",
+                    "SKIP_BUILD": "true",
+                    "WHEEL_RUN": "",
+                    "WHEEL_ID": "111",
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_SHA": stub_sha,
+                    "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                    "GITHUB_OUTPUT": str(out),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        for m_res, e_res, h_m, h_e, exp in (
+            ("success", "skipped", "true", "false", "success"),
+            ("skipped", "success", "false", "true", "success"),
+            ("success", "success", "true", "true", "success"),
+            ("success", "failure", "true", "true", "failure"),
+            ("success", "cancelled", "true", "true", "cancelled"),
+            ("skipped", "skipped", "false", "false", "failure"),
+        ):
+            with (
+                self.subTest(m=m_res, e=e_res),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                out = Path(raw_root) / "out"
+                out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", finish_step],
+                    env={
+                        **os.environ,
+                        "M890_RESULT": m_res,
+                        "E810_RESULT": e_res,
+                        "HAS_M890": h_m,
+                        "HAS_810E": h_e,
+                        "GITHUB_OUTPUT": str(out),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0 if exp == "success" else 1)
+                self.assertIn(f"result={exp}", out.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
