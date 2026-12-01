@@ -22,7 +22,10 @@ def use_dsv41_int8_indexer() -> bool:
 
 def supports_sail_sparse_mqa() -> bool:
     """Check the optional SAIL indexer API independently of Blackwell support."""
-    if not is_sail() or get_device_sm() < 89:
+    if not is_sail():
+        return False
+    sm = get_device_sm()
+    if sm != 80 and sm < 89:
         return False
     from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 
@@ -36,6 +39,8 @@ def supports_sail_sparse_mqa() -> bool:
         callable(getattr(deep_gemm, name, None))
         for name in (
             "get_paged_sparse_mqa_logits_metadata",
-            "fp8_fp4_paged_sparse_mqa_logits",
+            "int8_paged_sparse_mqa_logits"
+            if sm == 80
+            else "fp8_fp4_paged_sparse_mqa_logits",
         )
     )
