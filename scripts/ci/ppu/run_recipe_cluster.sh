@@ -161,6 +161,7 @@ SKIP_WHEEL_INSTALL=${PPU_CI_SKIP_WHEEL_INSTALL:-false}
 EXPECTED_IMAGE_REPO=""
 EXPECTED_IMAGE_DIGEST=""
 RECIPE_TREE_SHA256=""
+EXEC_TIMEOUT_MINUTES=""
 case "$mode" in
     fast_sanity|model_sanity)
         [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
@@ -174,7 +175,11 @@ case "$mode" in
         INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
         INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
         INPUT_TIMEOUT_MINUTES=330
-        [[ "$mode" != fast_sanity ]] || INPUT_TIMEOUT_MINUTES=30
+        if [[ "$mode" == fast_sanity ]]; then
+            INPUT_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
+            EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+            [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+        fi
         resolved_image_json=$(python3 -B scripts/ci/ppu/recipe_image.py resolve \
             --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
             --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
@@ -296,6 +301,11 @@ export JOB_START_TIME JOB_DEADLINE
 JOB_START_TIME=$(read_output start_time)
 JOB_DEADLINE=$(read_output deadline)
 [[ "$JOB_START_TIME" =~ ^[0-9]+$ && "$JOB_DEADLINE" =~ ^[0-9]+$ ]]
+if [[ -n "$EXEC_TIMEOUT_MINUTES" ]]; then
+    scheduled_now=$(date +%s)
+    [[ "$scheduled_now" =~ ^[0-9]+$ ]] || exit 1
+    JOB_DEADLINE=$(( scheduled_now + EXEC_TIMEOUT_MINUTES * 60 ))
+fi
 queue_s=$(read_output queue_duration_seconds)
 [[ "$queue_s" =~ ^[0-9]+$ ]] || exit 1
 
