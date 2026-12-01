@@ -184,9 +184,17 @@ function fastSanityFixture(branch = base) {
     .map(name => ({name, conclusion: "success"}));
   jobs[3].steps = [{name: "Upload PPU wheels", conclusion: "success"}];
   const artifacts = [{name: "ppu-wheels-821-1-" + head, expired: false, size_in_bytes: 2048}];
+  const attemptCalls = [];
+  const calls = {attemptCalls, getWorkflowRun: 0};
   f.github.rest.actions = {
     listJobsForWorkflowRun: Symbol("run jobs"),
+    listJobsForWorkflowRunAttempt: Symbol("attempt jobs"),
     listWorkflowRunArtifacts: Symbol("run artifacts"),
+    getWorkflowRun: async args => {
+      assert.deepEqual(args, {...f.context.repo, run_id: 821});
+      calls.getWorkflowRun += 1;
+      return {data: {run_attempt: Math.max(1, ...jobs.map(job => job.run_attempt || 1))}};
+    },
   };
   const paginate = f.github.paginate;
   f.github.paginate = async (route, args) => {
@@ -196,15 +204,22 @@ function fastSanityFixture(branch = base) {
       assert.equal(typeof name, "string");
       return artifacts.filter(artifact => artifact.name === name);
     }
-    if (route !== f.github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
-    assert.deepEqual(args, {...f.context.repo, run_id: 821, filter: "all", per_page: 100});
-    return jobs;
+    if (route === f.github.rest.actions.listJobsForWorkflowRun) {
+      assert.fail("listJobsForWorkflowRun(filter=all) must not be used");
+    }
+    if (route !== f.github.rest.actions.listJobsForWorkflowRunAttempt) return paginate(route, args);
+    assert.ok(Number.isInteger(args.attempt_number) && args.attempt_number >= 1);
+    assert.deepEqual(args, {
+      ...f.context.repo, run_id: 821, attempt_number: args.attempt_number, per_page: 50,
+    });
+    attemptCalls.push(args.attempt_number);
+    return jobs.filter(job => job.run_attempt === args.attempt_number);
   };
   f.needs = {
     "pr-gate": {result: "success", outputs: {approved: "true", sha: head, target_branch: branch}},
     [target]: {result: "success"},
   };
-  return {...f, jobs, artifacts, target};
+  return {...f, jobs, artifacts, target, calls};
 }
 
 test("both target branches require successful PPU execution on the approved head", async () => {
@@ -289,6 +304,79 @@ test("approval and the delegated job alone cannot satisfy the release check", as
     const f = fastSanityFixture();
     change(f);
     await assert.rejects(requireFastSanity(f), /PPU|Fast Sanity|approval/, String(change));
+  }
+});
+
+test("explicit runAttempt paginates all attempts per attempt without calling getWorkflowRun or filter=all", async () => {
+  const f = fastSanityFixture("yuhe/v1.0.0");
+  const [summary, plan, modelA, build] = f.jobs;
+  Object.assign(build, {id: 101, started_at: "2026-11-30T10:47:09Z", completed_at: "2026-11-30T10:59:57Z"});
+  Object.assign(plan, {id: 102, started_at: "2026-11-30T11:00:10Z", completed_at: "2026-11-30T11:02:27Z"});
+  Object.assign(modelA, {
+    id: 103, name: f.target + " / ppu-fast-sanity / Fast Sanity (deepseek-v4-flash)",
+    started_at: "2026-11-30T11:41:36Z", completed_at: "2026-11-30T12:06:35Z", conclusion: "success",
+  });
+  const modelB = {
+    ...modelA, id: 104, name: f.target + " / ppu-fast-sanity / Fast Sanity (deepseek-v4-pro)",
+    started_at: "2026-11-30T11:45:00Z", completed_at: "2026-11-30T11:55:00Z", conclusion: "failure",
+  };
+  Object.assign(summary, {
+    id: 105, started_at: "2026-11-30T12:12:00Z", completed_at: "2026-11-30T12:12:05Z", conclusion: "failure",
+  });
+  f.jobs.push(modelB);
+
+  for (let attempt = 2; attempt <= 11; attempt++) {
+    f.jobs.push(
+      {...build, id: 1000 + attempt * 10 + 1, run_attempt: attempt},
+      {...plan, id: 1000 + attempt * 10 + 2, run_attempt: attempt},
+      {...modelA, id: 1000 + attempt * 10 + 3, run_attempt: attempt},
+      attempt < 7
+        ? {...modelB, id: 1000 + attempt * 10 + 4, run_attempt: attempt}
+        : {
+            ...modelB, id: 1000 + attempt * 10 + 4, run_attempt: attempt,
+            started_at: "2026-12-01T01:56:04Z", completed_at: "2026-12-01T02:07:50Z", conclusion: "success",
+          },
+      attempt < 7
+        ? {...summary, id: 1000 + attempt * 10 + 5, run_attempt: attempt}
+        : {
+            ...summary, id: 1000 + attempt * 10 + 5, run_attempt: attempt,
+            started_at: "2026-12-01T02:08:00Z", completed_at: "2026-12-01T02:08:03Z", conclusion: "success",
+          },
+    );
+  }
+
+  await requireFastSanity({...f, runAttempt: 11});
+  assert.equal(f.calls.getWorkflowRun, 0);
+  assert.deepEqual(f.calls.attemptCalls, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+});
+
+test("omitted runAttempt falls back to getWorkflowRun and fetches all attempts", async () => {
+  const f = fastSanityFixture();
+  const [summary, plan, model, build] = f.jobs;
+  Object.assign(build, {started_at: "2026-11-20T06:07:51Z", completed_at: "2026-11-20T06:16:57Z"});
+  Object.assign(plan, {started_at: "2026-11-20T06:21:19Z", completed_at: "2026-11-20T06:21:25Z"});
+  Object.assign(model, {started_at: "2026-11-20T07:20:52Z", completed_at: "2026-11-20T07:29:33Z"});
+  Object.assign(summary, {started_at: "2026-11-20T07:54:57Z", completed_at: "2026-11-20T07:55:00Z"});
+  f.jobs.push(...f.jobs.map(job => ({...job, run_attempt: 2})));
+
+  await requireFastSanity(f);
+  assert.equal(f.calls.getWorkflowRun, 1);
+  assert.deepEqual(f.calls.attemptCalls, [1, 2]);
+});
+
+test("invalid runAttempt fails closed", async () => {
+  for (const runAttempt of [0, -1, Number.NaN, 1.5, "abc"]) {
+    const f = fastSanityFixture();
+    await assert.rejects(
+      requireFastSanity({...f, runAttempt}),
+      /Invalid workflow run attempt/,
+      String(runAttempt),
+    );
+  }
+  for (const data of [{run_attempt: 0}, {}]) {
+    const f = fastSanityFixture();
+    f.github.rest.actions.getWorkflowRun = async () => ({data});
+    await assert.rejects(requireFastSanity(f), /Unable to determine workflow run attempt/);
   }
 });
 

@@ -1,10 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 const approval = require("./ppu_approval.cjs");
 
+const JOBS_PER_PAGE = 50;
+
 const targets = new Map([
   ["release/v0.5.23", "release-v0523"],
   ["yuhe/v1.0.0", "yuhe-v100"],
 ]);
+
+async function resolveRunAttempt(github, context, runAttempt) {
+  const candidate = runAttempt ?? context.runAttempt;
+  if (candidate !== undefined && candidate !== null && candidate !== "") {
+    const parsed = Number(candidate);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error(`Invalid workflow run attempt: ${candidate}`);
+    }
+    return parsed;
+  }
+  const {data} = await github.rest.actions.getWorkflowRun({
+    ...context.repo, run_id: context.runId,
+  });
+  if (!Number.isInteger(data?.run_attempt) || data.run_attempt < 1) {
+    throw new Error("Unable to determine workflow run attempt.");
+  }
+  return data.run_attempt;
+}
+
+async function listRunJobs(github, context, runAttempt) {
+  const maxAttempt = await resolveRunAttempt(github, context, runAttempt);
+  const jobs = [];
+  for (let attempt_number = 1; attempt_number <= maxAttempt; attempt_number++) {
+    const attemptJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+      ...context.repo, run_id: context.runId, attempt_number, per_page: JOBS_PER_PAGE,
+    });
+    jobs.push(...attemptJobs);
+  }
+  return jobs;
+}
 
 function latestExecutions(jobs, target) {
   const latest = new Map();
@@ -26,7 +58,7 @@ function latestExecutions(jobs, target) {
   return latest;
 }
 
-module.exports = async function requireFastSanity({github, context, needs}) {
+module.exports = async function requireFastSanity({github, context, needs, runAttempt}) {
   const pr = context.payload.pull_request;
   const gate = needs["pr-gate"];
   const targetBranch = gate?.outputs?.target_branch;
@@ -41,9 +73,8 @@ module.exports = async function requireFastSanity({github, context, needs}) {
 
   // The version workflows do not export a workflow_call result. On a partial
   // rerun, successful upstream jobs may belong to an earlier attempt of this run.
-  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-    ...context.repo, run_id: context.runId, filter: "all", per_page: 100,
-  });
+  // Fetch per attempt to avoid GitHub 502s on filter=all with many rerun attempts.
+  const jobs = await listRunJobs(github, context, runAttempt);
   const latestByName = latestExecutions(jobs, target);
   const passed = job => job?.status === "completed" && job.conclusion === "success" && Number.isInteger(job.executedIn);
   const stepPassed = (job, name) => job.steps?.some(step => step.name === name && step.conclusion === "success");
