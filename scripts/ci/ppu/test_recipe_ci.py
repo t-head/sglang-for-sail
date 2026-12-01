@@ -2856,28 +2856,32 @@ exit 1
         import hashlib
 
         result = dict(fast_result(), model="glm-5.3")
-        for label, extra_env, expected_rc, exp_queue_min, exp_deadline in (
-            ("single_fast", {}, 0, "90", "3800"),
+        for label, extra_env, fin_epoch, expected_rc, exp_queue_min, exp_deadline in (
+            ("single_fast", {}, 5401, 0, "90", "5401"),
+            ("single_fast_overrun_1801s", {}, 5402, 1, "90", "5401"),
             (
                 "multi_fast",
                 {
                     "RECIPE_NNODES": "2",
                     "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
                 },
+                7201,
                 0,
                 "120",
-                "5600",
+                "7201",
             ),
             (
                 "model_sanity",
                 {"TIER": "model_sanity"},
+                5401,
                 0,
                 "330",
-                "19801",
+                "19803",
             ),
             (
                 "bad_queue_timeout",
                 {"PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES": "0"},
+                5401,
                 1,
                 None,
                 None,
@@ -2885,6 +2889,7 @@ exit 1
             (
                 "bad_exec_timeout",
                 {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
+                5401,
                 1,
                 None,
                 None,
@@ -2958,35 +2963,73 @@ exit 1
                     '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
                     f"*) echo {result['source_sha']};; esac\n"
                 )
-                kube_content = json.dumps(
-                    {
-                        "status": {
-                            "containerStatuses": [
-                                {
-                                    "name": "worker",
-                                    "imageID": "docker-pullable://registry.internal/team/sglang"
-                                    + result["runtime_image"],
-                                }
-                            ]
-                        }
+                pod_proto = {
+                    "status": {
+                        "conditions": [
+                            {
+                                "type": "PodScheduled",
+                                "status": "True",
+                                "lastTransitionTime": "1970-01-01T01:00:01Z",
+                            }
+                        ],
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://registry.internal/team/sglang"
+                                + result["runtime_image"],
+                            }
+                        ],
                     }
-                )
+                }
+                (root / "pod.json").write_text(json.dumps(pod_proto))
                 (tools / "kubectl").write_text(
-                    f"#!/bin/bash\nif [[ \"$*\" == *'get pod '* ]]; then echo '{kube_content}'; fi\n"
+                    f"""#!/bin/bash
+if [[ "$*" == *" -o name"* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"get pods"* && "$*" == *"-o json"* ]]; then
+  job_label=$(printf '%s\\n' "$@" | sed -n 's/^ppu-job=//p' | head -n1)
+  {sys.executable} -c '
+import copy, json, sys
+proto = json.load(open(sys.argv[1]))
+job = sys.argv[2]
+nnodes = int(sys.argv[3])
+items = []
+for i in range(nnodes):
+    p = copy.deepcopy(proto)
+    p["metadata"] = {{"name": f"{{job}}-worker-{{i}}"}}
+    p["status"]["conditions"][0]["lastTransitionTime"] = (
+        "1970-01-01T01:00:01Z" if i == 0 else "1970-01-01T01:00:05Z"
+    )
+    items.append(p)
+print(json.dumps({{"items": items}}))
+' "{root / "pod.json"}" "$job_label" "{nnodes}"
+  exit 0
+fi
+if [[ "$*" == *"get pod "* && "$*" == *"-o json"* ]]; then
+  cat "{root / "pod.json"}"
+  exit 0
+fi
+"""
                 )
                 (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
                 (tools / "date").write_text(
-                    '#!/bin/bash\nif [[ "${1:-}" == "+%s" ]]; then echo 2000; else /bin/date "$@"; fi\n'
+                    '#!/bin/bash\nif [[ "${1:-}" == "+%s" ]]; then echo 3630; else /bin/date "$@"; fi\n'
                 )
                 for tool in tools.iterdir():
                     tool.chmod(0o700)
                 captured = root / "captured.json"
                 (backend / "submit.sh").write_text(
                     f'printf "%s" "$INPUT_TIMEOUT_MINUTES" > "{root / "submit_timeout"}"\n'
-                    'printf "job_status=scheduled\\nstart_time=1\\ndeadline=19801\\nqueue_duration_seconds=1999\\n" >> "$GITHUB_OUTPUT"\n'
+                    'printf "job_status=scheduled\\nstart_time=3\\ndeadline=19803\\nqueue_duration_seconds=0\\n" >> "$GITHUB_OUTPUT"\n'
                 )
                 (backend / "monitor.sh").write_text(
                     f'{sys.executable} -c \'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"start": os.environ["JOB_START_TIME"], "deadline": os.environ["JOB_DEADLINE"]}}))\' "{captured}"\n'
+                    'printf "queue_duration_seconds=3598\\n" >> "$GITHUB_OUTPUT"\n'
+                    f"if (( {fin_epoch} > JOB_DEADLINE )); then\n"
+                    '  echo job_status=timeout >> "$GITHUB_OUTPUT"\n'
+                    "  exit 0\n"
+                    "fi\n"
                     'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
                     'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
                     'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
@@ -3053,7 +3096,13 @@ exit 1
                         (root / "submit_timeout").read_text(), exp_queue_min
                     )
                     mon = json.loads(captured.read_text())
-                    self.assertEqual(mon, {"start": "1", "deadline": exp_deadline})
+                    self.assertEqual(mon, {"start": "3", "deadline": exp_deadline})
+                    pub = json.loads((workspace / "ppu-public/recipe.json").read_text())
+                    if expected_rc == 0:
+                        self.assertEqual(pub["outcome"], "pass")
+                        self.assertEqual(pub["queue_s"], 3598)
+                    else:
+                        self.assertEqual(pub["outcome"], "fail")
 
     def test_ppu_workflows_declare_minimal_secrets_and_fork_checkout_policy(self):
         import yaml
