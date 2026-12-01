@@ -34,6 +34,10 @@ _MUSA = PlatformInfo(device_type="musa")
             "mamba.commit_slots",
             "sglang.kernels.ops.mamba.mamba_slot_mapping:commit_slots",
         ),
+        (
+            "moe.sigmoid_gate_mul_add_bf16",
+            "sglang.kernels.ops.moe.shared_gate_finalize:sigmoid_gate_mul_add_bf16",
+        ),
     ],
 )
 def test_decode_state_and_gate_kernels_are_discoverable(op, target):
