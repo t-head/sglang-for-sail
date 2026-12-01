@@ -24,6 +24,10 @@ _is_sail = is_sail()
 _FALLBACK_MSG = "MegaGate fallback: the regular router keeps routing"
 # DeepGEMM bf16_mega_gate scores one token block per launch.
 _MEGA_GATE_MAX_ROWS = 2048
+# GLM-5.3 (glm_moe_dsa) and GLM-5.3-Flash (glm5_next) route with sigmoid
+# noaux_tc; a single expert group makes it the same global top-k the fused
+# gate computes, served by the DeepGEMM sigmoid scoring path.
+_MEGA_GATE_MODEL_TYPES = ("deepseek_v41", "glm_moe_dsa", "glm5_next")
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
 
@@ -38,7 +42,7 @@ class MegaGateRouting(NamedTuple):
 def mega_gate_supported(moe) -> bool:
     if (
         (_device_sm < 89 if _is_sail else _device_sm // 10 != 10)
-        or moe.config.model_type != "deepseek_v41"
+        or moe.config.model_type not in _MEGA_GATE_MODEL_TYPES
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
@@ -71,14 +75,31 @@ def mega_gate_supported(moe) -> bool:
             and moe.topk.topk == top_k
         )
     config = moe.topk.topk_config
+    if moe.config.model_type == "deepseek_v41":
+        return (
+            config.scoring_func == "sqrtsoftplus"
+            and config.sqrtsoftplus_log1p
+            and config.renormalize
+            and config.num_shared_topk_slots == 0
+            and config.top_k == top_k
+            and not (top_k == 1 and bias_vl is not None)
+            and not config.use_grouped_topk
+            and config.custom_routing_function is None
+            and not config.torch_native
+        )
+    # GLM sigmoid noaux_tc: with one expert group the grouped selection
+    # degenerates to the global top-k the fused gate already computes.
     return (
-        config.scoring_func == "sqrtsoftplus"
-        and config.sqrtsoftplus_log1p
+        getattr(moe.config, "topk_method", None) == "noaux_tc"
+        and config.scoring_func == "sigmoid"
         and config.renormalize
         and config.num_shared_topk_slots == 0
         and config.top_k == top_k
         and not (top_k == 1 and bias_vl is not None)
-        and not config.use_grouped_topk
+        and (
+            not config.use_grouped_topk
+            or (config.num_expert_group == 1 and config.topk_group == 1)
+        )
         and config.custom_routing_function is None
         and not config.torch_native
     )
@@ -234,6 +255,9 @@ def run_mega_gate(
             routed_scaling_factor if in_buffer or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
+        scoring_func=(
+            moe.topk.score_func if moe.is_hash else moe.topk.topk_config.scoring_func
+        ),
         bias=moe.gate.e_score_correction_bias,
         image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
         image_token_mask=image,
