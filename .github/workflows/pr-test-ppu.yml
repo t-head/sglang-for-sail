@@ -5,11 +5,6 @@ name: PR Test (PPU)
 # delegate execution to the target branch's reusable workflow, and publish the
 # top-level pr-test-ppu-finish status check on that PR head commit.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened]
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
     branches: ['yuhe/v1.0.0', 'release/v0.5.23']
