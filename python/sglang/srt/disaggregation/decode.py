@@ -356,6 +356,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        enable_slot_indirection: bool = False,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -411,6 +412,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             replayssm_request_ring=replayssm_request_ring,
+            enable_slot_indirection=enable_slot_indirection,
             ngram_context_len=ngram_context_len,
             ngram_eos_token_id=ngram_eos_token_id,
         )
@@ -418,6 +420,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
         self.state.slots.clear()
+        self._mamba_row_reuse_events.clear()
 
 
 @dataclass
@@ -432,6 +435,9 @@ class DecodeRequest:
     host_staged: bool = False
     # Queued for transfer but its destination not yet sent to any prefill rank.
     awaiting_publish: bool = False
+    # A fresh row's admission already published its persistent mapping. A
+    # retained session row can still alias the previous turn's speculative state.
+    mamba_mapping_needs_rebind: bool = True
     # Overlap without the deferred publish: (ready event, send_metadata args,
     # kwargs) until the forward and any pinned metadata readback are done.
     pending_metadata: Optional[Tuple[Any, tuple, dict]] = None
@@ -1970,6 +1976,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefill_info is not None and prefill_info.stores_to_linker
                 else 0
             )
+            decode_req.mamba_mapping_needs_rebind = (
+                decode_req.req.kv.req_pool_idx is not None
+            )
             dst_kv_indices = self._pre_alloc(
                 decode_req.req,
                 prefix_indices,
@@ -2307,6 +2316,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     prefix_len=total_prefix_len,
                 )
             )
+        if (
+            StateType.MAMBA in state_types
+            and getattr(self.req_to_token_pool, "mamba_slot_indirection", False)
+            and decode_req.mamba_mapping_needs_rebind
+            and not _is_fake_transfer(decode_req.req)
+        ):
+            # A retained session may still point at an accepted speculative row.
+            # RDMA registers persistent rows only; rebind before publishing and
+            # invalidate the previous turn's delayed commits with a new generation.
+            rows = async_h2d(
+                [decode_req.req.kv.req_pool_idx],
+                dtype=torch.int64,
+                device=self.req_to_token_pool.device,
+            )
+            self.req_to_token_pool._publish_mamba_index_mapping(
+                rows, decode_req.req.kv.mamba_pool_idx.reshape(-1).to(torch.int32)
+            )
+            decode_req.mamba_mapping_needs_rebind = False
         state_indices: Optional[List] = state_indices_per_entry(
             self.kv_manager.kv_args, state_types, payloads, _swa_payload
         )

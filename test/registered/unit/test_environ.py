@@ -64,6 +64,37 @@ class TestEnvField(unittest.TestCase):
         os.environ.pop("SGLANG_SAIL_FLA_CUDA", None)
         self.assertFalse(envs.SGLANG_SAIL_PLA_CUDA.get())
 
+    def test_mamba_slot_indirection_alias_only(self):
+        canonical = "SGLANG_ENABLE_MAMBA_SLOT_INDIRECTION"
+        alias = "SGLANG_MAMBA_SLOT_INDIRECTION"
+        flag = envs.SGLANG_ENABLE_MAMBA_SLOT_INDIRECTION
+        for value, expected in (("1", True), ("0", False)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop(canonical, None)
+                os.environ[alias] = value
+                self.assertTrue(flag.is_set())
+                with self.assertWarnsRegex(FutureWarning, alias):
+                    self.assertIs(flag.get(), expected)
+                self.assertEqual(os.environ[canonical], value)
+                # Once copied, the canonical value wins without another warning.
+                with warnings.catch_warnings(record=True) as caught:
+                    self.assertIs(flag.get(), expected)
+                self.assertEqual(caught, [])
+
+    def test_mamba_slot_indirection_canonical_wins(self):
+        for value, expected in (("1", True), ("0", False)):
+            with (
+                self.subTest(value=value),
+                patch.dict(
+                    os.environ,
+                    SGLANG_ENABLE_MAMBA_SLOT_INDIRECTION=value,
+                    SGLANG_MAMBA_SLOT_INDIRECTION="0" if expected else "1",
+                ),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                self.assertIs(envs.SGLANG_ENABLE_MAMBA_SLOT_INDIRECTION.get(), expected)
+                self.assertEqual(caught, [])
+
     def test_set_get_clear_is_set(self):
         self.assertFalse(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)

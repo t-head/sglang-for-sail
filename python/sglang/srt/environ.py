@@ -190,7 +190,7 @@ class _DeprecatedEnvFallback:
         self.deprecated_name = deprecated_name
 
     def get(self) -> Any:
-        if not self.is_set():
+        if not super().is_set():
             fallback = os.getenv(self.deprecated_name)
             if fallback is not None:
                 warnings.warn(
@@ -2027,6 +2027,11 @@ class Envs:
     # ===================================================================
     SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
+    # Commit accepted MTP states by repointing the request's Mamba cache index
+    # at the already-populated speculative row instead of copying the full state.
+    SGLANG_ENABLE_MAMBA_SLOT_INDIRECTION = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_MAMBA_SLOT_INDIRECTION"
+    )
     # Kill-switch for the fused per-slot conv clear/copy kernel (MambaPool);
     # falls back to the per-conv-type Python loop.
     SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS = EnvBool(False)
