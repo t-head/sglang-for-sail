@@ -5,6 +5,8 @@ mode: wide
 ---
 This guide covers how to build SGLang-for-SAIL from source, test changes locally, and use PPU CI for pull request validation.
 
+These requirements apply to all pull requests in this repository.
+
 Unless noted, run all commands from the repository root.
 
 ## Install SGLang from source
@@ -152,7 +154,14 @@ The runner validates all registered suites before selecting tests. If your check
 Documentation is a good way for new contributors to learn the SGLang codebase. See [docs/README.md](https://github.com/t-head/sglang-for-sail/blob/9b9cb110c178187bdf2bcdbfd0147a321afab0bc/docs/README.md) for the current Mintlify setup and validation commands.
 
 ## Test the accuracy
-If your code changes model output, run an accuracy evaluation appropriate for the affected model and feature. For example, after launching a server, run the unified GSM8K evaluator:
+
+Include accuracy self-test results for changes that affect model behavior or could regress numerical correctness. If accuracy testing does not apply, explain why in the PR body. For example, a documentation-only PR can describe its documentation checks.
+
+- For functionality or accuracy fixes, show the failure on the baseline and the corrected behavior on the candidate. Include before-and-after accuracy results when the fix affects model output.
+- For new features, show the behavior with the feature enabled and compare it with the disabled state or baseline. Include accuracy results for features that can affect model output.
+- For kernel optimizations, link the accuracy unit tests and their `register_ppu_ci` registration when they run in a registered PPU suite.
+
+Choose an evaluation appropriate for the affected model and feature. For example, after launching a server, run the unified GSM8K evaluator:
 
 ```bash
 # Launch a server
@@ -171,7 +180,18 @@ Also, do not rely on the "Latency/Output throughput" from this script, as it is 
 GSM8K is too easy for many state-of-the-art models, so use a more challenging or feature-specific evaluation when appropriate. See [Evaluating New Models with SGLang](/docs/developer_guide/evaluating_new_models) for current MMLU, GSM8K, HellaSwag, GPQA, HumanEval, and MMMU commands. Additional examples are available in [test/manual/eval](https://github.com/sgl-project/sglang/tree/main/test/manual/eval).
 
 ## Benchmark the speed
-Refer to [Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling).
+
+For performance-related changes, benchmark the baseline and candidate under the same workload. For a performance feature, compare it disabled and enabled. For a kernel optimization, compare representative input shapes and report the effect on end-to-end model serving.
+
+For serving benchmarks, report mean time to first token (TTFT), mean time per output token (TPOT), and average input and output throughput per device. Include units and the device count used to normalize throughput. See [Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling) for commands.
+
+## Reproduce validation results
+
+Include the steps needed to reproduce the behavior, accuracy, and performance evidence in the PR body:
+
+- Identify the baseline and candidate revisions, model and dtype, hardware and topology, and dependency versions.
+- Include the launch and test commands, required arguments and environment variables, feature switches, dataset or inputs, workload sizes, and concurrency.
+- Describe any setup differences between runs. Use placeholders for machine-specific paths, addresses, hostnames, and local image names. Remove credentials and sensitive environment details.
 
 ## Pull request titles
 
@@ -182,7 +202,7 @@ Use the repository-wide format checked by CI:
 [Type] [Hardware] scope: title
 ```
 
-- **Type**: `Feat`, `Fix`, `Refactor`, `Perf`, `Doc`, `Test`, `CI`, `Chore`, or `Misc`.
+- **Type**: `Feat`, `Fix`, `Refactor`, `Perf`, `Doc`, `Test`, `CI`, `Chore`, or `Misc`. Use `Doc` for documentation PRs.
 - **Scope**: A required module or model name. Use `/` for submodules, such as `diffusion/scheduler`; there is no fixed scope list or letter-case requirement.
 - **Hardware**: Optional, for hardware-specific changes only. Use a single uppercase tag, such as `AMD` or `NVIDIA`, except for the canonical spellings `Intel`, `Apple`, `Huawei`, and `Ascend`.
 - **Title**: A short, clear description in the imperative mood. Use one space between fields and after the colon, with no leading or trailing whitespace.
@@ -198,6 +218,11 @@ For example:
 ```
 
 Write commit messages that explain the change and its motivation. Include dependencies or porting context when relevant. The title check applies only to PR titles.
+
+## Prepare the pull request for review
+
+- Keep the PR focused on a single change and squash its commits locally into one commit before merge.
+- Address and resolve high-priority review findings, including those raised by automated review, before requesting merge.
 
 ## Requesting a review for merge
 
@@ -225,14 +250,14 @@ Use the PPU checks below for validation. Leave community CI at its default setti
 | **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci` and `run-ci-ppu` |
 | **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci` and `run-ci-ppu-nightly` |
 
-1. Target your release branch (`release/x.x.x`) and mark the PR ready for review.
+1. Mark the PR ready for review. These workflows accept PRs targeting `main`, `sail_ci_cd`, or a branch matching `release/**`.
 2. Ask a maintainer to review the latest commit and apply `run-ci` and the label for the check you need.
 3. After each push, ask a maintainer to remove and reapply the check-specific label. The same process applies to fork PRs.
 4. Open the PR's **Checks** tab and verify that the run passed for your latest commit. For a Recipe change, confirm Fast Sanity covered the affected models.
 
 ### Run a check manually
 
-In **Actions**, select the check, choose **Run workflow**, and select your release branch (`release/x.x.x`). Manual runs require write access.
+In **Actions**, select the check, choose **Run workflow**, and select the branch you want to validate. Manual runs require write access.
 
 - **PR Test (PPU)** runs Fast Sanity. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
 - **Nightly Test (PPU)** runs Model Sanity. Leave `target_ref` blank to test the selected branch. Use `model_filter` to enter comma-separated policy names for specific models.
