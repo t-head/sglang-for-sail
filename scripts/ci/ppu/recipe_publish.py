@@ -376,7 +376,7 @@ def validate(payload):
         payload["schema"] != "ppu-sanity/v1"
         or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", payload["model"])
         or not (
-            payload["model"] in {"ppu-unit-0", "ppu-unit-1"}
+            re.fullmatch(r"ppu-unit-(?:810e-)?[01]", payload["model"])
             if tier == "unit_test"
             else policy_path.is_file()
         )
@@ -391,7 +391,9 @@ def validate(payload):
         expected_board = contract["expected_board"]
         expected_golden_score = contract["expected_golden_score"]
     elif tier == "unit_test":
-        expected_board = "ZW-M890P"
+        expected_board = (
+            "OAM-810E" if payload["model"].startswith("ppu-unit-810e-") else "ZW-M890P"
+        )
         expected_golden_score = None
         failures = payload.get("failed_tests", [])
         if (

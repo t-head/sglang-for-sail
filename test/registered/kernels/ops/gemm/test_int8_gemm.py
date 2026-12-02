@@ -4,10 +4,9 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.utils import is_sail
+from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
-# Re-enable once ACEXT INT8 GEMM can query kernel occupancy on 890P.
 register_ppu_ci(
     est_time=60,
     suite="extra-test-1-gpu-ppu",
@@ -51,6 +50,11 @@ def _test_accuracy_once(M, N, K, with_bias, out_dtype, device):
     torch.testing.assert_close(o, o1)
 
 
+# ACEXT INT8 GEMM fails its occupancy query on 890P.
+@pytest.mark.skipif(
+    is_sail() and get_device_sm() != 80,
+    reason="ACEXT INT8 GEMM requires 810E on SAIL",
+)
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() >= (10, 0),
     reason="int8_scaled_mm is only supported on sm90 and lower",

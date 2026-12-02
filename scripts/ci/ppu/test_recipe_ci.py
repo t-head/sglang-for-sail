@@ -2536,14 +2536,18 @@ class ClusterTransportTest(unittest.TestCase):
             ("qwen3.8-27b", 2, False),
             ("qwen3.8-flash-next-tp4", 4, False),
             ("ppu-unit-0", 1, False),
+            ("ppu-unit-810e-0", 1, False),
             ("glm-5.3", 8, True),
         ):
             with (
                 self.subTest(model=model, tampered=tampered),
                 tempfile.TemporaryDirectory() as temp,
             ):
-                tier = "unit_test" if model == "ppu-unit-0" else "fast_sanity"
+                tier = "unit_test" if model.startswith("ppu-unit-") else "fast_sanity"
+                board = "OAM-810E" if model == "ppu-unit-810e-0" else "ZW-M890P"
                 result = dict(fast_result(), model=model, tier=tier)
+                if board == "OAM-810E":
+                    result["board"] = board
                 root = Path(temp).resolve()
                 workspace = root / "checkout"
                 staging = root / "staging"
@@ -2620,7 +2624,7 @@ class ClusterTransportTest(unittest.TestCase):
                     ),
                     "TIER": tier,
                     "MODEL_KEY": model,
-                    "PPU_CI_BOARD": "ZW-M890P",
+                    "PPU_CI_BOARD": board,
                     "RECIPE_PPU_COUNT": str(width),
                     "GITHUB_WORKSPACE": str(workspace),
                     "RUNNER_TEMP": str(root / "runner-temp"),
@@ -2634,6 +2638,11 @@ class ClusterTransportTest(unittest.TestCase):
                     "PPU_CI_SOURCE_SHA": result["source_sha"],
                     "PPU_CI_JIT_ROOT": str(root / "jit"),
                     "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                    "PPU_CI_TARGET_MODEL_PATH": str(root / "target"),
+                    "PPU_CI_EAGLE3_MODEL_PATH": str(root / "eagle3"),
+                    "PPU_CI_DFLASH_MODEL_PATH": str(root / "dflash"),
+                    "PPU_CI_MLA_MODEL_PATH": str(root / "mla"),
+                    "PPU_CI_EVAL_CACHE": str(root / "eval"),
                     "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
                     "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
                     "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
@@ -2643,7 +2652,7 @@ class ClusterTransportTest(unittest.TestCase):
                 def simulate(outputs, worker_env, job_log_dir):
                     self.assertEqual(outputs["nnodes"], "0")
                     self.assertEqual(outputs["nproc_per_node"], str(width))
-                    self.assertEqual(outputs["node_selector"], "board-type=ZW-M890P")
+                    self.assertEqual(outputs["node_selector"], f"board-type={board}")
                     self.assertEqual(
                         worker_env["PPU_CI_HF_CACHE_ROOT"], str(root / "cache")
                     )
@@ -11276,6 +11285,18 @@ const policy = req('./ppu_approval.cjs');
         bad_proc, _ = exec_plan("810e")
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("require hardware_filter", bad_proc.stderr)
+
+        for hardware, expected_boards in (
+            ("", ["ZW-M890P", "ZW-M890P", "OAM-810E", "OAM-810E"]),
+            ("zhenwu_m890", ["ZW-M890P", "ZW-M890P"]),
+            ("zhenwu_810e", ["OAM-810E", "OAM-810E"]),
+        ):
+            with self.subTest(unit_test_hardware=hardware):
+                proc, output = exec_plan(hardware, tier="unit_test")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                unit_jobs = json.loads(output["all_models"])["include"]
+                self.assertEqual([job["board"] for job in unit_jobs], expected_boards)
+                self.assertTrue(all(job["ppu_count"] == 1 for job in unit_jobs))
 
         # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
         nightly_refs = (

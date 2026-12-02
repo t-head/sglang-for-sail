@@ -118,8 +118,10 @@ def test_sliding_attention_matches_global_reference(
         backend.forward_metadata = SimpleNamespace(
             block_kv_indices=torch.empty((2, 1), device="cuda", dtype=torch.int32)
         )
-        backend.kv_layers = SimpleNamespace(
-            read=lambda _, cache=cache_gpu: SimpleNamespace(key=lambda: cache)
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(
+                read=lambda _, cache=cache_gpu: SimpleNamespace(key=lambda: cache)
+            )
         )
         parallel = SimpleNamespace(
             dcp_enabled=dcp_size > 1, dcp_size=dcp_size, dcp_rank=rank
@@ -335,14 +337,14 @@ def test_draft_kv_dtype_boundary(sail, draft, backend, expected):
     with patch.object(kv_cache_dtype, "is_sail", return_value=sail):
         tag, dtype = kv_cache_dtype.configure_kv_cache_dtype(
             server_args_kv_cache_dtype="fp8_e4m3",
-            model=None,
+            quant_config=None,
             model_dtype=torch.bfloat16,
             is_draft_worker=draft,
             is_dflash=True,
             speculative_draft_attention_backend=backend,
         )
     assert dtype == expected
-    assert tag == ("auto" if expected == torch.bfloat16 else None)
+    assert tag == ("auto" if expected == torch.bfloat16 else "fp8_e4m3")
 
 
 if __name__ == "__main__":
