@@ -14,7 +14,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
+use futures_util::{future::BoxFuture, StreamExt};
 use memchr::memmem;
 use reqwest::Client;
 use serde::Serialize;
@@ -93,6 +93,52 @@ struct PDRequestContext<'a> {
 /// transport failure can't be misattributed to a healthy prefill.
 #[derive(Clone, Copy)]
 struct BreakerOutcomesRecorded;
+
+// The future owns P's reservation. Dropping it cancels P and releases the
+// reservation; successful streaming keeps polling it until P really finishes.
+type PrefillCompletion = BoxFuture<'static, Result<(), Response>>;
+
+fn take_sse_frame(buffer: &mut bytes::BytesMut) -> Option<bytes::Bytes> {
+    let end = [
+        memmem::find(buffer, b"\n\n").map(|i| i + 2),
+        memmem::find(buffer, b"\r\n\r\n").map(|i| i + 4),
+    ]
+    .into_iter()
+    .flatten()
+    .min()?;
+    Some(buffer.split_to(end).freeze())
+}
+
+fn sse_data(frame: &[u8]) -> Option<&[u8]> {
+    frame.split(|b| *b == b'\n').find_map(|line| {
+        let data = line.strip_prefix(b"data:")?;
+        let data = data.strip_prefix(b" ").unwrap_or(data);
+        Some(data.strip_suffix(b"\r").unwrap_or(data))
+    })
+}
+
+fn has_first_sse(buffer: &bytes::BytesMut) -> bool {
+    let mut frames = buffer.clone();
+    while let Some(frame) = take_sse_frame(&mut frames) {
+        if let Some(data) = sse_data(&frame) {
+            // SSE data is not required to be single-line JSON. In particular,
+            // multi-line data and non-JSON events must not deadlock this gate.
+            if !data.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+type DecodeDispatch = Result<
+    (
+        Arc<dyn Worker>,
+        WorkerLoadGuard,
+        Result<reqwest::Response, reqwest::Error>,
+    ),
+    Response,
+>;
 
 impl PDRouter {
     fn worker_endpoint_url(worker: &dyn Worker, endpoint: &str) -> String {
@@ -688,7 +734,7 @@ impl PDRouter {
     ) -> (Response, Option<Arc<dyn Worker>>) {
         // Count the request from dispatch so load-based policies see it before
         // upstream headers arrive; streaming responses attach their own guards.
-        let _prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
+        let prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
 
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
@@ -776,6 +822,27 @@ impl PDRouter {
             }
             Ok((decode, decode_guard, result))
         };
+
+        // Ordinary SSE can be forwarded independently of P's HTTP ack. Keep
+        // the existing buffered path when input logprobs must be merged.
+        if context.is_stream && !context.return_logprob {
+            let completion = Self::streaming_prefill_completion(
+                prefill_request,
+                Arc::clone(&prefill),
+                prefill_guard,
+                slot.clone(),
+            );
+            let (mut response, decode) = self
+                .execute_early_streaming_dispatch(
+                    completion,
+                    decode_leg,
+                    Arc::clone(&prefill),
+                    &context,
+                )
+                .await;
+            response.extensions_mut().insert(BreakerOutcomesRecorded);
+            return (response, decode);
+        }
 
         // Run both in this handler task (not a detached tokio::spawn) so a client
         // disconnect cancels the pending decode request too, keeping the
@@ -1069,6 +1136,219 @@ impl PDRouter {
         } else {
             Some(text)
         }
+    }
+
+    async fn execute_early_streaming_dispatch(
+        &self,
+        completion: PrefillCompletion,
+        decode_leg: impl std::future::Future<Output = DecodeDispatch> + Send,
+        prefill: Arc<dyn Worker>,
+        context: &PDRequestContext<'_>,
+    ) -> (Response, Option<Arc<dyn Worker>>) {
+        let mut pending_prefill = Some(completion);
+        tokio::pin!(decode_leg);
+        let leg = loop {
+            tokio::select! {
+                biased;
+                result = async { pending_prefill.as_mut().unwrap().await }, if pending_prefill.is_some() => {
+                    pending_prefill = None;
+                    if let Err(response) = result { return (response, None); }
+                }
+                result = &mut decode_leg => break result,
+            }
+        };
+        let (decode, _decode_guard, result) = match leg {
+            Ok(leg) => leg,
+            Err(response) => return (response, None),
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(e) => {
+                decode.record_outcome(false);
+                return (
+                    error::bad_gateway("decode_server_error", e.to_string()),
+                    Some(decode),
+                );
+            }
+        };
+        events::RequestReceivedEvent {}.emit();
+        if !response.status().is_success() {
+            // A Decode rejection cancels pending Prefill without blaming it.
+            drop(pending_prefill);
+            let response = self
+                .handle_decode_error_response(response, context, prefill, Arc::clone(&decode))
+                .await;
+            return (response, Some(decode));
+        }
+        let headers = header_utils::preserve_response_headers(response.headers());
+        let mut tracked = BreakerTrackedStream::new(
+            response.bytes_stream(),
+            Arc::clone(&decode),
+            decode.url().to_string(),
+        );
+        let mut buffer = bytes::BytesMut::new();
+        // Headers and heartbeats alone must not commit a successful response
+        // while Prefill can still fail before the first complete data event.
+        while !has_first_sse(&buffer) {
+            tokio::select! {
+                biased;
+                result = async { pending_prefill.as_mut().unwrap().await }, if pending_prefill.is_some() => {
+                    pending_prefill = None;
+                    if let Err(response) = result { return (response, Some(decode)); }
+                }
+                item = tracked.next() => {
+                    match item {
+                        Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
+                        Some(Err(e)) => return (error::bad_gateway("decode_read_failed", e.to_string()), Some(decode)),
+                        None => {
+                            tracked.mark_errored();
+                            return (error::bad_gateway("decode_empty_stream", "Decode ended before its first SSE event"), Some(decode));
+                        }
+                    }
+                }
+            }
+        }
+        let response = self.create_early_streaming_response(
+            tracked,
+            pending_prefill,
+            buffer,
+            headers,
+            Arc::clone(&decode),
+        );
+        (response, Some(decode))
+    }
+
+    fn streaming_prefill_completion(
+        request: reqwest::RequestBuilder,
+        worker: Arc<dyn Worker>,
+        guard: WorkerLoadGuard,
+        slot: Option<DecodeSlot>,
+    ) -> PrefillCompletion {
+        Box::pin(async move {
+            let _guard = guard;
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    worker.record_outcome(false);
+                    return Err(error::bad_gateway(
+                        "prefill_server_error",
+                        error.to_string(),
+                    ));
+                }
+            };
+            if let Some(slot) = &slot {
+                slot.release();
+            }
+            if !response.status().is_success() {
+                worker.record_outcome(response.status().is_client_error());
+                // Fail on headers, not after reading a potentially slow error
+                // body: D must not commit HTTP 200 while a known P error drains.
+                // Preserve the existing status, error headers and JSON shape.
+                // A slow error body must not let D commit a successful SSE.
+                let status = response.status();
+                let mut error_response = Self::prefill_http_error(status, String::new());
+                *error_response.body_mut() =
+                    Body::from_stream(futures_util::stream::once(async move {
+                        let message = response
+                            .text()
+                            .await
+                            .unwrap_or_else(|_| "Unknown prefill error".to_string());
+                        let shaped = Self::prefill_http_error(status, message);
+                        axum::body::to_bytes(shaped.into_body(), usize::MAX).await
+                    }));
+                error_response.headers_mut().remove(CONTENT_LENGTH);
+                return Err(error_response);
+            }
+            // P's headers alone do not release its load: consume the full ack.
+            match response.bytes().await {
+                Ok(_) => {
+                    worker.record_outcome(true);
+                    Ok(())
+                }
+                Err(error) => {
+                    worker.record_outcome(false);
+                    Err(error::bad_gateway("prefill_read_failed", error.to_string()))
+                }
+            }
+        })
+    }
+
+    fn create_early_streaming_response(
+        &self,
+        mut tracked: BreakerTrackedStream,
+        mut pending_prefill: Option<PrefillCompletion>,
+        mut buffer: bytes::BytesMut,
+        headers: HeaderMap,
+        decode: Arc<dyn Worker>,
+    ) -> Response {
+        use crate::core::AttachedBody;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, String>>();
+        tokio::spawn(async move {
+            let mut decode_done = false;
+            let mut terminal = None;
+            loop {
+                while !decode_done {
+                    let Some(frame) = take_sse_frame(&mut buffer) else {
+                        break;
+                    };
+                    if sse_data(&frame) == Some(b"[DONE]".as_slice()) {
+                        tracked.mark_completed();
+                        decode_done = true;
+                        terminal = Some(frame);
+                    } else if tx.send(Ok(frame)).is_err() {
+                        return;
+                    }
+                }
+                if decode_done && pending_prefill.is_none() {
+                    if let Some(frame) = terminal {
+                        let _ = tx.send(Ok(frame));
+                    }
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    result = async { pending_prefill.as_mut().unwrap().await }, if pending_prefill.is_some() => {
+                        pending_prefill = None;
+                        if let Err(response) = result {
+                            // HTTP status is committed. Report P failure in-band,
+                            // then drop D's connection; do not blame D's breaker.
+                            let payload = json!({"error": {
+                                "message": format!("Prefill failed with HTTP {}", response.status().as_u16()),
+                                "type": "prefill_server_error", "code": response.status().as_u16(),
+                            }});
+                            let _ = tx.send(Ok(bytes::Bytes::from(format!("data: {payload}\n\n"))));
+                            return;
+                        }
+                    }
+                    item = tracked.next(), if !decode_done => {
+                        match item {
+                            Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
+                            Some(Err(error)) => {
+                                let _ = tx.send(Err(format!("Decode stream error: {error}")));
+                                return;
+                            }
+                            None => {
+                                decode_done = true;
+                                if !buffer.is_empty() && tx.send(Ok(buffer.split().freeze())).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let stream = UnboundedReceiverStream::new(rx);
+        let body = Body::from_stream(stream);
+        let guards = vec![WorkerLoadGuard::new(decode, Some(&headers))];
+        let mut response = Response::new(body);
+        response.headers_mut().extend(headers);
+        response.headers_mut().remove(CONTENT_LENGTH);
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        AttachedBody::wrap_response(response, guards)
     }
 
     async fn select_pd_pair(
@@ -1366,6 +1646,22 @@ impl PDRouter {
     }
 
     // Helper to process prefill response and extract body if needed for logprobs
+    fn prefill_http_error(status: StatusCode, message: String) -> Response {
+        let message = format!("Prefill server error ({}): {}", status, message);
+        match status {
+            StatusCode::BAD_REQUEST => error::bad_request("prefill_bad_request", message),
+            StatusCode::NOT_FOUND => error::not_found("prefill_not_found", message),
+            StatusCode::INTERNAL_SERVER_ERROR => {
+                error::internal_error("prefill_internal_error", message)
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                error::service_unavailable("prefill_unavailable", message)
+            }
+            StatusCode::BAD_GATEWAY => error::bad_gateway("prefill_bad_gateway", message),
+            _ => error::internal_error("prefill_error", message),
+        }
+    }
+
     async fn process_prefill_response(
         &self,
         prefill_result: Result<reqwest::Response, reqwest::Error>,
@@ -1409,34 +1705,7 @@ impl PDRouter {
                 prefill_url, prefill_status, error_msg
             );
 
-            // Map prefill_status to appropriate error function
-            let error_response = match prefill_status {
-                StatusCode::BAD_REQUEST => error::bad_request(
-                    "prefill_bad_request",
-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
-                ),
-                StatusCode::NOT_FOUND => error::not_found(
-                    "prefill_not_found",
-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
-                ),
-                StatusCode::INTERNAL_SERVER_ERROR => error::internal_error(
-                    "prefill_internal_error",
-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
-                ),
-                StatusCode::SERVICE_UNAVAILABLE => error::service_unavailable(
-                    "prefill_unavailable",
-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
-                ),
-                StatusCode::BAD_GATEWAY => error::bad_gateway(
-                    "prefill_bad_gateway",
-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
-                ),
-                _ => error::internal_error(
-                    "prefill_error",
-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
-                ),
-            };
-            return Err(error_response);
+            return Err(Self::prefill_http_error(prefill_status, error_msg));
         }
 
         // Read prefill body if needed for logprob merging
