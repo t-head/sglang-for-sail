@@ -515,6 +515,147 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
 
         self.assertFalse(pool._recycle_thread.is_alive())
 
+    def test_wide_control_words_use_64bit_memops(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        consumer = memory_pool.StreamOrderedPoolConsumerMixin()
+        consumer._init_stream_ordered_consumer(
+            ready_byte_offset=128,
+            ack_byte_offset=136,
+            generation=3,
+            total_consumer_count=4,
+            transport_name="test",
+            control_word_bytes=8,
+        )
+        with (
+            patch.object(memory_pool, "stream_wait_value64") as wait,
+            patch.object(memory_pool, "stream_write_value64") as write,
+            patch.object(memory_pool, "stream_wait_value32") as wait32,
+            patch.object(memory_pool, "stream_write_value32") as write32,
+        ):
+            consumer._wait_until_ready(1000, 0)
+            consumer._acknowledge_on_stream(1000, 0, consumer_count=4)
+
+        wait.assert_called_once_with(0, 1128, 3, "test")
+        self.assertEqual(
+            [call.args[1] for call in write.call_args_list],
+            [1136, 1144, 1152, 1160],
+        )
+        self.assertEqual([call.args[2] for call in write.call_args_list], [3] * 4)
+        wait32.assert_not_called()
+        write32.assert_not_called()
+
+    def test_wide_pool_slot_offsets_and_reuse(self):
+        from sglang.srt.multimodal.transport.memory_pool import (
+            StreamOrderedMmFeaturePool,
+        )
+
+        pool = object.__new__(StreamOrderedMmFeaturePool)
+        pool._available_ranges = [(512, 8192)]
+        pool._available_slots = [1, 0]
+        pool._slot_generations = [0, 0]
+        pool._occupied = {}
+        pool.control_words_per_slot = 3
+        pool.control_word_bytes = 8
+        pool.transport_name = "test"
+
+        first = pool._allocate_locked(512)
+        self.assertEqual(first.ready_byte_offset, 0)
+        self.assertEqual(first.ack_byte_offset, 8)
+        pool._release_locked(first)
+        pool._merge_ranges_locked()
+
+        reused = pool._allocate_locked(512)
+        self.assertEqual(reused.slot, first.slot)
+        self.assertEqual(reused.generation, 2)
+        self.assertEqual(reused.ready_byte_offset, 0)
+
+        neighbour = pool._allocate_locked(512)
+        self.assertEqual(neighbour.ready_byte_offset, 24)
+        self.assertEqual(neighbour.ack_byte_offset, 32)
+
+    def test_control_word_width_gate(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        # (is_sail, torch.version.hip, capability, expected width)
+        cases = [
+            (True, None, (8, 9), 8),
+            (True, None, (8, 0), 8),
+            (True, None, (9, 0), 4),
+            (False, None, (8, 9), 4),
+            (True, "6.2", (8, 9), 4),
+        ]
+        try:
+            for sail, hip, capability, expected in cases:
+                memory_pool.resolve_control_word_bytes.cache_clear()
+                with (
+                    patch("sglang.srt.utils.is_sail", return_value=sail),
+                    patch(
+                        "sglang.srt.utils.get_device_capability",
+                        return_value=capability,
+                    ),
+                    patch.object(memory_pool.torch.version, "hip", hip),
+                ):
+                    self.assertEqual(
+                        memory_pool.resolve_control_word_bytes(0), expected
+                    )
+        finally:
+            memory_pool.resolve_control_word_bytes.cache_clear()
+
+    @staticmethod
+    def _build_pool(memory_pool, *, control_word_bytes, memory_size, consumer_count):
+        byte_tensor = MagicMock()
+        byte_tensor.is_cuda = True
+        byte_tensor.device.index = 0
+        byte_tensor.dtype = torch.uint8
+        byte_tensor.is_contiguous.return_value = True
+        byte_tensor.numel.return_value = memory_size
+        with (
+            patch.object(
+                memory_pool,
+                "resolve_control_word_bytes",
+                return_value=control_word_bytes,
+            ),
+            patch.object(memory_pool.torch.cuda, "synchronize"),
+            patch.object(memory_pool.threading, "Thread"),
+        ):
+            return memory_pool.StreamOrderedMmFeaturePool(
+                memory_size=memory_size,
+                byte_tensor=byte_tensor,
+                base_address=0,
+                device_id=0,
+                consumer_count=consumer_count,
+                recycle_interval=0.01,
+                transport_name="test",
+            )
+
+    def test_wide_layout_caps_slots_to_fit_small_budget(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        for memory_size in (256 * 1024, 64 * 1024):
+            pool = self._build_pool(
+                memory_pool,
+                control_word_bytes=8,
+                memory_size=memory_size,
+                consumer_count=8,
+            )
+            self.assertEqual(pool.control_word_bytes, 8)
+            self.assertEqual(pool._control_word_dtype, torch.int64)
+            self.assertLess(pool.max_inflight_slices, 4096)
+            self.assertLessEqual(pool.data_start, memory_size // 2)
+            self.assertGreater(pool.usable_size, 0)
+
+    def test_narrow_layout_still_rejects_undersized_budget(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        with self.assertRaisesRegex(ValueError, "too small after control metadata"):
+            self._build_pool(
+                memory_pool,
+                control_word_bytes=4,
+                memory_size=64 * 1024,
+                consumer_count=8,
+            )
+
 
 class TestCudaIpcProcessorRollback(CustomTestCase):
     def test_partial_wrap_failure_restores_items_and_cancels_proxy(self):
