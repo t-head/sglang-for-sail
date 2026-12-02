@@ -11,7 +11,6 @@ from sglang.test.ci.ci_register import register_ppu_ci
 register_ppu_ci(
     est_time=60,
     suite="extra-test-1-gpu-ppu",
-    disabled="ACEXT INT8 GEMM returns invalid argument in compute_occupancy",
 )
 
 if is_sail():

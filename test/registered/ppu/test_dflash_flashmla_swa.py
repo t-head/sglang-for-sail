@@ -19,7 +19,6 @@ from sglang.test.ci.ci_register import register_ppu_ci
 register_ppu_ci(
     est_time=60,
     suite="extra-test-1-gpu-ppu",
-    disabled="DFlash fixtures use outdated KV router and dtype APIs",
 )
 
 pytestmark = pytest.mark.skipif(not is_sail(), reason="requires PPU FlashMLA")
