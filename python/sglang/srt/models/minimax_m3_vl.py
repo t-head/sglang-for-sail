@@ -10,7 +10,6 @@ import torch.nn as nn
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
-    get_moe_a2a_backend,
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -27,7 +26,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.deepseek_common.utils import quant_blocks_shared_experts_fusion
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
     remap_llm_compressor_nvfp4_expert,
@@ -50,9 +48,6 @@ from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import (
-    get_device_sm,
-    is_cuda,
-    is_gfx95_supported,
     is_hip,
     log_info_on_rank0,
 )
@@ -60,10 +55,7 @@ from sglang.srt.utils import (
 logger = logging.getLogger(__name__)
 
 
-_is_cuda = is_cuda()
 _is_hip = is_hip()
-_is_gfx95_supported = is_gfx95_supported()
-_device_sm = get_device_sm()
 
 
 class MiniMaxM3SparseForConditionalGeneration(nn.Module):
@@ -169,39 +161,9 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         the loader before any layer is built; the experts live on the text
         config."""
         text_config = getattr(hf_config, "text_config", hf_config)
-        if not getattr(text_config, "n_shared_experts", None):
-            return "No shared experts are defined in the config."
-        if quant_config is not None and quant_config.get_name() in (
-            "modelopt_mixed",
-            "minimax_m3_nvfp4",
-        ):
-            return (
-                "Shared and routed experts may use different quantization formats "
-                "in mixed-precision checkpoints."
-            )
-        if quant_blocks_shared_experts_fusion(quant_config):
-            return (
-                "Quantization keeps shared experts at a higher precision than the "
-                "routed experts, so they cannot be fused into the quantized "
-                "routed-expert path."
-            )
-        if not (_is_cuda or _is_hip):
-            return "Shared experts fusion currently requires CUDA or ROCm devices."
-        if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
-            return "Shared experts fusion requires SM80 or newer GPUs."
-        if _is_hip and not _is_gfx95_supported:
-            return "Shared experts fusion on ROCm is validated on gfx950 only."
-        if get_parallel().moe_ep_size > 1:
-            return (
-                "Shared experts fusion is not supported together with expert "
-                "parallelism yet."
-            )
-        if get_moe_a2a_backend().is_deepep():
-            return (
-                "Shared experts fusion is not supported when Deepep MoE backend "
-                "is enabled."
-            )
-        return None
+        return MiniMaxM3SparseForCausalLM.shared_experts_fusion_disable_reason(
+            text_config, quant_config
+        )
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:

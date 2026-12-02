@@ -701,6 +701,7 @@ def run_mega_routed_experts(
             hidden_size=hidden_size,
             activation=activation,
             activation_clamp=activation_clamp,
+            activation_alpha=activation_alpha,
         )
 
     global_num_tokens = _mega_moe_global_tokens_hint(buf)

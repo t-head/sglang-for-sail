@@ -430,6 +430,10 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         )
 
         self.moe_runner_config = moe_runner_config
+        if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
+            # Packed SM80 experts execute directly through int8_int8_mega_moe.
+            # The ordinary DeepGEMM runner assumes a different activation layout.
+            return
         moe_runner_backend = get_moe_runner_backend()
         if (
             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
