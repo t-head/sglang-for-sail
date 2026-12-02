@@ -29,10 +29,7 @@ from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, logger
 from sglang.srt.utils.patch_tokenizer import patch_tokenizer
 
-from ..hf_transformers_patches import (
-    _ensure_gguf_version,
-    hf_dynamic_module_lock,
-)
+from ..hf_transformers_patches import _ensure_gguf_version
 from .common import (
     _resolve_local_or_cached_file,
     attach_additional_stop_token_ids,
@@ -511,59 +508,58 @@ def get_tokenizer(
         attach_additional_stop_token_ids(tokenizer)
         return patch_tokenizer(tokenizer)
 
-    with hf_dynamic_module_lock(trust_remote_code):
-        tokenizer_name = _resolve_tokenizer_name(tokenizer_name, kwargs)
+    tokenizer_name = _resolve_tokenizer_name(tokenizer_name, kwargs)
 
-        common_kwargs = dict(
-            trust_remote_code=trust_remote_code,
-            tokenizer_revision=tokenizer_revision,
-            clean_up_tokenization_spaces=False,
-            **kwargs,
-        )
+    common_kwargs = dict(
+        trust_remote_code=trust_remote_code,
+        tokenizer_revision=tokenizer_revision,
+        clean_up_tokenization_spaces=False,
+        **kwargs,
+    )
 
-        try:
-            if is_bare_tekken_checkpoint(tokenizer_name, tokenizer_revision):
-                from transformers.tokenization_mistral_common import (
-                    MistralCommonTokenizer,
-                )
+    try:
+        if is_bare_tekken_checkpoint(tokenizer_name, tokenizer_revision):
+            from transformers.tokenization_mistral_common import (
+                MistralCommonTokenizer,
+            )
 
-                logger.info(
-                    "Detected bare-tekken checkpoint %s (tekken.json, no "
-                    "tokenizer.json); loading via mistral-common MistralCommonTokenizer, "
-                    "ignoring tokenizer_backend=%r.",
-                    tokenizer_name,
-                    tokenizer_backend,
-                )
+            logger.info(
+                "Detected bare-tekken checkpoint %s (tekken.json, no "
+                "tokenizer.json); loading via mistral-common MistralCommonTokenizer, "
+                "ignoring tokenizer_backend=%r.",
+                tokenizer_name,
+                tokenizer_backend,
+            )
 
-                tokenizer = MistralCommonTokenizer.from_pretrained(
-                    tokenizer_name, revision=tokenizer_revision
-                )
-            else:
-                tokenizer = _auto_tokenizer_from_pretrained(
+            tokenizer = MistralCommonTokenizer.from_pretrained(
+                tokenizer_name, revision=tokenizer_revision
+            )
+        else:
+            tokenizer = _auto_tokenizer_from_pretrained(
+                tokenizer_name, *args, **common_kwargs
+            )
+
+            # With fastokens, the patched TokenizersBackend.from_pretrained already
+            # returned a tokenizer whose backend is a fastokens shim. Re-resolving via
+            # the declared class (e.g. Qwen2Tokenizer) would discard that work.
+            if (
+                type(tokenizer).__name__ == _TOKENIZERS_BACKEND
+                and tokenizer_backend != "fastokens"
+            ):
+                tokenizer = _resolve_tokenizers_backend(
                     tokenizer_name, *args, **common_kwargs
                 )
 
-                # With fastokens, the patched TokenizersBackend.from_pretrained already
-                # returned a tokenizer whose backend is a fastokens shim. Re-resolving via
-                # the declared class (e.g. Qwen2Tokenizer) would discard that work.
-                if (
-                    type(tokenizer).__name__ == _TOKENIZERS_BACKEND
-                    and tokenizer_backend != "fastokens"
-                ):
-                    tokenizer = _resolve_tokenizers_backend(
-                        tokenizer_name, *args, **common_kwargs
-                    )
-
-            return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
-        except Exception as e:
-            if tokenizer_backend == "fastokens":
-                raise RuntimeError(
-                    f"fastokens failed to load tokenizer for {tokenizer_name!r}. "
-                    f"This model's tokenizer may not be supported by fastokens — "
-                    f"see https://github.com/crusoecloud/fastokens. "
-                    f"Re-run without --tokenizer-backend=fastokens to use the default backend."
-                ) from e
-            raise
+        return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
+    except Exception as e:
+        if tokenizer_backend == "fastokens":
+            raise RuntimeError(
+                f"fastokens failed to load tokenizer for {tokenizer_name!r}. "
+                f"This model's tokenizer may not be supported by fastokens — "
+                f"see https://github.com/crusoecloud/fastokens. "
+                f"Re-run without --tokenizer-backend=fastokens to use the default backend."
+            ) from e
+        raise
 
 
 # ---------------------------------------------------------------------------
