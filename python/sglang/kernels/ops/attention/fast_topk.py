@@ -35,6 +35,33 @@ def _jit_fast_topk_module(topk: int) -> Module:
     )
 
 
+@cache_once
+def _jit_relative_topk_module() -> Module:
+    return load_jit(
+        "fast_topk_relative",
+        cuda_files=["elementwise/fast_topk.cuh"],
+        cuda_wrappers=[
+            ("fast_topk_relative", "FastTopKKernel<512, false>::run_relative")
+        ],
+    )
+
+
+def fast_topk_relative_into(
+    score: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Select relative IDs from each valid prefix and write to a contiguous tile.
+
+    The native score tensor stores the keys in each original half-open row
+    window starting at column zero. The bounds give the valid prefix length.
+    """
+    _jit_relative_topk_module().fast_topk_relative(
+        score, row_starts, output, row_ends
+    )
+
+
 def fast_topk(
     score: torch.Tensor,
     lengths: torch.Tensor,

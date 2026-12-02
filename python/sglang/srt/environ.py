@@ -2819,6 +2819,8 @@ class Envs:
     SGLANG_SAIL_QSA_FA3_FUSED_SLOTS = EnvBool(False)
     # Opt in to the fused BF16 gate and dynamic row FP8 quantizer for QSA prefill.
     SGLANG_SAIL_QSA_FUSED_GATE_FP8 = EnvBool(False)
+    # Write native QSA prefill Top-K block IDs into the final tile.
+    SGLANG_SAIL_QSA_PREFILL_TOPK_DIRECT = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)

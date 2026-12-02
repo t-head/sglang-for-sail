@@ -6,12 +6,14 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.fast_topk import fast_topk_relative_into
 from sglang.kernels.ops.attention.qsa.deep_gemm_avg import (
     can_use_deep_gemm_fp8_avg_mqa,
     deep_gemm_fp8_avg_mqa_prefill,
     prepare_deep_gemm_fp8_avg_mqa_k,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -497,6 +499,12 @@ class QSAIndexer(MultiPlatformOp):
             and can_use_deep_gemm_fp8_avg_mqa(q)
             and compressed_keys.dtype == torch.bfloat16
         )
+        use_direct_topk = (
+            use_native
+            and defer_expansion
+            and envs.SGLANG_SAIL_QSA_PREFILL_TOPK_DIRECT.get()
+            and not is_batch_invariant_mode_enabled()
+        )
         relative = (
             not _is_npu
             and max_row_keys is not None
@@ -556,6 +564,12 @@ class QSAIndexer(MultiPlatformOp):
                     logits = qsa_mqa_prefill(
                         q[chunk_slice], compressed_keys, chunk_starts, chunk_ends
                     )
+                if use_direct_topk:
+                    fast_topk_relative_into(
+                        logits, chunk_starts, chunk_ends, output[chunk_slice]
+                    )
+                    del logits
+                    continue
                 topk_starts = (
                     torch.zeros_like(chunk_starts)
                     if use_native or relative
