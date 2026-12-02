@@ -100,19 +100,27 @@ def _rank0_done_status(barrier_dir: Path | None) -> str | None:
     return "ok" if done_doc.get("status") == "ok" else "error"
 
 
+def _pod_stop_grace_seconds() -> float | None:
+    raw = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS", "").strip()
+    if not raw or not re.fullmatch(r"[0-9]+", raw):
+        return None
+    return float(int(raw))
+
+
 def _kill_process_group_members(pgid: int, *, grace_s: float = 1.0) -> None:
     """Terminate any surviving members of a process group after leader exit."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
-    deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
+    if grace_s > 0:
         try:
-            os.killpg(pgid, 0)
+            os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             return
-        time.sleep(0.05)
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.05)
     try:
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -121,26 +129,39 @@ def _kill_process_group_members(pgid: int, *, grace_s: float = 1.0) -> None:
 
 def _stop_process_group(process: subprocess.Popen) -> tuple[bool, int | None]:
     """Terminate process group; return (signal_sent, returncode)."""
+    grace = _pod_stop_grace_seconds()
+    if grace is None:
+        term_timeout, kill_timeout, reap_grace = 15.0, 5.0, 1.0
+    elif grace >= 4.0:
+        term_timeout = min(15.0, grace - 2.0)
+        kill_timeout = min(5.0, max(0.5, grace - term_timeout))
+        reap_grace = min(1.0, max(0.1, grace - term_timeout))
+    else:
+        term_timeout = grace * 0.7
+        kill_timeout = max(0.2, grace * 0.25)
+        reap_grace = max(0.0, grace * 0.2)
     if process.poll() is not None:
         orig_rc = process.returncode
         # Even if the leader already exited, reap any surviving child processes
         # that remain in its session/process group.
-        _kill_process_group_members(process.pid)
+        _kill_process_group_members(process.pid, grace_s=reap_grace)
         return (False, orig_rc)
     signal_sent = True
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         signal_sent = False
+    timed_out = False
     try:
-        rc = process.wait(timeout=15)
+        rc = process.wait(timeout=term_timeout)
     except subprocess.TimeoutExpired:
+        timed_out = True
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        rc = process.wait(timeout=5)
-    _kill_process_group_members(process.pid)
+        rc = process.wait(timeout=kill_timeout)
+    _kill_process_group_members(process.pid, grace_s=0.0 if timed_out else reap_grace)
     return (signal_sent, rc)
 
 
@@ -663,11 +684,17 @@ def server(
     status = {"ok": False}
     is_main = threading.current_thread() is threading.main_thread()
 
-    def _on_term(signum, _frame):
-        signal.signal(signum, signal.SIG_IGN)
+    def _on_signal(signum, _frame):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
         raise SystemExit(128 + signum)
 
-    prev_term = signal.signal(signal.SIGTERM, _on_term) if is_main else None
+    if is_main:
+        prev_term = signal.signal(signal.SIGTERM, _on_signal)
+        prev_int = signal.signal(signal.SIGINT, _on_signal)
+    else:
+        prev_term = None
+        prev_int = None
     try:
         with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
             phase("server_startup")
@@ -728,6 +755,7 @@ def server(
     finally:
         if is_main:
             signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
 
 
 def probes(cfg, *, fast):

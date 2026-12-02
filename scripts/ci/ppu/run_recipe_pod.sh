@@ -89,76 +89,134 @@ write_barrier_fallback() {
 
 # The runtime image may use a different UID than the CPU runner.
 # Return ownership before the runner validates and retains private evidence.
+if [[ ! "${PPU_CI_POD_STOP_GRACE_SECONDS:-}" =~ ^[0-9]+$ ]]; then
+    PPU_CI_POD_STOP_GRACE_SECONDS=22
+fi
+export PPU_CI_POD_STOP_GRACE_SECONDS
 workload_pid=""
+workload_pgid=""
 stop_workload() {
     local sig=${1:-TERM}
-    local pid=${workload_pid:-}
-    [[ -n "$pid" ]] || return 0
-    local grace=${PPU_CI_POD_STOP_GRACE_SECONDS:-22}
-    [[ "$grace" =~ ^[0-9]+$ ]] || grace=22
-    local deadline=$(( $(date +%s) + grace ))
-    kill -"$sig" -- "-$pid" 2>/dev/null || kill -"$sig" "$pid" 2>/dev/null || true
-    while kill -0 "$pid" 2>/dev/null; do
-        if (( $(date +%s) >= deadline )); then
-            python3 -I -B - "$pid" <<'PY' 2>/dev/null || true
+    local pgid=${workload_pgid:-}
+    [[ -n "$pgid" ]] || return 0
+    python3 -I -B - "$pgid" "$sig" "$PPU_CI_POD_STOP_GRACE_SECONDS" <<'PY' 2>/dev/null || true
 import os
 import signal
 import subprocess
 import sys
+import time
 
-root_pid = int(sys.argv[1])
+root_pgid = int(sys.argv[1])
+sig_name = sys.argv[2]
+grace = int(sys.argv[3])
+sig_num = signal.SIGINT if sig_name == "INT" else signal.SIGTERM
 own_pid = os.getpid()
+pod_pid = os.getppid()
 own_pgrp = os.getpgrp()
-try:
-    out = subprocess.check_output(
-        ["ps", "-axo", "pid=,ppid=,pgid="],
-        text=True,
-        stderr=subprocess.DEVNULL,
-    )
-except Exception:
-    raise SystemExit(0)
-children = {}
-pgids = {}
-for line in out.splitlines():
-    parts = line.split()
-    if len(parts) != 3:
-        continue
+tracked_pids = {root_pgid}
+tracked_pgids = {root_pgid}
+
+
+def scan():
     try:
-        p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])
-    except ValueError:
-        continue
-    children.setdefault(pp, []).append(p)
-    pgids[p] = pg
-
-seen = set()
-stack = [root_pid]
-while stack:
-    cur = stack.pop()
-    if cur in seen:
-        continue
-    seen.add(cur)
-    stack.extend(children.get(cur, ()))
-
-for pg in {pgids[p] for p in seen if p in pgids}:
-    if pg > 1 and pg != own_pgrp:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,pgid=,stat="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return [], False
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) != 4:
+            continue
         try:
-            os.killpg(pg, signal.SIGKILL)
+            p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if p <= 1 or p in (own_pid, pod_pid) or pg == own_pgrp:
+            continue
+        rows.append((p, pp, pg, parts[3]))
+    changed = True
+    while changed:
+        changed = False
+        for p, pp, pg, _ in rows:
+            if (
+                p in tracked_pids
+                or pg in tracked_pgids
+                or pp in tracked_pids
+                or (pod_pid == 1 and pp == 1)
+            ):
+                if p not in tracked_pids:
+                    tracked_pids.add(p)
+                    changed = True
+                if pg > 1 and pg != own_pgrp and pg not in tracked_pgids:
+                    tracked_pgids.add(pg)
+                    changed = True
+    live_pids = []
+    live_root = False
+    for p, _pp, pg, st in rows:
+        if st.startswith("Z"):
+            continue
+        if p in tracked_pids or pg in tracked_pgids:
+            live_pids.append(p)
+            if pg == root_pgid:
+                live_root = True
+    return live_pids, live_root
+
+
+def send_sig(signo, *, include_root, live_pids):
+    if include_root and root_pgid > 1 and root_pgid != own_pgrp:
+        try:
+            os.killpg(root_pgid, signo)
         except OSError:
             pass
-for p in seen:
-    if p > 1 and p != own_pid:
+    for pg in sorted(tracked_pgids):
+        if pg > 1 and pg != own_pgrp and (include_root or pg != root_pgid):
+            try:
+                os.killpg(pg, signo)
+            except OSError:
+                pass
+    for p in live_pids:
         try:
-            os.kill(p, signal.SIGKILL)
+            os.kill(p, signo)
         except OSError:
             pass
+
+
+live_pids, live_root = scan()
+if not live_pids:
+    raise SystemExit(0)
+forwarded_sub = False
+send_sig(sig_num, include_root=True, live_pids=live_pids)
+if not live_root:
+    forwarded_sub = True
+deadline = time.monotonic() + grace
+while time.monotonic() < deadline:
+    time.sleep(0.05)
+    live_pids, live_root = scan()
+    if not live_pids:
+        raise SystemExit(0)
+    if not live_root and not forwarded_sub:
+        send_sig(sig_num, include_root=False, live_pids=live_pids)
+        forwarded_sub = True
+
+kill_deadline = time.monotonic() + 2.0
+while True:
+    send_sig(signal.SIGKILL, include_root=True, live_pids=live_pids)
+    if time.monotonic() >= kill_deadline:
+        break
+    time.sleep(0.05)
+    live_pids, _ = scan()
+    if not live_pids:
+        break
 PY
-            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-            break
-        fi
-        sleep 0.2
-    done
-    wait "$pid" 2>/dev/null || true
+    if [[ -n "${workload_pid:-}" ]]; then
+        wait "$workload_pid" 2>/dev/null || true
+    fi
     workload_pid=""
+    workload_pgid=""
 }
 on_signal() {
     local sig=$1 code=$2
@@ -169,8 +227,9 @@ on_signal() {
 }
 run_pod_workload() {
     local rc=0
-    python3 -I -B -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" </dev/null &
+    python3 -I -B -c 'import os, signal, sys; os.setsid(); signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGQUIT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' "$@" </dev/null &
     workload_pid=$!
+    workload_pgid=$workload_pid
     wait "$workload_pid" || rc=$?
     workload_pid=""
     return "$rc"

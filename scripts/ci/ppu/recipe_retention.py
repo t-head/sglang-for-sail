@@ -310,18 +310,57 @@ def retain(environ) -> None:
                             ranks_optional.add(rel)
                     except OSError:
                         continue
-        review_root = _safe_subdir(source_dir, ("results", "evalscope"))
-        if review_root is not None:
-            try:
-                review_paths = sorted(review_root.rglob("*"))
-            except OSError:
-                review_paths = []
-            entries.extend(
-                path.relative_to(source_dir).as_posix()
-                for path in review_paths
-                if path.suffix in (".json", ".jsonl", ".log")
-                and _is_safe_relative_regular_file(source_dir, path)
+        try:
+            evalscope_info = os.stat(
+                "results/evalscope", dir_fd=root_fd, follow_symlinks=False
             )
+        except FileNotFoundError:
+            evalscope_info = None
+        except PermissionError:
+            if not partial:
+                raise
+            evalscope_info = None
+        if evalscope_info is not None:
+            if not stat.S_ISDIR(evalscope_info.st_mode):
+                raise ValueError("expected a regular recipe output directory")
+            review_root = source_dir / "results" / "evalscope"
+            walk_errors: list[BaseException] = []
+
+            def _on_walk_error(exc: OSError) -> None:
+                if isinstance(exc, FileNotFoundError):
+                    return
+                if partial and isinstance(exc, PermissionError):
+                    return
+                walk_errors.append(exc)
+
+            for dirpath, dirnames, filenames in os.walk(
+                review_root, followlinks=False, onerror=_on_walk_error
+            ):
+                if walk_errors:
+                    raise walk_errors[0]
+                dirnames.sort()
+                filenames.sort()
+                current_dir = Path(dirpath)
+                kept_dirs = []
+                for dname in dirnames:
+                    try:
+                        dmode = (current_dir / dname).lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        if not partial:
+                            raise
+                        continue
+                    if not stat.S_ISDIR(dmode):
+                        raise ValueError("expected a regular recipe output directory")
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in filenames:
+                    fpath = current_dir / fname
+                    if fpath.suffix in (".json", ".jsonl", ".log"):
+                        entries.append(fpath.relative_to(source_dir).as_posix())
+            if walk_errors:
+                raise walk_errors[0]
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
             staging = Path(staging_dir)
             published = staging / index["model_key"]
