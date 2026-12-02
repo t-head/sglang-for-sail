@@ -3780,7 +3780,7 @@ class DeepseekV4AttnBackend(
                         layer.layer_id
                     ).ring_size
                     if not self._low_ratio_cp_ring_write_is_well_formed(
-                        req_global, pos_global, ring_size, offsets[1].tolist()
+                        req_global, pos_global, ring_size, global_lens_cpu
                     ):
                         raise AssertionError(
                             "prefill CP low-ratio: the ring write-back would park "
