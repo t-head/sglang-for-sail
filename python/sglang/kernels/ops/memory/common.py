@@ -120,7 +120,10 @@ def get_last_loc_triton_safe(
 
 # num_tokens is the batch size; value specialization (==1, %16==0) compiled a
 # new variant mid-serving whenever the batch first reached such a size.
-@triton.jit(do_not_specialize=["num_tokens", "req_to_token_stride"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "req_to_token_stride"],
+    do_not_specialize_on_alignment=["num_tokens"],
+)
 def get_last_loc_kernel(
     req_to_token,
     req_pool_indices_tensor,

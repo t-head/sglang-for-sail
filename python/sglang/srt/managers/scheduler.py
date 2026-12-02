@@ -2133,14 +2133,13 @@ class Scheduler(
 
         The event loop blocks until shutdown.
         """
-        # Engine init (graph capture, warmups) is done; from here on any
-        # Triton kernel device-load is a lazy first-use at serving time.
+        # Install diagnostics now, but only arm them after startup kernels.
         triton_load_watch.install()
-        triton_load_watch.mark_serving_started()
 
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
             # not PyTorch MPS streams.
+            triton_load_watch.mark_serving_started()
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
             return
@@ -2163,7 +2162,19 @@ class Scheduler(
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
+        from sglang.srt.model_executor.swa_page_clear_warmup import (
+            prewarm_dsv41_swa_page_clear,
+        )
+        from sglang.srt.models.deepseek_v4_mega_mhc_warmup import prewarm_dsv41_mega_mhc
+        from sglang.srt.models.deepseek_v4_router_warmup import prewarm_dsv41_router
+        from sglang.srt.models.deepseek_v4_tf32_warmup import prewarm_dsv41_tf32
+
+        prewarm_dsv41_router(self)
+        prewarm_dsv41_tf32(self)
+        prewarm_dsv41_mega_mhc(self)
         with self.device_module.StreamContext(self.schedule_stream):
+            prewarm_dsv41_swa_page_clear(self)
+            triton_load_watch.mark_serving_started()
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
 
