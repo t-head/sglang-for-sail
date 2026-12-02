@@ -34,6 +34,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     aiter_q_indexer_fp4,
     logits_rows_per_chunk,
 )
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_bf16_v2
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
@@ -608,6 +609,8 @@ def topk_transform_paged_bf16(
     page_table: torch.Tensor,
     out_page_indices: torch.Tensor,
     page_size: int,
+    *,
+    prefer_fused_ppu: bool = False,
 ) -> None:
     """DeepSelect paged top-k of bf16 logits: pool slots only, unordered."""
     from sglang.kernels.ops.attention.deep_select import topk_page_transform
@@ -619,7 +622,27 @@ def topk_transform_paged_bf16(
         page_size=page_size,
         end=seq_lens.reshape(-1).to(torch.int32),
         output_idx=out_page_indices,
+        prefer_fused_ppu=prefer_fused_ppu,
     )
+
+
+def topk_transform_paged_bf16_dsv41(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out_page_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    from sglang.kernels.ops.attention import deep_select
+
+    args = (logits, seq_lens, page_table, out_page_indices, page_size)
+    sail = is_sail()
+    if sail and deep_select._wheel_available():
+        topk_transform_paged_bf16(*args, prefer_fused_ppu=True)
+    elif sail and envs.SGLANG_OPT_DSV41_TOPK_V2.get():
+        topk_transform_paged_bf16_v2(*args)
+    else:
+        topk_transform_paged_bf16(*args)
 
 
 def topk_transform_paged_from_metadata(
@@ -630,6 +653,7 @@ def topk_transform_paged_from_metadata(
     *,
     rows: Optional[slice] = None,
     topk_metadata: Optional[torch.Tensor] = None,
+    use_dsv41_bf16_dispatch: bool = False,
 ) -> None:
     """Pool slots into ``page_indices`` (``-1`` past the valid count) and, when given,
     positions into ``raw_indices``; ``metadata`` is a ``PagedIndexerMetadata``."""
@@ -645,13 +669,17 @@ def topk_transform_paged_from_metadata(
         out_raw_indices = raw_indices[rows] if raw_indices is not None else None
     if logits.dtype == torch.bfloat16:
         assert out_raw_indices is None
-        topk_transform_paged_bf16(
+        args = (
             logits,
             seq_lens,
             page_table,
             out_page_indices,
             metadata.compressed_page_size,
         )
+        if use_dsv41_bf16_dispatch:
+            topk_transform_paged_bf16_dsv41(*args)
+        else:
+            topk_transform_paged_bf16(*args)
         return
     if metadata.use_topk_v2:
         topk_transform_paged_v2(

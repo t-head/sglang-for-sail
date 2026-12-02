@@ -30,7 +30,10 @@
 #include <limits>
 #include <type_traits>
 
-#if !defined(USE_ROCM)
+#if defined(SGL_SAIL) && defined(SGL_TOPK_SCORE_BF16)
+// The PPU BF16 specialization uses the per-row kernels, not CUDA clusters.
+#define SUPPORT_CLUSTER false
+#elif !defined(USE_ROCM)
 // currently only apply cluster for SM90 & SM100, SM120 has poor cluster performance
 #define SUPPORT_CLUSTER (SGL_CUDA_ARCH >= 900 && SGL_CUDA_ARCH < 1100)
 #else
@@ -1134,7 +1137,7 @@ struct TopKCandidate : TopKRadixBase<12> {
       const auto v = tx + kBlockSize * i;
       if (v >= num_vectors) break;
       const auto start = static_cast<uint32_t>(blocks[v >> 1]) * kBlockPositions + (v & 1u) * kVecSize;
-      local_vecs[i].load(problem.in, static_cast<int64_t>(start) / kVecSize);
+      load_scores(local_vecs[i], problem.in, static_cast<int64_t>(start) / kVecSize);
       if (start + kVecSize > seq_len) {
 #pragma unroll
         for (uint32_t j = 0; j < kVecSize; ++j) {

@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 
+from sglang.kernels.ops.attention import deep_select
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
     candidate_row_lens,
@@ -27,11 +30,12 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_candidates,
     topk_transform_paged,
     topk_transform_sparse,
+    topk_transform_sparse_bf16_v2,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_bf16
+from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_bf16_dsv41
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, is_sail
 
 from .scoring import (
     DeepGEMMDecodeData,
@@ -56,6 +60,128 @@ from .types import (
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+
+def _run_sparse_topk(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    if logits.dtype == torch.bfloat16 and is_sail():
+        if deep_select._wheel_available():
+            deep_select.topk_page_transform(
+                logits,
+                out.shape[1],
+                page_table=blocks,
+                page_size=CANDIDATE_BLOCK_SIZE,
+                end=valid_lens,
+                output_idx=out,
+                prefer_fused_ppu=True,
+            )
+            return
+        if envs.SGLANG_OPT_DSV41_TOPK_V2.get():
+            topk_transform_sparse_bf16_v2(logits, valid_lens, blocks, out)
+            return
+    topk_transform_sparse(logits, valid_lens, blocks, out)
+
+
+@triton.jit
+def _write_captured_sparse_indices(
+    Compact,
+    Blocks,
+    PhysBlocks,
+    Raw,
+    Pages,
+    BLOCK_ROW: tl.constexpr,
+    BLOCK_COL: tl.constexpr,
+    PHYS_ROW: tl.constexpr,
+    PHYS_COL: tl.constexpr,
+    RAW_ROW: tl.constexpr,
+    PAGE_ROW: tl.constexpr,
+    K: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    idx = tl.load(Compact + row * K + col, col < K, other=-1)
+    block, offset = idx // PAGE_SIZE, idx % PAGE_SIZE
+    valid = (idx >= 0) & (block < NUM_BLOCKS)
+    logical = tl.load(Blocks + row * BLOCK_ROW + block * BLOCK_COL, valid, other=0)
+    physical = tl.load(PhysBlocks + row * PHYS_ROW + block * PHYS_COL, valid, other=0)
+    tl.store(
+        Raw + row * RAW_ROW + col,
+        tl.where(valid, logical * PAGE_SIZE + offset, -1),
+        col < K,
+    )
+    tl.store(
+        Pages + row * PAGE_ROW + col,
+        tl.where(valid, physical * PAGE_SIZE + offset, -1),
+        col < K,
+    )
+
+
+def _try_captured_sparse_topk(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    phys_blocks: torch.Tensor,
+    raw: torch.Tensor,
+    pages: torch.Tensor,
+) -> bool:
+    # Both outputs must describe the same selection, including ties.
+    if (
+        logits.dtype != torch.bfloat16
+        or not is_sail()
+        or not deep_select._wheel_available()
+        or raw.dtype != torch.int32
+        or pages.dtype != torch.int32
+        or raw.stride(1) != 1
+        or pages.stride(1) != 1
+    ):
+        return False
+    rows, k = raw.shape
+    compact = torch.empty_like(raw, memory_format=torch.contiguous_format)
+    fused = None
+    if deep_select.has_fused_ppu_page_transform():
+        identity = torch.arange(
+            blocks.shape[1], dtype=torch.int32, device=logits.device
+        ).expand(rows, -1)
+        fused = deep_select.try_fused_ppu_page_transform(
+            logits,
+            k,
+            page_table=identity,
+            page_size=CANDIDATE_BLOCK_SIZE,
+            end=valid_lens,
+            output_idx=compact,
+        )
+    if fused is None:
+        deep_select.topk(
+            logits,
+            k,
+            end=valid_lens,
+            output_idx=compact,
+            idx_oob_fill_value=-1,
+        )
+    tile = 128
+    _write_captured_sparse_indices[(rows, triton.cdiv(k, tile))](
+        compact,
+        blocks,
+        phys_blocks,
+        raw,
+        pages,
+        *blocks.stride(),
+        *phys_blocks.stride(),
+        raw.stride(0),
+        pages.stride(0),
+        k,
+        blocks.shape[1],
+        CANDIDATE_BLOCK_SIZE,
+        tile,
+    )
+    return True
 
 
 class _SparseTable(CandidateMetadata, msgspec.Struct):
@@ -213,14 +339,25 @@ class SparseTableBackend:
         )
         logits = _prefill_table_logits(published, q_quant, q_sf, weights, k_cache)
         topk = min(indexer.index_topk, published.blocks.shape[1] * CANDIDATE_BLOCK_SIZE)
+        if rows == 0 or topk == 0:
+            return
+        if inputs.out_page_indices is not None and _try_captured_sparse_topk(
+            logits,
+            published.valid_lens,
+            published.blocks,
+            published.phys_blocks,
+            inputs.out_raw_indices[:rows, :topk],
+            inputs.out_page_indices[:rows, :topk],
+        ):
+            return
 
         def transform(blocks: torch.Tensor, out: torch.Tensor) -> None:
             target = out[:rows, :topk]
             if target.is_contiguous():
-                topk_transform_sparse(logits, published.valid_lens, blocks, target)
+                _run_sparse_topk(logits, published.valid_lens, blocks, target)
                 return
             tmp = torch.empty((rows, topk), dtype=torch.int32, device=out.device)
-            topk_transform_sparse(logits, published.valid_lens, blocks, tmp)
+            _run_sparse_topk(logits, published.valid_lens, blocks, tmp)
             target.copy_(tmp)
 
         if inputs.out_page_indices is not None:
@@ -304,7 +441,7 @@ class SparseTableBackend:
         logits.record_stream(self.alt_stream)
         # TODO(candidate): one kernel for both selections below (dense logits read once)
         if logits.dtype == torch.bfloat16:
-            topk_transform_paged_bf16(
+            topk_transform_paged_bf16_dsv41(
                 logits,
                 seq_lens,
                 metadata.page_table,
@@ -375,7 +512,7 @@ class SparseTableBackend:
                 indices=indices,
             )
             if logits.dtype == torch.bfloat16:
-                topk_transform_paged_bf16(
+                topk_transform_paged_bf16_dsv41(
                     logits,
                     seq_lens[rows],
                     metadata.page_table[rows],
@@ -443,7 +580,7 @@ class SparseTableBackend:
             published.schedule,
             published.blocks.shape[1],
         )
-        topk_transform_sparse(
+        _run_sparse_topk(
             logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
         )
 
@@ -636,4 +773,4 @@ def select_prefill_table(
 ) -> None:
     logits = _prefill_table_logits(table, data.q_fp4, data.q_sf, data.weights, k_cache)
     # request-relative compressed positions, -1 padded
-    topk_transform_sparse(logits, table.valid_lens, table.blocks, out_positions)
+    _run_sparse_topk(logits, table.valid_lens, table.blocks, out_positions)

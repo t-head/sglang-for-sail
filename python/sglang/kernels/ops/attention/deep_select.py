@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -230,6 +230,81 @@ def _wheel_stride_requirement() -> Tuple[int, int]:
     from deep_select.interface import get_stride_requirement
 
     return get_stride_requirement()
+
+
+@functools.cache
+def _wheel_fused_page_transform() -> Optional[Callable[..., torch.Tensor]]:
+    try:
+        from deep_select.interface import topk_page_transform
+    except ImportError:
+        return None
+    return topk_page_transform if callable(topk_page_transform) else None
+
+
+def _fused_page_layout_supported(
+    scores: torch.Tensor,
+    topk: int,
+    page_table: torch.Tensor,
+    page_size: int,
+    output_idx: Optional[torch.Tensor],
+) -> bool:
+    return (
+        scores.dtype == torch.bfloat16
+        and scores.ndim == 2
+        and scores.stride(1) == 1
+        and 0 < topk <= 4096
+        and page_size > 0
+        and (page_size & (page_size - 1)) == 0
+        and page_table.dtype == torch.int32
+        and page_table.ndim == 2
+        and page_table.shape[0] == scores.shape[0]
+        and page_table.stride(1) == 1
+        and page_table.shape[1] * page_size >= scores.shape[1]
+        and (
+            output_idx is None
+            or (
+                output_idx.dtype == torch.int32
+                and output_idx.shape == (scores.shape[0], topk)
+                and output_idx.stride(1) == 1
+                and (scores.shape[0] <= 1 or output_idx.stride(0) >= topk)
+            )
+        )
+    )
+
+
+def has_fused_ppu_page_transform() -> bool:
+    return _wheel_available() and _wheel_fused_page_transform() is not None
+
+
+def try_fused_ppu_page_transform(
+    scores: torch.Tensor,
+    topk: int,
+    *,
+    page_table: torch.Tensor,
+    page_size: int,
+    end: Optional[torch.Tensor] = None,
+    sorted_index: bool = False,
+    output_idx: Optional[torch.Tensor] = None,
+    idx_oob_fill_value: int = -1,
+) -> Optional[torch.Tensor]:
+    """Use the optional wheel API or let the caller retain its normal fallback."""
+    if not _wheel_available():
+        return None
+    fused = _wheel_fused_page_transform()
+    if fused is None or not _fused_page_layout_supported(
+        scores, topk, page_table, page_size, output_idx
+    ):
+        return None
+    return fused(
+        scores,
+        topk,
+        page_table=page_table,
+        page_size=page_size,
+        end=end.reshape(-1).to(torch.int32).contiguous() if end is not None else None,
+        sorted_index=sorted_index,
+        output_idx=output_idx,
+        idx_oob_fill_value=idx_oob_fill_value,
+    )
 
 
 def _wheel_scores(input: torch.Tensor) -> torch.Tensor:
@@ -640,6 +715,7 @@ def topk_page_transform(
     output_idx: Optional[torch.Tensor] = None,
     idx_oob_fill_value: int = -1,
     abort_when_nan_found: bool = False,
+    prefer_fused_ppu: bool = False,
 ) -> torch.Tensor:
     """Top-k indices of every row of ``input``, written through a page table.
 
@@ -651,10 +727,25 @@ def topk_page_transform(
 
     This is the narrow case of :func:`topk`: int32 indices, no values, no
     value sort. Returns the int32 ``[rows, topk]`` indices.
+    On PPU, ``prefer_fused_ppu`` uses the wheel's native paged API when present
+    and the tensor layout is supported.
     """
     if _wheel_available():
         if abort_when_nan_found:
             raise NotImplementedError("the DeepSelect wheel cannot abort on NaN")
+        if prefer_fused_ppu:
+            out = try_fused_ppu_page_transform(
+                input,
+                topk,
+                page_table=page_table,
+                page_size=page_size,
+                end=end,
+                sorted_index=sorted_index,
+                output_idx=output_idx,
+                idx_oob_fill_value=idx_oob_fill_value,
+            )
+            if out is not None:
+                return out
         return _wheel_page_transform(
             input,
             topk,
