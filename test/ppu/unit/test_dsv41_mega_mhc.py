@@ -386,7 +386,9 @@ def mhc_namespace(namespace):
         run_deferred_attn_stats_fork=lambda: None,
         get_forward=lambda: flags,
         get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
-        get_platform=lambda: SimpleNamespace(is_blackwell=False, is_sm90=False),
+        get_platform=lambda: SimpleNamespace(
+            is_blackwell=False, is_sm90=False, is_sail=False
+        ),
         DECODE_POST_COMBINE_MAX_ROWS=256,
         _is_hip=False,
         _is_npu=False,
@@ -535,7 +537,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
         self.assertEqual(self.kernels.mhc_combine.call_count, 1)
         self.assertEqual(self.kernels.mhc_post.call_count, 1)
 
-    def test_state_gate_closes_cp_sp_unshifted_and_norm_seams(self):
+    def test_state_gate_closes_non_ppu_cp_sp_unshifted_and_norm_seams(self):
         with self.env.override(True):
             for field, value in (
                 ("cp_prefill", True),
@@ -558,6 +560,20 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 self.assertIsNone(state.input)
                 self.assertIsNone(state.stats)
         self.backend.mega_mhc.assert_not_called()
+
+    def test_ppu_cp_extend_preserves_shifted_state(self):
+        self.ns["get_platform"] = lambda: SimpleNamespace(
+            is_sail=True, is_blackwell=False, is_sm90=False
+        )
+        self.cfg = self.cfg._replace(cp_prefill=True)
+        self.hc = self.hc._replace(cfg=self.cfg)
+        self.next = self.next._replace(hc=self.hc)
+        with self.env.override(True):
+            self.assertTrue(self.ns["_can_use_mega_mhc"](self.cfg, self.batch))
+            state = self.boundary()
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            self.assertIsNotNone(state.stats)
+        self.backend.mega_mhc.assert_called_once()
 
     def test_decline_preserves_pure_post_and_nvidia_combined_fallback(self):
         args = inputs()
