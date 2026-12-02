@@ -123,6 +123,9 @@ class MambaAttnBackendBase(AttentionBackend):
         self.retrieve_parent_token_list = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
+        self._gdn_fused_graph_max_bs = 0
+        self._gdn_fused_graph_reader_seed = None
+        self._gdn_fused_graph_buffers = []
         self.conv_states_shape: tuple[int, int] = None
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
@@ -635,6 +638,16 @@ class MambaAttnBackendBase(AttentionBackend):
             f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         )
         draft_token_num = max_num_tokens // max_bs
+        # GDN alone installs this optional dispatcher. Allocate the first reader
+        # workspace before capture; additional captures get separate allocations
+        # of the same max-physical-B capacity, including concurrent graph/stream
+        # variants. Retain older buffers until the backend/graphs retire.
+        fused = getattr(getattr(self, "kernel_dispatcher", None), "pla_fused", None)
+        if fused is not None and fused.available:
+            self._gdn_fused_graph_max_bs = max_bs
+            self._gdn_fused_graph_reader_seed = fused.allocate_readers(
+                self.req_to_token_pool.mamba_pool, max_bs
+            )
         # Per-bs static write-cursor / force-flush buffers, captured by pointer +
         # refreshed in-place each replay; sized like state_indices_list. None when off.
         self.replayssm_write_pos_list = [] if self._replayssm_enabled() else None

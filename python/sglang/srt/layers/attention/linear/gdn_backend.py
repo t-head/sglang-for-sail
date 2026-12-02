@@ -12,6 +12,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.kernels.gdn_pla import PLAGdnFusedKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnBackends,
@@ -258,6 +259,7 @@ class GDNKernelDispatcher:
         verify_backend: Optional[LinearAttnKernelBackend] = None,
     ):
         triton_kernel = TritonGDNKernel()
+        self.pla_fused = PLAGdnFusedKernel()
         self.tree_verify_kernel = triton_kernel
 
         cutedsl_kernel = None
@@ -555,6 +557,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
+        self._prepare_pla_fused_buffers(forward_batch, graph=True, in_capture=in_capture)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
@@ -583,6 +586,51 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_batch, self.forward_metadata, self.device
                 )
         self._init_prefill_conv_block_table(forward_batch)
+        self._prepare_pla_fused_buffers(forward_batch, graph=False)
+        self.init_forward_metadata_in_graph(forward_batch)
+
+    def _prepare_pla_fused_buffers(self, forward_batch, *, graph, in_capture=False):
+        metadata = self.forward_metadata
+        metadata.gdn_fused_buffers = None
+        fused = getattr(self.kernel_dispatcher, "pla_fused", None)
+        # Replay executes captured nodes and uses captured pointers; it must not
+        # resize or replace them. Each capture gets a distinct retained bundle.
+        if fused is None or not fused.available or (graph and not in_capture):
+            return
+        pool = self.req_to_token_pool.mamba_pool
+        steps = fused.host_steps(forward_batch, metadata, pool, self.topk)
+        if steps is None or fused.pool_geometry(pool, steps) is None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return  # An unprepared capture safely uses the existing backend.
+        if not graph and getattr(forward_batch, "num_padding", 0):
+            return  # Eager padding has not received the graph's -1 slot fill.
+        readers = None
+        if graph:
+            if forward_batch.batch_size > self._gdn_fused_graph_max_bs:
+                return
+            readers = self._gdn_fused_graph_reader_seed
+            if readers is None:
+                readers = fused.allocate_readers(pool, self._gdn_fused_graph_max_bs)
+            self._gdn_fused_graph_reader_seed = None
+        buffers = fused.prepare_buffers(pool, forward_batch.batch_size, steps, readers)
+        metadata.gdn_fused_buffers = buffers
+        if graph and buffers is not None:
+            # Preserve the original metadata for every fallback. Only executed
+            # fused warmups use these private -1 slots; actual graph capture
+            # records the original slot pointer and replay uses the old refresh.
+            buffers.capture_warmup_slots = torch.full(
+                (forward_batch.batch_size,), -1, dtype=torch.int32, device=self.device
+            )
+            self._gdn_fused_graph_buffers.append(buffers)
+
+    def init_forward_metadata_in_graph(self, forward_batch):
+        # The runner records this zero on the same stream before the first GDN
+        # layer. It executes on EVERY replay; serial layers reuse zero-terminated
+        # counters. No tensor allocations, device readback or synchronization.
+        buffers = getattr(self.forward_metadata, "gdn_fused_buffers", None)
+        if buffers is not None:
+            buffers.readers.zero_()
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
@@ -712,6 +760,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         return_z = False
         conv_already_applied = False
+        if (isinstance(mixed_qkv, torch.Tensor)
+                and getattr(self.forward_metadata, "gdn_fused_buffers", None) is not None):
+            fused_out = self.kernel_dispatcher.pla_fused.forward(
+                buffers=self.forward_metadata.gdn_fused_buffers,
+                layer=layer, mixed_qkv=mixed_qkv, a=a, b=b,
+                conv_state=conv_states, ssm_state=ssm_states, slots=cache_indices,
+            )
+            if fused_out is not None:
+                return fused_out
         if isinstance(mixed_qkv, tuple):
             if len(mixed_qkv) != 2:
                 raise ValueError(
@@ -1008,6 +1065,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 and getattr(mamba_pool, "replayssm_cache_base", None) is not None
                 and not getattr(mamba_pool, "replayssm_is_kda", False)
             )
+            if (not use_replayssm_fold and not use_replayssm_spec
+                    and getattr(forward_metadata, "gdn_fused_buffers", None) is not None):
+                fused_out = self.kernel_dispatcher.pla_fused.forward(
+                    buffers=forward_metadata.gdn_fused_buffers,
+                    layer=layer, mixed_qkv=mixed_qkv, a=a, b=b,
+                    conv_state=conv_states, ssm_state=ssm_states, slots=cache_indices,
+                    verify_rows=intermediate_state_indices,
+                    ssm_snapshots=intermediate_state_cache,
+                    conv_windows=intermediate_conv_window_cache,
+                )
+                if fused_out is not None:
+                    return fused_out
 
         # Page-major envelope: the prefill kernels (CUDA causal_conv1d_fwd,
         # chunk_gated_delta_rule) write state back in place assuming a contiguous

@@ -84,6 +84,9 @@ class ForwardMetadata:
     fused_accept_num_accepted: Optional[torch.Tensor] = None
 
     has_mamba_track_mask: bool = False
+    # Caller-owned PLA output/readers, prepared outside capture. None on all
+    # other paths; captured graphs retain their own buffers independently.
+    gdn_fused_buffers: Optional[object] = None
     mamba_track_mask_indices: Optional[torch.Tensor] = None
     conv_states_mask_indices: Optional[torch.Tensor] = None
 
