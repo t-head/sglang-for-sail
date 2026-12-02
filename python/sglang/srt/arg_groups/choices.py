@@ -3,6 +3,8 @@
 import argparse
 from typing import Any, Callable, Optional
 
+DSV4_MEGA_Q8_PREFILL_BACKEND = "flashmla_mega_q8"
+
 LOAD_FORMAT_CHOICES = [
     "auto",
     "pt",

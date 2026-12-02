@@ -67,6 +67,7 @@ from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.arg_groups.choices import DSV4_MEGA_Q8_PREFILL_BACKEND
 from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
@@ -1591,6 +1592,7 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
+        self.mega_q8_prefill = False
         # The DeepGEMM MXFP8-pair input is a Blackwell path; PPU MegaAttention
         # feeds wo_a with per-token fp8 and keeps wo_b on its bf16 input.
         if self.use_mega_attention and not _is_sail:
@@ -1645,6 +1647,7 @@ class MQALayer(MqaAttentionBase):
             quantize_wo_a,
         )
 
+        self.mega_q8_prefill = False
         self.mega_wq_b_permuted = (
             self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
         )
@@ -1672,12 +1675,17 @@ class MQALayer(MqaAttentionBase):
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
         elif self.n_local_heads in (64, 128) and self._wq_b_is_ppu_per_channel_fp8():
-            # One scale per output row: permuting rows and scales together makes
-            # wq_b emit the kernel's [32][heads][16] q directly, so pack_query's
-            # strided copy is skipped.
-            for param in (self.wq_b.weight, self.wq_b.weight_scale):
-                param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
-            self.mega_wq_b_permuted = True
+            self.mega_q8_prefill = (
+                get_exec().kernel.dsv4_prefill_backend == DSV4_MEGA_Q8_PREFILL_BACKEND
+                and self.n_local_heads == 8 * self.n_local_groups
+            )
+            if not self.mega_q8_prefill:
+                # Keep each output row's scale aligned with the native Mega layout.
+                for param in (self.wq_b.weight, self.wq_b.weight_scale):
+                    param.data.copy_(
+                        interleave_query_rows(param.data, self.n_local_heads)
+                    )
+                self.mega_wq_b_permuted = True
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:
             # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
@@ -1743,7 +1751,13 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
-        if not self.mega_wq_b_permuted:
+        mega_q_head_major = (
+            self.mega_q8_prefill
+            and is_cp_active(forward_batch)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not is_in_breakable_cuda_graph()
+        )
+        if not self.mega_wq_b_permuted and not mega_q_head_major:
             out = attn_backend.packed_query_buffer(
                 rows=q.shape[0], padded_heads=kernel_num_heads, dtype=q.dtype
             )
@@ -1765,7 +1779,12 @@ class MQALayer(MqaAttentionBase):
             bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)
             return o
         return self._mega_core(
-            q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=True
+            q,
+            attn_sink,
+            forward_batch,
+            attn_backend,
+            allow_mxfp8_output=True,
+            mega_q_head_major=mega_q_head_major,
         )
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
@@ -1779,6 +1798,7 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         allow_mxfp8_output: bool = False,
         out: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None,
+        mega_q_head_major: bool = False,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """``out`` is a bf16 tensor or an (fp8, DeepGEMM-packed scale) pair."""
         mhc.run_deferred_attn_stats_fork()
@@ -1792,6 +1812,7 @@ class MQALayer(MqaAttentionBase):
             attn_sink=attn_sink,
             save_kv_cache=False,
             cos_sin_cache=self.mega_cos_sin_cache,
+            mega_q_head_major=mega_q_head_major,
         )
         groups = self.n_local_groups
         rows = data.shape[0]
