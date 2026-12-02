@@ -23,7 +23,7 @@ from sglang.test.ci.ci_register import register_ppu_ci
 # Re-enable after resolving the BF16 accuracy mismatch for shape (3, 7, 128).
 register_ppu_ci(
     est_time=120,
-    suite="extra-unit-test-1-gpu-ppu",
+    suite="extra-test-1-gpu-ppu",
     disabled="BF16 reference accuracy mismatch on 890P",
 )
 

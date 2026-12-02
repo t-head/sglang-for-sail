@@ -14,7 +14,6 @@ from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-register_cpu_ci(est_time=5, suite="base-a-test-cpu-ppu")
 
 NAME = "SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED"
 

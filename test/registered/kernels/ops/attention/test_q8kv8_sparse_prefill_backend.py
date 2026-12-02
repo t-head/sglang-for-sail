@@ -45,7 +45,7 @@ from sglang.test.kernels.deepseek_v4.k_cache_reference import (
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
-register_ppu_ci(est_time=120, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 
 def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value(monkeypatch):

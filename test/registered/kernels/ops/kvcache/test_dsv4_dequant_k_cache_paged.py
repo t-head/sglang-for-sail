@@ -44,7 +44,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
-register_ppu_ci(est_time=60, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 OUT_DIM = DIM_NOPE + DIM_ROPE
 THREADS_PER_TOKEN = (8, 16, 32)

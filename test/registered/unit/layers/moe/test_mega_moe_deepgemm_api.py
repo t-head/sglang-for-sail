@@ -36,7 +36,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import is_sail
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-register_cpu_ci(est_time=11, suite="base-a-test-cpu-ppu")
 
 
 class TestDeepGemmMegaMoeApi(CustomTestCase):

@@ -18,7 +18,7 @@ import torch
 import sglang.kernels.ops.attention.deep_select as ds
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time=60, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 
 def _wheel_present() -> bool:

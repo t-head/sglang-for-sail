@@ -13,7 +13,7 @@ from sglang.test.kernels.fp8 import TestFP8Base, device
 
 register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
 # backend-specific: cover this path with the SAIL runtime and device kernels.
-register_ppu_ci(est_time=11, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=11, suite="extra-test-1-gpu-ppu")
 
 
 _is_cuda = is_cuda()

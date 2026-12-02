@@ -24,7 +24,7 @@ from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
-register_ppu_ci(est_time=12, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=12, suite="extra-test-1-gpu-ppu")
 
 _H = 7168
 _QKVG = 6144  # q,k,v,g slices per rank at TP8

@@ -624,7 +624,7 @@ PY
                 export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
             [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=130
-            [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=60
+            [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=100
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
                 --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \

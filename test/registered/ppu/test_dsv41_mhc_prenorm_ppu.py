@@ -14,7 +14,7 @@ from unittest.mock import patch
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=60, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 HIDDEN = 5120
 HC = 4

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu-ppu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _identity_decorator(*args, **kwargs):
