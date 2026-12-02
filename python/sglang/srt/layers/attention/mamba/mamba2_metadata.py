@@ -26,6 +26,18 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
 @dataclass(kw_only=True)
+class GdnMegaFusionBuffers:
+    batch: int
+    steps: int
+    heads: int
+    value_heads: int
+    query_start_loc: torch.Tensor
+    graph: bool
+    out: Optional[torch.Tensor] = None
+    readers: Optional[torch.Tensor] = None
+
+
+@dataclass(kw_only=True)
 class ForwardMetadata:
     query_start_loc: torch.Tensor
     mamba_cache_indices: torch.Tensor
@@ -84,9 +96,8 @@ class ForwardMetadata:
     fused_accept_num_accepted: Optional[torch.Tensor] = None
 
     has_mamba_track_mask: bool = False
-    # Caller-owned PLA output/readers, prepared outside capture. None on all
-    # other paths; captured graphs retain their own buffers independently.
-    gdn_fused_buffers: Optional[object] = None
+    # Views into the backend's shared scratch. None on unsupported paths.
+    gdn_mega_fusion_buffers: Optional[GdnMegaFusionBuffers] = None
     mamba_track_mask_indices: Optional[torch.Tensor] = None
     conv_states_mask_indices: Optional[torch.Tensor] = None
 

@@ -2341,7 +2341,7 @@ class Envs:
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
     # Opt-in GDN convolution + recurrence; also requires the PLA master switch.
-    SGLANG_SAIL_GDN_FUSED_CUDA = EnvBool(False)
+    SGLANG_SAIL_GDN_MEGA_FUSION_CUDA = EnvBool(False)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.

@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only contracts for optional GDN mega fusion; no device stack required."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Optional
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[3]
+BACKEND = ROOT / "python/sglang/srt/layers/attention/linear/gdn_backend.py"
+METADATA = ROOT / "python/sglang/srt/layers/attention/mamba/mamba2_metadata.py"
+IDLE = object()
+
+
+def load_nodes(path, names, context, owner=None):
+    nodes = ast.parse(path.read_text()).body
+    if owner is not None:
+        nodes = next(
+            n for n in nodes if isinstance(n, ast.ClassDef) and n.name == owner
+        ).body
+    nodes = [
+        n
+        for n in nodes
+        if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names
+    ]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), context)
+
+
+def environment(master=True, enabled=True, tuple_decode=False):
+    flag = lambda value: SimpleNamespace(get=lambda: value)
+    context = dict(
+        __name__=__name__,
+        torch=torch,
+        dataclass=dataclass,
+        Optional=Optional,
+        is_sail=lambda: True,
+        rank0_log=Mock(),
+        ForwardMode=SimpleNamespace(IDLE=IDLE),
+        Backend=SimpleNamespace(FULL="full"),
+        get_exec=lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(backend="full")
+                )
+            )
+        ),
+        get_cuda_graph_max_batch_size=lambda size: size,
+        max_speculative_num_draft_tokens=lambda: 5,
+        envs=SimpleNamespace(
+            SGLANG_SAIL_PLA_CUDA=flag(master),
+            SGLANG_SAIL_GDN_MEGA_FUSION_CUDA=flag(enabled),
+            SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV=flag(tuple_decode),
+        ),
+    )
+    load_nodes(METADATA, {"GdnMegaFusionBuffers"}, context)
+    load_nodes(BACKEND, {"_probe_gdn_mega_fusion"}, context)
+    load_nodes(
+        BACKEND,
+        {
+            "_prepare_gdn_mega_fusion",
+            "_try_gdn_mega_fusion",
+            "init_forward_metadata_in_graph",
+            "forward_decode",
+        },
+        context,
+        owner="GDNAttnBackend",
+    )
+    return context
+
+
+def api():
+    return SimpleNamespace(
+        GDN_MEGA_FUSION_API_VERSION=1,
+        gdn_mega_fusion_is_available=Mock(return_value=True),
+        gdn_mega_fusion_forward_out=Mock(return_value=1),
+        GdnMegaFusionMode=SimpleNamespace(Decode=0, Verify=1),
+        GdnMegaFusionProjectionLayout=SimpleNamespace(PackedQkv=0),
+        GdnMegaFusionTokenLayout=SimpleNamespace(FixedPhysicalRows=0),
+        GdnMegaFusionLaunchResult=SimpleNamespace(Unsupported=0, Launched=1),
+    )
+
+
+def probe(context, value):
+    pla = ModuleType("pla")
+    pla.__path__ = []
+    decode = ModuleType("pla.decode")
+    decode.gdn = value
+    with patch.dict(sys.modules, {"pla": pla, "pla.decode": decode}):
+        return context["_probe_gdn_mega_fusion"]()
+
+
+@pytest.mark.parametrize(
+    "master,enabled", [(False, False), (False, True), (True, False)]
+)
+def test_switches_decline_without_symbol_probe(master, enabled):
+    context, native = environment(master, enabled), api()
+    assert probe(context, native) is None
+    native.gdn_mega_fusion_is_available.assert_not_called()
+
+
+def test_optional_api_probe_supports_old_wheels():
+    context, native = environment(), api()
+    assert probe(context, object()) is None
+    assert probe(context, native) is native
+    native.gdn_mega_fusion_is_available.assert_called_once_with()
+
+
+def request(steps=1, tuple_decode=False):
+    context, native = environment(tuple_decode=tuple_decode), api()
+    cache = SimpleNamespace(
+        temporal=torch.zeros(1, 8, 2, 128, 128),
+        conv=[torch.zeros(1, 8, 512, 3, dtype=torch.bfloat16)],
+    )
+    pool = SimpleNamespace(
+        mamba_cache=cache,
+        enable_linear_replayssm=False,
+        enable_linear_replayssm_spec=False,
+    )
+    meta = SimpleNamespace(
+        query_start_loc=torch.arange(0, 2 * steps + 1, steps, dtype=torch.int32),
+        mamba_cache_indices=torch.arange(2, dtype=torch.int32),
+        gdn_mega_fusion_buffers=None,
+        has_mamba_track_mask=False,
+        replayssm_write_pos=None,
+        retrieve_parent_token=None,
+        replayssm_force_flush=None,
+    )
+    backend = SimpleNamespace(
+        forward_metadata=meta,
+        topk=1,
+        req_to_token_pool=SimpleNamespace(size=8, mamba_pool=pool),
+        kernel_dispatcher=SimpleNamespace(pla_mega_fusion=native),
+        _gdn_mega_graph_max_bs=8,
+        _gdn_mega_graph_max_steps=5,
+        _gdn_mega_output=None,
+        _gdn_mega_readers=None,
+        _gdn_mega_warmup_slots=None,
+        cached_cuda_graph_decode_query_start_loc=torch.arange(9, dtype=torch.int32),
+        cached_cuda_graph_verify_query_start_loc=torch.arange(
+            0, 8 * steps + 1, steps, dtype=torch.int32
+        ),
+    )
+    mode = SimpleNamespace(
+        is_decode=lambda: steps == 1, is_target_verify=lambda: steps > 1
+    )
+    fb = SimpleNamespace(
+        batch_size=2,
+        input_ids=torch.zeros(2 * steps),
+        logical_forward_mode=mode,
+        spec_info=SimpleNamespace(
+            draft_token_num=steps,
+            ragged_verify_layout=None,
+            retrieve_next_token=torch.arange(steps),
+            retrieve_next_sibling=torch.full((steps,), -1),
+        ),
+        multi_item_delimiter_indices=None,
+        tbo_parent_token_range=None,
+        mamba_track_mask=None,
+        _original_batch_size=None,
+        _original_num_tokens=None,
+        _original_forward_mode=None,
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        bias=None,
+        activation="silu",
+        head_q_dim=128,
+        head_k_dim=128,
+        head_v_dim=128,
+        num_q_heads=1,
+        num_k_heads=1,
+        num_v_heads=2,
+        A_log=torch.zeros(2),
+        dt_bias=torch.zeros(2, dtype=torch.bfloat16),
+        conv_weights=torch.zeros(512, 4, dtype=torch.bfloat16),
+    )
+    args = dict(
+        layer=layer,
+        mixed_qkv=torch.zeros(2 * steps, 512, dtype=torch.bfloat16),
+        a=torch.zeros(2 * steps, 2, dtype=torch.bfloat16),
+        b=torch.zeros(2 * steps, 2, dtype=torch.bfloat16),
+        conv_state=cache.conv[0][0],
+        ssm_state=cache.temporal[0],
+        slots=meta.mamba_cache_indices,
+    )
+    return context, backend, fb, native, args
+
+
+def prepare(context, backend, fb, graph=False):
+    context["_prepare_gdn_mega_fusion"](backend, fb, graph=graph, in_capture=graph)
+    return backend.forward_metadata.gdn_mega_fusion_buffers
+
+
+def call(context, backend, args, capturing=False):
+    with patch.object(
+        torch.cuda, "is_current_stream_capturing", return_value=capturing
+    ):
+        return context["_try_gdn_mega_fusion"](
+            backend, buffers=backend.forward_metadata.gdn_mega_fusion_buffers, **args
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("_original_batch_size", 1),
+        ("_original_num_tokens", 1),
+        ("_original_forward_mode", IDLE),
+        ("num_padding", 1),
+    ],
+)
+def test_eager_padding_declines_before_allocation(field, value):
+    context, backend, fb, native, _ = request()
+    setattr(fb, field, value)
+    with patch.object(torch, "empty", side_effect=AssertionError("padding allocation")):
+        assert prepare(context, backend, fb) is None
+    native.gdn_mega_fusion_forward_out.assert_not_called()
+
+
+def test_tuple_decode_prepares_no_buffers_or_clear():
+    context, backend, fb, native, args = request(tuple_decode=True)
+    prepare(context, backend, fb, graph=True)
+    args["mixed_qkv"] = (args["mixed_qkv"], args["a"])
+    assert call(context, backend, args) is None
+    with patch.object(torch.Tensor, "zero_", side_effect=AssertionError("tuple clear")):
+        context["init_forward_metadata_in_graph"](backend, fb)
+    assert backend._gdn_mega_output is backend._gdn_mega_readers is None
+    native.gdn_mega_fusion_forward_out.assert_not_called()
+
+
+@pytest.mark.parametrize("steps", [3, 4, 5])
+def test_linear_eagle_traversal_is_eligible_and_verify_has_no_readers(steps):
+    context, backend, fb, native, args = request(steps)
+    buffers = prepare(context, backend, fb)
+    assert buffers.query_start_loc is backend.forward_metadata.query_start_loc
+    backend._gdn_mega_readers = torch.full((512,), 17, dtype=torch.int32)
+    context["init_forward_metadata_in_graph"](backend, fb)
+    assert call(context, backend, args) is not None
+    assert native.gdn_mega_fusion_forward_out.call_args.kwargs["conv_readers"] is None
+    assert torch.all(backend._gdn_mega_readers == 17)
+    backend.topk = 2
+    assert prepare(context, backend, fb) is None
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_scratch_is_shared_across_layers_shapes_and_recapture(graph):
+    context, backend, fb, native, args = request(3)
+    prepare(context, backend, fb, graph)
+    first = call(context, backend, args)
+    storage = backend._gdn_mega_output
+    first.fill_(3)
+    consumed = first.clone()
+    for layer in range(24):
+        prepare(context, backend, fb, graph)
+        args["layer"].layer_id = layer
+        with patch.object(
+            torch, "empty", side_effect=AssertionError("scratch reallocation")
+        ):
+            current = call(context, backend, args, capturing=graph)
+        assert current.data_ptr() == first.data_ptr()
+        current.fill_(layer)
+    assert backend._gdn_mega_output is storage and torch.all(consumed == 3)
+    other = request(3)
+    prepare(other[0], other[1], other[2], graph)
+    assert call(other[0], other[1], other[4]).data_ptr() != first.data_ptr()
+
+
+def test_decode_has_one_shared_reader_and_capture_preserves_slots():
+    context, backend, fb, native, args = request()
+    prepare(context, backend, fb, graph=True)
+    call(context, backend, args)
+    readers = backend._gdn_mega_readers
+    assert torch.all(native.gdn_mega_fusion_forward_out.call_args.kwargs["slots"] == -1)
+    for _ in range(4):
+        prepare(context, backend, fb, graph=True)
+        readers.fill_(11)
+        context["init_forward_metadata_in_graph"](backend, fb)
+        assert torch.count_nonzero(readers[:128]) == 0
+        with patch.object(
+            torch, "empty", side_effect=AssertionError("capture allocation")
+        ):
+            assert call(context, backend, args, capturing=True) is not None
+        assert backend._gdn_mega_readers is readers
+        assert (
+            native.gdn_mega_fusion_forward_out.call_args.kwargs["slots"]
+            is args["slots"]
+        )
+
+
+@pytest.mark.parametrize("kind", ["tuple", "fp16", "bias"])
+def test_layer_fallback_does_not_allocate_scratch(kind):
+    context, backend, fb, native, args = request()
+    prepare(context, backend, fb)
+    if kind == "tuple":
+        args["mixed_qkv"] = (args["mixed_qkv"], args["a"])
+    elif kind == "fp16":
+        args["mixed_qkv"] = args["mixed_qkv"].half()
+    else:
+        args["layer"].bias = torch.ones(512)
+    assert call(context, backend, args) is None
+    assert backend._gdn_mega_output is backend._gdn_mega_readers is None
+    native.gdn_mega_fusion_forward_out.assert_not_called()
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_decode_fallback_updates_convolution_once(accepted):
+    context, backend, fb, _, args = request()
+    prepare(context, backend, fb)
+    conv, state = torch.zeros(1), torch.zeros(1)
+    output = torch.zeros(1, 2, 2, 128)
+
+    def old_conv(*a, **kw):
+        conv.add_(1)
+        return args["mixed_qkv"]
+
+    def fused(**kw):
+        if accepted:
+            conv.add_(1)
+            return output
+        return None
+
+    context.update(_is_hip=False, causal_conv1d_update=Mock(side_effect=old_conv))
+    backend._try_gdn_mega_fusion = Mock(side_effect=fused)
+    backend.req_to_token_pool.mamba2_layer_cache = lambda _: SimpleNamespace(
+        conv=[conv],
+        temporal=state,
+        replayssm_d=None,
+        replayssm_k=None,
+        replayssm_g=None,
+    )
+    backend.kernel_dispatcher.supports_packed_decode = True
+    backend.kernel_dispatcher.packed_decode = Mock(return_value=output)
+    backend._track_mamba_state_decode = Mock()
+    result = context["forward_decode"](
+        backend, args["layer"], fb, args["mixed_qkv"], args["a"], args["b"]
+    )
+    assert result is output and conv.item() == 1
+    assert context["causal_conv1d_update"].call_count == int(not accepted)
+
+
+def test_runtime_errors_propagate_without_retry():
+    context, backend, fb, native, args = request()
+    prepare(context, backend, fb)
+    native.gdn_mega_fusion_forward_out.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        call(context, backend, args)
+    assert native.gdn_mega_fusion_forward_out.call_count == 1
+
+
+@pytest.mark.parametrize("steps", [3, 4, 5])
+@pytest.mark.parametrize("dedup", [False, True])
+def test_verify_forwards_window_strides_and_separate_pools(steps, dedup):
+    context, backend, fb, native, args = request(steps)
+    prepare(context, backend, fb)
+    snapshots = torch.zeros(3, steps, 2, 128, 128)
+    if dedup:
+        physical = torch.zeros(3, 512, steps + 2, dtype=torch.bfloat16)
+        windows = physical.as_strided(
+            (3, steps, 512, 3), (512 * (steps + 2), 1, steps + 2, 1)
+        )
+    else:
+        windows = torch.zeros(3, steps, 512, 3, dtype=torch.bfloat16)
+    args.update(
+        verify_rows=torch.tensor([2, 1], dtype=torch.int32),
+        ssm_snapshots=snapshots,
+        conv_windows=windows,
+    )
+    assert call(context, backend, args) is not None
+    forwarded = native.gdn_mega_fusion_forward_out.call_args.kwargs
+    assert forwarded["ssm_snapshots"] is snapshots
+    assert forwarded["conv_windows"] is windows
+    assert forwarded["ssm_state"].shape[0] == 8
+    assert forwarded["ssm_snapshots"].shape[0] == 3
+    assert forwarded["conv_readers"] is None
