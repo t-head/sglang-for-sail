@@ -71,7 +71,6 @@ from recipe_runner import (
 )
 from recipe_select import cluster_width, select
 
-
 CI_INFRA_PIN = "12efc34a3d8faacaf0da1039f76532aadd58d9fe"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
 

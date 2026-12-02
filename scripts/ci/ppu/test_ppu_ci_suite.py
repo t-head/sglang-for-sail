@@ -428,10 +428,33 @@ class TestPPUCIWorkflow(unittest.TestCase):
             'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize',
             steps["finalize"]["run"],
         )
+        expected_cancelled = (
+            "${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled'"
+            " || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}"
+        )
         self.assertEqual(
             steps["finalize"]["env"]["WORKFLOW_CANCELLED"],
-            "${{ cancelled() && 'true' || 'false' }}",
+            expected_cancelled,
         )
+        for wf_name in ("pr-test-ppu.yml", "nightly-test-ppu.yml"):
+            wf = yaml.load(
+                (RUNNER.parent.parent / ".github/workflows" / wf_name).read_text(),
+                Loader=yaml.BaseLoader,
+            )
+            for key, val in (wf.get("env") or {}).items():
+                self.assertNotIn("cancelled()", str(val), f"{wf_name} env.{key}")
+            for job_id, job in (wf.get("jobs") or {}).items():
+                for key, val in (job.get("env") or {}).items():
+                    self.assertNotIn(
+                        "cancelled()", str(val), f"{wf_name} jobs.{job_id}.env.{key}"
+                    )
+                for step in job.get("steps") or []:
+                    for key, val in (step.get("env") or {}).items():
+                        self.assertNotIn(
+                            "cancelled()",
+                            str(val),
+                            f"{wf_name} jobs.{job_id}.steps.{key}",
+                        )
 
     def test_legacy_mode_is_explicit_and_separate_from_recipe_ci(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
