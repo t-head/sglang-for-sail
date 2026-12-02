@@ -161,9 +161,28 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "pp-size > 1"):
             self._resolve(pp_size=2)
 
-    def test_interleave_moe_rejects_native_mtp(self):
+    def test_pd_prefill_with_native_mtp(self):
+        declare = self._resolve(
+            speculative_algorithm="NEXTN",
+            speculative_eagle_topk=1,
+            speculative_moe_a2a_backend="deepep",
+        )
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_pd_prefill_rejects_unsupported_speculation(self):
+        cases = (
+            ({"speculative_algorithm": "DFLASH"}, "native MTP only"),
+            ({"speculative_eagle_topk": 2}, "top-k 1"),
+            ({"speculative_draft_model_path": "other"}, "native MTP"),
+        )
+        for overrides, message in cases:
+            args = {"speculative_algorithm": "NEXTN"} | overrides
+            with self.subTest(**args), self.assertRaisesRegex(ValueError, message):
+                self._resolve(**args)
+
+    def test_integrated_interleave_moe_rejects_native_mtp(self):
         with self.assertRaisesRegex(ValueError, "--speculative-algorithm"):
-            self._resolve(speculative_algorithm="NEXTN")
+            self._resolve(disaggregation_mode="null", speculative_algorithm="NEXTN")
 
 
 if __name__ == "__main__":
