@@ -1696,6 +1696,7 @@ class _HCNorms:
 
     attn_input: Optional[torch.Tensor]
     next_norm: Optional[GroupedGemmaRMSNorm]
+    verify_combine_mode: str = "off"
     ffn_input: Optional[torch.Tensor] = None
     output: Optional[torch.Tensor] = None
 
@@ -1860,8 +1861,8 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, normalized_input, next_norm):
-        norms = _HCNorms(normalized_input, next_norm)
+    def hc_norms(self, normalized_input, next_norm, verify_combine_mode="off"):
+        norms = _HCNorms(normalized_input, next_norm, verify_combine_mode)
         # A prepared norm can only follow its residual without row movement.
         self._hc_norms = (
             norms
@@ -1903,9 +1904,18 @@ class Qwen4ExpLayerExtensionMixin:
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
+        next_norm = self.mlp_hyper_connection.hc_norm
+        verify_mode = self._hc_norms.verify_combine_mode
+        if verify_mode != "off":
+            outputs = self.attn_hyper_connection.try_verify_combine_and_normalize(
+                hidden_states, residuals, next_norm, verify_mode
+            )
+            if outputs is not None:
+                hidden_states, self._hc_norms.ffn_input = outputs
+                return hidden_states
         hidden_states, self._hc_norms.ffn_input = (
             self.attn_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self.mlp_hyper_connection.hc_norm
+                hidden_states, residuals, next_norm
             )
         )
         return hidden_states
@@ -2363,6 +2373,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         is_nextn: bool = False,
     ) -> None:
         super().__init__(config, quant_config, prefix, is_nextn)
+        self._verify_combine_mode = envs.SGLANG_SAIL_HC_VERIFY_MODE.get()
+        if self._verify_combine_mode not in ("off", "apply_norm", "gate_apply_norm"):
+            raise ValueError(
+                "SGLANG_SAIL_HC_VERIFY_MODE must be off, apply_norm, or gate_apply_norm"
+            )
+        if self._verify_combine_mode != "off" and (
+            is_nextn or not is_sail() or torch.cuda.get_device_name() != "ZW-M890P"
+        ):
+            self._verify_combine_mode = "off"
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.has_ple = any(
@@ -2453,6 +2472,17 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
+        verify_combine_mode = "off"
+        if (
+            self._verify_combine_mode != "off"
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 1
+            and getattr(forward_batch.spec_info, "draft_token_num", None) == 4
+            and get_parallel().tp_size == 4
+            and get_parallel().pp_size == 1
+            and not torch.compiler.is_compiling()
+        ):
+            verify_combine_mode = self._verify_combine_mode
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
@@ -2473,7 +2503,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 next_norm = self.hyper_connection_mixer.hc_norm
             with (
                 get_global_expert_distribution_recorder().with_current_layer(i),
-                layer.hc_norms(normalized_input, next_norm) as norms,
+                layer.hc_norms(normalized_input, next_norm, verify_combine_mode) as norms,
             ):
                 hidden_states = layer(
                     positions=positions,

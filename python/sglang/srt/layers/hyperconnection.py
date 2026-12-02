@@ -371,6 +371,49 @@ class GatedResidual(HyperConnectionBase):
             hyper_input_normed.record_stream(stream)
         return mixed_input, (hyper_input, hyper_input_normed, partials)
 
+    def try_verify_combine_and_normalize(
+        self,
+        block_output: torch.Tensor,
+        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        next_norm: GroupedGemmaRMSNorm,
+        mode: str,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        residual, normed, partials = residuals
+        inject_weight = self.block_inject_weight.weight
+        norm_weight = next_norm.weight
+        if (
+            partials is not None
+            or (self.hc_count, self.hidden_size) != (4, 2560)
+            or next_norm.group_size != 2560
+            or not block_output.is_cuda
+            or block_output.shape != (4, 2560)
+            or residual.shape != (4, 10240)
+            or normed.shape != residual.shape
+            or inject_weight.shape != (4, 10240)
+            or norm_weight.shape != (10240,)
+        ):
+            return None
+        if any(
+            tensor.device != block_output.device
+            or tensor.dtype != torch.bfloat16
+            or not tensor.is_contiguous()
+            or tensor.data_ptr() % 16 != 0
+            for tensor in (block_output, residual, normed, inject_weight, norm_weight)
+        ):
+            return None
+
+        from sglang.kernels.ops.elementwise.hc_combine_verify import hc_combine_verify
+
+        return hc_combine_verify(
+            block_output,
+            residual,
+            normed,
+            inject_weight,
+            norm_weight,
+            next_norm.variance_epsilon,
+            mode=mode,
+        )
+
     def combine_and_normalize(
         self,
         block_output: torch.Tensor,
