@@ -105,7 +105,10 @@ from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import DEEPSEEK_V41_CONFIG_CLASSES
 from sglang.srt.configs.internvl import InternVLChatConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
-from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
+from sglang.srt.utils.hf_transformers_patches import (
+    hf_dynamic_module_lock,
+    normalize_rope_scaling_compat,
+)
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 if get_bool_env_var("SGLANG_USE_MODELSCOPE"):
@@ -733,21 +736,22 @@ def get_generation_config(
             if has_native_gguf_support(model):
                 return build_gguf_generation_config(model)
 
-    try:
-        return GenerationConfig.from_pretrained(
-            model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
-        )
-    except (FileNotFoundError, OSError) as e:
-        # A missing generation_config.json is normal for many checkpoints and
-        # is surfaced by HF as a generic OSError (not FileNotFoundError). Treat
-        # it as benign — proceed without a generation config, at DEBUG level so
-        # normal startup logs stay quiet.
-        logger.debug(
-            "No generation config for %s: %s. Proceeding without it.",
-            model,
-            e,
-        )
-        return None
+    with hf_dynamic_module_lock(trust_remote_code):
+        try:
+            return GenerationConfig.from_pretrained(
+                model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
+            )
+        except (FileNotFoundError, OSError) as e:
+            # A missing generation_config.json is normal for many checkpoints and
+            # is surfaced by HF as a generic OSError (not FileNotFoundError). Treat
+            # it as benign — proceed without a generation config, at DEBUG level so
+            # normal startup logs stay quiet.
+            logger.debug(
+                "No generation config for %s: %s. Proceeding without it.",
+                model,
+                e,
+            )
+            return None
 
 
 # ---------------------------------------------------------------------------
