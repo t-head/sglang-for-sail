@@ -67,6 +67,8 @@ pub struct PDRouter {
     pub enable_igw: bool,
     pub decode_gate: Option<Arc<DecodeGate>>,
     pub request_timeout: Duration,
+    // Keep policy selection and the corresponding load reservation atomic.
+    selection_lock: tokio::sync::Mutex<()>,
 }
 
 struct PreparedWorkerRequest<'a> {
@@ -203,6 +205,7 @@ impl PDRouter {
                 .decode_dispatch_limit
                 .map(|limit| Arc::new(DecodeGate::new(limit))),
             request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
+            selection_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -414,25 +417,14 @@ impl PDRouter {
                     let context = context.clone();
                     async move {
                         let request_text = context.request_text.as_deref();
-                        let selected = if self.decode_gate.is_some() {
-                            self.select_worker(
-                                request_text,
-                                context.model_id,
-                                context.headers.as_ref(),
-                                false,
-                            )
-                            .await
-                            .map(|prefill| (prefill, None))
-                        } else {
-                            self.select_pd_pair(
+                        let selected = self
+                            .select_pd_pair_reserved(
                                 request_text,
                                 context.model_id,
                                 context.headers.as_ref(),
                             )
-                            .await
-                            .map(|(prefill, decode)| (prefill, Some(decode)))
-                        };
-                        let (prefill, decode) = match selected {
+                            .await;
+                        let (prefill, decode, prefill_guard) = match selected {
                             Ok(pair) => pair,
                             Err(e) => {
                                 return Self::handle_server_selection_error(e);
@@ -473,6 +465,7 @@ impl PDRouter {
                                 Arc::clone(&prefill),
                                 decode,
                                 start_time,
+                                prefill_guard,
                             )
                             .await;
 
@@ -685,11 +678,8 @@ impl PDRouter {
         prefill: Arc<dyn Worker>,
         decode: Option<Arc<dyn Worker>>,
         _start_time: Instant,
+        prefill_guard: WorkerLoadGuard,
     ) -> (Response, Option<Arc<dyn Worker>>) {
-        // Count the request from dispatch so load-based policies see it before
-        // upstream headers arrive; streaming responses attach their own guards.
-        let _prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
-
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
         let headers = Some(&headers_with_trace);
@@ -844,6 +834,17 @@ impl PDRouter {
             return (response, None);
         }
 
+        // Consume P's complete response before releasing its load, independently
+        // of Decode headers or the lifetime of its response stream.
+        let prefill_body = match self
+            .process_prefill_response(prefill_result, prefill.url(), context.return_logprob)
+            .await
+        {
+            Ok((_, body)) => body,
+            Err(response) => return (response, None),
+        };
+        drop(prefill_guard);
+
         // Prefill ok: take decode's result, awaiting it if still pending.
         let leg = match decode_early {
             Some(leg) => leg,
@@ -861,7 +862,7 @@ impl PDRouter {
                 &context,
                 Arc::clone(&prefill),
                 Arc::clone(&decode),
-                prefill_result,
+                prefill_body,
                 decode_result,
             )
             .await;
@@ -873,7 +874,7 @@ impl PDRouter {
         context: &PDRequestContext<'_>,
         prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
-        prefill_result: Result<reqwest::Response, reqwest::Error>,
+        prefill_body: Option<bytes::Bytes>,
         decode_result: Result<reqwest::Response, reqwest::Error>,
     ) -> Response {
         // Process decode response
@@ -891,9 +892,8 @@ impl PDRouter {
                     );
 
                     // Per-worker breaker attribution before the synthetic 5xx
-                    // response takes over. Prefill ran concurrently in the
-                    // `tokio::join!`: tick it based on its actual response
-                    // status, not on the decode-driven failure. For
+                    // response takes over. Prefill has already completed
+                    // successfully, independently of the decode failure. For
                     // non-streaming the response carries no tracked stream
                     // so record decode's outcome here too — but treat 4xx
                     // as a client fault rather than a worker fault, matching
@@ -905,14 +905,7 @@ impl PDRouter {
                     // decode on drop, so skip to avoid double-counting.
                     // Mark the response so the outer dispatcher skips its
                     // status-derived `record_outcome`.
-                    let prefill_ok = match &prefill_result {
-                        Ok(r) => {
-                            let s = r.status();
-                            s.is_success() || s.is_client_error()
-                        }
-                        Err(_) => false,
-                    };
-                    prefill.record_outcome(prefill_ok);
+                    prefill.record_outcome(true);
                     if !context.is_stream {
                         let decode_ok = status.is_success() || status.is_client_error();
                         decode.record_outcome(decode_ok);
@@ -924,30 +917,6 @@ impl PDRouter {
                     response.extensions_mut().insert(BreakerOutcomesRecorded);
                     return response;
                 }
-
-                // Process prefill response
-                let prefill_body = if context.return_logprob {
-                    match self
-                        .process_prefill_response(
-                            prefill_result,
-                            prefill.url(),
-                            context.return_logprob,
-                        )
-                        .await
-                    {
-                        Ok((_, body)) => body,
-                        Err(error_response) => return error_response,
-                    }
-                } else {
-                    // Even if we don't need logprobs, we should check prefill status
-                    match self
-                        .process_prefill_response(prefill_result, prefill.url(), false)
-                        .await
-                    {
-                        Ok((_, body)) => body,
-                        Err(error_response) => return error_response,
-                    }
-                };
 
                 if context.is_stream {
                     // Streaming response
@@ -1016,22 +985,13 @@ impl PDRouter {
                 // stream will ever wrap a response (streaming path) and
                 // we shortcut past the outer non-streaming
                 // `record_outcome` too — so record decode failure
-                // directly. Prefill ran concurrently in the
-                // `tokio::join!`: record its real per-worker outcome
-                // (success on a 2xx/4xx send, failure on transport
-                // error) so the decode-driven 502 doesn't penalise a
-                // healthy prefill. Mark the response so the outer
+                // directly. Prefill already completed successfully, so the
+                // decode-driven 502 must not penalise a healthy prefill.
+                // Mark the response so the outer
                 // dispatcher skips its status-derived `record_outcome`
                 // and we don't double-count.
                 decode.record_outcome(false);
-                let prefill_ok = match &prefill_result {
-                    Ok(res) => {
-                        let s = res.status();
-                        s.is_success() || s.is_client_error()
-                    }
-                    Err(_) => false,
-                };
-                prefill.record_outcome(prefill_ok);
+                prefill.record_outcome(true);
 
                 let mut response = error::bad_gateway(
                     "decode_server_error",
@@ -1069,6 +1029,29 @@ impl PDRouter {
         } else {
             Some(text)
         }
+    }
+
+    async fn select_pd_pair_reserved(
+        &self,
+        request_text: Option<&str>,
+        model_id: Option<&str>,
+        headers: Option<&HeaderMap>,
+    ) -> Result<(Arc<dyn Worker>, Option<Arc<dyn Worker>>, WorkerLoadGuard), String> {
+        let _selection = self.selection_lock.lock().await;
+        let (prefill, decode) = if self.decode_gate.is_some() {
+            (
+                self.select_worker(request_text, model_id, headers, false)
+                    .await?,
+                None,
+            )
+        } else {
+            let (prefill, decode) = self.select_pd_pair(request_text, model_id, headers).await?;
+            (prefill, Some(decode))
+        };
+        // Reserve before releasing the selection lock, serializing the request,
+        // or awaiting upstream I/O. RAII also covers errors and cancellation.
+        let guard = WorkerLoadGuard::new(Arc::clone(&prefill), headers);
+        Ok((prefill, decode, guard))
     }
 
     async fn select_pd_pair(
@@ -1214,7 +1197,7 @@ impl PDRouter {
         prefill_logprobs: Option<Value>,
         return_logprob: bool,
         headers: Option<HeaderMap>,
-        prefill: Arc<dyn Worker>,
+        _prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
     ) -> Response {
         use crate::core::AttachedBody;
@@ -1304,10 +1287,7 @@ impl PDRouter {
         let stream = UnboundedReceiverStream::new(rx);
         let body = Body::from_stream(stream);
 
-        let guards = vec![
-            WorkerLoadGuard::new(prefill, headers.as_ref()),
-            WorkerLoadGuard::new(decode, headers.as_ref()),
-        ];
+        let guards = vec![WorkerLoadGuard::new(decode, headers.as_ref())];
 
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -1882,6 +1862,7 @@ mod tests {
             enable_igw: false,
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
+            selection_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -2152,16 +2133,16 @@ mod tests {
                 decode_ref.clone(),
             );
 
-            // Guards are now attached to response body, so load should be 1
-            assert_eq!(prefill_ref.load(), 1);
+            // Only Decode stays attached after the Prefill response completed.
+            assert_eq!(prefill_ref.load(), 0);
             assert_eq!(decode_ref.load(), 1);
 
             tx.send(bytes::Bytes::from("test data")).unwrap();
 
             sleep(Duration::from_millis(10)).await;
 
-            // Load still 1 while response body exists
-            assert_eq!(prefill_ref.load(), 1);
+            // A long Decode stream must not retain Prefill load.
+            assert_eq!(prefill_ref.load(), 0);
             assert_eq!(decode_ref.load(), 1);
 
             drop(tx);
