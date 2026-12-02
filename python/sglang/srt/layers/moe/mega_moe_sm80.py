@@ -47,6 +47,7 @@ def run_sm80_mega_routed(
     hidden_size: int,
     activation: str,
     activation_clamp: Optional[float] = None,
+    activation_alpha: Optional[float] = None,
 ) -> torch.Tensor:
     import deep_gemm
 
@@ -67,6 +68,9 @@ def run_sm80_mega_routed(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
+    activation_kwargs = (
+        {} if activation_alpha is None else {"activation_alpha": activation_alpha}
+    )
     deep_gemm.int8_int8_mega_moe(
         y,
         (experts.w13_weight, experts.w13_weight_scale),
@@ -75,6 +79,7 @@ def run_sm80_mega_routed(
         activation=activation,
         activation_clamp=activation_clamp,
         fast_math=True,
+        **activation_kwargs,
     )
     return y
 
