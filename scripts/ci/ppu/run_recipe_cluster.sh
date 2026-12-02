@@ -156,6 +156,7 @@ append_cluster_logs() {
 }
 
 collect_pod_status() {
+    rm -f -- "$raw/pod-status.json" "$raw"/pod-status-worker-*.json 2>/dev/null || true
     [[ -n "${JOB_NAME:-}" ]] || return 0
     local job_log_dir=""
     if [[ -n "${log_dir:-}" && -d "$log_dir/$JOB_NAME" && ! -L "$log_dir/$JOB_NAME" ]]; then
@@ -217,6 +218,7 @@ payload = {
     "mode": os.environ["mode"],
     "input_namespace": os.environ.get("INPUT_NAMESPACE", "ppu-sched"),
     "exec_timeout_minutes": os.environ.get("EXEC_TIMEOUT_MINUTES", ""),
+    "queue_timeout_minutes": os.environ.get("QUEUE_TIMEOUT_MINUTES", ""),
     "skip_wheel_install": os.environ.get("SKIP_WHEEL_INSTALL", "false"),
     "expected_image_repo": os.environ.get("EXPECTED_IMAGE_REPO", ""),
     "expected_image_digest": os.environ.get("EXPECTED_IMAGE_DIGEST", ""),
@@ -257,7 +259,7 @@ if [[ "$subcmd" == "--prepare" ]]; then
     export INPUT_SOURCE_DIR=/workspace/source INPUT_DMESG_POLICY=never
     export SKIP_WHEEL_INSTALL="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
     export EXPECTED_IMAGE_REPO="" EXPECTED_IMAGE_DIGEST="" RECIPE_TREE_SHA256=""
-    export EXEC_TIMEOUT_MINUTES=""
+    export EXEC_TIMEOUT_MINUTES="" QUEUE_TIMEOUT_MINUTES=""
 
     rm -rf -- "${GITHUB_WORKSPACE:-$PWD}/ppu-public"
     rm -f -- "$context_file"
@@ -382,9 +384,15 @@ PY
         *) exit 2 ;;
     esac
 
-    export INPUT_NODE_SELECTOR INPUT_NPROC_PER_NODE INPUT_TIMEOUT_MINUTES INPUT_IMAGE EXEC_TIMEOUT_MINUTES
+    export INPUT_NODE_SELECTOR INPUT_NPROC_PER_NODE INPUT_TIMEOUT_MINUTES INPUT_IMAGE EXEC_TIMEOUT_MINUTES QUEUE_TIMEOUT_MINUTES
     if [[ -n "$EXEC_TIMEOUT_MINUTES" ]]; then
-        export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s $(( EXEC_TIMEOUT_MINUTES * 60 ))s bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
+        exec_s=$(( EXEC_TIMEOUT_MINUTES * 60 ))
+        queue_limit_m=${QUEUE_TIMEOUT_MINUTES:-}
+        if [[ -n "$queue_limit_m" ]]; then
+            export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash -c 'if [[ \"\${PPU_DEADLINE:-}\" =~ ^[0-9]+\$ ]] && (( PPU_DEADLINE - \$(date +%s) < ${exec_s} )); then [[ -n \"\${PPU_CI_WORKER_ARTIFACT_DIR:-}\" ]] && printf \"cluster_submit\\n\" > \"\${PPU_CI_WORKER_ARTIFACT_DIR}/worker-phase.txt\" 2>/dev/null || true; echo \"::error::Fast sanity queue time exceeded ${queue_limit_m}m budget; aborting before truncated execution\" >&2; exit 124; fi; exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh'"
+        else
+            export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
+        fi
     else
         export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
     fi
@@ -545,6 +553,7 @@ fields = {
     "CTX_RUNTIME_DIGEST": str(doc.get("runtime_digest", "")),
     "CTX_RECIPE_IMAGE_REPO": str(doc.get("recipe_image_repo", "")),
     "CTX_ALLOWED_REPOS": str(doc.get("allowed_image_repos", "")),
+    "QUEUE_TIMEOUT_MINUTES": str(doc.get("queue_timeout_minutes", "")),
     "CTX_RUN_ID": str(doc.get("run_id", "0")),
     "CTX_RUN_ATTEMPT": str(doc.get("run_attempt", "1")),
 }
@@ -612,6 +621,15 @@ collect_pod_status
 
 if (( rc == 0 )); then
     [[ "$queue_s" =~ ^[0-9]+$ ]] || rc=1
+    if (( rc == 0 )) && [[ "${QUEUE_TIMEOUT_MINUTES:-}" =~ ^[1-9][0-9]*$ ]] &&
+        (( queue_s > QUEUE_TIMEOUT_MINUTES * 60 )); then
+        echo "[finalize] [error] queue duration ${queue_s}s exceeded ${QUEUE_TIMEOUT_MINUTES}m budget"
+        rc=1
+        if [[ "$INPUT_WORKFLOW_STATUS" != cancelled ]]; then
+            printf 'cluster_submit\n' > "$raw/worker-phase.txt" 2>/dev/null || true
+            phase cluster_submit
+        fi
+    fi
     if (( rc == 0 )) && [[ "$mode" != legacy ]]; then
         phase image_resolution
         if [[ ! -s "$raw/pod-status.json" ]] ||
@@ -627,8 +645,8 @@ else
     fi
 fi
 
-# Clean up live Pod (triggering SIGTERM partial-log & phase flush into $raw) and staging
-# artifacts BEFORE retain(), without clobbering recipe-phase.txt on cleanup success.
+# Clean up live Pod (triggering SIGTERM partial-log & phase flush into $raw), staging
+# artifacts, and runner-local state BEFORE retain() and SHA256SUMS, without clobbering recipe-phase.txt on cleanup success.
 cluster_clean_ok=true
 if [[ -n "${JOB_NAME:-}" ]]; then
     if ! cleanup_cluster_and_staging; then
@@ -647,6 +665,13 @@ else
         cluster_clean_ok=false
     fi
     if [[ "$cluster_clean_ok" != true ]]; then
+        rc=1
+        phase cleanup
+    fi
+fi
+if [[ "$cluster_clean_ok" == true ]]; then
+    if ! finalize_local_cleanup; then
+        cluster_clean_ok=false
         rc=1
         phase cleanup
     fi
@@ -676,16 +701,6 @@ if [[ "$mode" == legacy ]]; then
         echo "::error::Single-device evidence could not be published" >&3
         rc=1
     fi
-    if [[ "$cluster_clean_ok" == true ]]; then
-        if ! finalize_local_cleanup; then
-            cluster_clean_ok=false
-            rc=1
-            phase cleanup
-            if [[ -n "$candidate" ]]; then
-                patch_candidate_cleanup_failure "$candidate" || true
-            fi
-        fi
-    fi
     printf '{"cleanup_verified": %s, "schema": "ppu-cleanup/v1", "source": "finalize"}\n' "$cluster_clean_ok" >&3
     if [[ -z "$candidate" || ! -f "$candidate" ]] ||
         ! python3 -B "$SCRIPT_DIR/recipe_publish.py" "$candidate" \
@@ -703,14 +718,6 @@ if [[ "$mode" == legacy ]]; then
 fi
 
 python3 -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
-if [[ "$cluster_clean_ok" == true ]]; then
-    if ! finalize_local_cleanup; then
-        cluster_clean_ok=false
-        rc=1
-        phase cleanup
-        patch_candidate_cleanup_failure "$raw/public-candidate.json" || true
-    fi
-fi
 printf '{"cleanup_verified": %s, "schema": "ppu-cleanup/v1", "source": "finalize"}\n' "$cluster_clean_ok" >&3
 if [[ ! -f "$raw/public-candidate.json" ]] ||
     ! python3 -B "$SCRIPT_DIR/recipe_publish.py" "$raw/public-candidate.json" \
