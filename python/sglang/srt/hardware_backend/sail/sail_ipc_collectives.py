@@ -99,76 +99,96 @@ class SailIpcWorkspace:
         self.slot_stride_bytes = self.world_size * max_shard_bytes
         self.workspace_bytes = FLAG_AND_EPOCH_PREFIX_BYTES + 2 * self.slot_stride_bytes
 
-        with torch.cuda.device(self.device):
-            local_err: Optional[str] = None
-            handle = None
-            try:
-                if preload_fn is not None:
-                    preload_fn()
-                self.pointer = self.lib.cudaMalloc(self.workspace_bytes)
-                self.lib.cudaMemset(self.pointer, 0, self.workspace_bytes)
-                handle = self.lib.cudaIpcGetMemHandle(self.pointer)
-            except Exception as exc:
-                local_err = str(exc)
+        opened_peer_ptrs: List[int] = []
+        try:
+            with torch.cuda.device(self.device):
+                local_err: Optional[str] = None
+                handle = None
+                try:
+                    if preload_fn is not None:
+                        preload_fn()
+                    self.pointer = self.lib.cudaMalloc(self.workspace_bytes)
+                    self.lib.cudaMemset(self.pointer, 0, self.workspace_bytes)
+                    handle = self.lib.cudaIpcGetMemHandle(self.pointer)
+                except Exception as exc:
+                    local_err = str(exc)
 
-            peer_info = [None] * self.world_size
-            dist.all_gather_object(
-                peer_info,
-                (local_err, socket.gethostname(), handle),
-                group=cpu_group,
-            )
+                peer_info = [None] * self.world_size
+                dist.all_gather_object(
+                    peer_info,
+                    (local_err, socket.gethostname(), handle),
+                    group=cpu_group,
+                )
 
-            # Reject preload/allocation failures or multi-node groups symmetrically on every rank.
-            alloc_errors = [err for err, _, _ in peer_info if err is not None]
-            hosts = {host for _, host, _ in peer_info}
-            if alloc_errors or len(hosts) != 1:
-                if self.pointer is not None:
-                    self.lib.cudaFree(self.pointer)
-                    self.pointer = None
-                if alloc_errors:
+                # Reject preload/allocation failures or multi-node groups symmetrically on every rank.
+                alloc_errors = [err for err, _, _ in peer_info if err is not None]
+                hosts = {host for _, host, _ in peer_info}
+                if alloc_errors or len(hosts) != 1:
+                    if alloc_errors:
+                        raise RuntimeError(
+                            f"SailIpcWorkspace initialization failed on peer: {alloc_errors[0]}"
+                        )
                     raise RuntimeError(
-                        f"SailIpcWorkspace initialization failed on peer: {alloc_errors[0]}"
+                        "SailIpcWorkspace requires all ranks to reside on the same node"
                     )
-                raise RuntimeError(
-                    "SailIpcWorkspace requires all ranks to reside on the same node"
-                )
 
-            # Open peer IPC handles and build the device peer-pointer table inside
-            # the same guarded block so any failure rolls back symmetrically across ranks.
-            opened_peer_ptrs: List[int] = []
-            open_err: Optional[str] = None
-            raw_ptrs: List[int] = []
-            peers_tensor: Optional[torch.Tensor] = None
-            try:
-                for i, (_, _, h) in enumerate(peer_info):
-                    if i == self.rank:
-                        raw_ptrs.append(self.pointer.value)
-                    else:
-                        ptr_val = self.lib.cudaIpcOpenMemHandle(h).value
-                        opened_peer_ptrs.append(ptr_val)
-                        raw_ptrs.append(ptr_val)
-                peers_tensor = torch.tensor(
-                    raw_ptrs, dtype=torch.int64, device=self.device
-                )
-            except Exception as exc:
-                open_err = str(exc)
+                # Open peer IPC handles and build the device peer-pointer table inside
+                # the same guarded block so any failure rolls back symmetrically across ranks.
+                open_err: Optional[str] = None
+                raw_ptrs: List[int] = []
+                peers_tensor: Optional[torch.Tensor] = None
+                try:
+                    for i, (_, _, h) in enumerate(peer_info):
+                        if i == self.rank:
+                            raw_ptrs.append(self.pointer.value)
+                        else:
+                            ptr_val = self.lib.cudaIpcOpenMemHandle(h).value
+                            opened_peer_ptrs.append(ptr_val)
+                            raw_ptrs.append(ptr_val)
+                    peers_tensor = torch.tensor(
+                        raw_ptrs, dtype=torch.int64, device=self.device
+                    )
+                except Exception as exc:
+                    open_err = str(exc)
 
-            open_errors = [None] * self.world_size
-            dist.all_gather_object(open_errors, open_err, group=cpu_group)
-            first_open_err = next((e for e in open_errors if e is not None), None)
-            if first_open_err is not None:
-                self._close_peer_ptrs(opened_peer_ptrs)
-                dist.barrier(group=cpu_group)
-                self.lib.cudaFree(self.pointer)
-                self.pointer = None
-                raise RuntimeError(
-                    f"SailIpcWorkspace failed to initialize IPC peers: {first_open_err}"
-                )
+                open_errors = [None] * self.world_size
+                dist.all_gather_object(open_errors, open_err, group=cpu_group)
+                first_open_err = next((e for e in open_errors if e is not None), None)
+                if first_open_err is not None:
+                    try:
+                        self._close_peer_ptrs(opened_peer_ptrs)
+                    finally:
+                        opened_peer_ptrs.clear()
+                        dist.barrier(group=cpu_group)
+                        if self.pointer is not None:
+                            self.lib.cudaFree(self.pointer)
+                            self.pointer = None
+                    raise RuntimeError(
+                        f"SailIpcWorkspace failed to initialize IPC peers: {first_open_err}"
+                    )
 
-            self.raw_ptrs = raw_ptrs
-            self.peers = peers_tensor
-        dist.barrier(group=cpu_group)
-        self.closed = False
+                self.raw_ptrs = raw_ptrs
+                self.peers = peers_tensor
+            dist.barrier(group=cpu_group)
+            self.closed = False
+        except Exception:
+            # Safety net for unexpected transport/collective exceptions (e.g. Gloo timeout)
+            # where the symmetric rollback above did not run.
+            if opened_peer_ptrs or self.pointer is not None:
+                with torch.cuda.device(self.device):
+                    if opened_peer_ptrs:
+                        try:
+                            self._close_peer_ptrs(opened_peer_ptrs)
+                        except Exception:
+                            pass
+                        opened_peer_ptrs.clear()
+                    if self.pointer is not None:
+                        try:
+                            self.lib.cudaFree(self.pointer)
+                        except Exception:
+                            pass
+                        self.pointer = None
+            raise
 
     def _close_peer_ptrs(self, ptrs: List[int]) -> None:
         close_fn = self.lib.lib.cudaIpcCloseMemHandle
