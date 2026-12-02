@@ -93,12 +93,20 @@ def _open_safe_relative_regular_file(root_fd: int, relative_path: str):
     try:
         for part in parts[:-1]:
             try:
+                dir_info = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+            except (FileNotFoundError, PermissionError):
+                raise
+            except OSError as exc:
+                raise ValueError("expected a regular recipe output directory") from exc
+            if not stat.S_ISDIR(dir_info.st_mode):
+                raise ValueError("expected a regular recipe output directory")
+            try:
                 next_fd = os.open(
                     part,
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=cur_fd,
                 )
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):
                 raise
             except OSError as exc:
                 # ELOOP / ENOTDIR indicate a symlink or non-directory component.
@@ -117,12 +125,20 @@ def _open_safe_relative_regular_file(root_fd: int, relative_path: str):
             cur_fd = next_fd
 
         try:
+            file_info = os.stat(parts[-1], dir_fd=cur_fd, follow_symlinks=False)
+        except (FileNotFoundError, PermissionError):
+            raise
+        except OSError as exc:
+            raise ValueError("expected a regular recipe output") from exc
+        if not stat.S_ISREG(file_info.st_mode):
+            raise ValueError("expected a regular recipe output")
+        try:
             fd = os.open(
                 parts[-1],
                 os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
                 dir_fd=cur_fd,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             raise
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
@@ -296,9 +312,13 @@ def retain(environ) -> None:
                         continue
         review_root = _safe_subdir(source_dir, ("results", "evalscope"))
         if review_root is not None:
+            try:
+                review_paths = sorted(review_root.rglob("*"))
+            except OSError:
+                review_paths = []
             entries.extend(
                 path.relative_to(source_dir).as_posix()
-                for path in sorted(review_root.rglob("*"))
+                for path in review_paths
                 if path.suffix in (".json", ".jsonl", ".log")
                 and _is_safe_relative_regular_file(source_dir, path)
             )
@@ -321,7 +341,9 @@ def retain(environ) -> None:
                         continue
                     raise
                 except PermissionError:
-                    if relative_path in ranks_optional:
+                    if relative_path in ranks_optional or (
+                        partial and relative_path not in required
+                    ):
                         continue
                     raise
                 copied = published / name

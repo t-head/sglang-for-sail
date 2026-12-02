@@ -661,62 +661,73 @@ def server(
         dist_init_addr=dist_init_addr,
     )
     status = {"ok": False}
-    with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
-        phase("server_startup")
-        start = time.monotonic()
-        process = subprocess.Popen(
-            argv,
-            env={**os.environ, **config["server_env"]},
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            while time.monotonic() - start < ready_timeout:
-                if barrier_dir is not None and _peer_failures(
-                    barrier_dir, own_rank=node_rank
-                ):
-                    phase("worker_exit")
-                    raise StartupError("worker_exit")
-                if process.poll() is not None:
-                    phase("server_exit")
-                    raise StartupError("server_exit")
-                try:
-                    with request("/health", timeout=3) as health:
-                        if health.status != 200:
-                            continue
-                    with request("/health_generate", timeout=10) as generated:
-                        if generated.status == 200:
-                            break
-                except (URLError, TimeoutError, http.client.HTTPException, OSError):
-                    time.sleep(1)
-            else:
-                phase("readiness_timeout")
-                raise StartupError("readiness_timeout")
-            timings["cold_start_s"] = round(time.monotonic() - start, 3)
-            yield
-            status["ok"] = True
-        finally:
-            wait_error = None
+    is_main = threading.current_thread() is threading.main_thread()
+
+    def _on_term(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _on_term) if is_main else None
+    try:
+        with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
+            phase("server_startup")
+            start = time.monotonic()
+            process = subprocess.Popen(
+                argv,
+                env={**os.environ, **config["server_env"]},
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             try:
-                if barrier_dir is not None and signal_done_on_exit:
-                    # Publish rank0.done BEFORE stopping rank 0's server, and on the
-                    # normal path wait for live workers to stop cleanly while rank 0
-                    # is still up so workers never see a premature disconnect.
-                    _barrier_write(
-                        barrier_dir,
-                        "rank0.done",
-                        {"status": "ok" if status["ok"] else "error"},
-                    )
-                    if status["ok"] and nnodes > 1:
-                        try:
-                            _wait_workers_exit(barrier_dir, nnodes)
-                        except Exception as exc:
-                            wait_error = exc
+                while time.monotonic() - start < ready_timeout:
+                    if barrier_dir is not None and _peer_failures(
+                        barrier_dir, own_rank=node_rank
+                    ):
+                        phase("worker_exit")
+                        raise StartupError("worker_exit")
+                    if process.poll() is not None:
+                        phase("server_exit")
+                        raise StartupError("server_exit")
+                    try:
+                        with request("/health", timeout=3) as health:
+                            if health.status != 200:
+                                continue
+                        with request("/health_generate", timeout=10) as generated:
+                            if generated.status == 200:
+                                break
+                    except (URLError, TimeoutError, http.client.HTTPException, OSError):
+                        time.sleep(1)
+                else:
+                    phase("readiness_timeout")
+                    raise StartupError("readiness_timeout")
+                timings["cold_start_s"] = round(time.monotonic() - start, 3)
+                yield
+                status["ok"] = True
             finally:
-                _stop_process_group(process)
-            if wait_error is not None:
-                raise wait_error
+                wait_error = None
+                try:
+                    if barrier_dir is not None and signal_done_on_exit:
+                        # Publish rank0.done BEFORE stopping rank 0's server, and on the
+                        # normal path wait for live workers to stop cleanly while rank 0
+                        # is still up so workers never see a premature disconnect.
+                        _barrier_write(
+                            barrier_dir,
+                            "rank0.done",
+                            {"status": "ok" if status["ok"] else "error"},
+                        )
+                        if status["ok"] and nnodes > 1:
+                            try:
+                                _wait_workers_exit(barrier_dir, nnodes)
+                            except Exception as exc:
+                                wait_error = exc
+                finally:
+                    _stop_process_group(process)
+                if wait_error is not None:
+                    raise wait_error
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 def probes(cfg, *, fast):

@@ -89,10 +89,98 @@ write_barrier_fallback() {
 
 # The runtime image may use a different UID than the CPU runner.
 # Return ownership before the runner validates and retains private evidence.
+workload_pid=""
+stop_workload() {
+    local sig=${1:-TERM}
+    local pid=${workload_pid:-}
+    [[ -n "$pid" ]] || return 0
+    local grace=${PPU_CI_POD_STOP_GRACE_SECONDS:-22}
+    [[ "$grace" =~ ^[0-9]+$ ]] || grace=22
+    local deadline=$(( $(date +%s) + grace ))
+    kill -"$sig" -- "-$pid" 2>/dev/null || kill -"$sig" "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( $(date +%s) >= deadline )); then
+            python3 -I -B - "$pid" <<'PY' 2>/dev/null || true
+import os
+import signal
+import subprocess
+import sys
+
+root_pid = int(sys.argv[1])
+own_pid = os.getpid()
+own_pgrp = os.getpgrp()
+try:
+    out = subprocess.check_output(
+        ["ps", "-axo", "pid=,ppid=,pgid="],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+except Exception:
+    raise SystemExit(0)
+children = {}
+pgids = {}
+for line in out.splitlines():
+    parts = line.split()
+    if len(parts) != 3:
+        continue
+    try:
+        p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        continue
+    children.setdefault(pp, []).append(p)
+    pgids[p] = pg
+
+seen = set()
+stack = [root_pid]
+while stack:
+    cur = stack.pop()
+    if cur in seen:
+        continue
+    seen.add(cur)
+    stack.extend(children.get(cur, ()))
+
+for pg in {pgids[p] for p in seen if p in pgids}:
+    if pg > 1 and pg != own_pgrp:
+        try:
+            os.killpg(pg, signal.SIGKILL)
+        except OSError:
+            pass
+for p in seen:
+    if p > 1 and p != own_pid:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+PY
+            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+            break
+        fi
+        sleep 0.2
+    done
+    wait "$pid" 2>/dev/null || true
+    workload_pid=""
+}
+on_signal() {
+    local sig=$1 code=$2
+    trap '' TERM INT
+    set +e
+    stop_workload "$sig"
+    exit "$code"
+}
+run_pod_workload() {
+    local rc=0
+    python3 -I -B -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" </dev/null &
+    workload_pid=$!
+    wait "$workload_pid" || rc=$?
+    workload_pid=""
+    return "$rc"
+}
 finish() {
     code=$?
     trap - EXIT
+    trap '' TERM INT
     set +e
+    stop_workload TERM
     write_barrier_fallback "$code"
     if [[ "$(stat -c %u -- "$root_artifact_dir")" != "$(id -u)" ]]; then
         if (( nnodes > 1 )); then
@@ -122,8 +210,8 @@ finish() {
     exit "$code"
 }
 trap finish EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal INT 130' INT
 
 cd /workspace/source
 # Cluster Run preserves the CPU runner's checkout ownership in the archive.
@@ -133,7 +221,7 @@ export PPU_CI_WHEEL_DIR="$PWD/wheels" PPU_CI_RECIPE_SOURCE_DIR="$PWD"
 [[ $(git rev-parse HEAD) == "${PPU_CI_SOURCE_SHA:?}" ]]
 if [[ "$TIER" == legacy ]]; then
     export SGLANG_TEST_METRICS_FILE="$PPU_CI_ARTIFACT_DIR/suite-metrics.jsonl"
-    bash scripts/ci/ppu/build_and_test.sh legacy
+    run_pod_workload bash scripts/ci/ppu/build_and_test.sh legacy
     exit
 fi
 printf '%s\n' wheel_verification > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"
@@ -437,4 +525,4 @@ if (( nnodes > 1 )); then
 else
     export PPU_CI_RECIPE_JIT_DIR="/recipe-jit/sglang-ci/$PPU_CI_RECIPE_IMAGE_KEY/$cache_key/$MODEL_KEY"
 fi
-bash scripts/ci/ppu/recipe_container.sh "test/ppu/policy/models/$MODEL_KEY.yaml" "$TIER" --queue-s 0
+run_pod_workload bash scripts/ci/ppu/recipe_container.sh "test/ppu/policy/models/$MODEL_KEY.yaml" "$TIER" --queue-s 0
