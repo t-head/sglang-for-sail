@@ -47,6 +47,7 @@ from sglang.srt.distributed.parallel_state import get_moe_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.eplb.expert_location_updater import get_global_expert_location_updater
 from sglang.srt.layers.attention.step5.indexer import Step5Indexer
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
@@ -75,7 +76,13 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmDeferredFinalizeOutput,
     finalize_flashinfer_trtllm_deferred_output,
 )
-from sglang.srt.layers.moe.topk import TopK, TopKOutput, TopKOutputFormat
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutput,
+    TopKOutputFormat,
+    build_precomputed_topk_output,
+    precomputed_topk_postprocess_is_noop,
+)
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_moe_a2a_backend,
@@ -187,9 +194,16 @@ class Step5Router(nn.Module):
         prefix: str = "",
         allow_routed_experts_capture: bool = True,
         kernel_routing: bool = False,
+        fused_gate: bool = False,
     ) -> None:
         super().__init__()
         self.kernel_routing = kernel_routing
+        self.fused_gate = (
+            fused_gate
+            and envs.SGLANG_SAIL_STEP5_FUSED_ROUTER.get()
+            and is_sail()
+            and torch.cuda.get_device_capability() == (8, 9)
+        )
         self.gate = ReplicatedLinear(
             input_size=hidden_size,
             output_size=num_experts,
@@ -257,6 +271,41 @@ class Step5Router(nn.Module):
         num_token_non_padded: torch.Tensor | None = None,
         expert_location_dispatch_info: ExpertLocationDispatchInfo | None = None,
     ) -> TopKOutput:
+        if (
+            self.fused_gate
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and 0 < hidden_states.shape[0] <= 128
+            and hidden_states.shape[1] == 4096
+            and self.gate.weight.is_contiguous()
+            and self.gate.weight.dtype == torch.bfloat16
+            and not get_exec().deterministic.enable_deterministic_inference
+            and precomputed_topk_postprocess_is_noop(
+                self.topk.topk_config,
+                expert_location_dispatch_info=expert_location_dispatch_info,
+            )
+        ):
+            from sglang.kernels.ops.moe.step5_router_topk_triton import (
+                step5_fused_router,
+            )
+
+            # TopK also registers the current layer and waits for any expert
+            # placement update before returning IDs to the MoE runner.
+            updater = get_global_expert_location_updater()
+            if updater is not None:
+                updater.set_current_layer_id(
+                    self.topk.layer_id, is_nextn=self.topk.is_nextn
+                )
+                updater.wait_gpu_stage()
+            # The kernel masks the padded suffix itself before the capture and
+            # expert distribution hooks consume the selected IDs.
+            weights, ids = step5_fused_router(
+                hidden_states, self.gate.weight, self.router_bias, num_token_non_padded
+            )
+            return build_precomputed_topk_output(
+                weights, ids, self.topk.topk_config, self.topk.layer_id
+            )
         logits = self.compute_logits(hidden_states)
         return self.topk(
             hidden_states,
@@ -517,6 +566,7 @@ class Step5MoE(nn.Module):
             routed_scaling_factor=routed_scaling_factor,
             prefix=self.prefix,
             kernel_routing=self.kernel_routing,
+            fused_gate=self.use_mega_moe,
         )
         self.share_expert = Step5MLP(
             role="shared",
@@ -1071,7 +1121,16 @@ class Step5Attention(nn.Module):
             not self.is_dsa
             # TODO(yhyang201): frozen SGLANG_OPT_STEP5_SWA_FA4_GATE_EPILOGUE; prune dead paths.
             and step5_options.SWA_FA4_GATE_EPILOGUE
-            and backend.supports_swa_head_gate()
+            and (
+                backend.supports_swa_head_gate()
+                or (
+                    getattr(backend, "ppu_swa_decode", False)
+                    and (
+                        forward_batch.forward_mode.is_decode()
+                        or forward_batch.forward_mode.is_target_verify()
+                    )
+                )
+            )
         )
         use_dsa_gate_epilogue = (
             self.is_dsa

@@ -28,6 +28,7 @@ from sglang.kernels.ops.attention.step5.sparse_prefill import (
     use_sm100_sparse_prefill,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -47,10 +48,12 @@ from sglang.srt.layers.attention.step5.region_selection import (
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
-from sglang.srt.utils.common import async_h2d
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.common import async_h2d, is_sail
 
 STEP5_SWA_GRAPH_REQUEST_SLOTS = 8
 
@@ -309,6 +312,13 @@ class Step5AttentionBackend(AttentionBackend):
             raise ValueError("Step5 context must contain the verify window")
         self._verify_width = width
         self.swa_backend = swa_backend
+        self.ppu_swa_decode = (
+            envs.SGLANG_SAIL_STEP5_FUSED_SWA_DECODE.get()
+            and getattr(swa_backend, "fa_impl_ver", None) == 3
+            and not get_exec().deterministic.enable_deterministic_inference
+            and is_sail()
+            and torch.cuda.get_device_capability() == (8, 9)
+        )
         self.token_to_kv_pool = kv_pool
         self.req_to_token_pool = req_to_token_pool
         self.context_len = context_len
@@ -913,6 +923,122 @@ class Step5AttentionBackend(AttentionBackend):
         fn = getattr(self.swa_backend, "full_kv_write_target", None)
         return fn(layer, forward_batch) if fn is not None else None
 
+    def _try_ppu_swa_decode(self, q, k, v, layer, forward_batch, save_kv_cache, gate):
+        backend = self.swa_backend
+        metadata = backend.forward_metadata
+        verify = forward_batch.forward_mode.is_target_verify()
+        query_len = self._verify_width if verify else 1
+        if (
+            metadata is None
+            or not (forward_batch.forward_mode.is_decode() or verify)
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or backend.topk > 1
+            or backend.use_mla
+            or backend.fa_skip_kv_cache
+            or backend.kv_cache_is_mxfp8
+            or backend.attn_cp_size != 1
+            or metadata.local_attn_metadata is not None
+            or metadata.swa_spec_metadata is not None
+            or metadata.pa_swa_page_table is not None
+            or metadata.cache_seqlens_int32 is None
+            or metadata.max_seq_len_q != query_len
+            or not 1 <= query_len <= 4
+            or layer.attn_type != AttentionType.DECODER
+            or layer.is_cross_attention
+            or layer.logit_cap
+            or layer.sliding_window_size is None
+            or layer.sliding_window_size < 0
+            or layer.head_dim != 192
+            or layer.v_head_dim != 192
+            or not 1 <= layer.tp_q_head_num // layer.tp_k_head_num <= 16
+            or layer.tp_q_head_num % layer.tp_k_head_num
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or q.dtype != torch.bfloat16
+            or gate.dtype != torch.bfloat16
+            or q.shape[0] != metadata.cache_seqlens_int32.numel() * query_len
+            or gate.shape != (q.shape[0], layer.tp_q_head_num)
+            or not backend._is_identity_kv_scale(layer.k_scale)
+            or not backend._is_identity_kv_scale(layer.v_scale)
+        ):
+            return None
+        page_table = (
+            metadata.swa_page_table
+            if backend.use_sliding_window_kv_pool
+            else metadata.page_table
+        )
+        if (
+            page_table is None
+            or page_table.shape[0] != metadata.cache_seqlens_int32.numel()
+            or page_table.stride(1) != 1
+            or not metadata.cache_seqlens_int32.is_contiguous()
+        ):
+            return None
+        key_cache, value_cache = backend.get_paged_mha_kv_cache(layer)
+        if (
+            key_cache.dtype != torch.bfloat16
+            or value_cache.dtype != torch.bfloat16
+            or key_cache.stride(-1) != 1
+            or value_cache.stride(-1) != 1
+        ):
+            return None
+        if save_kv_cache and k is not None:
+            self.token_to_kv_pool.set_kv_buffer(
+                layer,
+                KVWriteLoc.for_layer(
+                    forward_batch, layer, swa_loc=metadata.swa_out_cache_loc
+                ),
+                k,
+                v,
+                layer.k_scale,
+                layer.v_scale,
+            )
+
+        from sglang.kernels.ops.attention.step5.swa_decode import step5_swa_decode_gated
+
+        query = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        output = forward_batch._attn_output
+        if output is None:
+            output = torch.empty_like(query, memory_format=torch.contiguous_format)
+        else:
+            output = output.view_as(query)
+        step5_swa_decode_gated(
+            query,
+            key_cache,
+            value_cache,
+            page_table,
+            metadata.cache_seqlens_int32,
+            gate,
+            output,
+            scale=layer.scaling,
+            window=layer.sliding_window_size + 1,
+            query_len=query_len,
+        )
+        return output.flatten(1)
+
+    def _forward_swa(self, q, k, v, layer, forward_batch, save_kv_cache, **kwargs):
+        gate = kwargs.get("head_gate")
+        if gate is None or not self.ppu_swa_decode:
+            return self.swa_backend.forward(
+                q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+            )
+        if len(kwargs) == 1:
+            output = self._try_ppu_swa_decode(
+                q, k, v, layer, forward_batch, save_kv_cache, gate
+            )
+            if output is not None:
+                return output
+        kwargs.pop("head_gate")
+        output = self.swa_backend.forward(
+            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        )
+        return fused_sigmoid_mul(
+            output.reshape(-1, layer.tp_q_head_num * layer.head_dim),
+            gate.unsqueeze(-1).expand(-1, -1, layer.head_dim),
+            inplace=True,
+            round_gate=True,
+        )
+
     def forward_decode(
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
     ):
@@ -920,9 +1046,7 @@ class Step5AttentionBackend(AttentionBackend):
             return self._forward_dsa(
                 q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
             )
-        return self.swa_backend.forward(
-            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
-        )
+        return self._forward_swa(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
 
     def forward_extend(
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
@@ -931,8 +1055,8 @@ class Step5AttentionBackend(AttentionBackend):
             return self._forward_dsa(
                 q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
             )
-        output = self.swa_backend.forward(
-            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        output = self._forward_swa(
+            q, k, v, layer, forward_batch, save_kv_cache, **kwargs
         )
         if (
             forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)

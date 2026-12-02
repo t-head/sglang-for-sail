@@ -355,3 +355,13 @@ _STEP5_ROUTER_TOPK = register_fused_op(
     Step5RouterTopKOp(), __name__, "_STEP5_ROUTER_TOPK"
 )
 __all__.append("Step5RouterTopKOp")
+register_kernel(
+    KernelSpec(
+        op="moe.step5_fused_router",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.step5_router_topk_triton:step5_fused_router",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)

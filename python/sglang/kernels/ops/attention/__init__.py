@@ -131,6 +131,17 @@ def qwen38_qsa_sm121_varlen(
 
 __all__ = ["can_use_kda_qwen38_qsa_sm121", "qwen38_qsa_sm121_varlen"]
 
+register_kernel(
+    KernelSpec(
+        op="attention.step5_swa_decode_gated",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5.swa_decode:step5_swa_decode_gated",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
+
 
 # Vendored linear-attention (flash-linear-attention port) kernels relocated
 # in Phase 2.5 (RFC #29630); representative entry points for inventory.

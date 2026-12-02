@@ -720,6 +720,9 @@ class Envs:
     # kernels never run on PPU parts). Set false to force Triton for A/B
     # comparisons; shapes the JIT kernels do not cover fall back on their own.
     SGLANG_SAIL_STEP5_ATTN_CUDA = EnvBool(True)
+    # Opt-in M890 Step5 decode kernels for independent A/B testing.
+    SGLANG_SAIL_STEP5_FUSED_SWA_DECODE = EnvBool(False)
+    SGLANG_SAIL_STEP5_FUSED_ROUTER = EnvBool(False)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBoolWithAlias(
