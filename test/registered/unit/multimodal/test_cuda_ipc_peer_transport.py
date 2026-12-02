@@ -7,6 +7,7 @@ allocation exercises the cross-device stream memop path.
 
 import gc
 import multiprocessing as mp
+import time
 import unittest
 
 import torch
@@ -41,9 +42,15 @@ def _produce_pooled_tensor(proxy_queue, consumer_done):
         proxy_queue.put(proxy)
         if not consumer_done.wait(timeout=60):
             raise TimeoutError("consumer did not release the CUDA IPC tensor")
+        # The event only proves the consumer let go; the ack must also recycle.
+        deadline = time.monotonic() + 60
+        while pool.active_lease_count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if pool.active_lease_count:
+            raise TimeoutError("peer acknowledgement did not recycle the pool lease")
     except Exception as exc:  # pragma: no cover - returned to the parent
         proxy_queue.put(repr(exc))
-        return
+        raise
     finally:
         del proxy, source
         if pool is not None:
@@ -58,7 +65,7 @@ class TestCudaIpcPeerTransport(CustomTestCase):
     def setUpClass(cls):
         if torch.cuda.device_count() < 2:
             raise unittest.SkipTest("two devices are required")
-        if not torch.cuda.can_device_access_peer(0, 1):
+        if not torch.cuda.can_device_access_peer(1, 0):
             raise unittest.SkipTest("device 1 cannot access device 0 memory")
 
     def test_peer_consumer_reconstructs_pooled_tensor(self):
@@ -76,6 +83,8 @@ class TestCudaIpcPeerTransport(CustomTestCase):
             if not isinstance(payload, CudaIpcTensorTransportProxy):
                 self.fail(f"CUDA IPC producer failed: {payload}")
             proxy = payload
+            # Drop the alias so the finally block really releases the mapping.
+            del payload
 
             torch.cuda.set_device(1)
             reconstructed = proxy.reconstruct_on_target_device(1)
