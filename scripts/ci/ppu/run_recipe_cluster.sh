@@ -552,8 +552,11 @@ PY
         fast_sanity|model_sanity|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
             if [[ "$mode" == unit_test ]]; then
-                [[ "$MODEL_KEY" =~ ^ppu-unit-[01]$ && "$PPU_CI_BOARD" == ZW-M890P &&
-                   "${RECIPE_PPU_COUNT:?}" == 1 && "$RECIPE_NNODES" == 1 &&
+                case "$PPU_CI_BOARD:$MODEL_KEY" in
+                    ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
+                    *) exit 2 ;;
+                esac
+                [[ "${RECIPE_PPU_COUNT:?}" == 1 && "$RECIPE_NNODES" == 1 &&
                    -d unit-test-deps && ! -L unit-test-deps ]]
             else
                 [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
@@ -724,7 +727,14 @@ else:
         keys += ["PPU_CI_RECIPE_TREE_SHA256"]
     if os.environ["TIER"] == "model_sanity":
         keys += ["PPU_CI_GSM8K_PATH"]
-values = {key: os.environ[key] for key in keys}
+    if os.environ["TIER"] == "unit_test":
+        keys += [
+            "PPU_CI_TARGET_MODEL_PATH", "PPU_CI_EAGLE3_MODEL_PATH",
+            "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
+        ]
+        if os.environ.get("PPU_CI_MLA_MODEL_PATH"):
+            keys.append("PPU_CI_MLA_MODEL_PATH")
+values = {key: os.environ.get(key, "") for key in keys}
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -741,7 +751,7 @@ if os.environ["TIER"] != "legacy":
         values["PPU_CI_HF_MODEL_REVISION_REPO"] = pinned_repo
 for key, value in values.items():
     if not value or "," in value or any(ord(char) < 32 for char in value):
-        raise ValueError("invalid worker input")
+        raise ValueError(f"missing or invalid worker input: {key}")
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
         "PPU_CI_SOURCE_SHA",

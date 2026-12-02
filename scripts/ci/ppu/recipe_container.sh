@@ -126,8 +126,20 @@ if torch_ver:
 Path(sys.argv[1]).write_text(json.dumps(versions, sort_keys=True) + "\n", encoding="utf-8")
 PY
 if [[ "${2:-}" == unit_test ]]; then
+    case "${PPU_CI_BOARD:?}:$MODEL_KEY" in
+        ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
+        *) exit 2 ;;
+    esac
+    phase model_cache_check
+    HOME=$(mktemp -d)
+    cleanup_dirs+=("$HOME")
+    export HOME XDG_CACHE_HOME="$HOME/.cache"
+    export HF_HOME="$HOME/hf-cache" HF_HUB_CACHE="$HOME/hf-cache/hub"
+    export HUGGINGFACE_HUB_CACHE="$HF_HUB_CACHE"
+    export SGLANG_TEST_FA3_MODEL="${PPU_CI_TARGET_MODEL_PATH:?}"
+    export SGLANG_TEST_MLA_MODEL="${PPU_CI_MLA_MODEL_PATH:-}"
+    python3 -I -B scripts/ci/ppu/prepare_runtime.py
     phase unit_test
-    [[ "${MODEL_KEY:?}" =~ ^ppu-unit-[01]$ ]]
     mkdir -p "$artifact_dir/results"
     bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
     exit 0

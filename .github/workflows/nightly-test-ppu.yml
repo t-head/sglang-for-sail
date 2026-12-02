@@ -283,7 +283,11 @@ jobs:
               echo "::error::The target revision must contain the PPU unit-test runner" >&2
               exit 1
             fi
-            all_models='{"include":[{"model":"ppu-unit-0","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-1","ppu_count":1,"board":"ZW-M890P"}]}'
+            all_models='{"include":[{"model":"ppu-unit-0","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-1","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-810e-0","ppu_count":1,"board":"OAM-810E"},{"model":"ppu-unit-810e-1","ppu_count":1,"board":"OAM-810E"}]}'
+            case "$EFFECTIVE_HARDWARE" in
+              zhenwu_m890) all_models=$(jq -c '.include |= map(select(.board == "ZW-M890P"))' <<< "$all_models") ;;
+              zhenwu_810e) all_models=$(jq -c '.include |= map(select(.board == "OAM-810E"))' <<< "$all_models") ;;
+            esac
           else
             all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
@@ -738,19 +742,20 @@ jobs:
   recipe-sanity-810e:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
-    name: ${{ inputs.tier == 'light_perf' && 'Light Performance' || inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }})
+    name: ${{ inputs.tier == 'ppu_unit_test' && 'PPU Unit Tests' || inputs.tier == 'light_perf' && 'Light Performance' || inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }})
     needs: [plan, ppu-build, evalscope-wheels]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-810e == 'true' &&
-      (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || needs.evalscope-wheels.result == 'success') &&
+      (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
+       needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'fast_sanity' && 135 || 360 }}
+    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.tier == 'fast_sanity' && 4 || 2 }}
@@ -786,6 +791,13 @@ jobs:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
           merge-multiple: true
           path: evalscope-wheels
+      - name: Fetch the offline unit test wheelhouse
+        if: inputs.tier == 'ppu_unit_test'
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.plan.outputs.unit-test-deps }}
+          merge-multiple: true
+          path: unit-test-deps
       - name: Fetch pinned Cluster Run backend
         uses: actions/checkout@v4
         with:
