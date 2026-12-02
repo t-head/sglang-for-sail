@@ -2,11 +2,12 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/utils.cuh>
 
+#include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cstdint>
 
 namespace sglang::sail_ipc {
 
@@ -36,50 +37,69 @@ template <int DType>
 struct ReduceTraits;
 
 template <>
-struct ReduceTraits<0> {  // BF16
+struct ReduceTraits<0> {  // BF16 (FP32 accumulation)
   using VecT = __nv_bfloat162;
+  using AccT = float2;
   static constexpr int kCode = kDLBfloat;
   static constexpr int kBits = 16;
-  static __device__ __forceinline__ VecT add(VecT a, VecT b) { return __hadd2(a, b); }
+  static __device__ __forceinline__ AccT to_acc(VecT v) {
+    return __bfloat1622float2(v);
+  }
+  static __device__ __forceinline__ AccT add(AccT a, AccT b) {
+    return make_float2(a.x + b.x, a.y + b.y);
+  }
+  static __device__ __forceinline__ VecT from_acc(AccT a) {
+    return __float22bfloat162_rn(a);
+  }
 };
 
 template <>
-struct ReduceTraits<1> {  // FP16
+struct ReduceTraits<1> {  // FP16 (FP32 accumulation)
   using VecT = __half2;
+  using AccT = float2;
   static constexpr int kCode = kDLFloat;
   static constexpr int kBits = 16;
-  static __device__ __forceinline__ VecT add(VecT a, VecT b) { return __hadd2(a, b); }
+  static __device__ __forceinline__ AccT to_acc(VecT v) {
+    return __half22float2(v);
+  }
+  static __device__ __forceinline__ AccT add(AccT a, AccT b) {
+    return make_float2(a.x + b.x, a.y + b.y);
+  }
+  static __device__ __forceinline__ VecT from_acc(AccT a) {
+    return __float22half2_rn(a);
+  }
 };
 
 template <>
 struct ReduceTraits<2> {  // FP32
   using VecT = float;
+  using AccT = float;
   static constexpr int kCode = kDLFloat;
   static constexpr int kBits = 32;
-  static __device__ __forceinline__ VecT add(VecT a, VecT b) { return a + b; }
+  static __device__ __forceinline__ AccT to_acc(VecT v) {
+    return v;
+  }
+  static __device__ __forceinline__ AccT add(AccT a, AccT b) {
+    return a + b;
+  }
+  static __device__ __forceinline__ VecT from_acc(AccT a) {
+    return a;
+  }
 };
 
 template <int World, int Tiles, int Stride>
-__device__ __forceinline__ void sync_tile_peers(
-    char* own,
-    const uint64_t* __restrict__ peers,
-    int rank,
-    int tile,
-    unsigned epoch) {
+__device__ __forceinline__ void
+sync_tile_peers(char* own, const uint64_t* __restrict__ peers, int rank, int tile, unsigned epoch) {
   if (threadIdx.x < World) {
     const int peer = threadIdx.x;
-    auto* flag = reinterpret_cast<unsigned*>(
-        reinterpret_cast<char*>(peers[peer]) + tile * (World * Stride) + rank * Stride);
+    auto* flag =
+        reinterpret_cast<unsigned*>(reinterpret_cast<char*>(peers[peer]) + tile * (World * Stride) + rank * Stride);
     asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(flag), "r"(epoch) : "memory");
 
-    auto* local_flag =
-        reinterpret_cast<unsigned*>(own + tile * (World * Stride) + peer * Stride);
+    auto* local_flag = reinterpret_cast<unsigned*>(own + tile * (World * Stride) + peer * Stride);
     unsigned observed;
     do {
-      asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
-                   : "=r"(observed)
-                   : "l"(local_flag)
-                   : "memory");
+      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(observed) : "l"(local_flag) : "memory");
     } while (static_cast<int>(observed - epoch) < 0);
   }
 }
@@ -119,9 +139,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
   if (threadIdx.x < ActiveThreads) {
     const int r = threadIdx.x / Group;
     const int lane = threadIdx.x % Group;
-    uint4* remote =
-        reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
-        size_t(rank) * size_t(shard_u4) + tile_start;
+    uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
+                    size_t(rank) * size_t(shard_u4) + tile_start;
     for (size_t j = lane; j < V; j += Group) {
       remote[j] = input[tile_start + j];
     }
@@ -135,8 +154,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
     const int r = threadIdx.x / Group;
     const int lane = threadIdx.x % Group;
     const uint4* local_in =
-        reinterpret_cast<const uint4*>(own + slot_offset) +
-        size_t(r) * size_t(shard_u4) + tile_start;
+        reinterpret_cast<const uint4*>(own + slot_offset) + size_t(r) * size_t(shard_u4) + tile_start;
     uint4* out_ptr = output + size_t(r) * size_t(shard_u4) + tile_start;
     for (size_t j = lane; j < V; j += Group) {
       out_ptr[j] = local_in[j];
@@ -183,9 +201,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
   if (threadIdx.x < ActiveThreads) {
     const int r = threadIdx.x / Group;
     const int lane = threadIdx.x % Group;
-    uint4* remote =
-        reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
-        size_t(rank) * size_t(shard_u4) + tile_start;
+    uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
+                    size_t(rank) * size_t(shard_u4) + tile_start;
     const uint4* in_ptr = input + size_t(r) * size_t(shard_u4) + tile_start;
     for (size_t j = lane; j < V; j += Group) {
       remote[j] = in_ptr[j];
@@ -202,12 +219,12 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
   const size_t vecs_tile = V * 4;
   auto* out_vecs = reinterpret_cast<VecT*>(output) + vecs_start;
   for (size_t j = threadIdx.x; j < vecs_tile; j += Threads) {
-    VecT sum = base[vecs_start + j];
+    typename Traits::AccT sum = Traits::to_acc(base[vecs_start + j]);
 #pragma unroll
     for (int sender = 1; sender < World; ++sender) {
-      sum = Traits::add(sum, base[size_t(sender) * vecs_shard + vecs_start + j]);
+      sum = Traits::add(sum, Traits::to_acc(base[size_t(sender) * vecs_shard + vecs_start + j]));
     }
-    out_vecs[j] = sum;
+    out_vecs[j] = Traits::from_acc(sum);
   }
 }
 
@@ -253,9 +270,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
   if (threadIdx.x < ActiveThreads) {
     const int r = threadIdx.x / Group;
     const int lane = threadIdx.x % Group;
-    uint4* remote =
-        reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
-        size_t(rank) * size_t(total_u4) + tile_start;
+    uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
+                    size_t(rank) * size_t(total_u4) + tile_start;
     const uint4* in_ptr = input + tile_start;
     for (size_t j = lane; j < V; j += Group) {
       remote[j] = in_ptr[j];
@@ -272,39 +288,66 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
   const size_t vecs_tile = V * 4;
   auto* out_vecs = reinterpret_cast<VecT*>(output) + vecs_start;
   for (size_t j = threadIdx.x; j < vecs_tile; j += Threads) {
-    VecT sum = base[vecs_start + j];
+    typename Traits::AccT sum = Traits::to_acc(base[vecs_start + j]);
 #pragma unroll
     for (int sender = 1; sender < World; ++sender) {
-      sum = Traits::add(sum, base[size_t(sender) * vecs_total + vecs_start + j]);
+      sum = Traits::add(sum, Traits::to_acc(base[size_t(sender) * vecs_total + vecs_start + j]));
     }
-    out_vecs[j] = sum;
+    out_vecs[j] = Traits::from_acc(sum);
   }
+}
+
+template <int World>
+inline void validate_common_args(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView output,
+    tvm::ffi::TensorView peers,
+    int64_t rank,
+    int64_t slot_stride_bytes) {
+  using namespace host;
+  SymbolicDevice dev;
+  dev.set_options<kDLCUDA>();
+  TensorMatcher({World}).with_dtype<int64_t>().with_device(dev).verify(peers);
+  const DLDevice expected_dev = dev.unwrap();
+  RuntimeCheck(
+      input.device().device_type == expected_dev.device_type && input.device().device_id == expected_dev.device_id,
+      "input tensor must reside on the same CUDA device as peers");
+  RuntimeCheck(
+      output.device().device_type == expected_dev.device_type && output.device().device_id == expected_dev.device_id,
+      "output tensor must reside on the same CUDA device as peers");
+  RuntimeCheck(input.is_contiguous() && output.is_contiguous(), "input and output tensors must be contiguous");
+  RuntimeCheck(rank >= 0 && rank < World, "rank out of range [0, World)");
+  RuntimeCheck(
+      slot_stride_bytes > 0 && slot_stride_bytes % 16 == 0, "slot_stride_bytes must be a positive multiple of 16");
+  RuntimeCheck(
+      reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
+      "Sail IPC collectives require 16-byte aligned pointers");
 }
 
 }  // namespace
 
 template <int World, int Tiles, int Threads>
 struct SailIpcAllGather {
-  static void run(
-      tvm::ffi::TensorView input,
+  static void
+  run(tvm::ffi::TensorView input,
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView peers,
       int64_t rank,
       int64_t slot_stride_bytes) {
     using namespace host;
+    validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
     RuntimeCheck(
-        reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
-        "SailIpcAllGather requires 16-byte aligned pointers");
+        input.dtype().bits % 8 == 0 && input.dtype().lanes == 1 && output.dtype().bits % 8 == 0 &&
+            output.dtype().lanes == 1,
+        "SailIpcAllGather requires byte-addressable scalar dtypes");
     const int64_t shard_bytes = input.numel() * (input.dtype().bits / 8);
     const int64_t out_bytes = output.numel() * (output.dtype().bits / 8);
     RuntimeCheck(
         shard_bytes > 0 && shard_bytes % 16 == 0,
         "SailIpcAllGather shard size must be a positive multiple of 16 bytes");
     RuntimeCheck(out_bytes == World * shard_bytes, "Output byte size mismatch for AllGather");
-    RuntimeCheck(
-        World * shard_bytes <= slot_stride_bytes,
-        "SailIpcAllGather payload exceeds workspace slot");
+    RuntimeCheck(World * shard_bytes <= slot_stride_bytes, "SailIpcAllGather payload exceeds workspace slot");
     const int64_t shard_u4 = shard_bytes / 16;
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
@@ -320,31 +363,26 @@ struct SailIpcAllGather {
 
 template <int World, int DType, int Tiles, int Threads, int Stride>
 struct SailIpcReduceScatter {
-  static void run(
-      tvm::ffi::TensorView input,
+  static void
+  run(tvm::ffi::TensorView input,
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView peers,
       int64_t rank,
       int64_t slot_stride_bytes) {
     using namespace host;
     using Traits = ReduceTraits<DType>;
+    validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
     RuntimeCheck(
-        input.dtype().code == Traits::kCode && input.dtype().bits == Traits::kBits &&
-            output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits,
+        input.dtype().code == Traits::kCode && input.dtype().bits == Traits::kBits && input.dtype().lanes == 1 &&
+            output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits && output.dtype().lanes == 1,
         "SailIpcReduceScatter dtype mismatch");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
-        "SailIpcReduceScatter requires 16-byte aligned pointers");
     const int64_t shard_bytes = output.numel() * (output.dtype().bits / 8);
     const int64_t in_bytes = input.numel() * (input.dtype().bits / 8);
     RuntimeCheck(
         shard_bytes > 0 && shard_bytes % 16 == 0,
         "SailIpcReduceScatter shard size must be a positive multiple of 16 bytes");
     RuntimeCheck(in_bytes == World * shard_bytes, "Input/output byte size mismatch for ReduceScatter");
-    RuntimeCheck(
-        World * shard_bytes <= slot_stride_bytes,
-        "SailIpcReduceScatter payload exceeds workspace slot");
+    RuntimeCheck(World * shard_bytes <= slot_stride_bytes, "SailIpcReduceScatter payload exceeds workspace slot");
     const int64_t shard_u4 = shard_bytes / 16;
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
@@ -360,31 +398,26 @@ struct SailIpcReduceScatter {
 
 template <int World, int DType, int Tiles, int Threads, int Stride>
 struct SailIpcAllReduce {
-  static void run(
-      tvm::ffi::TensorView input,
+  static void
+  run(tvm::ffi::TensorView input,
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView peers,
       int64_t rank,
       int64_t slot_stride_bytes) {
     using namespace host;
     using Traits = ReduceTraits<DType>;
+    validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
     RuntimeCheck(
-        input.dtype().code == Traits::kCode && input.dtype().bits == Traits::kBits &&
-            output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits,
+        input.dtype().code == Traits::kCode && input.dtype().bits == Traits::kBits && input.dtype().lanes == 1 &&
+            output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits && output.dtype().lanes == 1,
         "SailIpcAllReduce dtype mismatch");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
-            reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
-        "SailIpcAllReduce requires 16-byte aligned pointers");
     const int64_t total_bytes = input.numel() * (input.dtype().bits / 8);
     const int64_t out_bytes = output.numel() * (output.dtype().bits / 8);
     RuntimeCheck(
         total_bytes > 0 && total_bytes % 16 == 0,
         "SailIpcAllReduce payload size must be a positive multiple of 16 bytes");
     RuntimeCheck(out_bytes == total_bytes, "Output byte size mismatch for AllReduce");
-    RuntimeCheck(
-        World * total_bytes <= slot_stride_bytes,
-        "SailIpcAllReduce payload exceeds workspace slot");
+    RuntimeCheck(World * total_bytes <= slot_stride_bytes, "SailIpcAllReduce payload exceeds workspace slot");
     const int64_t total_u4 = total_bytes / 16;
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(

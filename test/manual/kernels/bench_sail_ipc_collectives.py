@@ -79,7 +79,7 @@ def _worker_bench(rank: int, world_size: int, port: int, iters: int):
                 if rank == 0:
                     save = (t_pccl - t_ipc) * 90 / 1000.0
                     print(
-                        f"AllGather     H={hidden_size} B={world_size*local_rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl/t_ipc:8.2f}x {save:12.3f}ms",
+                        f"AllGather     H={hidden_size} B={world_size * local_rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl / t_ipc:8.2f}x {save:12.3f}ms",
                         flush=True,
                     )
 
@@ -111,7 +111,7 @@ def _worker_bench(rank: int, world_size: int, port: int, iters: int):
                 if rank == 0:
                     save = (t_pccl - t_ipc) * 90 / 1000.0
                     print(
-                        f"ReduceScatter H={hidden_size} B={world_size*local_rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl/t_ipc:8.2f}x {save:12.3f}ms",
+                        f"ReduceScatter H={hidden_size} B={world_size * local_rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl / t_ipc:8.2f}x {save:12.3f}ms",
                         flush=True,
                     )
 
@@ -142,7 +142,7 @@ def _worker_bench(rank: int, world_size: int, port: int, iters: int):
                 if rank == 0:
                     save = (t_pccl - t_ipc) * 90 / 1000.0
                     print(
-                        f"AllReduce     H={hidden_size} B={rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl/t_ipc:8.2f}x {save:12.3f}ms",
+                        f"AllReduce     H={hidden_size} B={rows:<3}   {t_pccl:10.2f} {t_ipc:10.2f} {t_pccl / t_ipc:8.2f}x {save:12.3f}ms",
                         flush=True,
                     )
     finally:
