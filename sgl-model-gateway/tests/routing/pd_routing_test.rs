@@ -309,12 +309,8 @@ mod pd_responses_routing_tests {
     use axum::routing::post;
     use http_body_util::BodyExt;
     use smg::{
-        config::{PolicyConfig, RetryConfig},
-        core::{
-            BasicWorkerBuilder, DPAwareWorkerBuilder, Worker, WorkerRegistry,
-            WorkerType as CoreWorkerType,
-        },
-        policies::PolicyRegistry,
+        config::RetryConfig,
+        core::{BasicWorkerBuilder, DPAwareWorkerBuilder, Worker, WorkerType as CoreWorkerType},
         protocols::responses::ResponsesRequest,
         routers::{pd_router::PDRouter, RouterTrait},
     };
@@ -394,17 +390,21 @@ mod pd_responses_routing_tests {
         ctx.shutdown().await;
     }
 
-    fn make_pd_router() -> PDRouter {
-        PDRouter {
-            worker_registry: Arc::new(WorkerRegistry::new()),
-            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
-            client: reqwest::Client::new(),
-            retry_config: RetryConfig::default(),
-            api_key: None,
-            enable_igw: false,
-            decode_gate: None,
-            request_timeout: Duration::from_secs(600),
-        }
+    async fn make_pd_router() -> PDRouter {
+        let config = RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked();
+        let context = smg::app_context::AppContext::from_config(config, 600)
+            .await
+            .expect("test context");
+        let mut router = PDRouter::new(&Arc::new(context))
+            .await
+            .expect("test PD router");
+        // Preserve the fixture's HTTP client and retry defaults while using the
+        // constructor to initialize the private selection lock.
+        router.client = reqwest::Client::new();
+        router.retry_config = RetryConfig::default();
+        router
     }
 
     fn register_workers(router: &PDRouter, prefill_url: String, decode_url: String) {
@@ -488,7 +488,7 @@ mod pd_responses_routing_tests {
             WorkerReply::Json(StatusCode::OK, DECODE_RESPONSE),
         )
         .await;
-        let router = make_pd_router();
+        let router = make_pd_router().await;
         register_workers(&router, prefill_url, decode_url);
         let request = responses_request(json!({
             "model": "mock-model", "input": "Hello PD responses"
@@ -543,7 +543,7 @@ mod pd_responses_routing_tests {
         .await;
         let (decode_url, decode_task) =
             spawn_capture_worker(decode_bodies.clone(), WorkerReply::Stream(DECODE_STREAM)).await;
-        let router = make_pd_router();
+        let router = make_pd_router().await;
         register_workers(&router, prefill_url, decode_url);
         let request = responses_request(json!({
             "model": "mock-model", "input": "Hello PD streaming", "stream": true
@@ -584,7 +584,7 @@ mod pd_responses_routing_tests {
             WorkerReply::Json(StatusCode::BAD_REQUEST, STORE_ERROR),
         )
         .await;
-        let router = make_pd_router();
+        let router = make_pd_router().await;
         register_workers(&router, prefill_url, decode_url);
         let request = responses_request(json!({
             "model":"mock-model", "input":"hi", "stream":true
@@ -692,7 +692,7 @@ mod pd_responses_routing_tests {
                 body
             });
 
-            let router = make_pd_router();
+            let router = make_pd_router().await;
             let prefill = Arc::new(
                 BasicWorkerBuilder::new(prefill_url)
                     .worker_type(CoreWorkerType::Prefill {
@@ -772,7 +772,7 @@ mod pd_responses_routing_tests {
     /// dual-dispatched.
     #[tokio::test]
     async fn test_pd_responses_detached_background_rejected() {
-        let router = make_pd_router();
+        let router = make_pd_router().await;
 
         let request = responses_request(json!({
             "model": "mock-model",
