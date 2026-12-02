@@ -429,6 +429,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 "ppu-build",
                 "ppu-cluster-config",
                 "ppu-fast-sanity",
+                "ppu-unit-test",
             ],
         )
         self.assertEqual(
@@ -650,6 +651,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                 NEEDS_JSON=json.dumps(needs),
                                 PREFLIGHT_ONLY="false",
                                 SANITY_RESULT="success",
+                                REQUIRE_PPU_UNIT="true",
+                                PPU_UNIT_RESULT="success",
                                 PPU_IN_SCOPE=str(in_scope).lower(),
                             ),
                             capture_output=True,
@@ -662,6 +665,35 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             status in allowed,
                             result.stdout + result.stderr,
                         )
+
+    def test_finish_requires_unit_evidence_for_pr_only(self):
+        job = self.jobs["pr-test-ppu-finish"]
+        for required, unit_status, unit_evidence, expected in (
+            ("true", "success", "", False),
+            ("true", "success", "success", True),
+            ("false", "skipped", "", True),
+        ):
+            with self.subTest(required=required, unit_evidence=unit_evidence):
+                needs = {name: {"result": "success"} for name in job["needs"]}
+                needs["ppu-unit-test"] = {"result": unit_status}
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", job["steps"][0]["run"]],
+                    env=dict(
+                        os.environ,
+                        NEEDS_JSON=json.dumps(needs),
+                        PREFLIGHT_ONLY="false",
+                        SANITY_RESULT="success",
+                        REQUIRE_PPU_UNIT=required,
+                        PPU_UNIT_RESULT=unit_evidence,
+                        PPU_IN_SCOPE="true",
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode == 0, expected, result.stdout + result.stderr
+                )
 
 
 @unittest.skipUnless(

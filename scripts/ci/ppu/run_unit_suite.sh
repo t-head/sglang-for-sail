@@ -13,8 +13,19 @@ esac
 export SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 log=$(mktemp)
 trap 'rm -f -- "$log"' EXIT
+status=0
 python3 -B test/run_suite.py --hw "$backend" --suite "$suite" \
     --auto-partition-id "$shard" --auto-partition-size 2 --continue-on-error \
-    2>&1 | tee "$log"
+    2>&1 | tee "$log" || status=$?
 # The suite runner can succeed when a shard selects no files.
-grep -Eq '^Test Summary: [1-9][0-9]*/[1-9][0-9]* passed$' "$log"
+if (( status == 0 )); then
+    grep -q '^Test Summary: \([1-9][0-9]*\)/\1 passed$' "$log" || status=$?
+fi
+summary=${3:-}
+if [[ "$backend" == cpu ]]; then
+    summary=${summary:-${GITHUB_STEP_SUMMARY:-}}
+fi
+if [[ -n "$summary" ]]; then
+    python3 -I -B scripts/ci/ppu/unit_test_summary.py "$backend" "$log" "$status" "$summary"
+fi
+exit "$status"

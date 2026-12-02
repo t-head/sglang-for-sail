@@ -128,9 +128,8 @@ PY
 if [[ "${2:-}" == unit_test ]]; then
     phase unit_test
     [[ "${MODEL_KEY:?}" =~ ^ppu-unit-[01]$ ]]
-    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}"
     mkdir -p "$artifact_dir/results"
-    printf '{"outcome":"pass"}\n' > "$artifact_dir/results/summary.json"
+    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
     exit 0
 fi
 # The wrapper adds only the checked-in executor directory to the isolated path.

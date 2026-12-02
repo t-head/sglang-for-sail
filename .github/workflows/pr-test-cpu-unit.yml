@@ -1,0 +1,69 @@
+name: PR CPU Unit Tests
+
+on:
+  pull_request_target:
+    branches: [main, sail_ci_cd, 'yuhe/v1.0.0', 'release/**']
+    types: [opened, labeled, synchronize, reopened, ready_for_review]
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: >-
+    cpu-unit-${{
+      github.event_name == 'pull_request_target' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["run-ci","run-ci-cpu-unit"]'), github.event.label.name)) &&
+      github.event.pull_request.number || github.run_id
+    }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-unit-approval:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' &&
+       (github.event.action != 'labeled' ||
+        contains(fromJSON('["run-ci","run-ci-cpu-unit"]'), github.event.label.name)))
+    uses: ./.github/workflows/ppu-approval.yml
+    with:
+      label: ${{ github.event_name == 'pull_request_target' && 'run-ci-cpu-unit' || 'run-ci-ppu' }}
+      ref: ${{ inputs.ref || '' }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' }}
+
+  cpu-unit-shard:
+    name: CPU Unit Tests (shard ${{ matrix.shard }})
+    needs: cpu-unit-approval
+    if: needs.cpu-unit-approval.outputs.approved == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.cpu-unit-approval.outputs.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v5
+      - name: Install CPU test dependencies
+        env:
+          UV_SYSTEM_PYTHON: '1'
+          SGLANG_BUILD_RUST_EXTS: none
+        run: uv pip install -e 'python[dev]' PyYAML --index-strategy unsafe-best-match --prerelease allow --torch-backend cpu
+      - name: Run registered CPU tests
+        env:
+          UNIT_TEST_SHARD: ${{ matrix.shard }}
+        run: bash scripts/ci/ppu/run_unit_suite.sh cpu "$UNIT_TEST_SHARD"

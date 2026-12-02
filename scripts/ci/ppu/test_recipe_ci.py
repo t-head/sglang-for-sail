@@ -315,7 +315,9 @@ class TestLightPerf(unittest.TestCase):
                 if "light_perf" in _load_yaml(path).get("tiers", {})
             },
         )
-        self.assertIn("unit_test", dispatch["tier"]["options"])
+        self.assertIn("cpu_unit_test", dispatch["tier"]["options"])
+        self.assertIn("ppu_unit_test", dispatch["tier"]["options"])
+        self.assertNotIn("unit_test", dispatch["tier"]["options"])
         self.assertIn(
             "github.event_name == 'workflow_dispatch'", nightly["jobs"]["pr-gate"]["if"]
         )
@@ -329,7 +331,7 @@ class TestLightPerf(unittest.TestCase):
                 "github.event_name == 'workflow_dispatch'",
                 inputs["allow_release_target"],
             )
-            for tier in ("light_perf", "unit_test"):
+            for tier in ("light_perf", "ppu_unit_test"):
                 self.assertIn(
                     f"inputs.tier == '{tier}'", inputs["allow_release_target"]
                 )
@@ -337,10 +339,75 @@ class TestLightPerf(unittest.TestCase):
         self.assertTrue(
             plan_checkout["ref"].startswith("${{ needs.pr-gate.outputs.sha ||")
         )
-        self.assertEqual(
-            nightly["jobs"]["cpu-unit-test"]["strategy"]["matrix"]["shard"],
-            ["0", "1"],
+        cpu_call = nightly["jobs"]["cpu-unit-test"]
+        self.assertIn("inputs.tier == 'cpu_unit_test'", cpu_call["if"])
+        cpu_workflow = yaml.load(
+            (REPO_ROOT / cpu_call["uses"]).read_text(), Loader=yaml.BaseLoader
         )
+        cpu_jobs = cpu_workflow["jobs"]
+        self.assertIn("run-ci-cpu-unit", cpu_jobs["cpu-unit-approval"]["with"]["label"])
+        self.assertEqual(
+            cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"], ["0", "1"]
+        )
+        pr_jobs = yaml.load(
+            (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )["jobs"]
+        ppu_call = pr_jobs["ppu-unit-test"]
+        self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
+        self.assertEqual(
+            ppu_call["with"]["wheel_artifact_id"],
+            pr_jobs["ppu-fast-sanity"]["with"]["wheel_artifact_id"],
+        )
+        self.assertIn("ppu-unit-test", pr_jobs["pr-test-ppu-finish"]["needs"])
+
+    def test_unit_test_summaries_include_only_the_requested_details(self):
+        from unit_test_summary import read_failures, write_cpu_summary
+
+        path = "test/registered/unit/test_example.py"
+        failures = read_failures(
+            [
+                f"python3 /source/{path}",
+                "FAIL: test_value (__main__.Example.test_value)",
+                "AssertionError: 1 != 2",
+                "ERROR: test_type (__main__.Example.test_type)",
+                "TypeError: unexpected argument",
+                "Exception: retry() exceed maximum number of retries.",
+                f"✗ FAILED: /source/{path} returned exit code 1",
+            ]
+        )
+        case = f"{path}::test_value"
+        other_case = f"{path}::test_type"
+        self.assertEqual(
+            failures,
+            {
+                case: "AssertionError: 1 != 2",
+                other_case: "TypeError: unexpected argument",
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = root / "cpu.md"
+            write_cpu_summary(summary, failures, False)
+            self.assertIn(case, summary.read_text())
+            self.assertIn("AssertionError: 1 != 2", summary.read_text())
+            summary = root / "ppu.md"
+            payload = {
+                "schema": "ppu-sanity/v1",
+                "tier": "unit_test",
+                "model": "ppu-unit-0",
+                "source_sha": "a" * 40,
+                "route": "prebuilt-image",
+                "private_retention": True,
+                "outcome": "fail",
+                "failure_phase": "unit_test",
+                "failed_tests": list(failures),
+            }
+            publish(payload, root / "result.json", summary, io.StringIO())
+            self.assertIn(case, summary.read_text())
+            self.assertNotIn("AssertionError", summary.read_text())
+            with self.assertRaisesRegex(ValueError, "invalid PPU unit test failures"):
+                validate({**payload, "failed_tests": ["../not-a-test"]})
 
     def test_report_renders_throughput_in_job_summary(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -7929,7 +7996,11 @@ class PresetCatalogContractTest(unittest.TestCase):
                     runner_temp / "ppu-trusted-ci/scripts/ci/ppu",
                 ):
                     scripts_dir.mkdir(parents=True)
-                    for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
+                    for mod in (
+                        "recipe_publish.py",
+                        "recipe_diagnostics.py",
+                        "unit_test_summary.py",
+                    ):
                         (scripts_dir / mod).write_text(
                             (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(
                                 encoding="utf-8"
@@ -9278,6 +9349,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 "recipe_publish.py",
                 "recipe_retention.py",
                 "recipe_diagnostics.py",
+                "unit_test_summary.py",
                 "ppu_recipe.py",
             ):
                 src = REPO_ROOT / "scripts/ci/ppu" / name

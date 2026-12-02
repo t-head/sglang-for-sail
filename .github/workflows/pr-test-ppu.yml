@@ -475,13 +475,31 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  ppu-unit-test:
+    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      inputs.run_legacy_sanity != true &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.check-changes.outputs.ppu == 'true'
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+      tier: ppu_unit_test
+      skip_wheel_build: true
+      wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   pr-test-ppu-finish:
     name: >-
       ${{ inputs.run_legacy_sanity && 'legacy-only-pr-test-ppu-finish' ||
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
             !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity]
+    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, ppu-unit-test]
     if: >-
       always() && inputs.run_legacy_sanity != true && (needs.pr-gate.result == 'failure' || needs.pr-gate.result == 'cancelled' ||
        needs.check-changes.result != 'skipped')
@@ -493,6 +511,8 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
           SANITY_RESULT: ${{ needs.ppu-fast-sanity.outputs.sanity-result }}
+          REQUIRE_PPU_UNIT: ${{ github.event_name == 'pull_request_target' }}
+          PPU_UNIT_RESULT: ${{ needs.ppu-unit-test.outputs.sanity-result }}
           PPU_IN_SCOPE: ${{ needs.check-changes.outputs.ppu }}
         run: |
           if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS_JSON" >/dev/null; then
@@ -500,6 +520,14 @@ jobs:
             exit 1
           fi
           if [[ "$PPU_IN_SCOPE" == "true" ]]; then
+            if [[ "$REQUIRE_PPU_UNIT" == true ]]; then
+              if [[ "$PPU_UNIT_RESULT" != success ]]; then
+                echo '::error::The PPU unit test suite must pass.'
+                exit 1
+              fi
+            else
+              NEEDS_JSON=$(jq 'del(.["ppu-unit-test"])' <<< "$NEEDS_JSON")
+            fi
             if [[ "$PREFLIGHT_ONLY" == true ]]; then
               jq -e '.["ppu-build"].result == "skipped" and (del(.["ppu-build"]) | all(.[]; .result == "success"))' <<< "$NEEDS_JSON" >/dev/null
               [[ "$SANITY_RESULT" == success ]]

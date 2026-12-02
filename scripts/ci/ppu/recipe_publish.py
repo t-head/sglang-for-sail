@@ -14,6 +14,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from recipe_diagnostics import PHASES
+from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE
 
 MODEL_POLICY_ROOT = Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
 
@@ -366,7 +367,7 @@ def validate(payload):
         "fast_sanity": FAST,
         "model_sanity": NIGHTLY,
         "light_perf": {"case_status"},
-        "unit_test": set(),
+        "unit_test": {"failed_tests"},
     }.get(tier)
     if tier_fields is None or set(payload) - (meta | BASE | tier_fields):
         raise ValueError("unexpected result field")
@@ -392,6 +393,19 @@ def validate(payload):
     elif tier == "unit_test":
         expected_board = "ZW-M890P"
         expected_golden_score = None
+        failures = payload.get("failed_tests", [])
+        if (
+            not isinstance(failures, list)
+            or any(
+                not isinstance(case, str)
+                or len(case) > 256
+                or not TEST_CASE.fullmatch(case)
+                for case in failures
+            )
+            or len(failures) != len(set(failures))
+            or (failures and payload["outcome"] == "pass")
+        ):
+            raise ValueError("invalid PPU unit test failures")
     else:
         expected_board = _policy_header(policy_path)["expected_board"]
         expected_golden_score = None
@@ -643,6 +657,11 @@ def publish(payload, artifact, summary, console):
         output.write(f"## {title}\n\n")
         if throughput is not None:
             write_light_perf_throughput(output, throughput)
+        if payload.get("failed_tests"):
+            output.write("### Failed tests\n\n")
+            for case in payload["failed_tests"]:
+                output.write(f"- `{case}`\n")
+            output.write("\n")
         output.write("```json\n" + canonical + "\n```\n")
     print(canonical, file=console)
 
@@ -676,9 +695,14 @@ def main():
     if not args.verify_only and (args.artifact is None or args.summary is None):
         parser.error("publishing requires the artifact and summary paths")
     try:
-        if args.source.stat().st_size > 8192 or args.source.is_symlink():
+        size = args.source.stat().st_size
+        if size > MAX_UNIT_TEST_SUMMARY_BYTES or args.source.is_symlink():
             raise ValueError("invalid result file")
         record = json.loads(args.source.read_text())
+        if size > 8192 and (
+            not isinstance(record, dict) or record.get("tier") != "unit_test"
+        ):
+            raise ValueError("invalid result file")
         if args.verify_only:
             validate(record)
             if record["source_sha"] != os.environ["PPU_CI_SOURCE_SHA"]:

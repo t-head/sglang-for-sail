@@ -20,11 +20,26 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 ## Registered Unit Tests
 
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
-select the workflow branch, and set `tier` to `unit_test`. It runs both registered
-suites with two shards each. CPU shards use hosted Linux runners. Each PPU shard
-uses one 890P card and keeps its raw logs in the private results archive under
-`unit_test`. Use `target_ref` to test another supported branch as described
-below. `model_filter` applies to model workloads.
+select the workflow branch, and set `tier` to `cpu_unit_test` or
+`ppu_unit_test`. Each starts two shards of the selected suite. CPU shards use
+hosted Linux runners. Each PPU shard uses one 890P card and keeps its raw logs
+in the private results archive under `unit_test`. Use `target_ref` to test
+another supported branch as described below.
+
+| PR labels | Unit tests |
+| --- | --- |
+| `run-ci` + `run-ci-cpu-unit` | CPU suite via PR CPU Unit Tests |
+| `run-ci` + `run-ci-ppu` | PPU suite alongside Fast Sanity, reusing the candidate wheel |
+
+The same maintainer approval rules apply to both label combinations. For GitHub
+to dispatch the standalone CPU PR workflow, the default branch must contain
+`.github/workflows/pr-test-cpu-unit.yml` and its approval logic must accept
+`run-ci-cpu-unit`. PR Test (PPU) uses the workflow from the protected target
+branch.
+
+The Actions job summaries list failed tests. CPU summaries also include a short
+diagnostic, and PPU summaries list the test names while retaining the diagnostics
+in the private logs.
 
 From the repository root, use the standard suite runner in an environment with
 the test dependencies installed. It runs the shared CPU suite
@@ -98,7 +113,7 @@ workflow revision. Leave `target_ref` blank to test that revision, or enter
 one of those branches. Cross-branch dispatch requires repository write access.
 The target revision must already contain the selected tests and their CI
 scripts. CI pins the approved SHA for checkout, wheel build, and test execution.
-When setting `target_ref`, build the wheel or supply a wheel artifact built
+For Light Perf and PPU Unit Tests, build the wheel or supply a wheel artifact
 from that SHA.
 
 To dispatch the same workload from the CLI, use the branch containing the pilot:
@@ -137,7 +152,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies (PR Fast has no `model_filter` and stays single-node) |
+| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
 | Multi-node flagship dummy smoke (Fast Sanity) | Dispatch `pr-test-ppu.yml` or `nightly-test-ppu.yml` (`tier=fast_sanity`) with `model_filter=qwen3.8-2.4t-mxfp4` | Dummy-weight 2x8 Fast Sanity on the explicitly requested multi-node flagship |

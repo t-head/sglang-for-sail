@@ -13,6 +13,7 @@ if _SCRIPT_DIR not in sys.path:
 from recipe_diagnostics import failure_reason
 from recipe_publish import LEGACY_CASES, LEGACY_SCHEMA
 from recipe_retention import retain
+from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 
 def legacy_result(env, source):
@@ -67,7 +68,10 @@ def main():
         runner_summary = source / "results/summary.json"
         try:
             if runner_summary.is_file() and not runner_summary.is_symlink():
-                if runner_summary.stat().st_size > 8192:
+                summary_limit = (
+                    MAX_UNIT_TEST_SUMMARY_BYTES if env["TIER"] == "unit_test" else 8192
+                )
+                if runner_summary.stat().st_size > summary_limit:
                     raise ValueError("unexpected result size")
                 result = json.loads(runner_summary.read_text())
         except (PermissionError, json.JSONDecodeError):

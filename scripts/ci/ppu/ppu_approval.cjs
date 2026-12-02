@@ -69,7 +69,8 @@ async function approvedPullRequest(github, context, label, ref) {
   if (pr.state !== "open" || pr.draft || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id ||
-      !labels.has(label)) return DENIED;
+      !labels.has(label) ||
+      (label === "run-ci-cpu-unit" && !labels.has("run-ci"))) return DENIED;
 
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
     ...context.repo, issue_number: pr.number, per_page: 100,
@@ -155,11 +156,12 @@ async function resolve({
 }) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
-      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"].includes(label)) return DENIED;
+      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-cpu-unit"].includes(label)) return DENIED;
 
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);
   }
+  if (label === "run-ci-cpu-unit") return DENIED;
   if (!context.ref.startsWith("refs/heads/") || !isSha(context.sha)) return DENIED;
   const branch = context.ref.slice("refs/heads/".length);
   const ownRef = !ref || ref === context.sha || ref === context.ref || ref === branch;
