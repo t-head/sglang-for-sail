@@ -409,12 +409,28 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         steps = {step["id"]: step for step in sanity["steps"] if "id" in step}
         self.assertIn(
-            "recipe_publish.py --verify-only ppu-public/legacy.json",
+            'recipe_publish.py" --verify-only ppu-public/legacy.json',
             steps["evidence"]["run"],
         )
+        self.assertEqual(
+            steps["cluster"]["uses"],
+            "t-head/ci-infra/cluster-run@12efc34a3d8faacaf0da1039f76532aadd58d9fe",
+        )
+        self.assertEqual(
+            steps["cluster"]["with"]["log_dir"],
+            "${{ steps.prepare.outputs.log_dir }}",
+        )
         self.assertIn(
-            "exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh",
-            steps["cluster"]["run"],
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare',
+            steps["prepare"]["run"],
+        )
+        self.assertIn(
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize',
+            steps["finalize"]["run"],
+        )
+        self.assertEqual(
+            steps["finalize"]["env"]["WORKFLOW_CANCELLED"],
+            "${{ cancelled() && 'true' || 'false' }}",
         )
 
     def test_legacy_mode_is_explicit_and_separate_from_recipe_ci(self):

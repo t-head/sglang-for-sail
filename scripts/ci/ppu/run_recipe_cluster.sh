@@ -1,127 +1,147 @@
 #!/usr/bin/env bash
-# Run the pinned cluster-run backend with private scheduler streams.
+# Prepare inputs for the pinned t-head/ci-infra/cluster-run action and finalize private/public evidence.
 set -euo pipefail
 umask 077
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+subcmd=${1:-}
+if [[ $# -ne 1 ]] || [[ "$subcmd" != "--prepare" && "$subcmd" != "--finalize" ]]; then
+    echo "::error::Usage: run_recipe_cluster.sh --prepare|--finalize" >&2
+    exit 2
+fi
 
-if [[ -n "${PPU_CI_K8S_CONFIG_SHA256:-}" &&
+if [[ "$subcmd" == "--prepare" && -n "${PPU_CI_K8S_CONFIG_SHA256:-}" &&
     "${PPU_CI_K8S_LOADED_CONFIG_SHA256:-}" != "$PPU_CI_K8S_CONFIG_SHA256" ]]; then
-    exec python3 -I -B "$SCRIPT_DIR/recipe_cluster_config.py"
+    exec python3 -I -B "$SCRIPT_DIR/recipe_cluster_config.py" "$subcmd"
 fi
 
 if [[ -z "${PPU_CI_POLICY_ROOT:-}" && -d "${GITHUB_WORKSPACE:-$PWD}/test/ppu/policy/models" && ! -L "${GITHUB_WORKSPACE:-$PWD}/test/ppu/policy/models" ]]; then
     export PPU_CI_POLICY_ROOT="${GITHUB_WORKSPACE:-$PWD}/test/ppu/policy/models"
 fi
 
-mode=${TIER:?}
-root=${PPU_CI_K8S_HOST_SCRATCH_ROOT:-${PPU_CI_PRIVATE_RESULTS_ROOT:-}}
-pod_root=${PPU_CI_K8S_PRIVATE_WORKER_ROOT:-}
-if [[ "$root" != /* || "$pod_root" != /* || ! -d "$root" || -L "$root" ]]; then
-    echo "::error::PPU cluster private storage is not configured"
-    exit 2
-fi
-if ! raw=$(mktemp -d "$root/cluster.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.XXXXXXXX" 2>/dev/null); then
-    echo "::error::PPU cluster private storage is unavailable"
-    exit 2
-fi
-
-exec 3>&1 > "$raw/launcher.log" 2>&1
-export PPU_CI_ARTIFACT_DIR="$raw"
-export PATH="/opt/bin:$PATH"
-unset CONTAINER_OPTIONS INPUT_HOST_VOLUMES
-infra="$GITHUB_WORKSPACE/.ppu-infra/cluster-run/scripts"
-export INPUT_NAMESPACE=ppu-sched INPUT_NNODES=0 INPUT_LAUNCH_MODE=each-node
-export INPUT_SOURCE_DIR=/workspace/source INPUT_DMESG_POLICY=never INPUT_CLEANUP_POLICY=always
-export GITHUB_OUTPUT="$raw/scheduler-output" GITHUB_ENV="$raw/scheduler-env"
-export GITHUB_STEP_SUMMARY="$raw/scheduler-summary"
-export GITHUB_PATH="$raw/scheduler-path" GITHUB_STATE="$raw/scheduler-state"
-: > "$GITHUB_OUTPUT"
-
-read_output() {
-    awk -F= -v key="$1" '$1 == key {print substr($0, length(key)+2)}' "$GITHUB_OUTPUT" | tail -1
-}
-
 WORKER_POD_COUNT=1
+export PATH="/opt/bin:$PATH"
+cleanup_state="${RUNNER_TEMP:-/tmp}/ppu-cleanup-state.json"
+cleanup_verified_marker="${RUNNER_TEMP:-/tmp}/ppu-cleanup-verified.json"
+context_file="${RUNNER_TEMP:-/tmp}/ppu-cluster-context.json"
 
-resolve_scheduled_epoch() {
-    local count="${1:-1}" pod_list="" pod_json="" i from_list=true
-    pod_list=$(timeout 15s kubectl get pods -n "$INPUT_NAMESPACE" -l "ppu-job=$JOB_NAME" -o json 2>/dev/null || true)
-    if [[ -z "$pod_list" ]]; then
-        from_list=false
-        pod_list='{"items":[]}'
-        for (( i = 0; i < count; i++ )); do
-            pod_json=$(timeout 15s kubectl -n "$INPUT_NAMESPACE" get pod "$JOB_NAME-worker-$i" -o json 2>/dev/null || true)
-            [[ -n "$pod_json" ]] || return 1
-            pod_list=$(jq --argjson p "$pod_json" '.items += [$p]' <<< "$pod_list") || return 1
-        done
+phase() {
+    [[ -n "${raw:-}" && -d "${raw:-}" ]] || return 0
+    printf '%s\n' "$1" > "$raw/recipe-phase.txt"
+}
+
+emit_mask() {
+    local val="${1:-}" _mask
+    case "$val" in
+        ''|*[!0-9.]*)
+            if [[ -n "$val" ]]; then
+                _mask="${val//%/%25}"
+                _mask="${_mask//$'\r'/%0D}"
+                _mask="${_mask//$'\n'/%0A}"
+                printf '::add-mask::%s\n' "$_mask" >&3
+            fi
+            ;;
+    esac
+}
+
+run_kubectl_timed() {
+    local t=$1
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$t" kubectl "$@"
+    else
+        kubectl "$@"
     fi
-    POD_LIST_JSON="$pod_list" EXPECTED_WORKERS="$count" START_EPOCH="$JOB_START_TIME" FROM_POD_LIST="$from_list" \
-        python3 -I -B - <<'PY'
-import datetime, json, os, re
-
-start = int(os.environ["START_EPOCH"])
-count = int(os.environ["EXPECTED_WORKERS"])
-from_list = os.environ["FROM_POD_LIST"] == "true"
-prefix = os.environ["JOB_NAME"] + "-worker-"
-ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$")
-data = json.loads(os.environ["POD_LIST_JSON"])
-items = data.get("items") if isinstance(data, dict) else None
-if not isinstance(items, list) or len(items) < count:
-    raise SystemExit(1)
-if not from_list and all(
-    isinstance(item, dict) and "conditions" not in (item.get("status") or {})
-    for item in items
-):
-    print(start)
-    raise SystemExit(0)
-by_name = {
-    item.get("metadata", {}).get("name"): item
-    for item in items
-    if isinstance(item, dict)
-}
-epochs = []
-for idx in range(count):
-    pod = by_name.get(f"{prefix}{idx}") if by_name.get(f"{prefix}{idx}") else (items[idx] if not from_list else None)
-    if not isinstance(pod, dict):
-        raise SystemExit(1)
-    conds = (pod.get("status") or {}).get("conditions") or []
-    sched = next(
-        (
-            c.get("lastTransitionTime")
-            for c in conds
-            if isinstance(c, dict)
-            and c.get("type") == "PodScheduled"
-            and c.get("status") == "True"
-        ),
-        None,
-    )
-    m = ts_re.fullmatch(str(sched or "").strip())
-    if not m:
-        raise SystemExit(1)
-    tz = "+00:00" if m.group(2) == "Z" else m.group(2)
-    dt = datetime.datetime.fromisoformat(m.group(1) + tz)
-    epochs.append(int(dt.timestamp()))
-print(max(start, min(epochs)))
-PY
 }
 
-collect_pod_statuses() {
-    local count="${WORKER_POD_COUNT:-1}"
-    local i out
-    local collected=0
-    for (( i = 0; i < count; i++ )); do
-        out="$raw/pod-status-worker-$i.json"
-        if timeout 15s kubectl -n "$INPUT_NAMESPACE" get pod "$JOB_NAME-worker-$i" -o json > "$out" 2>/dev/null && [[ -s "$out" ]]; then
-            collected=$(( collected + 1 ))
-        else
-            rm -f -- "$out"
+write_cleanup_verified_marker() {
+    local source_kind=$1
+    mkdir -p -- "$(dirname -- "$cleanup_verified_marker")" || return 1
+    local tmp="${cleanup_verified_marker}.tmp.$$"
+    if printf '{"cleanup_verified": true, "schema": "ppu-cleanup/v1", "source": "%s"}\n' "$source_kind" > "$tmp" &&
+        mv -- "$tmp" "$cleanup_verified_marker"; then
+        return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+}
+
+patch_candidate_cleanup_failure() {
+    local cand_path=$1
+    [[ -f "$cand_path" ]] || return 0
+    local tmp="${cand_path}.tmp.$$"
+    if jq 'if .schema == "ppu-legacy-sanity/v1" then .outcome = "fail" else .outcome = "fail" | .failure_phase = "cleanup" end' "$cand_path" > "$tmp" 2>/dev/null &&
+        mv -- "$tmp" "$cand_path" 2>/dev/null; then
+        return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+}
+
+cleanup_cluster_and_staging() {
+    local rem_pods="" rem_svc="" rem_pg="" stage_parent=""
+    if [[ -n "${LOCAL_STAGE_TARBALL:-}" ]]; then
+        rm -f -- "$LOCAL_STAGE_TARBALL" 2>/dev/null || true
+    fi
+    rem_pods=$(run_kubectl_timed 15s -n "$INPUT_NAMESPACE" get pods -l "ppu-job=$JOB_NAME" -o name 2>/dev/null || printf '__error__')
+    if [[ -n "$rem_pods" ]]; then
+        # Wait up to 35s for worker Pods to flush SIGTERM partial logs and worker-phase.txt before retain().
+        run_kubectl_timed 45s -n "$INPUT_NAMESPACE" delete pod -l "ppu-job=$JOB_NAME" --ignore-not-found=true --wait=true --timeout=35s >> "$raw/launcher.log" 2>&1 || true
+    fi
+    if (( INPUT_NNODES > 0 )); then
+        run_kubectl_timed 15s -n "$INPUT_NAMESPACE" delete svc "$JOB_NAME" --ignore-not-found=true >> "$raw/launcher.log" 2>&1 || true
+        run_kubectl_timed 15s -n "$INPUT_NAMESPACE" delete podgroups.scheduling.x-k8s.io "$JOB_NAME" --ignore-not-found=true >> "$raw/launcher.log" 2>&1 || true
+    fi
+    if [[ -n "${SOURCE_STAGE_DIR:-}" && -e "$SOURCE_STAGE_DIR" ]]; then
+        rm -f -- "$SOURCE_STAGE_DIR" 2>/dev/null || true
+    fi
+    if [[ -n "${SOURCE_STAGE_DIR:-}" && "$(basename -- "$SOURCE_STAGE_DIR")" == "source.tar.gz" ]]; then
+        stage_parent=$(dirname -- "$SOURCE_STAGE_DIR")
+        if [[ "$(basename -- "$stage_parent")" == "$JOB_NAME" || "$(basename -- "$stage_parent")" == "${JOB_NAME}."* ]]; then
+            rmdir -- "$stage_parent" 2>/dev/null || true
         fi
-    done
-    if [[ -s "$raw/pod-status-worker-0.json" ]]; then
-        cp -- "$raw/pod-status-worker-0.json" "$raw/pod-status.json" || true
     fi
-    (( collected == count ))
+
+    [[ "${state_sync_ok:-true}" == true ]] || return 1
+    rem_pods=$(run_kubectl_timed 15s -n "$INPUT_NAMESPACE" get pods -l "ppu-job=$JOB_NAME" -o name 2>/dev/null) || return 1
+    [[ -z "$rem_pods" ]] || return 1
+    if (( INPUT_NNODES > 0 )); then
+        rem_svc=$(run_kubectl_timed 15s -n "$INPUT_NAMESPACE" get svc "$JOB_NAME" --ignore-not-found -o name 2>/dev/null) || return 1
+        rem_pg=$(run_kubectl_timed 15s -n "$INPUT_NAMESPACE" get podgroups.scheduling.x-k8s.io "$JOB_NAME" --ignore-not-found -o name 2>/dev/null) || return 1
+        [[ -z "$rem_svc" && -z "$rem_pg" ]] || return 1
+    fi
+    if [[ -n "${SOURCE_STAGE_DIR:-}" ]]; then
+        [[ ! -e "$SOURCE_STAGE_DIR" ]] || return 1
+        stage_parent=$(dirname -- "$SOURCE_STAGE_DIR")
+        if [[ "$(basename -- "$SOURCE_STAGE_DIR")" == "source.tar.gz" ]] &&
+            [[ "$(basename -- "$stage_parent")" == "$JOB_NAME" || "$(basename -- "$stage_parent")" == "${JOB_NAME}."* ]]; then
+            [[ ! -e "$stage_parent" ]] || return 1
+        fi
+    fi
+    if [[ -n "${LOCAL_STAGE_TARBALL:-}" ]]; then
+        [[ ! -e "$LOCAL_STAGE_TARBALL" && ! -L "$LOCAL_STAGE_TARBALL" ]] || return 1
+    fi
+    return 0
+}
+
+finalize_local_cleanup() {
+    local marker_source=${1:-orchestrator_trap}
+    if [[ -n "${log_dir:-}" ]]; then
+        if [[ -L "$log_dir" ]] || ! rm -rf -- "$log_dir" || [[ -e "$log_dir" || -L "$log_dir" ]]; then
+            return 1
+        fi
+    fi
+    if [[ -n "${context_file:-}" ]]; then
+        if ! rm -f -- "$context_file" || [[ -e "$context_file" || -L "$context_file" ]]; then
+            return 1
+        fi
+    fi
+    if write_cleanup_verified_marker "$marker_source" &&
+        rm -f -- "$cleanup_state" &&
+        [[ ! -e "$cleanup_state" && ! -L "$cleanup_state" ]]; then
+        return 0
+    fi
+    return 1
 }
 
 record_runtime_image() {
@@ -148,266 +168,316 @@ record_runtime_image() {
     fi
 }
 
-verify_cluster_cleanup() {
-    local remaining remaining_svc remaining_pg stage_parent
-    remaining=$(timeout 15s kubectl -n "$INPUT_NAMESPACE" get pods -l "ppu-job=$JOB_NAME" -o name) || return 1
-    [[ -z "$remaining" ]] || return 1
-    if (( INPUT_NNODES > 0 )); then
-        remaining_svc=$(timeout 15s kubectl -n "$INPUT_NAMESPACE" get svc "$JOB_NAME" --ignore-not-found -o name) || return 1
-        remaining_pg=$(timeout 15s kubectl -n "$INPUT_NAMESPACE" get podgroups.scheduling.x-k8s.io "$JOB_NAME" --ignore-not-found -o name) || return 1
-        [[ -z "$remaining_svc" && -z "$remaining_pg" ]] || return 1
+append_cluster_logs() {
+    [[ -n "${log_dir:-}" && -d "$log_dir" && ! -L "$log_dir" ]] || return 0
+    local f
+    if [[ -d "$log_dir/_setup" && ! -L "$log_dir/_setup" ]]; then
+        for f in "$log_dir/_setup"/setup-*.log; do
+            [[ -f "$f" && ! -L "$f" ]] || continue
+            {
+                printf '\n=== [cluster-run:%s] ===\n' "$(basename -- "$f")"
+                cat -- "$f"
+            } >> "$raw/launcher.log" 2>/dev/null || true
+        done
     fi
-    [[ ! -e "$SOURCE_STAGE_DIR" ]] || return 1
-    stage_parent=$(dirname -- "$SOURCE_STAGE_DIR")
-    if [[ "$(basename -- "$SOURCE_STAGE_DIR")" == "source.tar.gz" &&
-        "$(basename -- "$stage_parent")" == "${JOB_NAME}."* ]]; then
-        [[ ! -e "$stage_parent" ]] || return 1
+    if [[ -n "${JOB_NAME:-}" && -d "$log_dir/$JOB_NAME" && ! -L "$log_dir/$JOB_NAME" ]]; then
+        for f in stage.log submit.log monitor.log cleanup.log summary.log dmesg.log; do
+            local path="$log_dir/$JOB_NAME/$f"
+            [[ -f "$path" && ! -L "$path" ]] || continue
+            {
+                printf '\n=== [cluster-run:%s] ===\n' "$f"
+                cat -- "$path"
+            } >> "$raw/launcher.log" 2>/dev/null || true
+        done
     fi
 }
 
-export JOB_NAME="" SOURCE_STAGE_DIR="" INPUT_JOB_STATUS=failed INPUT_WORKFLOW_STATUS=failure
-cleanup_state="${RUNNER_TEMP:-/tmp}/ppu-cleanup-state.json"
-cleanup_verified_marker="${RUNNER_TEMP:-/tmp}/ppu-cleanup-verified.json"
-rm -f -- "$cleanup_verified_marker"
-phase() { printf '%s\n' "$1" > "$raw/recipe-phase.txt"; }
-write_cleanup_verified_marker() {
-    local source_kind=$1
-    mkdir -p -- "$(dirname -- "$cleanup_verified_marker")" || return 1
-    local tmp="${cleanup_verified_marker}.tmp.$$"
-    if printf '{"cleanup_verified": true, "schema": "ppu-cleanup/v1", "source": "%s"}\n' "$source_kind" > "$tmp" &&
-        mv -- "$tmp" "$cleanup_verified_marker"; then
-        return 0
+collect_pod_statuses() {
+    [[ -n "${JOB_NAME:-}" ]] || return 0
+    local count="${WORKER_POD_COUNT:-1}"
+    local job_log_dir=""
+    if [[ -n "${log_dir:-}" && -d "$log_dir/$JOB_NAME" && ! -L "$log_dir/$JOB_NAME" ]]; then
+        job_log_dir="$log_dir/$JOB_NAME"
     fi
-    rm -f -- "$tmp" 2>/dev/null || true
-    return 1
+    local i out dest snap live_phase
+    for (( i = 0; i < count; i++ )); do
+        dest="$raw/pod-status-worker-$i.json"
+        out=$(run_kubectl_timed 15s -n "$INPUT_NAMESPACE" get pod "$JOB_NAME-worker-$i" -o json 2>/dev/null || true)
+        if [[ -n "$out" ]] && jq -e '.kind == "Pod" or .status != null' <<< "$out" >/dev/null 2>&1; then
+            rm -f -- "$dest" 2>/dev/null || true
+            printf '%s\n' "$out" > "$dest"
+            chmod 0600 "$dest" 2>/dev/null || true
+            if [[ "$i" == 0 ]]; then
+                cp -- "$dest" "$raw/pod-status.json" 2>/dev/null || true
+                chmod 0600 "$raw/pod-status.json" 2>/dev/null || true
+            fi
+            live_phase=$(jq -r '.status.phase // ""' <<< "$out" 2>/dev/null || true)
+            if [[ "${PREPARE_OUTCOME:-}" == success ]] &&
+                [[ "$live_phase" == Running || "$live_phase" == Succeeded || "$live_phase" == Failed ]]; then
+                phase cluster_worker
+            fi
+            continue
+        fi
+        if [[ -n "$job_log_dir" ]]; then
+            snap=""
+            if [[ -s "$job_log_dir/pod-status-worker-$i.json" && ! -L "$job_log_dir/pod-status-worker-$i.json" ]]; then
+                snap="$job_log_dir/pod-status-worker-$i.json"
+            elif [[ "$i" == 0 && -s "$job_log_dir/pod-status.json" && ! -L "$job_log_dir/pod-status.json" ]]; then
+                snap="$job_log_dir/pod-status.json"
+            fi
+            if [[ -n "$snap" ]]; then
+                rm -f -- "$dest" 2>/dev/null || true
+                if cp -- "$snap" "$dest" 2>/dev/null; then
+                    chmod 0600 "$dest" 2>/dev/null || true
+                fi
+            fi
+        fi
+        if [[ ! -s "$dest" ]]; then
+            printf '[finalize] [warn] pod-status snapshot unavailable for %s-worker-%d (pod already removed before finalize)\n' \
+                "$JOB_NAME" "$i" >> "$raw/launcher.log" 2>/dev/null || true
+            if (( ${rc:-1} != 0 )); then
+                jq -n --arg name "$JOB_NAME-worker-$i" --arg wf "${INPUT_WORKFLOW_STATUS:-failure}" \
+                    '{kind:"Pod", metadata:{name:$name}, status:{phase:"Unknown", reason:"PodSnapshotUnavailable", message:"Pod was removed before status snapshot could be captured", workflowStatus:$wf}}' \
+                    > "$dest" 2>/dev/null && chmod 0600 "$dest" 2>/dev/null || true
+            fi
+        fi
+    done
+    if [[ ! -s "$raw/pod-status.json" && -s "$raw/pod-status-worker-0.json" ]]; then
+        cp -- "$raw/pod-status-worker-0.json" "$raw/pod-status.json" 2>/dev/null || true
+        chmod 0600 "$raw/pod-status.json" 2>/dev/null || true
+    elif [[ ! -s "$raw/pod-status.json" && -n "$job_log_dir" && -s "$job_log_dir/pod-status.json" && ! -L "$job_log_dir/pod-status.json" ]]; then
+        cp -- "$job_log_dir/pod-status.json" "$raw/pod-status.json" 2>/dev/null || true
+        chmod 0600 "$raw/pod-status.json" 2>/dev/null || true
+    fi
 }
-cleanup_staging_fallback() {
-    [[ -n "$JOB_NAME" && -n "$SOURCE_STAGE_DIR" ]] || return 0
-    local parent
-    parent=$(dirname -- "$SOURCE_STAGE_DIR")
-    if [[ "$(basename -- "$SOURCE_STAGE_DIR")" == "source.tar.gz" &&
-        "$(basename -- "$parent")" == "${JOB_NAME}."* ]]; then
-        rm -f -- "$SOURCE_STAGE_DIR"
-        rmdir -- "$parent" 2>/dev/null || true
-    fi
-}
-child=""
-keepalive_pid=""
-stop_keepalive() {
-    if [[ -n "$keepalive_pid" ]]; then
-        kill -TERM "$keepalive_pid" 2>/dev/null || true
-        wait "$keepalive_pid" 2>/dev/null || true
-        keepalive_pid=""
-    fi
-}
-run_backend() {
-    local label=$1 script=$2 rc=0 keepalive_s=${PPU_CI_KEEPALIVE_INTERVAL_SECONDS:-600}
-    [[ "$label" == cluster_submit || "$label" == cluster_worker ]] || return 2
-    [[ "$keepalive_s" =~ ^[1-9][0-9]*$ ]] || keepalive_s=600
-    bash "$script" &
-    child=$!
-    python3 -I -B -c '
-import sys, time
-label, interval = sys.argv[1], int(sys.argv[2])
-elapsed = 0
-while True:
-    time.sleep(interval)
-    elapsed += interval
-    sys.stdout.write(f"[ppu-ci] keepalive phase={label} elapsed_s={elapsed}\n")
-    sys.stdout.flush()
-' "$label" "$keepalive_s" </dev/null >&3 2>/dev/null &
-    keepalive_pid=$!
-    wait "$child" || rc=$?
-    child=""
-    stop_keepalive
-    return "$rc"
-}
-finish() {
-    local rc=$?
-    trap - EXIT
-    trap '' TERM INT
-    set +e
-    stop_keepalive
-    if [[ -n "$child" ]]; then
-        kill -TERM "$child" 2>/dev/null
-        wait "$child" 2>/dev/null
-    fi
-    if [[ -n "$JOB_NAME" && -n "$SOURCE_STAGE_DIR" ]]; then
-        if [[ "$INPUT_WORKFLOW_STATUS" != cancelled ]] && collect_pod_statuses && [[ "$mode" != legacy && ! -f "$raw/provenance.json" ]]; then
-            record_runtime_image || true
-        fi
-        local cleanup_ok=0
-        bash "$infra/cleanup.sh" || cleanup_ok=1
-        cleanup_staging_fallback
-        if (( cleanup_ok == 0 )) && verify_cluster_cleanup && write_cleanup_verified_marker orchestrator_trap; then
-            rm -f -- "$cleanup_state"
-        else
-            rc=1
-            phase cleanup
-        fi
-    else
-        if ! write_cleanup_verified_marker no_cluster_resources; then
-            rc=1
-            phase cleanup
-        fi
-    fi
-    if [[ "$mode" == legacy ]]; then
-        export PPU_LEGACY_RETAINED=true RECIPE_OUTCOME=failure
-        (
-            cd "$raw" || exit 1
-            find . -type d -exec chmod 700 '{}' +
-            find . -type f -exec chmod 600 '{}' +
-            sums=$(mktemp)
-            find . -type f -print0 | sort -z | xargs -0 -r sha256sum > "$sums"
-            mv -- "$sums" SHA256SUMS
-        ) || { rc=1; export PPU_LEGACY_RETAINED=false; }
-        (( rc == 0 )) && export RECIPE_OUTCOME=success
-        local candidate
-        if ! candidate=$(mktemp 2>/dev/null) ||
-            ! python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$candidate" 2>/dev/null ||
-            ! python3 -I -B "$SCRIPT_DIR/recipe_publish.py" "$candidate" \
-                ppu-public/legacy.json "$public_summary" >&3 2>/dev/null; then
-            echo "::error::Single-device evidence could not be published" >&3
-            rc=1
-        fi
-        if [[ -n "$candidate" ]]; then
-            rm -- "$candidate" 2>/dev/null || rc=1
-        fi
-        if (( rc != 0 )); then
-            echo "::error::Legacy PPU cluster job failed" >&3
-        fi
-        exit "$rc"
-    fi
-    export RECIPE_OUTCOME=failure
-    (( rc == 0 )) && export RECIPE_OUTCOME=success
-    python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
-    if [[ ! -f "$raw/public-candidate.json" ]] ||
-        ! python3 -I -B "$SCRIPT_DIR/recipe_publish.py" "$raw/public-candidate.json" \
-            ppu-public/recipe.json "$public_summary" >&3; then
-        echo "::error::PPU cluster result could not be published" >&3
-        rc=1
-    fi
-    exit "$rc"
-}
-public_summary=${PPU_PUBLIC_SUMMARY:?}
-trap finish EXIT
-trap 'INPUT_WORKFLOW_STATUS=cancelled; exit 143' TERM
-trap 'INPUT_WORKFLOW_STATUS=cancelled; exit 130' INT
 
-phase runner_preflight
-[[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
-[[ ! -L "$GITHUB_WORKSPACE/.ppu-infra" && ! -L "$infra" ]]
-[[ "$(git -C "$infra" rev-parse HEAD)" == 96e25147971f5d2a04d828f8ad508cae38a4fa8a ]]
-command -v kubectl >/dev/null
-stage_root=${PPU_CI_K8S_STAGE_ROOT:?}
-[[ "$stage_root" == /* && -d "$stage_root" && ! -L "$stage_root" ]]
-SKIP_WHEEL_INSTALL=${PPU_CI_SKIP_WHEEL_INSTALL:-false}
-[[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
-EXPECTED_IMAGE_REPO=""
-EXPECTED_IMAGE_DIGEST=""
-RECIPE_TREE_SHA256=""
-EXEC_TIMEOUT_MINUTES=""
-RECIPE_NNODES=${RECIPE_NNODES:-1}
-[[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
-case "$mode" in
-    fast_sanity|model_sanity)
-        [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
-        export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
-        case "$PPU_CI_BOARD" in
-            ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
-            OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
-            *) exit 2 ;;
-        esac
-        PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
-            python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
-        INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
-        WORKER_POD_COUNT=$RECIPE_NNODES
-        if (( RECIPE_NNODES > 1 )); then
-            if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
-                echo "multi-node host access is not authorized for this run" >&2
-                exit 2
+persist_context() {
+    local ctx_tmp="${context_file}.tmp.$$"
+    python3 -I -B - "$ctx_tmp" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+payload = {
+    "raw": os.environ["raw"],
+    "log_dir": os.environ["log_dir"],
+    "stage_root": os.environ.get("stage_root", ""),
+    "mode": os.environ["mode"],
+    "worker_pod_count": int(os.environ.get("WORKER_POD_COUNT", "1")),
+    "input_nnodes": int(os.environ.get("INPUT_NNODES", "0")),
+    "input_namespace": os.environ.get("INPUT_NAMESPACE", "ppu-sched"),
+    "exec_timeout_minutes": os.environ.get("EXEC_TIMEOUT_MINUTES", ""),
+    "skip_wheel_install": os.environ.get("SKIP_WHEEL_INSTALL", "false"),
+    "expected_image_repo": os.environ.get("EXPECTED_IMAGE_REPO", ""),
+    "expected_image_digest": os.environ.get("EXPECTED_IMAGE_DIGEST", ""),
+    "recipe_tree_sha256": os.environ.get("RECIPE_TREE_SHA256", ""),
+    "scratch_root": os.environ.get("PPU_CI_K8S_HOST_SCRATCH_ROOT", ""),
+    "results_root": os.environ.get("PPU_CI_PRIVATE_RESULTS_ROOT", ""),
+    "runtime_digest": os.environ.get("PPU_CI_K8S_RUNTIME_DIGEST", ""),
+    "recipe_image_repo": os.environ.get("PPU_CI_RECIPE_IMAGE_REPO", ""),
+    "allowed_image_repos": os.environ.get("PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS", ""),
+    "allow_multinode": os.environ.get("PPU_CI_ALLOW_MULTINODE_HOST_ACCESS", "false"),
+    "run_id": os.environ.get("GITHUB_RUN_ID", "0"),
+    "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+}
+target = Path(sys.argv[1])
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+target.chmod(0o600)
+PY
+    mv -- "$ctx_tmp" "$context_file"
+}
+
+if [[ "$subcmd" == "--prepare" ]]; then
+    mode=${TIER:?}
+    root=${PPU_CI_K8S_HOST_SCRATCH_ROOT:-${PPU_CI_PRIVATE_RESULTS_ROOT:-}}
+    pod_root=${PPU_CI_K8S_PRIVATE_WORKER_ROOT:-}
+    if [[ "$root" != /* || "$pod_root" != /* || ! -d "$root" || -L "$root" ]]; then
+        echo "::error::PPU cluster private storage is not configured"
+        exit 2
+    fi
+    if ! raw=$(mktemp -d "$root/cluster.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.XXXXXXXX" 2>/dev/null); then
+        echo "::error::PPU cluster private storage is unavailable"
+        exit 2
+    fi
+
+    exec 3>&1 > "$raw/launcher.log" 2>&1
+    export PPU_CI_ARTIFACT_DIR="$raw" raw mode
+    unset CONTAINER_OPTIONS INPUT_HOST_VOLUMES
+    export INPUT_NAMESPACE=ppu-sched INPUT_NNODES=0 INPUT_LAUNCH_MODE=each-node
+    export INPUT_SOURCE_DIR=/workspace/source INPUT_DMESG_POLICY=never
+    export SKIP_WHEEL_INSTALL="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
+    export EXPECTED_IMAGE_REPO="" EXPECTED_IMAGE_DIGEST="" RECIPE_TREE_SHA256=""
+    export EXEC_TIMEOUT_MINUTES=""
+
+    rm -rf -- "${GITHUB_WORKSPACE:-$PWD}/ppu-public"
+    rm -f -- "$cleanup_verified_marker" "$cleanup_state" "$context_file"
+
+    runner_tmp_phys=$(python3 -I -B - "${RUNNER_TEMP:-/tmp}" "${GITHUB_WORKSPACE:-$PWD}" <<'PY'
+import os, sys
+from pathlib import Path
+
+runner_tmp = Path(sys.argv[1])
+workspace = Path(os.path.realpath(sys.argv[2]))
+if runner_tmp.is_symlink():
+    raise SystemExit(2)
+runner_tmp.mkdir(parents=True, exist_ok=True)
+phys = Path(os.path.realpath(runner_tmp))
+if phys == workspace or workspace in phys.parents or phys in workspace.parents:
+    raise SystemExit(2)
+print(phys)
+PY
+    ) || {
+        phase runner_preflight
+        echo "::error::Unable to resolve private log directory outside workspace" >&3
+        exit 2
+    }
+    stage_root=$(python3 -I -B - "$SCRIPT_DIR" "$GITHUB_WORKSPACE/.ppu-infra" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from recipe_cluster_config import staging_root
+print(staging_root(Path(sys.argv[2])))
+PY
+    ) || {
+        phase runner_preflight
+        exit 2
+    }
+    # Derive stage_root strictly from the pinned .ppu-infra/cluster-run script (ignoring any
+    # legacy runner PPU_CI_K8S_STAGE_ROOT value) so staging and cleanup paths never diverge.
+    export stage_root
+
+    if ! log_dir=$(mktemp -d "$runner_tmp_phys/ppu-cluster-logs.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.XXXXXXXX" 2>/dev/null); then
+        phase runner_preflight
+        echo "::error::Unable to allocate private log directory" >&3
+        exit 2
+    fi
+    chmod 0700 "$log_dir"
+    export log_dir
+
+    # Record durable cluster context early so --finalize can still publish failure provenance if --prepare aborts.
+    persist_context || {
+        rm -rf -- "$log_dir" 2>/dev/null || true
+        phase runner_preflight
+        exit 2
+    }
+
+    phase runner_preflight
+    [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
+    infra_root="$GITHUB_WORKSPACE/.ppu-infra"
+    [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == 12efc34a3d8faacaf0da1039f76532aadd58d9fe ]]
+    [[ "$stage_root" == /* && ! -L "$stage_root" ]]
+    [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
+    RECIPE_NNODES=${RECIPE_NNODES:-1}
+    [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
+    INPUT_HOST_VOLUMES=""
+    case "$mode" in
+        fast_sanity|model_sanity)
+            [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
+            export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
+            case "$PPU_CI_BOARD" in
+                ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
+                OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
+                *) exit 2 ;;
+            esac
+            PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
+                python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+            INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
+            WORKER_POD_COUNT=$RECIPE_NNODES
+            if (( RECIPE_NNODES > 1 )); then
+                if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
+                    echo "multi-node host access is not authorized for this run" >&2
+                    exit 2
+                fi
+                [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
+                INPUT_NNODES=$RECIPE_NNODES
+                mkdir -p "$raw/ranks/barrier"
+                for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do
+                    mkdir -p "$raw/ranks/rank-$_rank/results"
+                done
+                export CONTAINER_OPTIONS=$'privileged: true\nhost_ipc: true\nhost_network: true\nshm_size: "128Gi"'
+                INPUT_TIMEOUT_MINUTES=330
+                if [[ "$mode" == fast_sanity ]]; then
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
+                    [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+                    INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
+                fi
+            else
+                [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
+                INPUT_NNODES=0
+                export CONTAINER_OPTIONS='shm_size: "128Gi"'
+                INPUT_TIMEOUT_MINUTES=330
+                if [[ "$mode" == fast_sanity ]]; then
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+                    [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+                    INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
+                fi
             fi
-            [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
-            INPUT_NNODES=$RECIPE_NNODES
-            mkdir -p "$raw/ranks/barrier"
-            for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do
-                mkdir -p "$raw/ranks/rank-$_rank/results"
-            done
-            export CONTAINER_OPTIONS=$'privileged: true\nhost_ipc: true\nhost_network: true\nshm_size: "128Gi"'
-            INPUT_TIMEOUT_MINUTES=330
-            if [[ "$mode" == fast_sanity ]]; then
-                INPUT_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
-                EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
-                [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+            if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
+                export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
-        else
-            [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
-            INPUT_NNODES=0
-            export CONTAINER_OPTIONS='shm_size: "128Gi"'
-            INPUT_TIMEOUT_MINUTES=330
-            if [[ "$mode" == fast_sanity ]]; then
-                INPUT_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
-                EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
-                [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+            INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
+            resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
+                --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
+                --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
+            INPUT_IMAGE=$(jq -er '.pull_ref' <<< "$resolved_image_json")
+            EXPECTED_IMAGE_REPO=$(jq -er '.expected_repo' <<< "$resolved_image_json")
+            EXPECTED_IMAGE_DIGEST=$(jq -r '.expected_digest // ""' <<< "$resolved_image_json")
+            PPU_CI_RECIPE_IMAGE_KEY=$(jq -er '.image_key' <<< "$resolved_image_json")
+            [[ "$PPU_CI_RECIPE_IMAGE_KEY" =~ ^[0-9a-f]{64}$ ]]
+            [[ "${PPU_CI_JIT_ROOT:?}" == /* && "$PPU_CI_JIT_ROOT" != *[:,$'\r\n']* ]]
+            export INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
+            export PPU_CI_RECIPE_IMAGE_KEY RECIPE_NNODES WORKER_POD_COUNT
+            export EXPECTED_IMAGE_REPO EXPECTED_IMAGE_DIGEST
+            phase wheel_verification
+            if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
+                [[ -n "${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]
+                [[ ! -e wheels ]]
+                RECIPE_TREE_SHA256=$(python3 -I -B "$SCRIPT_DIR/recipe_bundle.py" checkout-digest "$PPU_CI_SOURCE_SHA")
+                [[ "$RECIPE_TREE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+                export PPU_CI_RECIPE_TREE_SHA256="$RECIPE_TREE_SHA256"
+            else
+                [[ -d wheels && ! -L wheels ]]
+                python3 -I -B "$SCRIPT_DIR/recipe_bundle.py" check wheels "$PPU_CI_SOURCE_SHA"
             fi
-        fi
-        if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
-            export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
-        fi
-        INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
-        resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
-            --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
-            --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
-        INPUT_IMAGE=$(jq -er '.pull_ref' <<< "$resolved_image_json")
-        EXPECTED_IMAGE_REPO=$(jq -er '.expected_repo' <<< "$resolved_image_json")
-        EXPECTED_IMAGE_DIGEST=$(jq -r '.expected_digest // ""' <<< "$resolved_image_json")
-        PPU_CI_RECIPE_IMAGE_KEY=$(jq -er '.image_key' <<< "$resolved_image_json")
-        [[ "$PPU_CI_RECIPE_IMAGE_KEY" =~ ^[0-9a-f]{64}$ ]]
-        [[ "${PPU_CI_JIT_ROOT:?}" == /* && "$PPU_CI_JIT_ROOT" != *[:,$'\r\n']* ]]
-        export INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
-        export PPU_CI_RECIPE_IMAGE_KEY
-        export RECIPE_NNODES
-        phase wheel_verification
-        if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
-            [[ -n "${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]
-            [[ ! -e wheels ]]
-            RECIPE_TREE_SHA256=$(python3 -I -B "$SCRIPT_DIR/recipe_bundle.py" checkout-digest "$PPU_CI_SOURCE_SHA")
-            [[ "$RECIPE_TREE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-            export PPU_CI_RECIPE_TREE_SHA256="$RECIPE_TREE_SHA256"
-        else
+            export PPU_CI_SKIP_WHEEL_INSTALL="$SKIP_WHEEL_INSTALL"
+            if [[ "$mode" == model_sanity ]]; then
+                (cd evalscope-wheels && sha256sum -- *.whl | cmp -s SHA256SUMS -)
+            fi
+            ;;
+        legacy)
+            [[ "$SKIP_WHEEL_INSTALL" == false ]]
+            [[ "$RECIPE_NNODES" == 1 && "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]
             [[ -d wheels && ! -L wheels ]]
-            python3 -I -B "$SCRIPT_DIR/recipe_bundle.py" check wheels "$PPU_CI_SOURCE_SHA"
-        fi
-        export PPU_CI_SKIP_WHEEL_INSTALL="$SKIP_WHEEL_INSTALL"
-        if [[ "$mode" == model_sanity ]]; then
-            (cd evalscope-wheels && sha256sum -- *.whl | cmp -s SHA256SUMS -)
-        fi
-        ;;
-    legacy)
-        [[ "$SKIP_WHEEL_INSTALL" == false ]]
-        [[ "$RECIPE_NNODES" == 1 && "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]
-        [[ -d wheels && ! -L wheels ]]
-        [[ "${PPU_CI_BOARD:?}" == ZW-M890P || "$PPU_CI_BOARD" == OAM-810E ]]
-        INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
-        INPUT_NPROC_PER_NODE=1
-        INPUT_TIMEOUT_MINUTES=45
-        INPUT_IMAGE=${PPU_CI_RUNTIME_IMAGE:?}
-        export CONTAINER_OPTIONS='shm_size: "16Gi"'
-        ;;
-    *) exit 2 ;;
-esac
-if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
-    (( RECIPE_NNODES == 1 && INPUT_NNODES == 0 )) || exit 2
-    [[ "$CONTAINER_OPTIONS" != *privileged* &&
-       "$CONTAINER_OPTIONS" != *host_network* &&
-       "$CONTAINER_OPTIONS" != *host_ipc* &&
-       "$CONTAINER_OPTIONS" != *host_pid* ]] || exit 2
-fi
-export INPUT_NNODES INPUT_NODE_SELECTOR INPUT_NPROC_PER_NODE INPUT_TIMEOUT_MINUTES INPUT_IMAGE
-export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
-PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
-export PPU_CI_WORKER_ARTIFACT_DIR
-USER_ENV_JSON=$(python3 -I -B - <<'PY'
+            [[ "${PPU_CI_BOARD:?}" == ZW-M890P || "$PPU_CI_BOARD" == OAM-810E ]]
+            INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
+            INPUT_NPROC_PER_NODE=1
+            INPUT_TIMEOUT_MINUTES=45
+            INPUT_IMAGE=${PPU_CI_RUNTIME_IMAGE:?}
+            export CONTAINER_OPTIONS='shm_size: "16Gi"'
+            ;;
+        *) exit 2 ;;
+    esac
+    if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
+        (( RECIPE_NNODES == 1 && INPUT_NNODES == 0 )) || exit 2
+        [[ "$CONTAINER_OPTIONS" != *privileged* &&
+           "$CONTAINER_OPTIONS" != *host_network* &&
+           "$CONTAINER_OPTIONS" != *host_ipc* &&
+           "$CONTAINER_OPTIONS" != *host_pid* ]] || exit 2
+    fi
+
+    export INPUT_NNODES INPUT_NODE_SELECTOR INPUT_NPROC_PER_NODE INPUT_TIMEOUT_MINUTES INPUT_IMAGE EXEC_TIMEOUT_MINUTES
+    if [[ -n "$EXEC_TIMEOUT_MINUTES" ]]; then
+        export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s $(( EXEC_TIMEOUT_MINUTES * 60 ))s bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
+    else
+        export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
+    fi
+    PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
+    export PPU_CI_WORKER_ARTIFACT_DIR
+
+    USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
 import os
 import re
@@ -420,9 +490,13 @@ from recipe_cluster_config import PINNED_MODEL_REVISION_SPECS
 keys = ["TIER", "PPU_CI_SOURCE_SHA", "PPU_CI_WORKER_ARTIFACT_DIR"]
 if os.environ["TIER"] == "legacy":
     keys += [
-        "PPU_CI_TARGET_MODEL_PATH", "PPU_CI_EAGLE3_MODEL_PATH",
-        "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
+        "PPU_CI_TARGET_MODEL_PATH",
+        "PPU_CI_EAGLE3_MODEL_PATH",
+        "PPU_CI_DFLASH_MODEL_PATH",
+        "PPU_CI_EVAL_CACHE",
     ]
+    if os.environ.get("PPU_CI_SMALL_MODEL_PATH"):
+        keys.append("PPU_CI_SMALL_MODEL_PATH")
 else:
     keys += [
         "MODEL_KEY",
@@ -453,7 +527,7 @@ if os.environ["TIER"] != "legacy":
         values["PPU_CI_HF_MODEL_REVISION"] = revision
         values["PPU_CI_HF_MODEL_REVISION_REPO"] = pinned_repo
 for key, value in values.items():
-    if not value or any(ord(char) < 32 for char in value):
+    if not value or "," in value or any(ord(char) < 32 for char in value):
         raise ValueError("invalid worker input")
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
@@ -469,60 +543,315 @@ for key, value in values.items():
             raise ValueError("expected an absolute worker path")
 print(json.dumps(values))
 PY
+    )
+    export USER_ENV_JSON
+    EXTRA_ENV=$(jq -r 'to_entries | map("\(.key)=\(.value)") | join(",")' <<< "$USER_ENV_JSON")
+
+    # Persist durable cleanup state BEFORE deleting .ppu-infra or emitting ready output.
+    mkdir -p -- "$(dirname -- "$cleanup_state")"
+    jq -n \
+        --arg job_name "" \
+        --arg namespace "$INPUT_NAMESPACE" \
+        --argjson nnodes "$INPUT_NNODES" \
+        --arg source_stage_dir "" \
+        --arg stage_root "$stage_root" \
+        --arg log_dir "$log_dir" \
+        --arg run_id "${GITHUB_RUN_ID:-0}" \
+        --arg run_attempt "${GITHUB_RUN_ATTEMPT:-1}" \
+        '{job_name:$job_name, namespace:$namespace, nnodes:$nnodes, source_stage_dir:$source_stage_dir, stage_root:$stage_root, log_dir:$log_dir, run_id:$run_id, run_attempt:$run_attempt}' \
+        > "${cleanup_state}.tmp"
+    mv -- "${cleanup_state}.tmp" "$cleanup_state"
+    [[ -s "$cleanup_state" ]]
+    persist_context
+
+    # Remove .ppu-infra so cluster-run stage-source.sh never tars it into the worker source archive.
+    rm -rf -- "$infra_root"
+    phase cluster_submit
+
+    # Mask every internal path, image ref, and log directory on fd 3 BEFORE writing outputs
+    # so step headers in the downstream `uses: t-head/ci-infra/cluster-run@...` step stay private.
+    for _secret_val in \
+        "$INPUT_IMAGE" \
+        "$EXPECTED_IMAGE_REPO" \
+        "${PPU_CI_JIT_ROOT:-}" \
+        "${INPUT_HOST_VOLUMES:-}" \
+        "$log_dir" \
+        "$raw" \
+        "$root" \
+        "$pod_root" \
+        "$stage_root" \
+        "${PPU_CI_K8S_STAGE_ROOT:-}" \
+        "$PPU_CI_WORKER_ARTIFACT_DIR" \
+        "${PPU_CI_HF_CACHE_ROOT:-}" \
+        "${PPU_CI_GSM8K_PATH:-}" \
+        "${PPU_CI_TARGET_MODEL_PATH:-}" \
+        "${PPU_CI_EAGLE3_MODEL_PATH:-}" \
+        "${PPU_CI_DFLASH_MODEL_PATH:-}" \
+        "${PPU_CI_EVAL_CACHE:-}" \
+        "${PPU_CI_SMALL_MODEL_PATH:-}"; do
+        emit_mask "$_secret_val"
+    done
+    if [[ -n "${PPU_CI_HF_MODEL_REVISION_REPO:-}" ]]; then
+        emit_mask "${PPU_CI_HF_MODEL_REVISION_REPO}"
+    fi
+
+    _delim="__PPU_OUT_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \t\r\n')__"
+    {
+        printf 'launch_mode=%s\n' "$INPUT_LAUNCH_MODE"
+        printf 'nnodes=%s\n' "$INPUT_NNODES"
+        printf 'nproc_per_node=%s\n' "$INPUT_NPROC_PER_NODE"
+        printf 'command=%s\n' "$INPUT_COMMAND"
+        printf 'image=%s\n' "$INPUT_IMAGE"
+        printf 'namespace=%s\n' "$INPUT_NAMESPACE"
+        printf 'timeout_minutes=%s\n' "$INPUT_TIMEOUT_MINUTES"
+        printf 'host_volumes=%s\n' "${INPUT_HOST_VOLUMES:-}"
+        printf 'extra_env=%s\n' "$EXTRA_ENV"
+        printf 'source_dir=%s\n' "$INPUT_SOURCE_DIR"
+        printf 'node_selector=%s\n' "$INPUT_NODE_SELECTOR"
+        printf 'dmesg_policy=%s\n' "$INPUT_DMESG_POLICY"
+        printf 'log_dir=%s\n' "$log_dir"
+        printf 'container_options<<%s\n%s\n%s\n' "$_delim" "$CONTAINER_OPTIONS" "$_delim"
+        printf 'ready=true\n'
+    } >> "$GITHUB_OUTPUT"
+    exit 0
+fi
+
+# --finalize
+public_summary=${PPU_PUBLIC_SUMMARY:?}
+PREPARE_OUTCOME=${PREPARE_OUTCOME:-failure}
+CLUSTER_OUTCOME=${CLUSTER_OUTCOME:-skipped}
+WORKFLOW_CANCELLED=${WORKFLOW_CANCELLED:-false}
+JOB_NAME=${CLUSTER_JOB_NAME:-}
+INPUT_JOB_STATUS=${CLUSTER_JOB_STATUS:-}
+queue_s=${CLUSTER_QUEUE_SECONDS:-}
+
+if [[ ! -f "$context_file" || -L "$context_file" ]]; then
+    if [[ ! -f "$cleanup_state" ]]; then
+        write_cleanup_verified_marker no_cluster_resources || true
+    fi
+    echo "::error::Cluster prepare context missing; unable to finalize private evidence" >&2
+    exit 1
+fi
+
+ctx_exports=$(python3 -I -B - "$context_file" <<'PY'
+import json, shlex, sys
+from pathlib import Path
+
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+fields = {
+    "raw": str(doc["raw"]),
+    "log_dir": str(doc["log_dir"]),
+    "stage_root": str(doc.get("stage_root", "")),
+    "mode": str(doc["mode"]),
+    "WORKER_POD_COUNT": str(int(doc.get("worker_pod_count", 1))),
+    "INPUT_NNODES": str(int(doc.get("input_nnodes", 0))),
+    "INPUT_NAMESPACE": str(doc.get("input_namespace", "ppu-sched")),
+    "SKIP_WHEEL_INSTALL": str(doc.get("skip_wheel_install", "false")),
+    "EXPECTED_IMAGE_REPO": str(doc.get("expected_image_repo", "")),
+    "EXPECTED_IMAGE_DIGEST": str(doc.get("expected_image_digest", "")),
+    "RECIPE_TREE_SHA256": str(doc.get("recipe_tree_sha256", "")),
+    "CTX_SCRATCH_ROOT": str(doc.get("scratch_root", "")),
+    "CTX_RESULTS_ROOT": str(doc.get("results_root", "")),
+    "CTX_RUNTIME_DIGEST": str(doc.get("runtime_digest", "")),
+    "CTX_RECIPE_IMAGE_REPO": str(doc.get("recipe_image_repo", "")),
+    "CTX_ALLOWED_REPOS": str(doc.get("allowed_image_repos", "")),
+    "CTX_ALLOW_MULTINODE": str(doc.get("allow_multinode", "false")),
+    "CTX_RUN_ID": str(doc.get("run_id", "0")),
+    "CTX_RUN_ATTEMPT": str(doc.get("run_attempt", "1")),
+}
+for k, v in fields.items():
+    print(f"{k}={shlex.quote(v)}")
+PY
 )
-export USER_ENV_JSON
+eval "$ctx_exports"
+export TIER="${TIER:-$mode}"
 
-# Transfer the candidate revision, its Git metadata and checked wheel bundle.
-# Cluster Run translates the CPU runner's staging mount into the worker view.
-phase cluster_submit
-job_hash=$(printf '%s' "$raw" | sha256sum | cut -c1-16)
-stage_nonce=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \t\r\n')
-[[ "$stage_nonce" =~ ^[0-9a-f]{8}$ ]]
-export JOB_NAME="sglang-recipe-$job_hash"
-stage_dir="${stage_root%/}/$JOB_NAME.$stage_nonce"
-export SOURCE_STAGE_DIR="$stage_dir/source.tar.gz"
-# Persist the cleanup record BEFORE allocating the staging directory, writing
-# the tarball, or submitting, so any interruption after allocation always leaves
-# durable state for failsafe cleanup.
-mkdir -p -- "$(dirname -- "$cleanup_state")"
-jq -n \
-    --arg job_name "$JOB_NAME" \
-    --arg namespace "$INPUT_NAMESPACE" \
-    --argjson nnodes "$INPUT_NNODES" \
-    --arg source_stage_dir "$SOURCE_STAGE_DIR" \
-    '{job_name:$job_name, namespace:$namespace, nnodes:$nnodes, source_stage_dir:$source_stage_dir}' \
-    > "${cleanup_state}.tmp"
-mv -- "${cleanup_state}.tmp" "$cleanup_state"
-[[ -s "$cleanup_state" ]]
-mkdir -m 0700 -- "$stage_dir"
-tar -czf "$SOURCE_STAGE_DIR" --exclude='./.ppu-infra' --exclude='./.ppu-trusted-ci' \
-    --exclude='./.git/config' \
-    --exclude='./.git/config.worktree' --exclude='./.git/hooks' \
-    --exclude='./.git/modules' --exclude='./.git/worktrees' -C "$GITHUB_WORKSPACE" .
-run_backend cluster_submit "$infra/submit.sh"
-[[ $(read_output job_status) == scheduled ]]
-export JOB_START_TIME JOB_DEADLINE
-JOB_START_TIME=$(read_output start_time)
-JOB_DEADLINE=$(read_output deadline)
-[[ "$JOB_START_TIME" =~ ^[0-9]+$ && "$JOB_DEADLINE" =~ ^[0-9]+$ ]]
-if [[ -n "$EXEC_TIMEOUT_MINUTES" ]]; then
-    scheduled_epoch=$(resolve_scheduled_epoch "$WORKER_POD_COUNT")
-    [[ "$scheduled_epoch" =~ ^[0-9]+$ ]] || exit 1
-    JOB_DEADLINE=$(( scheduled_epoch + EXEC_TIMEOUT_MINUTES * 60 ))
+[[ -n "${PPU_CI_K8S_HOST_SCRATCH_ROOT:-}" || -z "${CTX_SCRATCH_ROOT:-}" ]] || export PPU_CI_K8S_HOST_SCRATCH_ROOT="$CTX_SCRATCH_ROOT"
+[[ -n "${PPU_CI_PRIVATE_RESULTS_ROOT:-}" || -z "${CTX_RESULTS_ROOT:-}" ]] || export PPU_CI_PRIVATE_RESULTS_ROOT="$CTX_RESULTS_ROOT"
+[[ -n "${PPU_CI_K8S_RUNTIME_DIGEST:-}" || -z "${CTX_RUNTIME_DIGEST:-}" ]] || export PPU_CI_K8S_RUNTIME_DIGEST="$CTX_RUNTIME_DIGEST"
+[[ -n "${PPU_CI_RECIPE_IMAGE_REPO:-}" || -z "${CTX_RECIPE_IMAGE_REPO:-}" ]] || export PPU_CI_RECIPE_IMAGE_REPO="$CTX_RECIPE_IMAGE_REPO"
+[[ -n "${PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS:-}" || -z "${CTX_ALLOWED_REPOS:-}" ]] || export PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS="$CTX_ALLOWED_REPOS"
+[[ -n "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-}" ]] || export PPU_CI_ALLOW_MULTINODE_HOST_ACCESS="$CTX_ALLOW_MULTINODE"
+
+eff_run_id="${GITHUB_RUN_ID:-${CTX_RUN_ID:-0}}"
+eff_run_attempt="${GITHUB_RUN_ATTEMPT:-${CTX_RUN_ATTEMPT:-1}}"
+export GITHUB_RUN_ID="$eff_run_id"
+export GITHUB_RUN_ATTEMPT="$eff_run_attempt"
+LOCAL_STAGE_TARBALL=""
+if [[ "$eff_run_id" =~ ^[1-9][0-9]*$ && "$eff_run_attempt" =~ ^[1-9][0-9]*$ ]]; then
+    LOCAL_STAGE_TARBALL="/tmp/source-${eff_run_id}-${eff_run_attempt}.tar.gz"
 fi
 
-phase cluster_worker
-run_backend cluster_worker "$infra/monitor.sh"
-INPUT_JOB_STATUS=$(read_output job_status)
-[[ "$INPUT_JOB_STATUS" == succeeded ]]
-queue_s=$(read_output queue_duration_seconds)
-[[ "$queue_s" =~ ^[0-9]+$ ]] || exit 1
-if [[ "$mode" != legacy ]]; then
-    # Kubelet reports the resolved pullable image reference for every worker Pod.
-    phase image_resolution
-    collect_pod_statuses
-    record_runtime_image
-    jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" > "$raw/summary.tmp"
-    mv -- "$raw/summary.tmp" "$raw/results/summary.json"
+if [[ -z "${JOB_NAME:-}" && -f "$cleanup_state" && ! -L "$cleanup_state" ]]; then
+    JOB_NAME=$(python3 -I -B - "$cleanup_state" <<'PY' 2>/dev/null || true
+import json, re, sys
+from pathlib import Path
+val = str(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("job_name", ""))
+if val and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", val):
+    print(val)
+PY
+    )
 fi
-INPUT_WORKFLOW_STATUS=success
+
+if [[ -z "${JOB_NAME:-}" && -n "${log_dir:-}" && -d "$log_dir" && ! -L "$log_dir" ]]; then
+    for _cand in "$log_dir"/*; do
+        [[ -d "$_cand" && ! -L "$_cand" ]] || continue
+        _base=$(basename -- "$_cand")
+        [[ "$_base" == "_setup" ]] && continue
+        if [[ "$_base" =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]]; then
+            JOB_NAME="$_base"
+            break
+        fi
+    done
+fi
+
+SOURCE_STAGE_DIR=""
+if [[ -n "${JOB_NAME:-}" && -n "${stage_root:-}" ]]; then
+    SOURCE_STAGE_DIR="${stage_root%/}/${eff_run_id}-${eff_run_attempt}/${JOB_NAME}/source.tar.gz"
+fi
+
+state_sync_ok=true
+if [[ -n "${JOB_NAME:-}" && -f "$cleanup_state" && ! -L "$cleanup_state" ]]; then
+    if jq \
+        --arg job_name "$JOB_NAME" \
+        --arg source_stage_dir "$SOURCE_STAGE_DIR" \
+        '. + {job_name:$job_name, source_stage_dir:$source_stage_dir}' \
+        "$cleanup_state" > "${cleanup_state}.tmp.$$" 2>/dev/null &&
+        mv -- "${cleanup_state}.tmp.$$" "$cleanup_state" 2>/dev/null; then
+        state_sync_ok=true
+    else
+        rm -f -- "${cleanup_state}.tmp.$$" 2>/dev/null || true
+        state_sync_ok=false
+    fi
+fi
+
+exec 3>&1 >> "$raw/launcher.log" 2>&1
+export PPU_CI_ARTIFACT_DIR="$raw"
+
+if [[ "$WORKFLOW_CANCELLED" == true || "$PREPARE_OUTCOME" == cancelled || "$CLUSTER_OUTCOME" == cancelled || "$INPUT_JOB_STATUS" == cancelled ]]; then
+    INPUT_WORKFLOW_STATUS=cancelled
+    rc=1
+elif [[ "$PREPARE_OUTCOME" == success && "$CLUSTER_OUTCOME" == success && "$INPUT_JOB_STATUS" == succeeded ]]; then
+    INPUT_WORKFLOW_STATUS=success
+    rc=0
+else
+    INPUT_WORKFLOW_STATUS=failure
+    rc=1
+fi
+export INPUT_WORKFLOW_STATUS
+
+set +e
+append_cluster_logs
+if [[ "$PREPARE_OUTCOME" == success && -n "${JOB_NAME:-}" ]] &&
+    [[ -s "$log_dir/$JOB_NAME/monitor.log" || -f "$raw/worker-phase.txt" ]]; then
+    phase cluster_worker
+fi
+collect_pod_statuses
+
+if (( rc == 0 )); then
+    [[ "$queue_s" =~ ^[0-9]+$ ]] || rc=1
+    if (( rc == 0 )) && [[ "$mode" != legacy ]]; then
+        phase image_resolution
+        if ! record_runtime_image; then
+            rc=1
+        elif ! jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" > "$raw/summary.tmp" ||
+            ! mv -- "$raw/summary.tmp" "$raw/results/summary.json"; then
+            rc=1
+        fi
+    fi
+else
+    if [[ "$mode" != legacy && ! -f "$raw/provenance.json" ]]; then
+        record_runtime_image || true
+    fi
+fi
+
+# Clean up live Pods (triggering SIGTERM partial-log & phase flush into $raw), Services,
+# PodGroups, and staging artifacts BEFORE retain(), without clobbering recipe-phase.txt on success.
+cluster_clean_ok=true
+local_cleanup_marker_source="orchestrator_trap"
+if [[ -n "${JOB_NAME:-}" ]]; then
+    if ! cleanup_cluster_and_staging; then
+        cluster_clean_ok=false
+        rc=1
+        phase cleanup
+    fi
+else
+    local_cleanup_marker_source="no_cluster_resources"
+    if [[ -n "${LOCAL_STAGE_TARBALL:-}" ]]; then
+        rm -f -- "$LOCAL_STAGE_TARBALL" 2>/dev/null || true
+        if [[ -e "$LOCAL_STAGE_TARBALL" || -L "$LOCAL_STAGE_TARBALL" ]]; then
+            cluster_clean_ok=false
+        fi
+    fi
+    if [[ -z "${log_dir:-}" || ! -d "$log_dir" || -L "$log_dir" ]]; then
+        cluster_clean_ok=false
+    fi
+    if [[ "$cluster_clean_ok" != true ]]; then
+        rc=1
+        phase cleanup
+    fi
+fi
+
+export RECIPE_OUTCOME=failure
+if (( rc == 0 )); then
+    export RECIPE_OUTCOME=success
+elif [[ "$INPUT_WORKFLOW_STATUS" == cancelled ]]; then
+    export RECIPE_OUTCOME=cancelled
+fi
+
+if [[ "$mode" == legacy ]]; then
+    export PPU_LEGACY_RETAINED=true
+    (
+        cd "$raw" || exit 1
+        find . -type d -exec chmod 700 '{}' +
+        find . -type f -exec chmod 600 '{}' +
+        sums=$(mktemp)
+        find . -type f -print0 | sort -z | xargs -0 -r sha256sum > "$sums"
+        mv -- "$sums" SHA256SUMS
+    ) || { rc=1; export PPU_LEGACY_RETAINED=false; }
+    (( rc == 0 )) && export RECIPE_OUTCOME=success || export RECIPE_OUTCOME=failure
+    candidate=""
+    if ! candidate=$(mktemp 2>/dev/null) ||
+        ! python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$candidate" 2>/dev/null; then
+        echo "::error::Single-device evidence could not be published" >&3
+        rc=1
+    fi
+    if [[ "$cluster_clean_ok" == true ]]; then
+        if ! finalize_local_cleanup "$local_cleanup_marker_source"; then
+            rc=1
+            phase cleanup
+            if [[ -n "$candidate" ]]; then
+                patch_candidate_cleanup_failure "$candidate" || true
+            fi
+        fi
+    fi
+    if [[ -z "$candidate" || ! -f "$candidate" ]] ||
+        ! python3 -I -B "$SCRIPT_DIR/recipe_publish.py" "$candidate" \
+            ppu-public/legacy.json "$public_summary" >&3 2>/dev/null; then
+        echo "::error::Single-device evidence could not be published" >&3
+        rc=1
+    fi
+    if [[ -n "$candidate" ]]; then
+        rm -f -- "$candidate" 2>/dev/null || rc=1
+    fi
+    if (( rc != 0 )); then
+        echo "::error::Legacy PPU cluster job failed" >&3
+    fi
+    exit "$rc"
+fi
+
+python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
+if [[ "$cluster_clean_ok" == true ]]; then
+    if ! finalize_local_cleanup "$local_cleanup_marker_source"; then
+        rc=1
+        phase cleanup
+        patch_candidate_cleanup_failure "$raw/public-candidate.json" || true
+    fi
+fi
+if [[ ! -f "$raw/public-candidate.json" ]] ||
+    ! python3 -I -B "$SCRIPT_DIR/recipe_publish.py" "$raw/public-candidate.json" \
+        ppu-public/recipe.json "$public_summary" >&3; then
+    echo "::error::PPU cluster result could not be published" >&3
+    rc=1
+fi
+exit "$rc"
