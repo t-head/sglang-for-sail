@@ -318,6 +318,8 @@ def validate_input_length(
                 f"{len(req.origin_input_ids)=}, {max_req_input_len=}."
             )
             req.origin_input_ids = req.origin_input_ids[:max_req_input_len]
+            if req.token_type_ids is not None:
+                req.token_type_ids = req.token_type_ids[:max_req_input_len]
             return None
         else:
             # OpenAI-compatible clients (e.g. LiteLLM) recognize a context
