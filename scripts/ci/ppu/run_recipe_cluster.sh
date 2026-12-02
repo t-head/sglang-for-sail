@@ -9,6 +9,8 @@ if [[ -n "${PPU_CI_K8S_CONFIG_SHA256:-}" &&
 fi
 
 mode=${TIER:?}
+evidence_name=legacy
+[[ "$mode" != unit_tests ]] || evidence_name=unit-tests
 root=${PPU_CI_K8S_HOST_SCRATCH_ROOT:-${PPU_CI_PRIVATE_RESULTS_ROOT:-}}
 pod_root=${PPU_CI_K8S_PRIVATE_WORKER_ROOT:-}
 if [[ "$root" != /* || "$pod_root" != /* || ! -d "$root" || -L "$root" ]]; then
@@ -97,7 +99,7 @@ finish() {
     fi
     if [[ -n "$JOB_NAME" && -n "$SOURCE_STAGE_DIR" ]]; then
         timeout 15s kubectl -n "$INPUT_NAMESPACE" get pod "$JOB_NAME-worker-0" -o json > "$raw/pod-status.json" || true
-        if [[ "$mode" != legacy && ! -f "$raw/provenance.json" && -s "$raw/pod-status.json" ]]; then
+        if [[ "$mode" != legacy && "$mode" != unit_tests && ! -f "$raw/provenance.json" && -s "$raw/pod-status.json" ]]; then
             record_runtime_image "$raw/pod-status.json" || true
         fi
         if ! bash "$infra/cleanup.sh" ||
@@ -107,7 +109,7 @@ finish() {
             phase cleanup
         fi
     fi
-    if [[ "$mode" == legacy ]]; then
+    if [[ "$mode" == legacy || "$mode" == unit_tests ]]; then
         export PPU_LEGACY_RETAINED=true RECIPE_OUTCOME=failure
         (
             cd "$raw" || exit 1
@@ -122,7 +124,7 @@ finish() {
         if ! candidate=$(mktemp 2>/dev/null) ||
             ! python3 -B scripts/ci/ppu/recipe_report.py "$candidate" 2>/dev/null ||
             ! python3 -B scripts/ci/ppu/recipe_publish.py "$candidate" \
-                ppu-public/legacy.json "$public_summary" >&3 2>/dev/null; then
+                "ppu-public/$evidence_name.json" "$public_summary" >&3 2>/dev/null; then
             echo "::error::Single-device evidence could not be published" >&3
             rc=1
         fi
@@ -130,7 +132,7 @@ finish() {
             rm -- "$candidate" 2>/dev/null || rc=1
         fi
         if (( rc != 0 )); then
-            echo "::error::Legacy PPU cluster job failed" >&3
+            echo "::error::Single-device PPU cluster job failed" >&3
         fi
         exit "$rc"
     fi
@@ -206,13 +208,21 @@ case "$mode" in
             (cd evalscope-wheels && sha256sum -- *.whl | cmp -s SHA256SUMS -)
         fi
         ;;
-    legacy)
+    legacy|unit_tests)
         [[ "$SKIP_WHEEL_INSTALL" == false ]]
         [[ -d wheels && ! -L wheels ]]
         [[ "${PPU_CI_BOARD:?}" == ZW-M890P || "$PPU_CI_BOARD" == OAM-810E ]]
         INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
         INPUT_NPROC_PER_NODE=1
         INPUT_TIMEOUT_MINUTES=45
+        if [[ "$mode" == unit_tests ]]; then
+            case "${PPU_CI_SUITE:?}" in
+                stage-a-test-1-gpu-ppu|stage-b-test-1-gpu-ppu) ;;
+                *) exit 2 ;;
+            esac
+            INPUT_TIMEOUT_MINUTES=90
+            python3 -B scripts/ci/ppu/recipe_bundle.py check wheels "$PPU_CI_SOURCE_SHA"
+        fi
         INPUT_IMAGE=${PPU_CI_RUNTIME_IMAGE:?}
         export CONTAINER_OPTIONS='shm_size: "16Gi"'
         ;;
@@ -233,11 +243,15 @@ sys.path.insert(0, "scripts/ci/ppu")
 from recipe_cluster_config import PINNED_MODEL_REVISION_SPECS
 
 keys = ["TIER", "PPU_CI_SOURCE_SHA", "PPU_CI_WORKER_ARTIFACT_DIR"]
-if os.environ["TIER"] == "legacy":
-    keys += [
-        "PPU_CI_TARGET_MODEL_PATH", "PPU_CI_EAGLE3_MODEL_PATH",
-        "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
-    ]
+if os.environ["TIER"] in ("legacy", "unit_tests"):
+    keys += ["PPU_CI_BOARD"]
+    if os.environ["TIER"] == "unit_tests":
+        keys += ["PPU_CI_SUITE"]
+    if os.environ["TIER"] == "legacy" or os.environ["PPU_CI_SUITE"] == "stage-a-test-1-gpu-ppu":
+        keys += [
+            "PPU_CI_TARGET_MODEL_PATH", "PPU_CI_EAGLE3_MODEL_PATH",
+            "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
+        ]
 else:
     keys += [
         "MODEL_KEY",
@@ -252,7 +266,7 @@ else:
     if os.environ["TIER"] == "model_sanity":
         keys += ["PPU_CI_GSM8K_PATH"]
 values = {key: os.environ[key] for key in keys}
-if os.environ["TIER"] != "legacy":
+if os.environ["TIER"] not in ("legacy", "unit_tests"):
     spec = PINNED_MODEL_REVISION_SPECS.get(os.environ["MODEL_KEY"])
     if spec is not None:
         revision_key, pinned_repo = spec
@@ -266,6 +280,7 @@ for key, value in values.items():
         raise ValueError("invalid worker input")
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
+        "PPU_CI_SUITE",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -303,7 +318,7 @@ phase cluster_worker
 run_backend cluster_worker "$infra/monitor.sh"
 INPUT_JOB_STATUS=$(read_output job_status)
 [[ "$INPUT_JOB_STATUS" == succeeded ]]
-if [[ "$mode" != legacy ]]; then
+if [[ "$mode" != legacy && "$mode" != unit_tests ]]; then
     # The kubelet reports the worker's resolved pullable image reference.
     phase image_resolution
     timeout 15s kubectl -n "$INPUT_NAMESPACE" get pod "$JOB_NAME-worker-0" -o json > "$raw/pod-status.json"

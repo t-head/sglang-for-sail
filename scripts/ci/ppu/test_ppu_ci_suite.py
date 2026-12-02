@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -52,54 +52,6 @@ class TestPPUCISuite(unittest.TestCase):
             ],
             ["core/test_basic_sanity_eagle3.py", "core/test_basic_sanity_dflash.py"],
         )
-
-    def test_runtime_requires_both_sanity_files_to_pass(self):
-        source = Path(__file__).with_name("build_and_test.sh").read_text()
-        marker = 'cd "$artifacts"\n'
-        self.assertIn(marker, source)
-        script = (
-            "\n".join(source.splitlines()[:2])
-            + "\n"
-            + marker
-            + source.split(marker, 1)[1]
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo with spaces"
-            (root / "scripts/ci/ppu").mkdir(parents=True)
-            artifacts = root / "artifacts"
-            artifacts.mkdir()
-            (root / "scripts/ci/ppu/run_speculative_sanity.py").write_text(
-                "import os, sys\n"
-                "print(os.environ['FIXTURE_SUMMARY'], file=sys.stderr)\n"
-                "sys.exit(int(os.environ['FIXTURE_EXIT']))\n"
-            )
-            for summary, exit_code, expected in (
-                ("Test Summary: 2/2 passed", 0, 0),
-                ("Test Summary: 0/0 passed", 0, 1),
-                ("Test Summary: 1/1 passed", 0, 1),
-                ("Test Summary: 1/2 passed", 0, 1),
-                ("Test Summary: 3/3 passed", 0, 1),
-                ("Test Summary: 2/2 passed", 7, 7),
-                ("Test Summary: 2/2 passed (incomplete)", 0, 1),
-                ("", 0, 1),
-            ):
-                with self.subTest(summary=summary, exit_code=exit_code):
-                    result = subprocess.run(
-                        ["bash", "-c", script],
-                        env=dict(
-                            os.environ,
-                            repo=str(root),
-                            artifacts=str(artifacts),
-                            FIXTURE_SUMMARY=summary,
-                            FIXTURE_EXIT=str(exit_code),
-                        ),
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    self.assertEqual(
-                        result.returncode, expected, result.stdout + result.stderr
-                    )
 
 
 class TestPPUCIWorkflow(unittest.TestCase):
@@ -161,7 +113,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
 
     def test_cluster_jobs_use_fresh_approval_and_thead_cpu_runner(self):
         for name, cluster_jobs in (
-            ("pr-test-ppu", ("ppu-cluster-config", "ppu-legacy-sanity")),
+            (
+                "pr-test-ppu",
+                ("ppu-cluster-config", "ppu-legacy-sanity", "ppu-unit-tests"),
+            ),
             ("nightly-test-ppu", ("cluster-preflight", "recipe-sanity")),
         ):
             with self.subTest(workflow=name):
@@ -189,6 +144,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
         self.assertIn(
             "bash scripts/ci/ppu/run_selftests.sh", selftests["steps"][-1]["run"]
         )
+        self.assertIn(
+            "pip install --quiet PyYAML huggingface-hub tabulate",
+            selftests["steps"][-1]["run"],
+        )
         for job in ("ppu-build", "ppu-cluster-config"):
             self.assertCountEqual(
                 self.jobs[job]["needs"], ["check-changes", "ppu-ci-selftest"]
@@ -206,6 +165,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 "ppu-build",
                 "ppu-cluster-config",
                 "ppu-fast-sanity",
+                "ppu-unit-tests",
             ],
         )
         self.assertEqual(
@@ -249,7 +209,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         self.assertIn(
             "github.event.pull_request.head.sha", check["outputs"]["source-sha"]
         )
-        for name in ("ppu-build", "ppu-legacy-sanity"):
+        for name in ("ppu-build", "ppu-legacy-sanity", "ppu-unit-tests"):
             with self.subTest(job=name):
                 job = self.jobs[name]
                 checkout = next(
@@ -324,6 +284,69 @@ class TestPPUCIWorkflow(unittest.TestCase):
             "${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}",
         )
 
+    def test_ut_matrix_reuses_build_and_runs_both_suites_on_both_boards(self):
+        job = self.jobs["ppu-unit-tests"]
+        self.assertCountEqual(
+            job["needs"],
+            ["check-changes", "pr-gate", "ppu-build", "ppu-cluster-config"],
+        )
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual(
+            job["strategy"]["matrix"],
+            {
+                "suite": ["stage-a-test-1-gpu-ppu", "stage-b-test-1-gpu-ppu"],
+                "board": ["ZW-M890P", "OAM-810E"],
+            },
+        )
+        self.assertIn("inputs.preflight_only != true", job["if"])
+        self.assertIn("inputs.run_legacy_sanity != true", job["if"])
+        self.assertEqual(job["env"]["TIER"], "unit_tests")
+        self.assertEqual(job["env"]["PPU_CI_SUITE"], "${{ matrix.suite }}")
+        download = next(
+            step
+            for step in job["steps"]
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        )
+        self.assertEqual(
+            download["with"]["artifact-ids"],
+            "${{ needs.ppu-build.outputs.wheel-artifact-id }}",
+        )
+        evidence = next(step for step in job["steps"] if step.get("id") == "evidence")
+        self.assertIn("recipe_publish.py --verify-only", evidence["run"])
+        self.assertIn('--cluster-outcome "$CLUSTER_OUTCOME"', evidence["run"])
+
+    def test_preflight_skips_only_build_and_ut(self):
+        job = self.jobs["pr-test-ppu-finish"]
+        for dependency in (None, *job["needs"]):
+            with self.subTest(dependency=dependency):
+                needs = {name: {"result": "success"} for name in job["needs"]}
+                for name in ("ppu-build", "ppu-unit-tests"):
+                    needs[name]["result"] = "skipped"
+                if dependency:
+                    needs[dependency]["result"] = (
+                        "success"
+                        if dependency in ("ppu-build", "ppu-unit-tests")
+                        else "skipped"
+                    )
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", job["steps"][0]["run"]],
+                    env=dict(
+                        os.environ,
+                        NEEDS_JSON=json.dumps(needs),
+                        PREFLIGHT_ONLY="true",
+                        SANITY_RESULT="success",
+                        PPU_IN_SCOPE="true",
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode == 0,
+                    dependency is None,
+                    result.stdout + result.stderr,
+                )
+
     def test_finish_requires_each_recipe_dependency_when_in_scope(self):
         job = self.jobs["pr-test-ppu-finish"]
         finish = job["steps"][0]
@@ -354,6 +377,296 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             status in allowed,
                             result.stdout + result.stderr,
                         )
+
+
+class TestPPUUnitTests(unittest.TestCase):
+    @staticmethod
+    def load_runner(run_unittest_files):
+        import types
+
+        spec = importlib.util.spec_from_file_location(
+            "ppu_suite_runner_fixture", RUNNER
+        )
+        runner = importlib.util.module_from_spec(spec)
+        utils = types.ModuleType("sglang.test.ci.ci_utils")
+        utils.run_unittest_files = run_unittest_files
+        with patch.dict(
+            sys.modules, {REGISTRY_MODULE: registry, "sglang.test.ci.ci_utils": utils}
+        ):
+            spec.loader.exec_module(runner)
+        return runner
+
+    def test_registered_suites_match_workflow_and_runner(self):
+        runner = self.load_runner(lambda *args, **kwargs: 0)
+        files = [
+            str(path)
+            for path in (RUNNER.parent / "registered").rglob("*.py")
+            if path.name not in ("conftest.py", "__init__.py")
+        ]
+        tests = registry.collect_tests(files, sanity_check=True)
+        runner.validate_all_suites(tests)
+        suites = {
+            test.effective_suite
+            for test in tests
+            if test.backend == registry.HWBackend.PPU
+        }
+        workflow = yaml.safe_load(
+            (RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml").read_text()
+        )
+        matrix_suites = workflow["jobs"]["ppu-unit-tests"]["strategy"]["matrix"][
+            "suite"
+        ]
+        self.assertEqual(suites, set(matrix_suites))
+        self.assertEqual(suites, set(runner.PER_COMMIT_SUITES[registry.HWBackend.PPU]))
+        for suite in suites:
+            enabled, _ = runner.filter_tests(tests, registry.HWBackend.PPU, [suite])
+            self.assertTrue(enabled)
+
+    def test_runner_automatically_discovers_new_registered_files(self):
+        execute = Mock(return_value=0)
+        runner = self.load_runner(execute)
+        for suite in runner.PER_COMMIT_SUITES[registry.HWBackend.PPU]:
+            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for suffix, options in (
+                    ("disabled", ", disabled='not supported'"),
+                    ("nightly", ", nightly=True"),
+                ):
+                    (root / f"test_{suffix}.py").write_text(
+                        f"register_ppu_ci(1, suite={suite!r}{options})\n"
+                        "if __name__ == '__main__':\n    unittest.main()\n"
+                    )
+                expected = set()
+                for name in ("initial", "newly_registered"):
+                    path = root / f"test_{name}.py"
+                    path.write_text(
+                        f"register_ppu_ci(1, suite={suite!r})\n"
+                        "if __name__ == '__main__':\n    unittest.main()\n"
+                    )
+                    expected.add(str(path))
+                    with (
+                        self.subTest(added=name),
+                        patch.object(
+                            runner.glob,
+                            "glob",
+                            return_value=[str(path) for path in root.glob("*.py")],
+                        ),
+                        patch.object(runner, "pretty_print_tests"),
+                        patch.object(
+                            sys, "argv", [str(RUNNER), "--hw", "ppu", "--suite", suite]
+                        ),
+                        self.assertRaises(SystemExit) as result,
+                    ):
+                        runner.main()
+                    self.assertEqual(result.exception.code, 0)
+                    self.assertCountEqual(
+                        [test.filename for test in execute.call_args.args[0]], expected
+                    )
+
+    def test_ut_entry_runs_selected_suite_and_rejects_empty_or_incomplete_runs(self):
+        source = Path(__file__).with_name("build_and_test.sh").read_text()
+        script = "\n".join(source.splitlines()[:2]) + '\ncd "$artifacts"\n'
+        script += source.split('cd "$artifacts"\n', 1)[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo with spaces"
+            artifacts = repo / "artifacts"
+            artifacts.mkdir(parents=True)
+            (repo / "test").mkdir()
+            args_path = artifacts / "args.json"
+            (repo / "test/run_suite.py").write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['FIXTURE_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
+                "print(os.environ['FIXTURE_OUTPUT'], file=sys.stderr)\n"
+                "sys.exit(int(os.environ['FIXTURE_EXIT']))\n"
+            )
+            for suite in ("stage-a-test-1-gpu-ppu", "stage-b-test-1-gpu-ppu"):
+                for summary, code, expected in (
+                    ("Test Summary: 1/1 passed", 0, 0),
+                    ("Test Summary: 3/3 passed", 0, 0),
+                    ("Test Summary: 0/0 passed", 0, 1),
+                    ("Test Summary: 1/2 passed", 0, 1),
+                    ("Test Summary: 3/3 passed", 7, 7),
+                    ("Test Summary: 3/3 passed (incomplete)", 0, 1),
+                    ("Test Summary: 3/3 passed\nTest Summary: 3/3 passed", 0, 1),
+                    ("", 0, 1),
+                ):
+                    with self.subTest(suite=suite, summary=summary, code=code):
+                        result = subprocess.run(
+                            ["bash", "-c", script],
+                            env=dict(
+                                os.environ,
+                                repo=str(repo),
+                                artifacts=str(artifacts),
+                                phase="ut",
+                                PPU_CI_SUITE=suite,
+                                FIXTURE_OUTPUT=summary,
+                                FIXTURE_EXIT=str(code),
+                                FIXTURE_ARGS=str(args_path),
+                            ),
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self.assertEqual(
+                            result.returncode, expected, result.stdout + result.stderr
+                        )
+                        self.assertEqual(
+                            json.loads((artifacts / "args.json").read_text()),
+                            [
+                                "--hw",
+                                "ppu",
+                                "--suite",
+                                suite,
+                                "--timeout-per-file",
+                                "1200",
+                                "--continue-on-error",
+                            ],
+                        )
+                        self.assertEqual(
+                            (artifacts / "suite.log").read_text(), summary + "\n"
+                        )
+                        record = json.loads(
+                            (artifacts / "unit-summary.json").read_text()
+                        )
+                        self.assertEqual(record["outcome"] == "pass", expected == 0)
+
+    def test_public_ut_evidence_is_bound_to_suite_board_and_sha(self):
+        import io
+
+        from recipe_publish import UT_SCHEMA
+        from recipe_publish import main as verify
+        from recipe_publish import publish, validate
+        from recipe_report import ut_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(
+                os.environ,
+                TIER="unit_tests",
+                PPU_CI_SOURCE_SHA="a" * 40,
+                PPU_CI_BOARD="ZW-M890P",
+                PPU_CI_SUITE="stage-a-test-1-gpu-ppu",
+                PPU_LEGACY_RETAINED="true",
+                RECIPE_OUTCOME="success",
+            )
+            (root / "unit-summary.json").write_text(
+                json.dumps({"passed": 9, "total": 9, "outcome": "pass"})
+            )
+            record = ut_result(env, root)
+            self.assertEqual(record["schema"], UT_SCHEMA)
+            candidate = root / "public.json"
+            console = io.StringIO()
+            publish(record, candidate, root / "summary", console)
+            self.assertEqual(json.loads(console.getvalue()), record)
+            for key, value in (
+                ("total", 0),
+                ("passed", 8),
+                ("passed", True),
+                ("private_retention", False),
+                ("suite", "private/path"),
+                ("diagnostic", "/private/log"),
+            ):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    validate({**record, key: value})
+            for key, value in (
+                (None, None),
+                ("PPU_CI_SOURCE_SHA", "b" * 40),
+                ("PPU_CI_BOARD", "OAM-810E"),
+                ("PPU_CI_SUITE", "stage-b-test-1-gpu-ppu"),
+                ("TIER", "legacy"),
+            ):
+                with (
+                    self.subTest(key=key),
+                    patch.dict(os.environ, env if key is None else {**env, key: value}),
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "recipe_publish",
+                            "--verify-only",
+                            "--cluster-outcome",
+                            "success",
+                            str(candidate),
+                        ],
+                    ),
+                ):
+                    self.assertEqual(verify(), 0 if key is None else 1)
+            self.assertEqual(
+                ut_result({**env, "RECIPE_OUTCOME": "failure"}, root)["outcome"], "fail"
+            )
+            (root / "unit-summary.json").unlink()
+            self.assertEqual(ut_result(env, root)["outcome"], "fail")
+
+
+class TestPPUUnitCluster(unittest.TestCase):
+    def test_ut_cluster_routes_one_device_and_passes_worker_inputs(self):
+        source = Path(__file__).with_name("run_recipe_cluster.sh").read_text()
+        script = 'case "$mode" in\n' + source.split('case "$mode" in\n', 1)[1]
+        script = script.split("export USER_ENV_JSON\n", 1)[0]
+        script += 'printf "%s\\n" "$INPUT_NPROC_PER_NODE/$INPUT_TIMEOUT_MINUTES/$INPUT_NODE_SELECTOR/$INPUT_IMAGE" "$USER_ENV_JSON"\n'
+        model_paths = {
+            key: f"/models/{name}"
+            for key, name in (
+                ("PPU_CI_TARGET_MODEL_PATH", "target"),
+                ("PPU_CI_EAGLE3_MODEL_PATH", "eagle3"),
+                ("PPU_CI_DFLASH_MODEL_PATH", "dflash"),
+                ("PPU_CI_EVAL_CACHE", "eval"),
+            )
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts/ci/ppu"
+            scripts.mkdir(parents=True)
+            (root / "wheels").mkdir()
+            shutil.copy(Path(__file__).with_name("recipe_cluster_config.py"), scripts)
+            (scripts / "recipe_bundle.py").write_text(
+                "import os, sys\n"
+                "assert sys.argv[1:] == ['check', 'wheels', os.environ['PPU_CI_SOURCE_SHA']]\n"
+            )
+            for suite in ("stage-a-test-1-gpu-ppu", "stage-b-test-1-gpu-ppu"):
+                for board in ("ZW-M890P", "OAM-810E"):
+                    with self.subTest(suite=suite, board=board):
+                        env = dict(
+                            os.environ,
+                            TIER="unit_tests",
+                            mode="unit_tests",
+                            SKIP_WHEEL_INSTALL="false",
+                            PPU_CI_SOURCE_SHA="a" * 40,
+                            PPU_CI_SUITE=suite,
+                            PPU_CI_BOARD=board,
+                            PPU_CI_RUNTIME_IMAGE="registry.example/runtime:fixture",
+                            raw="/private/run",
+                            pod_root="/private/worker",
+                            **model_paths,
+                        )
+                        result = subprocess.run(
+                            ["bash", "-euo", "pipefail", "-c", script],
+                            cwd=root,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        request, worker = result.stdout.splitlines()
+                        self.assertEqual(
+                            request,
+                            f"1/90/board-type={board}/{env['PPU_CI_RUNTIME_IMAGE']}",
+                        )
+                        expected = {
+                            key: env[key]
+                            for key in (
+                                "TIER",
+                                "PPU_CI_SOURCE_SHA",
+                                "PPU_CI_SUITE",
+                                "PPU_CI_BOARD",
+                            )
+                        }
+                        expected["PPU_CI_WORKER_ARTIFACT_DIR"] = "/private/worker/run"
+                        if suite == "stage-a-test-1-gpu-ppu":
+                            expected.update(model_paths)
+                        self.assertEqual(json.loads(worker), expected)
 
 
 class TestPPUManualSelftests(unittest.TestCase):
@@ -530,6 +843,69 @@ class TestPPURuntimeCache(unittest.TestCase):
 
 
 class TestPPUBuildProvenance(unittest.TestCase):
+    def test_sail_build_and_install_include_platform_and_test_extras(self):
+        directory = Path(__file__).parent
+        build = (directory / "build_and_test.sh").read_text()
+        self.assertLess(
+            build.index('cp "$work/source/python/pyproject_other.toml"'),
+            build.index("python3 -m build --wheel"),
+        )
+        self.assertLess(
+            build.index("collect-dev-sail"),
+            build.index(
+                "sha256sum source-sha.txt ./*.whl ./runtime-deps/*.whl > SHA256SUMS"
+            ),
+        )
+        for filename, snapshot in (
+            ("build_and_test.sh", 'python3 "$checker" snapshot'),
+            ("recipe_container.sh", 'python3 -I -B "$checker" snapshot'),
+        ):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                wheels = root / "wheel house"
+                (wheels / "runtime-deps").mkdir(parents=True)
+                sglang = wheels / "sglang-0.5.23-py3-none-any.whl"
+                kernel = wheels / "sglang_kernel-0.4.9-py3-none-any.whl"
+                tabulate = wheels / "runtime-deps/tabulate-0.9.0-py3-none-any.whl"
+                for path in (sglang, kernel, tabulate):
+                    path.touch()
+                source = (directory / filename).read_text()
+                script = "native_wheels=()\n" + source.split("native_wheels=()\n", 1)[1]
+                script = script.split(snapshot, 1)[0]
+                mock = (
+                    'python3() { printf "%s\\t" "$@" >> "$FIXTURE_COMMANDS"; '
+                    'printf "\\n" >> "$FIXTURE_COMMANDS"; '
+                    'if [[ "$*" == *" missing-dev-sail "* ]]; then '
+                    f'printf "%s\\n" "{tabulate}"; fi; }}\n'
+                )
+                log = root / "commands"
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", mock + script],
+                    env=dict(
+                        os.environ,
+                        wheel_dir=str(wheels),
+                        checker="check_dependencies.py",
+                        FIXTURE_COMMANDS=str(log),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [
+                    line.rstrip("\t").split("\t")
+                    for line in log.read_text().splitlines()
+                ]
+                installs = [args for args in calls if "pip" in args]
+                self.assertEqual(len(installs), 2)
+                self.assertIn(f"{sglang}[all_sail,test]", installs[0])
+                self.assertIn(str(kernel), installs[0])
+                self.assertIn(str(tabulate), installs[1])
+                for args in installs:
+                    self.assertIn("--no-deps", args)
+                    self.assertIn("--no-index", args)
+                self.assertIn("--protected-only", source)
+
     def test_build_rejects_wrong_revision_and_uncommitted_inputs(self):
         """HEAD alone cannot identify a build that also consumes uncommitted files."""
         source = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"

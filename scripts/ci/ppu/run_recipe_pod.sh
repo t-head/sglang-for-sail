@@ -25,9 +25,11 @@ cd /workspace/source
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
 export PPU_CI_WHEEL_DIR="$PWD/wheels" PPU_CI_RECIPE_SOURCE_DIR="$PWD"
 [[ $(git rev-parse HEAD) == "${PPU_CI_SOURCE_SHA:?}" ]]
-if [[ "$TIER" == legacy ]]; then
+if [[ "$TIER" == legacy || "$TIER" == unit_tests ]]; then
     export SGLANG_TEST_METRICS_FILE="$PPU_CI_ARTIFACT_DIR/suite-metrics.jsonl"
-    bash scripts/ci/ppu/build_and_test.sh test
+    phase=test
+    [[ "$TIER" != unit_tests ]] || phase=ut
+    bash scripts/ci/ppu/build_and_test.sh "$phase"
     exit
 fi
 printf '%s\n' wheel_verification > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from recipe_diagnostics import failure_reason
-from recipe_publish import LEGACY_CASES, LEGACY_SCHEMA
+from recipe_publish import LEGACY_CASES, LEGACY_SCHEMA, UT_SCHEMA, validate_ut
 from recipe_retention import retain
 
 
@@ -44,12 +44,45 @@ def legacy_result(env, source):
     }
 
 
+def ut_result(env, source):
+    summary = source / "unit-summary.json"
+    counters = {"passed": 0, "total": 0, "outcome": "fail"}
+    if summary.exists():
+        if (
+            summary.is_symlink()
+            or not summary.is_file()
+            or summary.stat().st_size > 4096
+        ):
+            raise ValueError("invalid private PPU UT summary")
+        counters = json.loads(summary.read_text())
+        if set(counters) != {"passed", "total", "outcome"}:
+            raise ValueError("invalid private PPU UT counters")
+    result = {
+        "schema": UT_SCHEMA,
+        "source_sha": env["PPU_CI_SOURCE_SHA"],
+        "board": env["PPU_CI_BOARD"],
+        "suite": env["PPU_CI_SUITE"],
+        "private_retention": env["PPU_LEGACY_RETAINED"] == "true",
+        "passed": counters["passed"],
+        "total": counters["total"],
+        "outcome": "pass"
+        if env["RECIPE_OUTCOME"] == "success" and counters["outcome"] == "pass"
+        else "fail",
+    }
+    validate_ut(result)
+    return result
+
+
 def main():
     env = os.environ.copy()
     source = Path(env["PPU_CI_ARTIFACT_DIR"])
     outcome = env["RECIPE_OUTCOME"]
-    if env["TIER"] == "legacy":
-        result = legacy_result(env, source)
+    if env["TIER"] in ("legacy", "unit_tests"):
+        result = (
+            legacy_result(env, source)
+            if env["TIER"] == "legacy"
+            else ut_result(env, source)
+        )
         Path(sys.argv[1]).write_text(json.dumps(result, allow_nan=False) + "\n")
         return 0
     try:

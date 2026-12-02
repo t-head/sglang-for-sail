@@ -32,14 +32,21 @@ trap cleanup EXIT
 python3 -I -B "$checker" snapshot "$artifact_dir/dependencies-before.json"
 if [[ "$skip_wheel_install" == false ]]; then
     # The release image owns the SDK, PyTorch, DeepGEMM, FlashMLA and EvalScope.
-    python3 -I -B -m pip install --no-deps --no-index --force-reinstall "$wheel_dir/"*.whl
-    missing=$(python3 -I -B "$checker" missing-wheels "$wheel_dir/runtime-deps")
+    native_wheels=()
+    for wheel in "$wheel_dir/"*.whl; do
+        if [[ ${wheel##*/} == sglang-* ]]; then
+            wheel="${wheel}[all_sail,test]"
+        fi
+        native_wheels+=("$wheel")
+    done
+    python3 -I -B -m pip install --no-deps --no-index --force-reinstall "${native_wheels[@]}"
+    missing=$(python3 -I -B "$checker" missing-dev-sail "$wheel_dir")
     if [[ -n "$missing" ]]; then
         mapfile -t extra <<< "$missing"
-        python3 -I -B -m pip install --no-deps --no-index "${extra[@]}"
+        python3 -I -B -m pip install --upgrade --no-deps --no-index "${extra[@]}"
     fi
     python3 -I -B "$checker" snapshot "$artifact_dir/dependencies-after.json"
-    python3 -I -B "$checker" check "$artifact_dir/dependencies-before.json" "$artifact_dir/dependencies-after.json"
+    python3 -I -B "$checker" check "$artifact_dir/dependencies-before.json" "$artifact_dir/dependencies-after.json" --protected-only
 fi
 if [[ "${2:-}" == model_sanity && -n "${PPU_CI_EVAL_WHEEL_DIR:-}" ]]; then
     phase eval_environment

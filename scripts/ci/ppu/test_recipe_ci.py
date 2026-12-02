@@ -2815,7 +2815,7 @@ exit 1
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 4}
+        expected_counts = {"pr-test-ppu.yml": 5, "nightly-test-ppu.yml": 4}
         for filename, expected_candidate_count in expected_counts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
