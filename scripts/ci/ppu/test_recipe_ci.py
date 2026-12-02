@@ -9712,6 +9712,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             (fake_bin / "gh").chmod(0o755)
 
+            last_plan_outputs: dict[str, str] = {}
+
             def run_plan(label: str, multinode_approved: bool) -> list[int]:
                 out = root / f"out-{label}-{multinode_approved}"
                 out.write_text("", encoding="utf-8")
@@ -9751,6 +9753,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 parsed = dict(
                     line.split("=", 1) for line in out.read_text().splitlines()
                 )
+                last_plan_outputs.clear()
+                last_plan_outputs.update(parsed)
                 return [
                     len(json.loads(parsed[k])["include"])
                     for k in ("models", "models_810e", "multinode_models")
@@ -9906,39 +9910,84 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
 
-            # 7a) Planner also deduplicates multi-node models if a prior non-gang-only run
-            #     already scheduled the multi-node workload (or nightly sees an active gang job).
-            runs_json.write_text(
-                json.dumps(
-                    {
-                        "workflow_runs": [
-                            {"id": 100, "status": "in_progress", "conclusion": None}
-                        ]
-                    }
+            # 7a) Planner deduplicates active (queued) and succeeded gang jobs, but retries
+            #     failed or timed-out gang jobs instead of emitting deduped_noop=true.
+            for (
+                run_status,
+                run_conclusion,
+                gang_status,
+                gang_concl,
+                exp_multi,
+                exp_nightly,
+                exp_noop,
+            ) in (
+                ("in_progress", None, "queued", None, [0, 0, 0], [12, 8, 0], "true"),
+                (
+                    "completed",
+                    "failure",
+                    "completed",
+                    "success",
+                    [0, 0, 0],
+                    [12, 8, 0],
+                    "true",
                 ),
-                encoding="utf-8",
-            )
-            jobs_json.write_text(
-                json.dumps(
-                    {
-                        "jobs": [
-                            {
-                                "name": "release-v100 / Model Sanity (glm-5.3)",
-                                "status": "queued",
-                                "conclusion": None,
-                            },
-                            {
-                                "name": "release-v100 / Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
-                                "status": "queued",
-                                "conclusion": None,
-                            },
-                        ]
-                    }
+                (
+                    "completed",
+                    "failure",
+                    "completed",
+                    "failure",
+                    [0, 0, 1],
+                    [12, 8, 1],
+                    "false",
                 ),
-                encoding="utf-8",
-            )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 0])
-            self.assertEqual(run_plan("run-ci-ppu-nightly", True), [12, 8, 0])
+                (
+                    "completed",
+                    "failure",
+                    "completed",
+                    "timed_out",
+                    [0, 0, 1],
+                    [12, 8, 1],
+                    "false",
+                ),
+            ):
+                with self.subTest(gang_status=gang_status, gang_concl=gang_concl):
+                    runs_json.write_text(
+                        json.dumps(
+                            {
+                                "workflow_runs": [
+                                    {
+                                        "id": 100,
+                                        "status": run_status,
+                                        "conclusion": run_conclusion,
+                                    }
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    jobs_json.write_text(
+                        json.dumps(
+                            {
+                                "jobs": [
+                                    {
+                                        "name": "release-v100 / Model Sanity (glm-5.3)",
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                    },
+                                    {
+                                        "name": "release-v100 / Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
+                                        "status": gang_status,
+                                        "conclusion": gang_concl,
+                                    },
+                                ]
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(run_plan("run-ci-ppu-multinode", True), exp_multi)
+                    self.assertEqual(last_plan_outputs["deduped_noop"], exp_noop)
+                    self.assertEqual(run_plan("run-ci-ppu-nightly", True), exp_nightly)
+                    self.assertEqual(last_plan_outputs["deduped_noop"], "false")
 
             # 7b) End-to-end two-event replay with ppu_approval.cjs across both arrival orders
             #     and both label-visibility timings: qwen3.8-2.4t-mxfp4 is scheduled once.

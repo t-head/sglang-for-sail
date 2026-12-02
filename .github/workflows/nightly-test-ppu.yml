@@ -306,7 +306,9 @@ jobs:
                         | [$jobs[]
                            | select(.name | startswith($prefix))
                            | select(.name | test(", [0-9]+x8\\)$"))
-                           | select(.conclusion != "skipped" and .conclusion != "cancelled" and ($trigger == "run-ci-ppu-multinode" or .conclusion != "failure"))] as $gang_jobs
+                           | select(.conclusion != "skipped" and .conclusion != "cancelled")] as $gang_jobs
+                        | [$gang_jobs[]
+                           | select(((.status // "") != "completed" and .conclusion == null) or .conclusion == "success")] as $covered_gang_jobs
                         | (any($jobs[]; (.name == "pr-gate" or (.name | startswith("pr-gate /"))) and .status == "completed" and .conclusion == "success")) as $gate_ok
                         | (any($jobs[]; .name == "plan" and .status == "completed" and .conclusion == "success")) as $plan_ok
                         | (any($jobs[]; .name == "plan" and (.status != "completed" or .conclusion == "success"))) as $plan_alive
@@ -321,7 +323,7 @@ jobs:
                            else
                              0
                            end) as $single_count
-                        | ([$gang_jobs[] | .name | ltrimstr($prefix) | sub(", [0-9]+x8\\)$"; "")]) as $gang_names
+                        | ([$covered_gang_jobs[] | .name | ltrimstr($prefix) | sub(", [0-9]+x8\\)$"; "")]) as $gang_names
                         | {
                             single: $single_count,
                             gang: (if ($trigger == "run-ci-ppu-nightly" or $single_count > 0) then $gang_names else [] end)
