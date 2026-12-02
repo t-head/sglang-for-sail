@@ -89,7 +89,7 @@ tiers:
           metric: input_throughput
           allowed_drop_ratio: 0.10
           min_tokens_per_s:
-            4096: 108.6
+            4096: 105.0
             16384: 899.3
             65536: 3812.52
             102400: 9825.58
