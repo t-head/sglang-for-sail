@@ -7,7 +7,7 @@ name: PR Test (PPU)
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
-    branches: ['yuhe/v1.0.0', 'release/v0.5.23']
+    branches: ['release/v1.0.0', 'release/v0.5.23']
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
@@ -103,13 +103,13 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
-  yuhe-v100:
+  release-v100:
     needs: pr-gate
     if: >-
       github.event_name == 'pull_request_target' &&
       needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.target_branch == 'yuhe/v1.0.0'
-    uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@yuhe/v1.0.0
+      needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
+    uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@release/v1.0.0
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
       run_all_tests: false
@@ -147,18 +147,15 @@ jobs:
             echo '::error::Fork PRs require an isolated PPU executor.'
             exit 1
           fi
-          printf '%s\n' '::error::Select release/v0.5.23, yuhe/v1.0.0, or main as the workflow branch (--ref) when dispatching pr-test-ppu.yml.'
+          printf '%s\n' '::error::Select release/v0.5.23, release/v1.0.0, or main as the workflow branch (--ref) when dispatching pr-test-ppu.yml.'
           exit 1
 
   pr-test-ppu-finish:
     name: >-
-      ${{ (needs.pr-gate.result == 'skipped' ||
-           (needs.pr-gate.result == 'success' && needs.pr-gate.outputs.skip_optional_check == 'true')) &&
+      ${{ needs.pr-gate.result == 'skipped' &&
           'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}
-    needs: [pr-gate, release-v0523, yuhe-v100]
-    if: >-
-      always() && needs.pr-gate.result != 'skipped' &&
-      (needs.pr-gate.result != 'success' || needs.pr-gate.outputs.skip_optional_check != 'true')
+    needs: [pr-gate, release-v0523, release-v100]
+    if: always() && needs.pr-gate.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

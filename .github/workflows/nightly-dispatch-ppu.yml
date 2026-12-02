@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       target_ref:
-        description: 'Supported release branch or its current head SHA (default: yuhe/v1.0.0)'
+        description: 'Supported release branch or its current head SHA (default: release/v1.0.0)'
         type: string
-        default: 'yuhe/v1.0.0'
+        default: 'release/v1.0.0'
       model_filter:
         description: 'Optional comma-separated Recipe model policy slugs (blank = all)'
         type: string
@@ -121,7 +121,7 @@ jobs:
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.v100 != ''
     # GitHub requires a literal reusable-workflow ref. The v1 workflow
     # approves and checks out the selected v1 source branch or SHA.
-    uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@yuhe/v1.0.0
+    uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v1.0.0
     with:
       target_ref: ${{ needs.plan.outputs.v100 }}
       model_filter: ${{ inputs.model_filter || '' }}
