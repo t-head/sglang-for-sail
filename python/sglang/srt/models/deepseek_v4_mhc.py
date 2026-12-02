@@ -706,7 +706,9 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig, forward_batch: Optional[ForwardBatch]) -> bool:
+def _can_use_mega_mhc(
+    cfg: HcConfig, forward_batch: Optional[ForwardBatch], *, local_extend: bool
+) -> bool:
     return (
         cfg.pre_from_prev
         and cfg.mult == 4
@@ -714,8 +716,8 @@ def _can_use_mega_mhc(cfg: HcConfig, forward_batch: Optional[ForwardBatch]) -> b
         and not get_forward().sp_active
         and forward_batch is not None
         and (
-            can_use_mega_mhc_prefill(forward_batch)
-            or can_use_mega_mhc_decode(forward_batch)
+            (local_extend and can_use_mega_mhc_prefill(forward_batch))
+            or (get_platform().is_sail and can_use_mega_mhc_decode(forward_batch))
         )
     )
 
@@ -749,12 +751,11 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
         and next.hc.cfg.pre_from_prev
         and next.hc.cfg.mult == cfg.mult
         and next.hc.cfg.hidden == cfg.hidden
         and not next.hc.cfg.cp_prefill
-        and _can_use_mega_mhc(cfg, forward_batch)
+        and _can_use_mega_mhc(cfg, forward_batch, local_extend=next.extend)
         and y.shape[0] > 0
     ):
         next_hc = next.hc

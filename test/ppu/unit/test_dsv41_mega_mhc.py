@@ -388,7 +388,9 @@ def mhc_namespace(namespace):
         run_deferred_attn_stats_fork=lambda: None,
         get_forward=lambda: flags,
         get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
-        get_platform=lambda: SimpleNamespace(is_blackwell=False, is_sm90=False),
+        get_platform=lambda: SimpleNamespace(
+            is_blackwell=False, is_sm90=False, is_sail=True
+        ),
         DECODE_POST_COMBINE_MAX_ROWS=256,
         _is_hip=False,
         _is_npu=False,
@@ -545,7 +547,9 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 ("mult", 3),
             ):
                 cfg = self.cfg._replace(**{field: value})
-                self.assertFalse(self.ns["_can_use_mega_mhc"](cfg, self.batch))
+                self.assertFalse(
+                    self.ns["_can_use_mega_mhc"](cfg, self.batch, local_extend=True)
+                )
             with self.ns["get_forward"]().scoped(sp_active=True):
                 state = self.boundary()
                 self.assertIsNone(state.input)
@@ -578,7 +582,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             updated, normalized = Tensor((4096, 4, 5120)), Tensor((4096, 5120))
             combined.mhc_post_combine_norm_prefill = lambda *args: (updated, normalized)
             self.ns["get_platform"] = lambda: SimpleNamespace(
-                is_blackwell=True, is_sm90=False
+                is_blackwell=True, is_sm90=False, is_sail=False
             )
             with patch.dict(sys.modules, {combined.__name__: combined}):
                 state = self.boundary(inputs(4096))
@@ -590,6 +594,8 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
     def test_decode_verify_boundaries_reuse_carried_pre_and_next_stats(self):
         env = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_DECODE
         self.batch.forward_mode.is_extend_without_speculative = lambda: False
+        # The actual Decode and Target Verify boundaries are not local extends.
+        self.next = self.next._replace(extend=False)
         with env.override(True):
             for verify in (False, True):
                 self.batch.forward_mode.is_decode = lambda: not verify
@@ -605,6 +611,25 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 )
         self.assertEqual(self.backend.mega_mhc.call_count, 2)
         self.kernels.mhc_post.assert_not_called()
+
+    def test_decode_verify_keep_unfused_boundary_when_disabled_or_not_sail(self):
+        env = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_DECODE
+        self.batch.forward_mode.is_extend_without_speculative = lambda: False
+        self.next = self.next._replace(extend=False)
+        for verify in (False, True):
+            self.batch.forward_mode.is_decode = lambda: not verify
+            self.batch.forward_mode.is_target_verify = lambda: verify
+            for sail, enabled in ((True, False), (False, True)):
+                with self.subTest(verify=verify, sail=sail, enabled=enabled):
+                    self.ns["get_platform"] = lambda: SimpleNamespace(
+                        is_blackwell=False, is_sm90=False, is_sail=sail
+                    )
+                    with env.override(enabled):
+                        state = self.boundary(inputs(rows=3))
+                    self.assertIsNone(state.input)
+                    self.assertIsNone(state.stats)
+        self.backend.mega_mhc.assert_not_called()
+        self.assertEqual(self.kernels.mhc_post.call_count, 4)
 
     def test_missing_api_and_decode_keep_original_state_chain(self):
         args = inputs()
