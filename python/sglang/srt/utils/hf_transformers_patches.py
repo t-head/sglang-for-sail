@@ -22,155 +22,22 @@ Call ``apply_all_hf_patches()`` before any ``from_pretrained`` call; it is
 idempotent.
 """
 
-import contextlib
-import functools
-import hashlib
+import errno
 import importlib.abc
 import importlib.util
 import inspect
 import logging
 import os
+import shutil
 import sys
-import tempfile
-import threading
-from typing import Optional
-
-try:
-    import fcntl as _fcntl
-except ImportError:
-    _fcntl = None
+import uuid
+from pathlib import Path
 
 # Plain logger: importing sglang.srt.utils here would pull torch and triton
 # into every importer of this module.
 logger = logging.getLogger(__name__)
 
 _applied = False
-
-
-class _HFDynamicModuleLockState:
-    def __init__(self) -> None:
-        self.rlock = threading.RLock()
-        self.depth = 0
-        self.fd: Optional[int] = None
-
-
-_HF_DYNMOD_STATES_GUARD = threading.Lock()
-_HF_DYNMOD_STATES: dict[str, _HFDynamicModuleLockState] = {}
-
-
-def _get_hf_dynmod_state(key: str) -> _HFDynamicModuleLockState:
-    with _HF_DYNMOD_STATES_GUARD:
-        state = _HF_DYNMOD_STATES.get(key)
-        if state is None:
-            state = _HFDynamicModuleLockState()
-            _HF_DYNMOD_STATES[key] = state
-        return state
-
-
-def _reset_hf_dynmod_states_after_fork() -> None:
-    """Drop inherited lock state in forked children without unlocking parent."""
-    global _HF_DYNMOD_STATES_GUARD
-    for state in list(_HF_DYNMOD_STATES.values()):
-        fd = state.fd
-        state.fd = None
-        state.depth = 0
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    _HF_DYNMOD_STATES.clear()
-    _HF_DYNMOD_STATES_GUARD = threading.Lock()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_hf_dynmod_states_after_fork)
-
-
-def _resolve_hf_modules_cache_dir() -> str:
-    hub_mod = sys.modules.get("transformers.utils.hub")
-    if hub_mod is not None:
-        hub_modules_cache = getattr(hub_mod, "HF_MODULES_CACHE", None)
-        if isinstance(hub_modules_cache, (str, os.PathLike)):
-            return os.path.realpath(os.path.expanduser(os.fspath(hub_modules_cache)))
-    modules_cache = os.environ.get("HF_MODULES_CACHE")
-    if modules_cache:
-        return os.path.realpath(os.path.expanduser(modules_cache))
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        return os.path.realpath(os.path.join(os.path.expanduser(hf_home), "modules"))
-    xdg_cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
-        os.path.expanduser("~"), ".cache"
-    )
-    return os.path.realpath(
-        os.path.join(
-            os.path.expanduser(xdg_cache),
-            "huggingface",
-            "modules",
-        )
-    )
-
-
-def _resolve_hf_lock_dir() -> str:
-    if (
-        os.name != "nt"
-        and os.path.isdir("/tmp")
-        and os.access("/tmp", os.W_OK | os.X_OK)
-    ):
-        return os.path.realpath("/tmp")
-    return os.path.realpath(tempfile.gettempdir())
-
-
-@contextlib.contextmanager
-def hf_dynamic_module_lock(trust_remote_code: bool = True):
-    """Serialize ``transformers_modules`` dynamic module cache writes/imports.
-
-    When multiple rank processes load ``trust_remote_code=True`` checkpoints
-    concurrently on the same host, ``transformers.dynamic_module_utils`` copies
-    ``.py`` files into ``HF_MODULES_CACHE`` without cross-process locking.
-    Non-atomic overwrites can race with ``importlib`` execution in peer ranks
-    and raise spurious ``ImportError``.
-
-    Acquires a per-process ``threading.RLock`` and a host-local ``flock``
-    under ``/tmp`` (falling back to ``tempfile.gettempdir()``) only for the
-    outermost acquisition in the process so nested loader calls never
-    self-deadlock on the open file description.
-    """
-    if not trust_remote_code:
-        yield
-        return
-
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    cache_dir = _resolve_hf_modules_cache_dir()
-    key = f"{uid}:{cache_dir}"
-    state = _get_hf_dynmod_state(key)
-
-    with state.rlock:
-        if state.depth == 0 and _fcntl is not None:
-            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
-            lock_path = os.path.join(
-                _resolve_hf_lock_dir(), f"sglang-hf-dynmod-{uid}-{digest}.lock"
-            )
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
-            except BaseException:
-                os.close(fd)
-                raise
-            state.fd = fd
-        state.depth += 1
-        try:
-            yield
-        finally:
-            state.depth -= 1
-            if state.depth == 0 and state.fd is not None:
-                fd = state.fd
-                state.fd = None
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(fd, _fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +50,7 @@ def apply_all_hf_patches():
     global _applied
     if _applied:
         return
+    _applied = True
 
     _mute_diffusers_torchao_probe()
 
@@ -195,12 +63,11 @@ def apply_all_hf_patches():
 
     # v5 general patches
     _ensure_is_torch_fx_available_compat()
-    _patch_dynamic_module_loading()
+    _patch_dynamic_module_atomic_copy()
 
     # CI-only: neutralize HF API calls inside tokenizer from_pretrained
     patch_is_base_mistral_in_ci()
 
-    _applied = True
     logger.debug("transformers compatibility patches applied")
 
 
@@ -535,51 +402,104 @@ def _ensure_is_torch_fx_available_compat() -> None:
     _import_utils.is_torch_fx_available = lambda: True
 
 
-def _patch_dynamic_module_loading() -> None:
-    """Wrap ``transformers.dynamic_module_utils.get_class_from_dynamic_module``.
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "EROFS", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
 
-    Ensures direct callers inside ``transformers`` (including submodules that
-    imported the function before ``apply_all_hf_patches()`` ran) serialize
-    dynamic module materialization and import across processes.
+
+def _atomic_copyfile(src, dst, *, follow_symlinks=True):
+    """Copy ``src`` to ``dst`` atomically via a same-directory temp file and ``os.replace``.
+
+    Backport of ``huggingface/transformers#51412`` (fixes ``transformers#50843``):
+    ``transformers.dynamic_module_utils.get_cached_module_file`` copies remote
+    module files into ``HF_MODULES_CACHE`` with ``shutil.copyfile``, which opens
+    the destination in-place and truncates it before writing. Concurrent worker
+    processes importing or comparing that module can observe an empty or
+    half-written file.
+    """
+    if not follow_symlinks and os.path.islink(src):
+        return shutil.copyfile(src, dst, follow_symlinks=False)
+    try:
+        same_file = os.path.exists(dst) and os.path.samefile(src, dst)
+    except OSError:
+        same_file = False
+    if same_file:
+        raise shutil.SameFileError(f"{src!r} and {dst!r} are the same file")
+
+    dst_path = Path(dst)
+    with open(src, "rb") as src_file:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        # Create the temp file directly with mode 0o666 so the OS applies the
+        # process umask without mutating umask process-wide (thread-unsafe).
+        while True:
+            tmp_name = str(
+                dst_path.parent
+                / f".{dst_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                break
+            except FileExistsError:
+                continue
+        try:
+            with os.fdopen(fd, "wb") as tmp_file:
+                fd = None
+                shutil.copyfileobj(src_file, tmp_file)
+                tmp_file.flush()
+                try:
+                    os.fsync(tmp_file.fileno())
+                except OSError as exc:
+                    # Only ignore errors indicating fsync is unsupported on the
+                    # filesystem; let writeback errors (e.g. ENOSPC, EIO) abort
+                    # before os.replace so the previous cache file stays intact.
+                    if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                        raise
+            os.replace(tmp_name, dst_path)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return dst
+
+
+class _AtomicCopyfileShutil:
+    """Module-local ``shutil`` proxy for ``transformers.dynamic_module_utils``."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+
+    def copyfile(self, src, dst, *, follow_symlinks=True):
+        return _atomic_copyfile(src, dst, follow_symlinks=follow_symlinks)
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+def _patch_dynamic_module_atomic_copy() -> None:
+    """Make ``transformers.dynamic_module_utils`` publish copied modules atomically.
+
+    TODO(upstream): remove once ``huggingface/transformers#51412`` is merged and
+    included in the minimum supported ``transformers`` version.
     """
     try:
-        import transformers.dynamic_module_utils as dmu
+        import transformers.dynamic_module_utils as dynamic_module_utils
     except ImportError:
         logger.debug(
-            "_patch_dynamic_module_loading: transformers.dynamic_module_utils "
-            "not importable, patch skipped"
+            "_patch_dynamic_module_atomic_copy: dynamic_module_utils not importable, patch skipped"
         )
         return
 
-    orig = getattr(dmu, "get_class_from_dynamic_module", None)
-    if orig is None or getattr(orig, "_sglang_locked", False):
+    if hasattr(dynamic_module_utils, "_copy_file_to_cache"):
         return
-
-    @functools.wraps(orig)
-    def _locked_get_class_from_dynamic_module(*args, **kwargs):
-        with hf_dynamic_module_lock(True):
-            return orig(*args, **kwargs)
-
-    _locked_get_class_from_dynamic_module._sglang_locked = True
-    dmu.get_class_from_dynamic_module = _locked_get_class_from_dynamic_module
-
-    for mod_name, mod in list(sys.modules.items()):
-        if not (
-            mod_name == "transformers"
-            or mod_name.startswith(("transformers.", "sglang."))
-        ):
-            continue
-        try:
-            mod_dict = object.__getattribute__(mod, "__dict__")
-        except AttributeError:
-            continue
-        if (
-            isinstance(mod_dict, dict)
-            and mod_dict.get("get_class_from_dynamic_module") is orig
-        ):
-            mod_dict["get_class_from_dynamic_module"] = (
-                _locked_get_class_from_dynamic_module
-            )
+    if isinstance(dynamic_module_utils.shutil, _AtomicCopyfileShutil):
+        return
+    dynamic_module_utils.shutil = _AtomicCopyfileShutil(dynamic_module_utils.shutil)
 
 
 # ---------------------------------------------------------------------------

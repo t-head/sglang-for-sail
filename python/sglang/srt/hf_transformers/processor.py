@@ -27,7 +27,6 @@ from transformers.utils import cached_file
 
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
-from sglang.srt.utils.hf_transformers_patches import hf_dynamic_module_lock
 
 from .common import (
     AutoConfig,
@@ -284,76 +283,84 @@ def _get_processor(
     model_name: Optional[str] = None,
     **kwargs,
 ):
-    with hf_dynamic_module_lock(trust_remote_code):
-        if tokenizer_backend == "fastokens":
-            from .tokenizer import _ensure_fastokens_patched
+    if tokenizer_backend == "fastokens":
+        from .tokenizer import _ensure_fastokens_patched
 
-            _ensure_fastokens_patched()
+        _ensure_fastokens_patched()
 
-        revision = kwargs.pop("revision", tokenizer_revision)
-        image_processor_backend = _normalize_image_processor_backend(
-            image_processor_backend, use_fast
+    revision = kwargs.pop("revision", tokenizer_revision)
+    image_processor_backend = _normalize_image_processor_backend(
+        image_processor_backend, use_fast
+    )
+    tokenizer_name = resolve_runai_obj_uri(tokenizer_name)
+    if model_name is not None:
+        model_name = resolve_runai_obj_uri(model_name)
+
+    if is_mistral_model(tokenizer_name):
+        config = load_mistral_config(
+            tokenizer_name,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
         )
-        tokenizer_name = resolve_runai_obj_uri(tokenizer_name)
-        if model_name is not None:
-            model_name = resolve_runai_obj_uri(model_name)
+    elif model_name is not None:
+        config = AutoConfig.from_pretrained(
+            model_name,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+            **kwargs,
+        )
+    else:
+        config = AutoConfig.from_pretrained(
+            tokenizer_name,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+            **kwargs,
+        )
+    if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
+        return get_tokenizer(
+            tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
+        )
+    is_ocr2 = _is_deepseek_ocr2_model(config)
+    if _is_deepseek_ocr_model(config) or is_ocr2:
+        config.model_type = "deepseek-ocr"
+        config.update({"architectures": ["DeepseekOCRForCausalLM"]})
+        if is_ocr2:
+            _override_v_head_dim_if_zero(config)
 
-        if is_mistral_model(tokenizer_name):
-            config = load_mistral_config(
+    # Checkpoints with language_model_only=True are text-only despite their
+    # multimodal-family config; route to tokenizer instead of the mm processor.
+    if getattr(config, "language_model_only", False):
+        return get_tokenizer(
+            tokenizer_name,
+            *args,
+            tokenizer_mode=tokenizer_mode,
+            tokenizer_backend=tokenizer_backend,
+            trust_remote_code=trust_remote_code,
+            tokenizer_revision=revision,
+            **kwargs,
+        )
+
+    if config.model_type in {"qwen2_vl", "sarashina2_vision"}:
+        if "size" not in kwargs:
+            kwargs["size"] = {"shortest_edge": 3136, "longest_edge": 1003520}
+
+    if config.model_type == "minimax_m3_vl":
+        trust_remote_code = False
+
+    try:
+        if config.model_type == "minimax_m3_vl":
+            processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
+        elif "InternVL3_5" in tokenizer_name:
+            processor = AutoTokenizer.from_pretrained(
                 tokenizer_name,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-            )
-        elif model_name is not None:
-            config = AutoConfig.from_pretrained(
-                model_name,
+                *args,
                 trust_remote_code=trust_remote_code,
                 revision=revision,
                 **kwargs,
             )
         else:
-            config = AutoConfig.from_pretrained(
-                tokenizer_name,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-                **kwargs,
-            )
-        if config.model_type == "deepseek_v41" and config.vision_n_layers > 0:
-            return get_tokenizer(
-                tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
-            )
-        is_ocr2 = _is_deepseek_ocr2_model(config)
-        if _is_deepseek_ocr_model(config) or is_ocr2:
-            config.model_type = "deepseek-ocr"
-            config.update({"architectures": ["DeepseekOCRForCausalLM"]})
-            if is_ocr2:
-                _override_v_head_dim_if_zero(config)
-
-        # Checkpoints with language_model_only=True are text-only despite their
-        # multimodal-family config; route to tokenizer instead of the mm processor.
-        if getattr(config, "language_model_only", False):
-            return get_tokenizer(
-                tokenizer_name,
-                *args,
-                tokenizer_mode=tokenizer_mode,
-                tokenizer_backend=tokenizer_backend,
-                trust_remote_code=trust_remote_code,
-                tokenizer_revision=revision,
-                **kwargs,
-            )
-
-        if config.model_type in {"qwen2_vl", "sarashina2_vision"}:
-            if "size" not in kwargs:
-                kwargs["size"] = {"shortest_edge": 3136, "longest_edge": 1003520}
-
-        if config.model_type == "minimax_m3_vl":
-            trust_remote_code = False
-
-        try:
-            if config.model_type == "minimax_m3_vl":
-                processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
-            elif "InternVL3_5" in tokenizer_name:
-                processor = AutoTokenizer.from_pretrained(
+            if config.model_type in _CUSTOMIZED_MM_PROCESSOR:
+                processor = _CUSTOMIZED_MM_PROCESSOR[config.model_type].from_pretrained(
                     tokenizer_name,
                     *args,
                     trust_remote_code=trust_remote_code,
@@ -361,127 +368,115 @@ def _get_processor(
                     **kwargs,
                 )
             else:
-                if config.model_type in _CUSTOMIZED_MM_PROCESSOR:
-                    processor = _CUSTOMIZED_MM_PROCESSOR[
-                        config.model_type
-                    ].from_pretrained(
-                        tokenizer_name,
-                        *args,
-                        trust_remote_code=trust_remote_code,
-                        revision=revision,
-                        **kwargs,
-                    )
-                else:
-                    processor = AutoProcessor.from_pretrained(
-                        tokenizer_name,
-                        *args,
-                        trust_remote_code=trust_remote_code,
-                        revision=revision,
-                        **kwargs,
-                    )
-
-        except ValueError as e:
-            error_message = str(e)
-            if "Unrecognized feature extractor" in error_message:
-                logger.info(
-                    "AutoProcessor failed on feature extractor for %s, "
-                    "constructing processor manually",
-                    tokenizer_name,
-                )
-                processor = _build_processor_manually(
-                    tokenizer_name,
-                    config,
-                    trust_remote_code,
-                    revision,
-                    **kwargs,
-                )
-            elif (
-                "are not supported by" in error_message
-                and "MistralCommon" in error_message
-            ):
-                logger.info(
-                    "AutoProcessor for %s rejected standard kwargs, "
-                    "retrying without trust_remote_code",
-                    tokenizer_name,
-                )
-                kwargs.pop("_from_auto", None)
                 processor = AutoProcessor.from_pretrained(
                     tokenizer_name,
                     *args,
+                    trust_remote_code=trust_remote_code,
                     revision=revision,
                     **kwargs,
                 )
-            else:
-                raise
 
-        processor = _apply_image_processor_backend(
-            processor,
+    except ValueError as e:
+        error_message = str(e)
+        if "Unrecognized feature extractor" in error_message:
+            logger.info(
+                "AutoProcessor failed on feature extractor for %s, "
+                "constructing processor manually",
+                tokenizer_name,
+            )
+            processor = _build_processor_manually(
+                tokenizer_name,
+                config,
+                trust_remote_code,
+                revision,
+                **kwargs,
+            )
+        elif (
+            "are not supported by" in error_message and "MistralCommon" in error_message
+        ):
+            logger.info(
+                "AutoProcessor for %s rejected standard kwargs, "
+                "retrying without trust_remote_code",
+                tokenizer_name,
+            )
+            kwargs.pop("_from_auto", None)
+            processor = AutoProcessor.from_pretrained(
+                tokenizer_name,
+                *args,
+                revision=revision,
+                **kwargs,
+            )
+        else:
+            raise
+
+    processor = _apply_image_processor_backend(
+        processor,
+        tokenizer_name,
+        args,
+        trust_remote_code,
+        revision,
+        image_processor_backend,
+        kwargs,
+    )
+    if (
+        isinstance(processor, PreTrainedTokenizerBase)
+        and getattr(config, "model_type", None) == "pixtral"
+    ):
+        processor = wrap_as_pixtral(processor, config)
+
+    tokenizer = get_tokenizer_from_processor(processor)
+
+    # AutoProcessor may internally create a TokenizersBackend tokenizer
+    # (same issue as get_tokenizer). Step-5 is worse: class selection rebuilds
+    # its serialized byte-level BPE from the declared Llama class and drops the
+    # space prefix, so the processor path must also reload from tokenizer.json.
+    file_kwargs = {
+        key: kwargs[key]
+        for key in ("cache_dir", "subfolder")
+        if key in kwargs and kwargs[key] is not None
+    }
+    if type(tokenizer).__name__ == _TOKENIZERS_BACKEND or _is_step5_checkpoint(
+        tokenizer_name, revision, **file_kwargs
+    ):
+        logger.warning(
+            "Processor tokenizer for %s is %s, reloading via get_tokenizer",
             tokenizer_name,
-            args,
-            trust_remote_code,
-            revision,
-            image_processor_backend,
-            kwargs,
+            type(tokenizer).__name__,
         )
-        if (
-            isinstance(processor, PreTrainedTokenizerBase)
-            and getattr(config, "model_type", None) == "pixtral"
-        ):
-            processor = wrap_as_pixtral(processor, config)
+        tokenizer = get_tokenizer(
+            tokenizer_name,
+            tokenizer_mode=tokenizer_mode,
+            trust_remote_code=trust_remote_code,
+            tokenizer_revision=revision,
+            tokenizer_backend=tokenizer_backend,
+            **file_kwargs,
+            **{
+                key: kwargs[key]
+                for key in ("local_files_only", "token", "force_download")
+                if key in kwargs
+            },
+        )
+        if isinstance(processor, PreTrainedTokenizerBase):
+            processor = tokenizer
+        else:
+            processor.tokenizer = tokenizer
 
-        tokenizer = get_tokenizer_from_processor(processor)
+    _install_tokenizer_warnings_filter(tokenizer)
+    # Restore the serialized tokenizer components and the checkpoint's BOS/EOS behavior.
+    _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision, **file_kwargs)
+    _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision, **file_kwargs)
 
-        # AutoProcessor may internally create a TokenizersBackend tokenizer
-        # (same issue as get_tokenizer). Step-5 is worse: class selection rebuilds
-        # its serialized byte-level BPE from the declared Llama class and drops the
-        # space prefix, so the processor path must also reload from tokenizer.json.
-        file_kwargs = {
-            key: kwargs[key]
-            for key in ("cache_dir", "subfolder")
-            if key in kwargs and kwargs[key] is not None
-        }
-        if type(tokenizer).__name__ == _TOKENIZERS_BACKEND or _is_step5_checkpoint(
-            tokenizer_name, revision, **file_kwargs
-        ):
-            logger.warning(
-                "Processor tokenizer for %s is %s, reloading via get_tokenizer",
-                tokenizer_name,
-                type(tokenizer).__name__,
-            )
-            tokenizer = get_tokenizer(
-                tokenizer_name,
-                tokenizer_mode=tokenizer_mode,
-                trust_remote_code=trust_remote_code,
-                tokenizer_revision=revision,
-                tokenizer_backend=tokenizer_backend,
-                **file_kwargs,
-                **{
-                    key: kwargs[key]
-                    for key in ("local_files_only", "token", "force_download")
-                    if key in kwargs
-                },
-            )
-            if isinstance(processor, PreTrainedTokenizerBase):
-                processor = tokenizer
-            else:
-                processor.tokenizer = tokenizer
+    if tokenizer.chat_template is None:
+        local_path = download_from_hf(
+            tokenizer_name, allow_patterns=["*.json", "*.jinja", "*.model"]
+        )
+        jinja_path = Path(local_path) / "chat_template.jinja"
+        if jinja_path.is_file():
+            tokenizer.chat_template = jinja_path.read_text()
+            logger.info("Loaded chat_template from %s", jinja_path)
 
-        _install_tokenizer_warnings_filter(tokenizer)
-        # Restore the serialized tokenizer components and the checkpoint's BOS/EOS behavior.
-        _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision, **file_kwargs)
-        _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision, **file_kwargs)
-
-        if tokenizer.chat_template is None:
-            local_path = download_from_hf(
-                tokenizer_name, allow_patterns=["*.json", "*.jinja", "*.model"]
-            )
-            jinja_path = Path(local_path) / "chat_template.jinja"
-            if jinja_path.is_file():
-                tokenizer.chat_template = jinja_path.read_text()
-                logger.info("Loaded chat_template from %s", jinja_path)
-
-        patch_mistral_common_tokenizer(tokenizer)
-        _fix_special_tokens_pattern(tokenizer)
-        _fix_added_tokens_encoding(tokenizer)
-        attach_additional_stop_token_ids(tokenizer)
-        return processor
+    patch_mistral_common_tokenizer(tokenizer)
+    _fix_special_tokens_pattern(tokenizer)
+    _fix_added_tokens_encoding(tokenizer)
+    attach_additional_stop_token_ids(tokenizer)
+    return processor
