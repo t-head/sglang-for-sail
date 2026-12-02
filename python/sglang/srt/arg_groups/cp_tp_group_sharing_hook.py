@@ -71,7 +71,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     # target's gathered hidden states and runs its draft with ordinary TP.
     # Both integrated and PD prefill consume the CP-gathered target states.
     if cfg.speculative_algorithm is not None:
-        if qwen_interleave_moe:
+        # Native MTP with interleave CP and MegaMoE requires Mooncake PD prefill.
+        if qwen_interleave_moe and cfg.disaggregation_mode != "prefill":
             raise ValueError(
                 "--speculative-algorithm is not supported with interleave CP and MegaMoE."
             )
