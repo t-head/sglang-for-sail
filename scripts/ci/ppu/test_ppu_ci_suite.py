@@ -1,6 +1,7 @@
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -8,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
@@ -100,6 +103,212 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/kvcache/test_mooncake_head_slice_packing.py",
             ],
         )
+
+    def test_sm80_megamoe_has_a_dedicated_multi_ppu_suite(self):
+        """The multi-rank kernel test must be discoverable without changing the 1-PPU pool."""
+        path = RUNNER.parent / "registered/kernels/ops/moe/test_sm80_int8_megamoe.py"
+        tests = registry.collect_tests([str(path)])
+        spec = importlib.util.spec_from_file_location("ppu_suite_runner", RUNNER)
+        runner = importlib.util.module_from_spec(spec)
+        with patch.dict(
+            sys.modules,
+            {
+                REGISTRY_MODULE: registry,
+                "sglang.test.ci.ci_utils": SimpleNamespace(run_unittest_files=None),
+                "tabulate": SimpleNamespace(),
+            },
+        ):
+            spec.loader.exec_module(runner)
+        runner.validate_all_suites(tests)
+        enabled, skipped = runner.filter_tests(
+            tests, registry.HWBackend.PPU, ["extra-test-2-gpu-ppu-sm80"]
+        )
+        self.assertEqual([test.filename for test in enabled], [str(path)])
+        self.assertEqual(skipped, [])
+        self.assertEqual(
+            runner.filter_tests(
+                tests, registry.HWBackend.PPU, ["extra-test-1-gpu-ppu"]
+            ),
+            ([], []),
+        )
+
+    def test_recipe_sm80_hook_rejects_empty_discovery_and_propagates_failure(self):
+        """An empty registered suite or failed worker must not turn Recipe CI green."""
+        source = Path(__file__).with_name("recipe_container.sh").read_text()
+        marker = 'python3 -I -B - "$source_dir" "$artifact_dir" <<\'PY\'\n'
+        self.assertIn(marker, source)
+        block = source.split(marker, 1)[1].split("\nPY\n", 1)[0]
+        self.assertLess(source.index(marker), source.index('python3 -I -B - "$@"'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo with spaces"
+            (root / "test").mkdir(parents=True)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            runner = root / "test/run_suite.py"
+            for capability, width, summary, code, expected in (
+                ((8, 0), 2, "Test Summary: 1/1 passed", 0, 0),
+                ((8, 0), 8, "Test Summary: 1/1 passed", 0, 0),
+                ((8, 0), 2, "Test Summary: 0/0 passed", 0, "discovery"),
+                ((8, 0), 2, "Test Summary: 1/1 passed", 7, 7),
+                ((8, 0), 1, "", 7, 0),
+                ((8, 9), 8, "", 7, 0),
+            ):
+                with self.subTest(
+                    capability=capability, width=width, code=code, summary=summary
+                ):
+                    runner.write_text(
+                        "import sys\n"
+                        "assert sys.argv[1:] == ['--hw', 'ppu', '--suite', "
+                        "'extra-test-2-gpu-ppu-sm80', '--timeout-per-file', '1200']\n"
+                        f"print({summary!r})\n"
+                        f"sys.exit({code})\n"
+                    )
+                    torch = SimpleNamespace(
+                        cuda=SimpleNamespace(
+                            get_device_capability=lambda: capability,
+                            device_count=lambda: width,
+                        )
+                    )
+                    output = io.StringIO()
+                    exit_code = 0
+                    with (
+                        patch.dict(sys.modules, {"torch": torch}),
+                        patch.object(sys, "argv", ["-", str(root), str(artifacts)]),
+                        redirect_stdout(output),
+                    ):
+                        try:
+                            exec(compile(block, "recipe_container.sh", "exec"), {})
+                        except SystemExit as exc:
+                            exit_code = exc.code
+                    if expected == "discovery":
+                        self.assertIn("did not execute", str(exit_code))
+                    else:
+                        self.assertEqual(exit_code, expected, output.getvalue())
+                    if width >= 2 and capability == (8, 0):
+                        self.assertIn(
+                            summary, (artifacts / "sm80-int8-megamoe.log").read_text()
+                        )
+                    else:
+                        self.assertEqual(output.getvalue(), "")
+
+    def _load_sm80_bridge(self):
+        path = RUNNER.parent / "registered/kernels/ops/moe/test_sm80_int8_megamoe.py"
+        spec = importlib.util.spec_from_file_location("ppu_sm80_megamoe", path)
+        wrapper = importlib.util.module_from_spec(spec)
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": SimpleNamespace(),
+                REGISTRY_MODULE: registry,
+                "sglang.test.test_utils": SimpleNamespace(
+                    CustomTestCase=unittest.TestCase
+                ),
+            },
+        ):
+            spec.loader.exec_module(wrapper)
+        return wrapper
+
+    def test_sm80_launcher_uses_two_local_ranks_and_propagates_errors(self):
+        """Inherited Recipe node ranks must not replace the local two-rank topology."""
+        wrapper = self._load_sm80_bridge()
+        original_run = subprocess.run
+        fixture = (
+            "import os, sys\n"
+            "assert sys.argv[1:3] == ['-m', 'torch.distributed.run']\n"
+            "assert all(flag in sys.argv for flag in "
+            "['--standalone', '--nnodes=1', '--nproc-per-node=2', '--worker'])\n"
+            "assert not any(key in os.environ for key in "
+            "['RANK', 'LOCAL_RANK', 'WORLD_SIZE', 'MASTER_ADDR', 'MASTER_PORT'])\n"
+            "assert os.environ['SGLANG_TEST_MAX_RETRY'] == '0'\n"
+            "sys.exit(int(os.environ['FIXTURE_EXIT']))\n"
+        )
+
+        def launch(command, *, env, check):
+            return original_run(
+                [sys.executable, "-I", "-B", "-c", fixture, *command[1:]],
+                env=env,
+                check=check,
+                capture_output=True,
+            )
+
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(
+                device_count=lambda: 2,
+                get_device_capability=lambda device: (8, 0),
+            )
+        )
+        for code in (0, 7):
+            with (
+                self.subTest(code=code),
+                patch.object(wrapper, "torch", torch),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sglang.srt.platforms": SimpleNamespace(
+                            current_platform=SimpleNamespace(is_sail=lambda: True)
+                        )
+                    },
+                ),
+                patch.dict(
+                    os.environ,
+                    {
+                        "RANK": "1",
+                        "LOCAL_RANK": "7",
+                        "WORLD_SIZE": "16",
+                        "MASTER_ADDR": "peer.invalid",
+                        "MASTER_PORT": "1234",
+                        "FIXTURE_EXIT": str(code),
+                    },
+                ),
+                patch.object(wrapper.subprocess, "run", side_effect=launch),
+            ):
+                test = wrapper.TestSm80Int8MegaMoeDistributed()
+                if code:
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        test.test_remote_experts_and_empty_ep_rank()
+                    self.assertEqual(failure.exception.returncode, code)
+                else:
+                    test.test_remote_experts_and_empty_ep_rank()
+
+    def test_sm80_worker_rejects_skipped_empty_and_single_rank_runs(self):
+        """unittest success with no actual kernel coverage must fail the PPU bridge."""
+        wrapper = self._load_sm80_bridge()
+
+        class PassingKernel(unittest.TestCase):
+            def test_kernel(self):
+                pass
+
+        @unittest.skip("unsupported kernel")
+        class SkippedKernel(PassingKernel):
+            pass
+
+        class FailingKernel(unittest.TestCase):
+            def test_kernel(self):
+                self.fail("kernel failed")
+
+        for case, expected in (
+            (PassingKernel, 0),
+            (SkippedKernel, 1),
+            (FailingKernel, 1),
+            (unittest.TestCase, 1),
+        ):
+            with (
+                self.subTest(case=case.__name__),
+                patch.dict(os.environ, {"WORLD_SIZE": "2"}),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "test_int8_kernel": SimpleNamespace(
+                            TestSm80Int8MegaMoeKernel=case
+                        )
+                    },
+                ),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(wrapper.run_worker(), expected)
+        with patch.dict(os.environ, {"WORLD_SIZE": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "two EP ranks"):
+                wrapper.run_worker()
 
     def test_ppu_suite_contains_both_speculative_sanity_files(self):
         registered = RUNNER.parent / "registered"
