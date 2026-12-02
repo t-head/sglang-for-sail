@@ -755,10 +755,10 @@ def _post_fusion(
         and next.hc.cfg.pre_from_prev
         and next.hc.cfg.mult == cfg.mult
         and next.hc.cfg.hidden == cfg.hidden
+        and _can_use_mega_mhc(cfg, forward_batch)
         and (
             not next.hc.cfg.cp_prefill or _can_use_mega_mhc(next.hc.cfg, forward_batch)
         )
-        and _can_use_mega_mhc(cfg, forward_batch)
         and y.shape[0] > 0
     ):
         next_hc = next.hc
