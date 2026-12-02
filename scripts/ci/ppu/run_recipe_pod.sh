@@ -18,7 +18,8 @@ stop_workload() {
     local sig=${1:-TERM}
     local pgid=${workload_pgid:-}
     [[ -n "$pgid" ]] || return 0
-    python3 -I -B - "$pgid" "$sig" "$PPU_CI_POD_STOP_GRACE_SECONDS" <<'PY' 2>/dev/null || true
+    local helper_rc=0
+    python3 -I -B - "$pgid" "$sig" "$PPU_CI_POD_STOP_GRACE_SECONDS" <<'PY' 2>/dev/null || helper_rc=$?
 import os
 import signal
 import subprocess
@@ -44,7 +45,7 @@ def scan():
             stderr=subprocess.DEVNULL,
         )
     except Exception:
-        return [], False
+        return False, [], False
     rows = []
     for line in out.splitlines():
         parts = line.split(None, 3)
@@ -82,10 +83,54 @@ def scan():
             live_pids.append(p)
             if pg == root_pgid:
                 live_root = True
-    return live_pids, live_root
+    return True, live_pids, live_root
 
 
-def send_sig(signo, *, include_root, live_pids):
+def is_proc_zombie(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return False
+    return raw[rparen + 2 :].lstrip().startswith("Z")
+
+
+def probe_tracked_alive():
+    for pg in tracked_pgids:
+        if pg <= 1 or pg == own_pgrp:
+            continue
+        if pg == root_pgid:
+            if tracked_pgids != {root_pgid} or tracked_pids != {root_pgid}:
+                continue
+            try:
+                os.killpg(pg, 0)
+                if not is_proc_zombie(pg):
+                    return True
+            except (ProcessLookupError, PermissionError):
+                pass
+            continue
+        try:
+            os.killpg(pg, 0)
+            if not is_proc_zombie(pg):
+                return True
+        except (ProcessLookupError, PermissionError):
+            pass
+    for p in tracked_pids:
+        if p <= 1 or p in (own_pid, pod_pid, root_pgid):
+            continue
+        try:
+            os.kill(p, 0)
+            if not is_proc_zombie(p):
+                return True
+        except (ProcessLookupError, PermissionError):
+            pass
+    return False
+
+
+def send_sig(signo, *, include_root, targets):
     if include_root and root_pgid > 1 and root_pgid != own_pgrp:
         try:
             os.killpg(root_pgid, signo)
@@ -97,45 +142,85 @@ def send_sig(signo, *, include_root, live_pids):
                 os.killpg(pg, signo)
             except OSError:
                 pass
-    for p in live_pids:
-        try:
-            os.kill(p, signo)
-        except OSError:
-            pass
+    for p in targets:
+        if p > 1 and p not in (own_pid, pod_pid):
+            try:
+                os.kill(p, signo)
+            except OSError:
+                pass
 
 
-live_pids, live_root = scan()
-if not live_pids:
+ps_ok, live_pids, live_root = scan()
+if ps_ok and not live_pids:
     raise SystemExit(0)
 forwarded_sub = False
-send_sig(sig_num, include_root=True, live_pids=live_pids)
-if not live_root:
+send_sig(
+    sig_num,
+    include_root=True,
+    targets=live_pids if ps_ok else sorted(tracked_pids),
+)
+if ps_ok and not live_root:
     forwarded_sub = True
 deadline = time.monotonic() + grace
 while time.monotonic() < deadline:
     time.sleep(0.05)
-    live_pids, live_root = scan()
-    if not live_pids:
-        raise SystemExit(0)
-    if not live_root and not forwarded_sub:
-        send_sig(sig_num, include_root=False, live_pids=live_pids)
-        forwarded_sub = True
+    ps_ok, live_pids, live_root = scan()
+    if ps_ok:
+        if not live_pids:
+            raise SystemExit(0)
+        if not live_root and not forwarded_sub:
+            send_sig(sig_num, include_root=False, targets=live_pids)
+            forwarded_sub = True
+    else:
+        if not forwarded_sub:
+            send_sig(sig_num, include_root=False, targets=sorted(tracked_pids))
+            forwarded_sub = True
+        if not probe_tracked_alive():
+            raise SystemExit(0)
 
 kill_deadline = time.monotonic() + 2.0
 while True:
-    send_sig(signal.SIGKILL, include_root=True, live_pids=live_pids)
+    send_sig(
+        signal.SIGKILL,
+        include_root=True,
+        targets=live_pids if ps_ok else sorted(tracked_pids),
+    )
     if time.monotonic() >= kill_deadline:
-        break
+        ps_ok, live_pids, _ = scan()
+        if (ps_ok and not live_pids) or (not ps_ok and not probe_tracked_alive()):
+            raise SystemExit(0)
+        raise SystemExit(1)
     time.sleep(0.05)
-    live_pids, _ = scan()
-    if not live_pids:
-        break
+    ps_ok, live_pids, _ = scan()
+    if (ps_ok and not live_pids) or (not ps_ok and not probe_tracked_alive()):
+        raise SystemExit(0)
 PY
+    if (( helper_rc != 0 )); then
+        kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+    fi
     if [[ -n "${workload_pid:-}" ]]; then
-        wait "$workload_pid" 2>/dev/null || true
+        local ticks=0 st=""
+        while (( ticks < 20 )) && kill -0 "$workload_pid" 2>/dev/null; do
+            st=""
+            if [[ -r "/proc/$workload_pid/stat" ]]; then
+                st=$(sed -n 's/.*) \([^ ]\).*/\1/p' "/proc/$workload_pid/stat" 2>/dev/null || true)
+            else
+                st=$(ps -o stat= -p "$workload_pid" 2>/dev/null || true)
+            fi
+            [[ "$st" == Z* ]] && break
+            kill -KILL "$workload_pid" 2>/dev/null || true
+            sleep 0.05
+            ticks=$((ticks + 1))
+        done
+        if ! kill -0 "$workload_pid" 2>/dev/null || [[ "$st" == Z* ]]; then
+            wait "$workload_pid" 2>/dev/null || true
+        else
+            helper_rc=1
+        fi
     fi
     workload_pid=""
     workload_pgid=""
+    return "$helper_rc"
 }
 on_signal() {
     local sig=$1 code=$2
@@ -158,7 +243,14 @@ finish() {
     trap - EXIT
     trap '' TERM INT
     set +e
-    stop_workload TERM
+    local stop_rc=0
+    stop_workload TERM || stop_rc=$?
+    if (( stop_rc != 0 )); then
+        echo "Warning: stop_workload left unkillable process(es) or scan failure (rc=$stop_rc)" >&2
+        if (( code == 0 )); then
+            code=1
+        fi
+    fi
     if [[ "$(stat -c %u -- "$PPU_CI_ARTIFACT_DIR")" != "$(id -u)" ]]; then
         chown -Rh --reference="$PPU_CI_ARTIFACT_DIR" "$PPU_CI_ARTIFACT_DIR" || code=1
     fi
