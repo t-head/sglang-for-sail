@@ -49,36 +49,6 @@ OPTIONAL_FILES = (
 RETENTION_SUBPATH = ("sglang", "logs", "sglang-for-sail")
 
 
-def _safe_subdir(root: Path, parts: tuple[str, ...]) -> Path | None:
-    current = root
-    for part in parts:
-        if not part or part in (".", ".."):
-            return None
-        current = current / part
-        try:
-            if not stat.S_ISDIR(current.lstat().st_mode):
-                return None
-        except OSError:
-            return None
-    return current
-
-
-def _is_safe_relative_regular_file(root: Path, path: Path) -> bool:
-    try:
-        rel = path.relative_to(root)
-    except ValueError:
-        return False
-    parts = rel.parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        return False
-    if len(parts) > 1 and _safe_subdir(root, parts[:-1]) is None:
-        return False
-    try:
-        return stat.S_ISREG((root / rel).lstat().st_mode)
-    except OSError:
-        return False
-
-
 def _open_safe_relative_regular_file(root_fd: int, relative_path: str):
     parts = Path(relative_path).parts
     if (
@@ -280,18 +250,57 @@ def retain(environ) -> None:
         if not partial:
             required.update(RESULT_FILES)
         entries = ["launcher.log", *RESULT_FILES, *OPTIONAL_FILES]
-        review_root = _safe_subdir(source_dir, ("results", "evalscope"))
-        if review_root is not None:
-            try:
-                review_paths = sorted(review_root.rglob("*"))
-            except OSError:
-                review_paths = []
-            entries.extend(
-                path.relative_to(source_dir).as_posix()
-                for path in review_paths
-                if path.suffix in (".json", ".jsonl", ".log")
-                and _is_safe_relative_regular_file(source_dir, path)
+        try:
+            evalscope_info = os.stat(
+                "results/evalscope", dir_fd=root_fd, follow_symlinks=False
             )
+        except FileNotFoundError:
+            evalscope_info = None
+        except PermissionError:
+            if not partial:
+                raise
+            evalscope_info = None
+        if evalscope_info is not None:
+            if not stat.S_ISDIR(evalscope_info.st_mode):
+                raise ValueError("expected a regular recipe output directory")
+            review_root = source_dir / "results" / "evalscope"
+            walk_errors: list[BaseException] = []
+
+            def _on_walk_error(exc: OSError) -> None:
+                if isinstance(exc, FileNotFoundError):
+                    return
+                if partial and isinstance(exc, PermissionError):
+                    return
+                walk_errors.append(exc)
+
+            for dirpath, dirnames, filenames in os.walk(
+                review_root, followlinks=False, onerror=_on_walk_error
+            ):
+                if walk_errors:
+                    raise walk_errors[0]
+                dirnames.sort()
+                filenames.sort()
+                current_dir = Path(dirpath)
+                kept_dirs = []
+                for dname in dirnames:
+                    try:
+                        dmode = (current_dir / dname).lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        if not partial:
+                            raise
+                        continue
+                    if not stat.S_ISDIR(dmode):
+                        raise ValueError("expected a regular recipe output directory")
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in filenames:
+                    fpath = current_dir / fname
+                    if fpath.suffix in (".json", ".jsonl", ".log"):
+                        entries.append(fpath.relative_to(source_dir).as_posix())
+            if walk_errors:
+                raise walk_errors[0]
         with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
             staging = Path(staging_dir)
             published = staging / index["model_key"]

@@ -21,6 +21,7 @@ from recipe_retention import retain  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 POD_SCRIPT = REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh"
+CLUSTER_SCRIPT = REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh"
 
 
 def _write_exec(path: Path, text: str) -> None:
@@ -83,6 +84,23 @@ else:
 """.format(py=sys.executable)
     chown_shim = """#!{py}
 import os, sys
+check_file = os.environ.get("SHIM_CHOWN_CHECK_PIDS_FILE")
+live_out = os.environ.get("SHIM_CHOWN_LIVE_OUT")
+if check_file and live_out and os.path.exists(check_file):
+    live = []
+    with open(check_file, encoding="utf-8") as cf:
+        for tok in cf.read().split():
+            pid = int(tok)
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                live.append(str(pid))
+            else:
+                live.append(str(pid))
+    with open(live_out, "a", encoding="utf-8") as lf:
+        lf.write(" ".join(live) + "\\n")
 with open(os.environ["SHIM_CHOWN_LOG"], "a", encoding="utf-8") as fh:
     fh.write(" ".join(sys.argv[1:]) + "\\n")
 """.format(py=sys.executable)
@@ -577,6 +595,331 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     / "fast_sanity/glm-5.3"
                 )
                 self.assertFalse(dest.exists())
+
+    def test_signal_reaps_quick_exit_wrapper_runner_and_server_before_finish(self):
+        cases = [
+            ("sigterm_ignore_term", signal.SIGTERM, 143, True),
+            ("sigint_graceful_flush", signal.SIGINT, 130, False),
+        ]
+        for label, sig, expected_rc, ignore_sigterm in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                root = Path(raw_root)
+                server_pid_file = root / "server.pid"
+                runner_pid_file = root / "runner.pid"
+                check_pids_file = root / "check.pids"
+                live_out_file = root / "chown-live.pids"
+                stub_server = root / "stub_server.py"
+                stub_server.write_text(
+                    "import os, pathlib, signal, sys, time\n"
+                    f"if {ignore_sigterm!r}:\n"
+                    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "else:\n"
+                    "    def _flush(_signum, _frame):\n"
+                    "        time.sleep(0.2)\n"
+                    "        raise SystemExit(0)\n"
+                    "    signal.signal(signal.SIGTERM, _flush)\n"
+                    "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                container_sh = (
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "cleanup() { :; }\n"
+                    "trap cleanup EXIT\n"
+                    f"{sys.executable} -B - <<'PY'\n"
+                    "import os, pathlib, sys\n"
+                    f"pathlib.Path({str(runner_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                    f"sys.path.insert(0, {str(RUNNER_DIR)!r})\n"
+                    "import recipe_runner\n"
+                    "recipe_runner.RESULTS.mkdir(parents=True, exist_ok=True)\n"
+                    f"cfg = {{'argv': [{sys.executable!r}, {str(stub_server)!r}, {str(server_pid_file)!r}], 'server_env': {{}}}}\n"
+                    "with recipe_runner.server(cfg, 'fast_full', {}, 60):\n"
+                    "    pass\n"
+                    "PY\n"
+                )
+                pod_copy, _artifacts, chown_log, env = self._prepare_pod_sandbox(
+                    root, container_sh, grace_s=1
+                )
+                env["SHIM_CHOWN_CHECK_PIDS_FILE"] = str(check_pids_file)
+                env["SHIM_CHOWN_LIVE_OUT"] = str(live_out_file)
+                with subprocess.Popen(
+                    ["bash", str(pod_copy)],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    try:
+                        runner_pid = int(
+                            _wait_for_file(runner_pid_file, timeout_s=10.0)
+                        )
+                        server_pid = int(
+                            _wait_for_file(server_pid_file, timeout_s=10.0)
+                        )
+                        check_pids_file.write_text(
+                            f"{runner_pid} {server_pid}\n", encoding="utf-8"
+                        )
+                        time.sleep(0.2)
+                        proc.send_signal(sig)
+                        rc = proc.wait(timeout=8.0)
+                        self.assertEqual(rc, expected_rc)
+                    finally:
+                        for pid_file in (server_pid_file, runner_pid_file):
+                            if pid_file.is_file():
+                                try:
+                                    os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                                except (ValueError, ProcessLookupError, OSError):
+                                    pass
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                _wait_pid_dead(runner_pid, timeout_s=2.0)
+                _wait_pid_dead(server_pid, timeout_s=2.0)
+                self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+                self.assertEqual(live_out_file.read_text(encoding="utf-8").strip(), "")
+
+    def test_direct_server_honors_grace_seconds_and_sigint(self):
+        for label, sig, expected_rc in (
+            ("sigterm", signal.SIGTERM, 143),
+            ("sigint_from_sig_ign", signal.SIGINT, 130),
+        ):
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                root = Path(raw_root)
+                server_pid_file = root / "server.pid"
+                stub_server = root / "stub_server.py"
+                stub_server.write_text(
+                    "import os, pathlib, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                    "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                driver = root / "driver.py"
+                driver.write_text(
+                    "import os, signal, sys\n"
+                    "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                    f"sys.path.insert(0, {str(RUNNER_DIR)!r})\n"
+                    "import recipe_runner\n"
+                    "recipe_runner.RESULTS.mkdir(parents=True, exist_ok=True)\n"
+                    f"cfg = {{'argv': [{sys.executable!r}, {str(stub_server)!r}, {str(server_pid_file)!r}], 'server_env': {{}}}}\n"
+                    "with recipe_runner.server(cfg, 'fast_full', {}, 60):\n"
+                    "    pass\n",
+                    encoding="utf-8",
+                )
+                artifacts = root / "artifacts"
+                artifacts.mkdir(mode=0o700)
+                env = {
+                    **os.environ,
+                    "PPU_CI_ARTIFACT_DIR": str(artifacts),
+                    "PPU_CI_POD_STOP_GRACE_SECONDS": "1",
+                }
+                with subprocess.Popen(
+                    [sys.executable, "-B", str(driver)],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    try:
+                        server_pid = int(
+                            _wait_for_file(server_pid_file, timeout_s=10.0)
+                        )
+                        time.sleep(0.2)
+                        t0 = time.monotonic()
+                        proc.send_signal(sig)
+                        rc = proc.wait(timeout=3.5)
+                        elapsed = time.monotonic() - t0
+                        self.assertEqual(rc, expected_rc)
+                        self.assertLess(elapsed, 3.5)
+                    finally:
+                        if server_pid_file.is_file():
+                            try:
+                                os.kill(
+                                    int(server_pid_file.read_text()), signal.SIGKILL
+                                )
+                            except (ValueError, ProcessLookupError, OSError):
+                                pass
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                _wait_pid_dead(server_pid, timeout_s=2.0)
+
+    def test_cluster_user_env_forwards_pod_stop_grace_seconds(self):
+        cluster_text = CLUSTER_SCRIPT.read_text(encoding="utf-8")
+        marker = "USER_ENV_JSON=$(python3"
+        start = cluster_text.index(marker)
+        py_start = cluster_text.index("<<'PY'\n", start) + len("<<'PY'\n")
+        py_end = cluster_text.index("\nPY\n", py_start)
+        py_code = cluster_text[py_start:py_end]
+        base_env = {
+            **os.environ,
+            "PYTHONPATH": str(RUNNER_DIR),
+            "TIER": "fast_sanity",
+            "PPU_CI_SOURCE_SHA": "a" * 40,
+            "PPU_CI_WORKER_ARTIFACT_DIR": "/tmp/worker-artifacts",
+            "MODEL_KEY": "glm-5.3",
+            "PPU_CI_BOARD": "M890P",
+            "RECIPE_PPU_COUNT": "8",
+            "PPU_CI_RECIPE_IMAGE_KEY": "b" * 64,
+            "PPU_CI_HF_CACHE_ROOT": "/cache/hf",
+            "PPU_CI_SKIP_WHEEL_INSTALL": "true",
+            "PPU_CI_RECIPE_TREE_SHA256": "c" * 64,
+            "PPU_CI_GLM53_MODEL_REVISION": "d" * 40,
+        }
+        base_env.pop("PPU_CI_POD_STOP_GRACE_SECONDS", None)
+
+        unset_res = subprocess.run(
+            [sys.executable, "-B", "-c", py_code],
+            cwd=REPO_ROOT,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertNotIn("PPU_CI_POD_STOP_GRACE_SECONDS", json.loads(unset_res.stdout))
+
+        set_res = subprocess.run(
+            [sys.executable, "-B", "-c", py_code],
+            cwd=REPO_ROOT,
+            env={**base_env, "PPU_CI_POD_STOP_GRACE_SECONDS": "2"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertEqual(
+            json.loads(set_res.stdout).get("PPU_CI_POD_STOP_GRACE_SECONDS"), "2"
+        )
+
+        for bad in ("abc", "-1"):
+            bad_res = subprocess.run(
+                [sys.executable, "-B", "-c", py_code],
+                cwd=REPO_ROOT,
+                env={**base_env, "PPU_CI_POD_STOP_GRACE_SECONDS": bad},
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+
+    def test_retention_rejects_evalscope_symlinks(self):
+        sha = "a" * 40
+        # 1) regular evalscope review artifact is retained
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            archive = root / "archive"
+            archive.mkdir(mode=0o700)
+            source = root / "scratch"
+            (source / "results/evalscope/sub").mkdir(parents=True)
+            (source / "launcher.log").write_text("ok\n", encoding="utf-8")
+            (source / "provenance.json").write_text(
+                json.dumps(
+                    {
+                        "runtime_image": "@sha256:" + "d" * 64,
+                        "recipe_tree_sha256": "c" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (source / "results/summary.json").write_text(
+                json.dumps({"outcome": "pass"}), encoding="utf-8"
+            )
+            (source / "results/evalscope/sub/review.json").write_text(
+                json.dumps({"acc": 1.0}), encoding="utf-8"
+            )
+            env = {
+                "TIER": "model_sanity",
+                "MODEL_KEY": "glm-5.3",
+                "PPU_CI_SOURCE_SHA": sha,
+                "GITHUB_RUN_ID": "2001",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+                "RUNNER_TEMP": str(root / "runner-temp"),
+                "GITHUB_WORKSPACE": str(root / "workspace"),
+                "PPU_CI_ARTIFACT_DIR": str(source),
+                "RECIPE_OUTCOME": "success",
+            }
+            retain(env)
+            dest = (
+                archive
+                / "sglang/logs/sglang-for-sail/2001-1"
+                / sha[:12]
+                / "model_sanity/glm-5.3"
+            )
+            index = json.loads((dest / "index.json").read_text(encoding="utf-8"))
+            self.assertIn("results/evalscope/sub/review.json", index["files"])
+
+        # 2) file symlink and dir symlink inside evalscope must fail closed
+        for outcome in ("success", "failure"):
+            for kind in ("file_symlink", "dir_symlink"):
+                with (
+                    self.subTest(outcome=outcome, kind=kind),
+                    tempfile.TemporaryDirectory() as raw_root,
+                ):
+                    root = Path(raw_root).resolve()
+                    archive = root / "archive"
+                    archive.mkdir(mode=0o700)
+                    outside = root / "outside"
+                    outside.mkdir()
+                    (outside / "secret.json").write_text(
+                        '{"secret":1}\n', encoding="utf-8"
+                    )
+                    source = root / "scratch"
+                    (source / "results/evalscope").mkdir(parents=True)
+                    (source / "launcher.log").write_text("ok\n", encoding="utf-8")
+                    (source / "provenance.json").write_text(
+                        json.dumps(
+                            {
+                                "runtime_image": "@sha256:" + "d" * 64,
+                                "recipe_tree_sha256": "c" * 64,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    (source / "results/summary.json").write_text(
+                        json.dumps({"outcome": "pass"}), encoding="utf-8"
+                    )
+                    if kind == "file_symlink":
+                        (source / "results/evalscope/review.json").symlink_to(
+                            outside / "secret.json"
+                        )
+                    else:
+                        (source / "results/evalscope/sub").symlink_to(outside)
+                    env = {
+                        "TIER": "model_sanity",
+                        "MODEL_KEY": "glm-5.3",
+                        "PPU_CI_SOURCE_SHA": sha,
+                        "GITHUB_RUN_ID": "2002",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "GITHUB_WORKSPACE": str(root / "workspace"),
+                        "PPU_CI_ARTIFACT_DIR": str(source),
+                        "RECIPE_OUTCOME": outcome,
+                    }
+                    with self.assertRaises(ValueError):
+                        retain(env)
+                    report_path = root / "public.json"
+                    with (
+                        patch.dict(os.environ, env),
+                        patch.object(sys, "argv", ["recipe_report", str(report_path)]),
+                    ):
+                        self.assertEqual(report_recipe(), 1)
+                    result = json.loads(report_path.read_text(encoding="utf-8"))
+                    validate(result)
+                    self.assertEqual(result["outcome"], "fail")
+                    self.assertIs(result["private_retention"], False)
+                    self.assertEqual(result["failure_phase"], "private_retention")
 
 
 if __name__ == "__main__":
