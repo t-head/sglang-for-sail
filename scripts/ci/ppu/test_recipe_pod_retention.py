@@ -340,6 +340,8 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     proc.send_signal(signal.SIGTERM)
                     out, err = proc.communicate(timeout=5)
                     elapsed = time.monotonic() - start
+                    _wait_pid_dead(pids["child"], timeout_s=2.0)
+                    _wait_pid_dead(pids["grand"], timeout_s=2.0)
                 finally:
                     for p in pids.values():
                         try:
@@ -352,8 +354,6 @@ class PodSignalAndRetentionTest(unittest.TestCase):
 
             self.assertEqual(proc.returncode, 143, out + err)
             self.assertLess(elapsed, 4.0)
-            _wait_pid_dead(pids["child"], timeout_s=2.0)
-            _wait_pid_dead(pids["grand"], timeout_s=2.0)
             self.assertIn(
                 f"-Rh --reference={artifacts}",
                 chown_log.read_text(encoding="utf-8"),
@@ -710,6 +710,8 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                         proc.send_signal(sig)
                         rc = proc.wait(timeout=8.0)
                         self.assertEqual(rc, expected_rc)
+                        _wait_pid_dead(runner_pid, timeout_s=2.0)
+                        _wait_pid_dead(server_pid, timeout_s=2.0)
                     finally:
                         for pid_file in (server_pid_file, runner_pid_file):
                             if pid_file.is_file():
@@ -720,8 +722,6 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                         if proc.poll() is None:
                             proc.kill()
                             proc.wait(timeout=5)
-                _wait_pid_dead(runner_pid, timeout_s=2.0)
-                _wait_pid_dead(server_pid, timeout_s=2.0)
                 self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
                 self.assertEqual(live_out_file.read_text(encoding="utf-8").strip(), "")
 
@@ -782,6 +782,7 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                         elapsed = time.monotonic() - t0
                         self.assertEqual(rc, expected_rc)
                         self.assertLess(elapsed, 3.5)
+                        _wait_pid_dead(server_pid, timeout_s=2.0)
                     finally:
                         if server_pid_file.is_file():
                             try:
@@ -793,7 +794,6 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                         if proc.poll() is None:
                             proc.kill()
                             proc.wait(timeout=5)
-                _wait_pid_dead(server_pid, timeout_s=2.0)
 
     def test_cluster_user_env_forwards_pod_stop_grace_seconds(self):
         cluster_text = CLUSTER_SCRIPT.read_text(encoding="utf-8")
@@ -831,20 +831,21 @@ class PodSignalAndRetentionTest(unittest.TestCase):
         )
         self.assertNotIn("PPU_CI_POD_STOP_GRACE_SECONDS", json.loads(unset_res.stdout))
 
-        set_res = subprocess.run(
-            [sys.executable, "-B", "-c", py_code],
-            cwd=REPO_ROOT,
-            env={**base_env, "PPU_CI_POD_STOP_GRACE_SECONDS": "2"},
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        self.assertEqual(
-            json.loads(set_res.stdout).get("PPU_CI_POD_STOP_GRACE_SECONDS"), "2"
-        )
+        for valid in ("2", "25"):
+            set_res = subprocess.run(
+                [sys.executable, "-B", "-c", py_code],
+                cwd=REPO_ROOT,
+                env={**base_env, "PPU_CI_POD_STOP_GRACE_SECONDS": valid},
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            self.assertEqual(
+                json.loads(set_res.stdout).get("PPU_CI_POD_STOP_GRACE_SECONDS"), valid
+            )
 
-        for bad in ("abc", "-1"):
+        for bad in ("abc", "-1", "26", "30", "18446744073709551616"):
             bad_res = subprocess.run(
                 [sys.executable, "-B", "-c", py_code],
                 cwd=REPO_ROOT,
@@ -855,6 +856,18 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(bad_res.returncode, 0)
+
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            grace_out = root / "grace.out"
+            pod_copy, _artifacts, _chown_log, env = self._prepare_pod_sandbox(
+                root,
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$PPU_CI_POD_STOP_GRACE_SECONDS\" > {str(grace_out)!r}\n",
+                grace_s=2,
+            )
+            env["PPU_CI_POD_STOP_GRACE_SECONDS"] = "18446744073709551616"
+            subprocess.run(["bash", str(pod_copy)], env=env, timeout=10, check=True)
+            self.assertEqual(grace_out.read_text(encoding="utf-8").strip(), "22")
 
     def test_retention_rejects_evalscope_symlinks(self):
         sha = "a" * 40
@@ -1020,6 +1033,7 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     elapsed = time.monotonic() - t0
                     self.assertEqual(rc, 143)
                     self.assertLess(elapsed, 4.0)
+                    _wait_pid_dead(leader_pid, timeout_s=2.0)
                 finally:
                     if leader_pid_file.is_file():
                         try:
@@ -1029,7 +1043,6 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=5)
-            _wait_pid_dead(leader_pid, timeout_s=2.0)
             self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
 
         # Subtest B: first ps discovers runner+server, subsequent ps calls fail.
@@ -1102,6 +1115,8 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     proc.send_signal(signal.SIGTERM)
                     rc = proc.wait(timeout=6.0)
                     self.assertEqual(rc, 143)
+                    _wait_pid_dead(runner_pid, timeout_s=2.0)
+                    _wait_pid_dead(server_pid, timeout_s=2.0)
                 finally:
                     for pid_file in (server_pid_file, runner_pid_file):
                         if pid_file.is_file():
@@ -1112,10 +1127,495 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=5)
-            _wait_pid_dead(runner_pid, timeout_s=2.0)
-            _wait_pid_dead(server_pid, timeout_s=2.0)
             self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
             self.assertEqual(live_out_file.read_text(encoding="utf-8").strip(), "")
+
+    def test_stalled_ps_scan_still_signals_workload_and_runs_chown_within_deadline(
+        self,
+    ):
+        real_ps = next(
+            (
+                str(Path(d) / "ps")
+                for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and (Path(d) / "ps").is_file()
+            ),
+            "/bin/ps",
+        )
+        # 1) First ps stalls 32s (> 30s K8s window) with default grace=22:
+        #    SIGTERM-handling worker must still get SIGTERM + finish chown within < 5s.
+        with (
+            self.subTest(case="first_ps_stalls_32s_grace_22"),
+            tempfile.TemporaryDirectory() as raw_root,
+        ):
+            root = Path(raw_root)
+            ready = root / "ready"
+            got_term = root / "got-term"
+            ps_first = root / "first-scan"
+            worker = root / "worker.py"
+            worker.write_text(
+                "import os, pathlib, signal, sys, time\n"
+                "def on_term(*_args):\n"
+                "    pathlib.Path(sys.argv[2]).touch()\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(55)\n",
+                encoding="utf-8",
+            )
+            container_sh = f'#!/usr/bin/env bash\nexec {sys.executable} -B "{worker}" "{ready}" "{got_term}"\n'
+            pod_copy, _artifacts, chown_log, env = self._prepare_pod_sandbox(
+                root, container_sh, nnodes=1, grace_s=22
+            )
+            _write_exec(
+                root / "bin/ps",
+                f"#!{sys.executable}\n"
+                "import os, pathlib, sys, time\n"
+                f"flag = pathlib.Path({str(ps_first)!r})\n"
+                "if not flag.exists():\n"
+                "    flag.touch()\n"
+                "    time.sleep(32)\n"
+                f"os.execv({real_ps!r}, [{real_ps!r}, *sys.argv[1:]])\n",
+            )
+            with subprocess.Popen(
+                ["bash", str(pod_copy)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    worker_pid = int(_wait_for_file(ready, timeout_s=10.0))
+                    time.sleep(0.2)
+                    t0 = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=5.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(rc, 143)
+                    self.assertLess(elapsed, 5.0)
+                    _wait_pid_dead(worker_pid, timeout_s=2.0)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+            self.assertTrue(got_term.is_file())
+            self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+
+        # 2) Every ps stalls 10s and worker ignores SIGTERM with grace=1:
+        #    deadline starts at signal receipt, escalates to SIGKILL, and runs chown in < 5s.
+        with (
+            self.subTest(case="all_ps_stall_grace_1_sigkill"),
+            tempfile.TemporaryDirectory() as raw_root,
+        ):
+            root = Path(raw_root)
+            ready = root / "ready"
+            worker = root / "worker.py"
+            worker.write_text(
+                "import os, pathlib, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(55)\n",
+                encoding="utf-8",
+            )
+            container_sh = (
+                f'#!/usr/bin/env bash\nexec {sys.executable} -B "{worker}" "{ready}"\n'
+            )
+            pod_copy, _artifacts, chown_log, env = self._prepare_pod_sandbox(
+                root, container_sh, nnodes=1, grace_s=1
+            )
+            _write_exec(
+                root / "bin/ps",
+                f"#!{sys.executable}\nimport time\ntime.sleep(10)\n",
+            )
+            with subprocess.Popen(
+                ["bash", str(pod_copy)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    worker_pid = int(_wait_for_file(ready, timeout_s=10.0))
+                    time.sleep(0.2)
+                    t0 = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=5.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(rc, 143)
+                    self.assertLess(elapsed, 5.0)
+                    _wait_pid_dead(worker_pid, timeout_s=2.0)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+            self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+
+    def test_multinode_rank1_rendezvous_is_interruptible_on_sigterm(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            container_sh = "#!/usr/bin/env bash\nsleep 60\n"
+            pod_copy, artifacts, chown_log, env = self._prepare_pod_sandbox(
+                root, container_sh, nnodes=2, grace_s=2
+            )
+            _write_exec(
+                root / "workspace/scripts/ci/ppu/recipe_multinode_rendezvous.sh",
+                (REPO_ROOT / "scripts/ci/ppu/recipe_multinode_rendezvous.sh").read_text(
+                    encoding="utf-8"
+                ),
+            )
+            env["NODE_RANK"] = "1"
+            env["RECIPE_RENDEZVOUS_POLL_S"] = "2"
+            phase_file = artifacts / "ranks/rank-1/worker-phase.txt"
+            with subprocess.Popen(
+                ["bash", str(pod_copy)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not (
+                        phase_file.is_file()
+                        and phase_file.read_text(encoding="utf-8").strip()
+                        == "multinode_network"
+                    ):
+                        if time.monotonic() >= deadline:
+                            self.fail("rank 1 did not enter multinode_network")
+                        time.sleep(0.05)
+                    time.sleep(0.2)
+                    t0 = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=5.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(rc, 143)
+                    self.assertLess(elapsed, 5.0)
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+            self.assertEqual(
+                (artifacts / "ranks/rank-1.status").read_text(encoding="utf-8").strip(),
+                "143",
+            )
+            exit_doc = json.loads(
+                (artifacts / "ranks/barrier/exit-rank-1.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(exit_doc["exit_code"], 143)
+            self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+
+    def test_partial_report_survives_truncated_json_and_evalscope_rejects_other_suffix_symlinks(
+        self,
+    ):
+        sha = "a" * 40
+        # 1) Truncated JSON from SIGKILL: failure stays retained, success fails closed.
+        for outcome, expected_retained, expected_phase in (
+            ("failure", True, "cluster_worker"),
+            ("success", False, "private_retention"),
+        ):
+            with (
+                self.subTest(case="truncated_json", outcome=outcome),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                root = Path(raw_root).resolve()
+                archive = root / "archive"
+                archive.mkdir(mode=0o700)
+                source = root / "scratch"
+                (source / "results").mkdir(parents=True)
+                (source / "launcher.log").write_text("killed\n", encoding="utf-8")
+                (source / "recipe-phase.txt").write_text(
+                    "cluster_worker\n", encoding="utf-8"
+                )
+                (source / "provenance.json").write_text(
+                    json.dumps(
+                        {
+                            "runtime_image": "@sha256:" + "d" * 64,
+                            "recipe_tree_sha256": "c" * 64,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (source / "results/summary.json").write_text(
+                    '{"outcome":', encoding="utf-8"
+                )
+                (source / "runtime-versions.json").write_text("{", encoding="utf-8")
+                env = {
+                    "TIER": "fast_sanity",
+                    "MODEL_KEY": "glm-5.3",
+                    "PPU_CI_SOURCE_SHA": sha,
+                    "GITHUB_RUN_ID": "2010",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+                    "RUNNER_TEMP": str(root / "runner-temp"),
+                    "GITHUB_WORKSPACE": str(root / "workspace"),
+                    "PPU_CI_ARTIFACT_DIR": str(source),
+                    "RECIPE_OUTCOME": outcome,
+                }
+                report_path = root / "public.json"
+                with (
+                    patch.dict(os.environ, env),
+                    patch.object(sys, "argv", ["recipe_report", str(report_path)]),
+                ):
+                    self.assertEqual(report_recipe(), 1)
+                result = json.loads(report_path.read_text(encoding="utf-8"))
+                validate(result)
+                self.assertEqual(result["outcome"], "fail")
+                self.assertIs(result["private_retention"], expected_retained)
+                self.assertEqual(result["failure_phase"], expected_phase)
+
+        # 2) Non-.json/.jsonl/.log symlink inside results/evalscope/ must fail closed.
+        with (
+            self.subTest(case="evalscope_txt_symlink"),
+            tempfile.TemporaryDirectory() as raw_root,
+        ):
+            root = Path(raw_root).resolve()
+            archive = root / "archive"
+            archive.mkdir(mode=0o700)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+            source = root / "scratch"
+            (source / "results/evalscope").mkdir(parents=True)
+            (source / "launcher.log").write_text("ok\n", encoding="utf-8")
+            (source / "provenance.json").write_text("{}", encoding="utf-8")
+            (source / "results/summary.json").write_text(
+                '{"outcome":"pass"}\n', encoding="utf-8"
+            )
+            (source / "results/evalscope/review.txt").symlink_to(outside / "secret.txt")
+            with self.assertRaises(ValueError):
+                retain(
+                    {
+                        "TIER": "model_sanity",
+                        "MODEL_KEY": "glm-5.3",
+                        "PPU_CI_SOURCE_SHA": sha,
+                        "GITHUB_RUN_ID": "2011",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "GITHUB_WORKSPACE": str(root / "workspace"),
+                        "PPU_CI_ARTIFACT_DIR": str(source),
+                        "RECIPE_OUTCOME": "failure",
+                    }
+                )
+
+    def test_signal_before_setsid_still_stops_workload_without_hanging(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            pre_setsid_marker = root / "pre_setsid.entered"
+            container_sh = "#!/usr/bin/env bash\nset -euo pipefail\nsleep 30\n"
+            pod_copy, _artifacts, chown_log, env = self._prepare_pod_sandbox(
+                root, container_sh, grace_s=1
+            )
+            py_shim = root / "bin/python3"
+            py_shim.unlink()
+            _write_exec(
+                py_shim,
+                (
+                    f"#!{sys.executable}\n"
+                    "import os, pathlib, sys, time\n"
+                    'if "-c" in sys.argv and any("os.setsid()" in a for a in sys.argv):\n'
+                    '    marker = os.environ.get("SHIM_PRE_SETSID_MARKER")\n'
+                    "    if marker and not os.path.exists(marker):\n"
+                    '        pathlib.Path(marker).write_text(str(os.getpid()), encoding="utf-8")\n'
+                    "        time.sleep(8.0)\n"
+                    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+                ),
+            )
+            env["SHIM_PRE_SETSID_MARKER"] = str(pre_setsid_marker)
+            pre_setsid_pid = None
+            with subprocess.Popen(
+                ["bash", str(pod_copy)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    pre_setsid_pid = int(
+                        _wait_for_file(pre_setsid_marker, timeout_s=10.0)
+                    )
+                    time.sleep(0.15)
+                    t0 = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=3.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(rc, 143)
+                    self.assertLess(elapsed, 3.0)
+                    _wait_pid_dead(pre_setsid_pid, timeout_s=1.0)
+                finally:
+                    if pre_setsid_pid is not None:
+                        try:
+                            os.kill(pre_setsid_pid, signal.SIGKILL)
+                        except (ProcessLookupError, OSError):
+                            pass
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+            self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+
+    def test_multinode_rank0_wait_workers_exit_interruptible_on_sigterm(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.close()
+
+            server_pid_file = root / "server.pid"
+            barrier_dir = root / "barrier"
+            barrier_dir.mkdir()
+            stub_server = root / "stub_http_server.py"
+            stub_server.write_text(
+                "import http.server, os, pathlib, signal, sys\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "class Handler(http.server.BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200)\n"
+                "        self.end_headers()\n"
+                '        self.wfile.write(b"ok")\n'
+                "    def log_message(self, fmt, *args):\n"
+                "        pass\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                'http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()\n',
+                encoding="utf-8",
+            )
+            driver = root / "driver.py"
+            driver.write_text(
+                "import pathlib, sys\n"
+                f"sys.path.insert(0, {str(RUNNER_DIR)!r})\n"
+                "import recipe_runner\n"
+                f"recipe_runner.HOST = 'http://127.0.0.1:{port}'\n"
+                "recipe_runner.RESULTS.mkdir(parents=True, exist_ok=True)\n"
+                f"cfg = {{'argv': [{sys.executable!r}, {str(stub_server)!r}, {str(server_pid_file)!r}, {str(port)!r}], 'server_env': {{}}}}\n"
+                "with recipe_runner.server(\n"
+                "    cfg,\n"
+                "    'fast_full',\n"
+                "    {},\n"
+                "    15,\n"
+                "    nnodes=2,\n"
+                "    node_rank=0,\n"
+                "    dist_init_addr='127.0.0.1:29500',\n"
+                f"    barrier_dir=pathlib.Path({str(barrier_dir)!r}),\n"
+                "    signal_done_on_exit=True,\n"
+                "):\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            artifacts = root / "artifacts"
+            artifacts.mkdir(mode=0o700)
+            env = {
+                key: val
+                for key, val in os.environ.items()
+                if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+            }
+            env.update(
+                {
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                    "PPU_CI_ARTIFACT_DIR": str(artifacts),
+                    "PPU_CI_POD_STOP_GRACE_SECONDS": "1",
+                }
+            )
+            server_pid = None
+            with subprocess.Popen(
+                [sys.executable, "-B", str(driver)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    server_pid = int(_wait_for_file(server_pid_file, timeout_s=10.0))
+                    rank0_done = json.loads(
+                        _wait_for_file(barrier_dir / "rank0.done", timeout_s=10.0)
+                    )
+                    self.assertEqual(rank0_done.get("status"), "ok")
+                    time.sleep(0.2)
+                    t0 = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=4.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(rc, 143)
+                    self.assertLess(elapsed, 4.0)
+                    _wait_pid_dead(server_pid, timeout_s=2.0)
+                finally:
+                    if server_pid is not None:
+                        try:
+                            os.kill(server_pid, signal.SIGKILL)
+                        except (ProcessLookupError, OSError):
+                            pass
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=5)
+
+    def test_detached_session_receives_single_graceful_signal_without_duplicate_pid_delivery(
+        self,
+    ):
+        pod_text = POD_SCRIPT.read_text(encoding="utf-8")
+        py_start = pod_text.index("<<'PY'")
+        py_start = pod_text.index("\n", py_start) + 1
+        py_end = pod_text.index("\nPY\n", py_start)
+        helper_code = pod_text[py_start:py_end]
+
+        calls = []
+
+        class _FakeProc:
+            returncode = 0
+
+            def __init__(self, stdout_text):
+                self._stdout_text = stdout_text
+                self.stdout = None
+
+            def communicate(self, timeout=None):
+                return self._stdout_text, ""
+
+            def poll(self):
+                return self.returncode
+
+        ps_snapshots = iter(
+            [
+                "  200   100   200 S\n  201   200   200 S\n",
+                "",
+            ]
+        )
+
+        def fake_popen(*_args, **_kwargs):
+            return _FakeProc(next(ps_snapshots, ""))
+
+        def fake_killpg(pgid, sig):
+            calls.append(("killpg", pgid, sig))
+
+        def fake_kill(pid, sig):
+            calls.append(("kill", pid, sig))
+
+        with (
+            patch.object(sys, "argv", ["helper", "100", "TERM", "2"]),
+            patch.object(os, "getpid", return_value=999),
+            patch.object(os, "getppid", return_value=50),
+            patch.object(os, "getpgrp", return_value=50),
+            patch.object(subprocess, "Popen", side_effect=fake_popen),
+            patch.object(os, "killpg", side_effect=fake_killpg),
+            patch.object(os, "kill", side_effect=fake_kill),
+            patch.object(time, "sleep", return_value=None),
+        ):
+            ns = {}
+            with self.assertRaises(SystemExit) as ctx:
+                exec(compile(helper_code, str(POD_SCRIPT), "exec"), ns, ns)
+            self.assertEqual(ctx.exception.code, 0)
+
+        self.assertEqual(
+            calls,
+            [("killpg", 200, signal.SIGTERM)],
+        )
 
 
 if __name__ == "__main__":

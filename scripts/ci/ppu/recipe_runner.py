@@ -683,8 +683,16 @@ def server(
     )
     status = {"ok": False}
     is_main = threading.current_thread() is threading.main_thread()
+    sig_state = {"defer": True, "received": None}
 
     def _on_signal(signum, _frame):
+        if sig_state["defer"]:
+            if sig_state["received"] is None:
+                sig_state["received"] = signum
+            return
+        sig_state["defer"] = True
+        if sig_state["received"] is None:
+            sig_state["received"] = signum
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
         raise SystemExit(128 + signum)
@@ -695,6 +703,7 @@ def server(
     else:
         prev_term = None
         prev_int = None
+    wait_error = None
     try:
         with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
             phase("server_startup")
@@ -707,6 +716,9 @@ def server(
                 start_new_session=True,
             )
             try:
+                sig_state["defer"] = False
+                if sig_state["received"] is not None:
+                    raise SystemExit(128 + sig_state["received"])
                 while time.monotonic() - start < ready_timeout:
                     if barrier_dir is not None and _peer_failures(
                         barrier_dir, own_rank=node_rank
@@ -730,9 +742,19 @@ def server(
                     raise StartupError("readiness_timeout")
                 timings["cold_start_s"] = round(time.monotonic() - start, 3)
                 yield
+                sig_state["defer"] = True
                 status["ok"] = True
             finally:
-                wait_error = None
+                try:
+                    sig_state["defer"] = True
+                except SystemExit as exc:
+                    sig_state["defer"] = True
+                    if (
+                        sig_state["received"] is None
+                        and isinstance(exc.code, int)
+                        and exc.code > 128
+                    ):
+                        sig_state["received"] = exc.code - 128
                 try:
                     if barrier_dir is not None and signal_done_on_exit:
                         # Publish rank0.done BEFORE stopping rank 0's server, and on the
@@ -743,19 +765,49 @@ def server(
                             "rank0.done",
                             {"status": "ok" if status["ok"] else "error"},
                         )
-                        if status["ok"] and nnodes > 1:
+                        if (
+                            status["ok"]
+                            and nnodes > 1
+                            and sig_state["received"] is None
+                        ):
                             try:
+                                sig_state["defer"] = False
+                                if sig_state["received"] is not None:
+                                    raise SystemExit(128 + sig_state["received"])
                                 _wait_workers_exit(barrier_dir, nnodes)
                             except Exception as exc:
                                 wait_error = exc
+                            finally:
+                                try:
+                                    sig_state["defer"] = True
+                                except SystemExit as exc:
+                                    sig_state["defer"] = True
+                                    if (
+                                        sig_state["received"] is None
+                                        and isinstance(exc.code, int)
+                                        and exc.code > 128
+                                    ):
+                                        sig_state["received"] = exc.code - 128
                 finally:
+                    try:
+                        sig_state["defer"] = True
+                    except SystemExit as exc:
+                        sig_state["defer"] = True
+                        if (
+                            sig_state["received"] is None
+                            and isinstance(exc.code, int)
+                            and exc.code > 128
+                        ):
+                            sig_state["received"] = exc.code - 128
                     _stop_process_group(process)
-                if wait_error is not None:
-                    raise wait_error
     finally:
         if is_main:
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
+        if sig_state["received"] is not None:
+            raise SystemExit(128 + sig_state["received"])
+        if wait_error is not None:
+            raise wait_error
 
 
 def probes(cfg, *, fast):

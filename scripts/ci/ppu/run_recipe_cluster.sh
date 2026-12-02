@@ -369,7 +369,7 @@ else:
 values = {key: os.environ[key] for key in keys}
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
-    if not re.fullmatch(r"[0-9]+", stop_grace):
+    if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
         raise ValueError("invalid worker input")
     values["PPU_CI_POD_STOP_GRACE_SECONDS"] = stop_grace
 if os.environ["TIER"] != "legacy":

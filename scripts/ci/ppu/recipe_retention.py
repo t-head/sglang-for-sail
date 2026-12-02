@@ -357,6 +357,16 @@ def retain(environ) -> None:
                 dirnames[:] = kept_dirs
                 for fname in filenames:
                     fpath = current_dir / fname
+                    try:
+                        fmode = fpath.lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        if not partial:
+                            raise
+                        continue
+                    if not stat.S_ISREG(fmode):
+                        raise ValueError("expected a regular recipe output")
                     if fpath.suffix in (".json", ".jsonl", ".log"):
                         entries.append(fpath.relative_to(source_dir).as_posix())
             if walk_errors:

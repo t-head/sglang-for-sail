@@ -70,7 +70,7 @@ def main():
                 if runner_summary.stat().st_size > 8192:
                     raise ValueError("unexpected result size")
                 result = json.loads(runner_summary.read_text())
-        except PermissionError:
+        except (PermissionError, json.JSONDecodeError):
             if not partial:
                 retained = False
                 result = {}
@@ -83,7 +83,7 @@ def main():
                 record = json.loads(provenance.read_text())
                 for key in ("runtime_image", "recipe_tree_sha256"):
                     provenance_fields[key] = record[key]
-        except PermissionError:
+        except (PermissionError, json.JSONDecodeError):
             if not partial:
                 retained = False
                 result = {}
@@ -99,7 +99,7 @@ def main():
                     parsed_versions = json.loads(versions.read_text())
                     if isinstance(parsed_versions, dict) and parsed_versions:
                         versions_fields["runtime_versions"] = parsed_versions
-            except PermissionError:
+            except (PermissionError, json.JSONDecodeError):
                 if not partial:
                     retained = False
                     result = {}
