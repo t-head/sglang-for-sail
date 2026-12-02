@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.error import URLError
@@ -63,45 +64,59 @@ class StartupError(RuntimeError):
 
 @contextlib.contextmanager
 def server(config, label, timings, ready_timeout):
-    with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
-        phase("server_startup")
-        start = time.monotonic()
-        process = subprocess.Popen(
-            config["argv"],
-            env={**os.environ, **config["server_env"]},
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            while time.monotonic() - start < ready_timeout:
-                if process.poll() is not None:
-                    phase("server_exit")
-                    raise StartupError("server_exit")
+    is_main = threading.current_thread() is threading.main_thread()
+
+    def _on_term(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    prev_term = signal.signal(signal.SIGTERM, _on_term) if is_main else None
+    try:
+        with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
+            phase("server_startup")
+            start = time.monotonic()
+            process = subprocess.Popen(
+                config["argv"],
+                env={**os.environ, **config["server_env"]},
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                while time.monotonic() - start < ready_timeout:
+                    if process.poll() is not None:
+                        phase("server_exit")
+                        raise StartupError("server_exit")
+                    try:
+                        with request("/health", timeout=3) as health:
+                            if health.status != 200:
+                                continue
+                        with request("/health_generate", timeout=10) as generated:
+                            if generated.status == 200:
+                                break
+                    except (URLError, TimeoutError, http.client.HTTPException, OSError):
+                        time.sleep(1)
+                else:
+                    phase("readiness_timeout")
+                    raise StartupError("readiness_timeout")
+                timings["cold_start_s"] = round(time.monotonic() - start, 3)
+                yield
+            finally:
                 try:
-                    with request("/health", timeout=3) as health:
-                        if health.status != 200:
-                            continue
-                    with request("/health_generate", timeout=10) as generated:
-                        if generated.status == 200:
-                            break
-                except (URLError, TimeoutError, http.client.HTTPException, OSError):
-                    time.sleep(1)
-            else:
-                phase("readiness_timeout")
-                raise StartupError("readiness_timeout")
-            timings["cold_start_s"] = round(time.monotonic() - start, 3)
-            yield
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=5)
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 def probes(cfg, *, fast):
