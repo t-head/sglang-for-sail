@@ -32,6 +32,9 @@ class TestWorkflowTriggers(unittest.TestCase):
 
     def assert_events(self, events):
         pr, nightly = events["pr"], events["nightly"]
+        for unused in ("push", "pull_request"):
+            self.assertNotIn(unused, pr)
+            self.assertNotIn(unused, nightly)
         for workflow in (pr, nightly):
             self.assertCountEqual(
                 workflow["pull_request_target"]["branches"], BRANCHES.values()
