@@ -1479,6 +1479,28 @@ class LogitsProcessor(nn.Module):
                 and hidden_states.dtype == lm_head.weight.dtype
                 and hidden_states.dtype in (torch.float16, torch.bfloat16)
             )
+            if (
+                envs.SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD.get()
+                and self.rl_on_policy_target is None
+            ):
+                from sglang.kernels.ops.gemm.ppu_bf16_lm_head import (
+                    try_ppu_bf16_lm_head,
+                )
+
+                output_dtype = (
+                    torch.float32
+                    if self.use_fp32_lm_head or self.use_fp32_lm_head_output
+                    else torch.bfloat16
+                )
+                result = try_ppu_bf16_lm_head(
+                    hidden_states,
+                    lm_head.weight,
+                    output_dtype,
+                    bias=embedding_bias,
+                    out=out,
+                )
+                if result is not None:
+                    return result
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
             if use_mm_out_dtype and (
