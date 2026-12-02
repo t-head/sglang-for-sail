@@ -19,7 +19,7 @@ from sglang.srt.layers.moe.mega_moe_sm80 import (
     build_sm80_mega_moe_experts_weights,
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -340,8 +340,6 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-
         if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
             from sglang.srt.runtime_context import get_model
 
@@ -371,6 +369,10 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
+            # Packed SM80 experts execute directly through int8_int8_mega_moe.
+            # The ordinary DeepGEMM runner assumes a different activation layout.
+            return
         # Other platforms keep the existing Triton INT8 path; SAIL DeepEP must use
         # a compatible runner, and the SAIL package owns that choice.
         moe_runner_backend = MoeRunnerBackend.TRITON

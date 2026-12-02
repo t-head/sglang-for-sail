@@ -6,8 +6,12 @@ import torch
 
 from sglang.srt.arg_groups import mega_moe_hook
 from sglang.srt.layers.moe import mega_moe_sm80
+from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization import w8a8_int8
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.models import deepseek_v4
+from sglang.srt.runtime_context import get_flags, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,6 +19,20 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestSM80INT8MegaMoE(CustomTestCase):
+    def test_minimax_native_experts_skip_the_swizzled_deepgemm_runner(self):
+        method = w8a8_int8.W8A8Int8MoEMethod(W8A8Int8Config({}))
+        config = MoeRunnerConfig(gemm1_alpha=1.702, gemm1_clamp_limit=7.0)
+        with (
+            patch.object(w8a8_int8, "_is_sail", True),
+            patch.object(w8a8_int8, "get_device_sm", return_value=80),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.DEEP_GEMM,
+                a2a_backend=MoeA2ABackend.MEGAMOE,
+            ),
+        ):
+            method.create_moe_runner(None, config)
+        self.assertIsNone(method.get_moe_runner_backend(None))
+
     def test_startup_validates_eager_decode_capacity(self):
         cfg = SimpleNamespace(
             moe_a2a_backend="megamoe",
@@ -62,6 +80,22 @@ class TestSM80INT8MegaMoE(CustomTestCase):
             cfg.load_format = "remote_instance"
             with self.assertRaisesRegex(ValueError, "remote instance loading"):
                 mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+
+    def test_startup_rejects_presharded_before_loading_model_config(self):
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            encoder_only=False,
+            model_path="/checkpoint",
+            load_format="presharded",
+        )
+        with (
+            patch.object(mega_moe_hook, "resolving_view", return_value=cfg),
+            override_platform(is_sail=True, device_sm=80, is_hip=False),
+            patch.object(mega_moe_hook, "model_config_of") as load_config,
+            self.assertRaisesRegex(ValueError, "--load-format presharded"),
+        ):
+            mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+        load_config.assert_not_called()
 
     def test_checkpoint_experts_are_validated_before_loading_and_packing(self):
         prefix = "model.layers.0.mlp.experts"
@@ -129,6 +163,38 @@ class TestSM80INT8MegaMoE(CustomTestCase):
         self.assertTrue(params[f"{prefix}.w13_weight"]._sm80_int8_checkpoint_validated)
         scale_call = params[f"{prefix}.w2_weight_scale"].weight_loader.call_args
         self.assertEqual(scale_call.args[1].shape, (8, 1))
+
+    def test_minimax_packs_only_after_all_expert_weights_and_scales_load(self):
+        from sglang.srt.models.minimax_m3 import _validate_int8_megamoe_loaders
+
+        experts = SimpleNamespace()
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            setattr(experts, name, SimpleNamespace(weight_loader=Mock()))
+        down_scale_loader = experts.w2_weight_scale.weight_loader
+        config = SimpleNamespace(
+            num_local_experts=1, intermediate_size=4, hidden_size=8
+        )
+        _validate_int8_megamoe_loaders(experts, config, num_fused_shared_experts=0)
+
+        def load(name, shard, tensor):
+            param = getattr(experts, name)
+            param.weight_loader(param, tensor, name, shard_id=shard, expert_id=0)
+
+        with self.assertRaisesRegex(ValueError, "INT8 weight"):
+            load("w13_weight", "w1", torch.zeros(4, 8))
+        for shard in ("w1", "w3"):
+            load("w13_weight", shard, torch.zeros(4, 8, dtype=torch.int8))
+            load("w13_weight_scale", shard, torch.ones(4))
+        for _ in range(2):
+            load("w2_weight", "w2", torch.zeros(8, 4, dtype=torch.int8))
+        with self.assertRaisesRegex(ValueError, "channel scale"):
+            load("w2_weight_scale", "w2", torch.ones(4))
+        self.assertFalse(
+            getattr(experts.w13_weight, "_sm80_int8_checkpoint_validated", False)
+        )
+        load("w2_weight_scale", "w2", torch.ones(8))
+        self.assertTrue(experts.w13_weight._sm80_int8_checkpoint_validated)
+        self.assertEqual(down_scale_loader.call_args.args[1].shape, (8, 1))
 
     def test_packing_declares_export_and_online_update_guards(self):
         experts = torch.nn.Module()
