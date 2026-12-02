@@ -5,7 +5,7 @@ const JOBS_PER_PAGE = 50;
 
 const targets = new Map([
   ["release/v0.5.23", "release-v0523"],
-  ["yuhe/v1.0.0", "yuhe-v100"],
+  ["release/v1.0.0", "release-v100"],
 ]);
 
 async function resolveRunAttempt(github, context, runAttempt) {

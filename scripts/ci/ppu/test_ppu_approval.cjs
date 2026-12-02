@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
 const requireFastSanity = require("./ppu_pr_result.cjs");
 const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
+
+const ROOT = path.resolve(__dirname, "../../..");
 
 const head = "a".repeat(40);
 const other = "b".repeat(40);
@@ -145,8 +149,8 @@ test("maintainer-approved fork PRs work for both label workflows and stay SHA-pi
   }
 });
 
-test("an unrequested yuhe check is optional; release and revoked requests stay required", async () => {
-  for (const branch of [base, "yuhe/v1.0.0"]) {
+test("an unrequested release/v1.0.0 check is optional; release/v0.5.23 and revoked requests stay required", async () => {
+  for (const branch of [base, "release/v1.0.0"]) {
     const f = fixture();
     f.pr.base.ref = f.context.payload.pull_request.base.ref = branch;
     for (const unrequestedLabels of [[], [{name: "run-ci"}]]) {
@@ -155,7 +159,7 @@ test("an unrequested yuhe check is optional; release and revoked requests stay r
         f.context.payload.action = action;
         const result = await approved.resolve(f);
         assert.equal(result.approved, false);
-        assert.equal(result.skipOptionalCheck === true, branch === "yuhe/v1.0.0");
+        assert.equal(result.skipOptionalCheck === true, branch === "release/v1.0.0");
       }
     }
     f.pr.labels = f.context.payload.pull_request.labels = [];
@@ -177,7 +181,7 @@ test("an unrequested yuhe check is optional; release and revoked requests stay r
 
 function fastSanityFixture(branch = base) {
   const f = fixture();
-  const target = branch === base ? "release-v0523" : "yuhe-v100";
+  const target = branch === base ? "release-v0523" : "release-v100";
   f.pr.base.ref = f.context.payload.pull_request.base.ref = branch;
   f.context.runId = 821;
   const jobs = ["pr-test-ppu-finish", "ppu-fast-sanity / plan", "ppu-fast-sanity / Fast Sanity (qwen)", "ppu-build"]
@@ -227,7 +231,7 @@ function fastSanityFixture(branch = base) {
 }
 
 test("both target branches require successful PPU execution on the approved head", async () => {
-  for (const branch of [base, "yuhe/v1.0.0"]) {
+  for (const branch of [base, "release/v1.0.0"]) {
     await requireFastSanity(fastSanityFixture(branch));
   }
 });
@@ -283,7 +287,7 @@ test("approval and the delegated job alone cannot satisfy the release check", as
     f => { f.needs["pr-gate"].result = "cancelled"; },
     f => { f.needs["pr-gate"].outputs.sha = other; },
     f => { delete f.needs["pr-gate"].outputs.target_branch; },
-    f => { f.needs["pr-gate"].outputs.target_branch = "yuhe/v1.0.0"; },
+    f => { f.needs["pr-gate"].outputs.target_branch = "release/v1.0.0"; },
     f => { f.needs[f.target].result = "skipped"; },
     f => { f.jobs.length = 0; },
     f => { f.jobs.splice(2, 1); },
@@ -312,7 +316,7 @@ test("approval and the delegated job alone cannot satisfy the release check", as
 });
 
 test("explicit runAttempt paginates all attempts per attempt without calling getWorkflowRun or filter=all", async () => {
-  const f = fastSanityFixture("yuhe/v1.0.0");
+  const f = fastSanityFixture("release/v1.0.0");
   const [summary, plan, modelA, build] = f.jobs;
   Object.assign(build, {id: 101, started_at: "2026-11-30T10:47:09Z", completed_at: "2026-11-30T10:59:57Z"});
   Object.assign(plan, {id: 102, started_at: "2026-11-30T11:00:10Z", completed_at: "2026-11-30T11:02:27Z"});
@@ -409,7 +413,7 @@ test("reject stale, missing and withdrawn approvals", async () => {
 });
 
 test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked", async () => {
-  for (const stackRoot of [base, "yuhe/v1.0.0"]) {
+  for (const stackRoot of [base, "release/v1.0.0"]) {
     for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
       const f = fixture(label);
       f.pr.base.ref = f.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
@@ -436,11 +440,11 @@ test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked"
     unrequested.pr.labels = unrequested.context.payload.pull_request.labels = [];
     const res = await approved.resolve(unrequested);
     assert.equal(res.approved, false);
-    assert.equal(res.skipOptionalCheck === true, stackRoot === "yuhe/v1.0.0");
+    assert.equal(res.skipOptionalCheck === true, stackRoot === "release/v1.0.0");
   }
 
   // Stacked PR Fast Sanity succeeds when dispatched to the stack root target branch.
-  for (const stackRoot of [base, "yuhe/v1.0.0"]) {
+  for (const stackRoot of [base, "release/v1.0.0"]) {
     const f = fastSanityFixture(stackRoot);
     f.pr.base.ref = f.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
     f.pr.stack = {base: {ref: stackRoot}};
@@ -449,7 +453,7 @@ test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked"
     // Changing or removing the stack root mid-run must fail the final re-verification.
     const moved = fastSanityFixture(stackRoot);
     moved.pr.base.ref = moved.context.payload.pull_request.base.ref = "feat/dcp-bf16-candidates";
-    moved.pr.stack = {base: {ref: stackRoot === base ? "yuhe/v1.0.0" : base}};
+    moved.pr.stack = {base: {ref: stackRoot === base ? "release/v1.0.0" : base}};
     await assert.rejects(requireFastSanity(moved), /target branch changed/);
 
     const detached = fastSanityFixture(stackRoot);
@@ -469,7 +473,7 @@ test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked"
   // Stack root takes strict precedence over a whitelisted direct base, malformed stack fails closed,
   // and explicit eventPR.stack=null mismatch is rejected.
   const overridden = fixture("run-ci-ppu");
-  overridden.pr.base.ref = overridden.context.payload.pull_request.base.ref = "yuhe/v1.0.0";
+  overridden.pr.base.ref = overridden.context.payload.pull_request.base.ref = "release/v1.0.0";
   overridden.pr.stack = {base: {ref: "main"}};
   overridden.context.payload.pull_request.stack = {base: {ref: "main"}};
   assert.deepEqual(await approved.resolve(overridden), {approved: false, sha: ""});
@@ -771,9 +775,9 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   });
 });
 
-test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
-  for (const branch of [base, "yuhe/v1.0.0"]) {
-    for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+test("PPU approval works with workload label alone, supports run-ci-ppu-multinode, and rejects obsolete yuhe/v1.0.0 PRs", async () => {
+  for (const branch of [base, "release/v1.0.0"]) {
+    for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]) {
       const single = fixture(label);
       single.pr.base.ref = single.context.payload.pull_request.base.ref = branch;
       assert.deepEqual(await approved.resolve(single), {
@@ -797,27 +801,68 @@ test("PPU approval works with workload label alone and preserves dual-label comp
       assert.equal(await approved(runCiOnly), false);
     }
   }
+
+  const legacyPr = fixture("run-ci-ppu");
+  legacyPr.pr.base.ref = legacyPr.context.payload.pull_request.base.ref = "yuhe/v1.0.0";
+  assert.deepEqual(await approved.resolve(legacyPr), {approved: false, sha: ""});
+
+  const nonArrayLabels = fixture("run-ci-ppu");
+  nonArrayLabels.pr.labels = null;
+  nonArrayLabels.context.payload.pull_request.labels = "unexpected";
+  assert.deepEqual(await approved.resolve(nonArrayLabels), {approved: false, sha: ""});
 });
 
-test("pr-check-comment appends PPU run-ci-ppu guidance only on t-head/sglang-for-sail", async () => {
+test("two-event workflow routing ignores subsequent run-ci labeling and isolates run-ci-ppu-multinode", () => {
+  const prWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/pr-test-ppu.yml"), "utf8");
+  const nightlyWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/nightly-test-ppu.yml"), "utf8");
+
+  assert.doesNotMatch(prWorkflow, /\["run-ci","run-ci-ppu"\]/);
+  assert.match(prWorkflow, /!contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)\)/);
+  assert.match(prWorkflow, /contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)/);
+
+  assert.doesNotMatch(nightlyWorkflow, /\["run-ci","run-ci-ppu-nightly"/);
+  assert.match(nightlyWorkflow, /contains\(fromJSON\('\["run-ci-ppu-nightly","run-ci-ppu-multinode"\]'\), github\.event\.label\.name\)/);
+  assert.match(nightlyWorkflow, /format\('multinode-\{0\}', github\.event\.pull_request\.number\)/);
+  assert.match(nightlyWorkflow, /pr-gate-multinode:/);
+});
+
+test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branches on t-head/sglang-for-sail", async () => {
   const failed = [{
     check: {name: "Lint", quoteErrors: false, hint: "Run pre-commit locally."},
     run: {id: 101, html_url: "https://github.com/t-head/sglang-for-sail/actions/runs/101"},
   }];
-  const theadBody = await buildBody(
-    {},
-    {repo: {owner: "t-head", repo: "sglang-for-sail"}},
-    head,
-    failed,
-  );
-  assert.match(theadBody, /apply the `run-ci-ppu` label only/);
-  assert.match(theadBody, /do not add `run-ci`/);
+  for (const pr of [
+    {base: {ref: "release/v1.0.0"}},
+    {base: {ref: "feat/child"}, stack: {base: {ref: "release/v0.5.23"}}},
+  ]) {
+    const theadBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.match(theadBody, /apply the `run-ci-ppu` label only/);
+    assert.match(theadBody, /do not add `run-ci`/);
+  }
+
+  for (const pr of [{base: {ref: "sail_ci_cd"}}, {base: {ref: "main"}}, null]) {
+    const nonPpuBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.doesNotMatch(nonPpuBody, /run-ci-ppu/);
+  }
 
   const upstreamBody = await buildBody(
     {},
     {repo: {owner: "sgl-project", repo: "sglang"}},
     head,
     failed,
+    {base: {ref: "release/v1.0.0"}},
   );
   assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
 });

@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
-BRANCHES = {"release-v0523": "release/v0.5.23", "yuhe-v100": "yuhe/v1.0.0"}
+BRANCHES = {"release-v0523": "release/v0.5.23", "release-v100": "release/v1.0.0"}
 
 
 class WorkflowLoader(yaml.BaseLoader):
@@ -91,6 +91,31 @@ class TestWorkflowTriggers(unittest.TestCase):
                 )
                 self.assertNotIn("github.base_ref", job_if)
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
+        self.assertEqual(
+            self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
+            ["pr-gate", "release-v0523", "release-v100"],
+        )
+        for name, workflow in self.workflows.items():
+            conc = workflow["concurrency"]["group"]
+            gate_if = workflow["jobs"]["pr-gate"]["if"]
+            self.assertNotIn('"run-ci"', conc)
+            self.assertNotIn('"run-ci"', gate_if)
+        nightly_jobs = self.workflows["nightly"]["jobs"]
+        self.assertEqual(
+            nightly_jobs["pr-gate-multinode"]["uses"],
+            "./.github/workflows/ppu-approval.yml",
+        )
+        self.assertEqual(
+            nightly_jobs["pr-gate-multinode"]["with"]["label"],
+            "run-ci-ppu-multinode",
+        )
+        self.assertIn("multinode-", self.workflows["nightly"]["concurrency"]["group"])
+        self.assertIn("run-ci-ppu-nightly", nightly_jobs["release-v0523"]["if"])
+        self.assertEqual(
+            nightly_jobs["release-v100"]["needs"],
+            ["pr-gate", "pr-gate-multinode"],
+        )
+        self.assertIn("needs.pr-gate-multinode.outputs.sha == needs.pr-gate.outputs.sha", nightly_jobs["release-v100"]["if"])
         finish_steps = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"]
         result_step = next(
             step

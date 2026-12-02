@@ -3,7 +3,7 @@
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
-const TARGET_BRANCHES = new Set(["release/v0.5.23", "yuhe/v1.0.0"]);
+const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
 
 function isSha(value) {
   return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
@@ -77,12 +77,12 @@ async function approvedPullRequest(github, context, label, ref) {
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return DENIED;
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return DENIED;
-  const requested = labels => labels.some(item => item.name === label);
+  const requested = labels => Array.isArray(labels) && labels.some(item => item.name === label);
   if (!requested(pr.labels)) {
     // Leave ordinary opt-in PRs neutral. A request withdrawn since this event,
     // a label removal, or a draft conversion must still invalidate the check.
     const ordinary = ["opened", "synchronize", "reopened", "ready_for_review", "labeled"].includes(context.payload.action);
-    if (label === "run-ci-ppu" && targetBranch === "yuhe/v1.0.0" && ordinary &&
+    if (label === "run-ci-ppu" && targetBranch === "release/v1.0.0" && ordinary &&
         Array.isArray(eventPR.labels) && !requested(eventPR.labels)) {
       return {...DENIED, skipOptionalCheck: true};
     }
@@ -165,7 +165,7 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
 async function resolve({github, context, label, ref = "", workflowSha = "", allowedDispatchBots = ""}) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
-      !["run-ci-ppu", "run-ci-ppu-nightly"].includes(label)) return DENIED;
+      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"].includes(label)) return DENIED;
 
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);

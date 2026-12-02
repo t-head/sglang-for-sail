@@ -17,7 +17,7 @@ on:
         description: "Resolved target branch for PR dispatch (direct base or stack root)"
         value: ${{ jobs.approval.outputs.target_branch }}
       skip_optional_check:
-        description: "An ordinary yuhe PR has not requested Fast Sanity"
+        description: "An ordinary release/v1.0.0 PR has not requested Fast Sanity"
         value: ${{ jobs.approval.outputs.skip_optional_check }}
 permissions:
   contents: read
