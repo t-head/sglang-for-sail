@@ -47,7 +47,6 @@ struct TopKBF16Config {
   static constexpr uint32_t kMaxSeqLen = kBlockSize * kElemsPerThread;
   static constexpr uint32_t kMaxTopK = 2048;
   static constexpr uint32_t kNumBins = 256;
-  static constexpr uint32_t kSinkBin = kNumBins;  // LSB pass sends out-of-bucket elements here
   /// NOTE: in the MSB row the negative half lives 16 words further up. Raw bytes 128 apart share
   /// a bank, so without it +x and -x with the same exponent (the common case for centered data)
   /// collide on every histogram update; measured as half of all atomic wavefronts.
@@ -269,11 +268,10 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
   const bool negative = msb.bin < 0x80;
   const auto pivot_hi = negative ? 0xFF - msb.bin : msb.bin - 0x80;  // raw high byte
 
-  // Pass 2: among elements sharing the pivot's high byte, histogram the raw low byte. The high
-  // bytes are compared as tiny positive bf16 values (exact), the others land in the sink bin.
+  // Pass 2: only elements sharing the pivot's high byte contribute to a bin read by the search.
+  // The high bytes are compared as tiny positive bf16 values (exact).
   const auto hist_lsb = smem.histogram[1];
   const auto pivot_hi_x2 = bitcast<bf16x2_t>(pivot_hi << 16 | pivot_hi);
-  constexpr uint32_t kSinkBinX2 = C::kSinkBin << 16 | C::kSinkBin;
 #pragma unroll
   for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
     if (i >= num_my) break;
@@ -282,10 +280,8 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
       const auto raw = bitcast<uint32_t>(vecs[i][j]);
       const auto hi = __byte_perm(raw, 0, 0x5341);  // {byte1, 0, byte3, 0}
       const auto sel = __heq2_mask(bitcast<bf16x2_t>(hi), pivot_hi_x2);
-      const auto lo = raw & 0x00FF00FFu;
-      const auto bins = (sel & lo) | (~sel & kSinkBinX2);     // sel ? lo : kSinkBin
-      atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4410), 1);  // bins & 0xFFFF
-      atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4432), 1);  // bins >> 16
+      if (sel & 0x0000FFFFu) atomicAdd(hist_lsb + (raw & 0xFFu), 1);
+      if (sel & 0xFFFF0000u) atomicAdd(hist_lsb + ((raw >> 16) & 0xFFu), 1);
     }
   }
   __syncthreads();
