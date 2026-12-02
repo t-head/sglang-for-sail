@@ -128,8 +128,16 @@ def _stop_process_group(process: subprocess.Popen) -> tuple[bool, int | None]:
 @contextlib.contextmanager
 def server(config, label, timings, ready_timeout):
     is_main = threading.current_thread() is threading.main_thread()
+    sig_state = {"defer": True, "received": None}
 
     def _on_signal(signum, _frame):
+        if sig_state["defer"]:
+            if sig_state["received"] is None:
+                sig_state["received"] = signum
+            return
+        sig_state["defer"] = True
+        if sig_state["received"] is None:
+            sig_state["received"] = signum
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
         raise SystemExit(128 + signum)
@@ -152,6 +160,9 @@ def server(config, label, timings, ready_timeout):
                 start_new_session=True,
             )
             try:
+                sig_state["defer"] = False
+                if sig_state["received"] is not None:
+                    raise SystemExit(128 + sig_state["received"])
                 while time.monotonic() - start < ready_timeout:
                     if process.poll() is not None:
                         phase("server_exit")
@@ -170,12 +181,25 @@ def server(config, label, timings, ready_timeout):
                     raise StartupError("readiness_timeout")
                 timings["cold_start_s"] = round(time.monotonic() - start, 3)
                 yield
+                sig_state["defer"] = True
             finally:
+                try:
+                    sig_state["defer"] = True
+                except SystemExit as exc:
+                    sig_state["defer"] = True
+                    if (
+                        sig_state["received"] is None
+                        and isinstance(exc.code, int)
+                        and exc.code > 128
+                    ):
+                        sig_state["received"] = exc.code - 128
                 _stop_process_group(process)
     finally:
         if is_main:
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
+        if sig_state["received"] is not None:
+            raise SystemExit(128 + sig_state["received"])
 
 
 def probes(cfg, *, fast):

@@ -8,12 +8,15 @@ export PPU_CI_ARTIFACT_DIR=${PPU_CI_WORKER_ARTIFACT_DIR:?}
 exec > "$PPU_CI_ARTIFACT_DIR/runtime.log" 2>&1
 # The runtime image may use a different UID than the CPU runner.
 # Return ownership before the runner validates and retains private evidence.
-if [[ ! "${PPU_CI_POD_STOP_GRACE_SECONDS:-}" =~ ^[0-9]+$ ]]; then
+if [[ ! "${PPU_CI_POD_STOP_GRACE_SECONDS:-}" =~ ^[0-9]{1,2}$ ]] || (( 10#$PPU_CI_POD_STOP_GRACE_SECONDS > 25 )); then
     PPU_CI_POD_STOP_GRACE_SECONDS=22
 fi
 export PPU_CI_POD_STOP_GRACE_SECONDS
 workload_pid=""
 workload_pgid=""
+defer_signals=0
+pending_sig=""
+pending_code=0
 stop_workload() {
     local sig=${1:-TERM}
     local pgid=${workload_pgid:-}
@@ -35,37 +38,106 @@ pod_pid = os.getppid()
 own_pgrp = os.getpgrp()
 tracked_pids = {root_pgid}
 tracked_pgids = {root_pgid}
+ps_failed_once = False
+start_mono = time.monotonic()
+deadline = start_mono + grace
 
 
-def scan():
-    try:
-        out = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid=,pgid=,stat="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        return False, [], False
+def _parse_proc_rows():
     rows = []
-    for line in out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) != 4:
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
             continue
         try:
-            p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])
+            with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        try:
+            p = int(name)
+            st = fields[0]
+            pp = int(fields[1])
+            pg = int(fields[2])
         except ValueError:
             continue
-        if p <= 1 or p in (own_pid, pod_pid) or pg == own_pgrp:
+        if p <= 1 or p in (own_pid, pod_pid) or pp == own_pid:
             continue
-        rows.append((p, pp, pg, parts[3]))
+        rows.append((p, pp, pg, st))
+    return rows
+
+
+pid_pgid = {}
+
+
+def scan(max_wait):
+    global ps_failed_once
+    ps_timeout = min(0.8 if not ps_failed_once else 0.2, max(0.05, max_wait))
+    rows = None
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            ["ps", "-axo", "pid=,ppid=,pgid=,stat="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        out, _ = proc.communicate(timeout=ps_timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ps exited {proc.returncode}")
+        rows = []
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) != 4:
+                continue
+            try:
+                p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            if p <= 1 or p in (own_pid, pod_pid) or pp == own_pid:
+                continue
+            rows.append((p, pp, pg, parts[3]))
+    except Exception:
+        ps_failed_once = True
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.05)
+            except Exception:
+                pass
+        if os.path.isdir("/proc"):
+            rows = _parse_proc_rows()
+    if rows is None:
+        return False, [], False
+    for p, _pp, pg, _st in rows:
+        pid_pgid[p] = pg
     changed = True
     while changed:
         changed = False
         for p, pp, pg, _ in rows:
             if (
                 p in tracked_pids
-                or pg in tracked_pgids
+                or (pg > 1 and pg != own_pgrp and pg in tracked_pgids)
                 or pp in tracked_pids
+                or pp == pod_pid
                 or (pod_pid == 1 and pp == 1)
             ):
                 if p not in tracked_pids:
@@ -79,7 +151,7 @@ def scan():
     for p, _pp, pg, st in rows:
         if st.startswith("Z"):
             continue
-        if p in tracked_pids or pg in tracked_pgids:
+        if p in tracked_pids or (pg != own_pgrp and pg in tracked_pgids):
             live_pids.append(p)
             if pg == root_pgid:
                 live_root = True
@@ -102,16 +174,6 @@ def probe_tracked_alive():
     for pg in tracked_pgids:
         if pg <= 1 or pg == own_pgrp:
             continue
-        if pg == root_pgid:
-            if tracked_pgids != {root_pgid} or tracked_pids != {root_pgid}:
-                continue
-            try:
-                os.killpg(pg, 0)
-                if not is_proc_zombie(pg):
-                    return True
-            except (ProcessLookupError, PermissionError):
-                pass
-            continue
         try:
             os.killpg(pg, 0)
             if not is_proc_zombie(pg):
@@ -119,7 +181,7 @@ def probe_tracked_alive():
         except (ProcessLookupError, PermissionError):
             pass
     for p in tracked_pids:
-        if p <= 1 or p in (own_pid, pod_pid, root_pgid):
+        if p <= 1 or p in (own_pid, pod_pid):
             continue
         try:
             os.kill(p, 0)
@@ -130,92 +192,132 @@ def probe_tracked_alive():
     return False
 
 
-def send_sig(signo, *, include_root, targets):
+signaled_pgids = set()
+signaled_orphan_pids = set()
+
+
+def send_graceful(signo, *, include_root, targets):
     if include_root and root_pgid > 1 and root_pgid != own_pgrp:
-        try:
-            os.killpg(root_pgid, signo)
-        except OSError:
-            pass
+        if root_pgid not in signaled_pgids:
+            try:
+                os.killpg(root_pgid, signo)
+                signaled_pgids.add(root_pgid)
+            except OSError:
+                if root_pgid not in signaled_orphan_pids:
+                    try:
+                        os.kill(root_pgid, signo)
+                        signaled_orphan_pids.add(root_pgid)
+                    except OSError:
+                        pass
+        return
     for pg in sorted(tracked_pgids):
-        if pg > 1 and pg != own_pgrp and (include_root or pg != root_pgid):
+        if pg > 1 and pg != own_pgrp and pg != root_pgid and pg not in signaled_pgids:
             try:
                 os.killpg(pg, signo)
+                signaled_pgids.add(pg)
+            except OSError:
+                pass
+    for p in targets:
+        pg = pid_pgid.get(p)
+        if (
+            p <= 1
+            or p in (own_pid, pod_pid)
+            or p in signaled_orphan_pids
+            or (pg is not None and pg in signaled_pgids)
+            or (p == root_pgid and root_pgid in signaled_pgids)
+        ):
+            continue
+        try:
+            os.kill(p, signo)
+            signaled_orphan_pids.add(p)
+        except OSError:
+            pass
+
+
+def send_kill(targets):
+    for pg in sorted(tracked_pgids):
+        if pg > 1 and pg != own_pgrp:
+            try:
+                os.killpg(pg, signal.SIGKILL)
             except OSError:
                 pass
     for p in targets:
         if p > 1 and p not in (own_pid, pod_pid):
             try:
-                os.kill(p, signo)
+                os.kill(p, signal.SIGKILL)
             except OSError:
                 pass
 
 
-ps_ok, live_pids, live_root = scan()
+ps_ok, live_pids, live_root = scan(max(0.05, grace if grace > 0 else 0.8))
 if ps_ok and not live_pids:
     raise SystemExit(0)
-forwarded_sub = False
-send_sig(
-    sig_num,
-    include_root=True,
-    targets=live_pids if ps_ok else sorted(tracked_pids),
-)
+if (ps_ok and live_root) or (not ps_ok):
+    send_graceful(sig_num, include_root=True, targets=[])
 if ps_ok and not live_root:
-    forwarded_sub = True
-deadline = time.monotonic() + grace
-while time.monotonic() < deadline:
-    time.sleep(0.05)
-    ps_ok, live_pids, live_root = scan()
+    send_graceful(sig_num, include_root=False, targets=live_pids)
+
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    time.sleep(min(0.05, remaining))
+    remaining = deadline - time.monotonic()
+    ps_ok, live_pids, live_root = scan(max(0.05, remaining))
     if ps_ok:
         if not live_pids:
             raise SystemExit(0)
-        if not live_root and not forwarded_sub:
-            send_sig(sig_num, include_root=False, targets=live_pids)
-            forwarded_sub = True
+        if live_root and root_pgid not in signaled_pgids:
+            send_graceful(sig_num, include_root=True, targets=[])
+        if not live_root:
+            send_graceful(sig_num, include_root=False, targets=live_pids)
     else:
-        if not forwarded_sub:
-            send_sig(sig_num, include_root=False, targets=sorted(tracked_pids))
-            forwarded_sub = True
+        send_graceful(sig_num, include_root=False, targets=sorted(tracked_pids))
         if not probe_tracked_alive():
             raise SystemExit(0)
 
 kill_deadline = time.monotonic() + 2.0
 while True:
-    send_sig(
-        signal.SIGKILL,
-        include_root=True,
-        targets=live_pids if ps_ok else sorted(tracked_pids),
-    )
+    send_kill(live_pids if ps_ok else sorted(tracked_pids))
     if time.monotonic() >= kill_deadline:
-        ps_ok, live_pids, _ = scan()
+        ps_ok, live_pids, live_root = scan(0.2)
         if (ps_ok and not live_pids) or (not ps_ok and not probe_tracked_alive()):
             raise SystemExit(0)
+        if (ps_ok and (live_root or root_pgid in live_pids)) or (not ps_ok):
+            for probe in (os.killpg, os.kill):
+                try:
+                    probe(root_pgid, 0)
+                    if not is_proc_zombie(root_pgid):
+                        raise SystemExit(2)
+                except (ProcessLookupError, PermissionError):
+                    pass
         raise SystemExit(1)
     time.sleep(0.05)
-    ps_ok, live_pids, _ = scan()
+    ps_ok, live_pids, _ = scan(0.2)
     if (ps_ok and not live_pids) or (not ps_ok and not probe_tracked_alive()):
         raise SystemExit(0)
 PY
     if (( helper_rc != 0 )); then
-        kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+        kill -KILL -- "-$pgid" "$pgid" 2>/dev/null || true
     fi
     if [[ -n "${workload_pid:-}" ]]; then
-        local ticks=0 st=""
-        while (( ticks < 20 )) && kill -0 "$workload_pid" 2>/dev/null; do
-            st=""
-            if [[ -r "/proc/$workload_pid/stat" ]]; then
-                st=$(sed -n 's/.*) \([^ ]\).*/\1/p' "/proc/$workload_pid/stat" 2>/dev/null || true)
-            else
-                st=$(ps -o stat= -p "$workload_pid" 2>/dev/null || true)
-            fi
-            [[ "$st" == Z* ]] && break
-            kill -KILL "$workload_pid" 2>/dev/null || true
-            sleep 0.05
-            ticks=$((ticks + 1))
-        done
-        if ! kill -0 "$workload_pid" 2>/dev/null || [[ "$st" == Z* ]]; then
+        if (( helper_rc == 0 )) || ! kill -0 "$workload_pid" 2>/dev/null; then
             wait "$workload_pid" 2>/dev/null || true
-        else
-            helper_rc=1
+        elif (( helper_rc != 2 )); then
+            local ticks=0 st=""
+            while (( ticks < 10 )) && kill -0 "$workload_pid" 2>/dev/null; do
+                st=""
+                if [[ -r "/proc/$workload_pid/stat" ]]; then
+                    st=$(sed -n 's/.*) \([^ ]\).*/\1/p' "/proc/$workload_pid/stat" 2>/dev/null || true)
+                    [[ "$st" == Z* ]] && break
+                fi
+                kill -KILL "$workload_pid" 2>/dev/null || true
+                sleep 0.05
+                ticks=$((ticks + 1))
+            done
+            if ! kill -0 "$workload_pid" 2>/dev/null || [[ "$st" == Z* ]]; then
+                wait "$workload_pid" 2>/dev/null || true
+            fi
         fi
     fi
     workload_pid=""
@@ -229,14 +331,42 @@ on_signal() {
     stop_workload "$sig"
     exit "$code"
 }
+handle_signal() {
+    if (( defer_signals )); then
+        if [[ -z "$pending_sig" ]]; then
+            pending_sig=$1
+            pending_code=$2
+        fi
+        return 0
+    fi
+    on_signal "$1" "$2"
+}
 run_pod_workload() {
     local rc=0
+    defer_signals=1
     python3 -I -B -c 'import os, signal, sys; os.setsid(); signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGQUIT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' "$@" </dev/null &
     workload_pid=$!
     workload_pgid=$workload_pid
+    defer_signals=0
+    if [[ -n "$pending_sig" ]]; then
+        on_signal "$pending_sig" "$pending_code"
+    fi
     wait "$workload_pid" || rc=$?
     workload_pid=""
     return "$rc"
+}
+run_pod_capture() {
+    local __out_var=$1 rc=0 val=""
+    shift
+    local cap_file="$PPU_CI_ARTIFACT_DIR/.pod-capture.$$"
+    rm -f -- "$cap_file"
+    run_pod_workload "$@" > "$cap_file" || rc=$?
+    if (( rc == 0 )); then
+        val=$(tr -d '\r\n' < "$cap_file")
+    fi
+    rm -f -- "$cap_file"
+    (( rc == 0 )) || return "$rc"
+    printf -v "$__out_var" '%s' "$val"
 }
 finish() {
     code=$?
@@ -245,6 +375,7 @@ finish() {
     set +e
     local stop_rc=0
     stop_workload TERM || stop_rc=$?
+    rm -f -- "$PPU_CI_ARTIFACT_DIR"/.pod-capture.* 2>/dev/null || true
     if (( stop_rc != 0 )); then
         echo "Warning: stop_workload left unkillable process(es) or scan failure (rc=$stop_rc)" >&2
         if (( code == 0 )); then
@@ -257,8 +388,8 @@ finish() {
     exit "$code"
 }
 trap finish EXIT
-trap 'on_signal TERM 143' TERM
-trap 'on_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal INT 130' INT
 cd /workspace/source
 # Cluster Run preserves the CPU runner's checkout ownership in the archive.
 # Trust this one unpacked checkout, then verify its candidate revision.
@@ -275,12 +406,12 @@ skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
 [[ "$skip_wheel_install" == true || "$skip_wheel_install" == false ]] || exit 2
 if [[ "$skip_wheel_install" == true ]]; then
     [[ "${PPU_CI_RECIPE_TREE_SHA256:?}" =~ ^[0-9a-f]{64}$ ]]
-    actual_tree=$(python3 -B scripts/ci/ppu/recipe_bundle.py checkout-digest "$PPU_CI_SOURCE_SHA")
+    run_pod_capture actual_tree python3 -B scripts/ci/ppu/recipe_bundle.py checkout-digest "$PPU_CI_SOURCE_SHA"
     [[ "$actual_tree" == "$PPU_CI_RECIPE_TREE_SHA256" ]]
     cache_key="$actual_tree"
 else
-    python3 -B scripts/ci/ppu/recipe_bundle.py check "$PPU_CI_WHEEL_DIR" "$PPU_CI_SOURCE_SHA"
-    cache_key=$(python3 -B scripts/ci/ppu/recipe_bundle.py cache-key "$PPU_CI_WHEEL_DIR" "$PPU_CI_SOURCE_SHA")
+    run_pod_workload python3 -B scripts/ci/ppu/recipe_bundle.py check "$PPU_CI_WHEEL_DIR" "$PPU_CI_SOURCE_SHA"
+    run_pod_capture cache_key python3 -B scripts/ci/ppu/recipe_bundle.py cache-key "$PPU_CI_WHEEL_DIR" "$PPU_CI_SOURCE_SHA"
 fi
 [[ -d "${PPU_CI_HF_CACHE_ROOT:?}/hub" && -d /recipe-jit ]]
 [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]]
