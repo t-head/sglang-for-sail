@@ -77,7 +77,7 @@ async function approvedPullRequest(github, context, label, ref) {
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return DENIED;
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return DENIED;
-  const requested = labels => labels.some(item => item.name === "run-ci") && labels.some(item => item.name === label);
+  const requested = labels => labels.some(item => item.name === label);
   if (!requested(pr.labels)) {
     // Leave ordinary opt-in PRs neutral. A request withdrawn since this event,
     // a label removal, or a draft conversion must still invalidate the check.

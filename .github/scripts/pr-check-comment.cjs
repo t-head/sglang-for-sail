@@ -99,6 +99,15 @@ async function buildBody(github, context, sha, failed) {
     }
     lines.push(check.hint);
   }
+  if (
+    context.repo?.owner?.toLowerCase() === "t-head" &&
+    context.repo?.repo?.toLowerCase() === "sglang-for-sail"
+  ) {
+    lines.push(
+      "",
+      "Tip: To trigger PPU CI in `t-head/sglang-for-sail`, ask a maintainer to apply the `run-ci-ppu` label only (do not add `run-ci`, which targets upstream NVIDIA GPU workflows)."
+    );
+  }
   return lines.join("\n");
 }
 
@@ -168,4 +177,4 @@ async function run({ github, context, core }) {
   await minimizeComments(github, previous);
 }
 
-module.exports = { run };
+module.exports = { run, buildBody };

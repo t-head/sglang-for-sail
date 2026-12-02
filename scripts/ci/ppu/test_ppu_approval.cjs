@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
 const requireFastSanity = require("./ppu_pr_result.cjs");
+const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
 
 const head = "a".repeat(40);
 const other = "b".repeat(40);
@@ -14,7 +15,7 @@ function fixture(label = "run-ci-ppu") {
   const pr = {
     number: 268, state: "open", draft: false, base: {ref: base},
     head: {sha: head, ref: "feature/topic", repo: {id: 123, owner: {login: repo.owner}, name: repo.repo}},
-    labels: [{name: "run-ci"}, {name: label}],
+    labels: [{name: label}],
   };
   const context = {
     repo: {owner: repo.owner, repo: repo.repo},
@@ -148,22 +149,25 @@ test("an unrequested yuhe check is optional; release and revoked requests stay r
   for (const branch of [base, "yuhe/v1.0.0"]) {
     const f = fixture();
     f.pr.base.ref = f.context.payload.pull_request.base.ref = branch;
-    f.pr.labels = f.context.payload.pull_request.labels = [];
-    for (const action of ["opened", "synchronize", "reopened", "ready_for_review", "labeled"]) {
-      f.context.payload.action = action;
-      const result = await approved.resolve(f);
-      assert.equal(result.approved, false);
-      assert.equal(result.skipOptionalCheck === true, branch === "yuhe/v1.0.0");
+    for (const unrequestedLabels of [[], [{name: "run-ci"}]]) {
+      f.pr.labels = f.context.payload.pull_request.labels = unrequestedLabels;
+      for (const action of ["opened", "synchronize", "reopened", "ready_for_review", "labeled"]) {
+        f.context.payload.action = action;
+        const result = await approved.resolve(f);
+        assert.equal(result.approved, false);
+        assert.equal(result.skipOptionalCheck === true, branch === "yuhe/v1.0.0");
+      }
     }
+    f.pr.labels = f.context.payload.pull_request.labels = [];
     for (const action of ["unlabeled", "converted_to_draft"]) {
       f.context.payload.action = action;
       assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
     }
     f.context.payload.action = "synchronize";
-    f.pr.labels = [{name: "run-ci"}, {name: f.label}];
+    f.pr.labels = [{name: f.label}];
     assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: branch}); // Approved since the event.
     f.pr.labels = [];
-    f.context.payload.pull_request.labels = [{name: "run-ci"}, {name: f.label}];
+    f.context.payload.pull_request.labels = [{name: f.label}];
     assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""}); // Withdrawn since the event.
     f.pr.labels = f.context.payload.pull_request.labels;
     f.change.timestamp = f.timeline[0].created_at;
@@ -384,7 +388,7 @@ test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },
     f => { f.pr.state = "closed"; },
-    f => { f.pr.labels.shift(); },
+    f => { f.pr.labels = [{name: "run-ci"}]; },
     f => { f.pr.labels.pop(); },
     f => { f.pr.base.ref = "main"; },
     f => { f.pr.head.sha = other; },
@@ -765,4 +769,55 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
     approved: false,
     sha: "",
   });
+});
+
+test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
+  for (const branch of [base, "yuhe/v1.0.0"]) {
+    for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+      const single = fixture(label);
+      single.pr.base.ref = single.context.payload.pull_request.base.ref = branch;
+      assert.deepEqual(await approved.resolve(single), {
+        approved: true,
+        sha: head,
+        targetBranch: branch,
+      });
+
+      const dual = fixture(label);
+      dual.pr.base.ref = dual.context.payload.pull_request.base.ref = branch;
+      dual.pr.labels = [{name: "run-ci"}, {name: label}];
+      assert.deepEqual(await approved.resolve(dual), {
+        approved: true,
+        sha: head,
+        targetBranch: branch,
+      });
+
+      const runCiOnly = fixture(label);
+      runCiOnly.pr.base.ref = runCiOnly.context.payload.pull_request.base.ref = branch;
+      runCiOnly.pr.labels = [{name: "run-ci"}];
+      assert.equal(await approved(runCiOnly), false);
+    }
+  }
+});
+
+test("pr-check-comment appends PPU run-ci-ppu guidance only on t-head/sglang-for-sail", async () => {
+  const failed = [{
+    check: {name: "Lint", quoteErrors: false, hint: "Run pre-commit locally."},
+    run: {id: 101, html_url: "https://github.com/t-head/sglang-for-sail/actions/runs/101"},
+  }];
+  const theadBody = await buildBody(
+    {},
+    {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+    head,
+    failed,
+  );
+  assert.match(theadBody, /apply the `run-ci-ppu` label only/);
+  assert.match(theadBody, /do not add `run-ci`/);
+
+  const upstreamBody = await buildBody(
+    {},
+    {repo: {owner: "sgl-project", repo: "sglang"}},
+    head,
+    failed,
+  );
+  assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
 });

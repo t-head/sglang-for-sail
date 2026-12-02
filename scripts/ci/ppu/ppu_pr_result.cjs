@@ -65,7 +65,7 @@ module.exports = async function requireFastSanity({github, context, needs, runAt
   const target = targets.get(targetBranch);
   if (gate.result !== "success" || gate.outputs.approved !== "true" ||
       gate.outputs.sha !== pr.head.sha || !/^[0-9a-f]{40}$/.test(pr.head.sha)) {
-    throw new Error("Fast Sanity requires run-ci and fresh run-ci-ppu approval for the current PR head.");
+    throw new Error("Fast Sanity requires fresh run-ci-ppu approval for the current PR head.");
   }
   if (!target || needs[target]?.result !== "success") {
     throw new Error("The target branch's PPU workflow did not succeed.");
