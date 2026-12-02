@@ -15,7 +15,7 @@ from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.topk import TopK, fused_topk_torch_native
-from sglang.srt.layers.moe.utils import initialize_moe_config
+from sglang.srt.layers.moe.utils import MoeA2ABackend, initialize_moe_config
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -36,7 +36,7 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -300,6 +300,26 @@ class TestGraphRoutingContext(CustomTestCase):
                     self.assertFalse(has_forward_context())
             for captured in runner.captured_forward_batches.values():
                 self.assertIsNone(captured.num_token_non_padded)
+
+    def test_ep1_megamoe_capture_masks_padded_routes_on_replay(self):
+        with (
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            get_parallel().override(
+                tp_size=1,
+                moe_ep_size=1,
+                attn_tp_size=1,
+                tp_group=SimpleNamespace(barrier=lambda: None, world_size=1),
+            ),
+        ):
+            runner, model, _ = self._capture_cpu_runner()
+            for live in (3, 2, 4):
+                with self.subTest(live=live):
+                    runner.execute(_batch(live, live, prepared=False))
+                    batch, bound, _, ids = model.seen[-1]
+                    self.assertIs(batch, runner.captured_forward_batches[4])
+                    self.assertEqual(int(bound), live)
+                    self.assertEqual(ids[:live].tolist(), [[0, 1]] * live)
+                    self.assertEqual(ids[live:].tolist(), [[-1, -1]] * (4 - live))
 
     def _assert_replay(self, model_runner, model, static, backend):
         persistent_bound = static.num_token_non_padded

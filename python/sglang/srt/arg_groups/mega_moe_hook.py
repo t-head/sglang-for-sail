@@ -79,6 +79,12 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
         )
 
 
+_MINIMAX_M3_ARCHS = (
+    "MiniMaxM3SparseForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration",
+)
+
+
 # MoE blocks with no fused-MoE fallback under megamoe.
 MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
     {
@@ -88,8 +94,7 @@ MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
         "Glm5NextForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
+        *_MINIMAX_M3_ARCHS,
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
@@ -124,17 +129,27 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         raise ValueError(
             "PPU SM80 INT8 MegaMoE does not support remote instance loading."
         )
+    if sm80_int8 and cfg.load_format == "presharded":
+        raise ValueError(
+            "PPU SM80 INT8 MegaMoE does not support --load-format presharded: "
+            "cached experts are already packed. Use --load-format auto to load "
+            "and validate the original checkpoint."
+        )
     if remote_instance:
         return
     model_config = model_config_of(server_args)
+    model_arch = model_config.hf_config.architectures[0]
     if sm80_int8:
         if not (
-            model_config.hf_config.model_type == "deepseek_v41"
+            (
+                model_config.hf_config.model_type == "deepseek_v41"
+                or model_arch in _MINIMAX_M3_ARCHS
+            )
             and model_config.quantization == "w8a8_int8"
             and not model_config.is_fp4_experts
         ):
             raise ValueError(
-                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 "
+                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 or MiniMax-M3 "
                 "with INT8 experts and --quantization w8a8_int8."
             )
         from sglang.srt.layers.moe.mega_moe_sm80 import (
@@ -143,7 +158,6 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
 
         require_sm80_int8_mega_moe_apis()
 
-    model_arch = model_config.hf_config.architectures[0]
     qwen_interleave = (
         model_arch == "Qwen4ExpForConditionalGeneration"
         and cfg.enable_prefill_cp
@@ -239,10 +253,7 @@ def validate_mega_moe_token_budget(
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    minimax = model_label in (
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
-    )
+    minimax = model_label in _MINIMAX_M3_ARCHS
     if cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if (minimax or require_eager_decode_bound) and cfg.max_running_requests is None:
