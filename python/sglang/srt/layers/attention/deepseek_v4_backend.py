@@ -89,6 +89,8 @@ from sglang.srt.layers.attention.dsv4.online_c128_mtp import OnlineC128MTPContro
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
     SparsePrefillKVBuffer,
+    compact_sparse_prefill_kv,
+    should_compact_sparse_prefill_kv,
     use_dsv4_q8kv8_sparse_prefill,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer import (
@@ -181,6 +183,19 @@ SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
 PAGE_INDEX_ALIGNED_SIZE = 64
 DSV4_CUTEDSL_H16_PREFILL_BACKEND = "cutedsl_h16"
+
+
+def _sparse_prefill_workspace_used_by_graph() -> bool:
+    if not get_platform().is_sail:
+        return False
+    piecewise_context = get_tc_piecewise_forward_context()
+    # Breakable Prefill's eager attention writes to a separate static output.
+    # Its scratch address must not be retained just because a recorder exists.
+    return (
+        torch.cuda.is_current_stream_capturing()
+        or is_in_tc_piecewise_cuda_graph()
+        or (piecewise_context is not None and piecewise_context.full_graph)
+    )
 
 
 def _use_dsv4_cutedsl_h16_forward(
@@ -4925,11 +4940,11 @@ class DeepseekV4AttnBackend(
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
+        n_compressed = 0
+        reuse_compressed = False
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
-            swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
@@ -4942,20 +4957,76 @@ class DeepseekV4AttnBackend(
                 )
             n_compressed = flat_token_ids.shape[0]
             reuse_compressed = compress_ratio in (1, 2) and is_cp_active(forward_batch)
+
+        workspace_rows = n_compressed + cache.swa_token_ids.shape[0]
+        retain_for_graph = _sparse_prefill_workspace_used_by_graph()
+        # Do not compact dynamically during the Breakable capture pass. Eager
+        # replay has no active recorder and can release and compact normally.
+        skip_dynamic_compaction = retain_for_graph or (
+            get_platform().is_sail and _current_capture_var.get() is not None
+        )
+        if (
+            get_platform().is_sail
+            and cos_sin_cache is None
+            and not use_cutedsl_h16
+            and not reuse_compressed
+            and not use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+            and not skip_dynamic_compaction
+            and should_compact_sparse_prefill_kv(workspace_rows, combined_indices.numel())
+            and not self.sparse_prefill_kv_buffer.can_reuse_bf16(workspace_rows)
+        ):
+            from sglang.kernels.ops.attention.flash_mla_interface import (
+                flash_mla_sparse_fwd,
+            )
+
+            self.sparse_prefill_kv_buffer.release_eager_bf16()
+            kv, indices = compact_sparse_prefill_kv(
+                combined_indices,
+                combined_lens,
+                flat_token_ids,
+                cache.swa_token_ids,
+                extra_k_cache,
+                token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
+                extra_page_size,
+                cache.swa_page_size,
+                (
+                    token_to_kv_pool.get_extra_key_layout(layer_id)
+                    if compress_ratio
+                    else None
+                ),
+                token_to_kv_pool.get_swa_key_layout(),
+            )
+            return flash_mla_sparse_fwd(
+                q=q_flat,
+                kv=kv,
+                indices=indices.unsqueeze(1),
+                sm_scale=self.softmax_scale,
+                d_v=self.head_dim_v,
+                attn_sink=attn_sink,
+                topk_length=combined_lens,
+            )[0]
+
+        if compress_ratio == 0:
+            workspace = self.sparse_prefill_kv_buffer.get(
+                workspace_rows, retain_for_graph=retain_for_graph
+            )
+            swa_slice = workspace
+        else:
             if reuse_compressed:
                 workspace = self.shared_compressed_prefill_workspaces[
                     compress_ratio
-                ].get(n_compressed + cache.swa_token_ids.shape[0])
+                ].get(workspace_rows, retain_for_graph=retain_for_graph)
                 compressed_slice = workspace[:n_compressed]
             else:
                 workspace, compressed_filled = (
                     self.sparse_prefill_kv_buffer.get_with_head(
-                        n_compressed + cache.swa_token_ids.shape[0],
+                        workspace_rows,
                         head_source=(
                             extra_k_cache.data_ptr(),
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        retain_for_graph=retain_for_graph,
                     )
                 )
                 if not compressed_filled:
@@ -5183,10 +5254,12 @@ class DeepseekV4AttnBackend(
         extra_page_size = None
         flat_token_ids = None
 
+        retain_for_graph = _sparse_prefill_workspace_used_by_graph()
         if compress_ratio == 0:
             workspace = self.sparse_prefill_kv_buffer.get(
                 cache.swa_token_ids.shape[0] + 1,
                 dtype=fp8_dtype,
+                retain_for_graph=retain_for_graph,
             )
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
@@ -5202,6 +5275,7 @@ class DeepseekV4AttnBackend(
             workspace = self.sparse_prefill_kv_buffer.get(
                 n_compressed + cache.swa_token_ids.shape[0] + 1,
                 dtype=fp8_dtype,
+                retain_for_graph=retain_for_graph,
             )
             compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
