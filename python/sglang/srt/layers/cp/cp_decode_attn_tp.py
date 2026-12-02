@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
+DSA_V32_ARCH = "DeepseekV32ForCausalLM"
+
+
 # HF architectures whose attention linears are replicated with tp_size=1 under
 # context parallelism, so slicing them to the local CP partition during decode is
 # equivalent to a normal TP-layout GEMM. Any model not on this list must not use
@@ -34,6 +37,7 @@ CP_DECODE_ATTN_TP_SUPPORTED_ARCHS: Tuple[str, ...] = (
     # GLM-5.x (inherits DeepseekV2 attention; DSA path)
     "GlmMoeDsaForCausalLM",
     "GlmMoeDsaForCausalLMNextN",
+    DSA_V32_ARCH,
 )
 
 _global_cp_decode_attn_tp_ctx: CpDecodeAttnTpContext | None = None
@@ -97,7 +101,7 @@ class CpDecodeAttnTpContext:
 
     # ==================== Unified activate/restore ====================
 
-    def _activate(self, obj, attr_name: str, dim: int):
+    def _activate(self, obj, attr_name: str, dim: int, *, transposed_weight=False):
         """Replace obj.attr_name with its TP-sliced version. No-op if attr is None."""
         tensor = getattr(obj, attr_name, None)
         if tensor is None:
@@ -116,7 +120,11 @@ class CpDecodeAttnTpContext:
         cache_key = (id(obj), attr_name)
         cache = self._slice_cache.get(cache_key)
         if cache is None:
-            if (
+            if transposed_weight:
+                # Slice the logical [N, K] weight, then restore the kernel's
+                # [K, N] view with contiguous K and the correct local stride.
+                sliced = self._slice(raw.t(), 1 - dim).t()
+            elif (
                 attr_name == "weight"
                 and dim == 1
                 and getattr(obj, "aiter_bpreshuffled", False)
@@ -145,7 +153,7 @@ class CpDecodeAttnTpContext:
 
     # ==================== Linear helpers ====================
 
-    def _get_linear_attrs(self, linear_instance) -> List[Tuple]:
+    def _get_linear_attrs(self, linear_instance, channelwise_fp8: bool) -> List[Tuple]:
         """Return (obj, attr_name, dim) list for a linear layer."""
         from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 
@@ -155,6 +163,25 @@ class CpDecodeAttnTpContext:
             dim = 0
         else:
             return []
+
+        if channelwise_fp8:
+            from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+            if (
+                not isinstance(linear_instance.quant_method, W8A8Fp8LinearMethod)
+                or linear_instance.weight.dtype != torch.float8_e4m3fn
+                or linear_instance.weight_scale is None
+                or tuple(linear_instance.weight_scale.shape)
+                != (linear_instance.weight.shape[1], 1)
+            ):
+                raise ValueError(
+                    "DSA V3.2 CP decode TP requires serialized channelwise FP8 linears"
+                )
+            attrs = [(linear_instance, "weight", 1 - dim)]
+            # Scale follows output channels; row parallelism only splits K.
+            if dim == 0:
+                attrs.append((linear_instance, "weight_scale", 0))
+            return attrs
 
         attrs = [(linear_instance, "weight", dim)]
         for scale_name in ("weight_scale_inv", "weight_scale"):
@@ -171,6 +198,7 @@ class CpDecodeAttnTpContext:
         modules: list,
         tensor_attrs: List[Tuple] = None,
         radix_attn: Optional[RadixAttention] = None,
+        channelwise_fp8: bool = False,
     ):
         """Activate decode attention TP for the duration of the block.
 
@@ -191,8 +219,15 @@ class CpDecodeAttnTpContext:
         orig_tp_q_head_num = None
         try:
             for linear in modules:
-                for obj, attr_name, dim in self._get_linear_attrs(linear):
-                    self._activate(obj, attr_name, dim)
+                for obj, attr_name, dim in self._get_linear_attrs(
+                    linear, channelwise_fp8
+                ):
+                    self._activate(
+                        obj,
+                        attr_name,
+                        dim,
+                        transposed_weight=channelwise_fp8 and attr_name == "weight",
+                    )
                     all_attrs.append((obj, attr_name))
                 from sglang.srt.layers.linear import RowParallelLinear
 
