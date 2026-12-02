@@ -71,6 +71,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
 )
+from sglang.srt.speculative.dspark_components.dspark_ppu_local_accept_graph import (
+    PpuLocalAcceptGraph,
+)
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
@@ -105,6 +108,7 @@ from sglang.srt.utils import (
     is_cuda_alike,
     is_hip,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -412,6 +416,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        local_accept_graph_bs = envs.SGLANG_EXPERIMENT_PPU_DSPARK_ACCEPT_GRAPH_BS.get()
+        self._ppu_local_accept_graph = None
+        if (
+            local_accept_graph_bs > 0
+            and is_sail()
+            and target_is_dsv41
+            and self._decode_graph_allowed
+            and self._verify_planner.mode_value == "static"
+            and get_parallel().attn_dp_enabled
+            and get_parallel().pp_size == 1
+            and get_dp_tp_group().world_size == 1
+        ):
+            self._ppu_local_accept_graph = PpuLocalAcceptGraph(local_accept_graph_bs)
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
@@ -1224,8 +1241,47 @@ class DSparkWorkerV2(BaseSpecWorker):
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
+        local_accept = None
+        if (
+            self._ppu_local_accept_graph is not None
+            and not graph_accept
+            and can_run_cuda_graph
+            and not run_compact
+            and layout is None
+            and not batch.has_grammar
+            and watermark_rows is None
+            and not batch.return_logprob
+            and (sampling_info is None or sampling_info.is_all_greedy)
+            and verify_logits_adjustments_are_noop(sampling_info)
+            and simulate_bonus_sampling_info is None
+        ):
+
+            def local_greedy_accept(candidates, lens, tokens):
+                return self._verify_executor.accept_and_finalize(
+                    folded_accept=False,
+                    bs=bs,
+                    verify_ids_2d=candidates,
+                    target_logits=target_logits,
+                    draft_block=draft_block,
+                    sampling_info=None,
+                    draft_input=draft_input,
+                    layout=None,
+                    prefix_lens=lens,
+                    draft_tokens=tokens,
+                )
+
+            local_accept = self._ppu_local_accept_graph.run(
+                local_greedy_accept,
+                logits=target_logits,
+                candidates=verify_ids_2d,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+            )
         if region_accept is not None:
             accept = region_accept
+        elif local_accept is not None:
+            # Only acceptance is captured here; Engram/KV/relay remain eager.
+            accept = local_accept
         else:
             accept = self._verify_executor.accept_and_finalize(
                 folded_accept=folded_accept,
