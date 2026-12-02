@@ -1872,6 +1872,15 @@ class DeepseekV4AttnBackend(
             dspark_block_size=dspark_block_size,
             dspark_swa_buffers=dspark_swa_buffers,
             num_tokens=num_write_tokens if cp_active else None,
+            defer_flashmla_related=(
+                cp_active
+                and need_compress
+                and self.is_dsv41
+                and is_sail()
+                and not use_prefill_cuda_graph
+                and not self.trtllm_attn
+                and self.token_to_kv_pool.request_window is None
+            ),
             swa_replay_start=swa_replay_start,
             # Captured kernels read the window history by address, so a graph
             # keeps one group per request slot, at most one per row.
@@ -5323,6 +5332,7 @@ class DeepseekV4AttnBackend(
         num_groups: Optional[int] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
+        defer_flashmla_related: bool = False,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -5459,9 +5469,11 @@ class DeepseekV4AttnBackend(
                 else None
             )
             core_attn_metadata.init_compression_metadata(num_tokens, low_ratio_buffers)
-            core_attn_metadata.init_flashmla_related(
-                is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
-            )
+            # Eager CP initializes the scratch buffers once after reindexing.
+            if not defer_flashmla_related:
+                core_attn_metadata.init_flashmla_related(
+                    is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
+                )
             if self.trtllm_attn:
                 core_attn_metadata.init_trtllm_sparse_buffers()
         else:
