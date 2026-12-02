@@ -268,6 +268,9 @@ from sglang.srt.managers.scheduler_components.dp_attn import (
     SchedulerDPAttnAdapter,
     should_skip_scheduler_all_gather,
 )
+from sglang.srt.managers.scheduler_components.dspark_delay_sample import (
+    process_previous_dspark_result,
+)
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
@@ -2180,6 +2183,19 @@ class Scheduler(
         else:
             self.schedule_stream.wait_stream(self.forward_stream)
 
+    def _process_previous_dspark_result(self) -> None:
+        # Invoked by DSpark on the forward stream, after Verify is submitted.
+        # Process only a step that will not change live KV ownership.
+        def process(batch, result):
+            # Do not consume the shared-read event here: the regular barrier
+            # after acceptance still owns the complete forward.
+            if self._war_barrier_enabled:
+                self.schedule_stream.wait_stream(self.forward_stream)
+            self.process_batch_result(batch, result)
+
+        with self.device_module.StreamContext(self.schedule_stream):
+            process_previous_dspark_result(self.result_queue, process)
+
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only
         after its shared reads; an in_place pause can leave one reading the weights."""
@@ -2275,6 +2291,8 @@ class Scheduler(
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
+                # DSpark may have consumed the previous result during Verify.
+                process_last_batch_early |= not self.result_queue
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 batch_result = None
@@ -5432,6 +5450,18 @@ class Scheduler(
                             if batch.spec_algorithm.supports_grammar_overlap():
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
+                                )
+                            if (
+                                batch.spec_algorithm.is_dspark()
+                                and batch.forward_mode.is_decode()
+                                and self.model_worker.delay_sample
+                                and not self.enable_unified_memory
+                                and not self.enable_hisparse
+                                and self.decode_offload_manager is None
+                                and self.uocr_runtime is None
+                            ):
+                                fwd_kwargs["before_accept"] = (
+                                    self._process_previous_dspark_result
                                 )
 
                         if input_ids_from_graph:

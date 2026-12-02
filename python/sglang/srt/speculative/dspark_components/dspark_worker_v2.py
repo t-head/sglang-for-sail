@@ -10,8 +10,12 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.dspark_delay_sample import (
+    before_dspark_accept,
+)
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -105,6 +109,7 @@ from sglang.srt.utils import (
     is_cuda_alike,
     is_hip,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -172,6 +177,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    delay_sample = False
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -412,6 +418,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        self.delay_sample = (
+            envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
+            and is_sail()
+            and target_is_dsv41
+            and self._verify_planner.mode_value == "static"
+            and self._draft_is_moe
+            and get_moe_a2a_backend().is_megamoe()
+            and get_parallel().attn_dp_enabled
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().pp_size == 1
+        )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
@@ -747,6 +764,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         grammar_barrier=None,
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        before_accept: Optional[Callable[[], None]] = None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
             batch_output = self.target_worker.forward_batch_generation(
@@ -773,7 +791,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
-        return self._forward_decode(batch, on_publish, grammar_barrier)
+        return self._forward_decode(
+            batch, on_publish, grammar_barrier, before_accept=before_accept
+        )
 
     def _forward_dp_spec_prefill_coordination(
         self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
@@ -961,6 +981,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         on_publish,
         grammar_barrier=None,
         coordination_plan=None,
+        *,
+        before_accept: Optional[Callable[[], None]] = None,
     ) -> GenerationBatchResult:
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
@@ -1202,6 +1224,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        if before_accept is not None:
+            before_dspark_accept(
+                before_accept,
+                folded=folded_accept,
+                has_grammar=batch.has_grammar,
+                has_watermark=watermark_rows is not None,
+            )
         region_accept = None
         if (
             not folded_accept

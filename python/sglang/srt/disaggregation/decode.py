@@ -4242,6 +4242,7 @@ class SchedulerDisaggregationDecodeMixin:
                 if prealloc_deferred:
                     self._preallocate_new_requests()
                 self._apply_war_barrier()
+                process_last_batch_early |= not self.result_queue
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 if prealloc_deferred:
