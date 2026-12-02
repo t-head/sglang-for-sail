@@ -65,7 +65,7 @@ def test_replayssm_pool_and_budget(enabled, kda, gdn, expected):
         ),
         patch.object(module, "HybridReqToTokenPool") as pool,
     ):
-        config._build_hybrid_req_pool(max_num_reqs=8, extra_max_context_len=8)
+        config._build_hybrid_req_pool(max_num_reqs=8, req_to_token_headroom=8)
         assert pool.call_args.kwargs["enable_linear_replayssm_spec"] is expected
         config._handle_max_mamba_cache(1.0)
     if expected:

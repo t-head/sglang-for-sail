@@ -315,7 +315,7 @@ class TestDeepseekV41CPPolicy(CustomTestCase):
                         req_to_token=None,
                         page_size=64,
                         candidate_topk_blocks=16,
-                        candidate_block_size=64,
+                        candidate_block_size=8,
                     )
                     self.assertEqual(
                         DeepseekV4AttnBackend.low_ratio_prefill_graph.fget(
