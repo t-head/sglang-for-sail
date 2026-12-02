@@ -65,6 +65,7 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     mm_input_embeds=None,
                     mm_inputs=None,
                     forward_mode=ForwardMode.EXTEND,
+                    contains_mm_inputs=lambda: False,
                 )
                 actual = runner._execute_body_capture(live, static, 4, 3, None)
                 torch.testing.assert_close(actual, torch.tensor([7, image_id, 9, 0]))
@@ -114,7 +115,9 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
         expected[1] = hidden[1]
         for contains_mm in (False, True):
             batch = SimpleNamespace(
-                forward_mode=ForwardMode.EXTEND, contains_mm_inputs=lambda: contains_mm
+                forward_mode=ForwardMode.EXTEND,
+                input_ids=ids,
+                contains_mm_inputs=lambda: contains_mm,
             )
             with (
                 patch.object(dsv4, "is_cp_active", return_value=False),

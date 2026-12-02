@@ -431,6 +431,7 @@ def _deferring_queue(decode_reqs):
     queue._num_published_destinations = 0
     queue._defer_publish = True
     queue._pending_publish = []
+    queue._aux_states = ()
     queue._publish_stream = MagicMock()
     queue._resolve_pending_reqs = MagicMock()
     queue._update_handshake_waiters = MagicMock()

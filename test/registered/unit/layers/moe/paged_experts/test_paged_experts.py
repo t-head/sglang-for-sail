@@ -862,12 +862,9 @@ class TestSizing(CustomTestCase):
         """SGLang's own Mamba accounting (``KVCacheConfigurator._handle_max_mamba_cache``) on
         a configurator of one GPU without speculative decoding: the bytes it deducts and the
         Mamba pool size it settles on."""
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc_mod
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.runtime_context import get_context, get_schedule
 
-        sched = self._schedule(**schedule)
-        context = SimpleNamespace(
-            override=lambda source, **f: [setattr(sched, k, v) for k, v in f.items()]
-        )
         fake = SimpleNamespace(
             mambaish_config=SimpleNamespace(
                 mamba2_cache_params=SimpleNamespace(
@@ -886,36 +883,20 @@ class TestSizing(CustomTestCase):
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
         )
-        exec_ = SimpleNamespace(
-            mamba=SimpleNamespace(
-                enable_linear_replayssm_spec=False, decode_state_free_radix=False
-            )
-        )
-        with (
-            patch.object(kvc_mod, "get_schedule", return_value=sched),
-            patch.object(kvc_mod, "get_context", return_value=context),
-            patch.object(kvc_mod, "get_exec", return_value=exec_),
-            patch.object(
-                kvc_mod,
-                "get_memory",
-                return_value=SimpleNamespace(disable_radix_cache=False),
-            ),
-            patch.object(
-                kvc_mod,
-                "get_disagg",
-                return_value=SimpleNamespace(
-                    disaggregation_mode=None,
-                    enable_pd_role_switch=False,
-                    disaggregation_decode_extra_slots=None,
-                ),
-            ),
-        ):
-            rest = kvc_mod.KVCacheConfigurator._handle_max_mamba_cache(
+        server_args = {
+            "disable_radix_cache": False,
+            "max_mamba_cache_size": None,
+            "max_running_requests": None,
+            "mamba_full_memory_ratio": 0.9,
+            "enable_linear_replayssm_spec": False,
+            **schedule,
+        }
+        with get_context().override_server_args(**server_args):
+            rest = KVCacheConfigurator._handle_max_mamba_cache(
                 fake, rest_bytes / sizing._GIB
             )
-        return round(
-            (rest_bytes / sizing._GIB - rest) * sizing._GIB
-        ), sched.max_mamba_cache_size
+            size = get_schedule().max_mamba_cache_size
+        return round((rest_bytes / sizing._GIB - rest) * sizing._GIB), size
 
     def test_mamba_charge_and_share_match_sglang(self):
         """Our Mamba charge and share are SGLang's own: with --max-mamba-cache-size set (as
