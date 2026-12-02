@@ -985,6 +985,11 @@ class MambaComponent(TreeComponent):
         token_ids_len: int,
         is_finished: bool,
     ) -> Optional[int]:
+        table = self.cache.req_to_token_pool
+        if not self.cache.enable_mamba_extra_buffer and getattr(
+            table, "mamba_slot_indirection", False
+        ):
+            table.materialize_mamba_state(req.kv.req_pool_idx, req.kv.mamba_pool_idx)
         if self.cache.enable_mamba_extra_buffer:
             cache_len = req.kv.mamba_last_track_seqlen
         else:

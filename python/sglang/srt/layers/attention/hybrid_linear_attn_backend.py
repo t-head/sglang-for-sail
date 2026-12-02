@@ -7,6 +7,8 @@ import torch
 
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
+    ReplaySlotIndirection,
+    fused_indirect_replay_state_indices,
     fused_replay_state_indices,
 )
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
@@ -76,6 +78,7 @@ _validate_mamba_replay_state_indices = (
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
     reuse_prefill_initial_state_mask: bool = False
+    mamba_slot_indirection: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -135,6 +138,12 @@ class MambaAttnBackendBase(AttentionBackend):
         self.replayssm_write_pos_list = None
         self.replayssm_force_flush_list = None
         self.replayssm_ring_indices_list = None
+        self.intermediate_indices_list = []
+        self.ple_indices_list = []
+        self.slot_generation_list = []
+        self.mamba_slot_indirection = getattr(
+            self.req_to_token_pool, "mamba_slot_indirection", False
+        )
         self.query_start_loc_list = []
         self.retrieve_next_token_list = []
         self.retrieve_next_sibling_list = []
@@ -145,6 +154,33 @@ class MambaAttnBackendBase(AttentionBackend):
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
         self._graph_seq_len_fill_value = self.get_cuda_graph_seq_len_fill_value()
+
+    def _mamba_intermediate_indices(
+        self,
+        req_pool_indices: torch.Tensor,
+        mamba_cache_indices: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        if not self.mamba_slot_indirection:
+            return None
+        groups = torch.where(
+            mamba_cache_indices < 0,
+            mamba_cache_indices.new_full((), -1),
+            req_pool_indices.to(mamba_cache_indices.dtype),
+        )
+        if out is None:
+            return groups
+        out[: groups.shape[0]].copy_(groups)
+        return out
+
+    def _ple_state_indices(self, req_indices, mamba_indices):
+        if not self.mamba_slot_indirection:
+            return None
+        return torch.where(
+            mamba_indices < 0,
+            -1,
+            self.req_to_token_pool.get_ple_state_indices(req_indices),
+        ).to(torch.int32)
 
     @property
     def state_tracking_indices(self) -> Optional[torch.Tensor]:
@@ -175,6 +211,15 @@ class MambaAttnBackendBase(AttentionBackend):
             md.mamba_cache_indices[:num_requests],
             track,
             None if ring is None else ring[:num_requests],
+            None
+            if getattr(md, "mamba_intermediate_indices", None) is None
+            else md.mamba_intermediate_indices[:num_requests],
+            None
+            if getattr(md, "ple_cache_indices", None) is None
+            else md.ple_cache_indices[:num_requests],
+            None
+            if getattr(md, "mamba_slot_generations", None) is None
+            else md.mamba_slot_generations[:num_requests],
         )
 
     def state_layer(self, layer_id: int) -> KVLayer:
@@ -429,6 +474,19 @@ class MambaAttnBackendBase(AttentionBackend):
             prefill_has_initial_state=prefill_has_initial_state,
             mamba_track_mask_indices=track_mask_indices,
             mamba_cache_indices=mamba_cache_indices,
+            mamba_intermediate_indices=self._mamba_intermediate_indices(
+                forward_batch.req_pool_indices, mamba_cache_indices
+            ),
+            mamba_slot_generations=(
+                self.req_to_token_pool.mamba_slot_generations[
+                    forward_batch.req_pool_indices
+                ]
+                if self.mamba_slot_indirection
+                else None
+            ),
+            ple_cache_indices=self._ple_state_indices(
+                forward_batch.req_pool_indices, mamba_cache_indices
+            ),
             replayssm_ring_indices=replayssm_ring_indices,
             # Physical track destinations (None when tracking off); cuda-graph
             # supplies this via the static backend buffer in _replay_metadata.
@@ -741,6 +799,16 @@ class MambaAttnBackendBase(AttentionBackend):
             (max_bs,), dtype=torch.int64, device=self.device
         )
         for i in range(max_bs):
+            if self.mamba_slot_indirection:
+                self.intermediate_indices_list.append(
+                    torch.full((i + 1,), -1, dtype=torch.int32, device=self.device)
+                )
+                self.ple_indices_list.append(
+                    torch.full((i + 1,), -1, dtype=torch.int32, device=self.device)
+                )
+                self.slot_generation_list.append(
+                    torch.zeros((i + 1,), dtype=torch.int64, device=self.device)
+                )
             self.state_indices_list.append(
                 torch.full(
                     (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
@@ -838,6 +906,18 @@ class MambaAttnBackendBase(AttentionBackend):
         # before copying (no-op for non-unified pool).
         mamba_indices = self._translate_mamba_indices(mamba_indices)
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        if self.mamba_slot_indirection:
+            self._mamba_intermediate_indices(
+                req_pool_indices,
+                mamba_indices,
+                out=self.intermediate_indices_list[bs - 1],
+            )
+            self.ple_indices_list[bs - 1].copy_(
+                self._ple_state_indices(req_pool_indices, mamba_indices)
+            )
+            self.slot_generation_list[bs - 1].copy_(
+                self.req_to_token_pool.mamba_slot_generations[req_pool_indices]
+            )
 
         # Capture records the pointer to the static per-bs buffers; their zeros are
         # overwritten in-place by _replay_metadata before each replay. None when off.
@@ -858,6 +938,21 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_intermediate_indices=(
+                    self.intermediate_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                ple_cache_indices=(
+                    self.ple_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                mamba_slot_generations=(
+                    self.slot_generation_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
                 mamba_track_indices=track_buf,
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
@@ -870,6 +965,21 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_intermediate_indices=(
+                    self.intermediate_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                ple_cache_indices=(
+                    self.ple_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                mamba_slot_generations=(
+                    self.slot_generation_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
                 mamba_track_indices=track_buf,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
@@ -896,7 +1006,26 @@ class MambaAttnBackendBase(AttentionBackend):
                     seq_lens_cpu == self._graph_seq_len_fill_value
                 )
         num_padding = int(num_padding)
-        if self._fused_state_indices_ok and self.replayssm_write_pos_list is None:
+        fuse_indices = (
+            self._fused_state_indices_ok and self.replayssm_write_pos_list is None
+        )
+        if fuse_indices and self.mamba_slot_indirection:
+            mamba_indices = fused_indirect_replay_state_indices(
+                req_pool_indices=req_pool_indices,
+                mamba_index_mapping=self.req_to_token_pool.req_index_to_mamba_index_mapping,
+                out_state_indices=self.state_indices_list[bs - 1],
+                valid_bs=bs - int(num_padding),
+                total_bs=bs,
+                v2p=self._state_ids.read_v2p,
+                slot_indirection=ReplaySlotIndirection(
+                    generations=self.req_to_token_pool.mamba_slot_generations,
+                    ple_mapping=self.req_to_token_pool.req_index_to_ple_index_mapping,
+                    out_groups=self.intermediate_indices_list[bs - 1],
+                    out_ple=self.ple_indices_list[bs - 1],
+                    out_generations=self.slot_generation_list[bs - 1],
+                ),
+            )
+        elif fuse_indices:
             # Single-launch fast path: mapping gather + padding sentinel + store
             # into the static buffer, plus zeroing padded req_pool_indices rows —
             # bit-identical to the reference chain below.
@@ -917,6 +1046,18 @@ class MambaAttnBackendBase(AttentionBackend):
             mamba_indices = self._translate_mamba_indices(mamba_indices)
             mamba_indices[bs - num_padding :] = -1
             self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        if self.mamba_slot_indirection and not fuse_indices:
+            self._mamba_intermediate_indices(
+                req_pool_indices,
+                mamba_indices,
+                out=self.intermediate_indices_list[bs - 1],
+            )
+            self.ple_indices_list[bs - 1].copy_(
+                self._ple_state_indices(req_pool_indices, mamba_indices)
+            )
+            self.slot_generation_list[bs - 1].copy_(
+                self.req_to_token_pool.mamba_slot_generations[req_pool_indices]
+            )
         if _validate_mamba_replay_state_indices and not in_capture:
             # This pre-replay diagnostic intentionally syncs to reject malformed
             # live or padded indices before a captured state update uses them.
@@ -925,7 +1066,11 @@ class MambaAttnBackendBase(AttentionBackend):
                 mamba_indices.detach().cpu(),
                 valid_bs=valid_bs,
                 total_bs=bs,
-                num_state_slots=self.state_pool.size + 1,
+                num_state_slots=(
+                    self.state_pool.mamba_cache.temporal.shape[1]
+                    if self.mamba_slot_indirection
+                    else self.state_pool.size + 1
+                ),
                 pad_slot_id=self.pad_slot_id,
             )
         # Refresh the static track-dest buffer in-place (translated); the captured
@@ -1058,6 +1203,21 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=qsl_buf,
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_intermediate_indices=(
+                    self.intermediate_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                ple_cache_indices=(
+                    self.ple_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                mamba_slot_generations=(
+                    self.slot_generation_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
                 mamba_track_indices=track_buf,
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
@@ -1072,6 +1232,21 @@ class MambaAttnBackendBase(AttentionBackend):
             return ForwardMetadata(
                 query_start_loc=qsl_buf,
                 mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_intermediate_indices=(
+                    self.intermediate_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                ple_cache_indices=(
+                    self.ple_indices_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
+                mamba_slot_generations=(
+                    self.slot_generation_list[bs - 1]
+                    if self.mamba_slot_indirection
+                    else None
+                ),
                 mamba_track_indices=track_buf,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
@@ -1834,6 +2009,14 @@ class HybridLinearAttnBackend(AttentionBackend):
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
             "but no ReplaySSM commit handled this pool"
         )
+        indirect = getattr(
+            self.linear_attn_backend.req_to_token_pool, "mamba_slot_indirection", False
+        )
+        if indirect:
+            assert req_pool_indices is not None, "slot commit needs request rows"
+            assert state_slots.intermediate is not None
+            assert state_slots.generation is not None
+            src_indices_raw = state_slots.intermediate[:request_number]
         scatter_mamba_states_after_mtp_verify(
             mamba_caches,
             state_indices_tensor,
@@ -1841,14 +2024,26 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
+            commit_persistent_state=not indirect,
         )
+        if indirect:
+            self.linear_attn_backend.req_to_token_pool.commit_mamba_accept_steps(
+                req_pool_indices[:request_number],
+                last_correct_step_indices,
+                state_slots.generation[:request_number],
+                source_groups=src_indices_raw,
+            )
 
         self._update_ple_state_after_mtp_verify(
-            state_indices_tensor,
+            state_slots.ple[:request_number]
+            if indirect and state_slots.ple is not None
+            else state_indices_tensor,
             last_correct_step_indices,
             mamba_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            req_pool_indices[:request_number]
+            if pp_spec_stable_rows_enabled() and req_pool_indices is not None
+            else None,
         )
 
     @staticmethod

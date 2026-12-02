@@ -14,11 +14,45 @@ MTP inter-phase seam:
 This module fuses that chain into a single launch.
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import triton
 import triton.language as tl
+
+
+class ReplaySlotIndirection(NamedTuple):
+    generations: torch.Tensor
+    ple_mapping: Optional[torch.Tensor]
+    out_groups: torch.Tensor
+    out_ple: torch.Tensor
+    out_generations: torch.Tensor
+
+
+@triton.jit
+def _refresh_replay_state_indices(
+    req_pool_indices_ptr,
+    mamba_map_ptr,
+    out_ptr,
+    v2p_ptr,
+    offs,
+    in_range,
+    valid,
+    HAS_V2P: tl.constexpr,
+):
+    req = tl.load(req_pool_indices_ptr + offs, mask=valid, other=0)
+    raw_idx = tl.load(mamba_map_ptr + req, mask=valid, other=0)
+    idx = raw_idx
+    if HAS_V2P:
+        # Must gather before the padding sentinel, as the reference chain does.
+        idx = tl.load(v2p_ptr + idx, mask=valid, other=0)
+    out_val = tl.where(valid, idx.to(tl.int32), -1)
+    tl.store(out_ptr + offs, out_val, mask=in_range)
+    # Preserve the reference chain's side effect: padded rows of the static
+    # req_pool_indices buffer are zeroed so captured kernels that gather
+    # with them stay in-bounds.
+    tl.store(req_pool_indices_ptr + offs, 0, mask=in_range & (~valid))
+    return req, raw_idx, out_val
 
 
 @triton.jit(do_not_specialize=["valid_bs", "total_bs"])
@@ -35,18 +69,58 @@ def _fused_replay_state_indices_kernel(
     offs = tl.arange(0, BS_UPPER)
     in_range = offs < total_bs
     valid = offs < valid_bs
-    req = tl.load(req_pool_indices_ptr + offs, mask=valid, other=0)
-    idx = tl.load(mamba_map_ptr + req, mask=valid, other=0)
-    if HAS_V2P:
-        # Must gather before the padding sentinel, as the reference chain does.
-        idx = tl.load(v2p_ptr + idx, mask=valid, other=0)
-    out_val = tl.where(valid, idx.to(tl.int32), -1)
-    tl.store(out_ptr + offs, out_val, mask=in_range)
-    # Preserve the reference chain's side effect: padded rows of the static
-    # req_pool_indices buffer are zeroed so captured kernels that gather
-    # with them stay in-bounds.
-    zeros = tl.zeros([BS_UPPER], dtype=req.dtype)
-    tl.store(req_pool_indices_ptr + offs, zeros, mask=in_range & (~valid))
+    _refresh_replay_state_indices(
+        req_pool_indices_ptr,
+        mamba_map_ptr,
+        out_ptr,
+        v2p_ptr,
+        offs,
+        in_range,
+        valid,
+        HAS_V2P,
+    )
+
+
+@triton.jit(do_not_specialize=["valid_bs", "total_bs"])
+def _fused_indirect_replay_state_indices_kernel(
+    req_pool_indices_ptr,  # (total_bs,) int64 — static replay buffer
+    mamba_map_ptr,  # (req_pool_size,) int32 — req_index_to_mamba_index_mapping
+    out_ptr,  # (total_bs,) int32 — state_indices_list[bs - 1]
+    v2p_ptr,  # (num_slots + 1,) int64 — mamba virtual->physical, or unused
+    generations_ptr,
+    ple_mapping_ptr,
+    out_groups_ptr,
+    out_ple_ptr,
+    out_generations_ptr,
+    valid_bs,
+    total_bs,
+    BS_UPPER: tl.constexpr,
+    HAS_V2P: tl.constexpr,
+    HAS_PLE_MAPPING: tl.constexpr,
+):
+    offs = tl.arange(0, BS_UPPER)
+    in_range = offs < total_bs
+    valid = offs < valid_bs
+    req, raw_idx, out_val = _refresh_replay_state_indices(
+        req_pool_indices_ptr,
+        mamba_map_ptr,
+        out_ptr,
+        v2p_ptr,
+        offs,
+        in_range,
+        valid,
+        HAS_V2P,
+    )
+    live = valid & (out_val >= 0)
+    ple = raw_idx
+    if HAS_PLE_MAPPING:
+        ple = tl.load(ple_mapping_ptr + req, mask=live, other=0)
+    # Padded requests read the generation stored at row zero, just as the
+    # separate gather did after the padded ids were cleared.
+    generation = tl.load(generations_ptr + req, mask=in_range, other=0)
+    tl.store(out_groups_ptr + offs, tl.where(live, req, -1), mask=in_range)
+    tl.store(out_ple_ptr + offs, tl.where(live, ple, -1), mask=in_range)
+    tl.store(out_generations_ptr + offs, generation, mask=in_range)
 
 
 def fused_replay_state_indices(
@@ -84,5 +158,31 @@ def fused_replay_state_indices(
         # Floored so one compiled variant serves every replay batch size.
         BS_UPPER=max(triton.next_power_of_2(total_bs), 64),
         HAS_V2P=v2p is not None,
+    )
+    return out_state_indices[:total_bs]
+
+
+def fused_indirect_replay_state_indices(
+    *,
+    req_pool_indices: torch.Tensor,
+    mamba_index_mapping: torch.Tensor,
+    out_state_indices: torch.Tensor,
+    valid_bs: int,
+    total_bs: int,
+    slot_indirection: ReplaySlotIndirection,
+    v2p: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Refresh working state, intermediate groups, PLE slots and generations."""
+    _fused_indirect_replay_state_indices_kernel[(1,)](
+        req_pool_indices,
+        mamba_index_mapping,
+        out_state_indices,
+        v2p,
+        *slot_indirection,
+        valid_bs,
+        total_bs,
+        BS_UPPER=max(triton.next_power_of_2(total_bs), 64),
+        HAS_V2P=v2p is not None,
+        HAS_PLE_MAPPING=slot_indirection.ple_mapping is not None,
     )
     return out_state_indices[:total_bs]

@@ -316,6 +316,8 @@ def fused_mamba_state_scatter_with_mask(
     dst_indices_raw: torch.Tensor,  # [total_requests] - raw indices (e.g., state_indices_tensor)
     step_indices_raw: torch.Tensor,  # [total_requests] - raw step indices (step >= 0 means valid)
     src_indices_raw: torch.Tensor | None = None,  # [total_requests] - scratch rows
+    *,
+    allow_strided_src: bool = False,
 ):
     """
     Fully fused gather-scatter with built-in masking for mamba state updates.
@@ -385,7 +387,10 @@ def fused_mamba_state_scatter_with_mask(
     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
     _require_entry_contiguous_dst(dst, 2, "fused_mamba_state_scatter_with_mask")
-    if not src.is_contiguous():
+    if allow_strided_src:
+        # Slot-mapped checkpoints read the tail of the larger state allocation.
+        _require_entry_contiguous_dst(src, 3, "fused_mamba_state_scatter_with_mask src")
+    elif not src.is_contiguous():
         raise ValueError("src tensor must be contiguous")
 
     # Block size for copying elements
@@ -787,6 +792,7 @@ def scatter_mamba_states_after_mtp_verify(
     mamba_track_indices: torch.Tensor | None,
     mamba_steps_to_track: torch.Tensor | None,
     src_indices_raw: torch.Tensor | None = None,
+    commit_persistent_state: bool = True,
 ) -> None:
     """Scatter per-step verify states (ssm + all conv types) into the
     persistent caches, plus the interval-crossing track slots."""
@@ -794,13 +800,14 @@ def scatter_mamba_states_after_mtp_verify(
     intermediate_state_cache = mamba_caches.intermediate_ssm
 
     if ssm_states.numel() > 0:
-        fused_mamba_state_scatter_with_mask(
-            ssm_states,
-            intermediate_state_cache,
-            state_indices_tensor,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
+        if commit_persistent_state:
+            fused_mamba_state_scatter_with_mask(
+                ssm_states,
+                intermediate_state_cache,
+                state_indices_tensor,
+                last_correct_step_indices,
+                src_indices_raw,
+            )
         if mamba_track_indices is not None:
             assert mamba_steps_to_track is not None
             fused_mamba_state_scatter_with_mask(
@@ -809,6 +816,7 @@ def scatter_mamba_states_after_mtp_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                allow_strided_src=not commit_persistent_state,
             )
 
     pairs = [
@@ -822,7 +830,11 @@ def scatter_mamba_states_after_mtp_verify(
         return
     if mamba_track_indices is not None:
         assert mamba_steps_to_track is not None
-    if src_indices_raw is None and _conv_multi_eligible(pairs):
+    if (
+        commit_persistent_state
+        and src_indices_raw is None
+        and _conv_multi_eligible(pairs)
+    ):
         fused_conv_window_scatter_multi(
             pairs,
             state_indices_tensor,
@@ -831,14 +843,15 @@ def scatter_mamba_states_after_mtp_verify(
             mamba_steps_to_track,
         )
         return
-    for conv_states, intermediate_conv_window_cache in pairs:
-        fused_conv_window_scatter_with_mask(
-            conv_states,
-            intermediate_conv_window_cache,
-            state_indices_tensor,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
+    if commit_persistent_state:
+        for conv_states, intermediate_conv_window_cache in pairs:
+            fused_conv_window_scatter_with_mask(
+                conv_states,
+                intermediate_conv_window_cache,
+                state_indices_tensor,
+                last_correct_step_indices,
+                src_indices_raw,
+            )
     if mamba_track_indices is not None:
         for conv_states, intermediate_conv_window_cache in pairs:
             fused_conv_window_scatter_with_mask(
