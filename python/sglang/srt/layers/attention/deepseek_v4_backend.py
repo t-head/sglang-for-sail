@@ -3877,10 +3877,32 @@ class DeepseekV4AttnBackend(
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
-            self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+            if get_platform().is_sail and layer.compress_ratio == 2:
+                # The ratio-1 projection returns BF16 and is sensitive to GEMM M
+                # on SAIL. Keep its original global GEMM. Ratio 2 returns FP32
+                # KV and score; gather these narrower local projections.
+                if num_local:
+                    kv, score = layer.compressor.project(x[:num_local].contiguous())
+                    width = kv.shape[-1]
+                    packed = torch.cat((kv, score), dim=-1)
+                else:
+                    width = layer.compressor.norm.weight.numel()
+                    packed = x.new_empty((0, 2 * width), dtype=torch.float32)
+                packed = cp_materialize_global_token_order(
+                    packed, forward_batch, torch.cuda.current_stream()
+                )[:total]
+                self._low_ratio_compress_torch(
+                    layer,
+                    x,
+                    req_global,
+                    pos_global,
+                    projected=(packed[:, :width], packed[:, width:]),
+                )
+            else:
+                x_global = cp_materialize_global_token_order(
+                    x.contiguous(), forward_batch, torch.cuda.current_stream()
+                )[:total]
+                self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
         if run_indexer and layer.indexer is not None:
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(
