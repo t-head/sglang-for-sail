@@ -2313,6 +2313,7 @@ class Envs:
     # masked DeepGEMM path. Set =0 to fall back to the Triton implementation.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
     SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT = EnvInt(1000)
+    SGLANG_SAIL_HC_VERIFY_MODE = EnvStr("off")
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
     # SAIL FA3 flash_attn_with_kvcache, passing the per-row top-k token-slot
