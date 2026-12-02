@@ -9848,6 +9848,38 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
 
+            # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
+            runs_json.write_text(
+                json.dumps({"workflow_runs": [{"id": 100, "conclusion": None, "status": "in_progress"}]}),
+                encoding="utf-8",
+            )
+            jobs_json.write_text(
+                json.dumps(
+                    {
+                        "jobs": [
+                            {"name": "release-v100 / pr-gate / approval", "status": "completed", "conclusion": "success"},
+                            {"name": "release-v100 / plan", "status": "completed", "conclusion": "success"},
+                            {"name": "release-v100 / Model Sanity (glm-5.3)", "status": "in_progress", "conclusion": None},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+
+            jobs_json.write_text(
+                json.dumps(
+                    {
+                        "jobs": [
+                            {"name": "release-v100 / pr-gate / approval", "status": "completed", "conclusion": "success"},
+                            {"name": "release-v100 / plan", "status": "in_progress", "conclusion": None},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
         self,
     ):
