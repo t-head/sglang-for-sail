@@ -27,20 +27,20 @@ uses one 890P card and keeps its raw logs in the private results archive under
 below. `model_filter` applies to model workloads.
 
 From the repository root, use the standard suite runner in an environment with
-the test dependencies installed. Select `base-a-test-cpu-ppu` to run the CPU
-files selected for PPU CI. Those files also keep their community
-`base-a-test-cpu` registrations. The PPU unit suite requires one device per
-shard and the matching SAIL runtime.
+the test dependencies installed. It runs the shared CPU suite
+`base-a-test-cpu` and the shared single-device PPU suite
+`extra-test-1-gpu-ppu`. Both suites include their existing entries as well as the
+new unit tests. The PPU suite requires one device per shard and the matching SAIL
+runtime.
 
 ```bash
-PYTHONPATH=python python3 test/run_suite.py --hw cpu --suite base-a-test-cpu-ppu \
+PYTHONPATH=python python3 test/run_suite.py --hw cpu --suite base-a-test-cpu \
   --auto-partition-id 0 --auto-partition-size 2
-PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-unit-test-1-gpu-ppu \
+PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-ppu \
   --auto-partition-id 0 --auto-partition-size 2
 ```
 
-Run partition IDs 0 and 1 to cover each suite. The PPU unit suite is separate
-from `extra-test-1-gpu-ppu`, which the sanity workflow invokes. For 890P
+Run partition IDs 0 and 1 to cover each suite. For 890P
 hardware coverage in the indexer API tests, set `SGLANG_TEST_INDEXER_GPU=1`.
 For W4A8 coverage with a compatible DeepGEMM build, set
 `SGLANG_TEST_PPU_W4A8=1`. Tests with narrower device requirements have their

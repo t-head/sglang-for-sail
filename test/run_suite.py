@@ -35,7 +35,6 @@ HW_MAPPING = {
 PER_COMMIT_SUITES = {
     HWBackend.CPU: [
         "base-a-test-cpu",
-        "base-a-test-cpu-ppu",
         "extra-test-cpu-intel",
         "extra-tp-test-cpu-intel",
         "extra-test-cpu-arm64",
@@ -140,7 +139,6 @@ PER_COMMIT_SUITES = {
     ],
     HWBackend.PPU: [
         "extra-test-1-gpu-ppu",
-        "extra-unit-test-1-gpu-ppu",
     ],
     HWBackend.MLU: [
         "extra-test-1-mlu",

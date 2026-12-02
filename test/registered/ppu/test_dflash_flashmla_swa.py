@@ -18,7 +18,7 @@ from sglang.test.ci.ci_register import register_ppu_ci
 # Re-enable after updating the fixture for the KV router and KV dtype APIs.
 register_ppu_ci(
     est_time=60,
-    suite="extra-unit-test-1-gpu-ppu",
+    suite="extra-test-1-gpu-ppu",
     disabled="DFlash fixtures use outdated KV router and dtype APIs",
 )
 

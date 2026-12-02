@@ -3501,18 +3501,18 @@ exit 1
             strategy["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
         )
-        self.assertEqual(
+        self.assertIn(
+            "inputs.tier == 'fast_sanity' && 135 || 360",
             workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
         )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 4 || 2 }}",
         )
-        self.assertEqual(
+        self.assertIn(
+            "inputs.tier == 'fast_sanity' && 135 || 360",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],

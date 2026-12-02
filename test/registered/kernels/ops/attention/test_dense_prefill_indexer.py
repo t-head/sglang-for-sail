@@ -32,7 +32,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_ppu_ci(est_time=120, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 
 def make_inputs(request_lengths, ratio=1, zero_queries=False, seed=17):

@@ -4,8 +4,8 @@ set -euo pipefail
 backend=${1:?Expected cpu or ppu}
 shard=${2:?Expected shard 0 or 1}
 case "$backend" in
-    cpu) suite=base-a-test-cpu-ppu ;;
-    ppu) suite=extra-unit-test-1-gpu-ppu ;;
+    cpu) suite=base-a-test-cpu ;;
+    ppu) suite=extra-test-1-gpu-ppu ;;
     *) exit 2 ;;
 esac
 [[ "$shard" =~ ^[01]$ ]]

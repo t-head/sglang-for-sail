@@ -443,7 +443,7 @@ jobs:
     needs: plan
     if: inputs.tier == 'unit_test'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -572,7 +572,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'unit_test' && 70 || inputs.tier == 'fast_sanity' && 135 || 360 }}
+    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.tier == 'fast_sanity' && 8 || 4 }}

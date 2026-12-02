@@ -41,7 +41,7 @@ else:
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: gfx950 serves this kernel with its Triton port
 register_amd_ci(est_time=16, stage="base-a-jit-kernel-unit", runner_config="amd")
-register_ppu_ci(est_time=15, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 test_cases = [
     (

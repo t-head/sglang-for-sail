@@ -43,7 +43,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=17, stage="base-b", runner_config="1-gpu-large")
 # backend-specific: cover this path with the SAIL runtime and device kernels.
-register_ppu_ci(est_time=17, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=17, suite="extra-test-1-gpu-ppu")
 
 # Global configuration for all indexer tests
 DEFAULT_CONFIG = {

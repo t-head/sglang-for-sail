@@ -23,7 +23,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: cover this path with the SAIL runtime and device kernels.
-register_ppu_ci(est_time=15, suite="extra-unit-test-1-gpu-ppu")
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 _NUM_Q_HEADS = 128
 _MAX_CTX_LEN = 64

@@ -17,7 +17,6 @@ from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=180, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=180, suite="extra-unit-test-1-gpu-ppu")
 
 
 def data(lengths=(65, 37), hq=4, hv=16):
