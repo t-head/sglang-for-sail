@@ -83,7 +83,7 @@ function fixture(label = "run-ci-ppu") {
 }
 
 test("the same approved SHA works for either label notification and bot reruns", async () => {
-  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-cpu-unit"]) {
     const f = fixture(label);
     for (const notification of ["run-ci", label]) {
       f.context.payload.action = "labeled";
@@ -94,6 +94,13 @@ test("the same approved SHA works for either label notification and bot reruns",
     delete f.context.payload.label;
     assert.equal(await approved(f), true);
   }
+});
+
+test("CPU unit approval still requires run-ci and run-ci-cpu-unit", async () => {
+  const f = fixture("run-ci-cpu-unit");
+  assert.equal(await approved(f), true);
+  f.pr.labels = [{name: "run-ci-cpu-unit"}];
+  assert.equal(await approved(f), false);
 });
 
 test("reject stale, missing and withdrawn approvals", async () => {
