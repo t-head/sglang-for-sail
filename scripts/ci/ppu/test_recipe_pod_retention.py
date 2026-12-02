@@ -965,6 +965,158 @@ class PodSignalAndRetentionTest(unittest.TestCase):
                     self.assertIs(result["private_retention"], False)
                     self.assertEqual(result["failure_phase"], "private_retention")
 
+    def test_stop_workload_handles_ps_failures_without_hanging_or_leaking(self):
+        real_ps = next(
+            (
+                str(Path(d) / "ps")
+                for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and (Path(d) / "ps").is_file()
+            ),
+            "/bin/ps",
+        )
+        # Subtest A: first ps fails immediately; workload leader ignores SIGTERM.
+        with (
+            self.subTest(case="first_ps_fails"),
+            tempfile.TemporaryDirectory() as raw_root,
+        ):
+            root = Path(raw_root)
+            leader_pid_file = root / "leader.pid"
+            ps_count_file = root / "ps.count"
+            container_sh = (
+                "#!/usr/bin/env bash\n"
+                "trap '' TERM\n"
+                f'printf "%s" "$$" > "{leader_pid_file}"\n'
+                "while true; do sleep 1; done\n"
+            )
+            pod_copy, _artifacts, chown_log, env = self._prepare_pod_sandbox(
+                root, container_sh, nnodes=1, grace_s=1
+            )
+            _write_exec(
+                root / "bin/ps",
+                f"#!{sys.executable}\n"
+                "import os, pathlib, sys\n"
+                "p = pathlib.Path(os.environ['SHIM_PS_COUNT_FILE'])\n"
+                "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+                "p.write_text(str(n))\n"
+                "if n >= int(os.environ['SHIM_PS_FAIL_FROM']):\n"
+                "    raise SystemExit(1)\n"
+                f"os.execv({real_ps!r}, [{real_ps!r}, *sys.argv[1:]])\n",
+            )
+            env["SHIM_PS_COUNT_FILE"] = str(ps_count_file)
+            env["SHIM_PS_FAIL_FROM"] = "1"
+            with subprocess.Popen(
+                ["bash", str(pod_copy)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    leader_pid = int(_wait_for_file(leader_pid_file, timeout_s=10.0))
+                    time.sleep(0.2)
+                    t0 = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=4.0)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(rc, 143)
+                    self.assertLess(elapsed, 4.0)
+                finally:
+                    if leader_pid_file.is_file():
+                        try:
+                            os.kill(int(leader_pid_file.read_text()), signal.SIGKILL)
+                        except (ValueError, ProcessLookupError, OSError):
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            _wait_pid_dead(leader_pid, timeout_s=2.0)
+            self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+
+        # Subtest B: first ps discovers runner+server, subsequent ps calls fail.
+        with (
+            self.subTest(case="second_ps_fails"),
+            tempfile.TemporaryDirectory() as raw_root,
+        ):
+            root = Path(raw_root)
+            server_pid_file = root / "server.pid"
+            runner_pid_file = root / "runner.pid"
+            check_pids_file = root / "check.pids"
+            live_out_file = root / "chown-live.pids"
+            ps_count_file = root / "ps.count"
+            stub_server = root / "stub_server.py"
+            stub_server.write_text(
+                "import os, pathlib, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            container_sh = (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "cleanup() { :; }\n"
+                "trap cleanup EXIT\n"
+                f"{sys.executable} -B - <<'PY'\n"
+                "import os, pathlib, sys\n"
+                f"pathlib.Path({str(runner_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                f"sys.path.insert(0, {str(RUNNER_DIR)!r})\n"
+                "import recipe_runner\n"
+                "recipe_runner.RESULTS.mkdir(parents=True, exist_ok=True)\n"
+                f"cfg = {{'argv': [{sys.executable!r}, {str(stub_server)!r}, {str(server_pid_file)!r}], 'server_env': {{}}}}\n"
+                "with recipe_runner.server(cfg, 'fast_full', {}, 60):\n"
+                "    pass\n"
+                "PY\n"
+            )
+            pod_copy, _artifacts, chown_log, env = self._prepare_pod_sandbox(
+                root, container_sh, nnodes=1, grace_s=1
+            )
+            _write_exec(
+                root / "bin/ps",
+                f"#!{sys.executable}\n"
+                "import os, pathlib, sys\n"
+                "p = pathlib.Path(os.environ['SHIM_PS_COUNT_FILE'])\n"
+                "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+                "p.write_text(str(n))\n"
+                "if n >= int(os.environ['SHIM_PS_FAIL_FROM']):\n"
+                "    raise SystemExit(1)\n"
+                f"os.execv({real_ps!r}, [{real_ps!r}, *sys.argv[1:]])\n",
+            )
+            env["SHIM_PS_COUNT_FILE"] = str(ps_count_file)
+            env["SHIM_PS_FAIL_FROM"] = "2"
+            env["SHIM_CHOWN_CHECK_PIDS_FILE"] = str(check_pids_file)
+            env["SHIM_CHOWN_LIVE_OUT"] = str(live_out_file)
+            with subprocess.Popen(
+                ["bash", str(pod_copy)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    runner_pid = int(_wait_for_file(runner_pid_file, timeout_s=10.0))
+                    server_pid = int(_wait_for_file(server_pid_file, timeout_s=10.0))
+                    check_pids_file.write_text(
+                        f"{runner_pid} {server_pid}\n", encoding="utf-8"
+                    )
+                    time.sleep(0.2)
+                    proc.send_signal(signal.SIGTERM)
+                    rc = proc.wait(timeout=6.0)
+                    self.assertEqual(rc, 143)
+                finally:
+                    for pid_file in (server_pid_file, runner_pid_file):
+                        if pid_file.is_file():
+                            try:
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except (ValueError, ProcessLookupError, OSError):
+                                pass
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            _wait_pid_dead(runner_pid, timeout_s=2.0)
+            _wait_pid_dead(server_pid, timeout_s=2.0)
+            self.assertIn("--reference=", chown_log.read_text(encoding="utf-8"))
+            self.assertEqual(live_out_file.read_text(encoding="utf-8").strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
