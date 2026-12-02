@@ -475,3 +475,49 @@ test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branc
   );
   assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
 });
+
+test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give single-run ownership across both orders", async () => {
+  for (const [firstLabel, secondLabel] of [
+    ["run-ci-ppu-nightly", "run-ci-ppu-multinode"],
+    ["run-ci-ppu-multinode", "run-ci-ppu-nightly"],
+  ]) {
+    // 1) Second label lands before first inner approval reads live PR labels / timeline.
+    const firstOverlap = fixture(firstLabel);
+    firstOverlap.context.payload.action = "labeled";
+    firstOverlap.context.payload.label = {name: firstLabel};
+    firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}];
+    firstOverlap.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    firstOverlap.timeline.splice(
+      0,
+      firstOverlap.timeline.length,
+      {event: "labeled", label: {name: firstLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:01:00Z"},
+      {event: "labeled", label: {name: secondLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:02:00Z"},
+    );
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
+
+    // 2) Both labels appear in webhook snapshot simultaneously (first event still defers second label).
+    firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
+
+    // 3) Second label event approves both labels and owns multi-node scheduling.
+    const secondEvent = fixture(secondLabel);
+    secondEvent.context.payload.action = "labeled";
+    secondEvent.context.payload.label = {name: secondLabel};
+    secondEvent.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
+    secondEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    secondEvent.timeline.splice(0, secondEvent.timeline.length, ...firstOverlap.timeline);
+    assert.deepEqual(await approved.resolve({...secondEvent, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...secondEvent, label: secondLabel}), {approved: true, sha: head});
+
+    // 4) Non-paired synchronize / run-ci notifications preserve dual-label approval.
+    const syncEvent = fixture(firstLabel);
+    syncEvent.context.payload.action = "synchronize";
+    delete syncEvent.context.payload.label;
+    syncEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    syncEvent.timeline.splice(0, syncEvent.timeline.length, ...firstOverlap.timeline);
+    assert.deepEqual(await approved.resolve({...syncEvent, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...syncEvent, label: secondLabel}), {approved: true, sha: head});
+  }
+});

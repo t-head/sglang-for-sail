@@ -9850,16 +9850,34 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
             # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
             runs_json.write_text(
-                json.dumps({"workflow_runs": [{"id": 100, "conclusion": None, "status": "in_progress"}]}),
+                json.dumps(
+                    {
+                        "workflow_runs": [
+                            {"id": 100, "conclusion": None, "status": "in_progress"}
+                        ]
+                    }
+                ),
                 encoding="utf-8",
             )
             jobs_json.write_text(
                 json.dumps(
                     {
                         "jobs": [
-                            {"name": "release-v100 / pr-gate / approval", "status": "completed", "conclusion": "success"},
-                            {"name": "release-v100 / plan", "status": "completed", "conclusion": "success"},
-                            {"name": "release-v100 / Model Sanity (glm-5.3)", "status": "in_progress", "conclusion": None},
+                            {
+                                "name": "release-v100 / pr-gate / approval",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "name": "release-v100 / plan",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "name": "release-v100 / Model Sanity (glm-5.3)",
+                                "status": "in_progress",
+                                "conclusion": None,
+                            },
                         ]
                     }
                 ),
@@ -9871,14 +9889,194 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 json.dumps(
                     {
                         "jobs": [
-                            {"name": "release-v100 / pr-gate / approval", "status": "completed", "conclusion": "success"},
-                            {"name": "release-v100 / plan", "status": "in_progress", "conclusion": None},
+                            {
+                                "name": "release-v100 / pr-gate / approval",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "name": "release-v100 / plan",
+                                "status": "in_progress",
+                                "conclusion": None,
+                            },
                         ]
                     }
                 ),
                 encoding="utf-8",
             )
             self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+
+            # 7a) Planner also deduplicates multi-node models if a prior non-gang-only run
+            #     already scheduled the multi-node workload (or nightly sees an active gang job).
+            runs_json.write_text(
+                json.dumps(
+                    {
+                        "workflow_runs": [
+                            {"id": 100, "status": "in_progress", "conclusion": None}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            jobs_json.write_text(
+                json.dumps(
+                    {
+                        "jobs": [
+                            {
+                                "name": "release-v100 / Model Sanity (glm-5.3)",
+                                "status": "queued",
+                                "conclusion": None,
+                            },
+                            {
+                                "name": "release-v100 / Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
+                                "status": "queued",
+                                "conclusion": None,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", True), [12, 8, 0])
+
+            # 7b) End-to-end two-event replay with ppu_approval.cjs across both arrival orders
+            #     and both label-visibility timings: qwen3.8-2.4t-mxfp4 is scheduled once.
+            if shutil.which("node"):
+                gate_js = """
+const fs = require('node:fs');
+const path = require('node:path');
+const [root, rawCfg] = process.argv.slice(1);
+const cfg = JSON.parse(rawCfg);
+const fpath = path.join(root, 'scripts/ci/ppu/test_ppu_approval.cjs');
+const req = require('node:module').createRequire(fpath);
+const fixture = new Function(
+  'require', '__dirname',
+  fs.readFileSync(fpath, 'utf8').split(/^test\\(/m)[0] + '\\nreturn fixture;'
+)(req, path.dirname(fpath));
+const f = fixture('run-ci-ppu-nightly');
+f.pr.head.sha = f.context.payload.pull_request.head.sha = f.change.after = cfg.head;
+f.pr.base.ref = f.context.payload.pull_request.base.ref = 'release/v1.0.0';
+f.context.payload.action = 'labeled';
+f.context.payload.label = {name: cfg.event};
+f.context.payload.pull_request.labels = cfg.snapshot.map(name => ({name}));
+f.pr.labels = cfg.live.map(name => ({name}));
+f.timeline.splice(0, f.timeline.length, ...cfg.live.map((name, i) => ({
+  event: 'labeled', label: {name}, actor: {login: 'maintainer'},
+  created_at: `2026-11-20T10:0${i + 1}:00Z`,
+})));
+const policy = req('./ppu_approval.cjs');
+(async () => {
+  const res = {};
+  for (const label of ['run-ci-ppu-nightly', 'run-ci-ppu-multinode']) {
+    res[label] = await policy.resolve({...f, label, ref: cfg.head});
+  }
+  console.log(JSON.stringify(res));
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+
+                def run_gate(event_label: str, snapshot: list[str], live: list[str]):
+                    cfg = {
+                        "head": sha,
+                        "event": event_label,
+                        "snapshot": snapshot,
+                        "live": live,
+                    }
+                    out = subprocess.check_output(
+                        ["node", "-e", gate_js, str(REPO_ROOT), json.dumps(cfg)],
+                        text=True,
+                    )
+                    return json.loads(out)
+
+                for first_lbl, second_lbl in (
+                    ("run-ci-ppu-nightly", "run-ci-ppu-multinode"),
+                    ("run-ci-ppu-multinode", "run-ci-ppu-nightly"),
+                ):
+                    for live_at_first in ([first_lbl], [first_lbl, second_lbl]):
+                        with self.subTest(
+                            order=(first_lbl, second_lbl), live=live_at_first
+                        ):
+                            runs_json.write_text(
+                                '{"workflow_runs":[]}\n', encoding="utf-8"
+                            )
+                            jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
+                            g1 = run_gate(first_lbl, [first_lbl], live_at_first)
+                            if (
+                                first_lbl == "run-ci-ppu-nightly"
+                                and g1["run-ci-ppu-nightly"]["approved"]
+                            ):
+                                c1 = run_plan(
+                                    first_lbl, g1["run-ci-ppu-multinode"]["approved"]
+                                )
+                                out1 = dict(
+                                    line.split("=", 1)
+                                    for line in (
+                                        root
+                                        / f"out-{first_lbl}-{g1['run-ci-ppu-multinode']['approved']}"
+                                    )
+                                    .read_text()
+                                    .splitlines()
+                                )
+                                single_names = [
+                                    r["model"]
+                                    for k in ("models", "models_810e")
+                                    for r in json.loads(out1[k])["include"]
+                                ]
+                                multi_names = [
+                                    r["model"]
+                                    for r in json.loads(out1["multinode_models"])[
+                                        "include"
+                                    ]
+                                ]
+                                prior_jobs = [
+                                    {
+                                        "name": f"release-v100 / Model Sanity ({m})",
+                                        "status": "queued",
+                                        "conclusion": None,
+                                    }
+                                    for m in single_names
+                                ] + [
+                                    {
+                                        "name": f"release-v100 / Model Sanity ({m}, 2x8)",
+                                        "status": "queued",
+                                        "conclusion": None,
+                                    }
+                                    for m in multi_names
+                                ]
+                                runs_json.write_text(
+                                    json.dumps(
+                                        {
+                                            "workflow_runs": [
+                                                {
+                                                    "id": 100,
+                                                    "status": "in_progress",
+                                                    "conclusion": None,
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                    encoding="utf-8",
+                                )
+                                jobs_json.write_text(
+                                    json.dumps({"jobs": prior_jobs}), encoding="utf-8"
+                                )
+                            else:
+                                self.assertFalse(g1["run-ci-ppu-nightly"]["approved"])
+                                c1 = [0, 0, 0]
+
+                            g2 = run_gate(
+                                second_lbl,
+                                [first_lbl, second_lbl],
+                                [first_lbl, second_lbl],
+                            )
+                            self.assertTrue(g2["run-ci-ppu-nightly"]["approved"])
+                            self.assertTrue(g2["run-ci-ppu-multinode"]["approved"])
+                            c2 = run_plan(
+                                second_lbl, g2["run-ci-ppu-multinode"]["approved"]
+                            )
+                            self.assertEqual(
+                                [c1[i] + c2[i] for i in range(3)], [12, 8, 1]
+                            )
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
         self,
