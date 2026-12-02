@@ -21,7 +21,6 @@ from sglang.test.ci.ci_register import register_ppu_ci
 register_ppu_ci(
     est_time=120,
     suite="extra-test-1-gpu-ppu",
-    disabled="Quantized FP64 pointwise comparison fails on 890P",
 )
 
 
