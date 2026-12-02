@@ -3,7 +3,7 @@
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
-const TARGET_BRANCHES = new Set(["release/v0.5.23", "yuhe/v1.0.0"]);
+const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
 
 function isSha(value) {
   return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
@@ -78,16 +78,7 @@ async function approvedPullRequest(github, context, label, ref) {
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return DENIED;
   const requested = labels => labels.some(item => item.name === "run-ci") && labels.some(item => item.name === label);
-  if (!requested(pr.labels)) {
-    // Leave ordinary opt-in PRs neutral. A request withdrawn since this event,
-    // a label removal, or a draft conversion must still invalidate the check.
-    const ordinary = ["opened", "synchronize", "reopened", "ready_for_review", "labeled"].includes(context.payload.action);
-    if (label === "run-ci-ppu" && targetBranch === "yuhe/v1.0.0" && ordinary &&
-        Array.isArray(eventPR.labels) && !requested(eventPR.labels)) {
-      return {...DENIED, skipOptionalCheck: true};
-    }
-    return DENIED;
-  }
+  if (!requested(pr.labels)) return DENIED;
   if (pr.draft) return DENIED;
 
   // Approved fork PRs rely on maintainer code review and SHA-pinned labeling
@@ -132,28 +123,20 @@ async function approvedTargetBranch(github, repo, branch) {
   }
   const sha = target.commit?.sha || "";
   if (target.name !== branch || !isSha(sha)) return DENIED;
-  if (target.protected === true) return {approved: true, sha};
-  return branch === "yuhe/v1.0.0" && await trustedBranchHead(github, repo, branch, sha)
-    ? {approved: true, sha}
-    : DENIED;
+  return target.protected === true ? {approved: true, sha} : DENIED;
 }
 
 function isTrustedReleaseBranchName(branch) {
-  return branch === "yuhe/v1.0.0" || branch.startsWith("release/");
+  return branch.startsWith("release/");
 }
 
-async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
+async function approvedCrossBranchTarget(github, repo, ref) {
   // The default-branch dispatcher calls the release workflow with a release branch
   // or forwards a previously pinned 40-char SHA into a nested reusable workflow.
   if (isTrustedReleaseBranchName(ref)) {
     return approvedTargetBranch(github, repo, ref);
   }
   if (!isSha(ref)) return DENIED;
-  const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0");
-  if (yuhe.approved && yuhe.sha === ref) return yuhe;
-  if (workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
-    return {approved: true, sha: ref};
-  }
   const protectedBranches = await github.paginate(github.rest.repos.listBranches, {
     ...repo, protected: true, per_page: 100,
   });

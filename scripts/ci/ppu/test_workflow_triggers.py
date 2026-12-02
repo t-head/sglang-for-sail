@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
-BRANCHES = {"release-v0523": "release/v0.5.23", "yuhe-v100": "yuhe/v1.0.0"}
+BRANCHES = {"release-v0523": "release/v0.5.23", "release-v100": "release/v1.0.0"}
 
 
 class WorkflowLoader(yaml.BaseLoader):

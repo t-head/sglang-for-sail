@@ -16,9 +16,6 @@ on:
       target_branch:
         description: "Resolved target branch for PR dispatch (direct base or stack root)"
         value: ${{ jobs.approval.outputs.target_branch }}
-      skip_optional_check:
-        description: "An ordinary yuhe PR has not requested Fast Sanity"
-        value: ${{ jobs.approval.outputs.skip_optional_check }}
 permissions:
   contents: read
   pull-requests: read
@@ -29,7 +26,6 @@ jobs:
       approved: ${{ steps.policy.outputs.result }}
       sha: ${{ steps.policy.outputs.sha }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
-      skip_optional_check: ${{ steps.policy.outputs.skip_optional_check }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,5 +53,4 @@ jobs:
             });
             core.setOutput('sha', res.sha);
             core.setOutput('target_branch', res.targetBranch || '');
-            core.setOutput('skip_optional_check', res.skipOptionalCheck === true);
             return res.approved;

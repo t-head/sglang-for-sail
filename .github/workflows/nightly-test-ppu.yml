@@ -7,7 +7,7 @@ name: Nightly Test (PPU)
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
-    branches: ['yuhe/v1.0.0', 'release/v0.5.23']
+    branches: ['release/v1.0.0', 'release/v0.5.23']
     types: [labeled, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
@@ -82,13 +82,13 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
-  yuhe-v100:
+  release-v100:
     needs: pr-gate
     if: >-
       github.event_name == 'pull_request_target' &&
       needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.target_branch == 'yuhe/v1.0.0'
-    uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@yuhe/v1.0.0
+      needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
+    uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v1.0.0
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
       tier: model_sanity
@@ -105,5 +105,5 @@ jobs:
     steps:
       - name: Require an active release or development branch ref
         run: |
-          printf '%s\n' '::error::Select release/v0.5.23 or yuhe/v1.0.0 as the workflow branch (--ref) when dispatching nightly-test-ppu.yml.'
+          printf '%s\n' '::error::Select release/v0.5.23 or release/v1.0.0 as the workflow branch (--ref) when dispatching nightly-test-ppu.yml.'
           exit 1
