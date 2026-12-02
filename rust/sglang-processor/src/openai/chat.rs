@@ -126,7 +126,9 @@ const TASKS: &[&str] = &[
     "read_url",
 ];
 
-const EFFORT_TIERS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_TIERS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
+];
 
 /// `ChatCompletionMessageGenericParam` roles, matched case-insensitively.
 const GENERIC_ROLES: &[&str] = &[

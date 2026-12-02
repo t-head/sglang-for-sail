@@ -41,8 +41,8 @@ pub struct ChatFormatter {
     defaults: ChatTemplateKwargs,
     /// Stripped from a separately tokenized continuation prefix, as SGLang does.
     bos_token: Option<String>,
-    /// DeepSeek-V4 and V4.1 render through `sglang_processor`.
-    deepseek: Option<ProcessorFormatter>,
+    /// Models with request normalization in `sglang_processor`.
+    processor: Option<ProcessorFormatter>,
     is_kimi_k3: bool,
     /// Worker defaults, merged before model-specific effort conversion.
     worker_defaults: ChatTemplateKwargs,
@@ -84,8 +84,9 @@ impl ChatFormatter {
             .json("tokenizer_config.json")?
             .unwrap_or_else(|| serde_json::json!({}));
         let jinja = files.text("chat_template.jinja")?;
-        let mut formatter = Self::from_tokenizer_config(cfg, jinja.as_deref())?
-            .or_else(|| Self::deepseek_native(model_type.as_deref(), model_id));
+        let mut formatter =
+            Self::from_tokenizer_config_for_model(cfg, jinja.as_deref(), model_type.as_deref())?
+                .or_else(|| Self::deepseek_native(model_type.as_deref(), model_id));
         if let Some(formatter) = &mut formatter {
             formatter.configure_deepseek(files, &config)?;
         }
@@ -97,7 +98,7 @@ impl ChatFormatter {
         files: &super::adapter::ModelFiles,
         config: &JsonValue,
     ) -> Result<()> {
-        if let Some(ProcessorFormatter::DeepSeekV4(profile)) = &mut self.deepseek {
+        if let Some(ProcessorFormatter::DeepSeekV4(profile)) = &mut self.processor {
             let profile_override = config
                 .get("dsv4_reasoning_effort_profile")
                 .filter(|v| !v.is_null())
@@ -117,8 +118,16 @@ impl ChatFormatter {
     /// `chat_template.jinja` when present (transformers' precedence); `Ok(None)`
     /// when the model ships neither.
     pub fn from_tokenizer_config(
+        cfg: JsonValue,
+        chat_template_jinja: Option<&str>,
+    ) -> Result<Option<Self>> {
+        Self::from_tokenizer_config_for_model(cfg, chat_template_jinja, None)
+    }
+
+    fn from_tokenizer_config_for_model(
         mut cfg: JsonValue,
         chat_template_jinja: Option<&str>,
+        model_type: Option<&str>,
     ) -> Result<Option<Self>> {
         let config = cfg
             .as_object_mut()
@@ -166,20 +175,31 @@ impl ChatFormatter {
                 *entry = serde_json::json!({ name: template });
             }
         }
+        let processor = if matches!(model_type, Some("step5" | "step5_vl"))
+            && !cfg["chat_template"].is_null()
+        {
+            let renderer = ProcessorFormatter::from_step5_tokenizer_config(&cfg)
+                .context("compile Step5 chat template")?;
+            matches!(renderer, ProcessorFormatter::Step5 { .. }).then_some(renderer)
+        } else {
+            None
+        };
         let template: ChatTemplate =
             serde_json::from_value(cfg).context("parse tokenizer_config.json")?;
         if template.chat_template.is_none() {
             return Ok(None);
         }
         let bos_token = template.bos_tok();
-        let PromptFormatter::OAI(formatter) =
-            PromptFormatter::from_parts(template, ContextMixins::default(), true)
-                .context("compile chat template")?;
+        let PromptFormatter::OAI(formatter) = match &processor {
+            Some(ProcessorFormatter::Step5 { formatter, .. }) => formatter.clone(),
+            _ => PromptFormatter::from_parts(template, ContextMixins::default(), true)
+                .context("compile chat template")?,
+        };
         Ok(Some(Self {
             formatter,
             defaults,
             bos_token,
-            deepseek: None,
+            processor,
             is_kimi_k3: false,
             worker_defaults: ChatTemplateKwargs::new(),
         }))
@@ -195,7 +215,7 @@ impl ChatFormatter {
             formatter,
             defaults: HashMap::new(),
             bos_token: Some("[BOS]".into()),
-            deepseek: None,
+            processor: None,
             is_kimi_k3: true,
             worker_defaults: ChatTemplateKwargs::new(),
         })
@@ -237,7 +257,7 @@ impl ChatFormatter {
             formatter,
             defaults,
             bos_token: Some("<｜begin▁of▁sentence｜>".into()),
-            deepseek: if is_deepseek_v41 {
+            processor: if is_deepseek_v41 {
                 Some(ProcessorFormatter::DeepSeekV41)
             } else {
                 is_deepseek_v4.then_some(ProcessorFormatter::DeepSeekV4(DeepSeekV4Profile::Preview))
@@ -247,9 +267,9 @@ impl ChatFormatter {
         })
     }
 
-    /// DeepSeek-V4 and V4.1 are fixture-verified against SGLang for every text chat.
+    /// Processor-backed formatters can normalize the original request body.
     pub fn forwarding_scope(&self) -> super::ForwardingScope {
-        match self.deepseek {
+        match self.processor {
             Some(_) => super::ForwardingScope::AllText,
             None => super::ForwardingScope::Guarded,
         }
@@ -342,10 +362,19 @@ impl ChatFormatter {
     /// Rendered prompt plus the assistant continuation prefix SGLang tokenizes
     /// separately (`_handle_last_assistant_message`).
     fn render_parts(&self, request: &JsonValue) -> Result<(RenderedPrompt, String)> {
-        if let Some(formatter) = &self.deepseek {
+        if let Some(formatter) = &self.processor {
+            let mut defaults = self.defaults.clone();
+            defaults.extend(self.worker_defaults.clone());
             let (prompt, prefix) = formatter
-                .render_request(request.clone(), &self.worker_defaults)
-                .context("render DeepSeek chat")?;
+                .render_request(
+                    request.clone(),
+                    if matches!(formatter, ProcessorFormatter::Step5 { .. }) {
+                        &defaults
+                    } else {
+                        &self.worker_defaults
+                    },
+                )
+                .context("render processor chat")?;
             return Ok((RenderedPrompt::text(prompt), prefix));
         }
         let mut kwargs = self.template_kwargs(request)?;
@@ -569,6 +598,34 @@ mod tests {
         ChatFormatter::from_tokenizer_config(cfg, None)
             .unwrap()
             .expect("config has a chat_template")
+    }
+
+    #[test]
+    fn step5_routes_text_and_continuation_through_processor() {
+        let fixture: JsonValue = serde_json::from_str(include_str!(
+            "../../../../rust/sglang-processor/tests/fixtures/parity/step-5-preview.json"
+        ))
+        .unwrap();
+        let formatter = ChatFormatter::from_tokenizer_config_for_model(
+            fixture["special_tokens"].clone(),
+            fixture["chat_template"].as_str(),
+            fixture["config"]["model_type"].as_str(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            formatter.forwarding_scope(),
+            crate::tokenizer::ForwardingScope::AllText
+        ));
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "continuation")
+            .unwrap();
+        let (prompt, prefix) = formatter.render_parts(&case["request"]).unwrap();
+        assert_eq!(prefix, "Partial");
+        assert_eq!(prompt.into_text() + &prefix, case["prompt"]);
     }
 
     fn request(messages: JsonValue) -> JsonValue {

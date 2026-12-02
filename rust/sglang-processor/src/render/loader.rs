@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::legacy::{
     LegacyFormatter, builtin_template, infer_legacy_template_from_model_path, parse_legacy_template,
 };
+use super::models::{is_step5_template, preserve_messages};
 use super::thinking::ThinkingTemplates;
 use super::{ChatFormatter, TemplateError};
 
@@ -46,9 +47,16 @@ pub fn load_chat_formatter(
     let config_path = Path::new(config_file);
     let config_text = read_to_string(config_path, "tokenizer config")?;
     let mut config = parse_json(&config_text, config_path, "tokenizer config")?;
+    let build = |config| {
+        if matches!(model_type, Some("step5" | "step5_vl")) {
+            ChatFormatter::from_step5_tokenizer_config(config)
+        } else {
+            ChatFormatter::from_tokenizer_config(config)
+        }
+    };
 
     let Some(argument) = chat_template_arg else {
-        return ChatFormatter::from_tokenizer_config(&config);
+        return build(&config);
     };
 
     let path = Path::new(argument);
@@ -69,7 +77,7 @@ pub fn load_chat_formatter(
             &mut config,
             Value::String(template.trim_matches('\n').replace("\\n", "\n")),
         )?;
-        return ChatFormatter::from_tokenizer_config(&config);
+        return build(&config);
     }
 
     let template_text = read_to_string(path, "chat template")?;
@@ -79,10 +87,10 @@ pub fn load_chat_formatter(
     // files carry Conversation fields and are translated below.
     if template.is_string() {
         set_chat_template(&mut config, template)?;
-        ChatFormatter::from_tokenizer_config(&config)
+        build(&config)
     } else if let Some(chat_template) = template.get("chat_template") {
         set_chat_template(&mut config, chat_template.clone())?;
-        ChatFormatter::from_tokenizer_config(&config)
+        build(&config)
     } else {
         Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter {
             spec: parse_legacy_template(&template, path)?,
@@ -118,8 +126,23 @@ impl ChatFormatter {
     /// Build the HuggingFace formatter from parsed `tokenizer_config.json`
     /// contents, which must carry a `chat_template`.
     pub fn from_tokenizer_config(config: &Value) -> Result<Self, TemplateError> {
+        Self::build_tokenizer_formatter(config, false)
+    }
+
+    /// Preserve the Step5 message context when the checkpoint uses its native template.
+    pub fn from_step5_tokenizer_config(config: &Value) -> Result<Self, TemplateError> {
+        Self::build_tokenizer_formatter(config, true)
+    }
+
+    fn build_tokenizer_formatter(config: &Value, step5: bool) -> Result<Self, TemplateError> {
         let thinking = ThinkingTemplates::from_config(config);
-        let template: ChatTemplate = serde_json::from_value(config.clone())
+        let step5_source = config["chat_template"]
+            .as_str()
+            .filter(|s| step5 && is_step5_template(s));
+        let mut render_config = config.clone();
+        let message_context =
+            step5_source.map(|_| preserve_messages(&mut render_config, "__sglang_step5_messages"));
+        let template: ChatTemplate = serde_json::from_value(render_config)
             .map_err(|source| TemplateError::Config { source })?;
         if template.chat_template.is_none() {
             return Err(TemplateError::Missing);
@@ -132,9 +155,17 @@ impl ChatFormatter {
         .map_err(|error| TemplateError::Renderer {
             message: error.to_string(),
         })?;
-        Ok(Self::HuggingFace {
-            formatter,
-            thinking,
+        Ok(match message_context {
+            Some(message_context) => Self::Step5 {
+                formatter,
+                thinking,
+                content_parts: step5_source.and_then(super::content_format::takes_content_parts),
+                message_context,
+            },
+            None => Self::HuggingFace {
+                formatter,
+                thinking,
+            },
         })
     }
 }

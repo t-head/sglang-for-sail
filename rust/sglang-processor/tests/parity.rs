@@ -4,7 +4,7 @@
 
 #![cfg(all(feature = "render", feature = "tokenizer"))]
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use serde_json::Value;
 use sglang_processor::dynamo_tokenizers::Tokenizer;
@@ -32,8 +32,14 @@ fn fixtures_match_sglang() {
 fn check(fixture: &Value) {
     let model = fixture["model"].as_str().unwrap();
     let revision = fixture["revision"].as_str().unwrap();
-    let formatter = formatter(model, &fixture["config"]);
-    let tokenizer = cached_tokenizer(model, revision);
+    let formatter = formatter(model, fixture);
+    let step5 = matches!(formatter, ChatFormatter::Step5 { .. });
+    let tokenizer = cached_tokenizer(model, revision, !step5);
+    let prefix_tokenizer = if step5 && tokenizer.is_some() {
+        cached_tokenizer(model, revision, true)
+    } else {
+        None
+    };
     // The fixture records Python's DeepSeek-V4 profile; the checkpoint's encoder must agree.
     if let (ChatFormatter::DeepSeekV4(profile), Some(_)) = (&formatter, &tokenizer) {
         let checkpoint = select_chat_formatter(&ChatFormatterOptions {
@@ -51,6 +57,7 @@ fn check(fixture: &Value) {
         let outcome = check_case(
             &formatter,
             tokenizer.as_ref(),
+            prefix_tokenizer.as_ref(),
             &fixture["bos_token_id"],
             case,
         );
@@ -68,10 +75,15 @@ fn check(fixture: &Value) {
 fn check_case(
     formatter: &ChatFormatter,
     tokenizer: Option<&Tokenizer>,
+    prefix_tokenizer: Option<&Tokenizer>,
     bos: &Value,
     case: &Value,
 ) -> Result<(), String> {
-    let rendered = formatter.render_request(case["request"].clone(), &Default::default());
+    let defaults: HashMap<String, Value> = case["default_chat_template_kwargs"]
+        .as_object()
+        .map(|defaults| defaults.clone().into_iter().collect())
+        .unwrap_or_default();
+    let rendered = formatter.render_request(case["request"].clone(), &defaults);
     if !case["error"].is_null() {
         return match rendered {
             Ok(_) => Err("SGLang rejects this request".into()),
@@ -85,7 +97,13 @@ fn check_case(
     let Some(tokenizer) = tokenizer else {
         return Ok(());
     };
-    let ids = encode(tokenizer, &prompt, &prefix, bos);
+    let ids = encode(
+        tokenizer,
+        prefix_tokenizer.unwrap_or(tokenizer),
+        &prompt,
+        &prefix,
+        bos,
+    );
     let digest = ids.iter().fold(Sha256::new(), |hash, id| {
         hash.chain_update(id.to_le_bytes())
     });
@@ -98,14 +116,19 @@ fn check_case(
 }
 
 /// What `select_chat_formatter` picks for the fixture's `config.json`.
-fn formatter(model: &str, config: &Value) -> ChatFormatter {
+fn formatter(model: &str, fixture: &Value) -> ChatFormatter {
     let dir = std::env::temp_dir().join(format!(
         "sglang-processor-parity-{}-{}",
         std::process::id(),
         model.replace('/', "--")
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(dir.join("config.json"), fixture["config"].to_string()).unwrap();
+    if let Some(template) = fixture["chat_template"].as_str() {
+        let mut config = fixture["special_tokens"].clone();
+        config["chat_template"] = template.into();
+        std::fs::write(dir.join("tokenizer_config.json"), config.to_string()).unwrap();
+    }
     let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: dir.to_string_lossy().into_owned(),
         ..Default::default()
@@ -115,21 +138,27 @@ fn formatter(model: &str, config: &Value) -> ChatFormatter {
 }
 
 /// The pinned tokenizer when it is in the HF cache; otherwise say token ids are skipped.
-fn cached_tokenizer(model: &str, revision: &str) -> Option<Tokenizer> {
+fn cached_tokenizer(model: &str, revision: &str, add_special_tokens: bool) -> Option<Tokenizer> {
     let Some(file) = resolve_model_file(model, Some(revision), "tokenizer.json") else {
         eprintln!("{model}@{revision} is not in the HF cache: token ids not checked");
         return None;
     };
-    Some(load_tokenizer(Some(&file), None, true).unwrap())
+    Some(load_tokenizer(Some(&file), None, add_special_tokens).unwrap())
 }
 
 /// `serving_chat._append_assistant_prefix_to_prompt_ids`: the continuation is
 /// encoded on its own, minus a leading BOS.
-fn encode(tokenizer: &Tokenizer, prompt: &str, prefix: &str, bos: &Value) -> Vec<u32> {
-    let ids = |text: &str| tokenizer.encode(text).unwrap().token_ids().to_vec();
-    let mut out = ids(prompt);
+fn encode(
+    tokenizer: &Tokenizer,
+    prefix_tokenizer: &Tokenizer,
+    prompt: &str,
+    prefix: &str,
+    bos: &Value,
+) -> Vec<u32> {
+    let mut out = tokenizer.encode(prompt).unwrap().token_ids().to_vec();
     if !prefix.is_empty() {
-        let suffix = ids(prefix);
+        let suffix = prefix_tokenizer.encode(prefix).unwrap();
+        let suffix = suffix.token_ids();
         let skip = usize::from(suffix.first().is_some_and(|&id| *bos == id));
         out.extend(&suffix[skip..]);
     }

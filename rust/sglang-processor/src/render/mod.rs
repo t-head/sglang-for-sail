@@ -9,6 +9,7 @@ use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter, RenderedPrompt, Rende
 use serde_json::Value;
 use thiserror::Error;
 
+mod content_format;
 mod legacy;
 mod loader;
 mod models;
@@ -21,7 +22,7 @@ pub use self::loader::load_chat_formatter;
 pub use self::models::DeepSeekV4Profile;
 use self::models::{
     deep_sort, deepseek_v4_thinking, encode_tools_to_typescript, render_deepseek_v4,
-    render_deepseek_v41,
+    render_deepseek_v41, render_step5,
 };
 pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
@@ -48,6 +49,12 @@ pub enum ChatFormatter {
     },
     DeepSeekV4(DeepSeekV4Profile),
     DeepSeekV41,
+    Step5 {
+        formatter: PromptFormatter,
+        thinking: ThinkingTemplates,
+        content_parts: Option<bool>,
+        message_context: String,
+    },
     Legacy(Box<LegacyFormatter>),
 }
 
@@ -83,7 +90,9 @@ impl ChatFormatter {
                 }
                 render_oai(formatter, &TemplateArgsRequest { request, args })
             }
-            ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41 => {
+            ChatFormatter::DeepSeekV4(_)
+            | ChatFormatter::DeepSeekV41
+            | ChatFormatter::Step5 { .. } => {
                 // Typed messages serialize straight to JSON, skipping minijinja.
                 let messages = match request.typed_messages() {
                     Some(messages) => serde_json::to_value(messages),
@@ -118,7 +127,7 @@ impl ChatFormatter {
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
     /// The body must be one SGLang's `ChatCompletionRequest` accepts; it is not
-    /// re-validated. Only DeepSeek-V4 and V4.1 render this way; others use [`Self::render_prompt`].
+    /// re-validated. DeepSeek-V4, V4.1 and Step5 render this way.
     pub fn render_request(
         &self,
         request: Value,
@@ -129,6 +138,18 @@ impl ChatFormatter {
                 render_deepseek_v4(*profile, request, default_kwargs)
             }
             ChatFormatter::DeepSeekV41 => render_deepseek_v41(request, default_kwargs),
+            ChatFormatter::Step5 {
+                formatter,
+                content_parts,
+                message_context,
+                ..
+            } => render_step5(
+                formatter,
+                *content_parts,
+                message_context,
+                request,
+                default_kwargs,
+            ),
             _ => Err("this formatter renders through render_prompt".into()),
         }
         .map_err(|message| TemplateError::Renderer { message })
@@ -142,6 +163,7 @@ impl ChatFormatter {
         match self {
             ChatFormatter::HuggingFace { .. }
             | ChatFormatter::KimiK25 { .. }
+            | ChatFormatter::Step5 { .. }
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41 => None,
             ChatFormatter::Legacy(formatter) => formatter.spec.stop_str.clone(),
@@ -158,7 +180,8 @@ impl ChatFormatter {
     ) -> Option<bool> {
         match self {
             ChatFormatter::HuggingFace { thinking, .. }
-            | ChatFormatter::KimiK25 { thinking, .. } => thinking
+            | ChatFormatter::KimiK25 { thinking, .. }
+            | ChatFormatter::Step5 { thinking, .. } => thinking
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41 => {
