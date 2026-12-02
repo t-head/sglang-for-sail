@@ -1118,7 +1118,11 @@ def build_kv_layer_ids(
     pairing.
     """
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
 
+    if isinstance(token_to_kv_pool, Step5TokenToKVPool):
+        # Keep positional pairing for Step5 layouts that append draft KV.
+        return [] if num_draft_entries else list(token_to_kv_pool.dsa_layer_ids) * 2
     if not isinstance(token_to_kv_pool, HybridLinearKVPool):
         return []
     layer_ids = token_to_kv_pool.get_kv_layer_ids()
@@ -1196,12 +1200,12 @@ def validate_step5_pd_peer(
     src_indices=None,
     dst_indices=None,
     require_state=False,
+    dst_layer_ids=None,
 ):
     """Reject unsupported Step5 peers before any KV/state transfer is posted.
 
-    Only equal-TP, PP1/DCP1 and identical state layouts are supported. Different
-    request/page capacities are legal, but every index is bounded using its own
-    peer's byte capacity. A different ring width needs repacking, not memcpy.
+    Mooncake can supply layer maps for BF16 pipeline stages and TP scatter.
+    Each peer's indices are checked against its own buffer capacities.
     """
     local_frame = encode_step5_pd_layout(kv_args)
     if not local_frame and not peer_layout:
@@ -1210,14 +1214,30 @@ def validate_step5_pd_peer(
         raise RuntimeError("Step5 PD requires explicit layouts on both peers")
     local = json.loads(local_frame)
     peer = json.loads(peer_layout)
-    if src_tp != dst_tp or pp_size != 1 or src_dcp != 1 or dst_dcp != 1:
-        raise RuntimeError("Step5 PD requires equal TP and PP1/DCP1")
+    remap_layers = src_tp != dst_tp or pp_size != 1
+    if src_dcp != 1 or dst_dcp != 1 or (
+        remap_layers
+        and (
+            dst_layer_ids is None
+            or local["kv_dtype"] not in ("bf16", "bfloat16")
+            or dst_tp < src_tp
+            or dst_tp % src_tp
+        )
+    ):
+        raise RuntimeError(
+            "Step5 PD requires DCP1 and either equal TP/PP1 or "
+            "Mooncake BF16 transfer with mapped layers and TP scatter"
+        )
     for key in ("version", "types", "page_size", "kv_dtype"):
         if peer.get(key) != local[key]:
             raise RuntimeError(f"Step5 PD {key} mismatch")
     count = len(local["types"])
     if not (len(dst_ptrs) == len(dst_items) == len(peer.get("data_lens", ())) == count):
         raise RuntimeError("Step5 PD state component count mismatch")
+    if remap_layers and not (
+        len(kv_args.state_layer_ids) == len(dst_layer_ids) == count
+    ):
+        raise RuntimeError("Step5 PD layer metadata component count mismatch")
     if require_state and not (
         src_indices is not None
         and dst_indices is not None
@@ -1226,15 +1246,23 @@ def validate_step5_pd_peer(
         raise RuntimeError("Step5 PD final transfer requires every state component")
     for i, (items, remote_items) in enumerate(zip(kv_args.state_item_lens, dst_items)):
         local_sizes, remote_sizes = local["data_lens"][i], peer["data_lens"][i]
-        if not (
-            len(items)
-            == len(remote_items)
-            == len(dst_ptrs[i])
-            == len(local_sizes)
-            == len(remote_sizes)
+        if len(items) != len(local_sizes) or not (
+            len(remote_items) == len(dst_ptrs[i]) == len(remote_sizes)
         ):
             raise RuntimeError("Step5 PD state entry count mismatch")
-        if any(a <= 0 or a != b for a, b in zip(items, remote_items)):
+        src_ids, dst_ids = (
+            (kv_args.state_layer_ids[i], dst_layer_ids[i])
+            if remap_layers
+            else ([], [])
+        )
+        if remap_layers and items and not (src_ids and dst_ids):
+            raise RuntimeError("Step5 PD state needs explicit model layer IDs")
+        if not remap_layers and len(items) != len(remote_items):
+            raise RuntimeError("Step5 PD state entry count mismatch")
+        pairs = build_transfer_entry_pairs(
+            src_ids, dst_ids, len(items), len(remote_items)
+        )
+        if any(items[a] <= 0 or items[a] != remote_items[b] for a, b in pairs):
             raise RuntimeError(
                 "Step5 PD item length mismatch; ring repacking is unsupported"
             )
@@ -1242,7 +1270,10 @@ def validate_step5_pd_peer(
             (local_sizes, items, src_indices),
             (remote_sizes, remote_items, dst_indices),
         ):
-            if any(size <= 0 or size % stride for size, stride in zip(sizes, strides)):
+            if any(
+                size <= 0 or stride <= 0 or size % stride
+                for size, stride in zip(sizes, strides)
+            ):
                 raise RuntimeError(
                     "Step5 PD state capacity is not an integral number of rows"
                 )
@@ -1268,7 +1299,16 @@ def validate_step5_pd_peer(
 
 
 def step5_state_destination_strides(
-    state_type, src_ptrs, dst_ptrs, src_items, dst_items, src_indices, dst_indices
+    state_type,
+    src_ptrs,
+    dst_ptrs,
+    src_items,
+    dst_items,
+    src_indices,
+    dst_indices,
+    *,
+    src_layer_ids=None,
+    dst_layer_ids=None,
 ):
     """Validate Step5's fixed flat layout before building any transfer descriptors.
 
@@ -1284,10 +1324,15 @@ def step5_state_destination_strides(
     ):
         return {}
     if dst_items is None or not (
-        len(src_ptrs) == len(dst_ptrs) == len(src_items) == len(dst_items)
+        len(src_ptrs) == len(src_items) and len(dst_ptrs) == len(dst_items)
     ):
         raise RuntimeError("Step5 state pointer/item-length metadata mismatch")
-    if any(a <= 0 or a != b for a, b in zip(src_items, dst_items)):
+    if not src_layer_ids and len(src_ptrs) != len(dst_ptrs):
+        raise RuntimeError("Step5 state pointer/item-length metadata mismatch")
+    pairs = build_transfer_entry_pairs(
+        src_layer_ids or [], dst_layer_ids or [], len(src_items), len(dst_items)
+    )
+    if any(src_items[i] <= 0 or src_items[i] != dst_items[j] for i, j in pairs):
         raise RuntimeError(
             "Step5 state item length mismatch; ring repacking is unsupported"
         )
@@ -1622,6 +1667,7 @@ def setup_state_kv_args(
         MiniMaxSparseKVPool,
     )
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+    from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
     from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     kv_args.state_types = []
@@ -1681,8 +1727,21 @@ def setup_state_kv_args(
         # DeepSeekV4TokenToKVPool inherits BaseSWAKVPool; its heterogeneous
         # state list is described per-entry via get_state_buf_infos.
         if isinstance(token_to_kv_pool, BaseSWAKVPool):
+            swa_layer_ids = None
+            if isinstance(token_to_kv_pool, Step5TokenToKVPool):
+                # SWA buffers are registered in local layer order, K then V.
+                swa_layer_ids = [
+                    layer
+                    for layer, (_, is_swa) in token_to_kv_pool.layers_mapping.items()
+                    if is_swa
+                ] * 2
             append_state_component(
-                kv_args, StateType.SWA, data_ptrs, data_lens, item_lens
+                kv_args,
+                StateType.SWA,
+                data_ptrs,
+                data_lens,
+                item_lens,
+                layer_ids=swa_layer_ids,
             )
             if isinstance(token_to_kv_pool, SWAKVPool) and isinstance(
                 token_to_kv_pool.swa_kv_pool, MHATokenToKVPool
@@ -1983,7 +2042,18 @@ def setup_state_kv_args(
             )
 
     for name, (ptrs, lens, items) in _pd_state_components(token_to_kv_pool):
-        append_state_component(kv_args, StateType(name), ptrs, lens, items)
+        state_type = StateType(name)
+        layer_ids = None
+        if state_type == StateType.STEP5_COMPRESSED_INDEX_KEY:
+            layer_ids = list(token_to_kv_pool.dsa_layer_ids)
+        elif state_type == StateType.STEP5_DSA_TAIL:
+            # Each layer registers the K ring, Z ring and position tags.
+            layer_ids = [
+                layer for layer in token_to_kv_pool.dsa_layer_ids for _ in range(3)
+            ]
+        append_state_component(
+            kv_args, state_type, ptrs, lens, items, layer_ids=layer_ids
+        )
 
     if (
         StateType.MAMBA not in kv_args.state_types

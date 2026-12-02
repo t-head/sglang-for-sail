@@ -36,6 +36,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
+    build_transfer_entry_pairs,
     filter_kv_indices_for_cp_rank,
     get_dsv41_spec_layout,
 )
@@ -1571,10 +1572,11 @@ class CommonKVManager(BaseKVManager):
         dst_page_indices: npt.NDArray[np.int32],
         dst_attn_tp_size: int,
         dst_tp_rank: int,
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # SWA state has no layer ids and its pool starts every PP stage at layer
-        # 0, so a prefill stage's entries cannot be paired with the decode layers.
-        if self.pp_size > 1:
+        has_layer_ids = bool(src_layer_ids and dst_layer_ids)
+        if self.pp_size > 1 and not has_layer_ids:
             raise RuntimeError(
                 "PD Disaggregation does NOT support PD different TP sizes for "
                 "non-MLA SWA hybrid models with pipeline parallelism yet."
@@ -1591,23 +1593,31 @@ class CommonKVManager(BaseKVManager):
             resolve_total_kv_heads,
         )
 
-        src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
-            self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
-        )
-        _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
-            src_item_lens, dst_item_lens
-        )
-        entries = list(
-            zip(
-                src_k_ptrs + src_v_ptrs,
-                dst_k_ptrs + dst_v_ptrs,
-                src_item_lens,
-                dst_k_lens + dst_v_lens,
+        if has_layer_ids:
+            entries = [
+                (src_ptrs[i], dst_ptrs[j], src_item_lens[i], dst_item_lens[j])
+                for i, j in build_transfer_entry_pairs(
+                    src_layer_ids, dst_layer_ids, len(src_ptrs), len(dst_ptrs)
+                )
+            ]
+        else:
+            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, _ = (
+                self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
             )
-        )
+            _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
+                src_item_lens, dst_item_lens
+            )
+            entries = list(
+                zip(
+                    src_k_ptrs + src_v_ptrs,
+                    dst_k_ptrs + dst_v_ptrs,
+                    src_item_lens,
+                    dst_k_lens + dst_v_lens,
+                )
+            )
         # A single page-envelope region (unified memory) has no per-layer K/V
         # split to slice heads from.
-        if len(entries) != len(src_ptrs) or 2 * num_layers != len(src_ptrs):
+        if len(entries) != len(src_ptrs) or len(src_ptrs) % 2:
             raise RuntimeError(
                 "Head-sliced PD transfer needs matching per-layer K/V buffers: "
                 f"prefill has {len(src_ptrs)} entries, decode has {len(dst_ptrs)}"
@@ -1647,6 +1657,15 @@ class CommonKVManager(BaseKVManager):
                     f"do not split into {src_heads} and {dst_heads} heads of "
                     f"{total_kv_heads} total with page_size={page_size}"
                 )
+            if has_layer_ids and num_heads == src_heads == dst_heads:
+                blocks.append(
+                    (
+                        np.uint64(src_ptr) + src_pages.ravel() * np.uint64(src_item_len),
+                        np.uint64(dst_ptr) + dst_pages.ravel() * np.uint64(dst_item_len),
+                        src_item_len,
+                    )
+                )
+                continue
             # Each page item is [page_size, heads, head_dim]: one block per token.
             src_addrs = (
                 np.uint64(src_ptr)

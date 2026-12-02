@@ -1,5 +1,4 @@
-"""Unit tests for full-attention KV transfer with prefill pp_size > 1 on
-hybrid-linear models (HybridLinearKVPool)."""
+"""Unit tests for pipeline-parallel KV transfer on hybrid attention models."""
 
 import unittest
 from types import SimpleNamespace
@@ -14,8 +13,12 @@ from sglang.srt.disaggregation.prefill import _transfer_start_layer
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    encode_step5_pd_layout,
+    setup_state_kv_args,
+    validate_step5_pd_peer,
 )
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
 from sglang.srt.runtime_context import get_memory, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -398,6 +401,79 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1), 2 * len(full)),
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
+        )
+
+
+class TestStep5PipelineTransfer(CustomTestCase):
+    @staticmethod
+    def _register_pool(full_layers, swa_layers):
+        def buffers(count, stride):
+            return list(range(1, count + 1)), [stride * 32] * count, [stride] * count
+
+        pool = Step5TokenToKVPool.__new__(Step5TokenToKVPool)
+        pool.dsa_layer_ids = tuple(full_layers)
+        pool.layers_mapping = {
+            layer: (index, True) for index, layer in enumerate(swa_layers)
+        }
+        pool.full_kv_fp8 = False
+        pool.full_kv_pool = pool.swa_kv_pool = None
+        pool.get_state_buf_infos = lambda: buffers(2 * len(swa_layers), 64)
+        pool.get_compressed_index_key_buf_infos = lambda: buffers(len(full_layers), 8)
+        pool.get_committed_tail_buf_infos = lambda: buffers(3 * len(full_layers), 16)
+        args = SimpleNamespace(page_size=64, kv_cache_dtype_str="bfloat16")
+        setup_state_kv_args(args, pool)
+        args.kv_layer_ids = build_kv_layer_ids(
+            token_to_kv_pool=pool,
+            draft_token_to_kv_pool=None,
+            num_draft_entries=0,
+            num_hidden_layers=6,
+        )
+        return args
+
+    def test_stage1_maps_full_kv_and_state_to_tp8_decode(self):
+        """The second stage's compact buffers must skip earlier decode layers."""
+        prefill = self._register_pool([4], [5])
+        decode = self._register_pool([0, 4], [1, 3, 5])
+        self.assertEqual(
+            build_transfer_entry_pairs(prefill.kv_layer_ids, decode.kv_layer_ids, 2, 4),
+            [(0, 1), (1, 3)],
+        )
+        validate_step5_pd_peer(
+            prefill,
+            encode_step5_pd_layout(decode),
+            decode.state_data_ptrs,
+            decode.state_item_lens,
+            src_tp=4,
+            dst_tp=8,
+            pp_size=2,
+            src_dcp=1,
+            dst_dcp=1,
+            src_indices=[[0], [2], [1]],
+            dst_indices=[[4], [7], [31]],
+            require_state=True,
+            dst_layer_ids=decode.state_layer_ids,
+        )
+        self.assertEqual(decode.state_layer_ids[-1], [0, 0, 0, 4, 4, 4])
+        prefill.swa_kv_cache_layout = "nhd"
+        prefill.total_kv_head_num = 4
+        prefill.engine_rank = 0
+        manager = SimpleNamespace(pp_size=2, attn_tp_size=4, kv_args=prefill)
+        blocks = CommonKVManager._get_mha_head_slice_blocks(
+            manager,
+            prefill.state_data_ptrs[0],
+            prefill.state_item_lens[0],
+            decode.state_data_ptrs[0],
+            decode.state_item_lens[0],
+            np.array([0], dtype=np.int32),
+            np.array([4], dtype=np.int32),
+            dst_attn_tp_size=8,
+            dst_tp_rank=1,
+            src_layer_ids=prefill.state_layer_ids[0],
+            dst_layer_ids=decode.state_layer_ids[0],
+        )
+        self.assertEqual(
+            [(src.tolist(), dst.tolist(), size) for src, dst, size in blocks],
+            [([1], [259], 64), ([2], [262], 64)],
         )
 
 

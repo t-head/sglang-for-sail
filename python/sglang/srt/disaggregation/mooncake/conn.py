@@ -1013,6 +1013,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_item_lens,
             prefill_data_indices,
             dst_data_indices,
+            src_layer_ids=src_layer_ids,
+            dst_layer_ids=dst_layer_ids,
         )
         # Host and device buffers may use different destination page spaces.
         # Build both transfer plans once, then select per destination buffer.
@@ -1674,6 +1676,27 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         src_data_ptrs = self.kv_args.kv_data_ptrs
         src_layer_ids = self.kv_args.kv_layer_ids
+        page_bytes_to_send = num_heads_to_send * bytes_per_head_slice_to_send * page_size
+        if (
+            StateType.STEP5_DSA_TAIL in getattr(self.kv_args, "state_types", ())
+            and src_layer_ids
+            and dst_layer_ids
+            and src_head_start_offset == dst_head_start_offset == 0
+            and src_kv_item_len == dst_kv_item_len == page_bytes_to_send
+            and all(length == src_kv_item_len for length in self.kv_args.kv_item_lens)
+        ):
+            # This scatter replicates the entire local KV head onto each peer.
+            return self._send_kvcache_generic(
+                mooncake_session_id,
+                src_data_ptrs,
+                dst_kv_ptrs,
+                self.kv_args.kv_item_lens,
+                prefill_kv_indices,
+                dst_kv_indices,
+                executor,
+                src_layer_ids=src_layer_ids,
+                dst_layer_ids=dst_layer_ids,
+            )
         if src_layer_ids or dst_layer_ids:
             # Draft buffers break the flat [K block, V block] layout, so pair by
             # layer ID instead of the half-split used by get_mha_kv_ptrs_with_pp.
@@ -2037,6 +2060,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     StateType.QSA_PENDING,
                     StateType.QSA_COMPRESSED,
                 )
+                is_replicated_state = is_qwen4_qsa_state or st in (
+                    StateType.STEP5_COMPRESSED_INDEX_KEY,
+                    StateType.STEP5_DSA_TAIL,
+                )
                 has_heterogeneous_attn_tp = (
                     target_rank_registration_info is not None
                     and self.attn_tp_size
@@ -2046,7 +2073,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     has_heterogeneous_attn_tp
                     and not self.is_mla_backend
                     and not self.is_hybrid_mla_backend
-                    and not is_qwen4_qsa_state
+                    and not is_replicated_state
                 )
                 if slice_kv_heads and st != StateType.SWA:
                     raise RuntimeError(
@@ -2078,7 +2105,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             "prefill and decode entries: "
                             f"{layout_mismatches}"
                         )
-                if has_heterogeneous_attn_tp and is_qwen4_qsa_state:
+                if has_heterogeneous_attn_tp and is_replicated_state:
                     local_tp_rank_in_group = (
                         self.kv_args.engine_rank % self.attn_tp_size
                     )
@@ -2130,6 +2157,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_attn_tp_size
                             ),
                             executor=executor,
+                            src_layer_ids=src_state_layer_ids,
+                            dst_layer_ids=dst_state_layer_ids,
                         )
                         or rc
                     )
@@ -2151,14 +2180,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         # MHA branch would compute zero layers and ship nothing
                         # (same reason as in `send_kvcache`).
                         force_flat=(
-                            st
-                            in (
-                                StateType.QSA_PENDING,
-                                StateType.QSA_COMPRESSED,
-                                StateType.STEP5_COMPRESSED_INDEX_KEY,
-                                StateType.STEP5_DSA_TAIL,
-                            )
-                            or get_memory().enable_unified_memory
+                            is_replicated_state or get_memory().enable_unified_memory
                         ),
                         src_layer_ids=src_state_layer_ids,
                         dst_layer_ids=dst_state_layer_ids,
@@ -2406,6 +2428,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_tp_rank: int,
         dst_attn_tp_size: int,
         executor: concurrent.futures.ThreadPoolExecutor,
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
     ) -> int:
         blocks = self._get_mha_head_slice_blocks(
             src_ptrs=src_state_data_ptrs,
@@ -2416,6 +2440,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_page_indices=np.asarray(dst_swa_page_indices),
             dst_attn_tp_size=dst_attn_tp_size,
             dst_tp_rank=dst_tp_rank,
+            src_layer_ids=src_layer_ids,
+            dst_layer_ids=dst_layer_ids,
         )
         logger.warning_once(
             "Using SWA state head-slice transfer for different attention TP sizes: "
@@ -2566,20 +2592,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         if StateType.STEP5_DSA_TAIL in getattr(
                             self.kv_args, "state_types", ()
                         ) or getattr(peer, "step5_layout", b""):
-                            validate_step5_pd_peer(
-                                self.kv_args,
-                                getattr(peer, "step5_layout", b""),
-                                peer.dst_state_data_ptrs,
-                                peer.dst_state_item_lens,
-                                src_tp=self.attn_tp_size,
-                                dst_tp=peer.dst_attn_tp_size,
-                                pp_size=self.pp_size,
-                                src_dcp=self.dcp_size,
-                                dst_dcp=peer.dst_dcp_size,
-                                src_indices=kv_chunk.state_indices,
-                                dst_indices=req.dst_state_indices,
-                                require_state=kv_chunk.is_last_chunk,
-                            )
+                            try:
+                                if (
+                                    self.pp_size > 1
+                                    or self.attn_tp_size != peer.dst_attn_tp_size
+                                ) and not (
+                                    self.kv_args.kv_layer_ids and peer.dst_kv_layer_ids
+                                ):
+                                    raise RuntimeError(
+                                        "Step5 heterogeneous PD requires FULL KV layer IDs"
+                                    )
+                                validate_step5_pd_peer(
+                                    self.kv_args,
+                                    getattr(peer, "step5_layout", b""),
+                                    peer.dst_state_data_ptrs,
+                                    peer.dst_state_item_lens,
+                                    src_tp=self.attn_tp_size,
+                                    dst_tp=peer.dst_attn_tp_size,
+                                    pp_size=self.pp_size,
+                                    src_dcp=self.dcp_size,
+                                    dst_dcp=peer.dst_dcp_size,
+                                    src_indices=kv_chunk.state_indices,
+                                    dst_indices=req.dst_state_indices,
+                                    require_state=kv_chunk.is_last_chunk,
+                                    dst_layer_ids=peer.dst_state_layer_ids,
+                                )
+                            except (ValueError, RuntimeError) as exc:
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=str(exc),
+                                )
+                                break
                         is_dcp_transfer = (
                             target_rank_registration_info.requires_dcp_relayout
                         )
