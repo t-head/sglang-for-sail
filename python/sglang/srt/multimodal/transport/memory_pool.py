@@ -262,12 +262,29 @@ class StreamOrderedMmFeaturePool:
         self._control_word_dtype = (
             torch.int64 if self.control_word_bytes == 8 else torch.int32
         )
-        self.max_inflight_slices = max_inflight_slices
         self.transport_name = transport_name
-        control_bytes = (
-            max_inflight_slices * self.control_words_per_slot * self.control_word_bytes
-        )
-        self.data_start = align_up(control_bytes, DATA_ALIGNMENT)
+        slot_bytes = self.control_words_per_slot * self.control_word_bytes
+        self.data_start = align_up(max_inflight_slices * slot_bytes, DATA_ALIGNMENT)
+        if (
+            memory_size <= self.data_start
+            and self.control_word_bytes > CONTROL_WORD_BYTES
+        ):
+            # Wide words double the metadata; trade inflight slots for data space
+            # so a budget that fit the 32-bit layout still starts.
+            fitted = (memory_size // 2) // slot_bytes
+            if fitted > 0:
+                logger.warning(
+                    "%s pool caps inflight slices at %d (requested %d) to fit a "
+                    "%d-byte budget with %d-byte control words",
+                    transport_name,
+                    fitted,
+                    max_inflight_slices,
+                    memory_size,
+                    self.control_word_bytes,
+                )
+                max_inflight_slices = fitted
+                self.data_start = align_up(fitted * slot_bytes, DATA_ALIGNMENT)
+        self.max_inflight_slices = max_inflight_slices
         if memory_size <= self.data_start:
             raise ValueError(
                 f"{transport_name} pool is too small after control metadata: "
