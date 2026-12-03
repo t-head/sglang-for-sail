@@ -1,14 +1,8 @@
-"""PPU acceptance for the DeepGEMM mHC prenorm projection.
-
-The independent coefficient path (the boundaries MegaMHC cannot fuse) must run
-its mix GEMM through ``tf32_hc_prenorm_gemm`` with a single K split, and must
-reproduce the Triton ``hc_mix_stats`` + ``hc_split_sinkhorn`` coefficients.
-
-Run on PPU SM89+ with a DeepGEMM build that exports ``tf32_hc_prenorm_gemm``.
-"""
+"""Verify SAIL mHC coefficients, the upstream TF32 guard and SM89 decode paths."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.test_utils import CustomTestCase
 
@@ -28,17 +22,10 @@ class TestMhcPrenormPPU(CustomTestCase):
             raise unittest.SkipTest("torch is not installed")
         if not torch.cuda.is_available():
             raise unittest.SkipTest("PPU is required")
-        from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
         from sglang.srt.utils.device import get_device_sm, is_sail
 
         if not is_sail() or get_device_sm() // 10 != 8:
             raise unittest.SkipTest("SAIL SM89+ is required")
-        if not ENABLE_JIT_DEEPGEMM:
-            raise unittest.SkipTest("JIT DeepGEMM is required")
-        import deep_gemm
-
-        if not callable(getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)):
-            raise unittest.SkipTest("deep_gemm.tf32_hc_prenorm_gemm is required")
         cls.torch = torch
 
     def make_inputs(self, rows):
@@ -74,31 +61,7 @@ class TestMhcPrenormPPU(CustomTestCase):
                 ).item()
                 self.assertLess(diff, 5e-5)
 
-    def test_deepgemm_matches_triton_coefficients(self):
-        from sglang.kernels.ops.layernorm.mhc import (
-            hc_mix_stats_sinkhorn_deepgemm,
-            split_tf32_hc_weight,
-        )
-
-        torch = self.torch
-        with torch.no_grad():
-            for rows in (1024, 4096, 16384):
-                with self.subTest(rows=rows):
-                    x, fn, scale, base = self.make_inputs(rows)
-                    actual = hc_mix_stats_sinkhorn_deepgemm(
-                        x,
-                        split_tf32_hc_weight(fn),
-                        scale,
-                        base,
-                        ITERS,
-                        RMS_EPS,
-                        EPS,
-                    )
-                    self.assert_triplet_close(
-                        actual, self.reference(x, fn, scale, base)
-                    )
-
-    def test_build_tf32_parts(self):
+    def test_upstream_guard_avoids_tf32_parts(self):
         from sglang.srt.hardware_backend.sail.attention import (
             ppu_mhc_prenorm_hooks as hooks,
         )
@@ -107,10 +70,10 @@ class TestMhcPrenormPPU(CustomTestCase):
         fn = torch.randn((24, HC * HIDDEN), device="cuda")
         layer = SimpleNamespace(hc_attn_fn=fn, hc_ffn_fn=fn)
         hooks._build_tf32_parts(layer)
-        high, low = layer._hc_attn_tf32_parts
-        self.assertTrue(torch.equal(high + low, fn))
+        self.assertFalse(hasattr(layer, "_hc_attn_tf32_parts"))
+        self.assertFalse(hasattr(layer, "_hc_ffn_tf32_parts"))
 
-    def test_dispatch_uses_deepgemm_on_ppu(self):
+    def test_dispatch_respects_upstream_tf32_guard_on_ppu(self):
         from sglang.kernels.ops.layernorm import mhc as kernels
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.attention import (  # noqa: F401
@@ -134,18 +97,52 @@ class TestMhcPrenormPPU(CustomTestCase):
             None,
         )
 
-        calls = []
-        original = kernels.hc_mix_stats_sinkhorn_deepgemm
+        with (
+            patch.object(kernels, "hc_mix_stats_sinkhorn_deepgemm") as unsupported,
+            envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True),
+            torch.no_grad(),
+        ):
+            actual = model_mhc._mix_stats_impl(hc, x.view(1024, HC, HIDDEN))
+        unsupported.assert_not_called()
+        self.assert_triplet_close(actual, self.reference(x, fn, scale, base))
 
-        def spy(*args, **kwargs):
-            calls.append(1)
-            return original(*args, **kwargs)
+    def test_sm89_stats_projection_follows_forward_mode(self):
+        from sglang.kernels.ops.layernorm import mhc as kernels
+        from sglang.srt.hardware_backend.sail.attention import (  # noqa: F401
+            ppu_mhc_prenorm_hooks,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models import deepseek_v4_mhc as model_mhc
+        from sglang.srt.plugins.hook_registry import HookRegistry
 
-        kernels.hc_mix_stats_sinkhorn_deepgemm = spy
-        self.addCleanup(setattr, kernels, "hc_mix_stats_sinkhorn_deepgemm", original)
-        with envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True), torch.no_grad():
-            model_mhc._mix_stats_impl(hc, x.view(1024, HC, HIDDEN))
-        self.assertEqual(len(calls), 1, "PPU must dispatch to the DeepGEMM path")
+        if not model_mhc.supports_sail_decode_stats():
+            self.skipTest("SAIL SM89 is required")
+        HookRegistry.apply_hooks()
+        for mode, rows, kernel in (
+            (ForwardMode.DECODE, 8, "hc_mix_stats_sinkhorn"),
+            (ForwardMode.TARGET_VERIFY, 32, "hc_mix_stats_sinkhorn_bf16x3"),
+            (ForwardMode.TARGET_VERIFY, 256, "hc_mix_stats_sinkhorn_bf16x3"),
+            (ForwardMode.EXTEND, 4096, "hc_mix_stats"),
+        ):
+            with self.subTest(mode=mode, rows=rows), self.torch.no_grad():
+                x, fn, scale, base = self.make_inputs(rows)
+                hc = model_mhc.HcSubLayer(
+                    model_mhc.HcConfig(HC, ITERS, EPS, RMS_EPS, HIDDEN, True, False),
+                    fn,
+                    scale,
+                    base,
+                    SimpleNamespace(),
+                    kernels.split_tf32_hc_weight(fn),
+                    kernels.split_bf16_hc_weight(fn),
+                )
+                with patch.object(
+                    kernels, kernel, wraps=getattr(kernels, kernel)
+                ) as op:
+                    actual = model_mhc.mix_stats(
+                        hc, x.view(rows, HC, HIDDEN), forward_mode=mode
+                    )
+                op.assert_called_once()
+                self.assert_triplet_close(actual, self.reference(x, fn, scale, base))
 
 
 if __name__ == "__main__":
