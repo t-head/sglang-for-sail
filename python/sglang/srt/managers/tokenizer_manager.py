@@ -29,7 +29,7 @@ import threading
 import time
 from array import array
 from collections import deque
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from datetime import datetime
 from enum import Enum
 from functools import lru_cache
@@ -55,7 +55,6 @@ import uvloop
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
-
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -948,14 +947,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
                     await self._send_one_request(tokenized_obj)
-                    async for response in self._wait_one_response(obj, request):
-                        yield response
+                    async with aclosing(self._wait_one_response(obj, request)) as responses:
+                        async for response in responses:
+                            yield response
                 else:
-                    async for response in self._handle_batch_request(
-                        obj, request, request_states
-                    ):
-                        yield response
-        except BaseException:
+                    async with aclosing(
+                        self._handle_batch_request(obj, request, request_states)
+                    ) as responses:
+                        async for response in responses:
+                            yield response
+        except BaseException as error:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
             # (_handle_batch_output), so a failure *before* a request reaches the
@@ -963,7 +964,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # request -- would otherwise leak those entries forever. Drop
             # undelivered states, but abort dispatched requests for scheduler-side
             # cleanup.
-            self._release_req_states_on_failure(request_states)
+            preserve_dispatched = getattr(obj, "background", False) is True and isinstance(
+                error, (GeneratorExit, asyncio.CancelledError)
+            )
+            self._release_req_states_on_failure(
+                request_states, preserve_dispatched=preserve_dispatched
+            )
             raise
 
     def _detect_input_format(
@@ -1951,6 +1957,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
+        next_disconnect_check = 0.0
         while True:
             try:
                 if request is None:
@@ -2050,6 +2057,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 yield out
                 break
 
+            if request is not None and not obj.background:
+                now = time.monotonic()
+                # Tool/reasoning parsers can buffer many model outputs without
+                # yielding an SSE chunk. A failed socket write cannot detect
+                # disconnection during that interval, so poll active streams
+                # too, without adding an ASGI receive on every generated token.
+                if now >= next_disconnect_check:
+                    next_disconnect_check = now + 1.0
+                    if await request.is_disconnected():
+                        self.abort_request(obj.rid)
+                        raise ValueError(
+                            f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
+                        )
+
             if is_stream:
                 # Record response sent time right before we send response.
                 if not state.time_stats.response_sent_to_client_time:
@@ -2058,18 +2079,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state.time_stats.get_response_sent_to_client_realtime()
                     )
                 yield out
-            else:
-                if (
-                    request is not None
-                    and not obj.background
-                    and await request.is_disconnected()
-                ):
-                    # Abort the request for disconnected requests (non-streaming, running)
-                    self.abort_request(obj.rid)
-                    # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
-                        f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
-                    )
 
     async def _handle_batch_request(
         self,
@@ -2191,8 +2200,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             outputs = await self._collect_batch_responses(generators)
             yield outputs
         else:
-            async for response in self._stream_batch_responses(generators, rids):
-                yield response
+            async with aclosing(self._stream_batch_responses(generators, rids)) as responses:
+                async for response in responses:
+                    yield response
 
     async def _collect_batch_responses(self, generators):
         tasks = [asyncio.create_task(gen.__anext__()) for gen in generators]
@@ -3847,7 +3857,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         self.rid_to_state.update(new_states)
 
-    def _release_req_states_on_failure(self, request_states: Dict[str, ReqState]):
+    def _release_req_states_on_failure(
+        self, request_states: Dict[str, ReqState], *, preserve_dispatched: bool = False
+    ):
         """Release rid_to_state entries created for a failed handler.
 
         Undelivered states are removed locally. Dispatched requests are aborted
@@ -3860,6 +3872,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if current_state is not state:
                     continue
                 if state.dispatched:
+                    if preserve_dispatched:
+                        continue
                     try:
                         self.abort_request(rid)
                     except Exception:
