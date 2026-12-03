@@ -25,6 +25,7 @@ cleanup_state="${RUNNER_TEMP:-/tmp}/ppu-cleanup-state.json"
 cleanup_verified_marker="${RUNNER_TEMP:-/tmp}/ppu-cleanup-verified.json"
 archive_committed_marker="${RUNNER_TEMP:-/tmp}/ppu-archive-committed.json"
 context_file="${RUNNER_TEMP:-/tmp}/ppu-cluster-context.json"
+fallback_meta_file="${RUNNER_TEMP:-/tmp}/ppu-fallback-meta.json"
 verified_pods_dir=""
 POD_STATUS_COLLECTION_OK=true
 
@@ -84,21 +85,58 @@ write_cleanup_state() {
     mkdir -p -- "$(dirname -- "$cleanup_state")" || return 1
     jq -n \
         --arg job_name "${JOB_NAME:-}" \
+        --arg fallback_key "${FALLBACK_KEY:-}" \
         --arg namespace "${INPUT_NAMESPACE:-ppu-sched}" \
         --argjson nnodes "${INPUT_NNODES:-0}" \
         --arg source_stage_dir "${SOURCE_STAGE_DIR:-}" \
         --arg stage_root "${stage_root:-}" \
         --arg log_dir "${log_dir:-}" \
+        --arg raw_dir "${raw:-}" \
+        --arg results_root "${PPU_CI_PRIVATE_RESULTS_ROOT:-${PPU_CI_LOG_ROOT:-}}" \
+        --arg mode "${mode:-}" \
         --arg run_id "${GITHUB_RUN_ID:-0}" \
         --arg run_attempt "${GITHUB_RUN_ATTEMPT:-1}" \
         --argjson prepare_completed "${PREPARE_COMPLETED:-false}" \
-        '{job_name:$job_name, namespace:$namespace, nnodes:$nnodes, source_stage_dir:$source_stage_dir, stage_root:$stage_root, log_dir:$log_dir, run_id:$run_id, run_attempt:$run_attempt, prepare_completed:$prepare_completed}' \
+        '{job_name:$job_name, fallback_key:$fallback_key, namespace:$namespace, nnodes:$nnodes, source_stage_dir:$source_stage_dir, stage_root:$stage_root, log_dir:$log_dir, raw_dir:$raw_dir, results_root:$results_root, mode:$mode, run_id:$run_id, run_attempt:$run_attempt, prepare_completed:$prepare_completed}' \
         > "${cleanup_state}.tmp"
     mv -- "${cleanup_state}.tmp" "$cleanup_state"
     [[ -s "$cleanup_state" ]]
 }
 
+write_fallback_meta() {
+    mkdir -p -- "$(dirname -- "$fallback_meta_file")" || return 1
+    local tmp="${fallback_meta_file}.tmp.$$"
+    if jq -n \
+        --arg fallback_key "${FALLBACK_KEY:-}" \
+        --arg job_name "${JOB_NAME:-}" \
+        --arg log_dir "${log_dir:-}" \
+        --arg raw_dir "${raw:-}" \
+        --arg results_root "${PPU_CI_PRIVATE_RESULTS_ROOT:-${PPU_CI_LOG_ROOT:-}}" \
+        --arg run_id "${GITHUB_RUN_ID:-0}" \
+        --arg run_attempt "${GITHUB_RUN_ATTEMPT:-1}" \
+        '{fallback_key:$fallback_key, job_name:$job_name, log_dir:$log_dir, raw_dir:$raw_dir, results_root:$results_root, run_id:$run_id, run_attempt:$run_attempt}' \
+        > "$tmp" && chmod 0600 "$tmp" && mv -- "$tmp" "$fallback_meta_file"; then
+        return 0
+    fi
+    rm -f -- "$tmp" 2>/dev/null || true
+    return 1
+}
+
 purge_archived_local_logs() {
+    local fb_base="${PPU_CI_PRIVATE_RESULTS_ROOT:-${PPU_CI_LOG_ROOT:-}}"
+    if [[ -n "$fb_base" && "$fb_base" == /* && ! -L "$fb_base" ]]; then
+        local fb_root="$fb_base/sglang/logs/sglang-for-sail/${eff_run_id:-${GITHUB_RUN_ID:-0}}-${eff_run_attempt:-${GITHUB_RUN_ATTEMPT:-1}}/_fallback"
+        local _fb_key
+        for _fb_key in "${JOB_NAME:-}" "${FALLBACK_KEY:-}"; do
+            [[ -n "$_fb_key" && "$_fb_key" != "_setup" && "$_fb_key" =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]] || continue
+            if [[ -d "$fb_root/$_fb_key" && ! -L "$fb_root/$_fb_key" ]]; then
+                rm -rf -- "$fb_root/$_fb_key" 2>/dev/null || true
+            fi
+        done
+        if [[ -d "$fb_root" && ! -L "$fb_root" ]]; then
+            rmdir -- "$fb_root" 2>/dev/null || true
+        fi
+    fi
     if [[ -n "${log_dir:-}" ]]; then
         if [[ -L "$log_dir" ]] || ! rm -rf -- "$log_dir" || [[ -e "$log_dir" || -L "$log_dir" ]]; then
             return 1
@@ -106,6 +144,11 @@ purge_archived_local_logs() {
     fi
     if [[ -n "${context_file:-}" ]]; then
         if ! rm -f -- "$context_file" || [[ -e "$context_file" || -L "$context_file" ]]; then
+            return 1
+        fi
+    fi
+    if [[ -n "${fallback_meta_file:-}" ]]; then
+        if ! rm -f -- "$fallback_meta_file" || [[ -e "$fallback_meta_file" || -L "$fallback_meta_file" ]]; then
             return 1
         fi
     fi
@@ -194,6 +237,8 @@ record_runtime_image() {
 
 append_cluster_logs() {
     [[ -n "${log_dir:-}" && -d "${log_dir:-}" && ! -L "${log_dir:-}" ]] || return 0
+    local appended_marker="$log_dir/.cluster-logs-appended"
+    [[ ! -e "$appended_marker" && ! -L "$appended_marker" ]] || return 0
     local f base
     if [[ -d "$log_dir/_setup" && ! -L "$log_dir/_setup" ]]; then
         for f in "$log_dir/_setup"/*.log; do
@@ -202,18 +247,21 @@ append_cluster_logs() {
             cat -- "$f" >> "$raw/launcher.log" 2>/dev/null || true
         done
     fi
-    [[ -n "${JOB_NAME:-}" ]] || return 0
-    local job_log_dir="$log_dir/$JOB_NAME"
-    [[ -d "$job_log_dir" && ! -L "$job_log_dir" ]] || return 0
-    for f in "$job_log_dir"/*; do
-        [[ -f "$f" && ! -L "$f" ]] || continue
-        base=$(basename -- "$f")
-        case "$base" in
-            pod-status*.json|summary.json) continue ;;
-        esac
-        printf '\n=== [cluster-run:%s] ===\n' "$base" >> "$raw/launcher.log"
-        cat -- "$f" >> "$raw/launcher.log" 2>/dev/null || true
-    done
+    if [[ -n "${JOB_NAME:-}" ]]; then
+        local job_log_dir="$log_dir/$JOB_NAME"
+        if [[ -d "$job_log_dir" && ! -L "$job_log_dir" ]]; then
+            for f in "$job_log_dir"/*; do
+                [[ -f "$f" && ! -L "$f" ]] || continue
+                base=$(basename -- "$f")
+                case "$base" in
+                    pod-status*.json|summary.json) continue ;;
+                esac
+                printf '\n=== [cluster-run:%s] ===\n' "$base" >> "$raw/launcher.log"
+                cat -- "$f" >> "$raw/launcher.log" 2>/dev/null || true
+            done
+        fi
+    fi
+    : > "$appended_marker" 2>/dev/null || true
 }
 
 collect_pod_status() {
@@ -343,6 +391,7 @@ payload = {
     "has_allowed_image_repos": "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS" in os.environ,
     "run_id": os.environ.get("GITHUB_RUN_ID", "0"),
     "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+    "fallback_key": os.environ.get("FALLBACK_KEY", ""),
 }
 target = Path(sys.argv[1])
 target.parent.mkdir(parents=True, exist_ok=True)
@@ -372,16 +421,25 @@ if [[ "$subcmd" == "--prepare" ]]; then
     export INPUT_SOURCE_DIR=/workspace/source INPUT_DMESG_POLICY=never
     export SKIP_WHEEL_INSTALL="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
     export EXPECTED_IMAGE_REPO="" EXPECTED_IMAGE_DIGEST="" RECIPE_TREE_SHA256=""
-    export EXEC_TIMEOUT_MINUTES="" QUEUE_TIMEOUT_MINUTES=""
+    export EXEC_TIMEOUT_MINUTES="" QUEUE_TIMEOUT_MINUTES="" OUTPUT_EXEC_TIMEOUT_MINUTES=""
+    forward_exec_timeout="${PPU_CI_FORWARD_EXECUTION_TIMEOUT:-false}"
+    [[ "$forward_exec_timeout" == true || "$forward_exec_timeout" == false ]] || exit 2
 
     rm -rf -- "${GITHUB_WORKSPACE:-$PWD}/ppu-public"
-    rm -f -- "$cleanup_verified_marker" "$archive_committed_marker" "$cleanup_state" "$context_file"
+    rm -f -- "$cleanup_verified_marker" "$archive_committed_marker" "$cleanup_state" "$context_file" "$fallback_meta_file"
+    FALLBACK_KEY="unscheduled-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \t\r\n')"
+    [[ "$FALLBACK_KEY" =~ ^unscheduled-[0-9a-f]{16}$ ]] || exit 2
+    export FALLBACK_KEY
     export log_dir="" stage_root="" PREPARE_COMPLETED=false JOB_NAME="" SOURCE_STAGE_DIR=""
     write_cleanup_state false || {
         phase runner_preflight
         exit 2
     }
     persist_context || {
+        phase runner_preflight
+        exit 2
+    }
+    write_fallback_meta || {
         phase runner_preflight
         exit 2
     }
@@ -440,6 +498,11 @@ PY
         phase runner_preflight
         exit 2
     }
+    write_fallback_meta || {
+        rm -rf -- "$log_dir" 2>/dev/null || true
+        phase runner_preflight
+        exit 2
+    }
 
     phase runner_preflight
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
@@ -467,10 +530,17 @@ PY
                 QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
                 EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
                 [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
-                if grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
+                if [[ "$forward_exec_timeout" == true ]]; then
+                    if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
+                        phase runner_preflight
+                        echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
+                        exit 2
+                    fi
                     INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
                 else
                     INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=""
                 fi
             fi
             resolved_image_json=$(python3 -B "$SCRIPT_DIR/recipe_image.py" resolve \
@@ -602,6 +672,7 @@ PY
     export PREPARE_COMPLETED=true JOB_NAME="" SOURCE_STAGE_DIR=""
     write_cleanup_state true
     persist_context
+    write_fallback_meta
 
     # Remove .ppu-infra so cluster-run stage-source.sh never tars it into the worker source archive.
     rm -rf -- "$infra_root"
@@ -642,7 +713,7 @@ PY
         printf 'image=%s\n' "$INPUT_IMAGE"
         printf 'namespace=%s\n' "$INPUT_NAMESPACE"
         printf 'timeout_minutes=%s\n' "$INPUT_TIMEOUT_MINUTES"
-        printf 'execution_timeout_minutes=%s\n' "${EXEC_TIMEOUT_MINUTES:-}"
+        printf 'execution_timeout_minutes=%s\n' "${OUTPUT_EXEC_TIMEOUT_MINUTES:-}"
         printf 'host_volumes=%s\n' "${INPUT_HOST_VOLUMES:-}"
         printf 'extra_env=%s\n' "$EXTRA_ENV"
         printf 'source_dir=%s\n' "$INPUT_SOURCE_DIR"
@@ -673,10 +744,12 @@ if [[ ! -f "$context_file" || -L "$context_file" ]]; then
 fi
 
 ctx_exports=$(python3 -B - "$context_file" <<'PY'
-import json, shlex, sys
+import json, re, shlex, sys
 from pathlib import Path
 
 doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw_fk = str(doc.get("fallback_key", "") or "")
+fallback_key = raw_fk if (re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", raw_fk) and raw_fk != "_setup") else ""
 fields = {
     "raw": str(doc["raw"]),
     "log_dir": str(doc.get("log_dir", "")),
@@ -692,6 +765,7 @@ fields = {
     "QUEUE_TIMEOUT_MINUTES": str(doc.get("queue_timeout_minutes", "")),
     "CTX_RUN_ID": str(doc.get("run_id", "0")),
     "CTX_RUN_ATTEMPT": str(doc.get("run_attempt", "1")),
+    "FALLBACK_KEY": fallback_key,
 }
 for k, v in fields.items():
     print(f"export {k}={shlex.quote(v)}")
@@ -770,6 +844,24 @@ if [[ -n "${JOB_NAME:-}" && -f "$cleanup_state" && ! -L "$cleanup_state" ]]; the
         rm -f -- "${cleanup_state}.tmp.$$" 2>/dev/null || true
         state_sync_ok=false
     fi
+fi
+
+if [[ -z "${FALLBACK_KEY:-}" ]]; then
+    for _fk_src in "$cleanup_state" "$fallback_meta_file"; do
+        [[ -f "$_fk_src" && ! -L "$_fk_src" ]] || continue
+        FALLBACK_KEY=$(python3 -I -B - "$_fk_src" <<'PY' 2>/dev/null || true
+import json, re, sys
+from pathlib import Path
+val = str(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("fallback_key", "") or "")
+if val and val != "_setup" and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", val):
+    print(val)
+PY
+        )
+        [[ -n "${FALLBACK_KEY:-}" ]] && break
+    done
+fi
+if [[ -n "${JOB_NAME:-}" || -n "${FALLBACK_KEY:-}" ]]; then
+    write_fallback_meta 2>/dev/null || true
 fi
 
 exec 3>&1 >> "$raw/launcher.log" 2>&1
