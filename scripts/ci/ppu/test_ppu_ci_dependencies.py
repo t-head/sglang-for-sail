@@ -1100,7 +1100,8 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
         if bash is None:
             self.skipTest("bash is required for the runtime summary test")
         source = SCRIPT.with_name("build_and_test.sh").read_text()
-        command = source.split("# Require a non-empty suite", 1)[1].splitlines()[1]
+        marker = 'python3 - "$artifacts/sanity.log"'
+        command = marker + source.split(marker, 1)[1].split("\nPY\n", 1)[0] + "\nPY\n"
         log = self.wheels / "sanity.log"
         for summary, accepted in (
             ("Test Summary: 5/5 passed", True),
