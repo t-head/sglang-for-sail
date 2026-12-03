@@ -4292,7 +4292,11 @@ class DeepseekV4Model(nn.Module):
         self.hc_stats_stream = (
             device_module.Stream()
             if _is_cuda
-            and (get_platform().is_blackwell or get_platform().is_sm90)
+            and (
+                get_platform().is_blackwell
+                or get_platform().is_sm90
+                or mhc.supports_sail_decode_stats()
+            )
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and config.hc_pre_from_prev_sublayer
             else None

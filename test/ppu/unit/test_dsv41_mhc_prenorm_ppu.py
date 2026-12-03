@@ -9,6 +9,7 @@ Run on PPU SM89+ with a DeepGEMM build that exports ``tf32_hc_prenorm_gemm``.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.test_utils import CustomTestCase
 
@@ -146,6 +147,44 @@ class TestMhcPrenormPPU(CustomTestCase):
         with envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True), torch.no_grad():
             model_mhc._mix_stats_impl(hc, x.view(1024, HC, HIDDEN))
         self.assertEqual(len(calls), 1, "PPU must dispatch to the DeepGEMM path")
+
+    def test_sm89_stats_projection_follows_forward_mode(self):
+        from sglang.kernels.ops.layernorm import mhc as kernels
+        from sglang.srt.hardware_backend.sail.attention import (  # noqa: F401
+            ppu_mhc_prenorm_hooks,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models import deepseek_v4_mhc as model_mhc
+        from sglang.srt.plugins.hook_registry import HookRegistry
+
+        if not model_mhc.supports_sail_decode_stats():
+            self.skipTest("SAIL SM89 is required")
+        HookRegistry.apply_hooks()
+        for mode, rows, kernel in (
+            (ForwardMode.DECODE, 8, "hc_mix_stats_sinkhorn"),
+            (ForwardMode.TARGET_VERIFY, 32, "hc_mix_stats_sinkhorn_bf16x3"),
+            (ForwardMode.TARGET_VERIFY, 256, "hc_mix_stats_sinkhorn_bf16x3"),
+            (ForwardMode.EXTEND, 4096, "hc_mix_stats_sinkhorn_deepgemm"),
+        ):
+            with self.subTest(mode=mode, rows=rows), self.torch.no_grad():
+                x, fn, scale, base = self.make_inputs(rows)
+                hc = model_mhc.HcSubLayer(
+                    model_mhc.HcConfig(HC, ITERS, EPS, RMS_EPS, HIDDEN, True, False),
+                    fn,
+                    scale,
+                    base,
+                    SimpleNamespace(),
+                    kernels.split_tf32_hc_weight(fn),
+                    kernels.split_bf16_hc_weight(fn),
+                )
+                with patch.object(
+                    kernels, kernel, wraps=getattr(kernels, kernel)
+                ) as op:
+                    actual = model_mhc.mix_stats(
+                        hc, x.view(rows, HC, HIDDEN), forward_mode=mode
+                    )
+                op.assert_called_once()
+                self.assert_triplet_close(actual, self.reference(x, fn, scale, base))
 
 
 if __name__ == "__main__":
