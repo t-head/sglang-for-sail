@@ -1327,6 +1327,7 @@ class Envs:
     # bf16 rows differ by one ulp), which the DSA indexer's top-k can amplify
     # into different tokens. Off by default; turn on to accept that trade.
     SGLANG_OPT_FUSED_Q_A_RMSNORM_QUANT = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_VERIFY_Q_NORM = EnvBool(False)
     # Unified KV wired the fused qk-norm-rope kernel to decode only, so MTP
     # target-verify kept running the norm+RoPE as separate kernels. Set to 0 to
     # go back to the unfused chain on the verify path.

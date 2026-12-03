@@ -1900,8 +1900,8 @@ class MQALayer(MqaAttentionBase):
         return cached or None
 
     def _normalize_q_lora(
-        self, q: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+        self, q: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor | Mxfp8SwizzledInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
@@ -1926,10 +1926,30 @@ class MQALayer(MqaAttentionBase):
                 or get_exec().deterministic.enable_deterministic_inference
             ):
                 from sglang.kernels.ops.layernorm.rmsnorm_per_token_quant import (
+                    fused_q_lora_verify_fp8,
                     fused_rmsnorm_per_token_quant_fp8,
                     fused_rmsnorm_per_token_quant_int8,
                 )
 
+                if (
+                    envs.SGLANG_OPT_PPU_DSV41_VERIFY_Q_NORM.get()
+                    and self.is_dsv41
+                    and quant_kind == "fp8"
+                    and forward_batch is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                    and q.shape == (32, 1280)
+                    and q.stride() == (1792, 1)
+                    and self.q_norm.weight.is_contiguous()
+                    and q.storage_offset() % 8 == 0
+                    and self.q_norm.weight.storage_offset() % 8 == 0
+                ):
+                    y, quant, scale = fused_q_lora_verify_fp8(
+                        q,
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        write_y=self.indexer is not None or self.compressor is not None,
+                    )
+                    return y, (quant, scale, torch.bfloat16)
                 produce = (
                     fused_rmsnorm_per_token_quant_int8
                     if quant_kind == "int8"
@@ -1975,12 +1995,13 @@ class MQALayer(MqaAttentionBase):
         self,
         x: torch.Tensor,
         qkv_a: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+        forward_batch: Optional[ForwardBatch] = None,
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor | Mxfp8SwizzledInput]:
         if qkv_a is not None:
             q = qkv_a[..., : self.q_lora_rank]
         else:
             q, _ = self.wq_a(x)
-        return self._normalize_q_lora(q)
+        return self._normalize_q_lora(q, forward_batch)
 
     def _compute_q_b(
         self,
@@ -2115,7 +2136,9 @@ class MQALayer(MqaAttentionBase):
             qkv_a, _ = self.wqkv_a(x_linear)
             qkv_a_ready = current_stream.record_event()
 
-        q_lora, q_for_wqb = self._compute_q_a(x_linear, qkv_a=qkv_a)
+        q_lora, q_for_wqb = self._compute_q_a(
+            x_linear, qkv_a=qkv_a, forward_batch=forward_batch
+        )
         q_lora_ready = current_stream.record_event()
 
         if self.indexer is not None:
@@ -2187,7 +2210,9 @@ class MQALayer(MqaAttentionBase):
                 )
 
         stream_kv.wait_stream(current_stream)
-        q_lora, q_for_wqb = self._compute_q_a(x_linear, qkv_a=qkv_a)
+        q_lora, q_for_wqb = self._compute_q_a(
+            x_linear, qkv_a=qkv_a, forward_batch=forward_batch
+        )
         # NOTE: wait for the q_lora ready
         if self.indexer is not None:
             stream_sources.wait_stream(current_stream)
@@ -2526,7 +2551,7 @@ class MQALayer(MqaAttentionBase):
                 q, _ = self.wq_b(q_for_wqb)
                 q_lora_quant = q_for_wqb
             else:
-                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora, forward_batch)
                 q, _ = self.wq_b(q_for_wqb)
 
             kv = (
@@ -2684,7 +2709,7 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            q_lora, q_for_wqb = self._normalize_q_lora(q_lora, forward_batch)
             if _is_hip:
                 q, q_lora, fuse_q_rope = _hip.compute_q_b(
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
