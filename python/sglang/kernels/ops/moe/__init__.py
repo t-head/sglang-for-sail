@@ -22,6 +22,15 @@ _HIP = frozenset({CapabilityRequirement.HIP})
 
 register_kernel(
     KernelSpec(
+        op="moe.simulate_physical_routing",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.physical_routing_simulation:simulate_physical_routing",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.sigmoid_gate_mul_add_bf16",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_gate_finalize:sigmoid_gate_mul_add_bf16",

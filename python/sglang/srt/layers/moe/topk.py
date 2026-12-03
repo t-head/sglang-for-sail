@@ -2452,7 +2452,11 @@ def routing_simulation_enabled() -> bool:
     return (
         envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
         or envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+        or envs.SGLANG_SIMULATE_PHYSICAL_EXPERTS.get()
     )
+
+
+_physical_routing_configs_logged = set()
 
 
 def apply_routing_simulation(
@@ -2467,8 +2471,22 @@ def apply_routing_simulation(
     weight_scale: float = 1.0,
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
+    num_physical_experts: Optional[int] = None,
+    physical_post_weight_scale: Optional[float] = None,
 ) -> None:
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+    simulate_physical_experts = envs.SGLANG_SIMULATE_PHYSICAL_EXPERTS.get()
+    if (
+        sum(
+            (
+                simulate_uniform_experts,
+                envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get(),
+                simulate_physical_experts,
+            )
+        )
+        > 1
+    ):
+        raise ValueError("Expert routing simulation modes are mutually exclusive")
     # Benchmark-only: override gating with a balanced expert assignment (so
     # dummy/random benchmark tokens don't skew MoE load) via a single fused
     # Triton kernel — one launch instead of the ~5-7 small elementwise ops it
@@ -2498,6 +2516,44 @@ def apply_routing_simulation(
         # column keeps the id and weight the router gave it.
         override_topk_ids = topk_ids[:, :num_routed_topk]
         override_topk_weights = topk_weights[:, :num_routed_topk]
+    if simulate_physical_experts:
+        if num_physical_experts is None or num_routed_topk != top_k:
+            raise ValueError(
+                "Physical simulation requires explicit physical count and no fused shared slots"
+            )
+        if not _is_sail or get_exec().moe.moe_a2a_backend != "megamoe":
+            raise ValueError(
+                "Physical simulation is restricted to PPU MegaMoE benchmarks"
+            )
+        from sglang.kernels.ops.moe.physical_routing_simulation import (
+            simulate_physical_routing,
+        )
+
+        signature = (
+            num_physical_experts,
+            parallel.moe_ep_size,
+            token_shard_rank,
+            num_token_shards,
+        )
+        if signature not in _physical_routing_configs_logged:
+            logger.warning(
+                "BENCHMARK_PHYSICAL_ROUTING physical=%d ep=%d shard=%d/%d; synthetic routes, not model accuracy",
+                *signature,
+            )
+            _physical_routing_configs_logged.add(signature)
+        simulate_physical_routing(
+            override_topk_ids,
+            override_topk_weights,
+            num_physical_experts,
+            num_ranks=parallel.moe_ep_size,
+            token_shard_rank=token_shard_rank,
+            num_token_shards=num_token_shards,
+            layer_id=layer_id,
+            num_token_non_padded=num_token_non_padded,
+            weight_scale=weight_scale,
+            post_weight_scale=physical_post_weight_scale,
+        )
+        return
     _simulate_balanced_routing(
         override_topk_ids,
         override_topk_weights,
@@ -2933,6 +2989,7 @@ def select_experts(
         and get_global_experts_capturer() is None
         and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
         and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+        and not envs.SGLANG_SIMULATE_PHYSICAL_EXPERTS.get()
     )
     correction_bias = (
         topk_config.correction_bias
@@ -2954,12 +3011,25 @@ def select_experts(
 
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
     simulate_round_robin_experts = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
-    if simulate_uniform_experts and simulate_round_robin_experts:
-        raise ValueError(
-            "SGLANG_SIMULATE_UNIFORM_EXPERTS and "
-            "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS are mutually exclusive"
+    simulate_physical_experts = envs.SGLANG_SIMULATE_PHYSICAL_EXPERTS.get()
+    if (
+        sum(
+            (
+                simulate_uniform_experts,
+                simulate_round_robin_experts,
+                simulate_physical_experts,
+            )
         )
-    routing_overridden = simulate_uniform_experts or simulate_round_robin_experts
+        > 1
+    ):
+        raise ValueError(
+            "Uniform, round-robin and physical expert simulation are mutually exclusive"
+        )
+    routing_overridden = (
+        simulate_uniform_experts
+        or simulate_round_robin_experts
+        or simulate_physical_experts
+    )
 
     if router_logits_partials is not None and not (
         _use_aiter
@@ -3233,7 +3303,19 @@ def select_experts(
             num_routed_topk=num_routed_topk,
             top_k=top_k,
             layer_id=layer_id,
+            num_token_non_padded=(
+                num_token_non_padded if simulate_physical_experts else None
+            ),
+            num_physical_experts=(
+                expert_location_dispatch_info.num_physical_experts
+                if expert_location_dispatch_info is not None
+                else router_logits.shape[1]
+            ),
         )
+        if simulate_physical_experts:
+            # IDs already address physical slots, including redundant copies.
+            # Applying the logical-to-physical map again would corrupt routing.
+            expert_location_dispatch_info = None
         # The override rewrote every row, including the router-masked ones.
         padded_rows_masked = False
 
@@ -3272,6 +3354,7 @@ def can_postprocess_precomputed_topk(topk_config: TopKConfig) -> bool:
         and topk_config.num_shared_topk_slots == 0
         and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
         and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+        and not envs.SGLANG_SIMULATE_PHYSICAL_EXPERTS.get()
     )
 
 

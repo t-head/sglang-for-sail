@@ -598,6 +598,7 @@ class Envs:
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
+    SGLANG_SIMULATE_PHYSICAL_EXPERTS = EnvBool(False)
 
     # ===================================================================
     # DSpark speculative decoding
