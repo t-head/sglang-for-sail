@@ -180,5 +180,63 @@ class TestMaybeQuantGlmNextnMoeToPtpc(CustomTestCase):
         self.assertEqual(dict(out)[SHARED_EXPERT_WEIGHT].dtype, torch.bfloat16)
 
 
+class TestResolveNextnMxfp4BaseBranch(CustomTestCase):
+    """CPU coverage for the base-class mxfp4 decoder-prefix mapping branch."""
+
+    def _resolve(self, cfg, layers):
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+
+        model = DeepseekV3ForCausalLMNextN.__new__(DeepseekV3ForCausalLMNextN)
+        return model._resolve_nextn_quant_config(
+            SimpleNamespace(num_hidden_layers=layers), cfg
+        )
+
+    def _cfg(self, layer):
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+        return Mxfp4Config(
+            is_checkpoint_mxfp4_serialized=True,
+            fp8_channelwise_layers=[f"model.layers.{layer}.self_attn.q_a_proj"],
+            ignored_layers=[
+                f"model.layers.{layer}.eh_proj",
+                f"model.layers.{layer}.mlp.gate",
+            ],
+        )
+
+    def test_non_standalone_layer_maps_decoder_and_special_names(self):
+        cfg = self._resolve(self._cfg(78), 78)
+        self.assertIn("model.decoder.self_attn.q_a_proj", cfg.fp8_channelwise_layers)
+        self.assertIn("model.eh_proj", cfg.ignored_layers)
+        self.assertIn("model.decoder.mlp.gate", cfg.ignored_layers)
+
+    def test_standalone_layer0_and_caller_isolation(self):
+        src = self._cfg(0)
+        out = self._resolve(src, 1)
+        self.assertIn("model.decoder.self_attn.q_a_proj", out.fp8_channelwise_layers)
+        self.assertIn("model.eh_proj", out.ignored_layers)
+        self.assertEqual(
+            src.fp8_channelwise_layers, ["model.layers.0.self_attn.q_a_proj"]
+        )
+        self.assertEqual(
+            src.ignored_layers,
+            ["model.layers.0.eh_proj", "model.layers.0.mlp.gate"],
+        )
+
+    def test_already_mapped_special_names_move_out_of_decoder(self):
+        cfg = self._cfg(61)
+        cfg.ignored_layers = ["model.decoder.eh_proj"]
+        out = self._resolve(cfg, 61)
+        self.assertIn("model.eh_proj", out.ignored_layers)
+
+    def test_non_mxfp4_configs_pass_through_untouched(self):
+        class _Other:
+            def get_name(self):
+                return "gptq"
+
+        marker = _Other()
+        self.assertIs(self._resolve(marker, 78), marker)
+        self.assertIsNone(self._resolve(None, 78))
+
+
 if __name__ == "__main__":
     unittest.main()
