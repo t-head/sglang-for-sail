@@ -332,12 +332,26 @@ __device__ __forceinline__ void choose_threshold_parallel(
   __syncthreads();
 }
 
+// The runtime already has an int32 history count for each query. Keep the
+// int64 token-position contract for callers of the original JIT entry.
+__device__ __forceinline__ int history_region_count(
+    void const* bounds, int request, int regions, int region_block,
+    bool bounds_are_counts) {
+  if (bounds_are_counts) {
+    return min(max(static_cast<const int32_t*>(bounds)[request], 0), regions);
+  }
+  return min(max(int(static_cast<const int64_t*>(bounds)[request]), 0) /
+                 region_block,
+             regions - 1);
+}
+
 // Selector kernel: 3 rounds [11, 11, 10].
 __global__ void dsa_radix_selector_kernel(
-    float const* scores, int64_t const* query_positions,
+    float const* scores, void const* query_bounds,
     int const* block_table, int* region_output, int* start_output, int heads,
     int regions, int topk, int region_block, int page_size,
-    int block_table_stride, int block_table_length, bool packed) {
+    int block_table_stride, int block_table_length, bool packed,
+    bool bounds_are_counts) {
   extern __shared__ char raw_shared[];
   auto& storage = *reinterpret_cast<DsaRadixShared*>(raw_shared);
   int const work = blockIdx.x;
@@ -345,8 +359,8 @@ __global__ void dsa_radix_selector_kernel(
   int const head = work - request * heads;
   int const thread = threadIdx.x;
   int const output_width = topk + 1;
-  int const current = min(
-      max(int(query_positions[request]), 0) / region_block, regions - 1);
+  int const current = history_region_count(
+      query_bounds, request, regions, region_block, bounds_are_counts);
   int const target = min(topk, current);
   float const* score_row = scores + (request * heads + head) * regions;
 
@@ -654,9 +668,9 @@ __global__ void dsa_radix_selector_kernel(
 
 // Chunk kernel: 3 rounds [11, 11, 10] (same as selector).
 __global__ void dsa_radix_chunk_kernel(
-    float const* scores, int64_t const* query_positions,
+    float const* scores, void const* query_bounds,
     int* candidate_output, int heads, int regions, int topk, int region_block,
-    int num_chunks, int candidate_stride) {
+    int num_chunks, int candidate_stride, bool bounds_are_counts) {
   extern __shared__ char raw_shared[];
   auto& storage = *reinterpret_cast<DsaRadixShared*>(raw_shared);
   int const chunk_work = blockIdx.x;
@@ -665,8 +679,8 @@ __global__ void dsa_radix_chunk_kernel(
   int const request = work / heads;
   int const head = work - request * heads;
   int const thread = threadIdx.x;
-  int const current = min(
-      max(int(query_positions[request]), 0) / region_block, regions - 1);
+  int const current = history_region_count(
+      query_bounds, request, regions, region_block, bounds_are_counts);
   int const chunk_begin = chunk * kStreamingChunkRegions;
   int const chunk_end = min(chunk_begin + kStreamingChunkRegions, current);
   int const valid_length = max(chunk_end - chunk_begin, 0);
@@ -802,12 +816,12 @@ __global__ void dsa_radix_chunk_kernel(
 
 // Merge kernel: 4 rounds [11 score, 11 score, 10 score, 10 region].
 __global__ void dsa_radix_merge_kernel(
-    float const* scores, int64_t const* query_positions,
+    float const* scores, void const* query_bounds,
     int const* candidate_input, int candidate_stride,
     int const* block_table, int* region_output, int* start_output, int heads,
     int regions, int topk, int region_block, int page_size,
     int block_table_stride, int block_table_length, int num_chunks,
-    bool packed) {
+    bool packed, bool bounds_are_counts) {
   extern __shared__ char raw_shared[];
   auto& storage = *reinterpret_cast<DsaMergeRadixShared*>(raw_shared);
   int const work = blockIdx.x;
@@ -815,8 +829,8 @@ __global__ void dsa_radix_merge_kernel(
   int const head = work - request * heads;
   int const thread = threadIdx.x;
   int const output_width = topk + 1;
-  int const current = min(
-      max(int(query_positions[request]), 0) / region_block, regions - 1);
+  int const current = history_region_count(
+      query_bounds, request, regions, region_block, bounds_are_counts);
   int const target = min(topk, current);
   int const candidate_count = num_chunks * topk;
   float const* score_row = scores + work * regions;
@@ -956,7 +970,7 @@ __global__ void dsa_radix_merge_kernel(
 /// instantiated by the double include.
 void dsa_radix_select(
     const tvm::ffi::TensorView scores,
-    const tvm::ffi::TensorView query_positions,
+    const tvm::ffi::TensorView query_bounds,
     const tvm::ffi::TensorView block_table,
     const tvm::ffi::TensorView candidate_workspace,
     const tvm::ffi::TensorView region_output,
@@ -977,9 +991,9 @@ void dsa_radix_select(
       .with_device(device)
       .verify(scores);
   TensorMatcher({S_query})
-      .with_dtype<int64_t>()
+      .with_dtype<int32_t, int64_t>()
       .with_device(device)
-      .verify(query_positions);
+      .verify(query_bounds);
   if (block_table.dim() == 1) {
     TensorMatcher({S_pages})
         .with_dtype<int32_t>()
@@ -1007,6 +1021,7 @@ void dsa_radix_select(
              S_regions.unwrap() <= std::numeric_limits<int>::max())
       << "invalid Step5 DSA radix top-k geometry";
 
+  bool const bounds_are_counts = query_bounds.dtype().bits == 32;
   int const query_rows = static_cast<int>(S_query.unwrap());
   int const heads = static_cast<int>(S_heads.unwrap());
   int const regions = static_cast<int>(S_regions.unwrap());
@@ -1033,13 +1048,13 @@ void dsa_radix_select(
     dsa_radix_selector_kernel<<<query_rows * heads, kThreads, kSelectorSmem,
                                 stream>>>(
         static_cast<const float*>(scores.data_ptr()),
-        static_cast<const int64_t*>(query_positions.data_ptr()),
+        query_bounds.data_ptr(),
         static_cast<const int*>(block_table.data_ptr()),
         static_cast<int*>(region_output.data_ptr()),
         static_cast<int*>(start_output.data_ptr()), heads, regions,
         static_cast<int>(topk), static_cast<int>(region_block),
         static_cast<int>(page_size), block_table_stride, block_table_length,
-        packed);
+        packed, bounds_are_counts);
   } else {
     int const num_chunks =
         (regions + kStreamingChunkRegions - 1) / kStreamingChunkRegions;
@@ -1050,21 +1065,21 @@ void dsa_radix_select(
     dsa_radix_chunk_kernel<<<query_rows * heads * num_chunks, kThreads,
                              kSelectorSmem, stream>>>(
         static_cast<const float*>(scores.data_ptr()),
-        static_cast<const int64_t*>(query_positions.data_ptr()),
+        query_bounds.data_ptr(),
         static_cast<int*>(candidate_workspace.data_ptr()), heads, regions,
         static_cast<int>(topk), static_cast<int>(region_block), num_chunks,
-        candidate_stride);
+        candidate_stride, bounds_are_counts);
     dsa_radix_merge_kernel<<<query_rows * heads, kThreads, kMergeSmem,
                              stream>>>(
         static_cast<const float*>(scores.data_ptr()),
-        static_cast<const int64_t*>(query_positions.data_ptr()),
+        query_bounds.data_ptr(),
         static_cast<int*>(candidate_workspace.data_ptr()), candidate_stride,
         static_cast<const int*>(block_table.data_ptr()),
         static_cast<int*>(region_output.data_ptr()),
         static_cast<int*>(start_output.data_ptr()), heads, regions,
         static_cast<int>(topk), static_cast<int>(region_block),
         static_cast<int>(page_size), block_table_stride, block_table_length,
-        num_chunks, packed);
+        num_chunks, packed, bounds_are_counts);
   }
   CHECK_CUDA(hggcGetLastError()) << "Step5 DSA radix launch failed";
 }

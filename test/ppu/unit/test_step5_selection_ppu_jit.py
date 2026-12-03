@@ -1,19 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical contracts for the SAIL JIT Step5 radix region selector.
 
-The selector replaces the FlashInfer ragged top-k only when the JIT radix
-selector module can build on this machine; everything after selection still
-runs through ``step5_pack_decode_regions``. The cases below pin what that
-hand-off must keep:
-
-1. the ranked history is the top-k of the live prefix with ties toward the
-   smaller region id, even though the output is ordered by score;
-2. the current region always lands in the slot after the selected history, so
-   the pack step consumes the same input layout on both paths;
-3. the streaming chunk path (width above 16384) selects the same set as one CTA
-   per row;
-4. the packed address of every kept region matches ``req_to_token``;
-5. repeated calls are bit-identical, so a captured graph replays the same ids.
+The selector uses each row's history count to restrict reads to its live
+prefix. The epilogue emits ascending history IDs, appends the current region
+and folds the logical IDs into the packed sparse-attention addresses.
+Both the single-CTA and streaming paths must honor this contract.
 
 Run standalone on one PPU device::
 
@@ -30,6 +21,8 @@ from sglang.kernels.ops.attention.step5.selection_ppu import (
     allocate_step5_ppu_selector_workspace,
     can_use_step5_selection_ppu,
 )
+
+from sglang.kernels.ops.attention.step5.selection_triton import prepare_history_lengths
 
 DEV = "cuda"
 TOPK = 512
@@ -50,13 +43,15 @@ def _scores(rows, width, live, *, seed=0):
 
 
 def _select(scores, positions, req_to_token, row_to_req):
-    """Run selection on the AOT selector and return ids, counts and packed rows."""
+    """Run the JIT selector and its fused packing epilogue."""
     rows = scores.shape[0]
     workspace = allocate_step5_ppu_selector_workspace(
         rows=rows, width=scores.shape[1], device=scores.device
     )
     region_ids = torch.empty((rows, 513), dtype=torch.int32, device=DEV)
     counts = torch.empty(rows, dtype=torch.int32, device=DEV)
+    packed = torch.empty((rows, 513), dtype=torch.int64, device=DEV)
+    lengths = torch.empty(rows, dtype=torch.int32, device=DEV)
     step5_select_regions(
         scores,
         positions=positions,
@@ -65,20 +60,8 @@ def _select(scores, positions, req_to_token, row_to_req):
         counts=counts,
         use_cute=False,
         ppu_workspace=workspace,
-    )
-    packed = torch.empty((rows, 513), dtype=torch.int64, device=DEV)
-    lengths = torch.empty(rows, dtype=torch.int32, device=DEV)
-    from sglang.kernels.ops.attention.step5.sparse_metadata import (
-        step5_pack_decode_regions,
-    )
-
-    step5_pack_decode_regions(
-        region_ids,
-        counts,
         req_to_token=req_to_token,
-        row_to_req=row_to_req,
-        positions=positions,
-        packed_regions=packed,
+        packed=packed,
         causal_lengths=lengths,
     )
     torch.cuda.synchronize()
@@ -104,7 +87,8 @@ def _kept(region_ids, positions, row, count):
     causal = int(positions[row]) // 8
     ids = region_ids[row, :count].long()
     assert (ids >= 0).all() and (ids < causal).all(), "kept ids must be live"
-    return torch.sort(ids).values
+    assert (ids[1:] > ids[:-1]).all(), "kept IDs must be strictly ascending"
+    return ids
 
 
 def _expect_kept(scores, row, count):
@@ -176,7 +160,13 @@ def run_stale_tail():
         _kept(region_ids, positions, 0, TOPK), _expect_kept(scores, 0, live)
     ), "a stale tail value won a slot"
     assert int(counts[0]) == TOPK + 1
-    print("PASS stale tail isolation")
+    # When history fills the entire score buffer, its last column is still live.
+    scores[0, -1] = 1e6
+    positions, row_to_req, req_to_token = _metadata(1, width)
+    region_ids, _, _, _ = _select(scores, positions, req_to_token, row_to_req)
+    assert int(region_ids[0, TOPK - 1]) == width - 1
+    assert int(region_ids[0, TOPK]) == width
+    print("PASS stale tail isolation and full-width history")
 
 
 def run_streaming_chunk_path():
@@ -217,28 +207,56 @@ def run_packed_mapping():
 
 
 def run_repeatable():
-    """Repeated selection keeps the same set; slot order is not promised.
-
-    The staging pass hands out output slots with atomics, so the order inside
-    [0, topk) follows warp timing. The selected set, the counts and the packed
-    addresses as a set are what a captured graph must reproduce.
-    """
+    """Atomic staging must produce the same final order and addresses."""
     width, live = 8192, 1024
     scores = _scores(4, width, live, seed=5)
     positions, row_to_req, req_to_token = _metadata(4, live)
     first = _select(scores, positions, req_to_token, row_to_req)
     second = _select(scores, positions, req_to_token, row_to_req)
-    assert torch.equal(
-        torch.sort(first[0]).values, torch.sort(second[0]).values
-    ), "repeated selection changed the selected set"
-    assert torch.equal(first[1], second[1]), "repeated selection changed the counts"
-    assert torch.equal(
-        torch.sort(first[2]).values, torch.sort(second[2]).values
-    ), "repeated selection changed the packed rows as a set"
-    assert torch.equal(
-        first[3], second[3]
-    ), "repeated selection changed the causal lengths"
-    print("PASS repeatability (same set, slot order unspecified)")
+    assert all(torch.equal(a, b) for a, b in zip(first, second))
+    print("PASS repeated selection produces identical packed output")
+
+
+def run_replay_history_lengths():
+    width, live = 8192, 1024
+    scores = _scores(2, width, live)
+    positions, requests, _ = _metadata(2, live)
+    workspace = allocate_step5_ppu_selector_workspace(
+        rows=2, width=width, device=scores.device
+    )
+    history_lengths = torch.empty_like(requests)
+    ids = torch.empty((2, TOPK + 1), dtype=torch.int32, device=DEV)
+    counts = torch.empty_like(requests)
+
+    def select():
+        prepare_history_lengths(positions, requests, history_lengths)
+        step5_select_regions(
+            scores,
+            positions=positions,
+            row_to_req=requests,
+            region_ids=ids,
+            counts=counts,
+            use_cute=False,
+            ppu_workspace=workspace,
+            history_lengths=history_lengths,
+        )
+
+    select()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        select()
+    for current in (700, 511, live):
+        positions[0] = current * 8
+        requests[1] = 0
+        graph.replay()
+        keep = min(current, TOPK)
+        assert torch.equal(
+            _kept(ids, positions, 0, keep), _expect_kept(scores, 0, current)
+        )
+        assert int(ids[0, keep]) == current
+        assert int(counts[1]) == 0 and (ids[1] == -1).all()
+    print("PASS replay updates history counts and padding")
 
 
 def _bench(fn, iters=20, reps=5):
@@ -308,6 +326,7 @@ def main():
     run_streaming_chunk_path()
     run_packed_mapping()
     run_repeatable()
+    run_replay_history_lengths()
     print("ALL PASS")
     if "--bench" in sys.argv:
         report_cost()

@@ -37,7 +37,6 @@ class Step5PpuSelectorWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     history: torch.Tensor  # [rows, 513] int32, selector output
     starts: torch.Tensor  # [rows, 513] int32, logical starts, unused by the pack step
     candidates: torch.Tensor  # [rows, 1, chunks * topk] int32, or one column
-    positions64: torch.Tensor  # [rows] int64, converted positions when needed
     empty_pages: torch.Tensor  # [1] int32, block table placeholder for unpacked selection
 
 
@@ -61,7 +60,6 @@ def allocate_step5_ppu_selector_workspace(
             dtype=torch.int32,
             device=device,
         ),
-        positions64=torch.empty(rows, dtype=torch.int64, device=device),
         empty_pages=torch.zeros(1, dtype=torch.int32, device=device),
     )
 
@@ -107,13 +105,13 @@ def can_use_step5_selection_ppu(scores: torch.Tensor) -> bool:
 def step5_select_regions_ppu(
     scores: torch.Tensor,
     *,
-    positions: torch.Tensor,
+    history_lengths: torch.Tensor,
     workspace: Step5PpuSelectorWorkspace,
 ) -> torch.Tensor:
     """Select the live history regions of each row into the workspace history.
 
     Returns the int32 [rows, 513] selector output, where slots [0, min(topk,
-    position // 8)) hold the selected region ids in an unspecified order and
+    history_lengths[row])) hold the selected region ids in an unspecified order and
     slot topk holds the current region. The set is stable across runs; the slot
     order is not, because the staging pass hands out slots with atomics. The
     caller still appends the current region and computes the packed addresses,
@@ -123,22 +121,22 @@ def step5_select_regions_ppu(
     rows, width = scores.shape
     if rows > workspace.history.shape[0]:
         raise ValueError("Step5 PPU selector workspace is smaller than the tile")
-    if positions.shape != (rows,):
-        raise ValueError("Step5 PPU selector requires one position per row")
+    if (
+        history_lengths.shape != (rows,)
+        or history_lengths.dtype != torch.int32
+        or history_lengths.device != scores.device
+        or not history_lengths.is_contiguous()
+    ):
+        raise ValueError("Step5 PPU selector requires contiguous int32 history lengths")
     out = workspace.history[:rows]
     starts = workspace.starts[:rows]
     candidates = workspace.candidates[:rows]
-    if positions.dtype == torch.int64:
-        cast_positions = positions
-    else:
-        cast_positions = workspace.positions64[:rows]
-        cast_positions.copy_(positions)
     # The selector reads block_table only when packing; the pack step below owns
     # the physical translation, so pass the placeholder page row.
     module = _jit_step5_radix_module()
     module.radix_select(
         scores.view(rows, 1, width),
-        cast_positions,
+        history_lengths,
         workspace.empty_pages,
         candidates,
         out.view(rows, 1, 513),

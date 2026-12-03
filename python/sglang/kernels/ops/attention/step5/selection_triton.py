@@ -46,6 +46,22 @@ def scan_lengths(positions, row_to_req, meta, width):
 
 
 @triton.jit
+def _prepare_history_lengths(Positions, Requests, Lengths, ROWS: tl.constexpr):
+    row = tl.program_id(0) * 128 + tl.arange(0, 128)
+    position = tl.load(Positions + row, row < ROWS, other=0)
+    request = tl.load(Requests + row, row < ROWS, other=0)
+    tl.store(Lengths + row, tl.where(request > 0, position // 8, 0), row < ROWS)
+
+
+def prepare_history_lengths(positions, row_to_req, out):
+    rows = positions.numel()
+    if rows:
+        _prepare_history_lengths[(triton.cdiv(rows, 128),)](
+            positions, row_to_req, out, rows, num_warps=4
+        )
+
+
+@triton.jit
 def _pack_regions(
     Indices,
     Positions,
@@ -58,6 +74,7 @@ def _pack_regions(
     K: tl.constexpr,
     MAP_STRIDE: tl.constexpr,
     PACKED_WIDTH: tl.constexpr,
+    SORT_HISTORY: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 512)
@@ -67,10 +84,12 @@ def _pack_regions(
     live = request > 0
     count = tl.minimum(current, 512)
     if K > 0:
-        # The deterministic ragged entry ranks by ID before returning: IDs come
-        # back ascending with the -1 padding last and below the live count, so
-        # filtering and re-sorting here would be no-ops.
         ids = tl.load(Indices + row * K + lane, lane < K, other=2147483647).to(tl.int32)
+        if SORT_HISTORY:
+            # Radix scatter assigns slots with atomics. Short rows already
+            # contain all historical IDs in order and need no sort.
+            if live & (current > 512):
+                ids = tl.sort(ids, descending=False)
     else:
         ids = lane
     result = tl.where(lane < count, ids, tl.where(lane == count, current, -1))
@@ -117,6 +136,7 @@ def launch(
     req_to_token=None,
     packed=None,
     causal_lengths=None,
+    sort_history=False,
 ):
     _pack_regions[(out.shape[0],)](
         indices,
@@ -130,5 +150,6 @@ def launch(
         selected_k,
         req_to_token.stride(0) if packed is not None else 0,
         packed.shape[1] if packed is not None else 0,
+        sort_history,
         num_warps=1 if packed is not None and out.shape[0] >= 512 else 4,
     )

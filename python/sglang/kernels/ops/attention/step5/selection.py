@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Step5 region selection over FlashInfer top-k or the SAIL AOT radix selector."""
+"""Step5 region selection over FlashInfer top-k or the SAIL JIT radix selector."""
 
 import torch
 
@@ -28,6 +28,7 @@ def step5_select_regions(
     req_to_token: torch.Tensor | None = None,
     packed: torch.Tensor | None = None,
     causal_lengths: torch.Tensor | None = None,
+    history_lengths: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select <=512 historical regions, sort IDs, then append current exactly once.
 
@@ -36,14 +37,11 @@ def step5_select_regions(
     region id. Only the first positions//8 columns are ranked, and scores are read
     as given, so the future tail may hold stale values. Width covers positions//8.
     Slot zero is padding. Output IDs are logical, int32 [T,513], padded with
-    -1; counts are int32 [T]. The FlashInfer path returns them ascending; the
-    PPU radix path returns the same set in an unspecified slot order, because
-    its staging pass hands out output slots with atomics. The append and the
-    address fold below do not rely on that order. Both fast paths only run once
-    the width exceeds the 512 history slots; narrower tiles keep every history
-    region, so ranking them would be pure overhead. Caller must keep outputs
-    disjoint from inputs and each other. Warm FlashInfer outside capture and
-    use its shared device scratch on the sequential forward stream.
+    -1; counts are int32 [T]. The PPU path sorts selected IDs in the packing
+    epilogue. Both fast paths only run when the score width exceeds
+    the 512 history slots; narrower tiles keep every history region. Caller must
+    keep outputs disjoint from inputs and each other. Warm FlashInfer outside
+    capture and use its shared device scratch on the sequential forward stream.
 
     ``packed``/``causal_lengths`` opt into the sparse-attention ABI in the same
     launch: the logical-to-physical fold that ``step5_pack_decode_regions`` used
@@ -155,8 +153,15 @@ def step5_select_regions(
             step5_select_regions_ppu,
         )
 
+        if history_lengths is None:
+            from sglang.kernels.ops.attention.step5.selection_triton import (
+                prepare_history_lengths,
+            )
+
+            history_lengths = torch.empty_like(positions, dtype=torch.int32)
+            prepare_history_lengths(positions, row_to_req, history_lengths)
         indices = step5_select_regions_ppu(
-            scores, positions=positions, workspace=ppu_workspace
+            scores, history_lengths=history_lengths, workspace=ppu_workspace
         )
         selected_k = 513
     elif width > 512:
@@ -192,5 +197,6 @@ def step5_select_regions(
         req_to_token=req_to_token,
         packed=packed,
         causal_lengths=causal_lengths,
+        sort_history=ppu_selected,
     )
     return region_ids, counts
