@@ -4558,6 +4558,80 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         self.assertEqual(_step3p_overrides(_args(), None), {})
 
+    def test_qwen4_unified_memory_admits_nextn(self):
+        base = dict(
+            config_extra={
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "num_nextn_predict_layers": 1,
+            },
+            enable_unified_memory=True,
+            attention_backend="triton",
+            cuda_graph_backend_decode="disabled",
+            cuda_graph_backend_prefill="disabled",
+        )
+        nextn = dict(
+            base,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        qwen4 = ("Qwen4ExpForConditionalGeneration", "qwen4_exp")
+        for platform_kw in ({"is_cuda": True}, {"is_cuda": True, "is_sail": True}):
+            with self.subTest(platform=platform_kw), override_platform(**platform_kw):
+                sa = self._construct(*qwen4, **nextn)
+                self.assertTrue(self._resolved(sa, "enable_unified_memory"))
+                self.assertEqual(self._resolved(sa, "speculative_algorithm"), "EAGLE")
+                sa_lower = self._construct(
+                    *qwen4, **{**nextn, "speculative_algorithm": "nextn"}
+                )
+                self.assertTrue(self._resolved(sa_lower, "enable_unified_memory"))
+                sa_plain = self._construct(*qwen4, **base)
+                self.assertTrue(self._resolved(sa_plain, "enable_unified_memory"))
+                sa_flag = self._construct(
+                    *qwen4,
+                    config_extra=base["config_extra"],
+                    enable_unified_memory=True,
+                    attention_backend="triton",
+                    disable_cuda_graph=True,
+                )
+                self.assertTrue(self._resolved(sa_flag, "enable_unified_memory"))
+                with self.assertRaisesRegex(ValueError, "--enable-multi-layer-eagle"):
+                    self._construct(*qwen4, **nextn, enable_multi_layer_eagle=True)
+                with self.assertRaisesRegex(ValueError, "--enable-mixed-chunk"):
+                    self._construct(*qwen4, **base, enable_mixed_chunk=True)
+                with self.assertRaisesRegex(ValueError, "--enable-streaming-session"):
+                    self._construct(*qwen4, **base, enable_streaming_session=True)
+                with self.assertRaisesRegex(ValueError, "eager inference"):
+                    self._construct(
+                        *qwen4,
+                        config_extra=base["config_extra"],
+                        enable_unified_memory=True,
+                        attention_backend="triton",
+                    )
+                with self.assertRaisesRegex(
+                    ValueError, "without prefill CP, DCP, or HiCache"
+                ):
+                    self._construct(*qwen4, **base, enable_hierarchical_cache=True)
+                with self.assertRaisesRegex(
+                    ValueError, "without prefill CP, DCP, or HiCache"
+                ):
+                    self._construct(
+                        *qwen4,
+                        **base,
+                        tp_size=2,
+                        enable_prefill_cp=True,
+                        attn_cp_size=2,
+                    )
+                with self.assertRaisesRegex(
+                    ValueError, "without prefill CP, DCP, or HiCache"
+                ):
+                    self._construct(*qwen4, **base, tp_size=2, attn_cp_size=2)
+
 
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):

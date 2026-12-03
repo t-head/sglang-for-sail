@@ -34,6 +34,11 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
 def test_strided_gather_zero_fills_tail(dtype, packed_dtype):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    if torch.float8_e4m3fn in (
+        dtype,
+        packed_dtype,
+    ) and torch.cuda.get_device_capability(0) < (8, 9):
+        pytest.skip("FP8 Triton loads require SM89+")
     torch.manual_seed(0)
     device = torch.device("cuda")
     batch, topk, page, heads, dim = 3, 2051, 64, 2, 256
@@ -91,14 +96,19 @@ def test_strided_gather_zero_fills_tail(dtype, packed_dtype):
         assert (pk[b, n:] == 0).all() and (pv[b, n:] == 0).all()
 
 
-def test_compact_gather_unchanged():
+@pytest.mark.parametrize("k_stride,v_stride", [(1, 1), (3, 5)])
+def test_compact_gather_unchanged(k_stride, v_stride):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     torch.manual_seed(0)
     device = torch.device("cuda")
     batch, topk, heads, dim = 2, 2051, 2, 256
-    k_pool = torch.randn(4096, heads, dim, device=device, dtype=torch.bfloat16)
-    v_pool = torch.randn(4096, heads, dim, device=device, dtype=torch.bfloat16)
+    k_pool = torch.randn(
+        4096 * k_stride, heads, dim, device=device, dtype=torch.bfloat16
+    )[::k_stride]
+    v_pool = torch.randn(
+        4096 * v_stride, heads, dim, device=device, dtype=torch.bfloat16
+    )[::v_stride]
     seq_lens = torch.tensor([300, 50], device=device, dtype=torch.int32)
     req_to_token = torch.arange(batch * 512, device=device, dtype=torch.int32).reshape(
         batch, 512
@@ -132,6 +142,8 @@ def test_compact_gather_unchanged():
     )
     torch.testing.assert_close(packed_k[:300], k_pool[req_to_token[0, :300].long()])
     torch.testing.assert_close(packed_k[300:350], k_pool[req_to_token[1, :50].long()])
+    torch.testing.assert_close(packed_v[:300], v_pool[req_to_token[0, :300].long()])
+    torch.testing.assert_close(packed_v[300:350], v_pool[req_to_token[1, :50].long()])
     # compact layout leaves the region past the packed rows untouched (still NaN)
     assert torch.isnan(packed_k[350:]).all()
 
@@ -144,25 +156,27 @@ def test_strided_gather_addresses_pool_beyond_int32_elements():
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if torch.cuda.get_device_properties(0).total_memory < 6 * 1024**3:
-        pytest.skip("needs ~2.5 GB of device memory")
+    pool_dtype = (
+        torch.float8_e4m3fn
+        if torch.cuda.get_device_capability(0) >= (8, 9)
+        else torch.bfloat16
+    )
+    min_mem_gb = 6 if pool_dtype == torch.float8_e4m3fn else 12
+    if torch.cuda.get_device_properties(0).total_memory < min_mem_gb * 1024**3:
+        pytest.skip(f"needs ~{min_mem_gb} GB of device memory")
     torch.manual_seed(0)
     device = torch.device("cuda")
     heads, dim = 2, 256
     threshold = (1 << 31) // (heads * dim)  # 4,194,304
     pool_rows = threshold + 4096
-    k_pool = torch.zeros(
-        pool_rows, heads, dim, device=device, dtype=torch.float8_e4m3fn
-    )
-    v_pool = torch.zeros(
-        pool_rows, heads, dim, device=device, dtype=torch.float8_e4m3fn
-    )
+    k_pool = torch.zeros(pool_rows, heads, dim, device=device, dtype=pool_dtype)
+    v_pool = torch.zeros(pool_rows, heads, dim, device=device, dtype=pool_dtype)
     hi = torch.arange(threshold + 64, threshold + 64 + 300, device=device)
     k_pool[hi] = torch.randn(300, heads, dim, device=device, dtype=torch.bfloat16).to(
-        torch.float8_e4m3fn
+        pool_dtype
     )
     v_pool[hi] = torch.randn(300, heads, dim, device=device, dtype=torch.bfloat16).to(
-        torch.float8_e4m3fn
+        pool_dtype
     )
     batch, topk, page = 1, 2051, 64
     stride = ((topk + page - 1) // page) * page
