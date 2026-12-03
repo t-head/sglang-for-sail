@@ -296,8 +296,22 @@ def run_mega_gate(
             else None
         ),
     )
+    absorb_mock_scale = False
     if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
+        physical_sim = envs.SGLANG_SIMULATE_PHYSICAL_EXPERTS.get()
+        if (
+            physical_sim
+            and not in_buffer
+            and not fused_in_topk
+            and moe.topk.topk_config.num_shared_topk_slots == 0
+            and get_parallel().moe_ep_size in (32, 64)
+        ):
+            from sglang.kernels.ops.moe.physical_routing_simulation import (
+                can_absorb_mock_scale,
+            )
+
+            absorb_mock_scale = can_absorb_mock_scale(weights, routed_scaling_factor)
         apply_routing_simulation(
             ids,
             weights,
@@ -311,7 +325,17 @@ def run_mega_gate(
             ),
             to_physical_map=to_physical_map,
             logical_count=logical_count,
+            num_physical_experts=(
+                dispatch_info.num_physical_experts
+                if dispatch_info is not None
+                else moe.gate.weight.shape[0]
+            ),
+            physical_post_weight_scale=(
+                routed_scaling_factor if absorb_mock_scale else None
+            ),
         )
+        if physical_sim:
+            dispatch_info = None  # The simulation already wrote physical IDs.
     if in_buffer:
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=buf.topk_idx[:num_tokens]
@@ -342,5 +366,8 @@ def run_mega_gate(
             topk_ids=recorder_ids
         )
     return MegaGateRouting(
-        weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
+        weights,
+        ids,
+        1.0 if fused_in_topk or absorb_mock_scale else routed_scaling_factor,
+        False,
     )
