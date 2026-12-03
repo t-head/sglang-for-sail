@@ -12,7 +12,12 @@ MAX_WORLD_SIZE = 16
 MAX_SHARD_BYTES = 256 * 1024  # 256 KiB per-rank shard cap for AllGather / ReduceScatter
 MAX_ALLREDUCE_BYTES = 128 * 1024  # 128 KiB crossover measured on ZW-M890P vs PCCL
 DEFAULT_TILES = 32
-FLAG_AND_EPOCH_PREFIX_BYTES = 131072  # 64 KiB flags + 64 KiB epoch counters
+# Must match kFlagRegionBytes / kEpochRegionBytes / kEpochSlotStrideBytes /
+# kPayloadRegionOffsetBytes in csrc/distributed/sail_ipc_collectives.cuh.
+FLAG_REGION_BYTES = 65536
+EPOCH_REGION_BYTES = 65536
+FLAG_SLOT_STRIDE_BYTES = 128
+FLAG_AND_EPOCH_PREFIX_BYTES = FLAG_REGION_BYTES + EPOCH_REGION_BYTES
 PRELOAD_THREADS: Tuple[int, ...] = (128, 256)
 
 REDUCE_DTYPE_TO_TAG: Dict[torch.dtype, int] = {
@@ -39,7 +44,11 @@ def load_sail_ipc_allgather(
         raise ValueError(
             f"Unsupported world_size={world_size} (expected {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE})"
         )
-    if tiles not in (16, 32, 64) or tiles * world_size * 128 > 65536:
+    if (
+        tiles not in (16, 32, 64)
+        or tiles * world_size * FLAG_SLOT_STRIDE_BYTES > FLAG_REGION_BYTES
+        or tiles * FLAG_SLOT_STRIDE_BYTES > EPOCH_REGION_BYTES
+    ):
         raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
     if threads not in (128, 256, 512):
         raise ValueError(f"Unsupported threads={threads}")
@@ -71,7 +80,11 @@ def load_sail_ipc_reduce_scatter(
         )
     if dtype_tag not in (0, 1, 2):
         raise ValueError(f"Unsupported dtype_tag={dtype_tag}")
-    if tiles not in (16, 32, 64) or tiles * world_size * 128 > 65536:
+    if (
+        tiles not in (16, 32, 64)
+        or tiles * world_size * FLAG_SLOT_STRIDE_BYTES > FLAG_REGION_BYTES
+        or tiles * FLAG_SLOT_STRIDE_BYTES > EPOCH_REGION_BYTES
+    ):
         raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
     if threads not in (128, 256, 512):
         raise ValueError(f"Unsupported threads={threads}")
@@ -85,7 +98,7 @@ def load_sail_ipc_reduce_scatter(
         cuda_wrappers=[
             (
                 "run",
-                f"sglang::sail_ipc::SailIpcReduceScatter<{world_size}, {dtype_tag}, {tiles}, {threads}, 128>::run",
+                f"sglang::sail_ipc::SailIpcReduceScatter<{world_size}, {dtype_tag}, {tiles}, {threads}, {FLAG_SLOT_STRIDE_BYTES}>::run",
             )
         ],
     )
@@ -104,7 +117,11 @@ def load_sail_ipc_allreduce(
         )
     if dtype_tag not in (0, 1, 2):
         raise ValueError(f"Unsupported dtype_tag={dtype_tag}")
-    if tiles not in (16, 32, 64) or tiles * world_size * 128 > 65536:
+    if (
+        tiles not in (16, 32, 64)
+        or tiles * world_size * FLAG_SLOT_STRIDE_BYTES > FLAG_REGION_BYTES
+        or tiles * FLAG_SLOT_STRIDE_BYTES > EPOCH_REGION_BYTES
+    ):
         raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
     if threads not in (128, 256, 512):
         raise ValueError(f"Unsupported threads={threads}")
@@ -118,7 +135,7 @@ def load_sail_ipc_allreduce(
         cuda_wrappers=[
             (
                 "run",
-                f"sglang::sail_ipc::SailIpcAllReduce<{world_size}, {dtype_tag}, {tiles}, {threads}, 128>::run",
+                f"sglang::sail_ipc::SailIpcAllReduce<{world_size}, {dtype_tag}, {tiles}, {threads}, {FLAG_SLOT_STRIDE_BYTES}>::run",
             )
         ],
     )

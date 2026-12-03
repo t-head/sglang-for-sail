@@ -16,6 +16,14 @@ namespace {
 // Lock-free per-tile symmetric IPC collectives (AllGather, ReduceScatter, AllReduce)
 // for low-latency intra-node decode workloads on Sail/PPU.
 //
+// Why a Sail-native implementation:
+//   - SGLang's CUDA `CustomAllreduce` is disabled on Sail/PPU due to NVML P2P
+//     probing and CUDA-specific IPC assumptions; `sp_collective.py` targets
+//     NVIDIA NVLink/NVLS sequence-parallel patterns rather than general
+//     intra-node AllReduce / AllGather / ReduceScatter on Sail/PPU.
+//   - Fixed `Tiles=32` keeps all blocks co-resident in a single wave on
+//     Sail/PPU GPUs (matching `custom_all_reduce.cuh`'s bounded CTA count).
+//
 // Generality:
 //   - Supports any intra-node world size in [2, 16] (including non-power-of-two).
 //   - Shape-agnostic (any contiguous 1D/2D/ND 16-byte aligned buffer whose shard
@@ -32,6 +40,14 @@ namespace {
 // Invariant: each workspace must be launched with a fixed `Tiles` count and fixed
 // `slot_stride_bytes`, ensuring every tile advances in lockstep across epochs and
 // Slot 0 / Slot 1 never overlap even when message sizes vary between calls.
+
+// Shared workspace layout constants (mirrored in
+// python/sglang/kernels/ops/communication/sail_ipc_collectives.py).
+static constexpr size_t kFlagRegionBytes = 65536;
+static constexpr size_t kEpochRegionBytes = 65536;
+static constexpr size_t kEpochSlotStrideBytes = 128;
+static constexpr size_t kEpochRegionOffsetBytes = kFlagRegionBytes;
+static constexpr size_t kPayloadRegionOffsetBytes = kFlagRegionBytes + kEpochRegionBytes;
 
 template <int DType>
 struct ReduceTraits;
@@ -106,8 +122,8 @@ sync_tile_peers(char* own, const uint64_t* __restrict__ peers, int rank, int til
 
 template <int World, int Tiles, int Threads, int Stride>
 __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
-    const uint4* __restrict__ input,
-    uint4* __restrict__ output,
+    const uint4* input,
+    uint4* output,
     const uint64_t* __restrict__ peers,
     int rank,
     int shard_u4,
@@ -116,7 +132,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
   static_assert(
       Tiles == 1 || Tiles == 4 || Tiles == 8 || Tiles == 16 || Tiles == 32 || Tiles == 64,
       "Supported tile counts are 1, 4, 8, 16, 32, 64");
-  static_assert(Tiles * World * Stride <= 65536, "Flag region exceeds 64 KiB prefix");
+  static_assert(Tiles * World * Stride <= kFlagRegionBytes, "Flag region exceeds kFlagRegionBytes prefix");
+  static_assert(Tiles * kEpochSlotStrideBytes <= kEpochRegionBytes, "Epoch region exceeds kEpochRegionBytes");
   static_assert(Threads >= World, "Threads must be >= World");
 
   __shared__ unsigned epoch;
@@ -124,7 +141,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
   char* own = reinterpret_cast<char*>(peers[rank]);
 
   if (threadIdx.x == 0) {
-    epoch = ++*reinterpret_cast<unsigned*>(own + 65536 + tile * 128);
+    epoch = ++*reinterpret_cast<unsigned*>(own + kEpochRegionOffsetBytes + tile * kEpochSlotStrideBytes);
   }
   __syncthreads();
 
@@ -134,7 +151,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
 
   constexpr int Group = Threads / World;
   constexpr int ActiveThreads = Group * World;
-  const size_t slot_offset = 131072 + size_t(epoch & 1u) * size_t(slot_stride_bytes);
+  const size_t slot_offset = kPayloadRegionOffsetBytes + size_t(epoch & 1u) * size_t(slot_stride_bytes);
 
   if (threadIdx.x < ActiveThreads) {
     const int r = threadIdx.x / Group;
@@ -165,8 +182,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
 // Deterministic rank-order (0..World-1) ReduceScatter for BF16 / FP16 / FP32.
 template <int World, int DType, int Tiles, int Threads, int Stride>
 __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
-    const uint4* __restrict__ input,
-    uint4* __restrict__ output,
+    const uint4* input,
+    uint4* output,
     const uint64_t* __restrict__ peers,
     int rank,
     int shard_u4,
@@ -178,7 +195,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
   static_assert(
       Tiles == 1 || Tiles == 4 || Tiles == 8 || Tiles == 16 || Tiles == 32 || Tiles == 64,
       "Supported tile counts are 1, 4, 8, 16, 32, 64");
-  static_assert(Tiles * World * Stride <= 65536, "Flag region exceeds 64 KiB prefix");
+  static_assert(Tiles * World * Stride <= kFlagRegionBytes, "Flag region exceeds kFlagRegionBytes prefix");
+  static_assert(Tiles * kEpochSlotStrideBytes <= kEpochRegionBytes, "Epoch region exceeds kEpochRegionBytes");
   static_assert(Threads >= World, "Threads must be >= World");
 
   __shared__ unsigned epoch;
@@ -186,7 +204,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
   char* own = reinterpret_cast<char*>(peers[rank]);
 
   if (threadIdx.x == 0) {
-    epoch = ++*reinterpret_cast<unsigned*>(own + 65536 + tile * 128);
+    epoch = ++*reinterpret_cast<unsigned*>(own + kEpochRegionOffsetBytes + tile * kEpochSlotStrideBytes);
   }
   __syncthreads();
 
@@ -196,7 +214,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
 
   constexpr int Group = Threads / World;
   constexpr int ActiveThreads = Group * World;
-  const size_t slot_offset = 131072 + size_t(epoch & 1u) * size_t(slot_stride_bytes);
+  const size_t slot_offset = kPayloadRegionOffsetBytes + size_t(epoch & 1u) * size_t(slot_stride_bytes);
 
   if (threadIdx.x < ActiveThreads) {
     const int r = threadIdx.x / Group;
@@ -229,13 +247,14 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
 }
 
 // 1-stage direct P2P push + deterministic rank-order (0..World-1) AllReduce
-// for BF16 / FP16 / FP32. Safe both in-place (output == input) and out-of-place:
-// each CTA finishes copying its disjoint input tile to peer double-buffer slots
-// before __syncthreads() and only writes output after all peers synchronize.
+// for BF16 / FP16 / FP32. Safe both in-place (output == input) and
+// out-of-place: each CTA finishes copying its disjoint input tile to peer
+// double-buffer slots before __syncthreads() and only writes output after all
+// peers synchronize.
 template <int World, int DType, int Tiles, int Threads, int Stride>
 __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
-    const uint4* __restrict__ input,
-    uint4* __restrict__ output,
+    const uint4* input,
+    uint4* output,
     const uint64_t* __restrict__ peers,
     int rank,
     int total_u4,
@@ -247,7 +266,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
   static_assert(
       Tiles == 1 || Tiles == 4 || Tiles == 8 || Tiles == 16 || Tiles == 32 || Tiles == 64,
       "Supported tile counts are 1, 4, 8, 16, 32, 64");
-  static_assert(Tiles * World * Stride <= 65536, "Flag region exceeds 64 KiB prefix");
+  static_assert(Tiles * World * Stride <= kFlagRegionBytes, "Flag region exceeds kFlagRegionBytes prefix");
+  static_assert(Tiles * kEpochSlotStrideBytes <= kEpochRegionBytes, "Epoch region exceeds kEpochRegionBytes");
   static_assert(Threads >= World, "Threads must be >= World");
 
   __shared__ unsigned epoch;
@@ -255,7 +275,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
   char* own = reinterpret_cast<char*>(peers[rank]);
 
   if (threadIdx.x == 0) {
-    epoch = ++*reinterpret_cast<unsigned*>(own + 65536 + tile * 128);
+    epoch = ++*reinterpret_cast<unsigned*>(own + kEpochRegionOffsetBytes + tile * kEpochSlotStrideBytes);
   }
   __syncthreads();
 
@@ -265,7 +285,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
 
   constexpr int Group = Threads / World;
   constexpr int ActiveThreads = Group * World;
-  const size_t slot_offset = 131072 + size_t(epoch & 1u) * size_t(slot_stride_bytes);
+  const size_t slot_offset = kPayloadRegionOffsetBytes + size_t(epoch & 1u) * size_t(slot_stride_bytes);
 
   if (threadIdx.x < ActiveThreads) {
     const int r = threadIdx.x / Group;
@@ -309,20 +329,20 @@ inline void validate_common_args(
   dev.set_options<kDLCUDA>();
   TensorMatcher({World}).with_dtype<int64_t>().with_device(dev).verify(peers);
   const DLDevice expected_dev = dev.unwrap();
-  RuntimeCheck(
-      input.device().device_type == expected_dev.device_type && input.device().device_id == expected_dev.device_id,
-      "input tensor must reside on the same CUDA device as peers");
-  RuntimeCheck(
-      output.device().device_type == expected_dev.device_type && output.device().device_id == expected_dev.device_id,
-      "output tensor must reside on the same CUDA device as peers");
-  RuntimeCheck(input.is_contiguous() && output.is_contiguous(), "input and output tensors must be contiguous");
-  RuntimeCheck(rank >= 0 && rank < World, "rank out of range [0, World)");
-  RuntimeCheck(
-      slot_stride_bytes > 0 && slot_stride_bytes % 16 == 0, "slot_stride_bytes must be a positive multiple of 16");
-  RuntimeCheck(
+  CHECK_HOST(
+      input.device().device_type == expected_dev.device_type && input.device().device_id == expected_dev.device_id)
+      << "input tensor must reside on the same CUDA device as peers";
+  CHECK_HOST(
+      output.device().device_type == expected_dev.device_type && output.device().device_id == expected_dev.device_id)
+      << "output tensor must reside on the same CUDA device as peers";
+  CHECK_HOST(input.is_contiguous() && output.is_contiguous()) << "input and output tensors must be contiguous";
+  CHECK_HOST(rank >= 0 && rank < World) << "rank " << rank << " out of range [0, " << World << ")";
+  CHECK_HOST(slot_stride_bytes > 0 && slot_stride_bytes % 16 == 0)
+      << "slot_stride_bytes must be a positive multiple of 16, got " << slot_stride_bytes;
+  CHECK_HOST(
       reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
-          reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
-      "Sail IPC collectives require 16-byte aligned pointers");
+      reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0)
+      << "Sail IPC collectives require 16-byte aligned pointers";
 }
 
 }  // namespace
@@ -337,17 +357,21 @@ struct SailIpcAllGather {
       int64_t slot_stride_bytes) {
     using namespace host;
     validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
-    RuntimeCheck(
+    CHECK_HOST(
         input.dtype().bits % 8 == 0 && input.dtype().lanes == 1 && output.dtype().bits % 8 == 0 &&
-            output.dtype().lanes == 1,
-        "SailIpcAllGather requires byte-addressable scalar dtypes");
+        output.dtype().lanes == 1)
+        << "SailIpcAllGather requires byte-addressable scalar dtypes";
     const int64_t shard_bytes = input.numel() * (input.dtype().bits / 8);
     const int64_t out_bytes = output.numel() * (output.dtype().bits / 8);
-    RuntimeCheck(
-        shard_bytes > 0 && shard_bytes % 16 == 0,
-        "SailIpcAllGather shard size must be a positive multiple of 16 bytes");
-    RuntimeCheck(out_bytes == World * shard_bytes, "Output byte size mismatch for AllGather");
-    RuntimeCheck(World * shard_bytes <= slot_stride_bytes, "SailIpcAllGather payload exceeds workspace slot");
+    CHECK_HOST(shard_bytes > 0 && shard_bytes % 16 == 0)
+        << "SailIpcAllGather shard size must be a positive multiple of 16 "
+           "bytes, got "
+        << shard_bytes;
+    CHECK_HOST(out_bytes == World * shard_bytes)
+        << "Output byte size mismatch for AllGather: got " << out_bytes << ", expected " << (World * shard_bytes);
+    CHECK_HOST(World * shard_bytes <= slot_stride_bytes)
+        << "SailIpcAllGather payload (" << (World * shard_bytes) << " B) exceeds workspace slot (" << slot_stride_bytes
+        << " B)";
     const int64_t shard_u4 = shard_bytes / 16;
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
@@ -372,17 +396,21 @@ struct SailIpcReduceScatter {
     using namespace host;
     using Traits = ReduceTraits<DType>;
     validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
-    RuntimeCheck(
+    CHECK_HOST(
         input.dtype().code == Traits::kCode && input.dtype().bits == Traits::kBits && input.dtype().lanes == 1 &&
-            output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits && output.dtype().lanes == 1,
-        "SailIpcReduceScatter dtype mismatch");
+        output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits && output.dtype().lanes == 1)
+        << "SailIpcReduceScatter dtype mismatch";
     const int64_t shard_bytes = output.numel() * (output.dtype().bits / 8);
     const int64_t in_bytes = input.numel() * (input.dtype().bits / 8);
-    RuntimeCheck(
-        shard_bytes > 0 && shard_bytes % 16 == 0,
-        "SailIpcReduceScatter shard size must be a positive multiple of 16 bytes");
-    RuntimeCheck(in_bytes == World * shard_bytes, "Input/output byte size mismatch for ReduceScatter");
-    RuntimeCheck(World * shard_bytes <= slot_stride_bytes, "SailIpcReduceScatter payload exceeds workspace slot");
+    CHECK_HOST(shard_bytes > 0 && shard_bytes % 16 == 0)
+        << "SailIpcReduceScatter shard size must be a positive multiple of 16 "
+           "bytes, got "
+        << shard_bytes;
+    CHECK_HOST(in_bytes == World * shard_bytes) << "Input/output byte size mismatch for ReduceScatter: got " << in_bytes
+                                                << ", expected " << (World * shard_bytes);
+    CHECK_HOST(World * shard_bytes <= slot_stride_bytes)
+        << "SailIpcReduceScatter payload (" << (World * shard_bytes) << " B) exceeds workspace slot ("
+        << slot_stride_bytes << " B)";
     const int64_t shard_u4 = shard_bytes / 16;
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
@@ -407,17 +435,21 @@ struct SailIpcAllReduce {
     using namespace host;
     using Traits = ReduceTraits<DType>;
     validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
-    RuntimeCheck(
+    CHECK_HOST(
         input.dtype().code == Traits::kCode && input.dtype().bits == Traits::kBits && input.dtype().lanes == 1 &&
-            output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits && output.dtype().lanes == 1,
-        "SailIpcAllReduce dtype mismatch");
+        output.dtype().code == Traits::kCode && output.dtype().bits == Traits::kBits && output.dtype().lanes == 1)
+        << "SailIpcAllReduce dtype mismatch";
     const int64_t total_bytes = input.numel() * (input.dtype().bits / 8);
     const int64_t out_bytes = output.numel() * (output.dtype().bits / 8);
-    RuntimeCheck(
-        total_bytes > 0 && total_bytes % 16 == 0,
-        "SailIpcAllReduce payload size must be a positive multiple of 16 bytes");
-    RuntimeCheck(out_bytes == total_bytes, "Output byte size mismatch for AllReduce");
-    RuntimeCheck(World * total_bytes <= slot_stride_bytes, "SailIpcAllReduce payload exceeds workspace slot");
+    CHECK_HOST(total_bytes > 0 && total_bytes % 16 == 0)
+        << "SailIpcAllReduce payload size must be a positive multiple of 16 "
+           "bytes, got "
+        << total_bytes;
+    CHECK_HOST(out_bytes == total_bytes) << "Output byte size mismatch for AllReduce: got " << out_bytes
+                                         << ", expected " << total_bytes;
+    CHECK_HOST(World * total_bytes <= slot_stride_bytes)
+        << "SailIpcAllReduce payload (" << (World * total_bytes) << " B) exceeds workspace slot (" << slot_stride_bytes
+        << " B)";
     const int64_t total_u4 = total_bytes / 16;
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
