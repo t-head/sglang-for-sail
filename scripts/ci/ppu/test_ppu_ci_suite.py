@@ -290,8 +290,15 @@ class TestPPUCIWorkflow(unittest.TestCase):
             steps["evidence"]["run"],
         )
         self.assertIn(
-            "exec bash scripts/ci/ppu/run_recipe_cluster.sh", steps["cluster"]["run"]
+            "exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh",
+            steps["cluster"]["run"],
         )
+        trusted = next(
+            step
+            for step in sanity["steps"]
+            if step.get("name") == "Fetch trusted cluster orchestrator"
+        )
+        self.assertEqual(trusted["with"]["ref"], "${{ job.workflow_sha }}")
 
     def test_legacy_mode_is_explicit_and_separate_from_recipe_ci(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"

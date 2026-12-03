@@ -761,7 +761,6 @@ class PodSignalAndRetentionTest(unittest.TestCase):
         py_code = cluster_text[py_start:py_end]
         base_env = {
             **os.environ,
-            "PYTHONPATH": str(RUNNER_DIR),
             "TIER": "fast_sanity",
             "PPU_CI_SOURCE_SHA": "a" * 40,
             "PPU_CI_WORKER_ARTIFACT_DIR": "/tmp/worker-artifacts",
@@ -777,7 +776,7 @@ class PodSignalAndRetentionTest(unittest.TestCase):
         base_env.pop("PPU_CI_POD_STOP_GRACE_SECONDS", None)
 
         unset_res = subprocess.run(
-            [sys.executable, "-B", "-c", py_code],
+            [sys.executable, "-I", "-B", "-c", py_code, str(RUNNER_DIR)],
             cwd=REPO_ROOT,
             env=base_env,
             capture_output=True,
@@ -789,7 +788,7 @@ class PodSignalAndRetentionTest(unittest.TestCase):
 
         for valid in ("2", "25"):
             set_res = subprocess.run(
-                [sys.executable, "-B", "-c", py_code],
+                [sys.executable, "-I", "-B", "-c", py_code, str(RUNNER_DIR)],
                 cwd=REPO_ROOT,
                 env={**base_env, "PPU_CI_POD_STOP_GRACE_SECONDS": valid},
                 capture_output=True,
@@ -803,7 +802,7 @@ class PodSignalAndRetentionTest(unittest.TestCase):
 
         for bad in ("abc", "-1", "26", "30", "18446744073709551616"):
             bad_res = subprocess.run(
-                [sys.executable, "-B", "-c", py_code],
+                [sys.executable, "-I", "-B", "-c", py_code, str(RUNNER_DIR)],
                 cwd=REPO_ROOT,
                 env={**base_env, "PPU_CI_POD_STOP_GRACE_SECONDS": bad},
                 capture_output=True,

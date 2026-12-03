@@ -167,7 +167,7 @@ def main():
         _verify_retention_root(retention_root_raw, retention_source, os.environ)
     os.execvpe(
         "bash",
-        ["bash", "scripts/ci/ppu/run_recipe_cluster.sh"],
+        ["bash", str(Path(__file__).resolve().with_name("run_recipe_cluster.sh"))],
         {
             **os.environ,
             **values,

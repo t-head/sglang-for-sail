@@ -1136,9 +1136,14 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             root = Path(temp)
             scripts = root / "scripts/ci/ppu"
             scripts.mkdir(parents=True)
-            (scripts / "recipe_cluster_config.py").write_text("raise SystemExit(29)\n")
+            (scripts / "recipe_cluster_config.py").write_text("raise SystemExit(99)\n")
+            trusted = root / ".ppu-trusted-ci/scripts/ci/ppu"
+            trusted.mkdir(parents=True)
+            launcher = trusted / "run_recipe_cluster.sh"
+            shutil.copy2(REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh", launcher)
+            (trusted / "recipe_cluster_config.py").write_text("raise SystemExit(29)\n")
             process = subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh")],
+                ["bash", str(launcher)],
                 cwd=root,
                 env={
                     **os.environ,
@@ -1146,6 +1151,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
                         (str(Path(sys.executable).parent), os.environ["PATH"])
                     ),
                     "GITHUB_OUTPUT": str(root / "output"),
+                    "GITHUB_WORKSPACE": str(root),
                     "TIER": "fast_sanity",
                     "PPU_CI_PRIVATE_RESULTS_ROOT": str(root / "inherited"),
                     "PPU_CI_K8S_CONFIG_SHA256": "a" * 64,
@@ -3047,7 +3053,7 @@ fi
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 4}
+        expected_counts = {"pr-test-ppu.yml": 3, "nightly-test-ppu.yml": 4}
         for filename, expected_candidate_count in expected_counts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
@@ -7466,7 +7472,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         ) in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
                 ws = Path(temp)
-                scripts_dir = ws / "scripts/ci/ppu"
+                scripts_dir = ws / ".ppu-trusted-ci/scripts/ci/ppu"
                 scripts_dir.mkdir(parents=True)
                 shutil.copytree(REPO_ROOT / "test/ppu/policy", ws / "test/ppu/policy")
                 for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
@@ -7496,6 +7502,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "MODEL_KEY": model_key,
                     "TIER": "fast_sanity",
                     "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_WORKSPACE": str(ws),
                 }
                 if label in ("nightly_fail_on_success", "legacy_fail_on_success"):
                     proc_env["PYTHONOPTIMIZE"] = "1"

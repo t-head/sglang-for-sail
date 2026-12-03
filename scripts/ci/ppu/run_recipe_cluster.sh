@@ -3,9 +3,12 @@
 set -euo pipefail
 umask 077
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+export PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models"
+
 if [[ -n "${PPU_CI_K8S_CONFIG_SHA256:-}" &&
     "${PPU_CI_K8S_LOADED_CONFIG_SHA256:-}" != "$PPU_CI_K8S_CONFIG_SHA256" ]]; then
-    exec python3 -B scripts/ci/ppu/recipe_cluster_config.py
+    exec python3 -B "$SCRIPT_DIR/recipe_cluster_config.py"
 fi
 
 mode=${TIER:?}
@@ -99,7 +102,7 @@ PY
 
 record_runtime_image() {
     local public_digest
-    public_digest=$(python3 -B scripts/ci/ppu/recipe_image.py verify-pod "$1" \
+    public_digest=$(python3 -B "$SCRIPT_DIR/recipe_image.py" verify-pod "$1" \
         --expected-repo "$EXPECTED_IMAGE_REPO" \
         --expected-digest "$EXPECTED_IMAGE_DIGEST") || return 1
     if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
@@ -182,8 +185,8 @@ finish() {
         (( rc == 0 )) && export RECIPE_OUTCOME=success
         local candidate
         if ! candidate=$(mktemp 2>/dev/null) ||
-            ! python3 -B scripts/ci/ppu/recipe_report.py "$candidate" 2>/dev/null ||
-            ! python3 -B scripts/ci/ppu/recipe_publish.py "$candidate" \
+            ! python3 -B "$SCRIPT_DIR/recipe_report.py" "$candidate" 2>/dev/null ||
+            ! python3 -B "$SCRIPT_DIR/recipe_publish.py" "$candidate" \
                 ppu-public/legacy.json "$public_summary" >&3 2>/dev/null; then
             echo "::error::Single-device evidence could not be published" >&3
             rc=1
@@ -198,9 +201,9 @@ finish() {
     fi
     export RECIPE_OUTCOME=failure
     (( rc == 0 )) && export RECIPE_OUTCOME=success
-    python3 -B scripts/ci/ppu/recipe_report.py "$raw/public-candidate.json" || rc=1
+    python3 -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
     if [[ ! -f "$raw/public-candidate.json" ]] ||
-        ! python3 -B scripts/ci/ppu/recipe_publish.py "$raw/public-candidate.json" \
+        ! python3 -B "$SCRIPT_DIR/recipe_publish.py" "$raw/public-candidate.json" \
             ppu-public/recipe.json "$public_summary" >&3; then
         echo "::error::PPU cluster result could not be published" >&3
         rc=1
@@ -233,7 +236,7 @@ case "$mode" in
             OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
             *) exit 2 ;;
         esac
-        python3 -B scripts/ci/ppu/recipe_publish.py --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+        python3 -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
         INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
         INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
         INPUT_TIMEOUT_MINUTES=330
@@ -242,7 +245,7 @@ case "$mode" in
             EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
             [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
         fi
-        resolved_image_json=$(python3 -B scripts/ci/ppu/recipe_image.py resolve \
+        resolved_image_json=$(python3 -B "$SCRIPT_DIR/recipe_image.py" resolve \
             --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
             --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
         INPUT_IMAGE=$(jq -er '.pull_ref' <<< "$resolved_image_json")
@@ -261,12 +264,12 @@ case "$mode" in
         if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
             [[ -n "${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]
             [[ ! -e wheels ]]
-            RECIPE_TREE_SHA256=$(python3 -B scripts/ci/ppu/recipe_bundle.py checkout-digest "$PPU_CI_SOURCE_SHA")
+            RECIPE_TREE_SHA256=$(python3 -B "$SCRIPT_DIR/recipe_bundle.py" checkout-digest "$PPU_CI_SOURCE_SHA")
             [[ "$RECIPE_TREE_SHA256" =~ ^[0-9a-f]{64}$ ]]
             export PPU_CI_RECIPE_TREE_SHA256="$RECIPE_TREE_SHA256"
         else
             [[ -d wheels && ! -L wheels ]]
-            python3 -B scripts/ci/ppu/recipe_bundle.py check wheels "$PPU_CI_SOURCE_SHA"
+            python3 -B "$SCRIPT_DIR/recipe_bundle.py" check wheels "$PPU_CI_SOURCE_SHA"
         fi
         export PPU_CI_SKIP_WHEEL_INSTALL="$SKIP_WHEEL_INSTALL"
         if [[ "$mode" == model_sanity ]]; then
@@ -289,14 +292,14 @@ export INPUT_NODE_SELECTOR INPUT_NPROC_PER_NODE INPUT_TIMEOUT_MINUTES INPUT_IMAG
 export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
 PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
 export PPU_CI_WORKER_ARTIFACT_DIR
-USER_ENV_JSON=$(python3 -B - <<'PY'
+USER_ENV_JSON=$(python3 -I -B - "$SCRIPT_DIR" <<'PY'
 import json
 import os
 import re
 import sys
 from pathlib import PurePosixPath
 
-sys.path.insert(0, "scripts/ci/ppu")
+sys.path.insert(0, sys.argv[1])
 from recipe_cluster_config import PINNED_MODEL_REVISION_SPECS
 
 keys = ["TIER", "PPU_CI_SOURCE_SHA", "PPU_CI_WORKER_ARTIFACT_DIR"]
@@ -360,7 +363,7 @@ job_hash=$(printf '%s' "$raw" | sha256sum | cut -c1-16)
 export JOB_NAME="sglang-recipe-$job_hash"
 stage_dir=$(mktemp -d "${stage_root%/}/$JOB_NAME.XXXXXXXX")
 export SOURCE_STAGE_DIR="$stage_dir/source.tar.gz"
-tar -czf "$SOURCE_STAGE_DIR" --exclude='./.ppu-infra' --exclude='./.git/config' \
+tar -czf "$SOURCE_STAGE_DIR" --exclude='./.ppu-infra' --exclude='./.ppu-trusted-ci' --exclude='./.git/config' \
     --exclude='./.git/config.worktree' --exclude='./.git/hooks' \
     --exclude='./.git/modules' --exclude='./.git/worktrees' -C "$GITHUB_WORKSPACE" .
 run_backend cluster_submit "$infra/submit.sh"

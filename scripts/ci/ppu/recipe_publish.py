@@ -11,7 +11,10 @@ from pathlib import Path
 
 from recipe_diagnostics import PHASES
 
-MODEL_POLICY_ROOT = Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
+MODEL_POLICY_ROOT = Path(
+    os.environ.get("PPU_CI_POLICY_ROOT")
+    or Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
+)
 ALLOWED_ROUTES = {
     "native-build + sglang-release-runtime",
     "prebuilt-image",
