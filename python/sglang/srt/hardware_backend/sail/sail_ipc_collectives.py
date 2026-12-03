@@ -12,7 +12,10 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.communication.sail_ipc_collectives import (
     DEFAULT_TILES,
+    EPOCH_REGION_BYTES,
     FLAG_AND_EPOCH_PREFIX_BYTES,
+    FLAG_REGION_BYTES,
+    FLAG_SLOT_STRIDE_BYTES,
     MAX_ALLREDUCE_BYTES,
     MAX_SHARD_BYTES,
     MAX_WORLD_SIZE,
@@ -68,8 +71,11 @@ class SailIpcWorkspace:
         # Initialize teardown state first so __del__ never sees missing attributes
         # if validation below raises.
         self.closed = True
+        self.lib: Optional[CudaRTLibrary] = None
         self.pointer = None
         self.raw_ptrs: List[int] = []
+        self._stage_in: Optional[torch.Tensor] = None
+        self._stage_out: Optional[torch.Tensor] = None
 
         self.group = cpu_group
         self.world_size = dist.get_world_size(cpu_group)
@@ -79,7 +85,11 @@ class SailIpcWorkspace:
                 f"SailIpcWorkspace requires world_size in {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE}, "
                 f"got {self.world_size}"
             )
-        if tiles not in (16, 32, 64) or tiles * self.world_size * 128 > 65536:
+        if (
+            tiles not in (16, 32, 64)
+            or tiles * self.world_size * FLAG_SLOT_STRIDE_BYTES > FLAG_REGION_BYTES
+            or tiles * FLAG_SLOT_STRIDE_BYTES > EPOCH_REGION_BYTES
+        ):
             raise ValueError(
                 f"Unsupported tiles={tiles} for world_size={self.world_size}"
             )
@@ -95,11 +105,18 @@ class SailIpcWorkspace:
             if device is None
             else torch.device(device)
         )
-        self.lib = CudaRTLibrary()
 
         # Fixed per-slot stride: world_size * max_shard_bytes (dtype- and shape-agnostic)
         self.slot_stride_bytes = self.world_size * max_shard_bytes
         self.workspace_bytes = FLAG_AND_EPOCH_PREFIX_BYTES + 2 * self.slot_stride_bytes
+
+        # Reject multi-node groups before JIT compilation or device allocation.
+        peer_hosts = [None] * self.world_size
+        dist.all_gather_object(peer_hosts, socket.gethostname(), group=cpu_group)
+        if len(set(peer_hosts)) != 1:
+            raise RuntimeError(
+                "SailIpcWorkspace requires all ranks to reside on the same node"
+            )
 
         opened_peer_ptrs: List[int] = []
         try:
@@ -107,10 +124,20 @@ class SailIpcWorkspace:
                 local_err: Optional[str] = None
                 handle = None
                 try:
+                    self.lib = CudaRTLibrary()
                     if preload_fn is not None:
                         preload_fn()
                     self.pointer = self.lib.cudaMalloc(self.workspace_bytes)
                     self.lib.cudaMemset(self.pointer, 0, self.workspace_bytes)
+                    # Preallocate 256B-aligned staging buffers outside capture
+                    # so unaligned views require zero allocations during CUDA
+                    # Graph capture.
+                    self._stage_in = torch.empty(
+                        self.slot_stride_bytes, dtype=torch.uint8, device=self.device
+                    )
+                    self._stage_out = torch.empty(
+                        self.slot_stride_bytes, dtype=torch.uint8, device=self.device
+                    )
                     # Ensure asynchronous default-stream zeroing of flags/epochs
                     # completes before publishing IPC handles to peers.
                     torch.cuda.default_stream(self.device).synchronize()
@@ -121,20 +148,15 @@ class SailIpcWorkspace:
                 peer_info = [None] * self.world_size
                 dist.all_gather_object(
                     peer_info,
-                    (local_err, socket.gethostname(), handle),
+                    (local_err, handle),
                     group=cpu_group,
                 )
 
-                # Reject preload/allocation failures or multi-node groups symmetrically on every rank.
-                alloc_errors = [err for err, _, _ in peer_info if err is not None]
-                hosts = {host for _, host, _ in peer_info}
-                if alloc_errors or len(hosts) != 1:
-                    if alloc_errors:
-                        raise RuntimeError(
-                            f"SailIpcWorkspace initialization failed on peer: {alloc_errors[0]}"
-                        )
+                # Reject preload/allocation failures symmetrically on every rank.
+                alloc_errors = [err for err, _ in peer_info if err is not None]
+                if alloc_errors:
                     raise RuntimeError(
-                        "SailIpcWorkspace requires all ranks to reside on the same node"
+                        f"SailIpcWorkspace initialization failed on peer: {alloc_errors[0]}"
                     )
 
                 # Open peer IPC handles and build the device peer-pointer table inside
@@ -143,7 +165,7 @@ class SailIpcWorkspace:
                 raw_ptrs: List[int] = []
                 peers_tensor: Optional[torch.Tensor] = None
                 try:
-                    for i, (_, _, h) in enumerate(peer_info):
+                    for i, (_, h) in enumerate(peer_info):
                         if i == self.rank:
                             raw_ptrs.append(self.pointer.value)
                         else:
@@ -179,7 +201,9 @@ class SailIpcWorkspace:
         except Exception:
             # Safety net for unexpected transport/collective exceptions (e.g. Gloo timeout)
             # where the symmetric rollback above did not run.
-            if opened_peer_ptrs or self.pointer is not None:
+            self._stage_in = None
+            self._stage_out = None
+            if self.lib is not None and (opened_peer_ptrs or self.pointer is not None):
                 with torch.cuda.device(self.device):
                     if opened_peer_ptrs:
                         try:
@@ -199,8 +223,26 @@ class SailIpcWorkspace:
         close_fn = self.lib.lib.cudaIpcCloseMemHandle
         close_fn.restype = ctypes.c_int
         close_fn.argtypes = [ctypes.c_void_p]
+        errors: List[Exception] = []
         for ptr in ptrs:
-            self.lib.CUDART_CHECK(close_fn(ctypes.c_void_p(ptr)))
+            try:
+                self.lib.CUDART_CHECK(close_fn(ctypes.c_void_p(ptr)))
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def stage_input(self, t: torch.Tensor) -> torch.Tensor:
+        if t.data_ptr() % 16 == 0:
+            return t
+        buf = self._stage_in[: t.nbytes].view(t.dtype).view(t.shape)
+        buf.copy_(t)
+        return buf
+
+    def stage_output(self, t: torch.Tensor) -> Tuple[torch.Tensor, bool]:
+        if t.data_ptr() % 16 == 0:
+            return t, False
+        return self._stage_out[: t.nbytes].view(t.dtype).view(t.shape), True
 
     def all_gather(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         threads = select_threads(input_.nbytes)
@@ -225,17 +267,34 @@ class SailIpcWorkspace:
         if self.closed:
             return
         self.closed = True
+        self._stage_in = None
+        self._stage_out = None
+        errors: List[Exception] = []
         with torch.cuda.device(self.device):
-            torch.cuda.synchronize(self.device)
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception as exc:
+                # Record async CUDA error without skipping the collective barrier
+                # so healthy peers never hang waiting in teardown.
+                errors.append(exc)
             dist.barrier(group=self.group)
             peer_ptrs = [p for i, p in enumerate(self.raw_ptrs) if i != self.rank]
             try:
-                self._close_peer_ptrs(peer_ptrs)
+                if peer_ptrs:
+                    self._close_peer_ptrs(peer_ptrs)
+            except Exception as exc:
+                errors.append(exc)
             finally:
                 dist.barrier(group=self.group)
-                if self.pointer is not None:
-                    self.lib.cudaFree(self.pointer)
-                    self.pointer = None
+                if self.pointer is not None and self.lib is not None:
+                    try:
+                        self.lib.cudaFree(self.pointer)
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        self.pointer = None
+        if errors:
+            raise errors[0]
 
     def __del__(self):
         # Never call collective barriers inside GC; explicit close() handles teardown.
@@ -258,8 +317,12 @@ class SailIpcCollectiveManager:
 
     SPMD invariant (matching CustomAllreduce / pcie_ipc_comm / aiter): ranks in
     a collective group invoke collectives symmetrically with matching shapes,
-    16-byte aligned allocations, and warmup/capture stream schedules so local
-    eligibility checks avoid costly hot-path CPU barriers.
+    stream schedules, and single-stream serialization per workspace (the same
+    stream used to warm up and capture a graph also replays it, never executing
+    concurrently against eager calls on that workspace). Local eligibility
+    checks therefore avoid costly hot-path CPU barriers, while asymmetric
+    non-16-byte-aligned views are staged locally into preallocated workspace
+    buffers without allocating inside CUDA graph capture.
     """
 
     def __init__(
@@ -287,13 +350,19 @@ class SailIpcCollectiveManager:
             raise ValueError(f"Unknown collective kind={kind}")
 
     def _preload_workspace_kernels(self, kind: str, world_size: int) -> None:
-        # Preload every supported dtype and thread tier during symmetric
-        # workspace initialization so all ranks are guaranteed ready without
-        # hot-path CPU consensus barriers.
+        from functools import partial
+
+        from sglang.kernels.jit.utils.compile.parallel import parallel_compile
+
+        # Concurrently compile every supported dtype and thread tier during
+        # symmetric workspace initialization so all ranks are guaranteed ready
+        # without hot-path CPU consensus barriers.
         dtype_tags = (-1,) if kind == "all_gather" else REDUCE_DTYPE_TO_TAG.values()
-        for dtype_tag in dtype_tags:
-            for threads in PRELOAD_THREADS:
-                self._load_kernel(kind, world_size, dtype_tag, threads)
+        parallel_compile(
+            partial(self._load_kernel, kind, world_size, dtype_tag, threads)
+            for dtype_tag in dtype_tags
+            for threads in PRELOAD_THREADS
+        )
 
     def _get_workspace(
         self, kind: str, group, device: torch.device
@@ -360,11 +429,10 @@ class SailIpcCollectiveManager:
         ws = self._get_workspace("all_gather", group, input_.device)
         if ws is None:
             return False
-        in_buf = input_ if input_.data_ptr() % 16 == 0 else input_.clone()
-        out_aligned = output.data_ptr() % 16 == 0
-        out_buf = output if out_aligned else torch.empty_like(output)
+        in_buf = ws.stage_input(input_)
+        out_buf, staged_out = ws.stage_output(output)
         ws.all_gather(out_buf, in_buf)
-        if not out_aligned:
+        if staged_out:
             output.copy_(out_buf)
         return True
 
@@ -390,11 +458,10 @@ class SailIpcCollectiveManager:
         ws = self._get_workspace("reduce_scatter", group, input_.device)
         if ws is None:
             return False
-        in_buf = input_ if input_.data_ptr() % 16 == 0 else input_.clone()
-        out_aligned = output.data_ptr() % 16 == 0
-        out_buf = output if out_aligned else torch.empty_like(output)
+        in_buf = ws.stage_input(input_)
+        out_buf, staged_out = ws.stage_output(output)
         ws.reduce_scatter(out_buf, in_buf)
-        if not out_aligned:
+        if staged_out:
             output.copy_(out_buf)
         return True
 
@@ -422,17 +489,15 @@ class SailIpcCollectiveManager:
         ws = self._get_workspace("all_reduce", group, input_.device)
         if ws is None:
             return None
-        in_buf = input_ if input_.data_ptr() % 16 == 0 else input_.clone()
+        in_buf = ws.stage_input(input_)
         if out is None:
             result = torch.empty_like(input_)
             ws.all_reduce(result, in_buf)
             return result
-        if out.data_ptr() % 16 == 0:
-            ws.all_reduce(out, in_buf)
-            return out
-        tmp_out = torch.empty_like(out)
-        ws.all_reduce(tmp_out, in_buf)
-        out.copy_(tmp_out)
+        out_buf, staged_out = ws.stage_output(out)
+        ws.all_reduce(out_buf, in_buf)
+        if staged_out:
+            out.copy_(out_buf)
         return out
 
     def has_open_workspaces(self) -> bool:

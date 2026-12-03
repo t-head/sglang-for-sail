@@ -18,6 +18,27 @@ register_ppu_ci(
 )
 
 
+def _rank_order_sum_ref(
+    local_input: torch.Tensor, world_size: int, group=None
+) -> torch.Tensor:
+    """Compute exact rank-order (0..world_size-1) FP32-accumulated SUM reference."""
+    gathered = [torch.empty_like(local_input) for _ in range(world_size)]
+    dist.all_gather(gathered, local_input, group=group)
+    acc = gathered[0].float()
+    for peer_input in gathered[1:]:
+        acc = acc + peer_input.float()
+    return acc.to(local_input.dtype)
+
+
+def _rank_order_reduce_scatter_ref(
+    local_input: torch.Tensor, rank: int, world_size: int, group=None
+) -> torch.Tensor:
+    """Compute exact rank-order (0..world_size-1) FP32-accumulated ReduceScatter shard."""
+    shard_rows = local_input.shape[0] // world_size
+    local_sum = _rank_order_sum_ref(local_input, world_size, group=group)
+    return local_sum[rank * shard_rows : (rank + 1) * shard_rows].contiguous()
+
+
 def _worker_verify(rank: int, world_size: int, port: int):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -104,6 +125,8 @@ def _worker_verify(rank: int, world_size: int, port: int):
 
             ws_rs.reduce_scatter(out_rs, x)
             torch.cuda.synchronize()
+            expected_rs = _rank_order_reduce_scatter_ref(x, rank, world_size)
+            torch.testing.assert_close(out_rs, expected_rs, rtol=0, atol=0)
             cos = torch.nn.functional.cosine_similarity(
                 ref.float().flatten(), out_rs.float().flatten(), dim=0
             ).item()
@@ -153,6 +176,9 @@ def _worker_verify(rank: int, world_size: int, port: int):
                 f"AllReduce in-place vs out-of-place mismatch world={world_size} shape={shape} dtype={dtype}"
             )
 
+            expected_ar = _rank_order_sum_ref(x, world_size)
+            torch.testing.assert_close(out_oop, expected_ar, rtol=0, atol=0)
+
             cos = torch.nn.functional.cosine_similarity(
                 ref.float().flatten(), out_oop.float().flatten(), dim=0
             ).item()
@@ -179,10 +205,8 @@ def _worker_verify(rank: int, world_size: int, port: int):
         for idx, (shape, dtype) in enumerate(stress_specs):
             torch.manual_seed(4000 + rank * 29 + idx)
             x = torch.randn(shape, dtype=dtype, device="cuda") * 0.25
-            r = x.clone()
-            dist.all_reduce(r)
             stress_inputs.append(x)
-            stress_refs.append(r)
+            stress_refs.append(_rank_order_sum_ref(x, world_size))
         torch.cuda.synchronize()
         dist.barrier(group=cpu_group)
 
@@ -191,12 +215,7 @@ def _worker_verify(rank: int, world_size: int, port: int):
             ws_ar.all_reduce(o, x)
         torch.cuda.synchronize()
         for (shape, dtype), r, o in zip(stress_specs, stress_refs, stress_outs):
-            cos = torch.nn.functional.cosine_similarity(
-                r.float().flatten(), o.float().flatten(), dim=0
-            ).item()
-            assert cos > 0.9999, (
-                f"Mixed-shape/dtype stress failed world={world_size} ({shape},{dtype}) cos={cos}"
-            )
+            torch.testing.assert_close(o, r, rtol=0, atol=0)
 
         # 5. CUDA Graph capture & multi-replay safety for all 3 collectives
         for hidden_size, local_rows in ((6144, 2), (4096, 4)):
@@ -252,28 +271,38 @@ def _worker_verify(rank: int, world_size: int, port: int):
                 ws_rs.reduce_scatter(rs_out, rs_in)
                 ws_ar.all_reduce(ar_out, ar_in)
 
-            for _ in range(5):
+            for step in range(5):
+                torch.manual_seed(5100 + rank * 23 + step * 11 + local_rows)
+                ag_in.copy_(
+                    torch.randn(ag_in.shape, dtype=ag_in.dtype, device=ag_in.device)
+                )
+                rs_in.copy_(
+                    torch.randn(rs_in.shape, dtype=rs_in.dtype, device=rs_in.device)
+                    * 0.25
+                )
+                ar_in.copy_(
+                    torch.randn(ar_in.shape, dtype=ar_in.dtype, device=ar_in.device)
+                    * 0.25
+                )
+                dist.all_gather_into_tensor(ag_ref, ag_in)
+                rs_ref = _rank_order_reduce_scatter_ref(rs_in, rank, world_size)
+                ar_ref = _rank_order_sum_ref(ar_in, world_size)
                 ag_out.zero_()
                 rs_out.zero_()
                 ar_out.zero_()
                 torch.cuda.synchronize()
                 dist.barrier(group=cpu_group)
-                g.replay()
-                torch.cuda.synchronize()
+                with torch.cuda.stream(cap_stream):
+                    g.replay()
+                cap_stream.synchronize()
                 assert torch.equal(ag_ref.view(torch.uint8), ag_out.view(torch.uint8))
-                cos_rs = torch.nn.functional.cosine_similarity(
-                    rs_ref.float().flatten(), rs_out.float().flatten(), dim=0
-                ).item()
-                cos_ar = torch.nn.functional.cosine_similarity(
-                    ar_ref.float().flatten(), ar_out.float().flatten(), dim=0
-                ).item()
-                assert cos_rs > 0.9999 and cos_ar > 0.9999
+                torch.testing.assert_close(rs_out, rs_ref, rtol=0, atol=0)
+                torch.testing.assert_close(ar_out, ar_ref, rtol=0, atol=0)
 
         # 6. SailIpcCollectiveManager dispatch (all 3 ops, dtypes, byte cutoff, alignment, capture safety)
         torch.manual_seed(6000 + rank * 13)
         m_ar_in = torch.randn((8, 4096), dtype=torch.bfloat16, device="cuda") * 0.25
-        m_ar_ref = m_ar_in.clone()
-        dist.all_reduce(m_ar_ref)
+        m_ar_ref = _rank_order_sum_ref(m_ar_in, world_size)
         torch.cuda.synchronize()
         dist.barrier(group=cpu_group)
 
@@ -282,22 +311,17 @@ def _worker_verify(rank: int, world_size: int, port: int):
         m_ar_ip = m_ar_in.clone()
         assert manager.try_all_reduce(group_stub, m_ar_ip, out=m_ar_ip) is m_ar_ip
         torch.cuda.synchronize()
+        torch.testing.assert_close(m_ar_oop, m_ar_ref, rtol=0, atol=0)
         assert torch.equal(m_ar_oop.view(torch.uint8), m_ar_ip.view(torch.uint8))
 
         # FP16 and FP32 via manager reuse the same byte-addressed workspace
         for dt in (torch.float16, torch.float32):
             t_dt = torch.randn((4, 2048), dtype=dt, device="cuda") * 0.25
-            r_dt = t_dt.clone()
-            dist.all_reduce(r_dt)
+            r_dt = _rank_order_sum_ref(t_dt, world_size)
             o_dt = manager.try_all_reduce(group_stub, t_dt)
             assert o_dt is not None
             torch.cuda.synchronize()
-            assert (
-                torch.nn.functional.cosine_similarity(
-                    r_dt.float().flatten(), o_dt.float().flatten(), dim=0
-                ).item()
-                > 0.9999
-            )
+            torch.testing.assert_close(o_dt, r_dt, rtol=0, atol=0)
 
         # Above 128 KiB cutoff must fall back cleanly to PCCL (return None)
         m_ar_large = torch.randn((16, 6144), dtype=torch.bfloat16, device="cuda")
@@ -309,8 +333,7 @@ def _worker_verify(rank: int, world_size: int, port: int):
         aligned_vals = (
             torch.randn((1, 4096), dtype=torch.bfloat16, device="cuda") * 0.25
         )
-        aligned_ref = aligned_vals.clone()
-        dist.all_reduce(aligned_ref)
+        aligned_ref = _rank_order_sum_ref(aligned_vals, world_size)
         torch.cuda.synchronize()
         dist.barrier(group=cpu_group)
         if rank == 0:
@@ -324,12 +347,7 @@ def _worker_verify(rank: int, world_size: int, port: int):
         staged_out = manager.try_all_reduce(group_stub, staged_in)
         assert staged_out is not None
         torch.cuda.synchronize()
-        assert (
-            torch.nn.functional.cosine_similarity(
-                aligned_ref.float().flatten(), staged_out.float().flatten(), dim=0
-            ).item()
-            > 0.9999
-        )
+        torch.testing.assert_close(staged_out, aligned_ref, rtol=0, atol=0)
 
         # FP16 intermediate overflow regression: [40000, 40000, -40000, ...] must
         # accumulate in FP32 and yield finite 40000 rather than inf.
@@ -372,7 +390,11 @@ def _worker_verify(rank: int, world_size: int, port: int):
             fallback_res = manager.try_all_reduce(group_stub, m_ar_in)
             dummy.add_(1)
         assert fallback_res is None
-    finally:
+    except BaseException:
+        # Propagate rank-local assertion/runtime failures immediately without
+        # entering collective teardown that can hang healthy peers.
+        raise
+    else:
         manager.close_group(group_stub)
         ws_ag.close()
         ws_rs.close()
@@ -386,6 +408,7 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
         init_distributed_environment,
         init_model_parallel_group,
     )
+    from sglang.srt.environ import envs
     from sglang.srt.hardware_backend.sail.sail_ipc_collectives import (
         get_sail_ipc_collective_manager,
     )
@@ -408,18 +431,72 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
     mgr = get_sail_ipc_collective_manager()
 
     try:
+        # 0. Feature-flag and deterministic-mode bypass must fall back cleanly
+        #    before any Sail IPC workspaces are initialized.
+        with envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(False):
+            torch.manual_seed(50 + rank)
+            x_off = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
+            ref_off = x_off.clone()
+            dist.all_reduce(ref_off, group=tp.device_group)
+            out_off_ip = tp.all_reduce(x_off.clone())
+            out_off_oop = tp._all_reduce_out_place(x_off.clone(), "pynccl")
+            ag_in_off = torch.randn((2, 2048), dtype=torch.bfloat16, device="cuda")
+            ag_out_off = torch.empty(
+                (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+            )
+            ag_ref_off = torch.empty_like(ag_out_off)
+            dist.all_gather_into_tensor(ag_ref_off, ag_in_off, group=tp.device_group)
+            tp.all_gather_into_tensor(ag_out_off, ag_in_off)
+            rs_in_off = (
+                torch.randn((2 * world_size, 2048), dtype=torch.bfloat16, device="cuda")
+                * 0.25
+            )
+            rs_out_off = torch.empty((2, 2048), dtype=torch.bfloat16, device="cuda")
+            rs_ref_off = torch.empty_like(rs_out_off)
+            dist.reduce_scatter_tensor(rs_ref_off, rs_in_off, group=tp.device_group)
+            tp.reduce_scatter_tensor(rs_out_off, rs_in_off)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out_off_ip, ref_off, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(out_off_oop, ref_off, rtol=2e-2, atol=2e-2)
+            assert torch.equal(
+                ag_ref_off.view(torch.uint8), ag_out_off.view(torch.uint8)
+            )
+            torch.testing.assert_close(rs_out_off, rs_ref_off, rtol=2e-2, atol=2e-2)
+            assert len(mgr._workspaces) == 0, (
+                f"Expected no Sail IPC workspaces when disabled, got {mgr._workspaces}"
+            )
+
+        with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(True):
+            torch.manual_seed(60 + rank)
+            x_det = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
+            ref_det = x_det.clone()
+            dist.all_reduce(ref_det, group=tp.device_group)
+            out_det_ip = tp.all_reduce(x_det.clone())
+            out_det_oop = tp._all_reduce_out_place(x_det.clone(), "pynccl")
+            rs_in_det = (
+                torch.randn((2 * world_size, 2048), dtype=torch.bfloat16, device="cuda")
+                * 0.25
+            )
+            rs_out_det = torch.empty((2, 2048), dtype=torch.bfloat16, device="cuda")
+            rs_ref_det = torch.empty_like(rs_out_det)
+            dist.reduce_scatter_tensor(rs_ref_det, rs_in_det, group=tp.device_group)
+            tp.reduce_scatter_tensor(rs_out_det, rs_in_det)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out_det_ip, ref_det, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(out_det_oop, ref_det, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(rs_out_det, rs_ref_det, rtol=2e-2, atol=2e-2)
+            assert len(mgr._workspaces) == 0, (
+                f"Expected deterministic mode to bypass Sail IPC reduce ops, got {mgr._workspaces}"
+            )
+
         # 1. AllReduce <= 128 KiB -> hits Sail IPC (BF16 + FP16 + FP32)
         for dt in (torch.bfloat16, torch.float16, torch.float32):
             torch.manual_seed(100 + rank)
             x = torch.randn((4, 2048), dtype=dt, device="cuda") * 0.25
-            ref = x.clone()
-            dist.all_reduce(ref, group=tp.device_group)
+            ref = _rank_order_sum_ref(x, world_size, group=tp.device_group)
             out = tp.all_reduce(x.clone())
             torch.cuda.synchronize()
-            cos = torch.nn.functional.cosine_similarity(
-                ref.float().flatten(), out.float().flatten(), dim=0
-            ).item()
-            assert cos > 0.9999, f"tp.all_reduce dtype={dt} cos={cos}"
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
             r0 = out.clone()
             dist.broadcast(r0, src=0, group=tp.device_group)
             assert torch.equal(r0.view(torch.uint8), out.view(torch.uint8))
@@ -433,10 +510,7 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
         dist.all_reduce(ref_big, group=tp.device_group)
         out_big = tp.all_reduce(x_big.clone())
         torch.cuda.synchronize()
-        cos_big = torch.nn.functional.cosine_similarity(
-            ref_big.float().flatten(), out_big.float().flatten(), dim=0
-        ).item()
-        assert cos_big > 0.9999, f"tp.all_reduce fallback cos={cos_big}"
+        torch.testing.assert_close(out_big, ref_big, rtol=2e-2, atol=2e-2)
 
         # 3. AllGather -> hits Sail IPC
         ag_in = torch.randn((2, 4096), dtype=torch.bfloat16, device="cuda")
@@ -458,32 +532,109 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
             * 0.25
         )
         rs_out = torch.empty((2, 4096), dtype=torch.bfloat16, device="cuda")
-        rs_ref = torch.empty_like(rs_out)
-        dist.reduce_scatter_tensor(rs_ref, rs_in, group=tp.device_group)
+        rs_ref = _rank_order_reduce_scatter_ref(
+            rs_in, rank, world_size, group=tp.device_group
+        )
         tp.reduce_scatter_tensor(rs_out, rs_in)
         torch.cuda.synchronize()
-        cos_rs = torch.nn.functional.cosine_similarity(
-            rs_ref.float().flatten(), rs_out.float().flatten(), dim=0
-        ).item()
-        assert cos_rs > 0.9999, f"tp.reduce_scatter_tensor cos={cos_rs}"
+        torch.testing.assert_close(rs_out, rs_ref, rtol=0, atol=0)
         assert any(k[0] == "reduce_scatter" for k in mgr._workspaces), (
             "Expected Sail IPC reduce_scatter workspace"
         )
 
         # 5. Explicit outplace_all_reduce_method="pynccl" also hits Sail IPC
         x_exp = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
-        ref_exp = x_exp.clone()
-        dist.all_reduce(ref_exp, group=tp.device_group)
+        ref_exp = _rank_order_sum_ref(x_exp, world_size, group=tp.device_group)
         out_exp = tp._all_reduce_out_place(x_exp.clone(), "pynccl")
         torch.cuda.synchronize()
-        assert (
-            torch.nn.functional.cosine_similarity(
-                ref_exp.float().flatten(), out_exp.float().flatten(), dim=0
-            ).item()
-            > 0.9999
-        )
+        torch.testing.assert_close(out_exp, ref_exp, rtol=0, atol=0)
 
-        # 6. reset_context() must reject reset while Sail IPC workspaces remain open
+        # 6. Warmed-stream CUDA Graph capture & multi-replay through GroupCoordinator
+        #    with changed inputs per replay and an asymmetric unaligned view on rank 0
+        #    (verifying preallocated workspace staging requires zero allocations).
+        cap_stream = torch.cuda.Stream()
+        if rank == 0:
+            g_ar_raw = torch.empty(4 * 2048 + 4, dtype=torch.bfloat16, device="cuda")
+            g_ar_buf = g_ar_raw[1 : 1 + 4 * 2048].view(4, 2048)
+            assert g_ar_buf.data_ptr() % 16 != 0
+            g_ag_out_raw = torch.empty(
+                2 * world_size * 2048 + 4, dtype=torch.bfloat16, device="cuda"
+            )
+            g_ag_out = g_ag_out_raw[1 : 1 + 2 * world_size * 2048].view(
+                2 * world_size, 2048
+            )
+            assert g_ag_out.data_ptr() % 16 != 0
+        else:
+            g_ar_buf = torch.empty((4, 2048), dtype=torch.bfloat16, device="cuda")
+            g_ag_out = torch.empty(
+                (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+            )
+        g_ar_buf.zero_()
+        g_ag_in = torch.zeros((2, 2048), dtype=torch.bfloat16, device="cuda")
+        g_rs_in = torch.zeros(
+            (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+        )
+        g_rs_out = torch.empty((2, 2048), dtype=torch.bfloat16, device="cuda")
+
+        with torch.cuda.stream(cap_stream):
+            tp.all_reduce(g_ar_buf)
+            tp.all_gather_into_tensor(g_ag_out, g_ag_in)
+            tp.reduce_scatter_tensor(g_rs_out, g_rs_in)
+        cap_stream.synchronize()
+        dist.barrier(group=tp.cpu_group)
+
+        cap_stream_id = int(cap_stream.cuda_stream)
+        for kind in ("all_reduce", "all_gather", "reduce_scatter"):
+            assert any(
+                k[0] == kind and k[3] == cap_stream_id for k in mgr._workspaces
+            ), f"Expected warmed Sail IPC {kind} workspace on capture stream"
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=cap_stream):
+            g_ar_out = tp.all_reduce(g_ar_buf)
+            tp.all_gather_into_tensor(g_ag_out, g_ag_in)
+            tp.reduce_scatter_tensor(g_rs_out, g_rs_in)
+
+        for step in range(3):
+            torch.manual_seed(700 + rank * 31 + step * 7)
+            step_ar = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
+            step_ar_ref = _rank_order_sum_ref(
+                step_ar, world_size, group=tp.device_group
+            )
+
+            step_ag = torch.randn((2, 2048), dtype=torch.bfloat16, device="cuda")
+            step_ag_ref = torch.empty(
+                (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+            )
+            dist.all_gather_into_tensor(step_ag_ref, step_ag, group=tp.device_group)
+
+            step_rs = (
+                torch.randn((2 * world_size, 2048), dtype=torch.bfloat16, device="cuda")
+                * 0.25
+            )
+            step_rs_ref = _rank_order_reduce_scatter_ref(
+                step_rs, rank, world_size, group=tp.device_group
+            )
+
+            g_ar_buf.copy_(step_ar)
+            g_ag_in.copy_(step_ag)
+            g_ag_out.zero_()
+            g_rs_in.copy_(step_rs)
+            g_rs_out.zero_()
+            torch.cuda.synchronize()
+            dist.barrier(group=tp.cpu_group)
+
+            with torch.cuda.stream(cap_stream):
+                graph.replay()
+            cap_stream.synchronize()
+
+            torch.testing.assert_close(g_ar_out, step_ar_ref, rtol=0, atol=0)
+            assert torch.equal(
+                step_ag_ref.view(torch.uint8), g_ag_out.view(torch.uint8)
+            ), f"Graph replay step={step} all_gather mismatch"
+            torch.testing.assert_close(g_rs_out, step_rs_ref, rtol=0, atol=0)
+
+        # 7. reset_context() must reject reset while Sail IPC workspaces remain open
         try:
             reset_context()
             raise AssertionError(
@@ -491,7 +642,11 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
             )
         except RuntimeError:
             pass
-    finally:
+    except BaseException:
+        # Propagate rank-local assertion/runtime failures immediately without
+        # entering collective teardown that can hang healthy peers.
+        raise
+    else:
         tp.destroy()
         assert len(mgr._workspaces) == 0, f"Workspaces leaked: {mgr._workspaces}"
         reset_context()
