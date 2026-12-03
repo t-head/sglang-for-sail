@@ -3,6 +3,7 @@
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
+const NIGHTLY_PAIR = new Set(["run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
 
 function isSha(value) {
   return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
@@ -68,16 +69,31 @@ async function approvedPullRequest(github, context, label, ref) {
   if (pr.state !== "open" || pr.draft || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id ||
-      !labels.has("run-ci") || !labels.has(label)) return DENIED;
+      !labels.has(label)) return DENIED;
 
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
     ...context.repo, issue_number: pr.number, per_page: 100,
   });
-  const lastLabel = timeline.findLast(item =>
+  const labelIdx = timeline.findLastIndex(item =>
     (item.event === "labeled" || item.event === "unlabeled") &&
     item.label?.name === label
   );
+  const lastLabel = labelIdx >= 0 ? timeline[labelIdx] : undefined;
   if (lastLabel?.event !== "labeled") return DENIED;
+
+  const triggerLabel = context.payload.action === "labeled" ? context.payload.label?.name : "";
+  if (NIGHTLY_PAIR.has(label) && NIGHTLY_PAIR.has(triggerLabel) && triggerLabel !== label) {
+    // When Nightly and multi-node labels arrive closely together, defer to the later
+    // label event so only one run claims the combined/incremental multi-node request.
+    if (Array.isArray(eventPR.labels) && !eventPR.labels.some(item => item?.name === label)) {
+      return DENIED;
+    }
+    const triggerIdx = timeline.findLastIndex(item =>
+      (item.event === "labeled" || item.event === "unlabeled") &&
+      item.label?.name === triggerLabel
+    );
+    if (triggerIdx >= 0 && triggerIdx < labelIdx) return DENIED;
+  }
 
   // Repository activity timestamps are server receipt times. Commit dates can
   // predate a push or stay unchanged when a branch is force-pushed back.
