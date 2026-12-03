@@ -286,7 +286,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         steps = {step["id"]: step for step in sanity["steps"] if "id" in step}
         self.assertIn(
-            "recipe_publish.py --verify-only ppu-public/legacy.json",
+            'recipe_publish.py" --verify-only ppu-public/legacy.json',
             steps["evidence"]["run"],
         )
         self.assertEqual(
@@ -298,11 +298,11 @@ class TestPPUCIWorkflow(unittest.TestCase):
             "${{ steps.prepare.outputs.log_dir }}",
         )
         self.assertIn(
-            "exec bash scripts/ci/ppu/run_recipe_cluster.sh --prepare",
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare',
             steps["prepare"]["run"],
         )
         self.assertIn(
-            "exec bash scripts/ci/ppu/run_recipe_cluster.sh --finalize",
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize',
             steps["finalize"]["run"],
         )
         expected_cancelled = (

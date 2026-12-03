@@ -429,6 +429,16 @@ jobs:
           ref: 12efc34a3d8faacaf0da1039f76532aadd58d9fe
           path: .ppu-infra
           persist-credentials: false
+      - name: Fetch trusted cluster orchestrator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ppu-trusted-ci
+          sparse-checkout: |
+            scripts/ci/ppu
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -439,8 +449,10 @@ jobs:
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         shell: bash
         run: |
+          rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
+          mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash scripts/ci/ppu/run_recipe_cluster.sh --prepare
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
@@ -476,7 +488,13 @@ jobs:
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash scripts/ci/ppu/run_recipe_cluster.sh --finalize
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize
+      - name: Guarantee cluster cleanup on cancel or interrupt
+        if: always() && steps.prepare.outcome != 'skipped'
+        env:
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+        shell: bash
+        run: bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh"
       - name: Approve only the checked public evidence file
         id: evidence
         if: always() && steps.finalize.outcome != 'skipped'
@@ -484,8 +502,9 @@ jobs:
           CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |
+          export PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models"
           if [[ -f ppu-public/recipe.json && ! -L ppu-public/recipe.json ]] &&
-            python3 -B scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/recipe.json >/dev/null 2>&1 &&
+            python3 -B "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py" --verify-only ppu-public/recipe.json >/dev/null 2>&1 &&
             python3 -B - ppu-public/recipe.json <<'PY' >/dev/null 2>&1
           import json
           import os
@@ -581,6 +600,16 @@ jobs:
           ref: 12efc34a3d8faacaf0da1039f76532aadd58d9fe
           path: .ppu-infra
           persist-credentials: false
+      - name: Fetch trusted cluster orchestrator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ppu-trusted-ci
+          sparse-checkout: |
+            scripts/ci/ppu
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -591,8 +620,10 @@ jobs:
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         shell: bash
         run: |
+          rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
+          mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash scripts/ci/ppu/run_recipe_cluster.sh --prepare
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
@@ -628,7 +659,13 @@ jobs:
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash scripts/ci/ppu/run_recipe_cluster.sh --finalize
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize
+      - name: Guarantee cluster cleanup on cancel or interrupt
+        if: always() && steps.prepare.outcome != 'skipped'
+        env:
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+        shell: bash
+        run: bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh"
       - name: Approve only the checked public evidence file
         id: evidence
         if: always() && steps.finalize.outcome != 'skipped'
@@ -636,8 +673,9 @@ jobs:
           CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |
+          export PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models"
           if [[ -f ppu-public/recipe.json && ! -L ppu-public/recipe.json ]] &&
-            python3 -B scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/recipe.json >/dev/null 2>&1 &&
+            python3 -B "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py" --verify-only ppu-public/recipe.json >/dev/null 2>&1 &&
             python3 -B - ppu-public/recipe.json <<'PY' >/dev/null 2>&1
           import json
           import os
