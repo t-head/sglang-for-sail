@@ -22,8 +22,8 @@ formulation, which is also the cost the shape was chosen for.
 
 Run standalone on one PPU device::
 
-    python test/ppu/unit/test_step5_router_topk.py
-    python test/ppu/unit/test_step5_router_topk.py --bench
+    python test/registered/ppu/test_step5_router_topk.py
+    python test/registered/ppu/test_step5_router_topk.py --bench
 """
 
 import sys
@@ -33,6 +33,9 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.moe.step5_router_topk import Step5RouterTopKOp
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=10, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 NUM_EXPERTS = 352
@@ -285,7 +288,7 @@ def _bench(fn, iters=20, reps=5):
 
 def report_cost():
     op = Step5RouterTopKOp()
-    print(f"\n== per-call device time (us), one CTA per row, one warp")
+    print("\n== per-call device time (us), one CTA per row, one warp")
     print(f"{'rows':>6} {'shipped':>9} {'argmax':>9} {'speedup':>8}")
     for rows in (1, 4, 16, 64, 128, 256, 512, 1024, 4096, 8192):
         logits, bias = _inputs(rows, seed=1)

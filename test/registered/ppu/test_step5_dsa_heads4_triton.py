@@ -16,7 +16,7 @@ the exact same selection pattern against per-head Q.
 
 Run standalone on one idle PPU device::
 
-    python test/ppu/unit/test_step5_dsa_heads4_triton.py
+    python test/registered/ppu/test_step5_dsa_heads4_triton.py
 """
 
 import math
@@ -27,6 +27,9 @@ from sglang.kernels.ops.attention.step5.sparse_decode import (
     step5_sparse_decode_partials,
 )
 from sglang.kernels.ops.attention.step5.sparse_prefill import step5_sparse_prefill
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=20, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 SCALE = 1.0 / math.sqrt(192)
@@ -70,9 +73,9 @@ def _ref_decode(q, k, v, counts, packed, causal, rows, heads, max_phys_regions):
             s = (K @ q[r, h].float()) * SCALE
             m = s.max()
             p = torch.exp(s - m)
-            l = p.sum()
-            out[r, h] = (p[:, None] * V).sum(0) / l
-            lse[r, h] = m + torch.log(l)
+            total = p.sum()
+            out[r, h] = (p[:, None] * V).sum(0) / total
+            lse[r, h] = m + torch.log(total)
     return out, lse
 
 
@@ -134,9 +137,9 @@ def _ref_prefill(
                 s = (K @ q[row, h].float()) * SCALE
                 m = s.max()
                 p = torch.exp(s - m)
-                l = p.sum()
-                out[row, h] = (p[:, None] * V).sum(0) / l
-                lse[row, h] = m + torch.log(l)
+                total = p.sum()
+                out[row, h] = (p[:, None] * V).sum(0) / total
+                lse[row, h] = m + torch.log(total)
     return out, lse
 
 

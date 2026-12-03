@@ -26,8 +26,8 @@ has to keep, and ``--bench`` reports where the time actually goes:
 
 Run standalone on one PPU device::
 
-    python test/ppu/unit/test_step5_selection_topk.py
-    python test/ppu/unit/test_step5_selection_topk.py --bench
+    python test/registered/ppu/test_step5_selection_topk.py
+    python test/registered/ppu/test_step5_selection_topk.py --bench
 """
 
 import sys
@@ -44,6 +44,9 @@ from sglang.kernels.ops.attention.step5.selection_triton import launch as pack_r
 from sglang.kernels.ops.attention.step5.sparse_metadata import (
     step5_pack_decode_regions,
 )
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=450, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 TOPK = 512

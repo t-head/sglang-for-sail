@@ -3,7 +3,7 @@
 Only meaningful on a PPU host where the JIT radix selector module builds;
 the script reports SKIP otherwise.
 
-    python test/ppu/unit/bench_step5_dsa_radix_selector.py
+    python test/registered/ppu/bench_step5_dsa_radix_selector.py
 """
 
 import torch
@@ -12,6 +12,9 @@ from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.ops.attention.step5.selection_ppu import (
     _jit_step5_radix_module,
 )
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 TOPK = 512
 REGION_BLOCK = 8
@@ -74,5 +77,6 @@ def benchmark(rows: int, width: int, stage: str):
 
 if __name__ == "__main__":
     if not torch.cuda.is_available() or not _available():
-        raise SystemExit("SKIP: the JIT radix selector is not available")
-    benchmark.run()
+        print("SKIP: the JIT radix selector is not available")
+    else:
+        benchmark.run()

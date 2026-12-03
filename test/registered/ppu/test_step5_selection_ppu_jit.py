@@ -17,8 +17,8 @@ hand-off must keep:
 
 Run standalone on one PPU device::
 
-    python test/ppu/unit/test_step5_selection_ppu_jit.py
-    python test/ppu/unit/test_step5_selection_ppu_jit.py --bench
+    python test/registered/ppu/test_step5_selection_ppu_jit.py
+    python test/registered/ppu/test_step5_selection_ppu_jit.py --bench
 """
 
 import sys
@@ -30,6 +30,9 @@ from sglang.kernels.ops.attention.step5.selection_ppu import (
     allocate_step5_ppu_selector_workspace,
     can_use_step5_selection_ppu,
 )
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=25, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 TOPK = 512

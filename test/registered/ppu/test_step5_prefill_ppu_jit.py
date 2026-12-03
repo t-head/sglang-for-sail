@@ -18,8 +18,8 @@ pin what the hand-off must keep:
 
 Run standalone on one PPU device::
 
-    python test/ppu/unit/test_step5_prefill_ppu_jit.py
-    python test/ppu/unit/test_step5_prefill_ppu_jit.py --bench
+    python test/registered/ppu/test_step5_prefill_ppu_jit.py
+    python test/registered/ppu/test_step5_prefill_ppu_jit.py --bench
 """
 
 import sys
@@ -31,6 +31,10 @@ from sglang.kernels.ops.attention.step5.prefill_ppu import (
     can_use_step5_prefill_ppu,
     step5_sparse_prefill_ppu,
 )
+from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=30, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 HEAD_DIM = 192
@@ -236,6 +240,9 @@ def bench(heads=8, rows=64, live=512, iters=50):
 
 
 def main():
+    if not torch.cuda.is_available() or not is_sail() or get_device_sm() != 89:
+        print("SKIP: native Step5 prefill requires 890P")
+        return
     heads = 8
     if not can_use_step5_prefill_ppu(*_qkv(2, 8, 64, seed=0)[:2]):
         raise SystemExit("JIT Step5 sparse prefill is unavailable on this device")

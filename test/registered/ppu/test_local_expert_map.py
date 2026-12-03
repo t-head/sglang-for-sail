@@ -14,8 +14,8 @@ dispatcher relies on:
 
 Run standalone on one idle PPU device::
 
-    python test/ppu/unit/test_local_expert_map.py
-    python test/ppu/unit/test_local_expert_map.py --bench
+    python test/registered/ppu/test_local_expert_map.py
+    python test/registered/ppu/test_local_expert_map.py --bench
 """
 
 import sys
@@ -24,6 +24,9 @@ import unittest
 import torch
 
 from sglang.kernels.ops.moe.local_expert_map import local_expert_lookup
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=10, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 NUM_EXPERTS = 352
@@ -152,6 +155,7 @@ if __name__ == "__main__":
     assert torch.cuda.is_available(), "needs a CUDA/PPU device"
     bench = "--bench" in sys.argv
     sys.argv = [a for a in sys.argv if a != "--bench"]
-    unittest.main(verbosity=2, exit=False)
+    result = unittest.main(verbosity=2, exit=False).result
     if bench:
         report_cost()
+    sys.exit(0 if result.wasSuccessful() else 1)

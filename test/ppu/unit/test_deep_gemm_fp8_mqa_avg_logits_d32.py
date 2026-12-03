@@ -1,4 +1,4 @@
-"""Standalone regression for PPU DeepGEMM FP8 avg-MQA illegal access at D32.
+"""Standalone regression for the PPU DeepGEMM FP8 avg-MQA dimension contract.
 
 Dependencies: Python stdlib, torch, and the PPU deep_gemm package. No SGLang
 imports or helpers, pytest dependency, model weights, or server are needed.
@@ -14,14 +14,9 @@ Minimal single-case entry (same container requirement):
     python3 test/ppu/unit/test_deep_gemm_fp8_mqa_avg_logits_d32.py \
         --case 32 128 32 --output-dir "$PPU_DEV_RUN_DIR/deep-gemm-d32-single"
 
-Default suite: three D32 repro shapes, plus D64/D128 controls. This is a
-version-pinned reproducer for the legacy clean_logits/global-column ABI, not
-a smoke test for the current compressed-output API. On the tested older PPU
-deep-gemm 0.0.0 build, all three D32 cases raised illegal memory access, while
-the three D64/D128 controls completed without importing SGLang. Those failures
-remain failures. Current API documentation rejects D32 before kernel dispatch;
-do not interpret an unsupported-keyword error on a newer build as the old
-device fault. Use test_qsa_ppu_compressed_logits.py for current API coverage.
+The compressed-output API must reject D32 with an explicit head-dimension
+error, without poisoning the device context. The D64/D128 controls compare
+each valid compressed row prefix against an independent FP64 reference.
 Raw logs, phase markers, inputs' metadata, and results are retained.
 """
 
@@ -108,10 +103,6 @@ def _worker(rows, keys, dim, output_dir):
         k_ref = k8.float().double() * ks.double()[:, None]
         expected = torch.relu(torch.einsum("mhd,nd->mnh", q_ref, k_ref)).sum(-1)
         expected /= math.sqrt(dim)
-        columns = torch.arange(keys)[None, :]
-        valid = (columns >= starts[:, None]) & (columns < ends[:, None])
-        expected.masked_fill_(~valid, -float("inf"))
-
         phase("device_input_copy")
         q_device, k_device = q8.cuda(), k8.cuda()
         qs_device, ks_device = qs.cuda(), ks.cuda()
@@ -146,25 +137,43 @@ def _worker(rows, keys, dim, output_dir):
         record["pre_call_sync_passed"] = True
 
         phase("native_call")
-        actual = native(
-            q_device,
-            (k_device, ks_device),
-            starts_device,
-            ends_device,
-            clean_logits=True,
-            q_scale=qs_device,
-            logits_dtype=torch.float32,
-        )
+        try:
+            actual = native(
+                q_device,
+                (k_device, ks_device),
+                starts_device,
+                ends_device,
+                max_seqlen_k=keys,
+                q_scale=qs_device,
+                logits_dtype=torch.float32,
+            )
+        except RuntimeError as error:
+            if dim != 32 or "requires logical head_dim=64 or 128" not in str(error):
+                raise
+            phase("unsupported_dimension_rejected")
+            torch.cuda.synchronize()
+            record.update(
+                status="passed",
+                expected_error=str(error),
+                post_call_sync_passed=True,
+            )
+            print(json.dumps(record), flush=True)
+            return 0
+
         phase("native_synchronize")
         torch.cuda.synchronize()
         record["post_call_sync_passed"] = True
 
         phase("result_validation")
+        assert dim != 32, "D32 must be rejected with a head-dimension error"
         assert actual.dtype == torch.float32 and tuple(actual.shape) == (rows, keys)
         actual = actual.cpu().double()
-        assert torch.equal(torch.isneginf(actual), ~valid), "invalid logits mask"
-        assert bool(torch.isfinite(actual[valid]).all()), "nonfinite valid logits"
-        a, b = actual[valid], expected[valid]
+        # Output column zero represents the row's start. Padding is unspecified.
+        columns = torch.arange(keys)[None, :]
+        valid_rows, offsets = (columns < (ends - starts)[:, None]).nonzero(as_tuple=True)
+        a = actual[valid_rows, offsets]
+        b = expected[valid_rows, starts[valid_rows] + offsets]
+        assert bool(torch.isfinite(a).all()), "nonfinite valid logits"
         denominator = (a.square() + b.square()).sum()
         diff = float((a - b).square().sum() / denominator) if denominator else 0.0
         record.update(
@@ -238,7 +247,7 @@ class TestDeepGemmFp8MqaAvgLogitsD32(unittest.TestCase):
         self.assertEqual(code, 0, f"{name}: {report}\n{output[-6000:]}")
         self.assertEqual(report.get("status"), "passed", report)
 
-    def test_d32_shapes(self):
+    def test_d32_is_rejected(self):
         for rows, keys in ((3, 7), (32, 128), (17, 91)):
             with self.subTest(rows=rows, keys=keys, dim=32):
                 self._run_case(rows, keys, 32)

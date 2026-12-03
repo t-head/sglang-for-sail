@@ -14,7 +14,7 @@ e.g. ``tokenizer.tokenize(" capital")[0].startswith("Ġ")`` for byte-level BPE.
 
 Run standalone::
 
-    python test/ppu/unit/test_step5_tokenizer_detect.py
+    python test/registered/unit/test_step5_tokenizer_detect.py
 """
 
 import json
@@ -29,6 +29,9 @@ from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.hf_transformers import tokenizer as tokenizer_module
 from sglang.srt.hf_transformers.tokenizer import _is_step5_checkpoint
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _write_config(directory: str, text: str) -> str:
