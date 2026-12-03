@@ -18,7 +18,7 @@ def fused_hc():
         pytest.skip("requires SAIL")
     from sglang.kernels.ops.gemm import hc_gated_mega
 
-    if not hc_gated_mega._device_supported(torch.cuda.current_device()):
+    if not hc_gated_mega.gated_hc_device_supported(torch.cuda.current_device()):
         pytest.skip("requires PPU SM89 with 39 SMs")
     return hc_gated_mega.run_gated_hc
 
