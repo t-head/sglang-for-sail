@@ -563,6 +563,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         layer_idx: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
         kda_dwdp: Optional[KdaDwdp] = None,
+        shared_comm_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
         # K3 allocates one weight slot per logical expert. Online relocation
@@ -580,6 +581,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
+        self.shared_comm_stream = shared_comm_stream
 
         self.use_latent_moe = _uses_latent_moe(config)
         # Merged front weight ([H, gate_up + E + latent]), built after weight
@@ -772,6 +774,13 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             self._ep_a2a
             and self.shared_experts is not None
             and self.alt_stream is not None
+        )
+        self._sail_shared_tp_comm_overlap = (
+            is_sail()
+            and self._sbo_shared_overlap
+            and self._shared_experts_tp_comm
+            and self.use_latent_moe
+            and self.shared_comm_stream is not None
         )
 
         if self.use_latent_moe:
@@ -1022,7 +1031,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         mma_type = _mega_moe_mma_type(self.experts)
         buf = self._mega_moe_buffer()
 
-        topk_ids_dtype = torch.int64 if is_sail() else torch.int32
+        topk_ids_dtype = torch.int32
         if num_tokens > 0:
             topk_ids_in = topk_output.topk_ids.to(topk_ids_dtype)
             topk_weights_in = topk_output.topk_weights.to(torch.float32)
@@ -1035,7 +1044,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             )
 
         valid_rows = None
-        if valid_token_count is not None and (is_sail() or mma_type == "mxf4xmxf4"):
+        if not is_sail() and valid_token_count is not None and mma_type == "mxf4xmxf4":
             # The graph bucket is static; its live CP prefix changes on replay.
             # Mask NaNs as well as routes before quantization/dispatch.
             valid_rows = (
@@ -1243,7 +1252,12 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             routed,
         )
 
-    def _ep_front_overlap(self, hidden_states: torch.Tensor):
+    def _ep_front_overlap(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        valid_token_count: Optional[torch.Tensor] = None,
+    ):
         """Overlap the exact fp32 gate+top-k with the latent down projection.
 
         The side stream is joined before returning. It is then free for the
@@ -1275,7 +1289,12 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         self.alt_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.alt_stream):
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_kwargs = (
+                {"num_token_non_padded": valid_token_count}
+                if valid_token_count is not None
+                else {}
+            )
+            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
 
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         current_stream.wait_stream(self.alt_stream)
@@ -1387,10 +1406,14 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         defer_sbo_record_stream = not (
             is_sail() and not torch.cuda.is_current_stream_capturing()
         )
+        sail_shared_comm_overlap = (
+            self._sail_shared_tp_comm_overlap and hidden_states.shape[0] > 0
+        )
         shared_input = None
         shared_output = None
         shared_event = None
         shared_compute_event = None
+        shared_ag_event = None
 
         def issue_shared():
             nonlocal shared_input, shared_output, shared_event
@@ -1407,11 +1430,14 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 return
             if self._sbo_shared_overlap:
                 current_stream = torch.cuda.current_stream()
-                # Keep HCCL collectives on the current stream. The alternate
-                # stream only executes the shared-expert MLP.
-                shared_input = hidden_states
-                if self._shared_experts_tp_comm:
-                    shared_input = self._gather_shared_expert_inputs(hidden_states)
+                # Keep HCCL collectives on the current stream unless SAIL
+                # already overlapped the shared-expert all-gather with the front.
+                if shared_ag_event is not None:
+                    current_stream.wait_event(shared_ag_event)
+                else:
+                    shared_input = hidden_states
+                    if self._shared_experts_tp_comm:
+                        shared_input = self._gather_shared_expert_inputs(hidden_states)
                 if defer_sbo_record_stream:
                     shared_input.record_stream(self.alt_stream)
                 self.alt_stream.wait_stream(current_stream)
@@ -1477,7 +1503,11 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             current_stream.wait_event(shared_event)
             if defer_sbo_record_stream or fine_grained_overlap:
                 shared_output.record_stream(current_stream)
-            if self._shared_experts_tp_comm and not fine_grained_overlap:
+            if (
+                self._shared_experts_tp_comm
+                and not fine_grained_overlap
+                and not sail_shared_comm_overlap
+            ):
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
                 )
@@ -1486,12 +1516,24 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         # hidden_states is the decoder layer's post-attention RMSNorm output.
         if _is_npu and self._sbo_shared_overlap:
             issue_shared()
+        elif sail_shared_comm_overlap:
+            # Overlap shared-expert all-gather on shared_comm_stream with the
+            # local front compute (gate + TopK + latent down-proj); joined back
+            # to current_stream in issue_shared() before MegaMoE starts.
+            self.shared_comm_stream.wait_stream(torch.cuda.current_stream())
+            if defer_sbo_record_stream:
+                hidden_states.record_stream(self.shared_comm_stream)
+            with torch.cuda.stream(self.shared_comm_stream):
+                shared_input = self._gather_shared_expert_inputs(hidden_states)
+                shared_ag_event = self.shared_comm_stream.record_event()
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
         routed_input = self._ep_front(hidden_states)
         if routed_input is None and not fine_grained_overlap:
-            routed_input = self._ep_front_overlap(hidden_states)
+            routed_input = self._ep_front_overlap(
+                hidden_states, valid_token_count=valid_token_count
+            )
         topk_output = None
         if routed_input is not None:
             topk_output, routed_input = routed_input
@@ -1503,7 +1545,12 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             # or tiny_gemm_bf16); non-CUDA falls back to F.linear (bf16). The
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            topk_kwargs = (
+                {"num_token_non_padded": valid_token_count}
+                if valid_token_count is not None
+                else {}
+            )
+            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
         if not (_is_npu and self._sbo_shared_overlap):
             issue_shared()
 
@@ -1537,6 +1584,15 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             # launches; the collective itself has already completed above.
             out = hidden_states.new_empty((0, hidden_states.shape[1]))
         else:
+            if sail_shared_comm_overlap:
+                # MegaMoE has finished on current_stream; overlap shared-expert
+                # reduce-scatter on alt_stream with local latent RMSNorm + up_proj.
+                self.alt_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self._reduce_scatter_shared_experts(
+                        shared_output, hidden_states
+                    )
+                    shared_event = self.alt_stream.record_event()
             latent = self._reduce_latent(expert_output)
             # up_proj is replicated, so the routed output is now fully reduced.
             out, _ = self.routed_expert_up_proj(latent)
@@ -3283,6 +3339,9 @@ class KimiK3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 alt_stream=alt_streams[0] if alt_streams is not None else None,
                 kda_dwdp=kda_dwdp,
+                shared_comm_stream=(
+                    alt_streams[2] if alt_streams is not None else None
+                ),
             )
         else:
             self.mlp = KimiK3MLP(
