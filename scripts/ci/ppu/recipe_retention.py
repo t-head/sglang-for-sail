@@ -43,6 +43,9 @@ OPTIONAL_FILES = (
     "results/page-cache-warm.log",
     "results/sglang_serve_fast_2l.log",
     "results/sglang_serve_fast_full.log",
+    "results/deepgemm-cold-server.log",
+    "results/deepgemm-cold-summary.json",
+    "results/deepgemm-cache-ab.json",
     "results/sglang_serve_model_sanity.log",
 )
 

@@ -58,6 +58,9 @@ on:
       tier:
         type: string
         default: model_sanity
+      deepgemm_cache_ab:
+        type: boolean
+        default: false
       skip_wheel_build:
         type: boolean
         default: false
@@ -517,6 +520,7 @@ jobs:
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
+      PPU_CI_DEEPGEMM_CACHE_AB: ${{ inputs.deepgemm_cache_ab }}
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
       PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}

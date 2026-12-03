@@ -438,6 +438,14 @@ else:
     if os.environ["TIER"] == "model_sanity":
         keys += ["PPU_CI_GSM8K_PATH"]
 values = {key: os.environ[key] for key in keys}
+if os.environ.get("PPU_CI_DEEPGEMM_CACHE_AB") == "true":
+    if (
+        values["TIER"] != "fast_sanity"
+        or values.get("MODEL_KEY") != "qwen3.8-flash-next"
+        or values.get("RECIPE_NNODES") != "1"
+    ):
+        raise ValueError("DeepGEMM A/B requires single-node qwen3.8-flash-next Fast Sanity")
+    values["PPU_CI_DEEPGEMM_CACHE_AB"] = "true"
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -457,6 +465,7 @@ for key, value in values.items():
         raise ValueError("invalid worker input")
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
+        "PPU_CI_DEEPGEMM_CACHE_AB",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
