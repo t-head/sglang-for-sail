@@ -1705,6 +1705,29 @@ class MQALayer(MqaAttentionBase):
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
+    def accepts_ppu_mhc_token_fp8_input(self) -> bool:
+        if not (
+            _is_sail
+            and _is_cuda
+            and self.is_dsv41
+            and self.fuse_wqa_wkv
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_TOKEN_FP8.get()
+        ):
+            return False
+        projection = self.wqkv_a
+        # Require the loaded W8A8 PerChannel contract. Blockwise FP8, MXFP8
+        # and BF16 use their original activation formats.
+        scale = getattr(projection, "weight_scale", None)
+        return (
+            isinstance(projection.quant_method, W8A8Fp8LinearMethod)
+            and projection.weight.dtype == torch.float8_e4m3fn
+            and projection.weight.shape
+            == (self.hidden_size, self.q_lora_rank + self.head_dim)
+            and scale is not None
+            and scale.dtype == torch.float32
+            and scale.numel() == projection.weight.shape[1]
+        )
+
     def _wq_b_uses_flashinfer_mxfp8(self) -> bool:
         method = self.wq_b.quant_method
         backend = getattr(method, "mxfp8_dense_backend", None)

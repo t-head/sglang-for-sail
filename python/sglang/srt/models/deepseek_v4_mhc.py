@@ -32,6 +32,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
+    can_use_mega_mhc_token_fp8,
     try_mhc_mega_boundary,
 )
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
@@ -161,12 +162,18 @@ class HcNormed(NamedTuple):
     rows: torch.Tensor
 
 
+class HcTokenFP8Input(NamedTuple):
+    values: torch.Tensor
+    scale: torch.Tensor
+    output_dtype: torch.dtype
+
+
 class HcQuantized(NamedTuple):
     """Normed, and already quantized for the sublayer's first projection."""
 
     rows: torch.Tensor
-    # An Mxfp8SwizzledInput (FlashInfer 128x4) or a DeepGEMM-packed (fp8, scale) pair.
-    pair: Tuple[torch.Tensor, torch.Tensor]
+    # FlashInfer 128x4 / DeepGEMM MXFP8, or a separate E4M3 + FP32 row-scale tuple.
+    pair: Tuple[torch.Tensor, torch.Tensor] | HcTokenFP8Input
 
 
 HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
@@ -269,6 +276,8 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    accepts_token_fp8: bool = False
+    accepts_shared_token_fp8: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -300,6 +309,14 @@ def mega_moe_input_of(
     return partial(mega_moe_input_target, mlp, forward_batch=forward_batch)
 
 
+def accepts_shared_token_fp8(layer) -> bool:
+    if not envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_TOKEN_FP8.get():
+        return False
+    from sglang.srt.layers.moe.mega_moe import accepts_ppu_mhc_shared_fp8_input
+
+    return accepts_ppu_mhc_shared_fp8_input(getattr(layer, "mlp", None))
+
+
 def make_boundary(
     norm: RMSNorm,
     *,
@@ -308,6 +325,8 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    accepts_token_fp8: bool = False,
+    accepts_shared_token_fp8: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -326,6 +345,8 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        accepts_token_fp8=accepts_token_fp8,
+        accepts_shared_token_fp8=accepts_shared_token_fp8,
     )
 
 
@@ -523,6 +544,17 @@ def combine(
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
     return _combine(hc, state, quantized)
+
+
+def combine_attention(hc: HcSubLayer, state: HcState, attention):
+    shortcut = state.input
+    if isinstance(shortcut, HcQuantized) and isinstance(shortcut.pair, HcTokenFP8Input):
+        # Keep BF16 rows for Indexer/Compressor even when wqkv_a skips quantization.
+        pair = shortcut.pair if attention.accepts_ppu_mhc_token_fp8_input() else None
+        return shortcut.rows, pair
+    quantized = [] if attention.accepts_mxfp8_swizzled_input() else None
+    rows = combine(hc, state, quantized)
+    return rows, quantized[0] if quantized else None
 
 
 def _combine(
@@ -745,11 +777,19 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    token_fp8 = (
+        next is not None
+        and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
+        and not (next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]))
+        and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
+    )
     if (
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
+        # Release uses the local-extend guard for the legacy boundary. Only the
+        # explicit FP8 Decode/Verify opt-in can bypass it.
+        and (next.extend or token_fp8)
         and next.hc.cfg.pre_from_prev
         and next.hc.cfg.mult == cfg.mult
         and next.hc.cfg.hidden == cfg.hidden
@@ -758,12 +798,17 @@ def _post_fusion(
         and y.shape[0] > 0
     ):
         next_hc = next.hc
-        y_fp8 = y_sf = moe_input = None
+        y_fp8 = y_sf = y_token_sf = moe_input = None
         if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
             y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                 *y.shape,
                 y.device,
                 flashinfer=deepgemm_pair_takes_flashinfer(),
+            )
+        elif token_fp8:
+            y_fp8 = torch.empty_like(y, dtype=torch.float8_e4m3fn)
+            y_token_sf = torch.empty(
+                (y.shape[0], 1), device=y.device, dtype=torch.float32
             )
         elif next.mega_moe_input is not None:
             moe_input = next.mega_moe_input(y)
@@ -784,16 +829,29 @@ def _post_fusion(
             y_fp8=y_fp8,
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
+            y_token_sf=y_token_sf,
         )
         if result is not None:
             updated, normalized, stats = result
             # Pre belongs to this post; input/stats belong to the next rows.
             # Existing take_rows/with_residual/release own their lifecycle.
             if y_fp8 is not None:
+                pair = (
+                    HcTokenFP8Input(y_fp8, y_token_sf, normalized.dtype)
+                    if y_token_sf is not None
+                    else deepgemm_mxfp8_linear_input(y_fp8, y_sf)
+                )
+                if y_token_sf is not None and next.accepts_shared_token_fp8:
+                    from sglang.srt.layers.moe.mega_moe import MEGA_MOE_SHARED_FP8_TAG
+
+                    # Only reuse quantization on this exact, untransported tensor.
+                    # Torch views/copies drop the tag and use BF16 as before.
+                    setattr(normalized, MEGA_MOE_SHARED_FP8_TAG, pair)
+                    return HcState(updated, pre, HcNormed(normalized), stats)
                 return HcState(
                     updated,
                     pre,
-                    HcQuantized(normalized, deepgemm_mxfp8_linear_input(y_fp8, y_sf)),
+                    HcQuantized(normalized, pair),
                     stats,
                 )
             if moe_input is not None:
