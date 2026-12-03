@@ -5,7 +5,9 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["index_stride", "slot_stride", "slot_width", "pool_size"]
+)
 def _compact_fa3_fp8_slots(
     indices,
     row_sequences,
@@ -14,10 +16,10 @@ def _compact_fa3_fp8_slots(
     requests,
     slots,
     counts,
-    index_stride: tl.constexpr,
-    slot_stride: tl.constexpr,
-    slot_width: tl.constexpr,
-    pool_size: tl.constexpr,
+    index_stride,
+    slot_stride,
+    slot_width,
+    pool_size,
     topk: tl.constexpr,
     live_table: tl.constexpr,
     BLOCK: tl.constexpr,
