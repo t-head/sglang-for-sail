@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
+const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
+
+const ROOT = path.resolve(__dirname, "../../..");
 
 const head = "a".repeat(40);
 const other = "b".repeat(40);
@@ -95,7 +100,7 @@ test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },
     f => { f.pr.state = "closed"; },
-    f => { f.pr.labels.shift(); },
+    f => { f.pr.labels = [{name: "run-ci"}]; },
     f => { f.pr.labels.pop(); },
     f => { f.pr.base.ref = "main"; },
     f => { f.pr.head.sha = other; },
@@ -402,4 +407,117 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
   // Dedicated fresh run-ci-ppu-multinode label from a maintainer approves the PR SHA.
   const multi = fixture("run-ci-ppu-multinode");
   assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head});
+});
+
+test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]) {
+    const single = fixture(label);
+    single.pr.labels = [{name: label}];
+    assert.deepEqual(await approved.resolve(single), {approved: true, sha: head});
+
+    const dual = fixture(label);
+    dual.pr.labels = [{name: "run-ci"}, {name: label}];
+    assert.deepEqual(await approved.resolve(dual), {approved: true, sha: head});
+
+    const runCiOnly = fixture(label);
+    runCiOnly.pr.labels = [{name: "run-ci"}];
+    assert.equal(await approved(runCiOnly), false);
+  }
+});
+
+test("two-event workflow routing ignores subsequent run-ci labeling on release/v1.0.0", () => {
+  const prWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/pr-test-ppu.yml"), "utf8");
+  const nightlyWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/nightly-test-ppu.yml"), "utf8");
+
+  assert.doesNotMatch(prWorkflow, /\["run-ci","run-ci-ppu"\]/);
+  assert.match(prWorkflow, /contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)/);
+  assert.doesNotMatch(nightlyWorkflow, /\["run-ci","run-ci-ppu-nightly","run-ci-ppu-multinode"\]/);
+  assert.match(nightlyWorkflow, /contains\(fromJSON\('\["run-ci-ppu-nightly","run-ci-ppu-multinode"\]'\), github\.event\.label\.name\)/);
+});
+
+test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branches on t-head/sglang-for-sail", async () => {
+  const failed = [{
+    check: {name: "Lint", quoteErrors: false, hint: "Run pre-commit locally."},
+    run: {id: 101, html_url: "https://github.com/t-head/sglang-for-sail/actions/runs/101"},
+  }];
+  for (const pr of [
+    {base: {ref: "release/v1.0.0"}},
+    {base: {ref: "feat/child"}, stack: {base: {ref: "release/v0.5.23"}}},
+  ]) {
+    const theadBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.match(theadBody, /apply the `run-ci-ppu` label only/);
+    assert.match(theadBody, /do not add `run-ci`/);
+  }
+
+  for (const pr of [{base: {ref: "sail_ci_cd"}}, {base: {ref: "main"}}, null]) {
+    const nonPpuBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.doesNotMatch(nonPpuBody, /run-ci-ppu/);
+  }
+
+  const upstreamBody = await buildBody(
+    {},
+    {repo: {owner: "sgl-project", repo: "sglang"}},
+    head,
+    failed,
+    {base: {ref: "release/v1.0.0"}},
+  );
+  assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
+});
+
+test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give single-run ownership across both orders", async () => {
+  for (const [firstLabel, secondLabel] of [
+    ["run-ci-ppu-nightly", "run-ci-ppu-multinode"],
+    ["run-ci-ppu-multinode", "run-ci-ppu-nightly"],
+  ]) {
+    // 1) Second label lands before first inner approval reads live PR labels / timeline.
+    const firstOverlap = fixture(firstLabel);
+    firstOverlap.context.payload.action = "labeled";
+    firstOverlap.context.payload.label = {name: firstLabel};
+    firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}];
+    firstOverlap.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    firstOverlap.timeline.splice(
+      0,
+      firstOverlap.timeline.length,
+      {event: "labeled", label: {name: firstLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:01:00Z"},
+      {event: "labeled", label: {name: secondLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:02:00Z"},
+    );
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
+
+    // 2) Both labels appear in webhook snapshot simultaneously (first event still defers second label).
+    firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
+
+    // 3) Second label event approves both labels and owns multi-node scheduling.
+    const secondEvent = fixture(secondLabel);
+    secondEvent.context.payload.action = "labeled";
+    secondEvent.context.payload.label = {name: secondLabel};
+    secondEvent.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
+    secondEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    secondEvent.timeline.splice(0, secondEvent.timeline.length, ...firstOverlap.timeline);
+    assert.deepEqual(await approved.resolve({...secondEvent, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...secondEvent, label: secondLabel}), {approved: true, sha: head});
+
+    // 4) Non-paired synchronize / run-ci notifications preserve dual-label approval.
+    const syncEvent = fixture(firstLabel);
+    syncEvent.context.payload.action = "synchronize";
+    delete syncEvent.context.payload.label;
+    syncEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    syncEvent.timeline.splice(0, syncEvent.timeline.length, ...firstOverlap.timeline);
+    assert.deepEqual(await approved.resolve({...syncEvent, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...syncEvent, label: secondLabel}), {approved: true, sha: head});
+  }
 });
