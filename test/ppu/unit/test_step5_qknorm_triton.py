@@ -146,19 +146,33 @@ class TestStep5QKNormTriton(unittest.TestCase):
         )
 
     def test_fused_store_is_bit_exact(self):
-        qkv, qw, kw, positions, cache = _make_case(heads=8, rotary_width=64)
-        tokens = qkv.shape[0]
-        slots = 64
+        for heads, rotary_width, tokens in (
+            (8, 64, 37),
+            (16, 192, 31),
+            (16, 192, 513),
+            (8, 192, 513),
+            (4, 64, 513),
+        ):
+            with self.subTest(heads=heads, rotary_width=rotary_width, tokens=tokens):
+                self._check_fused_store(heads, rotary_width, tokens)
+
+    def _check_fused_store(self, heads, rotary_width, tokens):
+        qkv, qw, kw, positions, cache = _make_case(heads, rotary_width, tokens)
+        slots = tokens + 16
         k_cache = torch.randn(slots, HEAD_DIM, dtype=torch.bfloat16, device=DEV)
-        v_cache = torch.randn(slots, HEAD_DIM, dtype=torch.bfloat16, device=DEV)
+        v_cache = torch.randn_like(k_cache)
         # Half the rows are skipped so both the store and the skip are covered.
-        loc = torch.arange(tokens, dtype=torch.int64, device=DEV) % slots
+        loc = torch.arange(tokens, dtype=torch.int64, device=DEV)
         loc[1::2] = -1
         before_k, before_v = k_cache.clone(), v_cache.clone()
         written = loc >= 0
-        _, k, v = step5_qknorm_rope(
+        q, k, v = step5_qknorm_rope(
             qkv, qw, kw, positions, cache, eps=EPS, kv_write=(k_cache, v_cache, loc)
         )
+        ref_q, ref_k, ref_v = _reference(qkv, qw, kw, positions, cache, heads)
+        torch.testing.assert_close(q, ref_q, atol=TOL, rtol=TOL)
+        torch.testing.assert_close(k, ref_k, atol=TOL, rtol=TOL)
+        torch.testing.assert_close(v, ref_v, atol=0, rtol=0)
         torch.cuda.synchronize()
         self.assertTrue(
             bool((k_cache[loc[written]] == k[written, 0]).all()),
