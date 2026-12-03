@@ -350,10 +350,11 @@ class TestLightPerf(unittest.TestCase):
             cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"],
             [str(shard) for shard in range(10)],
         )
-        pr_jobs = yaml.load(
+        pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(),
             Loader=yaml.BaseLoader,
-        )["jobs"]
+        )
+        pr_jobs = pr_workflow["jobs"]
         ppu_call = pr_jobs["ppu-unit-test"]
         self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
         self.assertEqual(
@@ -361,6 +362,31 @@ class TestLightPerf(unittest.TestCase):
             pr_jobs["ppu-fast-sanity"]["with"]["wheel_artifact_id"],
         )
         self.assertIn("ppu-unit-test", pr_jobs["pr-test-ppu-finish"]["needs"])
+        light_perf_call = pr_jobs["ppu-light-perf"]
+        self.assertEqual(light_perf_call["needs"], ppu_call["needs"])
+        self.assertEqual(light_perf_call["uses"], ppu_call["uses"])
+        self.assertEqual(
+            light_perf_call["with"], {**ppu_call["with"], "tier": "light_perf"}
+        )
+        self.assertEqual(
+            light_perf_call["if"],
+            ppu_call["if"].replace("run_ppu_unit_tests", "run_light_perf"),
+        )
+        pr_dispatch = pr_workflow["on"]["workflow_dispatch"]["inputs"]
+        for key in ("type", "default"):
+            self.assertEqual(
+                pr_dispatch["run_light_perf"][key],
+                pr_dispatch["run_ppu_unit_tests"][key],
+            )
+        finish = pr_jobs["pr-test-ppu-finish"]
+        self.assertIn("ppu-light-perf", finish["needs"])
+        finish_env = finish["steps"][0]["env"]
+        self.assertEqual(
+            finish_env["REQUIRE_LIGHT_PERF"],
+            finish_env["REQUIRE_PPU_UNIT"].replace(
+                "run_ppu_unit_tests", "run_light_perf"
+            ),
+        )
 
     def test_unit_test_summaries_include_only_the_requested_details(self):
         from unit_test_summary import read_failures, write_cpu_summary
@@ -11390,6 +11416,28 @@ const policy = req('./ppu_approval.cjs');
         self.assertEqual(pr_out["has_single_node"], "true")
         self.assertEqual(pr_out["has_810e"], "true")
         self.assertEqual(pr_out["has_multi_node"], "true")
+        for event_name, pr_head in (
+            ("pull_request_target", sha),
+            ("workflow_dispatch", ""),
+        ):
+            with self.subTest(light_perf_event=event_name):
+                proc, output = exec_plan(
+                    "",
+                    event_name=event_name,
+                    tier="light_perf",
+                    pr_head=pr_head,
+                    wheel_id="111",
+                    workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(output["artifact"], "111")
+                self.assertEqual(output["run_id"], "123")
+                self.assertEqual(output["skip_wheel_install"], "false")
+                self.assertEqual(output["has_single_node"], "true")
+                self.assertEqual(output["has_810e"], "true")
+                self.assertEqual(
+                    json.loads(output["all_models"]), select("light_perf")
+                )
         m890_models = {
             m["model"] for m in json.loads(m890_out["all_models"])["include"]
         }
