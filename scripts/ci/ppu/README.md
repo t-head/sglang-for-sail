@@ -46,7 +46,7 @@ ID and links it into the private offline cache used by the test.
 | PR labels | Unit tests |
 | --- | --- |
 | `run-ci` + `run-ci-cpu-unit` | CPU suite via PR CPU Unit Tests |
-| `run-ci` + `run-ci-ppu` | PPU suite alongside Fast Sanity, reusing the candidate wheel |
+| `run-ci-ppu` | PPU suite alongside Fast Sanity, reusing the candidate wheel |
 
 The same maintainer approval rules apply to both label combinations. For GitHub
 to dispatch the standalone CPU PR workflow, the default branch must contain
@@ -115,7 +115,17 @@ cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
 | `glm-5.3-flash` | 890P | 8 cards, TP8 |
 | `glm-5.3` | 890P | 8 cards, TP8 |
 
-In GitHub Actions, open **Nightly Test (PPU)** and click **Run workflow**.
+On a PR, `run-ci-ppu` schedules all Light Perf policies
+alongside Fast Sanity and PPU Unit Tests after approval of the current head.
+Light Perf reuses the PR's candidate wheel and must pass the PR PPU check.
+
+To add Light Perf to a manual PR workflow run, open **PR Test (PPU)**,
+click **Run workflow**, select the branch, and enable `run_light_perf`.
+The job runs all eight Light Perf policies and shares the wheel with the
+selected sanity workload. `model_filter` on this workflow applies to sanity.
+`run_ppu_unit_tests` can be enabled in the same run.
+
+For standalone Light Perf runs, open **Nightly Test (PPU)** and click **Run workflow**.
 Select a branch with the Light Perf changes, set `tier` to `light_perf`,
 and optionally enter comma-separated `model_filter` values from the table.
 A blank filter runs all eight policies. CI builds the candidate wheel
@@ -125,7 +135,7 @@ The job summary shows case status and measured throughput for each input shape.
 Benchmark logs and JSONL measurements are retained in the private results
 directory under the `light_perf` tier.
 
-For manual Light Perf and Unit Tests, **Use workflow from** selects the
+For manual Light Perf and Unit Tests in Nightly, **Use workflow from** selects the
 workflow revision. Leave `target_ref` blank to test that revision, or enter
 `yuhe/v1.0.0`, a protected `release/*` branch, or the current head SHA of
 one of those branches. Cross-branch dispatch requires repository write access.
@@ -170,7 +180,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
+| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
 | Multi-node flagship dummy smoke (Fast Sanity) | Dispatch `pr-test-ppu.yml` or `nightly-test-ppu.yml` (`tier=fast_sanity`) with `model_filter=qwen3.8-2.4t-mxfp4` | Dummy-weight 2x8 Fast Sanity on the explicitly requested multi-node flagship |

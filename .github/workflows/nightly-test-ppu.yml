@@ -123,12 +123,14 @@ jobs:
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
       inputs.tier != 'cpu_unit_test' &&
-      (inputs.tier != 'light_perf' || github.event_name == 'workflow_dispatch') &&
-      (inputs.tier != 'ppu_unit_test' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request_target') &&
+      ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
+       github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request_target') &&
       (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' ||
        github.event.action != 'labeled' ||
-       (inputs.tier == 'ppu_unit_test' && contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) ||
-       (inputs.tier != 'ppu_unit_test' && contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name)))
+       ((inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') &&
+        contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) ||
+       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') &&
+        contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name)))
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
