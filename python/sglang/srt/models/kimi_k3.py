@@ -864,32 +864,58 @@ class KimiK3MoE(nn.Module):
         buf = self._mega_moe_buffer()
 
         topk_ids_dtype = torch.int64 if is_sail() else torch.int32
-        if num_tokens > 0:
-            topk_ids_in = topk_output.topk_ids.to(topk_ids_dtype)
-            topk_weights_in = topk_output.topk_weights.to(torch.float32)
-        else:
-            topk_ids_in = routed_input.new_empty(
-                (0, self._mega_top_k), dtype=topk_ids_dtype
-            )
-            topk_weights_in = routed_input.new_empty(
-                (0, self._mega_top_k), dtype=torch.float32
-            )
-
+        use_fused_sail_pad_mask = (
+            is_sail()
+            and num_tokens > 0
+            and valid_token_count is not None
+            and envs.SGLANG_OPT_SAIL_MEGAMOE_FUSED_PAD_MASK.get()
+        )
         valid_rows = None
-        if valid_token_count is not None and (is_sail() or mma_type == "mxf4xmxf4"):
-            # The graph bucket is static; its live CP prefix changes on replay.
-            # Mask NaNs as well as routes before quantization/dispatch.
-            valid_rows = (
-                torch.arange(num_tokens, device=routed_input.device) < valid_token_count
+        if use_fused_sail_pad_mask:
+            from sglang.kernels.ops.moe.ppu_mega_moe_mask import (
+                fuse_mega_moe_pre_dispatch_mask,
             )
-            routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
-            topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
-            topk_weights_in = topk_weights_in.masked_fill(~valid_rows[:, None], 0)
 
-        if is_sail():
-            routed_input = routed_input.contiguous()
-            topk_ids_in = topk_ids_in.contiguous()
-            topk_weights_in = topk_weights_in.contiguous()
+            routed_input, topk_ids_in, topk_weights_in = (
+                fuse_mega_moe_pre_dispatch_mask(
+                    routed_input,
+                    topk_output.topk_ids,
+                    topk_output.topk_weights,
+                    valid_token_count,
+                    topk_ids_dtype=topk_ids_dtype,
+                )
+            )
+        else:
+            if num_tokens > 0:
+                topk_ids_in = topk_output.topk_ids.to(topk_ids_dtype)
+                topk_weights_in = topk_output.topk_weights.to(torch.float32)
+            else:
+                topk_ids_in = routed_input.new_empty(
+                    (0, self._mega_top_k), dtype=topk_ids_dtype
+                )
+                topk_weights_in = routed_input.new_empty(
+                    (0, self._mega_top_k), dtype=torch.float32
+                )
+
+            if valid_token_count is not None and (
+                is_sail() or mma_type == "mxf4xmxf4"
+            ):
+                # The graph bucket is static; its live CP prefix changes on replay.
+                # Mask NaNs as well as routes before quantization/dispatch.
+                valid_rows = (
+                    torch.arange(num_tokens, device=routed_input.device)
+                    < valid_token_count
+                )
+                routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
+                topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
+                topk_weights_in = topk_weights_in.masked_fill(
+                    ~valid_rows[:, None], 0
+                )
+
+            if is_sail():
+                routed_input = routed_input.contiguous()
+                topk_ids_in = topk_ids_in.contiguous()
+                topk_weights_in = topk_weights_in.contiguous()
 
         dispatch_args = (
             routed_input,
@@ -960,13 +986,25 @@ class KimiK3MoE(nn.Module):
         y = y[:num_tokens]
         # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
         # the combine writes zeros for a row with no route, so only mxf4 masks.
-        if valid_rows is not None:
-            y.masked_fill_(~valid_rows[:, None], 0)
-        if not self.experts.should_fuse_routed_scaling_factor_in_topk:
-            if (
-                self.routed_scaling_factor is not None
-                and self.routed_scaling_factor != 1.0
-            ):
+        needs_routed_scale = (
+            not self.experts.should_fuse_routed_scaling_factor_in_topk
+            and self.routed_scaling_factor is not None
+            and self.routed_scaling_factor != 1.0
+        )
+        if use_fused_sail_pad_mask:
+            from sglang.kernels.ops.moe.ppu_mega_moe_mask import (
+                fuse_mega_moe_post_combine_mask_,
+            )
+
+            fuse_mega_moe_post_combine_mask_(
+                y,
+                valid_token_count,
+                float(self.routed_scaling_factor) if needs_routed_scale else 1.0,
+            )
+        else:
+            if valid_rows is not None:
+                y.masked_fill_(~valid_rows[:, None], 0)
+            if needs_routed_scale:
                 y.mul_(self.routed_scaling_factor)
         return y
 

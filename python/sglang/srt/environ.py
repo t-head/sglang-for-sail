@@ -2341,6 +2341,9 @@ class Envs:
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
+    # Opt-in: fuse Kimi MegaMoE pre-dispatch cast/padding mask and post-combine
+    # mask on PPU into single Triton launches.
+    SGLANG_OPT_SAIL_MEGAMOE_FUSED_PAD_MASK = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
     SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)
