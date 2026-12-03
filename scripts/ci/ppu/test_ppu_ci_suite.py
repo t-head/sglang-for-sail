@@ -455,6 +455,31 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             str(val),
                             f"{wf_name} jobs.{job_id}.steps.{key}",
                         )
+                job_steps = job.get("steps") or []
+                for idx, step in enumerate(job_steps):
+                    if str(step.get("uses", "")).startswith(
+                        "t-head/ci-infra/cluster-run@"
+                    ):
+                        prep = next(
+                            (s for s in job_steps if s.get("id") == "prepare"), None
+                        )
+                        self.assertIsNotNone(prep, f"{wf_name}:{job_id}")
+                        opt_in = (prep.get("env") or {}).get(
+                            "PPU_CI_FORWARD_EXECUTION_TIMEOUT"
+                        ) == "true"
+                        self.assertEqual(
+                            opt_in,
+                            "execution_timeout_minutes" in (step.get("with") or {}),
+                            f"{wf_name}:{job_id}",
+                        )
+                    if "cleanup_recipe_cluster.sh" in str(step.get("run", "")):
+                        self.assertTrue(
+                            any(
+                                "--finalize" in str(later.get("run", ""))
+                                for later in job_steps[idx + 1 :]
+                            ),
+                            f"{wf_name}:{job_id} missing post-cleanup finalize recovery",
+                        )
 
     def test_legacy_mode_is_explicit_and_separate_from_recipe_ci(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"

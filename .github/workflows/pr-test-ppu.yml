@@ -390,6 +390,21 @@ jobs:
           CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
         shell: bash
         run: bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh"
+      - name: Recover unarchived evidence after interrupted finalize
+        if: always() && steps.prepare.outcome != 'skipped' && steps.finalize.outcome != 'success'
+        env:
+          WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled' || steps.finalize.outcome == 'cancelled') && 'true' || 'false' }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome == 'cancelled' && 'cancelled' || 'failure' }}
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          CLUSTER_JOB_STATUS: ${{ steps.cluster.outputs.job_status }}
+          CLUSTER_QUEUE_SECONDS: ${{ steps.cluster.outputs.queue_duration_seconds }}
+        shell: bash
+        run: |
+          if [[ ! -f "$RUNNER_TEMP/ppu-archive-committed.json" && -f "$RUNNER_TEMP/ppu-cluster-context.json" ]]; then
+            export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+            timeout 60s bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize || true
+          fi
       - name: Approve only the checked single-device evidence file
         id: evidence
         if: always() && steps.finalize.outcome != 'skipped'
