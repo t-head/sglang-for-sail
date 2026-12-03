@@ -25,11 +25,10 @@ class TestMegaMHCPPU(CustomTestCase):
             raise unittest.SkipTest("SAIL SM80+ is required")
         from sglang.kernels.ops.layernorm.mhc_mega import can_use_mega_mhc_prefill
         from sglang.srt.environ import envs
+        from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
-        cls.batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True)
-        )
+        cls.batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         with envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
             if not can_use_mega_mhc_prefill(cls.batch):
                 raise unittest.SkipTest("compatible JIT DeepGEMM MegaMHC is required")
@@ -70,7 +69,9 @@ class TestMegaMHCPPU(CustomTestCase):
             variance_size_override=None,
         )
         hc = mhc.HcSubLayer(cfg, fn, scale, base, norm)
-        next_boundary = mhc.make_boundary(norm, accepts_mxfp8=False, hc=hc, extend=True)
+        next_boundary = mhc.make_boundary(
+            norm, accepts_mxfp8=False, hc=hc, extend=mhc.is_local_extend(self.batch)
+        )
         with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
             state = mhc._post_fusion(
                 hc, x, residual, (pre, post, comb), next_boundary, self.batch
@@ -97,7 +98,7 @@ class TestMegaMHCPPU(CustomTestCase):
             rand((hidden,)).bfloat16(),
         ]
 
-    def reference(self, args):
+    def reference(self, args, *, rms_eps=1e-6, sinkhorn_iters=10):
         torch = self.torch
         x, residual, pre, post, comb, fn, scale, base, weight = args
         updated = (
@@ -111,7 +112,7 @@ class TestMegaMHCPPU(CustomTestCase):
             mixes = updated.flatten(1).float() @ fn.T
         finally:
             torch.backends.cuda.matmul.allow_tf32 = old_tf32
-        mixes *= torch.rsqrt(updated.float().square().mean((1, 2)) + 1e-6)[:, None]
+        mixes *= torch.rsqrt(updated.float().square().mean((1, 2)) + rms_eps)[:, None]
         scales = torch.cat(
             [scale[0].expand(4), scale[1].expand(4), scale[2].expand(16)]
         )
@@ -120,12 +121,12 @@ class TestMegaMHCPPU(CustomTestCase):
         next_post = mixes[:, 4:8].sigmoid() * 2
         next_comb = mixes[:, 8:].reshape(-1, 4, 4).softmax(-1) + 1e-6
         next_comb /= next_comb.sum(-2, keepdim=True) + 1e-6
-        for _ in range(9):
+        for _ in range(sinkhorn_iters - 1):
             next_comb /= next_comb.sum(-1, keepdim=True) + 1e-6
             next_comb /= next_comb.sum(-2, keepdim=True) + 1e-6
         normalized = (
             collapsed.float()
-            * torch.rsqrt(collapsed.float().square().mean(1) + 1e-6)[:, None]
+            * torch.rsqrt(collapsed.float().square().mean(1) + rms_eps)[:, None]
             * weight.float()
         ).bfloat16()
         return updated, normalized, next_pre, next_post, next_comb
@@ -150,6 +151,23 @@ class TestMegaMHCPPU(CustomTestCase):
                     / (got.square() + want.square()).sum().clamp_min(1e-30)
                 ).item()
                 self.assertLess(diff, 5e-5)
+
+    def test_decode_and_verify_numerics(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True):
+            for mode, rows in (
+                (ForwardMode.DECODE, 1),
+                (ForwardMode.DECODE, 65),
+                (ForwardMode.TARGET_VERIFY, 32),
+                (ForwardMode.TARGET_VERIFY, 256),
+            ):
+                with self.subTest(mode=mode, rows=rows):
+                    self.batch = SimpleNamespace(forward_mode=mode)
+                    args = self.make_inputs(rows)
+                    state = self.boundary(*args, 1e-20, 1e-6, 1e-20, 20)
+                    expected = self.reference(args, rms_eps=1e-20, sinkhorn_iters=20)
+                    self.assert_numerics(self.flatten_result(state), expected)
 
     def test_two_shifted_boundaries(self):
         with self.torch.no_grad():
@@ -194,6 +212,75 @@ class TestMegaMHCPPU(CustomTestCase):
             graph.replay()
             torch.cuda.synchronize()
             self.assert_numerics(self.flatten_result(result), self.reference(args))
+
+    def test_sm89_replays_independent_and_precomputed_stats(self):
+        from sglang.kernels.ops.layernorm.mhc import split_bf16_hc_weight
+        from sglang.srt.hardware_backend.sail.attention import (  # noqa: F401
+            ppu_mhc_prenorm_hooks,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+        from sglang.srt.plugins.hook_registry import HookRegistry
+
+        mhc, torch = self.mhc, self.torch
+        if not mhc.supports_sail_decode_stats():
+            self.skipTest("SAIL SM89 is required")
+        HookRegistry.apply_hooks()
+        args = self.make_inputs(32)
+        x, residual, pre, post, comb, fn, scale, base, weight = args
+        norm = SimpleNamespace(
+            weight=weight,
+            variance_epsilon=1e-6,
+            cast_x_before_out_mul=False,
+            variance_size_override=None,
+        )
+        cfg = mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, False)
+        hc = mhc.HcSubLayer(cfg, fn, scale, base, norm, None, split_bf16_hc_weight(fn))
+        stats_stream = torch.cuda.Stream()
+        layer = SimpleNamespace(
+            boundary_pre_from_prev=True,
+            hc_cfg=cfg,
+            attn_hc=hc,
+            hc_stats_stream=stats_stream,
+            self_attn=SimpleNamespace(
+                use_mega_attention=True,
+                accepts_mxfp8_swizzled_input=lambda: False,
+                attn_tp_size=1,
+            ),
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        read = boundary.HcRead(layer, True).bind(batch, None)
+        update = boundary.HcUpdate(layer, True)
+
+        def forward(overlap):
+            layer.hc_stats_stream = stats_stream if overlap else None
+            outputs = []
+            for stats in (None, (pre, post, comb)):
+                rows, carry = read.read(
+                    mhc.HcState(residual, pre, mhc.HcNormed(x), stats), norm
+                )
+                self.assertIs(
+                    carry.stats_stream,
+                    stats_stream if overlap and stats is None else None,
+                )
+                mhc.run_deferred_attn_stats_fork()
+                outputs.append(update.post(rows, carry).residual)
+            return outputs
+
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(capture_stream):
+            forward(True)
+        torch.cuda.current_stream().wait_stream(capture_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, stream=capture_stream):
+            actual = forward(True)
+        for factor in (0.5, -0.75, 1.25):
+            residual.mul_(factor)
+            graph.replay()
+            expected = forward(False)
+            for got, want in zip(actual, expected, strict=True):
+                torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

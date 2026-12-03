@@ -3925,7 +3925,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             return y, post, comb, norm is not None
 
-        if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+        if not _is_sail and envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
             y, post, comb = _flashinfer_hc_pre(
                 x,
                 hc_fn,
@@ -3980,6 +3980,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if (
             envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
             and not _is_hip
+            and not _is_sail
             and x.shape[0] >= _HC_PRENORM_DEEPGEMM_MIN_TOKENS
         ):
             from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
@@ -3990,22 +3991,11 @@ class DeepseekV4DecoderLayerBase(nn.Module):
 
             m, k = x_flat.shape
             mix_hc = hc_fn.size(0)
-            if _is_sail:
-                d_out = torch.zeros((1, m, mix_hc), dtype=torch.float, device=x.device)
-                s_out = torch.zeros((1, m), dtype=torch.float, device=x.device)
-            else:
-                d_out = torch.empty((m, mix_hc), dtype=torch.float, device=x.device)
-                s_out = torch.empty((m,), dtype=torch.float, device=x.device)
+            d_out = torch.empty((m, mix_hc), dtype=torch.float, device=x.device)
+            s_out = torch.empty((m,), dtype=torch.float, device=x.device)
             tf32_hc_prenorm_gemm(
-                x_flat,
-                hc_fn.float().contiguous(),
-                d_out,
-                s_out,
-                num_splits=1 if _is_sail else None,
+                x_flat, hc_fn.float().contiguous(), d_out, s_out, num_splits=None
             )
-            if _is_sail:
-                d_out = d_out.squeeze(0)
-                s_out = s_out.squeeze(0)
             rsqrt = torch.rsqrt(s_out / k + self.rms_norm_eps)
             mixes = (d_out * rsqrt.unsqueeze(1)).unsqueeze(1)
         else:
@@ -4390,7 +4380,11 @@ class DeepseekV4Model(nn.Module):
         self.hc_stats_stream = (
             device_module.Stream()
             if _is_cuda
-            and (get_platform().is_blackwell or get_platform().is_sm90)
+            and (
+                get_platform().is_blackwell
+                or get_platform().is_sm90
+                or mhc.supports_sail_decode_stats()
+            )
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and config.hc_pre_from_prev_sublayer
             else None
