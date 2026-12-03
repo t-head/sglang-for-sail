@@ -27,7 +27,7 @@ from sglang.kernels.ops.attention.dsv4.norm_rope import (
 )
 from sglang.kernels.ops.attention.dsv4.rope import set_batched_rope
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_sail
+from sglang.srt.utils import get_device_sm, is_gfx95_supported, is_hip, is_sail
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cuda_ci,
@@ -527,6 +527,9 @@ def bits(t: torch.Tensor) -> torch.Tensor:
 
 @unittest.skipUnless(
     _v41_store_kernels_available(), "the V4.1 dequant kernels need gfx950 or SM100"
+)
+@unittest.skipIf(
+    is_sail() and get_device_sm() == 80, "V4.1 KV dequantization requires SAIL SM89+"
 )
 class TestV41KVDequant(CustomTestCase):
     def _gather_ref(self, dequant, pages, page_size, ids):

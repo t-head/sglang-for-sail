@@ -7,6 +7,7 @@ import pytest
 import torch
 import triton
 
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 
 register_cuda_ci(est_time=17, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -156,6 +157,10 @@ def test_model_mha_k_concat_graph():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    is_sail() and get_device_sm() == 80,
+    reason="Triton fp8e4nv is unavailable on 810E",
+)
 def test_model_mha_k_concat_fa3_fp8():
     from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
 

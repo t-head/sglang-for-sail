@@ -37,18 +37,26 @@ def prepare_mmlu_cache(source, destination):
     (destination / "mmlu/test.jsonl.sha256").write_text(marker)
 
 
-def main():
+def main(*, private_hub=None):
     from huggingface_hub import hf_hub_download
     from sgl_eval.evals._loader import load_via_prepare
     from sgl_eval.registry import get
 
     home = Path.home()
-    hub = Path(os.environ["HF_HUB_CACHE"])
-    checkpoints = {
-        model: os.environ[key]
-        for model, key in MODEL_PATH_ENVS.items()
-        if key not in OPTIONAL_MODEL_KEYS or os.environ.get(key)
-    }
+    hub = Path(os.environ["HF_HUB_CACHE"]) if private_hub is None else private_hub
+    checkpoints = {}
+    for model, key in MODEL_PATH_ENVS.items():
+        if private_hub is not None and key == "PPU_CI_SMALL_MODEL_PATH":
+            from huggingface_hub.errors import LocalEntryNotFoundError
+
+            from recipe_runner import cached_model_path
+
+            try:
+                checkpoints[model], _ = cached_model_path(model, None)
+            except (OSError, ValueError, LocalEntryNotFoundError) as exc:
+                print(f"Radix Attention checkpoint {model} is unavailable: {exc}")
+        elif key not in OPTIONAL_MODEL_KEYS or os.environ.get(key):
+            checkpoints[model] = os.environ[key]
     prepare_model_cache(hub, checkpoints)
     for model in checkpoints:
         hf_hub_download(model, "config.json", cache_dir=hub, local_files_only=True)

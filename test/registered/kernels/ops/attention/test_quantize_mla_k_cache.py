@@ -20,6 +20,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache_separate,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -41,13 +42,15 @@ TOKEN_COUNTS = get_ci_test_range(
 )
 
 
-def _skip_if_unavailable() -> None:
+def _skip_if_unavailable(*, uses_triton_fp8: bool = True) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if is_hip_runtime():
         pytest.skip("MLA K-cache quantization is currently CUDA-only")
     if not hasattr(torch, "float8_e4m3fn"):
         pytest.skip("torch.float8_e4m3fn is unavailable")
+    if uses_triton_fp8 and is_sail() and get_device_sm() == 80:
+        pytest.skip("Triton fp8e4nv is unavailable on 810E")
 
 
 def _run_cuda(
@@ -293,7 +296,7 @@ def test_group_and_vector_boundaries(group_size: int, num_tokens: int):
 
 @pytest.mark.parametrize("group_size", [8, 64, 128, 512])
 def test_empty_input_returns_empty_parts(group_size: int):
-    _skip_if_unavailable()
+    _skip_if_unavailable(uses_triton_fp8=False)
     k_nope = torch.empty((0, NOPE_DIM), dtype=torch.bfloat16, device=DEVICE)
     k_rope = torch.empty((0, ROPE_DIM), dtype=torch.bfloat16, device=DEVICE)
 

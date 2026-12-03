@@ -732,8 +732,6 @@ else:
             "PPU_CI_TARGET_MODEL_PATH", "PPU_CI_EAGLE3_MODEL_PATH",
             "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
         ]
-        if os.environ.get("PPU_CI_MLA_MODEL_PATH"):
-            keys.append("PPU_CI_MLA_MODEL_PATH")
 values = {key: os.environ.get(key, "") for key in keys}
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":

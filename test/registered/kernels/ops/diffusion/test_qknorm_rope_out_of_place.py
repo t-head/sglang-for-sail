@@ -8,6 +8,7 @@ from sglang.kernels.ops.diffusion import (
     fused_inplace_qknorm_rope,
     fused_qknorm_rope_out_of_place,
 )
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cuda_ci,
@@ -18,6 +19,11 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
+
+pytestmark = pytest.mark.skipif(
+    is_sail() and get_device_sm() != 89,
+    reason="SAIL QK Norm + RoPE CI runs on 890P due to HGCC codegen failures on 810E",
+)
 
 
 def test_out_of_place_qknorm_rope_matches_inplace_and_keeps_inputs() -> None:

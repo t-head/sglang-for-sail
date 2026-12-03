@@ -32,9 +32,16 @@ another supported branch as described below.
 
 The single-card jobs include serving tests. They prepare the offline Hugging Face
 and MMLU caches using the configured target, EAGLE3, DFlash and evaluation
-paths. The SAIL attention serving test uses the target path for FA3 and needs
-`PPU_CI_MLA_MODEL_PATH` in the trusted cluster configuration or repository
-variables for FlashMLA. The paths must be visible from the worker Pod.
+paths. The SAIL attention serving test uses the target path for FA3. For
+FlashMLA, provision `deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct` in the
+worker's shared offline Hugging Face cache, with `refs/main` pointing to a
+complete snapshot. The worker resolves it using the same lookup as Recipe
+Sanity before switching to the unit suite's private cache.
+
+For the Radix Attention serving test, provision
+`meta-llama/Llama-3.2-1B-Instruct` in the same shared offline Hugging Face
+cache used by Recipe Sanity. Unit-suite setup resolves the snapshot by model
+ID and links it into the private offline cache used by the test.
 
 | PR labels | Unit tests |
 | --- | --- |
