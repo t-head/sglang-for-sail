@@ -190,6 +190,47 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         ):
             self._implicit_bailing_policy("llada2", block_routing=True)
 
+    def test_step3p5_int8_split_weights_admit_post_silu_clamp(self):
+        """Split INT8 experts must pass post-SiLU clamp layout validation."""
+        from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
+        from sglang.srt.layers.quantization.w8a8_int8 import (
+            W8A8Int8Config,
+            W8A8Int8MoEMethod,
+        )
+        from sglang.srt.models.step3p5 import Step3p5MoEMLP
+
+        with get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON):
+            for limit in (7.0, 0.0, -1.0):
+                with self.subTest(limit=limit):
+                    block = Step3p5MoEMLP(
+                        config=SimpleNamespace(
+                            need_fp32_gate=False,
+                            moe_router_scaling_factor=1.0,
+                            use_moe_router_bias=True,
+                            moe_num_experts=2,
+                            swiglu_limits=[0.0, 0.0, limit],
+                            moe_top_k=1,
+                            hidden_size=4,
+                            moe_intermediate_size=128,
+                        ),
+                        layer_id=2,
+                        quant_config=W8A8Int8Config(),
+                    )
+                    runner = MoeRunner(
+                        MoeRunnerBackend.DEEP_GEMM, block.experts.moe_runner_config
+                    )
+                    self.assertIsInstance(block.experts.quant_method, W8A8Int8MoEMethod)
+                    self.assertEqual(block.experts.w13_weight.dtype, torch.int8)
+                    self.assertEqual(block.experts.w13_weight.shape, (2, 256, 4))
+                    self.assertFalse(runner.config.gate_up_interleaved)
+                    self.assertEqual(
+                        runner.config.gemm1_clamp_limit, limit if limit > 0 else None
+                    )
+                    self.assertIsNone(runner.config.swiglu_limit)
+                    self.assertEqual(
+                        runner.runner_core.silu_clamp is not None, limit > 0
+                    )
+
     def test_model_top_k_reaches_the_expert_runner(self):
         """Expert dispatch must use the same per-token expert count as the router."""
         from sglang.srt.models.hunyuan import HunYuanSparseMoeBlock
