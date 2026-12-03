@@ -1803,26 +1803,17 @@ class _PPUEngramWKV(ReplicatedLinear):
 
         if (
             not torch.compiler.is_compiling()
-            and unquant._PPU_BF16_DENSE_DEVICE_SM == 89
             and type(self.quant_method) is unquant.UnquantizedLinearMethod
-            and x.is_cuda
-            and x.shape == (32, 6144)
+            and x.ndim == 2
+            and x.shape[0] in (32, 1024)
+            and x.shape[1] == 6144
             and self.weight.shape == (25600, 6144)
-            and unquant._is_k_major_bf16_dense(x, self.weight, self.bias)
-            and not (
-                torch.is_grad_enabled()
-                and (x.requires_grad or self.weight.requires_grad)
-            )
-            and unquant.get_bf16_gemm_backend().is_auto()
-            and unquant.deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and not unquant.is_batch_invariant_mode_enabled()
+            and self.bias is None
         ):
-            import deep_gemm
+            from sglang.kernels.ops.gemm.ppu_bf16_projection import try_bf16_projection
 
-            gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
-            if gemm is not None:
-                out = x.new_empty((32, 25600))
-                gemm(x, self.weight, out)
+            out = try_bf16_projection(x, self.weight, torch.bfloat16)
+            if out is not None:
                 return out, None
         return super().forward(x)
 

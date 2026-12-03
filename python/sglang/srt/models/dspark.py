@@ -129,6 +129,12 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
+    if dtype is None and envs.SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD.get():
+        from sglang.kernels.ops.gemm.ppu_bf16_projection import try_large_lm_head
+
+        result = try_large_lm_head(hidden, weight, torch.bfloat16)
+        if result is not None:
+            return result
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
             return _fp8_lm_head_matmul(hidden, lm_head)
