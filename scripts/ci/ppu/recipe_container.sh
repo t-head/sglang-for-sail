@@ -151,19 +151,23 @@ cleanup_dirs+=("$cache_work")
 set_deepgemm_cache "$cache_work/run"
 ab="${PPU_CI_DEEPGEMM_CACHE_AB:-false}"
 if [[ "$ab" == true ]]; then
-    [[ "$2" == fast_sanity && "${MODEL_KEY:?}" == qwen3.8-flash-next &&
-       "${RECIPE_NNODES:-1}" == 1 ]]
+    [[ "${RECIPE_NNODES:-1}" == 1 ]]
     export TRITON_CACHE_DIR="$cache_work/triton-cold"
     mkdir -- "$TRITON_CACHE_DIR"
     run_recipe "$@"
     results="$artifact_dir/results"
     mv -- "$results/summary.json" "$results/deepgemm-cold-summary.json"
-    mv -- "$results/sglang_serve_fast_full.log" "$results/deepgemm-cold-server.log"
+    for label in fast_2l fast_full; do
+        if [[ -f "$results/sglang_serve_$label.log" ]]; then
+            mv -- "$results/sglang_serve_$label.log" "$results/deepgemm-cold-$label.log"
+        fi
+    done
     cold_cache="$DG_JIT_CACHE_DIR"
     set_deepgemm_cache "$cache_work/warm"
     export TRITON_CACHE_DIR="$cache_work/triton-warm"
     mkdir -- "$TRITON_CACHE_DIR"
-    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$cold_cache" "$DG_JIT_CACHE_DIR" --required
+    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$cold_cache" "$DG_JIT_CACHE_DIR" \
+        --metrics "$results/deepgemm-seed.json"
     run_recipe "$@"
     python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py compare "$results"
 else

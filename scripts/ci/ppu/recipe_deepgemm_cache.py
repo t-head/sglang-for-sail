@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 
-def seed(source: Path, target: Path, *, required: bool) -> None:
+def seed(source: Path, target: Path) -> dict:
     start = time.monotonic()
     files = 0
     if source.is_dir() and not source.is_symlink():
@@ -28,9 +28,9 @@ def seed(source: Path, target: Path, *, required: bool) -> None:
             # Copy data only so image permissions and timestamps do not carry over.
             shutil.copyfile(entry, destination)
             files += 1
-    if required and not files:
-        raise ValueError("DeepGEMM cold leg produced an empty cache")
-    print(f"DeepGEMM seed files={files} copy_s={time.monotonic() - start:.3f}")
+    copy_s = round(time.monotonic() - start, 3)
+    print(f"DeepGEMM seed files={files} copy_s={copy_s:.3f}")
+    return {"files": files, "copy_s": copy_s}
 
 
 _WARMUP_DONE = re.compile(
@@ -55,17 +55,27 @@ def warmup_metrics(log: Path) -> dict:
 
 
 def compare(results: Path) -> None:
-    report = {}
-    for leg, summary, log in (
-        ("cold", "deepgemm-cold-summary.json", "deepgemm-cold-server.log"),
-        ("warm", "summary.json", "sglang_serve_fast_full.log"),
+    report = {"seed": json.loads((results / "deepgemm-seed.json").read_text())}
+    for leg, summary, prefix in (
+        ("cold", "deepgemm-cold-summary.json", "deepgemm-cold-"),
+        ("warm", "summary.json", "sglang_serve_"),
     ):
+        data = json.loads((results / summary).read_text())
+        logs = [
+            results / f"{prefix}{label}.log" for label in ("fast_2l", "fast_full")
+        ]
+        readings = [warmup_metrics(log) for log in logs if log.is_file()]
+        if not readings:
+            raise ValueError(f"missing Fast Sanity server log for {leg} leg")
         report[leg] = {
-            "cold_start_s": json.loads((results / summary).read_text())["cold_start_s"],
-            **warmup_metrics(results / log),
+            "cold_start_s": data["cold_start_s"],
+            "config_digest": data["config_digest"],
+            "warmup_groups": sum(reading["warmup_groups"] for reading in readings),
+            "warmup_s": sum(reading["warmup_s"] for reading in readings),
         }
-    if not report["cold"]["warmup_groups"]:
-        raise ValueError("DeepGEMM cold leg recorded no completed warmup")
+    report["same_config"] = (
+        report["cold"]["config_digest"] == report["warm"]["config_digest"]
+    )
     report["saved"] = {
         key: round(report["cold"][key] - report["warm"][key], 3)
         for key in ("warmup_s", "cold_start_s")
@@ -74,6 +84,8 @@ def compare(results: Path) -> None:
         json.dumps(report, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(json.dumps(report, sort_keys=True))
+    if report["cold"]["warmup_s"] and not report["seed"]["files"]:
+        raise ValueError("DeepGEMM cold leg performed warmup but produced no cache files")
 
 
 def main() -> None:
@@ -82,12 +94,14 @@ def main() -> None:
     copy = commands.add_parser("seed")
     copy.add_argument("source", type=Path)
     copy.add_argument("target", type=Path)
-    copy.add_argument("--required", action="store_true")
+    copy.add_argument("--metrics", type=Path)
     experiment = commands.add_parser("compare")
     experiment.add_argument("results", type=Path)
     args = parser.parse_args()
     if args.command == "seed":
-        seed(args.source, args.target, required=args.required)
+        metrics = seed(args.source, args.target)
+        if args.metrics:
+            args.metrics.write_text(json.dumps(metrics) + "\n", encoding="utf-8")
     else:
         compare(args.results)
 

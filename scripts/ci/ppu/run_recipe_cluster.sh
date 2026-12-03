@@ -349,6 +349,9 @@ case "$mode" in
                 INPUT_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
                 EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
                 [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+                if [[ "${PPU_CI_DEEPGEMM_CACHE_AB:-false}" == true ]]; then
+                    EXEC_TIMEOUT_MINUTES=$((EXEC_TIMEOUT_MINUTES * 2))
+                fi
             fi
         fi
         if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
@@ -441,10 +444,9 @@ values = {key: os.environ[key] for key in keys}
 if os.environ.get("PPU_CI_DEEPGEMM_CACHE_AB") == "true":
     if (
         values["TIER"] != "fast_sanity"
-        or values.get("MODEL_KEY") != "qwen3.8-flash-next"
         or values.get("RECIPE_NNODES") != "1"
     ):
-        raise ValueError("DeepGEMM A/B requires single-node qwen3.8-flash-next Fast Sanity")
+        raise ValueError("DeepGEMM A/B requires single-node Fast Sanity")
     values["PPU_CI_DEEPGEMM_CACHE_AB"] = "true"
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":

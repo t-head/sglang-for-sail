@@ -18,7 +18,7 @@ on:
         type: string
         default: ''
       deepgemm_cache_ab:
-        description: "Run cold and warm DeepGEMM cache legs with model_filter=qwen3.8-flash-next"
+        description: "Run cold and warm DeepGEMM cache legs for the selected Fast Sanity matrix"
         type: boolean
         default: false
       run_model_sanity:
