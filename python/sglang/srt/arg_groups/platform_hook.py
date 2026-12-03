@@ -391,15 +391,32 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         "fp8_e5m2",
     ):
         return {}
+    mode = getattr(view, "disaggregation_mode", "null")
+    prefill_backend, decode_backend = attention_backends_of(view)
+    local_attention_backends = {
+        "prefill": (prefill_backend,),
+        "decode": (decode_backend,),
+        "null": (prefill_backend, decode_backend),
+    }.get(mode, ())
+    local_q8_backends = {
+        "prefill": (view.dsa_prefill_backend,),
+        "decode": (view.dsa_decode_backend,),
+        "null": (view.dsa_prefill_backend, view.dsa_decode_backend),
+    }.get(mode, ())
     if (
         get_platform().device_sm == 89
         and view.kv_cache_dtype == "fp8_e4m3"
-        and attention_backends_of(view) == ("dsa", "dsa")
-        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+        and local_q8_backends
+        and all(backend == "flashmla_sparse_q8" for backend in local_q8_backends)
+        and all(backend == "dsa" for backend in local_attention_backends)
+        # The draft-flashmla incompatibility below stays in force: an
+        # EAGLE/NextN FlashMLA draft inherits the target KV dtype and
+        # SailFlashMLA rejects fp8 KV, so keeping fp8 here would fail draft
+        # initialization. Fall through to the compute-dtype fallback instead.
+        and getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
     ):
         return {}
 
-    prefill_backend, decode_backend = attention_backends_of(view)
     # Sparse FlashMLA prefill + FlashMLA KV decode: the sparse kernel only
     # consumes bf16, and the framework dequantizes the fp8 prefix KV
     # (dequantize_k_cache_paged_dsa) in front of it while the pool itself is
