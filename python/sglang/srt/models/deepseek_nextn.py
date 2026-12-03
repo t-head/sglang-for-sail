@@ -17,6 +17,7 @@
 import logging
 import os
 from contextlib import ExitStack
+from copy import deepcopy
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -249,27 +250,85 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
 
-    # Support amd/DeepSeek-R1-0528-MXFP4 renaming: model.layers.61*.
-    # Ref: HF config.json for amd/DeepSeek-R1-0528-MXFP4
-    # https://huggingface.co/amd/DeepSeek-R1-0528-MXFP4/blob/main/config.json
-    hf_to_sglang_mapper = WeightsMapper(
-        orig_to_new_substr={
-            "model.layers.61": "model.decoder",
-        },
-    )
-
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> WeightsMapper:
-        return cls.hf_to_sglang_mapper
+        layer_id = 0 if config.num_hidden_layers == 1 else config.num_hidden_layers
+        return WeightsMapper(
+            orig_to_new_prefix={f"model.layers.{layer_id}.": "model.decoder."}
+        )
 
     def _resolve_nextn_quant_config(self, config, quant_config):
+        if quant_config is not None and quant_config.get_name() == "mxfp4":
+            # Checkpoint MTP weights follow the target's last layer; the draft
+            # module uses model.decoder. Do not mutate the target's metadata.
+            quant_config = deepcopy(quant_config)
+            layer_id = 0 if config.num_hidden_layers == 1 else config.num_hidden_layers
+            layer_prefix = f"model.layers.{layer_id}."
+            names = [
+                name
+                for field in ("ignored_layers", "fp8_channelwise_layers")
+                for name in (getattr(quant_config, field, None) or [])
+            ]
+            # Some standalone exports retain the original layer-61 metadata.
+            # Prefer layer-0 or already-mapped entries when they are present.
+            canonical = (layer_prefix, "model.decoder.")
+            escaped_canonical = tuple(name.replace(".", r"\.") for name in canonical)
+            has_canonical = any(
+                name.startswith(canonical)
+                or name.removeprefix("re:")
+                .removeprefix("^")
+                .startswith(escaped_canonical)
+                for name in names
+            )
+            if config.num_hidden_layers == 1 and not has_canonical:
+                layer_prefix = "model.layers.61."
+            mapping = {layer_prefix: "model.decoder."}
+            # The weight loader places these outside the decoder block.
+            for name in ("shared_head.norm", "eh_proj", "enorm", "hnorm"):
+                mapping[layer_prefix + name] = "model." + name
+                # The legacy layer-61 class mapper may already have run.
+                mapping["model.decoder." + name] = "model." + name
+            quant_config.apply_weight_name_mapper(
+                WeightsMapper(orig_to_new_prefix=mapping)
+            )
+            # WeightsMapper handles literal prefixes. Translate regexes with a
+            # fixed, escaped layer prefix without changing unrelated patterns.
+            regex_mapping = {
+                source.replace(".", r"\."): target.replace(".", r"\.")
+                for source, target in mapping.items()
+            }
+            for field in ("ignored_layers", "fp8_channelwise_layers"):
+                patterns = getattr(quant_config, field, None)
+                if not patterns:
+                    continue
+                updated = []
+                for name in patterns:
+                    if name.startswith("re:"):
+                        pattern = name[3:]
+                        anchor = "^" if pattern.startswith("^") else ""
+                        pattern = pattern.removeprefix("^")
+                        for source, target in sorted(
+                            regex_mapping.items(),
+                            key=lambda item: len(item[0]),
+                            reverse=True,
+                        ):
+                            if pattern.startswith(source):
+                                pattern = target + pattern[len(source) :]
+                                break
+                        name = "re:" + anchor + pattern
+                    updated.append(name)
+                setattr(quant_config, field, updated)
+            return quant_config
         if quant_config is None or quant_config.get_name() != "quark":
             return quant_config
 
         from sglang.srt.layers.quantization.quark.utils import should_ignore_layer
 
-        ckpt_prefix = f"model.layers.{config.num_hidden_layers}"
-        mapped_prefix = self.get_hf_to_sglang_mapper(config)._map_name(ckpt_prefix)
+        layer_id = 0 if config.num_hidden_layers == 1 else config.num_hidden_layers
+        ckpt_prefix = f"model.layers.{layer_id}."
+        mapped_prefix = (
+            self.get_hf_to_sglang_mapper(config)._map_name(ckpt_prefix).rstrip(".")
+        )
         if should_ignore_layer(mapped_prefix, quant_config.exclude_layers):
             return None
         return quant_config
