@@ -8,7 +8,9 @@ import random
 import shutil
 import subprocess
 import time
+from collections import Counter
 from contextlib import contextmanager
+from itertools import combinations
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +24,95 @@ _is_cuda = is_cuda()
 _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
+
+
+def _numa_cpu_memory_distribution():
+    """Count allowed CPUs and read visible memory capacity on allowed nodes."""
+    node_root = Path("/sys/devices/system/node")
+    allowed_cpus = os.sched_getaffinity(0)
+    cpu_counts = {}
+    for path in node_root.glob("node[0-9]*"):
+        node = int(path.name[4:])
+        count = len(allowed_cpus & _node_cpus(node))
+        if count:
+            cpu_counts[node] = count
+    # An incomplete CPU topology cannot establish an asymmetric layout.
+    if not cpu_counts or sum(cpu_counts.values()) != len(allowed_cpus):
+        return None
+
+    allowed_memory = next(
+        line.split(":", 1)[1].strip()
+        for line in Path("/proc/self/status").read_text().splitlines()
+        if line.startswith("Mems_allowed_list:")
+    )
+    memory_kib = {}
+    for span in allowed_memory.split(","):
+        start, _, end = span.partition("-")
+        for node in range(int(start), int(end or start) + 1):
+            size = next(
+                int(line.split()[3])
+                for line in (node_root / f"node{node}" / "meminfo")
+                .read_text()
+                .splitlines()
+                if "MemTotal:" in line
+            )
+            if size > 0:
+                memory_kib[node] = size
+    return (cpu_counts, memory_kib) if memory_kib else None
+
+
+def _numa_distributions_match(first: dict[int, int], second: dict[int, int]) -> bool:
+    if first.keys() != second.keys():
+        return False
+    first_total = sum(first.values())
+    second_total = sum(second.values())
+    # Compare normalized distributions without rounding the 90% boundary.
+    overlap = sum(
+        min(first[node] * second_total, second[node] * first_total) for node in first
+    )
+    return 10 * overlap >= 9 * first_total * second_total
+
+
+def should_disable_auto_numa_binding(
+    server_args: ServerArgs, gpu_ids: set[int]
+) -> bool:
+    """Decide once for the GPUs the local scheduler launcher will start."""
+    gpu_nodes = {
+        gpu_id: get_numa_node_if_available(server_args, gpu_id)
+        for gpu_id in sorted(gpu_ids)
+    }
+    if not gpu_nodes or None in gpu_nodes.values():
+        return False
+
+    try:
+        resources = _numa_cpu_memory_distribution()
+    except (OSError, ValueError, StopIteration, IndexError, AttributeError) as exc:
+        logger.debug("Unable to read NUMA resource distribution: %s", exc)
+        return False
+    if resources is None:
+        return False
+
+    cpus, memory_kib = resources
+    gpus = Counter(gpu_nodes.values())
+    cpus = {node: count for node, count in cpus.items() if node in gpus}
+    memory_kib = {node: size for node, size in memory_kib.items() if node in gpus}
+    if all(
+        _numa_distributions_match(first, second)
+        for first, second in combinations((gpus, cpus, memory_kib), 2)
+    ):
+        return False
+
+    logger.warning(
+        "\x1b[31mAsymmetric NUMA allocation detected. Automatic NUMA binding disabled. "
+        "GPU NUMA nodes=%s, GPU counts by node=%s, allowed CPU counts by node=%s, "
+        "visible memory on allowed nodes (GiB)=%s. "
+        "Binding requires matching node sets and 90%% distribution overlap.\x1b[0m",
+        gpu_nodes,
+        dict(sorted(gpus.items())),
+        dict(sorted(cpus.items())),
+        {node: round(kib / 1024**2, 2) for node, kib in sorted(memory_kib.items())},
+    )
+    return True
 
 
 @contextmanager

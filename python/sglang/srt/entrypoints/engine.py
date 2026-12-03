@@ -33,6 +33,8 @@ import tempfile
 import threading
 import time
 import types
+from contextlib import nullcontext
+from functools import partial
 from typing import (
     Any,
     AsyncIterator,
@@ -918,6 +920,38 @@ class Engine(EngineScoreMixin, EngineBase):
             and not get_exec().moe.is_ep_joiner
         )
         prelaunched_schedulers = {}
+        numa_scope = nullcontext
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_ENABLE_AUTO_NUMA_ASYMMETRIC_DETECTION.get()
+            and envs.SGLANG_AUTO_NUMA_BIND.get()
+            and get_device().numa_node is None
+        ):
+            parallel = get_parallel()
+            device = get_device()
+            pp_ranks, tp_ranks, pp_per_node, tp_per_node = _calculate_rank_ranges(
+                parallel.node_rank
+            )
+            if use_dp_controller and get_exec().moe.is_ep_scale_joiner:
+                tp_per_node = parallel.tp_size
+                tp_ranks = range(tp_per_node)
+            replicas = (
+                parallel.num_dp_ranks
+                if use_dp_controller and not parallel.attn_dp_enabled
+                else 1
+            )
+            replica_stride = parallel.tp_size * parallel.pp_size * device.gpu_id_step
+            gpu_ids = {
+                device.base_gpu_id
+                + replica * replica_stride
+                + (pp_rank % pp_per_node) * tp_per_node
+                + (tp_rank % tp_per_node) * device.gpu_id_step
+                for replica in range(replicas)
+                for pp_rank in pp_ranks
+                for tp_rank in tp_ranks
+            }
+            if numa_utils.should_disable_auto_numa_binding(server_args, gpu_ids):
+                numa_scope = partial(envs.SGLANG_AUTO_NUMA_BIND.override, False)
 
         if not use_dp_controller or prelaunch_dp_schedulers:
             # Launch tensor parallel scheduler processes
@@ -956,6 +990,7 @@ class Engine(EngineScoreMixin, EngineBase):
                             )
                         proc = mp.Process(target=target, args=args)
                         with (
+                            numa_scope(),
                             memory_saver_adapter.configure_subprocess(),
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
@@ -983,7 +1018,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 ),
             )
             try:
-                proc.start()
+                with numa_scope():
+                    proc.start()
             finally:
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()
