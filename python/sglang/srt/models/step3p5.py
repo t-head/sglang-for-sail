@@ -158,6 +158,7 @@ class Step3p5MoEMLP(nn.Module):
             prefix=add_prefix("experts", prefix),
             routing_method_type=RoutingMethodType.Renormalize,
             gemm1_clamp_limit=self.limit,
+            gate_up_interleaved=False,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
