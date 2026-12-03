@@ -404,9 +404,25 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
     )
     # gfx950 uses the fused Triton port at every row count (MI350X).
-    use_fused_stats = _is_gfx95_supported or (
-        torch.version.cuda is not None
-        and (get_platform().is_blackwell or hopper_fused_stats)
+    ppu_small_stats = (
+        envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_FUSED_STATS_SMALL.get()
+        and get_platform().is_sail
+        and get_platform().device_sm == 89
+        and x.shape[0] in (24, 32)
+        and x_flat.shape[1] == 4 * 5120
+        and x_flat.is_contiguous()
+        and cfg.mult == 4
+        and cfg.pre_from_prev
+        and not cfg.cp_prefill
+        and not is_batch_invariant_mode_enabled()
+    )
+    use_fused_stats = (
+        ppu_small_stats
+        or _is_gfx95_supported
+        or (
+            torch.version.cuda is not None
+            and (get_platform().is_blackwell or hopper_fused_stats)
+        )
     )
     if x.is_cuda and use_fused_stats and x.dtype == torch.bfloat16:
         # The default split-K/Sinkhorn fusion preserves batch invariance;
