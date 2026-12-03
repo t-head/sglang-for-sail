@@ -46,18 +46,23 @@ def scan_lengths(positions, row_to_req, meta, width):
 
 
 @triton.jit
-def _prepare_history_lengths(Positions, Requests, Lengths, ROWS: tl.constexpr):
+def _prepare_history_lengths(
+    Positions, Requests, Lengths, ROWS: tl.constexpr, SKIP_SHORT: tl.constexpr
+):
     row = tl.program_id(0) * 128 + tl.arange(0, 128)
     position = tl.load(Positions + row, row < ROWS, other=0)
     request = tl.load(Requests + row, row < ROWS, other=0)
-    tl.store(Lengths + row, tl.where(request > 0, position // 8, 0), row < ROWS)
+    length = tl.where(request > 0, position // 8, 0)
+    if SKIP_SHORT:
+        length = tl.where(length > 512, length, 0)
+    tl.store(Lengths + row, length, row < ROWS)
 
 
-def prepare_history_lengths(positions, row_to_req, out):
+def prepare_history_lengths(positions, row_to_req, out, *, skip_short=False):
     rows = positions.numel()
     if rows:
         _prepare_history_lengths[(triton.cdiv(rows, 128),)](
-            positions, row_to_req, out, rows, num_warps=4
+            positions, row_to_req, out, rows, skip_short, num_warps=4
         )
 
 
@@ -75,6 +80,7 @@ def _pack_regions(
     MAP_STRIDE: tl.constexpr,
     PACKED_WIDTH: tl.constexpr,
     SORT_HISTORY: tl.constexpr,
+    DEEPSELECT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 512)
@@ -83,7 +89,15 @@ def _pack_regions(
     request = tl.load(Requests + row).to(tl.int64)
     live = request > 0
     count = tl.minimum(current, 512)
-    if K > 0:
+    if DEEPSELECT:
+        ids = lane
+        if live & (current > 512):
+            # A NaN row receives a sentinel in slot zero. Keep a valid
+            # sequential prefix for this row before looking up physical pages.
+            first = tl.load(Indices + row * K)
+            if (first >= 0) & (first < current):
+                ids = tl.sort(tl.load(Indices + row * K + lane), descending=False)
+    elif K > 0:
         ids = tl.load(Indices + row * K + lane, lane < K, other=2147483647).to(tl.int32)
         if SORT_HISTORY:
             # Radix scatter assigns slots with atomics. Short rows already
@@ -137,6 +151,7 @@ def launch(
     packed=None,
     causal_lengths=None,
     sort_history=False,
+    deepselect=False,
 ):
     _pack_regions[(out.shape[0],)](
         indices,
@@ -151,5 +166,6 @@ def launch(
         req_to_token.stride(0) if packed is not None else 0,
         packed.shape[1] if packed is not None else 0,
         sort_history,
+        deepselect,
         num_warps=1 if packed is not None and out.shape[0] >= 512 else 4,
     )

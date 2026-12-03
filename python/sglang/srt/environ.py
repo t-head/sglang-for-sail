@@ -715,6 +715,7 @@ class Envs:
     # PPU region-selection fast path: rank the history with the SAIL JIT radix
     # selector instead of FlashInfer ragged top-k. Set false to fall back.
     SGLANG_SAIL_STEP5_SELECTION_RADIX = EnvBool(True)
+    SGLANG_SAIL_USE_DEEPSELECT = EnvBool(False)
     # PPU attention fast path: run the Step5 sparse decode and prefill attention
     # on the SAIL JIT kernels instead of the portable Triton fallback (the CuTe
     # kernels never run on PPU parts). Set false to force Triton for A/B

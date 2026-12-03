@@ -19,15 +19,15 @@ from sglang.kernels.ops.attention.step5.selection import (
     can_use_step5_selection_cute,
     step5_select_regions,
 )
-from sglang.kernels.ops.attention.step5.selection_ppu import (
-    allocate_step5_ppu_selector_workspace,
-    can_use_step5_selection_ppu,
-)
 from sglang.kernels.ops.attention.step5.selection_deepselect import (
     STEP5_HISTORY_REGIONS,
     can_use_step5_selection_deepselect,
     deepselect_score_width,
     step5_select_regions_deepselect,
+)
+from sglang.kernels.ops.attention.step5.selection_ppu import (
+    allocate_step5_ppu_selector_workspace,
+    can_use_step5_selection_ppu,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.step5.metadata import (
@@ -37,6 +37,7 @@ from sglang.srt.layers.attention.step5.metadata import (
     query_group_spans,
     selection_tile_rows,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.common import async_h2d
 
 
@@ -222,7 +223,13 @@ def allocate_selection_workspace(
         and can_use_step5_selection_ppu(region_scores)
     ):
         ppu_selector = allocate_step5_ppu_selector_workspace(
-            rows=capacity, width=score_width, device=device
+            rows=capacity,
+            width=score_width,
+            device=device,
+            allow_deepselect=(
+                envs.SGLANG_SAIL_USE_DEEPSELECT.get()
+                and not get_exec().deterministic.enable_deterministic_inference
+            ),
         )
     topk_lengths, topk_lengths_ready = None, False
     if use_deepselect or ppu_selector is not None:
@@ -233,7 +240,12 @@ def allocate_selection_workspace(
         # Shared across layers, and recomputed inside the captured decode graph.
         topk_lengths = torch.empty(rows, dtype=torch.int32, device=device)
         if row_to_req is not None and positions is not None:
-            prepare_history_lengths(positions, row_to_req, topk_lengths)
+            prepare_history_lengths(
+                positions,
+                row_to_req,
+                topk_lengths,
+                skip_short=ppu_selector is not None and ppu_selector.deepselect,
+            )
             topk_lengths_ready = True
     return Step5SelectionWorkspace(
         packed=torch.empty((rows, 513), dtype=torch.int64, device=device),

@@ -8,12 +8,14 @@ capture keeps fixed addresses.
 """
 
 import functools
+import logging
 from typing import TYPE_CHECKING
 
 import msgspec
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -37,7 +39,25 @@ class Step5PpuSelectorWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     history: torch.Tensor  # [rows, 513] int32, selector output
     starts: torch.Tensor  # [rows, 513] int32, logical starts, unused by the pack step
     candidates: torch.Tensor  # [rows, 1, chunks * topk] int32, or one column
-    empty_pages: torch.Tensor  # [1] int32, block table placeholder for unpacked selection
+    empty_pages: torch.Tensor  # [1] int32, placeholder page table
+    deepselect: bool = False
+
+
+class _Step5PpuDeepSelectWorkspace(msgspec.Struct, frozen=True, kw_only=True):
+    history: torch.Tensor  # [rows, 512] int32
+    deepselect: bool = True
+
+
+@functools.cache
+def _load_ppu_deepselect():
+    try:
+        from deep_select import deep_select_ppu, topk
+    except ImportError:
+        return None
+    if not callable(getattr(deep_select_ppu, "topk", None)):
+        return None
+    logging.getLogger(__name__).info("Step5 PPU DeepSelect FP32 selector enabled")
+    return topk
 
 
 def ppu_selector_chunks(width: int) -> int:
@@ -47,10 +67,24 @@ def ppu_selector_chunks(width: int) -> int:
 
 
 def allocate_step5_ppu_selector_workspace(
-    *, rows: int, width: int, device
-) -> Step5PpuSelectorWorkspace:
+    *, rows: int, width: int, device, allow_deepselect: bool = True
+) -> Step5PpuSelectorWorkspace | _Step5PpuDeepSelectWorkspace:
     if rows <= 0 or width <= 0:
         raise ValueError("Step5 PPU selector requires positive rows and width")
+    if (
+        allow_deepselect
+        and envs.SGLANG_SAIL_USE_DEEPSELECT.get()
+        and STEP5_SELECTOR_TOPK < width <= 131072
+        and torch.device(device).type == "cuda"
+        and _is_ppu_device(torch.device(device).index)
+        and torch.cuda.get_device_capability(device) == (8, 9)
+        and _load_ppu_deepselect() is not None
+    ):
+        return _Step5PpuDeepSelectWorkspace(
+            history=torch.empty(
+                (rows, STEP5_SELECTOR_TOPK), dtype=torch.int32, device=device
+            )
+        )
     chunks = ppu_selector_chunks(width)
     return Step5PpuSelectorWorkspace(
         history=torch.empty((rows, 513), dtype=torch.int32, device=device),
@@ -106,17 +140,18 @@ def step5_select_regions_ppu(
     scores: torch.Tensor,
     *,
     history_lengths: torch.Tensor,
-    workspace: Step5PpuSelectorWorkspace,
+    workspace: Step5PpuSelectorWorkspace | _Step5PpuDeepSelectWorkspace,
 ) -> torch.Tensor:
     """Select the live history regions of each row into the workspace history.
 
-    Returns the int32 [rows, 513] selector output, where slots [0, min(topk,
+    Returns the int32 [rows, 513] radix output, where slots [0, min(topk,
     history_lengths[row])) hold the selected region ids in an unspecified order and
     slot topk holds the current region. The set is stable across runs; the slot
     order is not, because the staging pass hands out slots with atomics. The
     caller still appends the current region and computes the packed addresses,
     because both need request-slot and causal-length metadata the selector does
-    not read.
+    not read. DeepSelect writes [rows, 512] history IDs; short rows may use
+    an empty selection because the pack kernel generates their IDs.
     """
     rows, width = scores.shape
     if rows > workspace.history.shape[0]:
@@ -129,6 +164,18 @@ def step5_select_regions_ppu(
     ):
         raise ValueError("Step5 PPU selector requires contiguous int32 history lengths")
     out = workspace.history[:rows]
+    if isinstance(workspace, _Step5PpuDeepSelectWorkspace):
+        _load_ppu_deepselect()(
+            scores,
+            STEP5_SELECTOR_TOPK,
+            end=history_lengths,
+            indices_type=torch.int32,
+            output_idx=out,
+            idx_oob_fill_value=-1,
+            return_value=False,
+            abort_when_nan_found=False,
+        )
+        return out
     starts = workspace.starts[:rows]
     candidates = workspace.candidates[:rows]
     # The selector reads block_table only when packing; the pack step below owns

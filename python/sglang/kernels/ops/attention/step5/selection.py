@@ -159,11 +159,16 @@ def step5_select_regions(
             )
 
             history_lengths = torch.empty_like(positions, dtype=torch.int32)
-            prepare_history_lengths(positions, row_to_req, history_lengths)
+            prepare_history_lengths(
+                positions,
+                row_to_req,
+                history_lengths,
+                skip_short=ppu_workspace.deepselect,
+            )
         indices = step5_select_regions_ppu(
             scores, history_lengths=history_lengths, workspace=ppu_workspace
         )
-        selected_k = 513
+        selected_k = indices.shape[1]
     elif width > 512:
         import flashinfer
 
@@ -198,5 +203,6 @@ def step5_select_regions(
         packed=packed,
         causal_lengths=causal_lengths,
         sort_history=ppu_selected,
+        deepselect=ppu_selected and ppu_workspace.deepselect,
     )
     return region_ids, counts
