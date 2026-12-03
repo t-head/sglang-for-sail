@@ -182,6 +182,48 @@ class TestMegaAttentionPpu(CustomTestCase):
         self.assertGreater(_cos(actual, expected), MIN_COS)
         self.assertLess(_rel(actual, expected), MAX_REL_ONE_FP8)
 
+    def test_q8_ordinary_output_jit_matches_separate_kernels(self):
+        from sglang.kernels.ops.attention.dsv4.mega_q8_prefill import (
+            _jit_mega_q8_ordinary_output_module,
+        )
+        from sglang.kernels.ops.attention.dsv4.norm_rope import fused_rope_inplace
+        from sglang.kernels.ops.attention.dsv4.rope import (
+            precompute_cos_sin_table,
+            precompute_freqs_cis,
+        )
+        from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+        rows = 17
+        generator = torch.Generator().manual_seed(471121)
+        data = (torch.randn(rows, HEADS, HEAD_DIM, generator=generator) * 0.08).bfloat16()
+        data[0, :8].zero_()
+        data[0, 0, 0] = 0.03125
+        data[0, 0, -64] = 0.00099945068359375
+        data[0, 0, -63] = 0.00159454345703125
+        data[0, 8:16].zero_()
+        data[0, 8, 0] = -3e-13
+        data[0, 16:24].zero_()
+        data = data.cuda()
+        positions = torch.arange(1, rows + 1, device="cuda")
+        rope_args = (ROPE_DIM, 128, 0, 10000, 1.0, 32, 1)
+        freqs = precompute_freqs_cis(*rope_args).cuda()
+        table = precompute_cos_sin_table(*rope_args).cuda()
+
+        reference = data.clone()
+        fused_rope_inplace(reference[..., -ROPE_DIM:], None, freqs, positions, inverse=True)
+        fp8, scale = sglang_per_token_quant_fp8(reference.reshape(rows * GROUPS, -1))
+        result = torch.empty_like(fp8.reshape(rows, GROUPS, -1))
+        result_scale = torch.empty_like(scale.reshape(rows, GROUPS, 1))
+        _jit_mega_q8_ordinary_output_module().quantize_output(
+            data, positions.to(torch.int32), table, result, result_scale
+        )
+        self.assertTrue(
+            torch.equal(fp8.view(torch.uint8), result.view_as(fp8).view(torch.uint8))
+        )
+        self.assertTrue(
+            torch.equal(scale.view(torch.int32), result_scale.view_as(scale).view(torch.int32))
+        )
+
     def test_attention_output(self):
         for kind, topk in LAYER_KINDS:
             with self.subTest(layer=kind):

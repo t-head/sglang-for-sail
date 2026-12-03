@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.arg_utils import (
 )
 from sglang.srt.arg_groups.choices import (
     ATTENTION_BACKEND_CHOICES,
+    DSV4_MEGA_Q8_PREFILL_BACKEND,
     FP4_GEMM_RUNNER_BACKEND_CHOICES,
     FP8_GEMM_RUNNER_BACKEND_CHOICES,
     GRAMMAR_BACKEND_CHOICES,
@@ -360,6 +361,9 @@ class ExecKernel(msgspec.Struct):
                 "DeepSeek-V4 sparse prefill backend. 'auto' and "
                 "'flashmla_sparse' use the existing BF16 sparse prefill path; "
                 "'flashmla_sparse_q8' enables the Q8KV8 sparse prefill path; "
+                "'flashmla_mega_q8' enables grouped Q8KV8 for eager Prefill "
+                "with flashmla_mega on DeepSeek-V4.1 PPU. Prefill CP uses "
+                "interleave; "
                 "'cutedsl_h16' enables experimental DeepSeek-V4 BF16 sparse "
                 "prefill for 16 TP-local query heads on SM90. Only ordinary "
                 "eager prefill uses H16; graph, speculative, TBO, CP and "
@@ -369,7 +373,13 @@ class ExecKernel(msgspec.Struct):
                 "fits this limit. Sparse-prefill threshold and environment "
                 "selection remain unchanged."
             ),
-            choices=["auto", "flashmla_sparse", "flashmla_sparse_q8", "cutedsl_h16"],
+            choices=[
+                "auto",
+                "flashmla_sparse",
+                "flashmla_sparse_q8",
+                DSV4_MEGA_Q8_PREFILL_BACKEND,
+                "cutedsl_h16",
+            ],
         ),
     ] = "auto"
     dsa_triton_union: A[
