@@ -5133,14 +5133,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
         ), "the DSA write paths have no resolved-loc variant"
         if (
-            _is_hip
-            and self.use_dsa
+            self.use_dsa
             and self.dtype == fp8_dtype
             and not self.dsa_kv_cache_store_fp8
+            and (
+                _is_hip
+                or (
+                    is_sail()
+                    and get_platform().device_sm == 89
+                    and not get_parallel().dcp_enabled
+                    and self.kv_lora_rank == 512
+                    and self.qk_rope_head_dim == 0
+                    and self.kv_cache_dim == 512
+                )
+            )
         ):
-            # HIP TileLang FP8 consumes the model's raw MLA layout
-            # (NoPE + optional RoPE) without per-block scales.
-            # Fuse BF16/FP16 -> FP8 cast with paged KV write.
+            # Raw FP8 consumers use the model's raw MLA layout without per-block
+            # scales; fuse the BF16/FP16 -> FP8 cast with the paged KV write.
             set_mla_kv_buffer_triton_fp8_quant(
                 dst_buffer,
                 loc,
