@@ -105,6 +105,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_parallel,
@@ -2320,6 +2321,23 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self._use_hc_mega = (
+            _is_sail
+            and envs.SGLANG_PPU_GATED_HC_MEGA.get()
+            and get_disagg().disaggregation_mode != "prefill"
+            and not get_exec().deterministic.enable_deterministic_inference
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and config.hc_lowrank == 320
+            and config.rms_norm_eps == 1e-6
+        )
+        if self._use_hc_mega:
+            # Keep this decision independent of per-rank warmup and graph shapes.
+            self._derived_weight_cache_error = (
+                "Online weight updates are unsupported with SAIL Gated HC Mega: "
+                "captured graphs retain packed up-projection weights. Restart with "
+                "SGLANG_PPU_GATED_HC_MEGA=0 to update weights online."
+            )
         self.has_ple = any(
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
@@ -2409,11 +2427,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
         logical_mode = forward_batch.logical_forward_mode
-        use_hc_mega = (
-            _is_sail
-            and envs.SGLANG_PPU_GATED_HC_MEGA.get()
-            and (logical_mode.is_decode() or logical_mode.is_target_verify())
-            and not get_exec().deterministic.enable_deterministic_inference
+        use_hc_mega = self._use_hc_mega and (
+            logical_mode.is_decode() or logical_mode.is_target_verify()
         )
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
