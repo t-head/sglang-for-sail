@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -24,6 +25,7 @@ import torch
 
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
@@ -262,6 +264,34 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _supports_fp4_recv_stats() -> bool:
+    import deep_gemm
+
+    try:
+        return (
+            "cumulative_local_expert_recv_stats"
+            in inspect.signature(deep_gemm.fp4_fp4_mega_moe).parameters
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _record_mega_moe_recv_counts(moe):
+    # Shared and draft experts lie outside the target recorder.
+    if (
+        not _is_sail
+        or getattr(moe.topk, "is_draft", True)
+        or moe.num_fused_shared_experts
+        or _mega_moe_mma_type(moe.experts) != "fp4xfp4"
+        or not _supports_fp4_recv_stats()
+    ):
+        return nullcontext()
+    return get_global_expert_distribution_recorder().with_local_expert_recv_counts(
+        moe.experts.num_experts
+    )
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -295,9 +325,14 @@ def forward_mega_moe(
 
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
-    with mega_stream_ctx:
+    with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as recv_counts:
         y = _run_mega_routed(
-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            recv_counts=recv_counts,
         )
 
     if fork_mega_moe:
@@ -395,6 +430,8 @@ def _run_mega_routed(
     forward_batch: Optional[ForwardBatch],
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
+    *,
+    recv_counts: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
@@ -465,6 +502,7 @@ def _run_mega_routed(
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
         routing_in_buffer=routing is not None and routing.in_buffer,
+        recv_counts=recv_counts,
     )
 
 
@@ -486,6 +524,7 @@ def run_mega_routed_experts(
     shared_l1_weights=None,
     shared_l2_weights=None,
     routing_in_buffer: bool = False,
+    recv_counts: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -656,6 +695,8 @@ def run_mega_routed_experts(
         # PPU's fp4_fp4_mega_moe takes the shared experts outside the kernel.
         kernel_kwargs["shared_l1_weights"] = shared_l1_weights
         kernel_kwargs["shared_l2_weights"] = shared_l2_weights
+    if recv_counts is not None:
+        kernel_kwargs["cumulative_local_expert_recv_stats"] = recv_counts
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         if _is_sail:
             kernel_name = {
