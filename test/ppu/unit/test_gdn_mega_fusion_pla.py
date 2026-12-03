@@ -17,6 +17,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 BACKEND = ROOT / "python/sglang/srt/layers/attention/linear/gdn_backend.py"
 METADATA = ROOT / "python/sglang/srt/layers/attention/mamba/mamba2_metadata.py"
+PROJECTION = ROOT / "python/sglang/kernels/ops/attention/triton_gdn_fused_proj.py"
 IDLE = object()
 
 
@@ -62,6 +63,7 @@ def environment(master=True, enabled=True, tuple_decode=False):
     )
     load_nodes(METADATA, {"GdnMegaFusionBuffers"}, context)
     load_nodes(BACKEND, {"_probe_gdn_mega_fusion"}, context)
+    load_nodes(PROJECTION, {"qwen3_5_gdn_prefill_projection_views"}, context)
     load_nodes(
         BACKEND,
         {
@@ -113,11 +115,12 @@ def test_optional_api_probe_supports_old_wheels():
     native.gdn_mega_fusion_is_available.assert_called_once_with()
 
 
-def request(steps=1, tuple_decode=False):
+def request(steps=1, tuple_decode=False, batch=2, h=1, hv=2):
     context, native = environment(tuple_decode=tuple_decode), api()
+    channels = (2 * h + hv) * 128
     cache = SimpleNamespace(
-        temporal=torch.zeros(1, 8, 2, 128, 128),
-        conv=[torch.zeros(1, 8, 512, 3, dtype=torch.bfloat16)],
+        temporal=torch.zeros(1, 8, hv, 128, 128),
+        conv=[torch.zeros(1, 8, channels, 3, dtype=torch.bfloat16)],
     )
     pool = SimpleNamespace(
         mamba_cache=cache,
@@ -125,8 +128,8 @@ def request(steps=1, tuple_decode=False):
         enable_linear_replayssm_spec=False,
     )
     meta = SimpleNamespace(
-        query_start_loc=torch.arange(0, 2 * steps + 1, steps, dtype=torch.int32),
-        mamba_cache_indices=torch.arange(2, dtype=torch.int32),
+        query_start_loc=torch.arange(0, batch * steps + 1, steps, dtype=torch.int32),
+        mamba_cache_indices=torch.arange(batch, dtype=torch.int32),
         gdn_mega_fusion_buffers=None,
         has_mamba_track_mask=False,
         replayssm_write_pos=None,
@@ -152,8 +155,8 @@ def request(steps=1, tuple_decode=False):
         is_decode=lambda: steps == 1, is_target_verify=lambda: steps > 1
     )
     fb = SimpleNamespace(
-        batch_size=2,
-        input_ids=torch.zeros(2 * steps),
+        batch_size=batch,
+        input_ids=torch.zeros(batch * steps),
         logical_forward_mode=mode,
         spec_info=SimpleNamespace(
             draft_token_num=steps,
@@ -175,18 +178,21 @@ def request(steps=1, tuple_decode=False):
         head_q_dim=128,
         head_k_dim=128,
         head_v_dim=128,
-        num_q_heads=1,
-        num_k_heads=1,
-        num_v_heads=2,
-        A_log=torch.zeros(2),
-        dt_bias=torch.zeros(2, dtype=torch.bfloat16),
-        conv_weights=torch.zeros(512, 4, dtype=torch.bfloat16),
+        num_q_heads=h,
+        num_k_heads=h,
+        num_v_heads=hv,
+        q_dim=h * 128,
+        k_dim=h * 128,
+        v_dim=hv * 128,
+        A_log=torch.zeros(hv),
+        dt_bias=torch.zeros(hv, dtype=torch.bfloat16),
+        conv_weights=torch.zeros(channels, 4, dtype=torch.bfloat16),
     )
     args = dict(
         layer=layer,
-        mixed_qkv=torch.zeros(2 * steps, 512, dtype=torch.bfloat16),
-        a=torch.zeros(2 * steps, 2, dtype=torch.bfloat16),
-        b=torch.zeros(2 * steps, 2, dtype=torch.bfloat16),
+        mixed_qkv=torch.zeros(batch * steps, channels, dtype=torch.bfloat16),
+        a=torch.zeros(batch * steps, hv, dtype=torch.bfloat16),
+        b=torch.zeros(batch * steps, hv, dtype=torch.bfloat16),
         conv_state=cache.conv[0][0],
         ssm_state=cache.temporal[0],
         slots=meta.mamba_cache_indices,
@@ -380,3 +386,121 @@ def test_verify_forwards_window_strides_and_separate_pools(steps, dedup):
     assert forwarded["ssm_state"].shape[0] == 8
     assert forwarded["ssm_snapshots"].shape[0] == 3
     assert forwarded["conv_readers"] is None
+
+
+def tuple_request(batch=1, h=4, hv=16):
+    context, backend, fb, native, args = request(
+        tuple_decode=True, batch=batch, h=h, hv=hv
+    )
+    layer = args["layer"]
+    qkvz = torch.randn(batch, (2 * h + 2 * hv) * 128, dtype=torch.bfloat16)
+    ba = torch.randn(batch, 2 * hv, dtype=torch.bfloat16)
+    output = torch.zeros(1, batch, hv, 128, dtype=torch.bfloat16)
+    views = context["qwen3_5_gdn_prefill_projection_views"]
+
+    def tuple_conv(qkvz, ba, *unused, **kwargs):
+        args["conv_state"].add_(1)
+        return views(qkvz, ba, h, hv, 128, 128)
+
+    def launched(**kwargs):
+        args["conv_state"].add_(1)
+        kwargs["out"].zero_()
+        return native.GdnMegaFusionLaunchResult.Launched
+
+    context.update(
+        _is_hip=False,
+        _fused_decode_proj_conv_logged=True,
+        _fused_decode_log_layer_hits=False,
+        _fused_decode_verify_real_tensors=False,
+        can_use_fused_qkvzba_causal_conv1d_update_contiguous=Mock(
+            return_value=(True, "")
+        ),
+        fused_qkvzba_causal_conv1d_update_contiguous=Mock(side_effect=tuple_conv),
+        causal_conv1d_update=Mock(side_effect=AssertionError("double convolution")),
+    )
+    backend.req_to_token_pool.mamba2_layer_cache = lambda _: SimpleNamespace(
+        conv=[args["conv_state"]],
+        temporal=args["ssm_state"],
+        replayssm_d=None,
+        replayssm_k=None,
+        replayssm_g=None,
+    )
+    backend._try_gdn_mega_fusion = lambda **kw: context["_try_gdn_mega_fusion"](
+        backend, **kw
+    )
+    backend._track_mamba_state_decode = Mock()
+    backend.kernel_dispatcher.supports_packed_decode = True
+    backend.kernel_dispatcher.packed_decode = Mock(return_value=output)
+    native.gdn_mega_fusion_forward_out.side_effect = launched
+
+    def forward(capturing=False):
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=capturing
+        ):
+            return context["forward_decode"](backend, layer, fb, (qkvz, ba), None, None)
+
+    return context, backend, fb, native, args, qkvz, ba, forward
+
+
+@pytest.mark.parametrize("h,hv", [(4, 16), (2, 16), (1, 8), (3, 9)])
+def test_single_row_tuple_uses_zero_copy_views(h, hv):
+    context, backend, fb, native, args, qkvz, ba, forward = tuple_request(h=h, hv=hv)
+    prepare(context, backend, fb)
+    output, z = forward()
+    sent = native.gdn_mega_fusion_forward_out.call_args.kwargs
+    assert sent["qkv"].data_ptr() == qkvz.data_ptr()
+    assert sent["b"].data_ptr() == ba.data_ptr()
+    assert sent["a"].data_ptr() == ba.data_ptr() + hv * ba.element_size()
+    assert z.data_ptr() == qkvz.data_ptr() + (2 * h + hv) * 128 * qkvz.element_size()
+    assert all(t.is_contiguous() for t in (sent["qkv"], sent["a"], sent["b"], z))
+    assert output is sent["out"] and output.shape == (1, 1, hv, 128)
+    assert torch.all(args["conv_state"] == 1)
+    context["fused_qkvzba_causal_conv1d_update_contiguous"].assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["batch", "bias", "unsupported", "padding", "strided"])
+def test_tuple_decline_preserves_original_path_and_discards_clear(kind):
+    context, backend, fb, native, args, qkvz, ba, forward = tuple_request(
+        batch=2 if kind == "batch" else 1
+    )
+    if kind == "bias":
+        args["layer"].bias = torch.zeros(qkvz.shape[1])
+    elif kind == "unsupported":
+        native.gdn_mega_fusion_forward_out.side_effect = None
+        native.gdn_mega_fusion_forward_out.return_value = 0
+    elif kind == "padding":
+        fb._original_batch_size = 0
+    elif kind == "strided":
+        # Preserve the shape while introducing holes between channel elements.
+        backing = torch.empty(qkvz.shape[0], qkvz.shape[1] * 2, dtype=qkvz.dtype)
+        qkvz.set_(backing.untyped_storage(), 0, qkvz.shape, (backing.shape[1], 2))
+    prepare(context, backend, fb)
+    _, z = forward()
+    assert torch.all(args["conv_state"] == 1)
+    assert z.shape == (fb.batch_size, 16, 128)
+    assert native.gdn_mega_fusion_forward_out.call_count == int(kind == "unsupported")
+    context["fused_qkvzba_causal_conv1d_update_contiguous"].assert_called_once()
+    assert backend.forward_metadata.gdn_mega_fusion_buffers is None
+    with patch.object(
+        torch.Tensor, "zero_", side_effect=AssertionError("unused clear")
+    ):
+        context["init_forward_metadata_in_graph"](backend, fb)
+
+
+def test_single_row_tuple_warmup_capture_and_error_propagation():
+    context, backend, fb, native, args, _, _, forward = tuple_request()
+    prepare(context, backend, fb, graph=True)
+    forward()
+    assert torch.all(native.gdn_mega_fusion_forward_out.call_args.kwargs["slots"] == -1)
+    readers, output = backend._gdn_mega_readers, backend._gdn_mega_output
+    readers.fill_(11)
+    context["init_forward_metadata_in_graph"](backend, fb)
+    assert torch.count_nonzero(readers[:256]) == 0
+    with patch.object(torch, "empty", side_effect=AssertionError("capture allocation")):
+        forward(capturing=True)
+    assert native.gdn_mega_fusion_forward_out.call_args.kwargs["slots"] is args["slots"]
+    assert backend._gdn_mega_readers is readers and backend._gdn_mega_output is output
+    native.gdn_mega_fusion_forward_out.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        forward(capturing=True)
+    context["fused_qkvzba_causal_conv1d_update_contiguous"].assert_not_called()

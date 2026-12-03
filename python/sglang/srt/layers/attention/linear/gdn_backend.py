@@ -52,6 +52,7 @@ if is_cuda() or is_hip() or is_xpu():
         fused_qkv_split_gdn_prefill,
         fused_qkvzba_causal_conv1d_update_contiguous,
         fused_qkvzba_split_reshape_cat_contiguous,
+        qwen3_5_gdn_prefill_projection_views,
     )
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
@@ -989,15 +990,48 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if fused_out is not None:
                 return fused_out
         if isinstance(mixed_qkv, tuple):
-            # Projection layout is a property of the actual input. Tuple
-            # warmup retains no mega-fusion workspace or replay clear node.
-            self.forward_metadata.gdn_mega_fusion_buffers = None
             if len(mixed_qkv) != 2:
                 raise ValueError(
                     "Fused GDN decode projection input must be "
                     "(projected_qkvz, projected_ba)"
                 )
             projected_qkvz, projected_ba = mixed_qkv
+            buffers = self.forward_metadata.gdn_mega_fusion_buffers
+            qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            if (
+                buffers is not None
+                and buffers.batch == 1
+                and isinstance(projected_qkvz, torch.Tensor)
+                and isinstance(projected_ba, torch.Tensor)
+                and projected_qkvz.shape == (1, qkv_dim + layer.v_dim)
+                and projected_ba.shape == (1, 2 * layer.num_v_heads)
+            ):
+                # One physical row has no inter-row projection gaps: these
+                # slices can satisfy PackedQkv without copies or unpack kernels.
+                qkv_view, z_view, b_view, a_view = qwen3_5_gdn_prefill_projection_views(
+                    projected_qkvz,
+                    projected_ba,
+                    layer.num_q_heads,
+                    layer.num_v_heads,
+                    layer.head_q_dim,
+                    layer.head_v_dim,
+                )
+                if all(t.is_contiguous() for t in (qkv_view, z_view, b_view, a_view)):
+                    fused_out = self._try_gdn_mega_fusion(
+                        buffers=buffers,
+                        layer=layer,
+                        mixed_qkv=qkv_view,
+                        a=a_view,
+                        b=b_view,
+                        conv_state=conv_states,
+                        ssm_state=ssm_states,
+                        slots=cache_indices,
+                    )
+                    if fused_out is not None:
+                        return fused_out, z_view
+            # Unsupported leaves state untouched. Retain the original tuple
+            # path and discard its unused replay clear during graph warmup.
+            self.forward_metadata.gdn_mega_fusion_buffers = None
             eligible, eligibility_reason = (
                 can_use_fused_qkvzba_causal_conv1d_update_contiguous(
                     projected_qkvz,
