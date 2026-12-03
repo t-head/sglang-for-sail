@@ -93,7 +93,6 @@ variants:
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
       SGLANG_DSV4_FP4_EXPERTS: "0"
       SGLANG_OPT_USE_TOPK_V2: "0"
-      SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD: "0"
 presets:
   tp8:
     hardware: zhenwu_m890
