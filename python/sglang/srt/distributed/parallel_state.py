@@ -2463,7 +2463,16 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            overlap = getattr(_ATTN_CP, "attn_cp_overlap_group", None)
+            cp_groups = () if overlap is None else (_ATTN_CP, overlap)
+            for group in (
+                *cp_groups,
+                _DCP,
+                _ATTN_TP,
+                _SHARED_EXPERTS_TP,
+                _MOE_EP,
+                _MOE_TP,
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -2952,6 +2961,21 @@ def initialize_model_parallel(
             backend,
             use_message_queue_broadcaster=_use_message_queue_broadcaster(),
             group_name="attn_cp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().is_sail and parallel.enable_prefill_cp:
+        from sglang.srt.hardware_backend.sail.attention import init_dsa_cp_overlap_group
+
+        init_dsa_cp_overlap_group(
+            _ATTN_CP,
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
             recovered_rank=recovered_rank,
             rank_offset=rank_offset,
             max_world_size=max_world_size,
@@ -3451,7 +3475,11 @@ def destroy_model_parallel():
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
     global _ATTN_CP, _ATTN_TP
+    overlap = getattr(_ATTN_CP, "attn_cp_overlap_group", None)
+    if overlap is not None:
+        del _ATTN_CP.attn_cp_overlap_group
     _destroy_groups_once(
+        overlap,
         _SHARED_EXPERTS_TP,
         _TP,
         _PP,
