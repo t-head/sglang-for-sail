@@ -77,7 +77,7 @@ async function approvedPullRequest(github, context, label, ref) {
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return DENIED;
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return DENIED;
-  const requested = labels => labels.some(item => item.name === "run-ci") && labels.some(item => item.name === label);
+  const requested = labels => Array.isArray(labels) && labels.some(item => item.name === label);
   if (!requested(pr.labels)) return DENIED;
   if (pr.draft) return DENIED;
 
@@ -148,7 +148,7 @@ async function approvedCrossBranchTarget(github, repo, ref) {
 async function resolve({github, context, label, ref = "", workflowSha = "", allowedDispatchBots = ""}) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
-      !["run-ci-ppu", "run-ci-ppu-nightly"].includes(label)) return DENIED;
+      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"].includes(label)) return DENIED;
 
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);

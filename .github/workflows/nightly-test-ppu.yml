@@ -1,9 +1,9 @@
 name: Nightly Test (PPU)
 
 # GitHub Actions loads pull_request_target workflows from the default branch
-# (sail_ci_cd). Verify run-ci + run-ci-ppu-nightly approval against the
-# candidate PR head SHA here and delegate full Model Sanity execution to the
-# target branch's reusable workflow.
+# (sail_ci_cd). Verify run-ci-ppu-nightly (and run-ci-ppu-multinode on
+# release/v1.0.0) approval against the candidate PR head SHA here and delegate
+# full Model Sanity execution to the target branch's reusable workflow.
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
@@ -46,8 +46,12 @@ concurrency:
     ppu-nightly-pr-dispatch-${{
       (github.event_name == 'pull_request_target' &&
        github.event.action == 'labeled' &&
-       !contains(fromJSON('["run-ci","run-ci-ppu-nightly"]'), github.event.label.name)) &&
+       !contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name)) &&
       format('ignored-label-{0}', github.run_id) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name == 'run-ci-ppu-multinode') &&
+      format('multinode-{0}', github.event.pull_request.number) ||
       github.event.pull_request.number || github.run_id
     }}
   cancel-in-progress: true
@@ -62,17 +66,28 @@ jobs:
       github.repository == 't-head/sglang-for-sail' &&
       github.event_name == 'pull_request_target' &&
       (github.event.action != 'labeled' ||
-       contains(fromJSON('["run-ci","run-ci-ppu-nightly"]'), github.event.label.name))
+       contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name))
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu-nightly
+
+  pr-gate-multinode:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'run-ci-ppu-multinode'
+    uses: ./.github/workflows/ppu-approval.yml
+    with:
+      label: run-ci-ppu-multinode
 
   release-v0523:
     needs: pr-gate
     if: >-
       github.event_name == 'pull_request_target' &&
       needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.target_branch == 'release/v0.5.23'
+      needs.pr-gate.outputs.target_branch == 'release/v0.5.23' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci-ppu-nightly')
     uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v0.5.23
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
@@ -83,11 +98,23 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   release-v100:
-    needs: pr-gate
+    needs: [pr-gate, pr-gate-multinode]
     if: >-
+      always() && !cancelled() &&
       github.event_name == 'pull_request_target' &&
+      needs.pr-gate.result == 'success' &&
       needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
+      needs.pr-gate.outputs.target_branch == 'release/v1.0.0' &&
+      (
+        github.event.action != 'labeled' ||
+        github.event.label.name == 'run-ci-ppu-nightly' ||
+        (
+          github.event.label.name == 'run-ci-ppu-multinode' &&
+          needs.pr-gate-multinode.result == 'success' &&
+          needs.pr-gate-multinode.outputs.approved == 'true' &&
+          needs.pr-gate-multinode.outputs.sha == needs.pr-gate.outputs.sha
+        )
+      )
     uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v1.0.0
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
