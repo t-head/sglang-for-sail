@@ -2385,19 +2385,41 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices.shape[0] + 1, dtype=torch.int32, device=q.device
                 )
             if k_buffer.dtype == torch.float8_e4m3fn:
-                from sglang.kernels.ops.attention.qsa_fa3_fp8 import (
-                    fa3_fp8_sparse_attention,
+                from sglang.kernels.ops.attention.qsa_flashattn import (
+                    sparse_qsa_flashattn,
                 )
 
-                output = fa3_fp8_sparse_attention(
+                if topk_indices.numel() == 0:
+                    return q.new_zeros(
+                        (q.shape[0], layer.tp_q_head_num * layer.head_dim)
+                    )
+                row_to_batch = metadata.token_to_batch_idx
+                if row_to_batch.numel() != topk_indices.shape[0]:
+                    raise ValueError("QSA top-k rows do not match query rows")
+                if metadata.is_cuda_graph:
+                    table = metadata.req_to_token
+                    req_indices = metadata.row_req_pool_indices
+                    if table is None or req_indices is None:
+                        raise RuntimeError(
+                            "QSA graph FA3 requires the live request-to-token mapping"
+                        )
+                else:
+                    table = metadata.token_slot_table
+                    req_indices = None
+
+                output = sparse_qsa_flashattn(
                     q,
                     k_buffer,
                     v_buffer,
                     topk_indices,
-                    metadata,
-                    cu_seqlens_q,
                     layer.scaling,
-                    _resolve_ppu_fa3_qsa_with_kvcache(),
+                    req_to_token=table,
+                    row_to_batch=row_to_batch,
+                    req_indices=req_indices,
+                    seq_lens=metadata.sequence_lengths,
+                    flash_attn_with_kvcache=_resolve_ppu_fa3_qsa_with_kvcache(),
+                    cu_seqlens_q=cu_seqlens_q,
+                    dynamic_q_scale=True,
                 )
                 return output.reshape(q.shape[0], layer.tp_q_head_num * layer.head_dim)
             return self._forward_fa3_qsa_sparse(

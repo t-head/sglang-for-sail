@@ -406,10 +406,16 @@ def _workspace(device, rows, split_k):
 
 
 def run_gated_hc(block, residual, old_gates, norm, down, gate, up, owner):
+    """Combine and mix 1–128 rows on PPU SM89 (39 SMs).
+
+    The fused path uses BF16, four 2560-wide residuals, and mix rank 320.
+    Return None for unsupported inputs or a cold CUDA graph capture.
+    """
+    if block.ndim != 2:
+        return None
     rows = block.shape[0]
     if (
-        block.ndim != 2
-        or not block.is_cuda
+        not block.is_cuda
         or not 1 <= rows <= 128
         or block.shape[1] != 2560
         or residual.shape != (rows, 10240)
