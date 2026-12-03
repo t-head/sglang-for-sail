@@ -25,15 +25,18 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
     # target only verifies under spec); the verify backend is pinned directly.
     # CuTeDSL is CUDA-only; gfx950 keeps the Triton verify kernel.
     if cfg.linear_attn_verify_backend is None and not get_platform().is_gfx95:
+        verify_backend = (
+            "flashkda" if cfg.linear_attn_decode_backend == "flashkda" else "nv_cutedsl"
+        )
         declare_resolution(
             server_args,
             "apply_kimi_k3_spec_backend_defaults",
-            linear_attn_verify_backend="nv_cutedsl",
+            linear_attn_verify_backend=verify_backend,
         )
         logger.info(
             "Kimi hybrid model with speculative decoding: pinning "
-            "--linear-attn-verify-backend to nv_cutedsl (uses the fused "
-            "Kimi-K3/DSPARK CuTeDSL kernel)."
+            "--linear-attn-verify-backend to %s.",
+            verify_backend,
         )
 
     # dspark's draft is dense MQA; trtllm_mha avoids flashinfer's blocking

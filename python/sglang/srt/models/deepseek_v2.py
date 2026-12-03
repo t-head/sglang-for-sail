@@ -595,6 +595,9 @@ class MoEGate(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
     ):
+        method = getattr(self, "quant_method", None)
+        if getattr(method, "channelwise_ppu_fp8", False):
+            return method.apply(self, hidden_states)
         if self.weight.dtype == torch.float32:
             return F.linear(hidden_states.float(), self.weight)
 

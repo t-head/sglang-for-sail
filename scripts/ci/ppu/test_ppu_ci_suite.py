@@ -112,6 +112,8 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/kvcache/test_mooncake_head_slice_packing.py",
                 "kernels/ops/gemm/test_ppu_bf16_router_gemm.py",
                 "kernels/ops/moe/test_shared_gate_finalize.py",
+                "kernels/ops/attention/test_dsa_native_q8_ppu.py",
+                "kernels/benchmark/attention/bench_dsa_native_q8_ppu.py",
             ],
         )
 
@@ -166,7 +168,8 @@ class TestPPUCISuite(unittest.TestCase):
                 (
                     "test",
                     (
-                        ("Test Summary: 18/18 passed", 0, 0),
+                        ("Test Summary: 21/21 passed", 0, 0),
+                        ("Test Summary: 20/20 passed", 0, 1),
                         ("Test Summary: 16/16 passed", 0, 1),
                         ("Test Summary: 15/15 passed", 0, 1),
                         ("Test Summary: 13/13 passed", 0, 1),
@@ -174,8 +177,8 @@ class TestPPUCISuite(unittest.TestCase):
                         ("Test Summary: 11/11 passed", 0, 1),
                         ("Test Summary: 9/9 passed", 0, 1),
                         ("Test Summary: 9/10 passed", 0, 1),
-                        ("Test Summary: 18/18 passed", 7, 7),
-                        ("Test Summary: 18/18 passed (incomplete)", 0, 1),
+                        ("Test Summary: 21/21 passed", 7, 7),
+                        ("Test Summary: 21/21 passed (incomplete)", 0, 1),
                         ("", 0, 1),
                     ),
                 ),

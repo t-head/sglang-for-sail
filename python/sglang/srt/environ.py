@@ -1749,6 +1749,8 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(16384)
+    SGLANG_OPT_ULTRA_EP_PPU = EnvBool(False)
+    SGLANG_OPT_ULTRA_EP_PPU_REDUNDANT_PER_RANK = EnvInt(0)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(
@@ -2228,6 +2230,9 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # Kill switch for GLM's unshifted H4096 MegaMHC boundary only; shifted DSV4.1
+    # prefill/decode and the original GLM fallback are unaffected. Default False.
+    SGLANG_DISABLE_GLM_MEGA_MHC = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
@@ -2774,6 +2779,7 @@ class Envs:
     # `apply()`, so unsetting it only rolls back eager calls; those captured
     # graphs need recapture or a process restart.
     SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
+    SGLANG_PPU_DENSE_GEMM_MODE = EnvStr("bf16")
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 MoE weights into the INT4 layout consumed by the PPU
     # DeepGEMM W4A16 kernel. This is distinct from native MXFP4 W4A4.
@@ -2817,9 +2823,19 @@ class Envs:
     # decode/MTP paths. PPU initialization defaults it to True; explicit 0
     # selects Triton. Unsupported PLA shapes, mapped MIS outputs, checkpoints
     # and static prefill Graph tables retain their existing backend behavior.
+    # Explicit FlashKDA on PPU SM89 uses the external package independently of
+    # this gate.
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # Compact PPU KDA ReplaySSM producer: "off" (default), "native" for the
+    # in-tree PPU SM89 verifier, or "flashkda" for the external FlashKDA verifier.
+    # Requires --enable-linear-replayssm-spec, a bounded-gate KDA model, static
+    # top-1 NEXTN/EAGLE verification and direct contiguous BF16/FP32 Mamba slots.
+    # "native" accepts windows up to 16 tokens. "flashkda" additionally requires
+    # FlashKDA decode and verify plus the pinned wheel's ReplaySSM ABI. The modes
+    # are mutually exclusive by construction; neither affects upstream PLA paths.
+    SGLANG_USE_PPU_KDA_REPLAYSSM = EnvStr("off")
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
@@ -2827,6 +2843,9 @@ class Envs:
     # Vectorized paged k-cache dequant (bit-identical to the legacy Triton kernel,
     # ~6.5x faster); only used by the fp8 KV dequant path.
     SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
+    # Use native BF16 paged top-k directly over compact real_page_table on PPU
+    # when query rows match page-table rows 1:1 (decode / spec verify / draft extend).
+    SGLANG_PPU_DSA_PAGED_TOPK_BF16 = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 

@@ -361,17 +361,19 @@ def commit_kda_replayssm_after_verify(
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
     lives in the per-slot ring (written during verify); the fold replays the
-    accepted prefix into the fp32 checkpoint, so `temporal` stays current. Conv
-    still needs its usual accept-rollback.
+    accepted prefix into the resident checkpoint, so `temporal` stays current.
+    Conv still needs its usual accept-rollback.
     """
     from sglang.kernels.jit.utils.common import is_sail_runtime as is_sail
     from sglang.srt.environ import envs
     from sglang.srt.utils.log_utils import print_info_once
 
-    # Use the public PLA entry point for both exact fold and conv rollback.
+    correction = spec_state.replayssm_correction
+    # Use the public PLA entry point only for its raw-input record format.
     # Width-major conv pools are passed as views; no packing or copy-back.
     if (
-        is_sail()
+        correction is None
+        and is_sail()
         and ring_indices is None
         and src_indices_raw is None
         and envs.SGLANG_SAIL_PLA_CUDA.get()
@@ -420,23 +422,47 @@ def commit_kda_replayssm_after_verify(
         fused_conv_window_scatter_with_mask,
     )
 
-    L = spec_state.replayssm_rawv.shape[-2]
-    num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_kda_replayssm_spec_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        gk_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=L,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-        ring_indices=ring_indices,
-    )
+    if correction is not None:
+        from sglang.kernels.ops.attention.linear.kda_replayssm_ppu import (
+            commit_kda_replayssm_ppu,
+        )
+
+        commit_kda_replayssm_ppu(
+            spec_state.temporal,
+            correction,
+            spec_state.replayssm_normkey,
+            spec_state.replayssm_decay,
+            state_batch_indices.to(torch.int32).contiguous(),
+            accept_lens.to(torch.int32).contiguous(),
+            (
+                mamba_track_indices.to(torch.int32).contiguous()
+                if mamba_track_indices is not None
+                else None
+            ),
+            (
+                mamba_steps_to_track.to(torch.int32).contiguous()
+                if mamba_steps_to_track is not None
+                else None
+            ),
+        )
+    else:
+        L = spec_state.replayssm_rawv.shape[-2]
+        num_k_heads = spec_state.replayssm_rawk.shape[2]
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=spec_state.temporal,
+            rawv_cache=spec_state.replayssm_rawv,
+            rawk_cache=spec_state.replayssm_rawk,
+            gk_cache=spec_state.replayssm_g,
+            beta_cache=spec_state.replayssm_beta,
+            ssm_state_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            max_cache_len=L,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).

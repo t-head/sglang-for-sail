@@ -65,8 +65,12 @@ def fused_q_indexer_rope_first_quant(
 
 
 @cache_once
-def _jit_main_q_indexer_rope_first_fp4_quant_module(dtype: torch.dtype):
-    args = make_cpp_args(dtype, is_arch_support_pdl())
+def _jit_main_q_indexer_rope_first_fp4_quant_module(
+    dtype: torch.dtype, weight_dtype: torch.dtype = torch.float32
+):
+    if weight_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Indexer FP4 head weights must be FP32 or BF16")
+    args = make_cpp_args(dtype, is_arch_support_pdl(), weight_dtype)
     return load_jit(
         make_name("main_q_indexer_rope_first_fp4_quant"),
         *args,
@@ -120,6 +124,8 @@ def fused_q_indexer_rope_first_fp4_quant(
     weight_scale: float,
     cos_sin_cache: torch.Tensor,
     positions: torch.Tensor,
+    *,
+    weights_dtype: torch.dtype = torch.float32,
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     if torch.version.hip is not None:
         raise RuntimeError("DeepSeek V3.2 FP4 indexer requires the CUDA fused Q path.")
@@ -130,9 +136,9 @@ def fused_q_indexer_rope_first_fp4_quant(
     )
     q_sf = torch.empty(q_input.shape[:-1], dtype=torch.int32, device=q_input.device)
     weights_out = torch.empty(
-        (*q_input.shape[:-1], 1), dtype=torch.float32, device=q_input.device
+        (*q_input.shape[:-1], 1), dtype=weights_dtype, device=q_input.device
     )
-    module = _jit_main_q_indexer_rope_first_fp4_quant_module(q_input.dtype)
+    module = _jit_main_q_indexer_rope_first_fp4_quant_module(q_input.dtype, weights_dtype)
     module.forward(
         q_input,
         q_fp4,

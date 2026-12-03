@@ -840,6 +840,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # avoiding an expensive FP8-to-bf16 dequantization.
         if _use_aiter and _is_gfx95_supported and isinstance(x, tuple) and len(x) == 3:
             x = x[2]
+        method = getattr(self.weights_proj, "quant_method", None)
+        if getattr(method, "channelwise_ppu_fp8", False):
+            return method.apply(self.weights_proj, x)
         if _is_cuda:
             if self.bf16_head_gate:
                 return torch.mm(x, self.weights_proj.weight.t())
@@ -1679,7 +1682,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             return self._fused_q_quant(q, weights_raw, positions)
         return quantize(
-            q.contiguous(), weights_raw, scale, self._indexer_cos_sin_cache, positions
+            q.contiguous(),
+            weights_raw,
+            scale,
+            self._indexer_cos_sin_cache,
+            positions,
+            **(
+                {"weights_dtype": torch.bfloat16}
+                if self.use_fp4 and is_sail()
+                else {}
+            ),
         )
 
     def _fused_q_prepare_and_store(

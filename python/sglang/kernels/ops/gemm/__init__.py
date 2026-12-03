@@ -237,6 +237,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.ppu_fp8_bmm",
+        backend=KernelBackend.DEEPGEMM,
+        target="sglang.kernels.ops.gemm.ppu_fp8_bmm:ppu_fp8_bmm",
+        capabilities=frozenset(
+            {CapabilityRequirement.sail(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.dsv3_fused_a_gemm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.dsv3_fused_a_gemm:dsv3_fused_a_gemm",

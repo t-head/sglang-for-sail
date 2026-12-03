@@ -8,6 +8,8 @@ import torch
 
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
 from sglang.kernels.ops.attention.utils import concat_mla_absorb_q_general
+from sglang.kernels.ops.gemm.ppu_fp8_bmm import ppu_fp8_bmm
+from sglang.kernels.ops.quantization.fp8_layout import per_token_quant_fp8_head_major
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -38,6 +40,8 @@ from sglang.srt.layers.dcp.layout import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.quantization.ppu_dense_fp8 import PPUDenseFP8Method
+from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -283,6 +287,8 @@ class DeepseekMLAForwardMixin:
             return False
         if self.use_deep_gemm_bmm:
             return False
+        if getattr(self, "_ppu_fp8_kc", None) is not None:
+            return False
         if is_kv_b_lora_active(self):
             return False
         if getattr(self, "learnable_sink_param", None) is not None:
@@ -371,6 +377,8 @@ class DeepseekMLAForwardMixin:
         if self.current_attention_backend not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             return None
         if self.use_deep_gemm_bmm:
+            return None
+        if getattr(self, "_ppu_fp8_kc", None) is not None:
             return None
         w_kc = self.w_kc
         if w_kc is None or w_kc.dtype != torch.bfloat16:
@@ -569,6 +577,13 @@ class DeepseekMLAForwardMixin:
                         if self._decode_absorb_on_alt_stream():
                             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
                             w_kc = self.w_kc_qrep if q_replicate_active else self.w_kc
+                            kc_bmm = torch.bmm
+                            if (
+                                not q_replicate_active
+                                and getattr(self, "_ppu_fp8_kc", None) is not None
+                            ):
+                                w_kc = self._ppu_fp8_kc
+                                kc_bmm = ppu_fp8_bmm
                             flashmla_kv_q = (
                                 _resolve_flashmla_kv_q_fn(forward_batch)
                                 if _is_sail
@@ -580,7 +595,7 @@ class DeepseekMLAForwardMixin:
                                 # Also hide [nope | rope] concat + head padding on alt_stream
                                 # when q_pe needs no downstream RoPE and an in-place pad buffer
                                 # is active; otherwise fall back to the main-stream concat path.
-                                q_nope_out_alt = torch.bmm(
+                                q_nope_out_alt = kc_bmm(
                                     q_nope.transpose(0, 1), w_kc
                                 ).transpose(0, 1)
                                 q_all = flashmla_kv_q(q_nope_out_alt, q_pe)
@@ -594,7 +609,7 @@ class DeepseekMLAForwardMixin:
                             ):
                                 # The raw-FP8 DSA route concats and casts q itself;
                                 # a bf16 [nope | rope] buffer adds a q_pe copy.
-                                q_nope_out_alt = torch.bmm(
+                                q_nope_out_alt = kc_bmm(
                                     q_nope.transpose(0, 1), w_kc
                                 ).transpose(0, 1)
                             else:
@@ -602,7 +617,7 @@ class DeepseekMLAForwardMixin:
                                     q_nope.shape[:2]
                                     + (self.kv_lora_rank + self.qk_rope_head_dim,)
                                 )
-                                torch.bmm(
+                                kc_bmm(
                                     q_nope.transpose(0, 1),
                                     w_kc,
                                     out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
@@ -809,6 +824,8 @@ class DeepseekMLAForwardMixin:
                         self.w_scale,
                         torch.bfloat16,
                     )
+            elif getattr(self, "_ppu_fp8_kc", None) is not None:
+                q_nope_out = ppu_fp8_bmm(q_nope.transpose(0, 1), self._ppu_fp8_kc)
             else:
                 q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
 
@@ -1143,6 +1160,19 @@ class DeepseekMLAForwardMixin:
 
         _kvb_v = None
         kv_b_lora = kv_b_lora_correction(self)
+        if (
+            getattr(self, "_ppu_fp8_vc", None) is not None
+            and not kv_b_lora
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and attention_output_gate is None
+            and self.o_proj.input_is_parallel
+            and isinstance(self.o_proj.quant_method, (W8A8Fp8LinearMethod, PPUDenseFP8Method))
+        ):
+            vc_output = ppu_fp8_bmm(attn_output.transpose(0, 1), self._ppu_fp8_vc)
+            q, scale = per_token_quant_fp8_head_major(vc_output)
+            return _finish_absorb_output(
+                self, (q, scale, torch.bfloat16), None, topk_indices
+            )
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
             # Fork the kv_b v-correction A-step onto the LoRA side stream to overlap the bmm.
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
@@ -1258,13 +1288,13 @@ class DeepseekMLAForwardMixin:
                 dtype=attn_output.dtype,
                 device=attn_output.device,
             )
-            torch.bmm(
-                attn_output.transpose(0, 1),
-                self.w_vc,
-                out=attn_bmm_output.view(
-                    -1, self.num_local_heads, self.v_head_dim
-                ).transpose(0, 1),
-            )
+            out_view = attn_bmm_output.view(
+                -1, self.num_local_heads, self.v_head_dim
+            ).transpose(0, 1)
+            if getattr(self, "_ppu_fp8_vc", None) is not None:
+                ppu_fp8_bmm(attn_output.transpose(0, 1), self._ppu_fp8_vc, out=out_view)
+            else:
+                torch.bmm(attn_output.transpose(0, 1), self.w_vc, out=out_view)
         return attn_bmm_output
 
     def _fuse_rope_for_trtllm_mla(

@@ -8,7 +8,7 @@ KV-cache write kernels went to the ``kvcache`` group instead.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
@@ -95,6 +95,16 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.flash_mla_sparse_quantized_fwd",
+        backend=KernelBackend.FLASHMLA,
+        target="sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_fwd",
+        capabilities=frozenset(
+            {CapabilityRequirement.sail(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.kda_qwen38_qsa_sm121",
         backend=KernelBackend.KDA,
         target=("sglang.kernels.kda_kernels.qwen38_qsa_sm121:qwen38_qsa_sm121"),
@@ -103,6 +113,43 @@ register_kernel(
         ),
     )
 )
+for _fn in (
+    "target_verify_kda_replayssm_ppu",
+    "commit_kda_replayssm_ppu",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.linear.kda_replayssm_ppu:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.sail(min_sm=(8, 9), max_sm=(8, 9))}
+            ),
+        )
+    )
+del _fn
+register_kernel(
+    KernelSpec(
+        op="attention.indexer_q_quant_head_gate",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.head_gate:indexer_q_quant_head_gate",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+
+
+def flash_mla_sparse_quantized_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    topk_length: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run native PPU sparse attention over raw E4M3 Q and KV."""
+    return get_kernel(
+        "attention.flash_mla_sparse_quantized_fwd", KernelBackend.FLASHMLA
+    )(q, kv, indices, sm_scale, d_v, topk_length)
 
 
 def can_use_kda_qwen38_qsa_sm121(
@@ -155,7 +202,11 @@ def qwen38_qsa_sm121_varlen(
     )
 
 
-__all__ = ["can_use_kda_qwen38_qsa_sm121", "qwen38_qsa_sm121_varlen"]
+__all__ = [
+    "can_use_kda_qwen38_qsa_sm121",
+    "flash_mla_sparse_quantized_fwd",
+    "qwen38_qsa_sm121_varlen",
+]
 
 
 # Vendored linear-attention (flash-linear-attention port) kernels relocated
@@ -348,6 +399,16 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsa.flashmla_token_pack:flashmla_token_pack_prepare",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.topk_transform_paged_v2_bf16",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_paged_v2_bf16",
+        capabilities=frozenset(
+            {CapabilityRequirement.sail(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
     )
 )
 register_kernel(

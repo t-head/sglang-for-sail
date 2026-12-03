@@ -114,6 +114,8 @@ __all__ = [
 _TRITON_KERNELS = [
     ("fp8_kernel", "sglang_per_token_group_quant_fp8"),
     ("fp8_kernel", "sglang_per_token_quant_fp8"),
+    ("fp8_layout", "per_row_quant_fp8_strided"),
+    ("fp8_layout", "per_token_quant_fp8_head_major"),
     ("fp8_kernel", "static_quant_fp8"),
     ("fp8_kernel", "dequant_group_fp8_to_bf16"),
     ("fp8_kernel", "per_tensor_quant_mla_fp8"),
