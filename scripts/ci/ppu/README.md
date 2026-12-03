@@ -89,8 +89,8 @@ publishes PR-generated cache files. Runners with an image without the seed
 start with an empty private cache.
 
 Dispatch `pr-test-ppu.yml` on a same-repository maintainer branch with
-`deepgemm_cache_ab=true` and the other mode inputs left at their defaults.
-The workflow selects `qwen3.8-flash-next` and runs both legs on the same Pod
+`deepgemm_cache_ab=true`, `model_filter=qwen3.8-flash-next`, and the other
+mode inputs left at their defaults. The workflow runs both legs on the same Pod
 with the same candidate wheels and runtime image. The first leg starts
 empty. The second uses a fresh cache seeded only from the first leg's
 DeepGEMM cache. Each leg gets a fresh Triton cache. See

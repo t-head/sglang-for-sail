@@ -18,7 +18,7 @@ on:
         type: string
         default: ''
       deepgemm_cache_ab:
-        description: "Run cold and warm DeepGEMM cache legs for qwen3.8-flash-next on one PPU Pod"
+        description: "Run cold and warm DeepGEMM cache legs with model_filter=qwen3.8-flash-next"
         type: boolean
         default: false
       run_model_sanity:
@@ -412,7 +412,7 @@ jobs:
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: ${{ inputs.preflight_only && 'cluster_preflight' || (github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'model_sanity' || 'fast_sanity') }}
-      model_filter: ${{ inputs.deepgemm_cache_ab && 'qwen3.8-flash-next' || (github.event_name == 'workflow_dispatch' && inputs.model_filter || '') }}
+      model_filter: ${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}
       deepgemm_cache_ab: ${{ github.event_name == 'workflow_dispatch' && inputs.deepgemm_cache_ab && !inputs.preflight_only && !inputs.run_model_sanity }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
