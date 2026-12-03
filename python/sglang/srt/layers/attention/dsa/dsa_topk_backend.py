@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
@@ -473,9 +472,7 @@ def _deepselect_decode_slots(
     if reason is not None:
         if reason not in _DEEPSELECT_LOGGED:
             _DEEPSELECT_LOGGED.add(reason)
-            logger.warning(
-                "SGLANG_DSA_DEEPSELECT_DECODE is on but skipped: %s", reason
-            )
+            logger.warning("SGLANG_DSA_DEEPSELECT_DECODE is on but skipped: %s", reason)
         return None
 
     rows = logits.shape[0]
@@ -491,16 +488,12 @@ def _deepselect_decode_slots(
         topk_transform_paged_slots,
     )
 
-    out = topk_transform_paged_slots(
-        logits, lengths, topk, page_table_size_1, req_idx
-    )
+    out = topk_transform_paged_slots(logits, lengths, topk, page_table_size_1, req_idx)
     if out is None:
         reason = "wheel rejected the score layout"
         if reason not in _DEEPSELECT_LOGGED:
             _DEEPSELECT_LOGGED.add(reason)
-            logger.warning(
-                "SGLANG_DSA_DEEPSELECT_DECODE is on but skipped: %s", reason
-            )
+            logger.warning("SGLANG_DSA_DEEPSELECT_DECODE is on but skipped: %s", reason)
         return None
     if _DEEPSELECT_DECODE_HIT not in _DEEPSELECT_LOGGED:
         _DEEPSELECT_LOGGED.add(_DEEPSELECT_DECODE_HIT)

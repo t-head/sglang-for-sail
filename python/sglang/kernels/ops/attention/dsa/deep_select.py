@@ -132,9 +132,7 @@ def _gather_slots_from_requests(
     req = tl.load(req_idx + row)
     valid = mask & (col >= 0) & (col < TABLE_WIDTH) & (req >= 0) & (req < REQ_COUNT)
     req = tl.where(valid, req, 0)
-    slot = tl.load(
-        page_table + req * TABLE_ROW_STRIDE + col, mask=valid, other=-1
-    )
+    slot = tl.load(page_table + req * TABLE_ROW_STRIDE + col, mask=valid, other=-1)
     tl.store(out + row * OUT_ROW_STRIDE + c, tl.where(valid, slot, -1), mask=mask)
 
 
