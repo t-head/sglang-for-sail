@@ -2,9 +2,12 @@
 test_basic_sanity.py / test_basic_sanity_eagle3.py with the DFLASH path active
 (overlap scheduling on by default)."""
 
+import subprocess
+import sys
 import unittest
 
 from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.kits.basic_api_contract_kit import BasicAPIContractMixin
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
@@ -52,6 +55,24 @@ class TestBasicSanityDFlash(
 
     @classmethod
     def setUpClass(cls):
+        if is_sail() and get_device_sm() == 80:
+            # Compile before the scheduler starts. The subprocess and server
+            # inherit the same FlashInfer workspace from the test environment.
+            print("Prewarming DFlash sampling Top-K on 810E", flush=True)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import torch\n"
+                    "from sglang.kernels.ops.sampling.topk import radix_topk\n"
+                    "scores = torch.zeros((64, 128256), device='cuda', dtype=torch.float32)\n"
+                    "radix_topk(scores, 10)\n"
+                    "torch.cuda.synchronize()\n",
+                ],
+                check=True,
+                timeout=600,
+            )
+
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
             DEFAULT_TARGET_MODEL_DFLASH,
