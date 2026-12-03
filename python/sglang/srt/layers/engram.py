@@ -1805,7 +1805,7 @@ class _PPUEngramWKV(ReplicatedLinear):
             not torch.compiler.is_compiling()
             and type(self.quant_method) is unquant.UnquantizedLinearMethod
             and x.ndim == 2
-            and x.shape[0] in (32, 1024)
+            and x.shape[0] in (32, 64, 128, 256, 512, 1024)
             and x.shape[1] == 6144
             and self.weight.shape == (25600, 6144)
             and self.bias is None

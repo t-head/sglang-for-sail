@@ -17,6 +17,47 @@ from sglang.test.test_utils import CustomTestCase
 )
 class TestEngramWKV(CustomTestCase):
     @torch.inference_mode()
+    def test_markov_midrange_replay_and_fallback(self):
+        import deep_gemm
+        from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+
+        with torch.device("cuda"):
+            w = torch.randn(129280, 256, dtype=torch.bfloat16)
+            x = torch.randn(128, 256, dtype=torch.bfloat16)
+            ids = torch.arange(128)
+        head = SimpleNamespace(
+            _tp_shard=SimpleNamespace(org_vocab_start=0, org_vocab_end=w.shape[0]),
+            _opt_markov_w2_bf16=True,
+            _ppu_bf16_markov_w2=True,
+            get_prev_embeddings=lambda t: x[: t.shape[0]],
+            markov_w2=SimpleNamespace(weight=w),
+        )
+
+        def run(rows):
+            y, state = DSparkV4MarkovHead.step_bias(
+                head, ids[:rows], hidden_states=None, state=ids
+            )
+            self.assertIs(state, ids)
+            return y
+
+        with patch.object(
+            deep_gemm, "bf16_gemm_nt", wraps=deep_gemm.bf16_gemm_nt
+        ) as op:
+            for rows in (64, 128, 16, 32, 63):
+                torch.testing.assert_close(run(rows), F.linear(x[:rows], w))
+            self.assertEqual(op.call_count, 2)
+            head._ppu_bf16_markov_w2 = False
+            run(64)
+            self.assertEqual(op.call_count, 2)
+        head._ppu_bf16_markov_w2 = True
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y = run(64)
+        x.normal_()
+        graph.replay()
+        torch.testing.assert_close(y, F.linear(x[:64], w))
+
+    @torch.inference_mode()
     def test_large_wkv(self):
         import deep_gemm
 

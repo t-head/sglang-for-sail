@@ -42,7 +42,10 @@ def try_large_lm_head(x, weight, dtype, *, out=None):
         torch.compiler.is_compiling()
         or x.ndim != 2
         or x.shape[1] != 5120
-        or (x.shape[0], dtype) not in ((1024, torch.float32), (768, torch.bfloat16))
+        or not (
+            (dtype == torch.float32 and x.shape[0] in (64, 128, 256, 512, 1024))
+            or (dtype == torch.bfloat16 and x.shape[0] in (48, 96, 192, 384, 768))
+        )
         or weight.shape != (129280, 5120)
     ):
         return None
