@@ -201,6 +201,10 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
             ),
             patch.dict(os.environ, {"SGLANG_SAIL_USE_ACEXT_CUDA": "0"}),
             patch(
+                "sglang.srt.arg_groups.mega_moe_hook._require_ppu_mega_moe_deep_gemm_apis",
+                return_value=None,
+            ),
+            patch(
                 "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
                 return_value=hf_config,
             ),
