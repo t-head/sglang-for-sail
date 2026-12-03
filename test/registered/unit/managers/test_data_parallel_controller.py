@@ -167,6 +167,7 @@ class TestLocalKvEventSources(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.max_total_num_tokens = 64
         scheduler.max_req_input_len = 32
+        scheduler.warmup_max_req_input_len = 16
         scheduler.startup_time = {}
         scheduler.page_size = 64
         scheduler.enable_hierarchical_cache = False
@@ -182,9 +183,9 @@ class TestLocalKvEventSources(CustomTestCase):
                 get_context().override_server_args(grpc_port=50051, dcp_size=4),
             ):
                 component.kv_event_publisher = owned_publisher
-                self.assertEqual(
-                    scheduler.get_init_info()["kv_event_sources"], expected
-                )
+                info = scheduler.get_init_info()
+                self.assertEqual(info["kv_event_sources"], expected)
+                self.assertEqual(info["warmup_max_req_input_len"], 16)
         publisher.describe_local_source.assert_called_once_with(256)
 
     def test_controller_collects_all_scheduler_sources(self):

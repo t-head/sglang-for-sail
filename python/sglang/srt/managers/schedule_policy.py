@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
@@ -571,6 +572,7 @@ class SchedulePolicy:
 class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
     NO_TOKEN = auto()  # No token left
+    REJECT_SWA = auto()  # This unchunked extension cannot fit even an empty pool
     OTHER = auto()  # Other reasons to stop adding requests
 
 
@@ -809,6 +811,14 @@ class PrefillAdder:
         return min(
             max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
             CLIP_MAX_NEW_TOKENS,
+        )
+
+    def _fixed_unchunked_swa(self) -> bool:
+        # The joint byte-budget subclass has no independent fixed-size SWA pool.
+        return (
+            self.rem_chunk_tokens is None
+            and self.dllm_config is None
+            and type(self.memory_budget) is SWAPrefillBudget
         )
 
     def _check_prefill_budget(
@@ -1254,6 +1264,15 @@ class PrefillAdder:
             chunk_limit=self.rem_chunk_tokens,
         )
         if not fits:
+            # This fast path admits equality and charges the unrounded extension.
+            if (
+                self._fixed_unchunked_swa()
+                and self.memory_budget.swa_tokens(
+                    cand_extend_input_len, self._swa_new_tokens(req)
+                )
+                > self.memory_budget.allocator.size_swa
+            ):
+                return AddReqResult.REJECT_SWA
             return AddReqResult.NO_TOKEN
 
         def add_req_state(r, insert_sort=False):
@@ -1622,6 +1641,12 @@ class PrefillAdder:
             chunk_limit=chunk_limit,
         )
         if not can_admit:
+            if self._fixed_unchunked_swa() and self.memory_budget.swa_never_fits(
+                input_tokens,
+                self._swa_new_tokens(req),
+                swa_host_hit_length=swa_host_hit_length,
+            ):
+                return AddReqResult.REJECT_SWA
             return AddReqResult.NO_TOKEN
 
         # Without chunking, allow the first request even above the input cap.

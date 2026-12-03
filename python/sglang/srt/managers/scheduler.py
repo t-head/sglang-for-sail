@@ -655,6 +655,7 @@ class Scheduler(
         # Init chunked prefill
         self.init_chunked_prefill()
         self.maybe_init_dynamic_chunk_sizer()
+        self.maybe_init_model_prefill_warmup()
 
         # Init diffusion LLM
         self.init_diffusion_llm()
@@ -1221,6 +1222,7 @@ class Scheduler(
             _,
             _,
             _,
+            self.warmup_max_req_input_len,
         ) = self.tp_worker.get_worker_info()
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
@@ -1302,6 +1304,87 @@ class Scheduler(
             context_len=self.model_config.context_len,
             startup_available_gpu_memory_gb=self.startup_available_gpu_memory_gb,
         )
+
+    def maybe_init_model_prefill_warmup(self) -> None:
+        """Prepare after weight finalization and final local chunk setup."""
+        model_runner = self.tp_worker.model_runner
+        prewarm = getattr(model_runner.model, "prewarm_prefill_kernels", None)
+        if prewarm is None or model_runner.is_draft_worker:
+            return
+        parallel = get_parallel()
+        runtime = None
+        if (
+            getattr(getattr(model_runner.model, "config", None), "model_type", None)
+            == "deepseek_v41"
+        ):
+            from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+            from sglang.srt.models.deepseek_v4_prefill_context import (
+                PrefillWarmupRuntime,
+            )
+
+            runtime = PrefillWarmupRuntime(
+                chunked_prefill_size=self.chunked_prefill_size,
+                max_prefill_tokens=self.max_prefill_tokens,
+                page_size=self.page_size,
+                attn_dp_size=parallel.attn_dp_size,
+                attn_tp_size=parallel.attn_tp_size,
+                attn_cp_size=parallel.attn_cp_size,
+                tp_size=parallel.tp_size,
+                moe_ep_size=parallel.moe_ep_size,
+                moe_a2a_backend=get_moe_a2a_backend().value,
+                mixed_chunk=self.is_mixed_chunk,
+                dynamic_chunk=get_schedule().enable_dynamic_chunking,
+                encoder_replay=get_exec().features.enable_encoder_swa_bounded_replay,
+                prefill_graph_disabled=get_exec().graph.cuda_graph_config.prefill.backend
+                == "disabled",
+            )
+        # init_model_worker has returned after finalize_startup_weight_load;
+        # this helper follows init_chunked_prefill/dynamic setup in __init__.
+        device_module = torch.get_device_module(model_runner.device)
+        forward_stream = (
+            model_runner.forward_stream
+            if self.enable_overlap or parallel.pp_size > 1 or use_mlx()
+            else self.schedule_stream
+        )
+        with device_module.stream(forward_stream):
+            self._prewarm_model_prefill_kernels(model_runner, runtime=runtime)
+        # Allocator work runs on schedule_stream, including overlap/PP servers.
+        from sglang.srt.utils import is_sail
+
+        if (
+            is_sail()
+            and runtime is not None
+            and "prefill_shapes" in (model_runner.server_args.warmups or ())
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            from sglang.srt.model_executor.swa_page_clear_warmup import (
+                prepare_swa_allocator_startup,
+            )
+
+            with device_module.stream(self.schedule_stream):
+                prepare_swa_allocator_startup(
+                    self.token_to_kv_pool_allocator,
+                    device=self.schedule_stream.device,
+                    schedule_stream=self.schedule_stream,
+                    # Request rows are int32; cached Radix values are int64.
+                    representative_dtypes=(
+                        str(self.req_to_token_pool.req_to_token.dtype),
+                        "torch.int64",
+                    ),
+                )
+
+    def _prewarm_model_prefill_kernels(self, model_runner, *, runtime=None) -> None:
+        # Non-overlap PP1 serves on schedule_stream, not runner.forward_stream.
+        # The caller has already selected and entered the actual serving stream.
+        prewarm = getattr(model_runner.model, "prewarm_prefill_kernels", None)
+        if prewarm is not None and not model_runner.is_draft_worker:
+            if (
+                getattr(getattr(model_runner.model, "config", None), "model_type", None)
+                == "deepseek_v41"
+            ):
+                prewarm(model_runner.server_args, runtime=runtime)
+            else:
+                prewarm(model_runner.server_args)
 
     def init_hisparse_coordinator(self) -> None:
         self.hisparse_coordinator: Optional[HiSparseCoordinator] = None
@@ -1944,6 +2027,7 @@ class Scheduler(
             "status": "ready",
             "max_total_num_tokens": self.max_total_num_tokens,
             "max_req_input_len": self.max_req_input_len,
+            "warmup_max_req_input_len": self.warmup_max_req_input_len,
             "startup_time": self.startup_time,
         }
 
@@ -2720,12 +2804,17 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
+        # Prefix-aware: the SWA prefill transient is charged for the uncached
+        # extension, which prefix matching resolves later, so this queue-time
+        # budget only rejects prompts that cannot fit the prefix-independent
+        # (FULL) budget. SWAPrefillBudget checks the actual extension.
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_len,
             max_new_tokens,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
             chunk_size=self.chunked_prefill_size,
+            cold_prefill=False,
         )
         if max_new_tokens is None:
             req.set_finish_with_abort(
@@ -3239,9 +3328,6 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-        # initialize before returning
-        self.init_req_max_new_tokens(req)
-
         # Validate prompt length
         error_msg = validate_input_length(
             req,
@@ -3250,8 +3336,22 @@ class Scheduler(
         )
         if error_msg:
             req.set_finish_with_abort(error_msg)
+            if (
+                req.token_indices_to_pool is not None
+                or req.multi_item_delimiter_indices is not None
+            ):
+                # Scoring can also use the generation endpoint. Its original
+                # readout positions are not valid on a one-token abort stub.
+                self.retire_unadmitted_request(req)
+                return
+            # Normalize the one-token abort request before queue processing.
+            self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
             return
+
+        # Auto-truncation must happen before computing the allocator budget.
+        # An untruncated prompt may be impossible even though its prefix fits.
+        self.init_req_max_new_tokens(req)
 
         if not recv_req.return_logprob and recv_req.logprob_start_len != -1:
             # When return_logprob is False, logprob_start_len should be ignored
@@ -3749,7 +3849,12 @@ class Scheduler(
             get_serving().allow_auto_truncate,
         )
         if error_msg:
-            self._add_request_to_queue(req)
+            req.set_finish_with_abort(error_msg)
+            # Segment IDs and pooling indices still describe the rejected
+            # prompt. Return the error without forwarding the one-token stub.
+            abort_req = _make_abort_req(req, finished_reason=req.to_finish.to_json())
+            req.time_stats.trace_ctx.abort(abort_info=abort_req.finished_reason)
+            self.send_abort_output(abort_req, req)
             return
 
         # Copy more attributes
@@ -4201,6 +4306,7 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
+        impossible = []
         for req in self.waiting_queue:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
@@ -4273,6 +4379,10 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
 
+            if res is AddReqResult.REJECT_SWA:
+                impossible.append(req)
+                continue
+
             if self.enable_lora:
                 running_loras.add(req.lora_id)
 
@@ -4301,6 +4411,21 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+
+        if impossible:
+            rejected = set(impossible)
+            self.waiting_queue = [
+                req for req in self.waiting_queue if req not in rejected
+            ]
+            for req in impossible:
+                self._abort_waiting_req(
+                    req,
+                    {
+                        "type": "abort",
+                        "status_code": HTTPStatus.BAD_REQUEST,
+                        "message": "Uncached prompt extension exceeds the entire SWA KV pool with chunked prefill disabled.",
+                    },
+                )
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5672,6 +5797,25 @@ class Scheduler(
             inflight_batches.extend(batch for batch, _ in self.result_queue)
         return inflight_batches
 
+    def _abort_waiting_req(self, req: Req, finished_reason: Optional[FinishReasonDict]):
+        self._release_aborted_request(req)
+        self.beam_coordinator.retire_group(req)
+        self.send_abort_output(
+            _make_abort_req(req, finished_reason=finished_reason), req
+        )
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+                discard_kv_cache_backup(req, self.tree_cache, "host_pool")
+            if self.enable_hisparse:
+                self.hisparse_coordinator.request_finished(req)
+            if req.finished_reason is None:
+                req.finished_reason = FINISH_ABORT()
+            release_kv_cache(req, self.tree_cache, checkpoint=True)
+        elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.release_aborted_prefill_waiting_req(req)
+        elif req.kv.holds_mamba:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+
     def abort_request(self, recv_req: AbortReq):
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
@@ -5694,31 +5838,9 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
-            self._release_aborted_request(req)
-            self.beam_coordinator.retire_group(req)
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.
-            self.send_abort_output(
-                _make_abort_req(req, finished_reason=recv_req.finished_reason), req
-            )
-            # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
-            if self.disaggregation_mode == DisaggregationMode.DECODE:
-                if get_disagg().disaggregation_decode_host_receive_threshold < 1:
-                    discard_kv_cache_backup(req, self.tree_cache, "host_pool")
-                if self.enable_hisparse:
-                    self.hisparse_coordinator.request_finished(req)
-                if req.finished_reason is None:
-                    req.finished_reason = FINISH_ABORT()
-                release_kv_cache(req, self.tree_cache, checkpoint=True)
-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.release_aborted_prefill_waiting_req(req)
-
-            # For mamba radix cache
-            if req.kv.holds_mamba and self.disaggregation_mode not in (
-                DisaggregationMode.PREFILL,
-                DisaggregationMode.DECODE,
-            ):
-                release_kv_cache(req, self.tree_cache, checkpoint=False)
+            self._abort_waiting_req(req, recv_req.finished_reason)
             logger.debug(f"Abort queued request. {req.rid=}")
 
         if self.dllm_config is not None:

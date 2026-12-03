@@ -134,6 +134,29 @@ class TestHeldRowAdmission(CustomTestCase):
                 self.assertEqual(can_run_list, [final_chunk, waiting])
                 self.assertFalse(batch_is_full)
 
+    def test_permanent_rejection_does_not_block_next_candidate(self):
+        bad, retry = _Req(False), _Req(False)
+        bad.kv.holds_mamba = retry.kv.holds_mamba = False
+        s = self._scheduler(DisaggregationMode.NULL, [], None, [bad, retry])
+        s._abort_waiting_req = Mock()
+        visited = []
+
+        class Adder(_Adder):
+            def add_one_req(self, req, **kwargs):
+                visited.append(req)
+                return AddReqResult.REJECT_SWA if req is bad else AddReqResult.NO_TOKEN
+
+        s.get_prefill_adder_class = lambda: Adder
+        with get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS):
+            batch, _ = s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+        self.assertIsNone(batch)
+        self.assertEqual(visited, [bad, retry])
+        self.assertEqual(s.waiting_queue, [retry])
+        s._abort_waiting_req.assert_called_once()
+        req, reason = s._abort_waiting_req.call_args.args
+        self.assertIs(req, bad)
+        self.assertEqual(reason["status_code"], 400)
+
 
 if __name__ == "__main__":
     unittest.main()

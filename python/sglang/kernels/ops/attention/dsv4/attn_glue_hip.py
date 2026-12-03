@@ -106,7 +106,8 @@ def _expand_index_page_table_kernel(
     BPP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    # Widen before multiplying: a strided view can exceed int32 row offsets.
+    row = tl.program_id(0).to(tl.int64)
     p = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     m = p < n_pages
     page = tl.load(pt_ptr + row * pt_stride + p, mask=m, other=0)
@@ -114,7 +115,7 @@ def _expand_index_page_table_kernel(
     k = tl.arange(0, BPP)
     expanded = base[:, None] + k[None, :]
     tl.store(
-        out_ptr + row * (n_pages * BPP) + p[:, None] * BPP + k[None, :],
+        out_ptr + (row * n_pages + p[:, None]) * BPP + k[None, :],
         expanded.to(tl.int32),
         mask=m[:, None],
     )
@@ -126,6 +127,8 @@ def expand_index_page_table(
     """(page_table.to(int64) * bpp).unsqueeze(-1) + arange(bpp) reshaped to
     [bs, n * bpp] int32: the block table of a low-ratio indexer-K pool that
     pages at a fraction of a FULL page (candidate_indexer.expand_index_page_table)."""
+    if blocks_per_page < 1:
+        raise ValueError(f"blocks_per_page must be positive, got {blocks_per_page}")
     if blocks_per_page == 1:
         return page_table
     assert blocks_per_page & (blocks_per_page - 1) == 0, blocks_per_page

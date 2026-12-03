@@ -102,6 +102,7 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         scheduler.page_size = 64
         scheduler.max_total_num_tokens = 8192
         scheduler.max_req_input_len = 4096
+        scheduler.warmup_max_req_input_len = 2048
         scheduler.startup_time = None
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.cache_controller = SimpleNamespace(

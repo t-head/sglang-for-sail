@@ -161,7 +161,10 @@ def expand_prefill_causally(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["bs", "num_tokens", "total_tokens"],
+    do_not_specialize_on_alignment=["bs", "num_tokens", "total_tokens"],
+)
 def _expand_prefill_causally_kernel(
     req_pool_ptr,
     seq_lens_ptr,
@@ -221,7 +224,8 @@ def expand_prefill_causally_triton(
     req_pool_indices_repeated = torch.empty(
         total_tokens, dtype=req_pool_indices.dtype, device=device
     )
-    BLOCK = 256
+    bs_p2 = triton.next_power_of_2(max(bs, 1))
+    BLOCK = min(256, max(16, 2048 // bs_p2))
     _expand_prefill_causally_kernel[(triton.cdiv(total_tokens, BLOCK),)](
         req_pool_indices,
         seq_lens,
@@ -232,7 +236,7 @@ def expand_prefill_causally_triton(
         num_tokens,
         total_tokens,
         BLOCK=BLOCK,
-        BS_P2=triton.next_power_of_2(max(bs, 1)),
+        BS_P2=bs_p2,
     )
     return ExpandPrefillCausallyResult(
         seq_lens_casual=seq_lens_casual,
