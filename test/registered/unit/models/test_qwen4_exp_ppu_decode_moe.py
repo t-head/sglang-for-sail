@@ -133,6 +133,47 @@ def test_qwen4_mega_hc_declares_startup_weight_update_guard(
     assert bool(reason and "SAIL Gated HC Mega" in reason) is expected
 
 
+def test_hc_mega_checks_device_before_preparing_gate(monkeypatch):
+    from sglang.kernels.ops.gemm import hc_gated_mega
+    from sglang.srt.layers import hyperconnection as hc
+
+    norm = NS(variance_epsilon=1e-6, group_size=2560)
+    next_mixer = NS(hc_norm=norm, config=NS(hc_lowrank=320), hc_count=4)
+    block = NS(
+        shape=(1, 2560),
+        is_cuda=True,
+        dtype=torch.bfloat16,
+        device=NS(index=0),
+    )
+    residual = torch.empty((1, 10240), dtype=torch.bfloat16)
+    combined = object()
+    mixer = NS(
+        hc_count=4,
+        hidden_size=2560,
+        block_inject_weight=NS(weight=torch.empty(4, 10240)),
+        _gate_stream=None,
+        combine=lambda *_: combined,
+    )
+
+    def unexpected_launch(*args, **kwargs):
+        raise AssertionError("unsupported device reached the fused HC path")
+
+    monkeypatch.setattr(hc, "_is_sail", True)
+    monkeypatch.setattr(hc.F, "linear", unexpected_launch)
+    monkeypatch.setattr(hc_gated_mega, "run_gated_hc", unexpected_launch)
+    with (
+        torch.inference_mode(),
+        patch.object(
+            hc_gated_mega, "gated_hc_device_supported", return_value=False
+        ) as supported,
+    ):
+        actual = hc.GatedResidual.combine_and_normalize(
+            mixer, block, (residual, residual, None), norm, next_mixer=next_mixer
+        )
+    supported.assert_called_once_with(0)
+    assert actual == (combined, None)
+
+
 def test_hc_prepared_mix_requires_owner_and_residual_identity(monkeypatch):
     from sglang.srt.layers.hyperconnection import (
         GatedResidual,

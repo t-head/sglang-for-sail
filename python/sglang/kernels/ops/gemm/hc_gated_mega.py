@@ -373,7 +373,8 @@ def fused_gated_hc(
 
 
 @lru_cache(maxsize=None)
-def _device_supported(device_index: int) -> bool:
+def gated_hc_device_supported(device_index: int) -> bool:
+    """Check the SM89 and 39-SM limits of the cooperative kernel."""
     properties = torch.cuda.get_device_properties(device_index)
     return (properties.major, properties.minor) == (
         8,
@@ -427,7 +428,7 @@ def run_gated_hc(block, residual, old_gates, norm, down, gate, up, owner):
         or up.shape != (10240, 320)
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
-        or not _device_supported(block.device.index)
+        or not gated_hc_device_supported(block.device.index)
         or any(
             value.dtype != torch.bfloat16
             or value.device != block.device

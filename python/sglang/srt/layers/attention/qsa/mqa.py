@@ -727,6 +727,11 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
+    # The E4M3 scorer packs 3/4 queries with four real heads into a
+    # 16-column GEMM tile. It uses 64 key splits per request, with each
+    # split scanning strided 64-key tiles. BF16 below selects its split
+    # count from the number of request groups. Both paths share the
+    # longest row's page table and preserve each query's causal bound.
     if (
         verify_query_group_size in (3, 4)
         and q.shape[1] in (4, 16)

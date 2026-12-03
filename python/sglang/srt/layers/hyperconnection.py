@@ -425,29 +425,33 @@ class GatedResidual(HyperConnectionBase):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
-            from sglang.kernels.ops.gemm.hc_gated_mega import run_gated_hc
-
-            old_gates = partials
-            if old_gates is None:
-                logits = F.linear(
-                    hyper_input_normed.float(), self.block_inject_weight.weight.float()
-                )
-                old_gates = 2.0 * torch.sigmoid(logits / self.hc_count)
-            fused = run_gated_hc(
-                block_output,
-                hyper_input,
-                old_gates,
-                next_norm.weight,
-                next_mixer.input_mix_weight_down.weight,
-                next_mixer.block_inject_weight.weight,
-                next_mixer.input_mix_weight_up.weight,
-                next_mixer,
+            from sglang.kernels.ops.gemm.hc_gated_mega import (
+                gated_hc_device_supported,
+                run_gated_hc,
             )
-            if fused is not None:
-                updated, normed, mixed, gates = fused
-                return updated, _HCPreparedMix(
-                    next_mixer, updated, normed, mixed, gates
+
+            if gated_hc_device_supported(block_output.device.index):
+                old_gates = partials
+                if old_gates is None:
+                    logits = F.linear(
+                        hyper_input_normed.float(), self.block_inject_weight.weight.float()
+                    )
+                    old_gates = 2.0 * torch.sigmoid(logits / self.hc_count)
+                fused = run_gated_hc(
+                    block_output,
+                    hyper_input,
+                    old_gates,
+                    next_norm.weight,
+                    next_mixer.input_mix_weight_down.weight,
+                    next_mixer.block_inject_weight.weight,
+                    next_mixer.input_mix_weight_up.weight,
+                    next_mixer,
                 )
+                if fused is not None:
+                    updated, normed, mixed, gates = fused
+                    return updated, _HCPreparedMix(
+                        next_mixer, updated, normed, mixed, gates
+                    )
         if (
             partials is not None
             and self._gate_stream is not None
