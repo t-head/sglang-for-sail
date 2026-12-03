@@ -1795,6 +1795,38 @@ def engram_gate(
     return out
 
 
+class _PPUEngramWKV(ReplicatedLinear):
+    """DeepGEMM for the measured 1017 BF16 projection; keep other paths native."""
+
+    def forward(self, x: torch.Tensor):
+        from sglang.srt.layers.quantization import unquant
+
+        if (
+            not torch.compiler.is_compiling()
+            and unquant._PPU_BF16_DENSE_DEVICE_SM == 89
+            and type(self.quant_method) is unquant.UnquantizedLinearMethod
+            and x.is_cuda
+            and x.shape == (32, 6144)
+            and self.weight.shape == (25600, 6144)
+            and unquant._is_k_major_bf16_dense(x, self.weight, self.bias)
+            and not (
+                torch.is_grad_enabled()
+                and (x.requires_grad or self.weight.requires_grad)
+            )
+            and unquant.get_bf16_gemm_backend().is_auto()
+            and unquant.deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and not unquant.is_batch_invariant_mode_enabled()
+        ):
+            import deep_gemm
+
+            gemm = getattr(deep_gemm, "bf16_gemm_nt", None)
+            if gemm is not None:
+                out = x.new_empty((32, 25600))
+                gemm(x, self.weight, out)
+                return out, None
+        return super().forward(x)
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -1820,7 +1852,12 @@ class Engram(nn.Module):
             mxfp4=_engram_table_is_mxfp4(config),
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
-        self.wkv = ReplicatedLinear(
+        wkv_cls = (
+            _PPUEngramWKV
+            if envs.SGLANG_OPT_PPU_ENGRAM_WKV_BF16.get()
+            else ReplicatedLinear
+        )
+        self.wkv = wkv_cls(
             n_hash_cols * layout.head_dim,
             dim * (hc_mult + 1),
             bias=False,
