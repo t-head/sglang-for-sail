@@ -15,10 +15,13 @@ import pytest
 import torch
 
 from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=30, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_sail() or get_device_sm() >= 89,
-    reason="the low-ratio indexer is INT8 only on PPU below SM89",
+    not torch.cuda.is_available() or not is_sail() or get_device_sm() != 80,
+    reason="the INT8 low-ratio indexer test requires 810E",
 )
 
 HEADS = 64
@@ -116,3 +119,7 @@ def test_grouped_rows_match_per_row_calls():
         ]
     )
     assert torch.equal(grouped[visible], chunked[visible])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

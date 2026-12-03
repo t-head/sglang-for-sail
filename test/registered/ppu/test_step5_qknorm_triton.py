@@ -22,7 +22,7 @@ reference derived from the documented semantics (not from the kernel body):
 
 Run standalone on one idle PPU device::
 
-    python test/ppu/unit/test_step5_qknorm_triton.py
+    python test/registered/ppu/test_step5_qknorm_triton.py
 """
 
 import unittest
@@ -34,6 +34,9 @@ from sglang.kernels.ops.attention.step5.qknorm_rope import (
     step5_qknorm_rope_gated,
     supports_fused_qknorm_rope,
 )
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 HEAD_DIM = 192

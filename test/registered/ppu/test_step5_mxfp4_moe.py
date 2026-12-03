@@ -17,12 +17,17 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
 )
+from sglang.srt.utils.device import get_device_sm
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
+register_ppu_ci(est_time=210, suite="extra-test-1-gpu-ppu")
+
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and get_platform().is_sail, "requires SAIL"
+    torch.cuda.is_available() and get_platform().is_sail and get_device_sm() == 89,
+    "Step5 MXFP4 requires 890P",
 )
 class TestStep5Mxfp4Moe(CustomTestCase):
     @classmethod

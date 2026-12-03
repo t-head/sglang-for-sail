@@ -26,7 +26,7 @@ launcher derives from them -- are covered by the case matrix.
 
 Run standalone on one idle PPU device::
 
-    python test/ppu/unit/test_step5_sparse_prefill_triton.py
+    python test/registered/ppu/test_step5_sparse_prefill_triton.py
 """
 
 import math
@@ -35,6 +35,9 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.step5.sparse_prefill import step5_sparse_prefill
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=20, suite="extra-test-1-gpu-ppu")
 
 REGION_TOKENS = 8
 HEAD_DIM = 192

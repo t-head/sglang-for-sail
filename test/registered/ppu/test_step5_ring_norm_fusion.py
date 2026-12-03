@@ -18,7 +18,7 @@ replaced:
 
 Run standalone on one idle PPU device::
 
-    python test/ppu/unit/test_step5_ring_norm_fusion.py
+    python test/registered/ppu/test_step5_ring_norm_fusion.py
 """
 
 import types
@@ -37,6 +37,9 @@ from sglang.kernels.ops.attention.step5.indexer_norm import (
     step5_indexer_norm_rope,
     supports_fused_fp8_cast,
 )
+from sglang.test.ci.ci_register import register_ppu_ci
+
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 ROWS = 8
