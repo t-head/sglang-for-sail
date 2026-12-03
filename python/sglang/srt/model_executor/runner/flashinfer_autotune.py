@@ -117,6 +117,8 @@ def should_run_flashinfer_autotune(
     moe_needs_autotune = backend_str in [
         "flashinfer_trtllm",
         "flashinfer_trtllm_routed",
+        "flashinfer_trtllm_fp8_block_decode",
+        "flashinfer_trtllm_mxfp8_decode",
         "flashinfer_mxfp4",
         "flashinfer_cutedsl",
         "flashinfer_cutlass",

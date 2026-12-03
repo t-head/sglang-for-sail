@@ -403,11 +403,16 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         kv_lora_rank = k.shape[-1]
         qk_rope_head_dim = k_rope.shape[-1]
         kv_dtype = k.dtype
-        # Pack → gather in raw bytes to avoid dtype issues with FP8
-        kv = torch.cat((k, k_rope), dim=-1).view(torch.uint8)
-        kv = self.gather_kv_cache(
-            kv.contiguous(), forward_batch, torch.cuda.current_stream()
-        ).view(kv_dtype)
+        # Pack -> gather in raw bytes to avoid dtype issues with FP8.
+        packed = _as_packed_kv(k, k_rope)
+        kv = (packed if packed is not None else torch.cat((k, k_rope), dim=-1)).view(
+            torch.uint8
+        )
+        if not kv.is_contiguous():
+            kv = kv.contiguous()
+        kv = self.gather_kv_cache(kv, forward_batch, torch.cuda.current_stream()).view(
+            kv_dtype
+        )
         return kv.split((kv_lora_rank, qk_rope_head_dim), dim=-1)
 
     def materialize_full_kv(
@@ -464,6 +469,28 @@ def interleave_rows_per_request(
     return counts
 
 
+def _as_packed_kv(k: torch.Tensor, k_rope: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return a zero-copy ``[N, D_nope + D_rope]`` view when ``k`` and ``k_rope``
+    are already adjacent slices of one contiguous row buffer."""
+    if k.dim() != 2 or k_rope.dim() != 2 or k.shape[0] != k_rope.shape[0]:
+        return None
+    if k.dtype != k_rope.dtype or k.device != k_rope.device or k.shape[0] == 0:
+        return None
+    total_dim = k.shape[1] + k_rope.shape[1]
+    if (
+        k.stride(1) != 1
+        or k_rope.stride(1) != 1
+        or k.stride(0) != total_dim
+        or k_rope.stride(0) != total_dim
+    ):
+        return None
+    if k.data_ptr() + k.shape[1] * k.element_size() != k_rope.data_ptr():
+        return None
+    if k.untyped_storage().data_ptr() != k_rope.untyped_storage().data_ptr():
+        return None
+    return k.as_strided((k.shape[0], total_dim), (total_dim, 1))
+
+
 class DSAInterleaveCPIndexerOverlap:
     """Per-forward MLA orchestration for attention KV/indexer overlap.
 
@@ -485,6 +512,44 @@ class DSAInterleaveCPIndexerOverlap:
             self.attention.rotary_emb is not None
             and is_interleave_extend(self.forward_batch)
         )
+
+    def _uses_raw_fp8_kv(self) -> bool:
+        from sglang.srt.layers.attention.dsa_backend import (
+            DeepseekSparseAttnBackend,
+            uses_raw_fp8_dsa_kv_layout,
+        )
+        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        backend = get_attn_backend()
+        if isinstance(backend, TboAttnBackend):
+            backend = backend.primary
+        return (
+            isinstance(backend, DeepseekSparseAttnBackend)
+            and backend.kv_cache_dtype == torch.float8_e4m3fn
+            and uses_raw_fp8_dsa_kv_layout(backend.dsa_prefill_impl)
+            and not backend.use_mha
+        )
+
+    def _pack_local_kv(self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> torch.Tensor:
+        attention = self.attention
+        k_nope2 = k_nope.reshape(-1, attention.kv_lora_rank)
+        k_pe2 = k_pe.reshape(-1, attention.qk_rope_head_dim)
+        packed = _as_packed_kv(k_nope2, k_pe2)
+        if packed is not None:
+            return packed
+        # Cast local KV rows to FP8 before the CP all-gather when attention
+        # stores raw FP8 latent KV, halving collective bytes and skipping the
+        # post-gather full-sequence K cast.
+        if self._uses_raw_fp8_kv() and k_nope2.dtype != torch.float8_e4m3fn:
+            from sglang.kernels.ops.attention.mla_fp8_cast import (
+                mla_pack_kv_fp8,
+                mla_pack_kv_fp8_supported,
+            )
+
+            if mla_pack_kv_fp8_supported(k_nope2, k_pe2):
+                return mla_pack_kv_fp8(k_nope2, k_pe2)
+        return torch.cat((k_nope2, k_pe2), dim=-1)
 
     def _can_overlap(self):
         # Function-local: dsa_backend imports sglang.srt.layers.cp, which imports this.
@@ -521,9 +586,8 @@ class DSAInterleaveCPIndexerOverlap:
         if attention.rotary_emb is not None:
             self._deferred = indexer_args
             return None
-        kv_local = torch.cat(
-            (k_nope.squeeze(1), latent_cache[..., attention.kv_lora_rank :]),
-            dim=-1,
+        kv_local = self._pack_local_kv(
+            k_nope, latent_cache[..., attention.kv_lora_rank :]
         )
         topk, self._kv = indexer_with_cp_kv(
             attention.indexer, kv_local=kv_local, **indexer_args
@@ -552,16 +616,11 @@ class DSAInterleaveCPIndexerOverlap:
                     attention.rotary_emb.is_neox_style,
                     attention.kv_lora_rank,
                     attention.qk_rope_head_dim,
+                    pack_kv=True,
                 )
                 # The backend must consume prepared Q/K without a second RoPE.
                 q_pe = None
-            kv_local = torch.cat(
-                (
-                    k_nope.reshape(-1, attention.kv_lora_rank),
-                    k_pe.reshape(-1, attention.qk_rope_head_dim),
-                ),
-                dim=-1,
-            )
+            kv_local = self._pack_local_kv(k_nope, k_pe)
             topk, self._kv = indexer_with_cp_kv(
                 attention.indexer, kv_local=kv_local, **self._deferred
             )

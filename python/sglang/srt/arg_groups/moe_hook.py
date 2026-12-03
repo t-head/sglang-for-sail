@@ -134,7 +134,12 @@ def handle_moe_kernel_config(server_args: Any):
                 "moe_a2a_backend='none' or 'flashinfer_nvlink_one_sided'."
             )
 
-    if view.moe_runner_backend in ["flashinfer_trtllm", "experimental_sgl_trtllm"]:
+    if view.moe_runner_backend in [
+        "flashinfer_trtllm",
+        "experimental_sgl_trtllm",
+        "flashinfer_trtllm_fp8_block_decode",
+        "flashinfer_trtllm_mxfp8_decode",
+    ]:
         assert view.quantization in [
             "modelopt_fp4",
             "nvfp4_online",
@@ -273,6 +278,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",
         "Glm4MoeForCausalLM",
+        "GlmLoopForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "NemotronHForCausalLM",
         "NemotronHPuzzleForCausalLM",

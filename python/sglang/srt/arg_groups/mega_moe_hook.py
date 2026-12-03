@@ -73,7 +73,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
     ):
         raise ValueError(
             "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
-            "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
+            "or an SM100-class GPU (MXFP4 / NVFP4 / FP8 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
         )
@@ -108,7 +108,14 @@ def mega_moe_needs_token_budget(
         "modelopt_fp4",
         "minimax_m3_nvfp4",
     ) or "FP4" in str(hf_quant_config.get("quant_algo", ""))
-    return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
+    # Block-FP8 and MXFP8 experts are rebuilt into the mega layout on SM100: no fallback.
+    block_fp8_experts = get_platform().is_sm100 and (
+        quantization == "mxfp8"
+        or list(hf_quant_config.get("weight_block_size") or []) == [128, 128]
+    )
+    return (
+        model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts or block_fp8_experts
+    )
 
 
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:

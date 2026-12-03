@@ -18,6 +18,13 @@ consume-once stash instead of new signatures:
                                     moe_fused_gate call on a hit
     Mxfp4MoEMethod.apply (situ)     take(x) skips the quant and the pack
 
+The same bracket carries the FP8 block-scale variant (sigmoid_topk_fp8_quant:
+AOT-numerics sigmoid top-8 of 256 + group-128 fp8 quant, GLM-5 today):
+
+    DeepseekV2MoE.forward_normal_dual_stream   stage(x) / clear()
+    biased_topk_aot_gate_numerics              try_sigmoid_topk_fp8_quant()
+    fused_experts_none_to_flashinfer_trtllm_fp8  take(x) skips the quant
+
 Every step is fallback-safe: if the routing dispatch never consumes the staged
 request (different model, uncovered shape, triton fallback) or the runner's
 ``take`` misses (activations re-viewed or copied), the unfused chain runs as
@@ -32,6 +39,8 @@ from typing import Any, Optional, Tuple
 
 import msgspec
 import torch
+
+from sglang.kernels.ops.moe import sigmoid_topk_fp8_quant
 
 
 class _Handoff(msgspec.Struct):
@@ -155,6 +164,38 @@ def try_route_quant_fused(
         apply_scale=apply_routed_scaling_factor_on_output,
     )
     return _publish(x, weights, ids, packed, x_q, x_s)
+
+
+def try_sigmoid_topk_fp8_quant(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    *,
+    num_fused_shared_experts: int,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    apply_routed_scaling_factor_on_output: bool,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Fused replacement for the AOT-numerics single-group sigmoid router
+    plus the DeepSeek-FP8 group-128 activation quant. Returns
+    (weights, ids) on a hit, None otherwise."""
+    x = _handoff.request_x
+    if x is None or num_fused_shared_experts != 0:
+        return None
+    if (
+        not sigmoid_topk_fp8_quant.covered(gating_output, correction_bias, topk, x)
+        or not sigmoid_topk_fp8_quant.available()
+    ):
+        return None
+    weights, ids, x_q, x_s = sigmoid_topk_fp8_quant.sigmoid_topk_fp8_quant(
+        gating_output,
+        correction_bias,
+        x,
+        renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+        apply_scale=apply_routed_scaling_factor_on_output,
+    )
+    return _publish(x, weights, ids, None, x_q, x_s)
 
 
 def _publish(x, weights, ids, packed, x_q, x_s):

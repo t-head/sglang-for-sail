@@ -744,6 +744,19 @@ def _dp_gather_via_all_reduce(
         global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
 
 
+def _dp_gather_max_len_via_all_reduce(
+    group: GroupCoordinator,
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    is_partial: bool,
+) -> None:
+    global_tokens.zero_()
+    if is_partial or get_parallel().attn_tp_rank == 0:
+        rows = local_tokens.shape[0]
+        global_tokens.narrow(0, dp_gather_slot() * rows, rows).copy_(local_tokens)
+    global_tokens.copy_(group.all_reduce(global_tokens))
+
+
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
@@ -751,6 +764,53 @@ def _dp_gather_via_all_gather(
     is_partial: bool,
 ):
     use_world = world_dp_gather_enabled()
+
+    if (
+        envs.SGLANG_OPT_ZERO_DP_PAD_MOE.get()
+        and not _is_hip
+        and local_tokens.is_cuda
+        and local_tokens.ndim == 2
+        and local_tokens.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and forward_batch.num_token_non_padded is not None
+    ):
+        from sglang.kernels.ops.moe.dp_padding import zero_moe_padding_rows
+
+        zero_moe_padding_rows(local_tokens, forward_batch.num_token_non_padded)
+
+    if (
+        not use_world
+        and not _is_hip
+        and local_tokens.is_cuda
+        and envs.SGLANG_OPT_DP_COLLECTIVES.get()
+    ):
+        group = get_parallel().tp_group
+        if get_parallel().attn_tp_size == 1:
+            from sglang.srt.layers.communication.dp_collective import try_dp_all_gather
+
+            if try_dp_all_gather(group, global_tokens, local_tokens):
+                return
+        comm = group.ca_comm
+        if (
+            group.world_size == 8
+            and isinstance(comm, CustomAllReduceV2)
+            and local_tokens.is_cuda
+            and local_tokens.device == global_tokens.device
+            and local_tokens.ndim == global_tokens.ndim == 2
+            and local_tokens.shape[1] == global_tokens.shape[1] == 6144
+            and local_tokens.dtype == global_tokens.dtype == torch.bfloat16
+            and local_tokens.is_contiguous()
+            and global_tokens.is_contiguous()
+            and local_tokens.untyped_storage().data_ptr()
+            != global_tokens.untyped_storage().data_ptr()
+            and get_parallel().attn_cp_size == 1
+            and global_tokens.numel() * global_tokens.element_size() <= 2 * 1024 * 1024
+            and torch.cuda.get_device_capability(local_tokens.device)[0] == 10
+            and comm.should_custom_ar(global_tokens)
+        ):
+            _dp_gather_max_len_via_all_reduce(
+                group, global_tokens, local_tokens, is_partial
+            )
+            return
 
     if get_parallel().attn_tp_size == 1:
         if use_world:

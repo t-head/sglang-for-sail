@@ -63,6 +63,69 @@ SGL_DEVICE uint32_t block_exclusive_sum(uint32_t cnt, uint32_t lane_id, uint32_t
   return base + inc - cnt;
 }
 
+
+// Single-group biased sigmoid top-kTopK, one warp per token: the AOT-gate numerics
+// of moe_fused_gate's Triton router (sigmoid = rcp.rn(1 + ex2.approx.ftz(x * -log2 e)),
+// the lowest expert id wins ties). Lane k < kTopK gets the k-th selection; every lane
+// gets the selected weights' sum, accumulated in selection order.
+template <uint32_t kNumExperts, uint32_t kTopK, typename TScore>
+SGL_DEVICE void sigmoid_bias_topk(
+    const TScore* row, const float* bias, const uint32_t lane, float& my_w, int32_t& my_i, float& sum) {
+  using namespace device;
+  constexpr uint32_t kPerLane = kNumExperts / kWarpThreads;
+  static_assert(kTopK <= kWarpThreads && kNumExperts % kWarpThreads == 0);
+  // All loads first: __frcp_rn lowers to a call, which loads are not hoisted over.
+  float s[kPerLane];
+  float b[kPerLane];
+#pragma unroll
+  for (uint32_t j = 0; j < kPerLane; ++j) {
+    s[j] = static_cast<float>(row[j * kWarpThreads + lane]);
+    b[j] = bias[j * kWarpThreads + lane];
+  }
+  float act[kPerLane];
+  // 0 marks a taken expert and is below every real key.
+  uint32_t key[kPerLane];
+#pragma unroll
+  for (uint32_t j = 0; j < kPerLane; ++j) {
+    act[j] = __frcp_rn(__fadd_rn(1.0f, activation::ptx::ex2_approx_ftz(__fmul_rn(s[j], -math::log2e))));
+    key[j] = biased_to_key(nan_floor(__fadd_rn(act[j], b[j])));
+  }
+
+  sum = 0.0f;
+  my_w = 0.0f;
+  my_i = 0;
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    uint32_t m = key[0];
+#pragma unroll
+    for (uint32_t j = 1; j < kPerLane; ++j)
+      m = max(m, key[j]);
+    const uint32_t gm = warp::reduce_max(m);
+    uint32_t cand = 0xffffffffu;
+#pragma unroll
+    for (int j = kPerLane - 1; j >= 0; --j) {
+      if (key[j] == gm) cand = j * kWarpThreads + lane;
+    }
+    const uint32_t be = warp::reduce_min(cand);
+    const uint32_t owner = be % kWarpThreads;
+    const uint32_t slot = be / kWarpThreads;
+    float mine = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kPerLane; ++j) {
+      if (lane == owner && j == slot) {
+        mine = act[j];
+        key[j] = 0;
+      }
+    }
+    const float w = warp::broadcast(mine, owner);
+    sum = __fadd_rn(sum, w);
+    if (lane == k) {
+      my_w = w;
+      my_i = static_cast<int32_t>(be);
+    }
+  }
+}
+
 }  // namespace moe::radix
 
 inline constexpr uint32_t kNumExperts_ = 896;

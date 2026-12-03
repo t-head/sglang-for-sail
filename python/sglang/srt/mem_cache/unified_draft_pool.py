@@ -12,7 +12,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import msgspec
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import INDEX_K_PART, WindowLifetime
+from sglang.srt.mem_cache.kv.layout.index_key import DRAFT_INDEX_K_PART, IndexKeyView
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
 from sglang.srt.mem_cache.kv.layout.state import DraftStateView, MambaSubPoolSpec
@@ -250,7 +251,7 @@ def routed_draft_pool(
         )
     layer_ids = [layer_id for _, _, indices in layer_maps for layer_id in indices]
     lead = layer_maps[0][1]
-    return RoutedKVCache(
+    pool = RoutedKVCache(
         arena=arena,
         owner=owner,
         roles=roles,
@@ -262,6 +263,43 @@ def routed_draft_pool(
         size=arena.num_entries(owner) - 1,
         head_num=lead.head_num,
         head_dim=lead.head_dim,
+    )
+    _bind_draft_index_keys(
+        pool,
+        arena=arena,
+        plan=plan,
+        page_size=page_size,
+        layer_lanes=lanes_by_host.get(owner, {}),
+    )
+    return pool
+
+
+def _bind_draft_index_keys(
+    pool: RoutedKVCache,
+    *,
+    arena: KVArena,
+    plan: KVStoragePlan,
+    page_size: int,
+    layer_lanes: Mapping[int, int],
+) -> None:
+    """Routes a sparse-attention draft's index keys, kept by lane in the
+    owner's page part, to the runner's layers there."""
+    derived = [d for d in plan.derived_parts if d.part.name == DRAFT_INDEX_K_PART]
+    if not derived or not layer_lanes:
+        return
+    (derived,) = derived
+    layer_ids = tuple(sorted(layer_lanes))
+    pool.layer_router.bind_part(
+        sub_pool=derived.sub_pool,
+        part=INDEX_K_PART,
+        view=IndexKeyView.in_page_part(
+            arena=arena,
+            derived=derived,
+            page_size=page_size,
+            layer_index=[layer_lanes[layer_id] for layer_id in layer_ids],
+            model_layer_ids=layer_ids,
+        ),
+        indices={layer_id: i for i, layer_id in enumerate(layer_ids)},
     )
 
 

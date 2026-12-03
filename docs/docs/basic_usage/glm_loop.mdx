@@ -1,0 +1,829 @@
+---
+title: "GLM LoopLM"
+description: "Serve a GLM checkpoint whose loop region runs several times: the expanded slot layout, the damp gate, the dual-bank attention, and the deployments it rejects."
+---
+
+A LoopLM checkpoint stores `P + L + C` decoder layers and runs the middle `L`
+of them `K` times. SGLang expands that into `P + K * L + C` effective layer
+slots: each repeat is its own slot with its own KV cache layer, sharing every
+parameter with the first cycle. The checkpoint declares the layout in its
+`text_config`:
+
+```json
+{
+  "loop_prelude_layers": 26,
+  "loop_layers": 28,
+  "loop_cycles": 2,
+  "loop_coda_layers": 24,
+  "loop_swa_window": 128
+}
+```
+
+`num_hidden_layers` in the checkpoint is the physical count (`P + L + C`);
+after the config is parsed it reports the effective count, and
+`loop_physical_num_hidden_layers` records the original. The per-layer lists
+(`layer_types`, `mlp_layer_types`, `indexer_types`) are expanded the same way,
+with every later-cycle slot forced to `"shared"` in `indexer_types`: a later
+cycle reuses the Top-K its paired cycle-0 slot selected instead of running the
+indexer.
+
+SGLang parses this `config.json` with its own config classes, whose model types
+are `glm_loop`, `glm_loop_text` and `glm_loop_vision`, rather than with a GLM
+LoopLM config from transformers; the image and video processors the checkpoint
+names still come from the installed transformers. A checkpoint that omits
+`position_embedding_type`, `rope_interleave` or `indexer_rope_interleave` gets
+the interleaved MRoPE layout the model requires.
+
+## What a cycle does
+
+Per cycle the loop region runs over the whole residual stream, and the output
+is blended back into the cycle's input by a per-token damp gate:
+
+```
+beta_k = sigmoid(gate_k(rms_norm(x_k)))
+x_{k+1} = x_k + beta_k * (z_k - x_k)
+```
+
+`gate_k` is the checkpoint's `loop_region_gate_1_<k>` (`weight`, `bias`),
+loaded as `model.loop_damp_gates.<k>`. A `loop_cycles > 1` checkpoint must
+supply one gate per cycle; the loader fails if any is missing.
+
+A later-cycle slot's attention reads two banks in one softmax:
+
+* the **prefix bank** -- the paired cycle-0 slot's KV at that slot's Top-K;
+* the **current bank** -- its own KV over `[pos - loop_swa_window + 1, pos]`.
+
+Both run one sparse FlashMLA kernel and are merged by their log-sum-exp.
+
+## Launch
+
+The following NVIDIA CUDA configuration was validated on eight B200 GPUs.
+Use a local checkpoint whose architecture is `GlmLoopForConditionalGeneration`.
+
+```bash
+python -m sglang.launch_server \
+  --model-path /path/to/glm-loop-checkpoint \
+  --tp-size 8 --ep-size 8 --attn-dp-size 8 \
+  --moe-a2a-backend deepep --deepep-mode auto \
+  --moe-runner-backend deep_gemm \
+  --mem-fraction-static 0.75 --max-total-tokens 65536 \
+  --context-length 8192 \
+  --max-running-requests 32 --cuda-graph-max-bs-decode 4 \
+  --disable-prefill-cuda-graph \
+  --reasoning-parser glm45 --tool-call-parser glm47
+```
+
+The checkpoint is a reasoning chat model: its chat template opens `<think>` in
+the generation prompt and emits GLM-5's `<tool_call>` format, so the two
+parsers return the thinking in `message.reasoning_content` and tool calls in
+`message.tool_calls`, as for [GLM-5.3](/cookbook/autoregressive/GLM/GLM-5.3).
+The checkpoint's recommended sampling is `temperature=1.0`, `top_p=0.95`.
+
+A repeated loop (`loop_cycles > 1`) runs on the routes its dual-bank read is
+implemented for: the `dsa` attention backend with `flashmla_sparse` or `trtllm`
+for `--dsa-prefill-backend` and `--dsa-decode-backend`. By default SGLang
+selects `flashmla_sparse` for both and a `bfloat16` KV cache. Two other routes
+are supported, measured at TP8 with MTP on eight B200 GPUs:
+
+| Route | Flags | gsm8k (chat) | Decode, 1 / 8 requests | KV tokens at TP8 |
+| --- | --- | --- | --- | --- |
+| `flashmla_sparse`, bf16 KV (default) | none | 96.0% | 161 / 696 tok/s | 350K |
+| `trtllm`, bf16 KV | `--dsa-prefill-backend trtllm --dsa-decode-backend trtllm` | 96.5% | 186 / 749 tok/s | 350K |
+| `trtllm`, fp8 KV | `--kv-cache-dtype fp8_e4m3` | 95.8% | 180 / 745 tok/s | 685K |
+
+An fp8 KV cache selects `trtllm` for any DSA backend left unset. gsm8k uses
+the checkpoint's sampling (600 problems; 200 for the trtllm bf16 row), decode
+runs 1000-token prompts to 1000 tokens, and the KV column uses
+`--mem-fraction-static 0.75`. The decode column predates the split-K sparse
+decode and understates every sparse route, the bf16 one most: re-measure before
+using it to choose between them. Other values are rejected at launch (see the
+table below). Plain TP8 without expert or attention-data parallelism
+(`--tp-size 8` alone) is also validated. On the fp8 route with MTP and
+`--context-length 32768`, adding `--ep-size 8` scores 95.3% and the DeepEP
+attention-DP8 launch above scores 95.7% on the same 600 problems, both with an
+MTP accept length of 2.6.
+
+An fp8 KV cache also runs on `flashmla_sparse` when you pass it for both
+`--dsa-prefill-backend` and `--dsa-decode-backend`. The cache then holds
+656-byte rows (an e4m3 latent with one scale per 128 dimensions and a bf16 RoPE
+part, against 576 bytes for the unscaled rows `trtllm` reads and 1152 for
+bf16), in the full pool and in the sliding-window sub-pool, and the sparse
+kernels read those rows dequantized to bf16. With
+`--dsa-decode-backend flashmla_kv` the decode phase reads the same rows in
+place instead: FlashMLA's sparse decode takes a later cycle's window as its
+extra cache, so both banks run in one launch with no dequantized copy. This
+route serves one static pool on one server: it rejects prefill CP,
+`--enable-unified-memory`, `--enable-hisparse` and prefill/decode
+disaggregation.
+
+On plain TP the FlashInfer AllReduce fusion is enabled automatically, as for
+the other GLM architectures; the launch above opts out of it by running
+attention-data parallelism.
+
+The MTP head lives in the target checkpoint at physical layer `P + L + C`, so
+the draft path points at the same directory. To enable MTP, append:
+
+```bash
+--speculative-algorithm EAGLE \
+--speculative-num-steps 3 --speculative-eagle-topk 1 \
+--speculative-num-draft-tokens 4 \
+--speculative-draft-model-path /path/to/glm-loop-checkpoint
+```
+
+At TP8 on eight B200 GPUs this accepts about 2.6 tokens per verify step on chat
+prompts and serves one request at 2.4x the decode throughput of serving without
+MTP (1.85x at eight concurrent requests). Five draft steps accept little more,
+since the fourth and fifth drafts survive about 7% and 2% of the time, and lose
+throughput on chat traffic.
+
+DeepEP `auto` mode supports decode CUDA graph replay. `normal` mode disables
+CUDA graphs through the existing DeepEP configuration rules.
+
+### TRTLLM FP8 with expert and attention data parallelism
+
+For the TRTLLM MoE backend on eight NVIDIA B300 GPUs, use this DEP8
+configuration with the same local checkpoint for the target and draft.
+
+Use FlashInfer 0.7.3 or 0.7.4 with matching cubin and JIT-cache packages. Version 0.7.2
+can return incorrect output and LSE for FP8 sparse MLA with larger query batches.
+
+```bash
+python -m sglang.launch_server \
+  --model-path /path/to/glm-loop-checkpoint \
+  --tp-size 8 --ep-size 8 --attn-dp-size 8 \
+  --moe-runner-backend flashinfer_trtllm --moe-a2a-backend none \
+  --dsa-prefill-backend trtllm --dsa-decode-backend trtllm \
+  --kv-cache-dtype fp8_e4m3 \
+  --context-length 147456 --mem-fraction-static 0.88 \
+  --max-running-requests 32 --cuda-graph-max-bs-decode 32 \
+  --disable-prefill-cuda-graph --chunked-prefill-size 65536 \
+  --enable-fp32-lm-head \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --speculative-draft-model-path /path/to/glm-loop-checkpoint \
+  --reasoning-parser glm45 --tool-call-parser glm47
+```
+
+`--tp-size` and `--ep-size` remain 8 in each of the following layouts. The
+attention DP setting changes how those eight GPUs group attention work:
+
+| Layout | `--attn-dp-size` | Attention TP size | GPUs |
+| --- | --- | --- | --- |
+| DEP8 | 8 | 1 | 8 |
+| DEP4 | 4 | 2 | 8 |
+| DEP2 | 2 | 4 | 8 |
+
+The running-request limit is global: 32 requests allow up to four per DEP8
+rank. Small BF16 MoE collectives use multicast on supported SM100 groups;
+other sizes and devices retain their existing communication paths. Few-row
+projection and sparse-attention tuning follows the local attention shape.
+The sparse decode path retains BF16 queries within its existing row limit.
+
+The DP ranks run each MoE layer together: a rank's expert GEMMs wait for the
+tokens of every other rank, so each layer takes as long as its most loaded
+rank's attention plus the MoE. The default `--load-balance-method auto` places
+new requests round-robin across the ranks of a non-disaggregated server,
+whatever they already hold. `--load-balance-method total_tokens` places each
+one on the rank with the fewest KV-cache tokens in use plus queued, which keeps
+the ranks' decode attention, which grows with the KV tokens each rank reads,
+closer together under long-context traffic. On eight B300 GPUs in DEP8 with
+block-FP8 MegaMoE prefill and the EP decode MoE, 64 AgentX agentic sessions
+(prompts of about 80,000 tokens, `--max-running-requests 64`, 900 seconds)
+completed 350 requests in place of 301 with `total_tokens`, at 236 in place of
+201 output tokens per second, a mean inter-token latency of 201 in place of
+252 ms and a mean time to first token of 63.1 in place of 71.7 seconds (two
+`total_tokens` runs against one `round_robin` run).
+
+The prefill chunk limit is divided by the attention DP size: 65536 resolves to
+8192 tokens per rank in DEP8. The sparse attention path writes workspace-sized
+chunks into one output allocation, so this configuration can retain the default
+384 MiB FlashInfer attention workspace. The FP32 LM head keeps the final logits
+in FP32 through the DP gather.
+
+On SM100 and SM103 with FlashInfer 0.7.3 or 0.7.4, block-FP8 SwiGLU MoE uses local expert
+rows for activation batches of at least 1024 tokens when EP is enabled. This
+keeps the checkpoint weights, routing and FP8 arithmetic unchanged. The first
+launch on a machine compiles a separate cached JIT module while the model
+loads, which takes several minutes and needs `nvcc`. Set
+`SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS=0` to serve on the standard FlashInfer
+implementation instead.
+
+On SM100 the routed experts also run as MXFP8 when they are expert-parallel, as
+in every layout on this page: their 128x128 block-FP8 weights are requantized as
+they load, so those GEMMs apply their scales in the block-scaled MMA instead of
+in software, and the SwiGLU runs in GEMM1's epilogue rather than in its own
+kernel. The weights are the ones DeepGEMM's UE8M0 path builds, at one scale byte
+per 32 weights: about 4 GB more per GPU in the DEP8 configuration above, which
+costs KV capacity (2.06 million device tokens per rank against 2.12 million).
+Set `SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8=0` to keep the FP8 weights, or
+`=1` to convert a plain-TP MoE as well;
+`--moe-runner-backend flashinfer_trtllm_mxfp8_decode` converts it by default and
+its decode kernels read the MXFP8 experts in place, which on eight VR GPUs with TP8
+and FP8 KV takes 32768 and 131072-token prompts' time to first token down by 9-10%
+with the decode step unchanged. Measured on the DEP8 configuration
+above, with 32768-token prompts and one output token for prefill and 1000-token
+prompts for decode:
+
+| | FP8 experts | MXFP8 experts |
+| --- | --- | --- |
+| Prefill, 16 / 32 at a time | 4,330 / 4,368 tok/s/GPU | 6,339 / 6,420 tok/s/GPU |
+| Time to first token, 8192 / 65536 tokens | 0.60 / 5.02 s | 0.53 / 4.45 s |
+| Decode step, 1 / 8 / 32 requests | 21.5 / 26.5 / 41.7 ms | 20.0 / 26.2 / 39.4 ms |
+
+Full gsm8k with the checkpoint's sampling scores 94.4% with MXFP8 experts. With
+prefill CP (below) they also take a 120000-token prompt's time to first token
+from 3.20 s to 2.44 s and a 32-request decode step from 40.5 ms to 37.1 ms.
+
+Padded DP MoE gathers clear inactive local input rows; valid rows keep their
+values. For comparisons, set `SGLANG_OPT_ZERO_DP_PAD_MOE=0` to disable this
+clearing, or `SGLANG_OPT_DP_COLLECTIVES=0` to use the previous collective path.
+Both optimizations are enabled by default.
+
+`SGLANG_DP_USE_GATHERV=1` gathers the MoE input as the per-rank token counts
+instead of all-reducing a buffer padded to their sum. It is off by default and
+worth setting for prefill-heavy traffic: on the DEP8 configuration above with
+MXFP8 experts it raises the prefill-only throughput of the previous paragraph
+from 6,339 to 7,017 computed tokens per second per GPU at 16 concurrent
+32768-token prompts, and from 6,420 to 7,113 at 32.
+
+For prefill-heavy instances, such as the prefill side of a disaggregated
+deployment, `--moe-runner-backend megamoe` runs the routed experts on DeepGEMM
+MegaMoE in place of the DP gather, the TRTLLM experts and the reduce-scatter:
+one kernel dispatches the tokens, runs both expert GEMMs and combines the
+results, overlapping the NVLink transfers with the GEMMs. It reads the
+block-FP8 experts in their checkpoint layout, which needs sgl-deep-gemm 0.2.9
+built with `docker/patches/deep_gemm/0001-mega-moe-fp8-trtllm-weight-layout.patch`,
+as the source build of `docker/Dockerfile.cu134` does; with the released wheel the
+server stops at startup with `Unsupported MegaMoE weight layout: 'gate_up_concat'`.
+`SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT=1` instead rewrites the experts at
+load into the trtllm-gen MXFP8 layout that `flashinfer_trtllm` MXFP8 runners
+read (same weights), and MegaMoE reads that copy in place; prefill speed and
+accuracy are unchanged. `SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128=1` keeps the
+experts in the checkpoint layout with their 128x128 block scales and runs
+MegaMoE's blockwise-128 recipe (1x128 activation scales); it needs a DeepGEMM
+with blockwise-128 MegaMoE (sgl-project/DeepGEMM#150, after 0.2.9). The scales
+take a quarter of the per-32 copy's memory, which goes to the KV cache.
+`SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE=1` needs one of the two: the EP decode MoE
+reads the same copy. With `SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128=1`,
+`SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT=1` also runs the shared expert inside
+MegaMoE from its own block-FP8 weights (no copy; the EP decode MoE still runs it
+beside); it needs DeepGEMM with `docker/patches/deep_gemm_dev/0001`.
+MegaMoE serves at most `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`
+tokens per rank, 8192 by default, and the server checks at startup that each
+rank's prefill chunk fits: the DEP8 configuration above does, while DEP4
+(`--attn-dp-size 4`) needs `=16384`. Measured on the DEP8 configuration above
+with `SGLANG_DP_USE_GATHERV=1`, 32768-token prompts and one output token for
+prefill and 1000-token prompts for decode; the placement (see
+[Static expert placement](#static-expert-placement)) was recorded under another
+benchmark seed:
+
+| | MXFP8 experts | MegaMoE | MegaMoE with a recorded placement |
+| --- | --- | --- | --- |
+| Prefill, 16 / 32 at a time | 7,111 / 7,144 tok/s/GPU | 9,499 / 9,739 tok/s/GPU | 10,235 / 10,018 tok/s/GPU |
+| Decode step, 8 / 32 requests | 24.8 / 37.7 ms | 25.9 / 36.7 ms | 25.5 / 37.0 ms |
+| Device KV tokens per rank | 2.06 million | 1.87 million | 1.85 million |
+
+Full gsm8k with the checkpoint's sampling scores 95.5% with MegaMoE and the
+recorded placement.
+
+GLM Loop skips autotuning the fixed TRTLLM MLA tactic, whose synthetic
+profiling buckets can exceed the LSE workspace. MoE autotuning remains enabled.
+
+### Sizing
+
+The KV cache is allocated per effective slot, so a `K = 2` model holds `L`
+more KV layers than its physical layer count suggests (106 instead of 78 for
+`26/28/2/24`). Weights are unaffected: the later cycles share them. Start from
+a lower `--mem-fraction-static` than the equivalent non-looped model and raise
+it after measuring.
+
+## Prefill CUDA graphs
+
+Breakable prefill CUDA graphs (`--cuda-graph-backend-prefill breakable`) replay
+a prefill forward from captured graphs and run each attention call eagerly
+between them. They are off by default for GLM LoopLM; the flag opts in. They
+are recommended with [prefill context parallelism](#prefill-context-parallelism);
+with attention data parallelism they help only short prompts.
+
+Under attention data parallelism a prefill graph replays only when every DP rank
+runs the same captured size, so each rank without a prefill runs a dummy one of
+the same length. In the DEP8 configuration above with the capture range capped
+by `--cuda-graph-max-bs-prefill 2048`, the graphs hold 6.5 GB per GPU and one
+request reaches its first token in:
+
+| Prompt tokens | Eager | Prefill graphs |
+| --- | --- | --- |
+| 128 | 0.33 s | 0.10 s |
+| 512 | 0.33 s | 0.21 s |
+| 2048 | 0.35 s | 0.60 s |
+| 8192 | 0.62 s | 0.62 s (eager) |
+
+Decode speed is unchanged, but 64 concurrent 512-token prompts took 2.52 s
+against 2.26 s eager. With the default range, up to 8192 tokens per rank, the
+graphs hold 17.9 GB per GPU, one 8192-token prompt takes 2.10 s, and after a
+gsm8k run a 32768-token prompt ran an eager MoE chunk out of memory.
+
+Full gsm8k with the checkpoint's sampling scores 94.6% on DEP8 and 94.9% on CP8
+with prefill graphs. 400 of its problems, run while 2K to 120K-token prompts are
+served, score 95.0% on DEP8 with graphs to 2048 tokens and 95.3% on CP8 with
+graphs, and image prompts are answered correctly with graphs on both.
+
+## Prefill context parallelism
+
+Prefill context parallelism (CP) computes one prompt's prefill on all eight GPUs
+instead of on one attention-DP rank. GLM LoopLM runs the interleave strategy:
+CP rank `r` computes the prompt's tokens `r`, `r + 8`, `r + 16` and so on,
+including both banks of a later cycle's attention, and the ranks gather the
+latent KV and DSA index keys so that each stores the whole prompt's KV. On eight
+B300 GPUs, start from the DEP8 configuration above and replace
+`--attn-dp-size 8` and `--disable-prefill-cuda-graph` with:
+
+```bash
+--enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+--cuda-graph-backend-prefill breakable
+```
+
+Time to first token for one request with MTP, the mean of three after every rank
+has served the prompt length:
+
+| Prompt tokens | DEP8 | CP8 | CP8 with prefill graphs |
+| --- | --- | --- | --- |
+| 2048 | 0.35 s | 0.42 s | 0.13 s |
+| 8192 | 0.61 s | 0.43 s | 0.28 s |
+| 32768 | 2.50 s | 0.90 s | 0.89 s |
+| 65536 | 5.14 s | 1.72 s | 1.72 s |
+| 120000 | 9.74 s | 3.22 s | 3.20 s |
+
+Decode does not run context-parallel: every rank decodes every request against
+its own copy of the whole KV, and `--enable-cp-decode-attn-tp`, which splits
+decode attention across the CP ranks for some DSA models, is not supported for
+this architecture. Per MTP verify step, CP8 with prefill graphs takes 21.3 ms
+for one 2048-token request and 28.3 and 40.5 ms for 8 and 32 concurrent
+1000-token requests, against 21.1, 26.7 and 42.0 ms on DEP8, and it finishes 64
+concurrent 512-token prompts in 1.77 s against 2.26 s. But the server holds 2.18
+million KV tokens in all, where DEP8 holds 2.12 million on each of its eight
+ranks, so it serves an eighth of DEP8's concurrent context. Prefill/decode
+disaggregation with a CP prefill server and the hierarchical cache under CP have
+not been validated.
+
+With the deterministic Top-K of [Verify a checkpoint](#verify-a-checkpoint), CP8
+generates the same tokens as DEP8 for 8K to 120K-token prompts, with logprobs
+within 0.21 of DEP8's; two DP ranks of one DEP8 server differ by up to 0.57 on
+the same prompts. Shorter prompts diverge at the same near-tied steps as between
+two DP ranks. With prefill graphs, CP8 reproduces its eager output bitwise where
+every prefill chunk exceeds the 8192-token capture range, and stays within 0.57
+in logprob, the difference between two DP ranks, where a chunk replays a graph.
+Batches that carry images run eager under CP.
+
+Each rank keeps every KV layer whole, since a later cycle reads the cycle-0
+slot's layer as well as its own: `--enable-dsa-cache-layer-split`,
+`--enable-kv-cache-sharding` and `--cp-kv-layout` are rejected with CP. The
+[sliding-window sub-pool](#a-sliding-window-sub-pool-for-the-later-cycles) is
+whole on each rank as well and runs under CP.
+
+Under CP the prefill chunk limit is not divided: a 65536-token chunk is 8192
+tokens on each CP rank. DeepGEMM's launch warmup runs every GEMM row count up to
+twice the chunk limit, 131072 here, so a CP8 launch takes about 18 minutes
+against 4 for DEP8. `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0` skips the warmup, which
+brings the CP8 launch to about 3.5 minutes, 4.5 with prefill graphs, with the
+same output; kernels then compile on first use, so warm the server with a long
+prompt before measuring.
+
+## Hierarchical cache
+
+`--enable-hierarchical-cache` backs the device KV cache with host memory and,
+with `--hicache-storage-backend`, a third tier on disk or a KV store. A LoopLM
+server needs no model-specific flags:
+
+```bash
+python -m sglang.launch_server --model-path /path/to/glm-loop-checkpoint \
+  <deployment flags> \
+  --enable-hierarchical-cache --hicache-size 32 \
+  --hicache-storage-backend file
+```
+
+The host stack carries one pool per thing a restored prefix needs: the latent
+KV of every effective slot, the DSA index keys of the slots that run the
+indexer, and the MTP draft's KV packed onto the same pages. A restore that
+brought back the latent KV alone would leave the indexer selecting a Top-K from
+stale index keys. The startup log names the pools it allocated.
+
+On eight B300 GPUs in the DEP8 configuration above, with the layout of this
+page's `config.json`, each attention-DP rank holds about 2.11 million device KV
+tokens and a 519232-token host pool at `--hicache-size 32`, keyed in storage by
+the model name. A prefix recovered from the host or the storage tier reproduces
+the device-resident computation bitwise, both on the same server and after a
+restart, provided the comparison pins `routed_dp_rank`: under attention DP a
+request's rounding depends on the rank that serves it (see
+[Verify a checkpoint](#verify-a-checkpoint)).
+
+Two servers of the same layout can share one storage directory, in both
+directions: pages one writes are read back by the other and reproduce the
+writer's own cached-prefix output bitwise. The layout is part of the storage
+key, so a window-layout server (below) and a full-length one may share a
+directory without reading each other's pages.
+
+### Mooncake as the storage tier
+
+With `--hicache-storage-backend mooncake` the storage tier is a Mooncake store
+that every server pointing at the same master shares. The general setup is in
+[Deployment with Mooncake](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake).
+The configuration validated for this model keeps the pages in a standalone
+store service, so they outlive a server restart, and gives the server ranks no
+store memory of their own. On the store host:
+
+```bash
+mooncake_master --rpc_port=50051 &
+python -m mooncake.mooncake_store_service --config store.json --port 8090 &
+```
+
+`store.json` names the store host and the memory it gives the store, 200 GiB
+here:
+
+```json
+{
+  "local_hostname": "STORE_HOST_IP",
+  "metadata_server": "P2PHANDSHAKE",
+  "global_segment_size": 214748364800,
+  "local_buffer_size": 1073741824,
+  "protocol": "tcp",
+  "device_name": "",
+  "master_server_address": "STORE_HOST_IP:50051"
+}
+```
+
+Each server then attaches to it:
+
+```bash
+MOONCAKE_MASTER=STORE_HOST_IP:50051 MOONCAKE_PROTOCOL=tcp \
+MOONCAKE_TE_META_DATA_SERVER=P2PHANDSHAKE MOONCAKE_GLOBAL_SEGMENT_SIZE=0 \
+MOONCAKE_LOCAL_HOSTNAME=THIS_HOST_IP \
+python -m sglang.launch_server --model-path /path/to/glm-loop-checkpoint \
+  <deployment flags> \
+  --enable-hierarchical-cache --hicache-size 32 \
+  --hicache-storage-backend mooncake
+```
+
+`MOONCAKE_LOCAL_HOSTNAME` must be an address the other hosts can reach. With
+two eight-GPU B300 hosts on TCP, a prefix restored from the store reproduces the
+device-resident computation bitwise, also after the server restarts while the
+store keeps running, and two servers on different hosts read each other's pages.
+Full gsm8k with the checkpoint's sampling scores 95.3% with the Mooncake tier
+and 95.1% with the `file` tier. RDMA transport was not tested.
+
+### A sliding-window sub-pool for the later cycles
+
+A later-cycle slot's own KV is read only over `loop_swa_window`, so it does not
+need a full-length KV layer. By default every later-cycle slot lives in a
+sliding-window sub-pool, leaving the first cycle, the prelude and the coda at
+full length. `--disable-hybrid-swa-memory` keeps every slot at full length
+instead.
+
+For `26/28/2/24` this keeps 78 of the 106 effective slots at full length and
+sizes the other 28 at `--swa-full-tokens-ratio`, which defaults to 0.1 here. On
+the DEP8 configuration above the same memory then holds about 2.72 million
+full-length tokens per rank instead of 2.11 million, 29% more, plus about
+272 thousand window tokens. The window sub-pool is served from its own host and
+storage pools, and a prefix restored through them reproduces the
+device-resident computation bitwise, as on the full-length layout.
+
+The trade-off is prefix reuse. A later-cycle slot keeps KV only for the last
+`loop_swa_window` tokens of a cached sequence, so a cached prefix can be reused
+only where a cached sequence ends. A request that resends a whole conversation
+and appends to it reuses all of it, as on the full-length layout. A request that
+shares a prefix with a cached sequence and then diverges reuses none of it and
+recomputes the prefix: a common system prompt or document followed by a
+different question, or several samples of one prompt. With a 6441-token shared
+prefix the full-length layout reused 6400 tokens and the window layout none,
+while a follow-up turn reused 7232 of 7280 tokens on both. The default suits
+multi-turn traffic; switch to the full-length layout where requests share a
+prefix and diverge. Pages the two layouts write to a hierarchical-cache storage
+tier are keyed apart, so a store filled under one is not read under the other.
+
+The window sub-pool also runs on the
+[unified memory pool](/docs/advanced_features/unified_memory) with
+`--enable-unified-memory`, which holds the two sub-pools in one arena that
+resizes between them instead of two fixed pools. It requires
+`--dsa-prefill-backend trtllm --dsa-decode-backend trtllm`: the arena keeps
+every layer of a token in one entry, so a layer's KV rows are strided by the
+entry, and trtllm-gen is the sparse route measured to address that layout (it
+reads by row id from the base pointer, so the stride rides in the sparse
+index).
+
+The window sub-pool combines with
+[prefill context parallelism](#prefill-context-parallelism), under the same KV
+layout restrictions. On four GB300 GPUs with CP4, prefill graphs and MTP, it
+answers retrieval prompts of 320 to 120936 tokens as the full-length layout
+does, and full gsm8k with the checkpoint's sampling scores 95.3% with 99.9% of
+the requests ending in a stop.
+
+## Prefill/decode disaggregation
+
+Every effective slot, later cycles included, owns an ordinary MLA KV layer, and
+the slots that run the indexer own a DSA index cache. Both are carried by the
+standard disaggregation transfer, so a prefill/decode pair needs no
+model-specific flags. The two servers must load the same checkpoint so their
+expanded layouts agree. The following recipe uses two four-GPU NVIDIA GB300
+nodes with attention DP, MegaMoE, FP8 KV and MTP. Use FlashInfer 0.7.4 and the
+patched sgl-deep-gemm 0.2.9 build described above. CUDA graphs stay enabled.
+
+On both engine nodes, set the checkpoint path and RDMA devices for that host.
+For a source checkout, `SGLANG_RUST_BUILD_MODE=auto` builds the Rust radix tree
+core at launch and requires Cargo:
+
+```bash
+export SGLANG_RUST_BUILD_MODE=auto
+export SGLANG_DP_USE_GATHERV=1 MC_ENABLE_DEST_DEVICE_AFFINITY=1
+COMMON=(
+  --model-path /path/to/glm-loop-checkpoint --served-model-name glm-loop
+  --host 0.0.0.0 --tp-size 4 --ep-size 4 --attn-dp-size 4
+  --moe-runner-backend megamoe --kv-cache-dtype fp8_e4m3
+  --speculative-algorithm EAGLE --detokenizer-worker-num 4
+  --reasoning-parser glm45 --tool-call-parser glm47
+  --disaggregation-ib-device ibp0p0,ibp1p0,ibp2p0,ibp3p0
+  --load-publish-endpoint auto
+)
+```
+
+Launch each role on its own node, using host addresses reachable by the other
+node and the router. Mooncake is the default transfer backend:
+
+```bash
+# Prefill node
+MOONCAKE_LOCAL_HOSTNAME=PREFILL_HOST SGLANG_HOST_IP=PREFILL_HOST \
+python -m sglang.launch_server "${COMMON[@]}" \
+  --disaggregation-mode prefill --port 34020 \
+  --dist-init-addr 127.0.0.1:34030 --disaggregation-bootstrap-port 34023 \
+  --chunked-prefill-size 32768 --mem-fraction-static 0.90 \
+  --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:34100"}'
+
+# Decode node
+MOONCAKE_LOCAL_HOSTNAME=DECODE_HOST SGLANG_HOST_IP=DECODE_HOST \
+python -m sglang.launch_server "${COMMON[@]}" \
+  --disaggregation-mode decode --port 34021 \
+  --dist-init-addr 127.0.0.1:34040 --mem-fraction-static 0.96 \
+  --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:34120"}'
+```
+
+Build the in-tree router from the same source revision as the engines on the
+router host. Use the Rust toolchain pinned in `sgl-router/rust-toolchain.toml`
+and make the checkpoint's tokenizer, chat template and config available there:
+
+```bash
+cd /path/to/sglang/sgl-router
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+
+# Front door
+sgl-router --host 0.0.0.0 --port 34022 --model-id glm-loop \
+  --tokenizer-path /path/to/glm-loop-checkpoint/tokenizer.json \
+  --worker-urls http://PREFILL_HOST:34020 http://DECODE_HOST:34021 \
+  --chat-routing reorg --policy cache_aware --dp-aware \
+  --request-timeout-secs 7200 --stream-idle-timeout-secs 7200 \
+  --stale-request-timeout-secs 7200
+```
+
+`--model-id` must match both engines' `--served-model-name`. The router reads
+each worker's role and bootstrap port from `/server_info`. With `--dp-aware`,
+it chooses the prefill DP rank from a session key or cached prefix and sends
+consistent rank metadata to both roles.
+
+The router must reach the engines' KV-event and load-feed ports. Each role
+uses three ports per DP rank: with DP4, prefill uses 34100-34111 and decode
+34120-34131. Give co-hosted engines non-overlapping ranges.
+
+The three router timeouts bound the wait for response headers, silence between
+stream chunks and total request lifetime. Their defaults are 300, 180 and 600
+seconds; the recipe sets each to 7200 for long reasoning requests. Set them
+above the longest waits your workload requires.
+
+Poll `http://ROUTER_HOST:34022/readyz` for readiness; metrics are served at
+`http://ROUTER_HOST:34022/metrics`. With `--worker-urls`, worker failures are
+handled by the circuit breaker rather than active health checks.
+
+The prefill and decode sides may use different parallel layouts, for example
+attention TP on prefill with attention DP on decode. MTP is enabled on both
+servers in this recipe. A full-size prefill/decode pair does
+not fit on one eight-GPU B200 node, because each side holds the full weights
+(about 95 GB per GPU at TP8), so place the two roles on separate nodes.
+
+The [sliding-window sub-pool](#a-sliding-window-sub-pool-for-the-later-cycles)
+transfers the same way, and both servers must use the same layout: the prefill
+server sends the full-length slots' KV, the DSA index cache and, for the
+later-cycle slots, the window the decode server keeps. With a TP4 prefill and a TP4 decode server on two
+four-GPU GB300 nodes over RDMA and MTP on both, full gsm8k with the checkpoint's
+sampling scores 95.1% with 99.6% of the requests ending in a stop. With the
+hierarchical cache on the prefill server, a prefix restored from host memory or
+from file storage transfers the same way.
+
+## Encoder disaggregation
+
+The vision tower can run on its own encoder server while the language server
+receives image embeddings. The encoder server builds only the tower, so it
+needs none of the language-model flags:
+
+```bash
+# Encoder (start first)
+python -m sglang.launch_server --model-path /path/to/glm-loop-checkpoint \
+  --encoder-only --tp-size 8 \
+  --encoder-transfer-backend zmq_to_tokenizer --port 30001
+
+# Language server
+python -m sglang.launch_server --model-path /path/to/glm-loop-checkpoint \
+  <deployment flags> --language-only \
+  --encoder-urls http://ENCODER_HOST:30001 \
+  --encoder-transfer-backend zmq_to_tokenizer --port 30000
+```
+
+With `--attn-dp-size > 1` on the language server, pass
+`--encoder-transfer-backend zmq_to_tokenizer` to both servers, as above. The
+default scheduler route waits for one delivery per TP rank, while an
+attention-DP request lives on a single rank, so that combination is rejected
+at launch. Without attention DP either route works.
+
+On one node both servers can share the GPUs: the encoder holds about 2 GB per
+GPU at TP8, and `--mem-fraction-static 0.75` on the language server leaves
+room for its activations. To combine with prefill/decode disaggregation, pass
+`--language-only --encoder-urls ...` to the prefill server; the decode server
+needs neither.
+
+The encoder prepares images like a server that runs its own vision tower, with
+one exception: by default it decodes JPEG with PIL on the CPU, where that
+server decodes JPEG with nvJPEG on the GPU. The two decoders differ by a few
+pixel levels, enough to move the image embeddings and occasionally the next
+token, and only the PIL path applies a JPEG's EXIF orientation, as the Hugging
+Face processor does. To make the embeddings bitwise identical, set
+`SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` on the encoder server, which decodes
+and preprocesses images on its GPU. A server that runs its own vision tower
+shards it over its attention-TP group, so the embeddings also match bitwise
+only when the encoder's `--tp-size` equals that server's attention-TP size
+(`--tp-size` divided by `--attn-dp-size`).
+
+## Encoder, prefill and decode with MTP
+
+The three roles combine without model-specific flags: start the encoder as in
+the previous section, pass `--language-only --encoder-urls ...` together with
+`--disaggregation-mode prefill` to the prefill server, add the MTP flags to
+both the prefill and the decode server, and front the pair with the router as
+in [Prefill/decode disaggregation](#prefilldecode-disaggregation). The prefill
+server sends the draft state with the KV cache, so the decode server proposes
+the same drafts a unified server would. A TP4 server of the full checkpoint
+holds about 180 GB of weights per GPU, so one eight-GPU node with 288 GB GPUs
+(B300) fits an encoder and a prefill server on GPUs 0-3 and a decode server on
+GPUs 4-7; a B200 node does not.
+
+The following layouts were checked on a reduced-depth view of the checkpoint
+with MTP (`3/1/4`), text and image requests, and the deterministic Top-K of
+[Verify a checkpoint](#verify-a-checkpoint). Prefill and decode use the same
+layout, each row is compared with a unified server of that layout, and the
+DeepEP rows add `--moe-a2a-backend deepep --deepep-mode auto
+--moe-runner-backend deep_gemm`:
+
+| Prefill and decode layout | Equal to unified |
+| --- | --- |
+| `--tp-size 4` | bitwise, MTP drafts included |
+| `--tp-size 4 --ep-size 4` | bitwise, MTP drafts included |
+| `--tp-size 4 --kv-cache-dtype fp8_e4m3` | bitwise, MTP drafts included |
+| `--tp-size 4 --ep-size 4 --kv-cache-dtype fp8_e4m3` | bitwise, MTP drafts included |
+| `--tp-size 4 --attn-dp-size 4` | bitwise on the serving DP rank |
+| `--tp-size 4 --ep-size 4 --attn-dp-size 4`, DeepEP | bitwise on the serving DP rank |
+| `--tp-size 4 --ep-size 4 --attn-dp-size 4`, DeepEP, `--kv-cache-dtype fp8_e4m3` | bitwise on the serving DP rank for 37 of 40 request and rank pairs; the rest diverge late |
+| `--tp-size 4 --ep-size 4 --attn-dp-size 4`, no DeepEP | within the rounding difference between DP ranks |
+
+Under attention DP the rounding of a request depends on the DP rank that serves
+it, in a unified server too: one greedy request pinned to each of four ranks
+gave three or four different continuations on the reduced-depth view. The
+attention-DP rows therefore compare each request with the unified output of
+the rank it ran on. With `--ep-size` but no DeepEP the MoE output returns
+through a reduce-scatter, and there prefill/decode rounds differently from a
+unified server even on the same rank; its divergences fall on near-ties and
+stay within the difference between two ranks of one unified server.
+
+A mixed pair, for example a `--tp-size 4` prefill server with an attention-DP
+DeepEP decode server, cannot match either unified layout bitwise, since the
+prompt's KV cache comes from one layout and the decode steps from the other.
+Its outputs stay as close to a unified server of the decode layout as the two
+unified layouts are to each other, and every divergence falls on a near-tie.
+
+With `--attn-dp-size > 1`, a server also binds the six ports after its
+`--dist-init-addr` port for its ZMQ sockets. When the prefill and decode
+servers share a host, give them `--dist-init-addr` ports at least seven apart,
+for example `127.0.0.1:29502` and `127.0.0.1:29602`.
+
+## Expert placement
+
+With expert parallelism, the placement of experts on GPUs can follow recorded
+expert usage instead of the trivial one. A later-cycle slot shares its cycle-0
+slot's expert weights, so both use one placement: it is computed from the two
+slots' summed counts and applied to both. A mapping that places the two slots
+differently is rejected at startup.
+
+For a static placement, record the counts on representative traffic with
+`--expert-distribution-recorder-mode stat --expert-distribution-recorder-buffer-size -1`,
+then pass the dumped file:
+
+```bash
+--init-expert-location /path/to/expert_distribution_recorder_<time>.pt
+```
+
+For online rebalancing, `--enable-eplb` recomputes the placement from the last
+`--eplb-rebalance-num-iterations` forward passes and moves the expert weights
+between GPUs. Each shared expert weight is moved once, through its cycle-0 slot,
+and both slots switch to the new placement in the same step.
+
+`--ep-num-redundant-experts` adds replicas of the busiest experts. With DeepEP,
+recording counts (for either placement) needs `--deepep-mode normal` or
+`low_latency`; the recorder does not support `auto` yet.
+
+## Unsupported deployments
+
+These are rejected at launch rather than silently mis-served:
+
+| Flag | Why |
+| --- | --- |
+| `--pipeline-parallel-size > 1` | a stage boundary inside the loop region splits the damp blend from the cycle it commits |
+| `--enable-two-batch-overlap` | two interleaved micro-batches would share one loop pass's Top-K and damp state |
+| `--attn-cp-size > 1` without `--enable-prefill-cp` | context parallelism runs prefill only |
+| `--cp-strategy zigzag` | DSA prefill CP runs the interleave strategy |
+| `--enable-dsa-cache-layer-split`, `--enable-kv-cache-sharding`, `--cp-kv-layout` (with `--enable-prefill-cp`) | a later cycle reads the cycle-0 slot's and its own KV layer on each CP rank, so every rank keeps every layer whole |
+| `--dcp-size > 1` | the two KV banks must be available on the same attention rank |
+| `--speculative-eagle-topk > 1` (when `K > 1`) | the current-cycle window requires a linear draft chain |
+| `--cpu-offload-gb > 0` | an alias slot holds the cycle-0 storage |
+| `--enable-aiter-allreduce-fusion` | the fused allreduce + norm path is not validated on ROCm at the loop region's boundaries |
+| `--kv-cache-dtype fp8_e4m3` with `flashmla_sparse` for one DSA backend and `trtllm` for the other (when `K > 1`) | `trtllm` reads unscaled fp8 rows and `flashmla_sparse` the scaled rows it dequantizes to bf16, and the two layouts cannot share a pool; pass one backend for both |
+| `--enable-prefill-cp`, `--enable-unified-memory`, `--enable-hisparse` or `--disaggregation-mode` with `--kv-cache-dtype fp8_e4m3` on `flashmla_sparse` (when `K > 1`) | the dequantized banks index one server's static pool; these paths move or re-address its rows |
+| `--dsa-*-backend` other than `flashmla_sparse` or `trtllm` (when `K > 1`) | the two-bank merge is implemented for those kernels; `--dsa-decode-backend flashmla_kv` is the exception, with `--kv-cache-dtype fp8_e4m3` and `--dsa-prefill-backend flashmla_sparse` |
+
+## Verify a checkpoint
+
+CPU regressions, which need no GPU and no weights:
+
+```bash
+python test/registered/unit/configs/test_glm_loop_config.py
+python test/registered/unit/models/test_glm_loop.py
+python test/registered/unit/cli/test_glm_loop_server_args.py
+```
+
+Against a local checkpoint's `config.json` and `model.safetensors.index.json`
+(metadata only, no weights read):
+
+```bash
+GLM_LOOP_CKPT=/path/to/checkpoint \
+  python test/manual/models/test_glm_loop_checkpoint_map.py
+```
+
+The GPU regression compares both attention banks against one dense softmax on
+`flashmla_sparse` and, on SM100/SM103, on `trtllm` with bf16 and fp8 KV caches,
+checks decode CUDA graph replay, and checks MLA MRoPE against a PyTorch
+reference. It covers local attention head counts 8, 16, 32, and 64:
+
+```bash
+python test/registered/kernels/ops/attention/test_glm_loop_attention.py
+```
+
+Against a running server, save a baseline and compare another serving
+configuration, MTP, a prefill/decode router, or an encoder-disaggregated
+language server against it (add `--images` to include image prompts):
+
+```bash
+python test/manual/models/test_glm_loop_inference.py \
+  --model-path /path/to/glm-loop-checkpoint \
+  --base-url http://127.0.0.1:30000 --output baseline.json
+
+python test/manual/models/test_glm_loop_inference.py \
+  --model-path /path/to/glm-loop-checkpoint \
+  --base-url http://127.0.0.1:30000 \
+  --reference baseline.json --output comparison.json
+```
+
+This checks serial and concurrent generation, the 127/128/129-token window
+boundaries, long chunked prefill, passkey retrieval at 3000 and 6000 tokens
+(where the Top-K is a real selection), and prefix-cache reuse. Token
+differences are recorded, with exact maximal-probability ties kept apart:
+past `index_topk` tokens the default `--dsa-topk-backend` is not run-to-run
+reproducible, and under attention DP a request's rounding depends on the DP
+rank that serves it. For an exact comparison between two setups, launch both
+with `--dsa-topk-backend flashinfer` and
+`SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC=1`, send the requests one at a time
+so that both setups place them on the same DP ranks, and pass
+`--strict-token-parity`; the report is retained when that assertion fails.
+
+Measure accuracy through chat, since the checkpoint is a reasoning model: launch
+with `--reasoning-parser glm45` and run [sgl-eval](https://github.com/sgl-project/sgl-eval)
+with the checkpoint's sampling. On eight B200 GPUs at TP8 with MTP this scores
+96% on 200 gsm8k problems:
+
+```bash
+sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 \
+  --num-examples 200 --temperature 1.0 --top-p 0.95
+```
+
+With MTP, watch the logged `accept len` as well as task accuracy. On chat prompts,
+a healthy draft stays near 2.5 at the settings above. Verification without
+rejection sampling can change continuations when numerics change, so evaluate
+the final deployment with the checkpoint's sampling settings.
+
+For controlled performance comparisons, `SGLANG_SIMULATE_ACC_LEN=2` fixes the
+accepted tokens per verify step. Compare decode time per verify step and unset
+the override for accuracy evaluation.

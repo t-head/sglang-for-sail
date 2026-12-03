@@ -137,7 +137,10 @@ from sglang.srt.parser.response_template import (
     grammar_holds_calls,
     tool_close_tokens,
 )
-from sglang.srt.parser.template_detection import detect_inline_system_support
+from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
+    detect_inline_system_support,
+)
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
@@ -380,6 +383,31 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
         # a model-specific public processor option.
         config["_question"] = question
     return config or None
+
+
+def _template_thinking_enabled(
+    request: ChatCompletionRequest, config: ReasoningToggleConfig
+) -> bool:
+    if config.special_case == "always":
+        return True
+
+    if config.special_case == "mistral":
+        return (
+            request.reasoning_effort is not None and request.reasoning_effort != "none"
+        )
+
+    if config.toggle_param is None or config.default_enabled is None:
+        return False
+
+    if config.default_enabled:
+        return (
+            not request.chat_template_kwargs
+            or request.chat_template_kwargs.get(config.toggle_param) is not False
+        )
+    return (
+        request.chat_template_kwargs is not None
+        and request.chat_template_kwargs.get(config.toggle_param) is True
+    )
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -1824,16 +1852,21 @@ class OpenAIServingChat(OpenAIServingBase):
             and not any(tool.function.strict for tool in effective_tools)
         )
         if glm_constraint:
-            enable_thinking = (request.chat_template_kwargs or {}).get(
-                "enable_thinking"
-            )
+            config = self.template_manager.reasoning_config
+            if config is None:
+                enable_thinking = (request.chat_template_kwargs or {}).get(
+                    "enable_thinking"
+                )
+                grammar_thinking = (
+                    True if enable_thinking is None else bool(enable_thinking)
+                )
+            else:
+                grammar_thinking = _template_thinking_enabled(request, config)
             parser = FunctionCallParser(effective_tools, self.tool_call_parser)
             tool_call_constraint = parser.get_structure_constraint(
                 request.tool_choice,
                 parallel_tool_calls=request.parallel_tool_calls,
-                thinking_mode=(
-                    True if enable_thinking is None else bool(enable_thinking)
-                ),
+                thinking_mode=grammar_thinking,
             )
 
         # Apply chat template and its stop strings
@@ -3727,27 +3760,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             return False
 
-        if config.special_case == "always":
-            return True
-
-        if config.special_case == "mistral":
-            return (
-                request.reasoning_effort is not None
-                and request.reasoning_effort != "none"
-            )
-
-        if config.toggle_param is None or config.default_enabled is None:
-            return False
-
-        if config.default_enabled:
-            return (
-                not request.chat_template_kwargs
-                or request.chat_template_kwargs.get(config.toggle_param) is not False
-            )
-        return (
-            request.chat_template_kwargs is not None
-            and request.chat_template_kwargs.get(config.toggle_param) is True
-        )
+        return _template_thinking_enabled(request, config)
 
     async def _process_tool_call_stream(
         self,

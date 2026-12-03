@@ -483,6 +483,8 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_weights_built = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
+        # Block-FP8 experts on MegaMoE's blockwise-128 recipe (1x128 activation, 128x128 weight scales)
+        self._mega_moe_blockwise_128 = False
         # Read at construction: draft_model_build_scope applies the draft's own value.
         self._mega_moe_w4a4 = get_exec().moe.enable_w4a4_mxfp4_megamoe
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
@@ -598,14 +600,15 @@ class FusedMoE(torch.nn.Module):
             self.moe_runner_config.silu_mul_keep_fp32 = model_requires_fp32_silu_mul(
                 process_model_config().hf_config
             )
-        nvfp4_deferred = envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get() and isinstance(
+        deferred_finalize_enabled = envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
+        nvfp4_deferred = deferred_finalize_enabled and isinstance(
             self.quant_method, ModelOptNvFp4FusedMoEMethod
         )
-        qwen35_fp8_deferred = (
-            enable_qwen35_fp8_deferred_finalize
-            and isinstance(self.quant_method, Fp8MoEMethod)
+        fp8_block = (
+            isinstance(self.quant_method, Fp8MoEMethod)
             and self.quant_method.block_quant
         )
+        qwen35_fp8_deferred = enable_qwen35_fp8_deferred_finalize and fp8_block
         # Packed NVFP4 experts on the routed TRT-LLM runner also return the
         # do_finalize=False triple; their compressed-tensors method holds the scheme.
         packed_nvfp4_routed_deferred = (
@@ -642,17 +645,24 @@ class FusedMoE(torch.nn.Module):
         self.runner_backend = self.quant_method.get_moe_runner_backend(self)
         self.moe_runner_config.runner_backend = self.runner_backend
         self._set_runner_flags()
-        self.supports_deferred_finalize = (
+        on_trtllm = (
             self.runner_backend is not None
             and self.runner_backend.is_flashinfer_trtllm()
-            and (nvfp4_deferred or qwen35_fp8_deferred or qwen4_bf16_deferred)
+        )
+        self.supports_deferred_finalize = (
+            on_trtllm and (nvfp4_deferred or qwen35_fp8_deferred or qwen4_bf16_deferred)
         ) or packed_nvfp4_routed_deferred
         # The routed kernel defers the same way; the standard dispatcher passes
         # the deferred triple through, an A2A combine cannot.
         self.supports_routed_deferred_finalize = (
-            self.runner_backend is not None
-            and self.runner_backend.is_flashinfer_trtllm_routed()
-            and nvfp4_deferred
+            (
+                (
+                    self.runner_backend is not None
+                    and self.runner_backend.is_flashinfer_trtllm_routed()
+                    and nvfp4_deferred
+                )
+                or (on_trtllm and deferred_finalize_enabled and fp8_block)
+            )
             and get_moe_a2a_backend().is_none()
             # No deferred consumer rescales, so the top-k weights must carry it.
             and _fuses_routed_scaling_factor_in_topk(

@@ -67,6 +67,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -154,6 +155,29 @@ def _build_prefetch_groups(
         slot[i] = len(group)
         group.append(i)
     return groups, slot
+
+
+def _full_pool_layer_index(kvcache) -> Optional[Dict[int, int]]:
+    """Model layer id -> its index in the composite pool's full sub-pool."""
+    if isinstance(kvcache, HybridLinearKVPool):
+        return kvcache.full_attention_layer_id_mapping
+    if isinstance(kvcache, SWAKVPool):
+        return {
+            layer_id: index
+            for layer_id, (index, is_swa_layer) in kvcache.layers_mapping.items()
+            if not is_swa_layer
+        }
+    return None
+
+
+def _in_pool_layer_order(
+    per_model_layer: List[bool], pool_layer_index: Dict[int, int]
+) -> List[bool]:
+    """A per-model-layer flag list, kept for the pooled layers in pool order."""
+    return [
+        per_model_layer[layer_id]
+        for layer_id in sorted(pool_layer_index, key=pool_layer_index.get)
+    ]
 
 
 class HiSparseSpecSwapManager:
@@ -478,7 +502,9 @@ class HiSparseSpecSwapManager:
         )
 
         # Rejected padding goes to this request's reserved, not-yet-visible host slots.
-        host_locs = coordinator.req_to_host_pool[req_pool_indices, positions]
+        host_locs = coordinator.req_to_host_pool[req_pool_indices, positions].to(
+            torch.int64
+        )
         self._backup_device_locs_to_host(
             host_locs.flatten(), destination_locs.flatten()
         )
@@ -549,6 +575,16 @@ class HiSparseSpecSwapManager:
         return self.top_k_device_locs[
             :num_reqs, : top_k_result.shape[1], : top_k_result.shape[2]
         ]
+
+
+def _resolve_host_loc_dtype(host_pool_size: Optional[int]) -> torch.dtype:
+    if (
+        not is_xpu()
+        and host_pool_size is not None
+        and host_pool_size <= torch.iinfo(torch.int32).max
+    ):
+        return torch.int32
+    return torch.int64
 
 
 class HiSparseCoordinator:
@@ -654,11 +690,15 @@ class HiSparseCoordinator:
         self.page_size = self.mem_pool_device.page_size
         # Model layer id -> layer index of the dense full pool; None when the
         # attention callers already pass pool layer indices.
-        self._pool_layer_index: Optional[Dict[int, int]] = (
-            kvcache.full_attention_layer_id_mapping
-            if isinstance(kvcache, HybridLinearKVPool)
-            else None
+        self._pool_layer_index: Optional[Dict[int, int]] = _full_pool_layer_index(
+            kvcache
         )
+        if shared_index_layers is not None and isinstance(kvcache, SWAKVPool):
+            # Window layers keep no host copy; the prefetch groups run over the
+            # full sub-pool's layers in its own order.
+            shared_index_layers = _in_pool_layer_order(
+                shared_index_layers, self._pool_layer_index
+            )
 
         max_num_req_slots = req_to_token_pool.req_to_token.shape[0]
         max_context_len = req_to_token_pool.max_context_len
@@ -679,12 +719,28 @@ class HiSparseCoordinator:
         self.req_device_buffer_size = torch.zeros(
             max_num_req_slots, dtype=torch.int64, device="cpu"
         )
+        host_loc_dtype = _resolve_host_loc_dtype(
+            getattr(self.mem_pool_host, "size", None)
+        )
         self.req_to_host_pool = torch.full(
             (max_num_req_slots, max_compressed_context_len + self.page_size),
             -1,
-            dtype=torch.int64,
+            dtype=host_loc_dtype,
             device=device,
         )
+        host_table_bytes = (
+            self.req_to_host_pool.numel() * self.req_to_host_pool.element_size()
+        )
+        if host_table_bytes > (4 << 30):
+            logger.warning(
+                "HiSparse req_to_host_pool allocated %.2f GiB/GPU "
+                "(rows=%d, cols=%d, dtype=%s); consider lowering "
+                "--max-running-requests if GPU memory is tight.",
+                host_table_bytes / (1 << 30),
+                self.req_to_host_pool.shape[0],
+                self.req_to_host_pool.shape[1],
+                host_loc_dtype,
+            )
         self.req_to_host_pool_allocated_len = torch.zeros(
             max_num_req_slots, dtype=torch.int64, device="cpu"
         )
@@ -946,7 +1002,7 @@ class HiSparseCoordinator:
     def _preload_to_device_buffer(self, req: Req) -> None:
         """Preload all tokens from host pool into the device buffer."""
         n = self.host_token_len(req.kv.kv_allocated_len)
-        host_indices = self.req_to_host_pool[req.kv.req_pool_idx, :n]
+        host_indices = self.req_to_host_pool[req.kv.req_pool_idx, :n].to(torch.int64)
         device_locs = self.req_to_device_buffer[req.kv.req_pool_idx, :n]
 
         layer_ids = (

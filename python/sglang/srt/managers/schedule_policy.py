@@ -894,6 +894,7 @@ class PrefillAdder:
         prefill_tile_block_m: int = 64,
         request_retirer: Optional[RequestRetirer] = None,
         kv_awaiting_transfer: bool = False,
+        pending_prefill_reqs: Iterable[Req] = (),
     ):
         self.page_size = page_size
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
@@ -940,6 +941,16 @@ class PrefillAdder:
             tree_cache,
             num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
+        # Launched prefills not yet moved to decode still owe device-buffer allocations.
+        pending_reserve = sum(
+            token_to_kv_pool_allocator.request_slot_reserve(
+                has_req_pool_slot=req.kv.req_pool_idx is not None,
+                prefill_tokens=req.kv.kv_allocated_len,
+            )
+            for req in pending_prefill_reqs
+        )
+        self.memory_budget.total_offset += pending_reserve
+        self.memory_budget.current_offset += pending_reserve
 
         self.req_states = None
         self.can_run_list = []

@@ -1343,6 +1343,45 @@ class TestCPInterleaveStrategy(CustomTestCase):
 
             self.assertTrue(torch.equal(gathered, x))
 
+    def test_interleave_shards_mrope_positions_by_token(self):
+        """An MRoPE model's positions are ``[sections, tokens]``. Sharding
+        their first dim hands a rank one rotary section instead of its tokens'
+        positions, so every CP rank rotates its rows at the wrong positions;
+        each section must be sharded and padded like 1-D positions."""
+        cp_size, total_tokens = 4, 10
+        positions = torch.stack(
+            [
+                torch.arange(total_tokens),
+                torch.arange(total_tokens) * 2,
+                torch.arange(total_tokens) * 3,
+            ]
+        )
+        for rank in range(cp_size):
+            metadata = self._metadata_for_rank(
+                rank,
+                cp_size=cp_size,
+                seq_lens=[total_tokens],
+                extend_seq_lens=[total_tokens],
+            )
+            with patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                return_value=4,
+            ):
+                pad_logical_token_to_physical(metadata)
+            fb = self._forward_batch(metadata, [total_tokens])
+            strategy = InterleaveCPStrategy(cp_size=cp_size)
+            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                local = strategy.shard_position_ids(positions, fb)
+                flat = strategy.shard_position_ids(positions[0], fb)
+
+            logical_len = metadata.per_rank_logical_token[rank]
+            self.assertEqual(local.shape, (3, 4))
+            self.assertTrue(
+                torch.equal(local[:, :logical_len], positions[:, rank::cp_size])
+            )
+            self.assertTrue(torch.count_nonzero(local[:, logical_len:]) == 0)
+            self.assertTrue(torch.equal(local[0], flat))
+
     def test_interleave_gathers_hidden_states_to_original_order(self):
         cp_size = 4
         seq_lens = [10]

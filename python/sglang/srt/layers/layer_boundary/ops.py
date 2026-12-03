@@ -28,6 +28,7 @@ from sglang.srt.distributed import (
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import (
     cp_gather_full_sequence_states,
     cp_shard_hidden_states,
@@ -64,6 +65,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.moe.utils import sum_post_experts_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import is_hip
 
 
 def tp_reduce_scatter(
@@ -308,10 +310,17 @@ def dp_reduce_scatterv(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
 ) -> None:
-    get_parallel().tp_group.reduce_scatterv(
+    group = get_parallel().tp_group
+    sizes = get_dp_global_num_tokens()
+    if hidden_states.is_cuda and not is_hip() and envs.SGLANG_OPT_DP_COLLECTIVES.get():
+        from sglang.srt.layers.communication.dp_collective import try_dp_reduce_scatter
+
+        if try_dp_reduce_scatter(group, local_hidden_states, hidden_states, sizes):
+            return
+    group.reduce_scatterv(
         hidden_states,
         output=local_hidden_states,
-        sizes=get_dp_global_num_tokens(),
+        sizes=sizes,
     )
 
 

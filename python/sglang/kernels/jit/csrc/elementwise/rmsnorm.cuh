@@ -8,6 +8,8 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
+
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
@@ -70,9 +72,15 @@ struct RMSNormParams {
   void* __restrict__ output;        // PLAIN / QUANT only; the fused modes rewrite `input`
   void* __restrict__ residual;      // fused modes: residual in, x + residual out
   const float* __restrict__ scale;  // quant modes: per-tensor fp8 scale, device scalar
+  const void* __restrict__ addend;  // kAddend: input = T(input + addend) before the residual add
+  fp8_e4m3_t* __restrict__ g128_out;  // kG128: 1x128 fp8 of the bf16 norm output
+  uint8_t* __restrict__ g128_scales;  // kG128: UE8M0 bytes, int32-packed column-major [T, D / 512]
   int64_t input_stride;
   int64_t output_stride;
   int64_t residual_stride;
+  int64_t addend_stride;
+  int64_t g128_stride;
+  uint32_t g128_col_bytes;
   uint32_t num_tokens;
   float eps;
 };
@@ -81,7 +89,9 @@ struct RMSNormParams {
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
 // barrier. Rows past `num_tokens` (the last packed CTA's surplus) load zeros, store nothing and still
 // join the barrier.
-template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL>
+// kG128 also writes DeepGEMM's 1x128 FP8 quant of the bf16 output (UE8M0 scales packed four to an
+// int32, column-major, TMA-aligned), bit-identical to per_token_group_quant's packed16 path on it.
+template <typename Tile, RMSNormMode kMode, bool kCastXBeforeOutMul, bool kUsePDL, bool kAddend, bool kG128>
 __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNormParams __grid_constant__ params) {
   using namespace device;
   using T = typename Tile::T;
@@ -97,6 +107,10 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   // `fma.rn.f32.bf16` is a Blackwell instruction; elsewhere it is a convert pair plus an FMA
   constexpr bool kMixedFMA = std::is_same_v<T, bf16_t> && SGL_ARCH_BLACKWELL_OR_GREATER;
   static_assert(sizeof(T) == 2, "fp16 / bf16 only");
+  static_assert(!kAddend || kFusedAdd, "the addend joins the residual add");
+  static_assert(!kG128 || (!kQuant && std::is_same_v<T, bf16_t>), "the 1x128 quant reads the bf16 output");
+  constexpr uint32_t kG128Lanes = 128 / Tile::kVecElems;
+  static_assert(!kG128 || (kThreadsPerRow % kG128Lanes == 0 && Tile::kDim % 512 == 0), "whole 128-groups per lane run");
 
   const auto tid = threadIdx.x % kThreadsPerRow;
   const auto row_in_cta = threadIdx.x / kThreadsPerRow;
@@ -144,6 +158,22 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
         res[i].load(residual_ptr, i * kThreadsPerRow + tid);
       } else {
         res[i].fill(T2{});
+      }
+    }
+    if constexpr (kAddend) {
+      const auto addend_ptr = assume_global(pointer::offset<T>(params.addend, row * params.addend_stride));
+#pragma unroll
+      for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+        vec_t a;
+        if (valid && Tile::in_bound(i, tid)) {
+          a.load(addend_ptr, i * kThreadsPerRow + tid);
+        } else {
+          a.fill(T2{});
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          x[i][j] = ReductionTrait<ReductionOp::SUM, T2>::reduce(x[i][j], a[j]);
+        }
       }
     }
     // the residual stream is 16-bit: the packed add rounds the exact sum once (the same value as
@@ -241,6 +271,33 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
       if (valid && Tile::in_bound(i, tid)) {
         out.store(output_ptr, i * kThreadsPerRow + tid);
       }
+      if constexpr (kG128) {
+        using deepseek_v4::fp8::cast_to_ue8m0;
+        using deepseek_v4::fp8::inv_scale_ue8m0;
+        T2 amax2 = math::abs(out[0]);
+#pragma unroll
+        for (uint32_t j = 1; j < kPacks; ++j) {
+          amax2 = math::max(amax2, math::abs(out[j]));
+        }
+        const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<kG128Lanes>(amax2));
+        const float amax = math::max(math::max(amax2_f.x, amax2_f.y), 1e-10f);
+        const auto exp = cast_to_ue8m0(amax * (1.0f / DTypeTrait<fp8_e4m3_t>::kFloatMax));
+        const float quant_scale = inv_scale_ue8m0(exp);
+        const auto scale2 = cast<T2>(fp32x2_t{quant_scale, quant_scale});
+        AlignedVector<fp8x2_e4m3_t, kPacks> q;
+#pragma unroll
+        for (uint32_t j = 0; j < kPacks; ++j) {
+          q[j] = static_cast<fp8x2_e4m3_t>(__hmul2(out[j], scale2));
+        }
+        const uint32_t hvec = i * kThreadsPerRow + tid;
+        if (valid && Tile::in_bound(i, tid)) {
+          q.store(params.g128_out + row * params.g128_stride, hvec);
+          if (hvec % kG128Lanes == 0) {
+            const uint32_t g = hvec / kG128Lanes;
+            params.g128_scales[(g / 4) * params.g128_col_bytes + row * 4 + g % 4] = static_cast<uint8_t>(exp);
+          }
+        }
+      }
     }
   }
 
@@ -258,7 +315,9 @@ template <
     bool kUsePDL,
     uint32_t kVecBytes,
     uint32_t kThreadsPerRow,
-    uint32_t kRowsPerCTA>
+    uint32_t kRowsPerCTA,
+    bool kAddend = false,
+    bool kG128 = false>
 struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
@@ -267,7 +326,7 @@ struct RMSNormKernel {
 #endif
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
-  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL>;
+  static constexpr auto kernel = rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kAddend, kG128>;
 
   static void
   run(const tvm::ffi::TensorView input,
@@ -276,6 +335,19 @@ struct RMSNormKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> residual,
       const tvm::ffi::Optional<tvm::ffi::TensorView> scale,
       const float eps) {
+    run_ext(input, weight, output, residual, scale, eps, {}, {}, {});
+  }
+
+  static void run_ext(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> output,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> residual,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> scale,
+      const float eps,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> addend,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> g128_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> g128_scales) {
     using namespace host;
     constexpr int64_t D = kDim;
     auto N = SymbolicSize{"num_tokens"};
@@ -340,6 +412,37 @@ struct RMSNormKernel {
           .verify(residual.value());
       params.residual = residual.value().data_ptr();
       params.residual_stride = residual.value().stride(0);
+    }
+
+    if constexpr (kAddend) {
+      CHECK_HOST(addend.has_value()) << "module built with an addend";
+      TensorMatcher({N, D})  // addend
+          .with_strides({-1, 1})
+          .with_dtype<T>()
+          .with_device(device_sym)
+          .ensure_alignment(kVecBytes)
+          .verify(addend.value());
+      params.addend = addend.value().data_ptr();
+      params.addend_stride = addend.value().stride(0);
+    }
+    if constexpr (kG128) {
+      CHECK_HOST(g128_out.has_value() && g128_scales.has_value()) << "module built with the 1x128 quant";
+      TensorMatcher({N, D})  // fp8 1x128 output
+          .with_strides({-1, 1})
+          .with_dtype<fp8_e4m3_t>()
+          .with_device(device_sym)
+          .ensure_alignment(kVecBytes / 2)
+          .verify(g128_out.value());
+      const auto& sf = g128_scales.value();
+      const int64_t padded_rows = (N.unwrap() + 3) / 4 * 4;
+      CHECK_HOST(
+          sf.dim() == 2 && sf.size(0) == N.unwrap() && sf.size(1) == D / 512 && sf.stride(0) == 1 &&
+          sf.stride(1) == padded_rows && sf.dtype().code == kDLInt && sf.dtype().bits == 32)
+          << "g128_scales must be the TMA-aligned column-major packed UE8M0 int32 [T, D / 512] view";
+      params.g128_out = static_cast<fp8_e4m3_t*>(g128_out.value().data_ptr());
+      params.g128_stride = g128_out.value().stride(0);
+      params.g128_scales = static_cast<uint8_t*>(sf.data_ptr());
+      params.g128_col_bytes = static_cast<uint32_t>(padded_rows * 4);
     }
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());

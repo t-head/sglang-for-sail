@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
@@ -614,10 +615,14 @@ def maybe_fuse_routed_scale_and_shared_add(
 # the TP group's symmetric workspace.
 
 _fused_all_reduce_lease = None
-_fused_all_reduce_registered = False
 
 
-def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> None:
+def register_fused_all_reduce_comm(
+    *,
+    max_push_size: Optional[int] = None,
+    max_push_blocks: Optional[int] = None,
+    multinode_two_shot_min_tokens: Optional[int] = None,
+) -> None:
     """Declare the push slots the fusion kernels stage through on the TP group's
     symmetric workspace, once per process: ``max_push_size`` bytes per slot, or
     the TP custom all-reduce's slot. Must run before the workspace is finalized;
@@ -630,6 +635,7 @@ def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> No
         WorkspaceRequest,
         request_group_workspace,
     )
+    from sglang.srt.distributed.parallel_state import in_the_same_node_as
 
     _fused_all_reduce_lease = request_group_workspace(
         get_parallel().tp_group,
@@ -644,6 +650,20 @@ def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> No
             "Fused MoE finalize: TP group cannot host a symmetric workspace; "
             "keeping the unfused finalize path",
         )
+        return
+    from sglang.kernels.ops.communication import all_reduce_fusion as ar_fusion
+
+    lease = _fused_all_reduce_lease
+    two_shot_min_tokens = None
+    if multinode_two_shot_min_tokens is not None and not all(
+        in_the_same_node_as(lease.group, source_rank=0)
+    ):
+        two_shot_min_tokens = multinode_two_shot_min_tokens
+    ar_fusion.register_comm(
+        partial(lease.get_communicator, push_blocks=max_push_blocks),
+        world_size=lease.world_size,
+        two_shot_min_tokens=two_shot_min_tokens,
+    )
 
 
 def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
@@ -653,17 +673,11 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
 
     The deferred-finalize handle type carries its own numeric contract (every
     producer folds the routed scaling; no consumer rescales)."""
-    global _fused_all_reduce_registered
     from sglang.kernels.ops.communication import all_reduce_fusion
 
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
         return False
-    if not _fused_all_reduce_registered:
-        all_reduce_fusion.register_comm(
-            lease.get_communicator, world_size=lease.world_size
-        )
-        _fused_all_reduce_registered = True
     return num_tokens <= 384 and all_reduce_fusion.fits_push_slot(
         lease.request.push_slot_bytes, num_tokens, hidden_dim
     )

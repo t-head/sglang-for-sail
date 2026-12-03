@@ -177,6 +177,33 @@ class TestDevicePoolEntry(CustomTestCase):
 
 
 class TestDevicePoolGroup(CustomTestCase):
+    def test_mla_broadcast_restores_packed_draft_buffers(self):
+        """Rank-zero load-back must broadcast both target and packed MTP KV."""
+        from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
+            LinkerMLADedupBroadcaster,
+        )
+
+        broadcaster = LinkerMLADedupBroadcaster.__new__(LinkerMLADedupBroadcaster)
+        buffers = [torch.zeros((4, width), dtype=torch.uint8) for width in (3, 5)]
+        broadcaster.pools = {PoolName.KV: SimpleNamespace(layer_mapping={0: (0, 1)})}
+        broadcaster.buffers = {PoolName.KV: [buffers]}
+        broadcaster.kv_staging = torch.zeros(32, dtype=torch.uint8)
+        broadcaster.is_src = False
+        broadcaster.src_global_rank = 0
+        broadcaster.group = None
+        payloads = iter((7, 11))
+        with patch(
+            "torch.distributed.broadcast",
+            side_effect=lambda chunk, **_: chunk.fill_(next(payloads)),
+        ):
+            broadcaster.broadcast_loaded_layer(
+                0, {PoolName.KV: (torch.tensor([2]), None)}
+            )
+        for buffer, value in zip(buffers, (7, 11)):
+            self.assertTrue(torch.all(buffer[2] == value))
+            self.assertEqual(buffer[:2].sum().item(), 0)
+            self.assertEqual(buffer[3].sum().item(), 0)
+
     def test_resolve_transfers_expands_physical_pools(self):
         entries = [
             SimpleNamespace(

@@ -138,7 +138,10 @@ def _jit_rmsnorm_module(
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
     schedule: RMSNormSchedule,
+    addend: bool = False,
+    g128: bool = False,
 ) -> Module:
+    ext = (addend, g128) if addend or g128 else ()
     args = make_cpp_args(
         dtype,
         dim,
@@ -148,12 +151,16 @@ def _jit_rmsnorm_module(
         schedule.vec_bytes,
         schedule.threads_per_row,
         schedule.rows_per_cta,
+        *ext,
     )
+    wrappers = [("rmsnorm", f"RMSNormKernel<{args}>::run")]
+    if ext:
+        wrappers.append(("rmsnorm_ext", f"RMSNormKernel<{args}>::run_ext"))
     return load_jit(
         "rmsnorm",
         *args,
         cuda_files=["elementwise/rmsnorm.cuh"],
-        cuda_wrappers=[("rmsnorm", f"RMSNormKernel<{args}>::run")],
+        cuda_wrappers=wrappers,
     )
 
 
@@ -175,13 +182,23 @@ def precompile_rmsnorm(
     dtype: torch.dtype,
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
+    *,
+    addend: bool = False,
+    g128: bool = False,
 ) -> RMSNormDispatch:
     """Build both schedules of a signature at once, so a token count seen for the first time
     (e.g. inside a CUDA graph capture) never compiles."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
     modules = parallel_compile(
         functools.partial(
-            _jit_rmsnorm_module, dim, dtype, mode, cast_x_before_out_mul, s
+            _jit_rmsnorm_module,
+            dim,
+            dtype,
+            mode,
+            cast_x_before_out_mul,
+            s,
+            addend,
+            g128,
         )
         for s in dict.fromkeys((decode, prefill))
     )
@@ -242,12 +259,22 @@ def fused_add_rmsnorm(
     eps: float = 1e-6,
     *,
     cast_x_before_out_mul: bool = False,
+    addend: Optional[torch.Tensor] = None,
 ) -> None:
-    """In place: residual = T(input + residual); input = rmsnorm(residual) * weight."""
+    """In place: input = T(input + addend) when given; residual = T(input + residual);
+    input = rmsnorm(residual) * weight."""
     dispatch = precompile_rmsnorm(
-        input.size(-1), input.dtype, RMSNormMode.FUSED_ADD, cast_x_before_out_mul
+        input.size(-1),
+        input.dtype,
+        RMSNormMode.FUSED_ADD,
+        cast_x_before_out_mul,
+        addend=addend is not None,
     )
-    dispatch(input.size(0)).rmsnorm(input, weight, None, residual, None, eps)
+    module = dispatch(input.size(0))
+    if addend is None:
+        module.rmsnorm(input, weight, None, residual, None, eps)
+    else:
+        module.rmsnorm_ext(input, weight, None, residual, None, eps, addend, None, None)
 
 
 @debug_kernel_api
@@ -277,3 +304,75 @@ def fused_add_rmsnorm_quant(
         input.size(-1), input.dtype, RMSNormMode.FUSED_ADD_QUANT, False
     )
     dispatch(input.size(0)).rmsnorm(input, weight, out, residual, scale, eps)
+
+
+def can_use_rmsnorm_g128(hidden_size: int, dtype: torch.dtype) -> bool:
+    return (
+        dtype == torch.bfloat16
+        and hidden_size % 512 == 0
+        and is_supported_rmsnorm_hidden_size(hidden_size)
+        and not is_hip_runtime()
+    )
+
+
+def empty_g128(
+    m: int, k: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """fp8 [m, k] and DeepGEMM's packed UE8M0 scales: int32 [m, k / 512], column-major, rows padded to 4."""
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        create_per_token_group_quant_fp8_output_scale,
+    )
+
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device)
+    sf = create_per_token_group_quant_fp8_output_scale(
+        (m, k),
+        device,
+        128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    return q, sf
+
+
+@debug_kernel_api
+def rmsnorm_g128(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """out = rmsnorm(input) * weight, plus DeepGEMM's 1x128 FP8 quant of out, returned as (fp8, scales)."""
+    q, sf = empty_g128(input.size(0), input.size(-1), input.device)
+    dispatch = precompile_rmsnorm(
+        input.size(-1), input.dtype, RMSNormMode.PLAIN, False, g128=True
+    )
+    dispatch(input.size(0)).rmsnorm_ext(
+        input, weight, out, None, None, eps, None, q, sf
+    )
+    return q, sf
+
+
+@debug_kernel_api
+def fused_add_rmsnorm_g128(
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    addend: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """fused_add_rmsnorm, plus DeepGEMM's 1x128 FP8 quant of input, returned as (fp8, scales)."""
+    q, sf = empty_g128(input.size(0), input.size(-1), input.device)
+    dispatch = precompile_rmsnorm(
+        input.size(-1),
+        input.dtype,
+        RMSNormMode.FUSED_ADD,
+        False,
+        addend=addend is not None,
+        g128=True,
+    )
+    dispatch(input.size(0)).rmsnorm_ext(
+        input, weight, None, residual, None, eps, addend, q, sf
+    )
+    return q, sf

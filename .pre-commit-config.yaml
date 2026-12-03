@@ -8,7 +8,16 @@ repos:
       - id: check-symlinks
       - id: destroyed-symlinks
       - id: trailing-whitespace
+        # Vendored upstream patch assets, kept byte-for-byte: trailing spaces
+        # are unified-diff blank context lines (" "), the format-patch mail
+        # signature ("-- ", required by `git am`), or whitespace-only added
+        # payload lines. Stripping them would alter the applied source or
+        # break signature handling; see PR description for the itemization.
+        exclude: ^(docker/patches/|3rdparty/).*\.patch$
       - id: end-of-file-fixer
+        # Same vendored patch assets as trailing-whitespace above: the extra
+        # final newline is part of the format-patch export; keep byte-for-byte.
+        exclude: ^(docker/patches/|3rdparty/).*\.patch$
       - id: check-yaml
         args: [--allow-multiple-documents]
       - id: check-toml

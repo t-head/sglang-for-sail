@@ -9,25 +9,36 @@ is the one ``register_fused_all_reduce_comm`` registered before graph capture.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.communication import all_reduce_fusion as ar_fusion
 from sglang.kernels.ops.communication.all_reduce_fusion import (
     all_reduce_residual_norm,
     moe_finalize_all_reduce_residual_norm,
 )
+from sglang.kernels.ops.gemm.fp8_block_gemv import (
+    can_use_fp8_block_gemv,
+    fp8_block_gemv_push,
+)
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     FfnInputFusion,
     SumGroup,
     TokenAxis,
     UnreducedOutput,
     get_attn_tp_context,
+    is_dense_ffn_fully_dp,
 )
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.linear import RowParallelLinear
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.quantization.fp8 import uses_small_m_block_fp8_gemv
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
@@ -35,7 +46,101 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.utils import is_cuda
+
+# (normed bf16 tensor, (fp8, packed scales)) from the last attention-input kernel.
+# ponytail: one slot keyed by tensor identity; a per-forward field if a second
+# consumer appears.
+_attn_input_fp8 = None
+
+
+def take_attn_input_fp8(hidden_states: torch.Tensor):
+    """The (fp8, scales) quant the fused kernel wrote alongside exactly this
+    normed ``hidden_states``, or None."""
+    global _attn_input_fp8
+    entry, _attn_input_fp8 = _attn_input_fp8, None
+    if entry is not None and entry[0] is hidden_states:
+        return entry[1]
+    return None
+
+
+# (data_ptr, shape) of the o_proj output fp8_block_gemv_push already pushed into the
+# plane; the next FFN-input boundary must reduce it with the pre-pushed kernel.
+_oproj_pushed = None
+
+
+def _take_oproj_pushed(hidden_states: torch.Tensor) -> bool:
+    global _oproj_pushed
+    entry, _oproj_pushed = _oproj_pushed, None
+    if entry is None:
+        return False
+    if entry != (hidden_states.data_ptr(), tuple(hidden_states.shape)):
+        raise RuntimeError(
+            "o_proj pushed a partial the FFN-input boundary did not receive"
+        )
+    return True
+
+
+def oproj_push(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
+    """``o_proj(x)`` through fp8_block_gemv_push: the output is also pushed into the
+    plane for the FFN-input boundary (see CustomAllReduceFusion.ffn_input_takes_push)."""
+    global _oproj_pushed
+    tp = get_parallel().tp_size
+    x2 = x.reshape(-1, x.shape[-1])
+    out = fp8_block_gemv_push(
+        x2,
+        o_proj.weight,
+        o_proj.weight_scale_inv,
+        ar_fusion.get_registered_comm(tp),
+        tp,
+    )
+    assert _oproj_pushed is None
+    _oproj_pushed = (out.data_ptr(), tuple(out.shape))
+    return out
+
+
+@contextmanager
+def oproj_push_scope(
+    attn: torch.nn.Module, push: Callable[[torch.Tensor], torch.Tensor]
+):
+    """Arm ``attn.o_proj_push`` with ``push`` from the attention through the FFN-input
+    boundary. Exit disarms it and drops a pending push even when the forward raised, so
+    no later forward inherits either; a push no boundary took raises."""
+    global _oproj_pushed
+    attn.o_proj_push = push
+    try:
+        yield
+    finally:
+        attn.o_proj_push = None
+        pending, _oproj_pushed = _oproj_pushed, None
+    if pending is not None:
+        raise RuntimeError("o_proj pushed a partial no FFN-input boundary took")
+
+
+def _publish(result):
+    global _attn_input_fp8
+    if len(result) == 4:
+        normed, residual_out, quantized, scales = result
+        _attn_input_fp8 = (normed, (quantized, scales))
+        return normed, residual_out
+    return result
+
+
+def push_plane_fusion_supported() -> bool:
+    """The parallel layout lets each TP boundary be one push-plane kernel
+    (cluster launch: SM90+)."""
+    parallel = get_parallel()
+    return bool(
+        is_cuda()
+        and get_platform().device_sm >= 90
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and not is_dp_attention_enabled()
+        and not is_dense_ffn_fully_dp()
+        and get_moe_a2a_backend().is_none()
+    )
 
 
 def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
@@ -51,10 +156,31 @@ class CustomAllReduceFusion:
     ``final_norm_eps``: set by install_terminal_finalize when the model's final
     norm takes a handoff, so the last layer may defer too."""
 
-    def __init__(self, *, hidden_size: int, defers_finalize: bool) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        defers_finalize: bool,
+        max_rows: Optional[int] = None,
+        max_finalize_rows: Optional[int] = None,
+        attn_input_fp8_min_rows: Optional[int] = None,
+    ) -> None:
+        """``max_rows`` / ``max_finalize_rows``: row caps for the plain and the
+        finalize kernels, past which the default fusion takes the boundary.
+        ``attn_input_fp8_min_rows``: above this many rows the attention-input
+        kernels also write the 1x128 FP8 quant (see take_attn_input_fp8)."""
         self.hidden_size = int(hidden_size)
         self.defers_finalize = defers_finalize
+        self.max_rows = max_rows
+        self.max_finalize_rows = max_finalize_rows
+        self.attn_input_fp8_min_rows = attn_input_fp8_min_rows
         self.final_norm_eps: Optional[float] = None
+
+    def _attn_fp8(self, m: int) -> bool:
+        return (
+            self.attn_input_fp8_min_rows is not None
+            and m > self.attn_input_fp8_min_rows
+        )
 
     def attn_input_fusions(self, plan) -> tuple:
         return (
@@ -82,10 +208,11 @@ class CustomAllReduceFusion:
         return False
 
     def can_defer_finalize(self, plan, forward_batch: ForwardBatch) -> bool:
+        m = forward_batch.input_ids.shape[0]
         return (
             self.defers_finalize
             and (not plan.terminal or self.final_norm_eps is not None)
-            and self._eligible(plan, forward_batch, forward_batch.input_ids.shape[0])
+            and self._eligible(plan, forward_batch, m, self.max_finalize_rows)
         )
 
     def finalize(
@@ -116,13 +243,22 @@ class CustomAllReduceFusion:
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
+        return _publish(
+            self._run_finalize(
+                owed,
+                residual,
+                gamma,
+                plan.norm.variance_epsilon,
+                fp8_quant=self._attn_fp8(owed.m),
+            )
+        )
 
     def _all_reduce_add_norm(
         self, plan, owed, residual, forward_batch, post_residual_addition
     ):
         if not isinstance(owed, UnreducedOutput) or owed.group is None:
             return None
+        m = int(owed.partial.shape[0])
         gamma = _bf16_norm_gamma(plan.norm)
         if (
             gamma is None
@@ -130,7 +266,7 @@ class CustomAllReduceFusion:
             or residual.dtype != torch.bfloat16
             or owed.partial.dtype != torch.bfloat16
             or owed.group.ranks != get_parallel().tp_group.ranks
-            or not self._eligible(plan, forward_batch, int(owed.partial.shape[0]))
+            or not self._eligible(plan, forward_batch, m, self.max_rows)
         ):
             return None
         if post_residual_addition is not None:
@@ -144,16 +280,51 @@ class CustomAllReduceFusion:
             residual_out=torch.empty_like(residual),
         )
 
+    def ffn_input_takes_push(self, plan, forward_batch, o_proj) -> bool:
+        """Whether this layer's FFN-input boundary will take the attention output
+        through the push plane at this batch, one-shot, and o_proj(x) would run as the
+        block-FP8 GEMV: then o_proj may push it (oproj_push)."""
+        parallel = get_parallel()
+        m = int(forward_batch.input_ids.shape[0])
+        return bool(
+            # A LoRA-wrapped o_proj is no RowParallelLinear; its adapter needs o_proj(x).
+            isinstance(o_proj, RowParallelLinear)
+            and uses_small_m_block_fp8_gemv(o_proj)
+            and o_proj.weight.shape[0] == self.hidden_size
+            and can_use_fp8_block_gemv(m, *o_proj.weight.shape)
+            and parallel.attn_tp_size == parallel.tp_size
+            and TokenAxis.ATTN_TP not in plan.incoming_residual_rows.sharded
+            and _bf16_norm_gamma(plan.norm) is not None
+            and self._eligible(plan, forward_batch, m, self.max_rows)
+            and ar_fusion.prepushed_one_shot(parallel.tp_size, m)
+            and ar_fusion.get_registered_comm(parallel.tp_size) is not None
+        )
+
     def _ffn_input_add_norm(self, plan, hidden_states, residual, forward_batch):
+        pushed = _take_oproj_pushed(hidden_states)
         gamma = _bf16_norm_gamma(plan.norm)
         if (
             gamma is None
             or residual is None
             or residual.dtype != torch.bfloat16
             or hidden_states.dtype != torch.bfloat16
-            or not self._eligible(plan, forward_batch, int(hidden_states.shape[0]))
+            or not self._eligible(
+                plan, forward_batch, int(hidden_states.shape[0]), self.max_rows
+            )
         ):
+            if pushed:
+                raise RuntimeError(
+                    "o_proj pushed its partial; the boundary must take it"
+                )
             return None
+        if pushed:
+            return ar_fusion.all_reduce_residual_norm_prepushed(
+                world_size=get_parallel().tp_size,
+                pushed=hidden_states,
+                residual=residual,
+                norm_weight=gamma,
+                eps=plan.norm.variance_epsilon,
+            )
         return all_reduce_residual_norm(
             hidden_states,
             residual,
@@ -163,7 +334,20 @@ class CustomAllReduceFusion:
             residual_out=torch.empty_like(residual),
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
+    def _run_finalize(self, handoff, residual, gamma, eps, fp8_quant=False):
+        if fp8_quant:
+            return ar_fusion.moe_finalize_all_reduce_residual_norm_fp8(
+                world_size=get_parallel().tp_size,
+                gemm2_out=handoff.routed_output,
+                expanded_idx_to_permuted_idx=handoff.permuted_indices.reshape(-1),
+                expert_weights=handoff.expert_weights,
+                top_k=handoff.expert_weights.shape[1],
+                shared_output=handoff.gated_shared_output,
+                residual=residual,
+                norm_weight=gamma,
+                norm_eps=eps,
+                hidden_dim=self.hidden_size,
+            )
         return moe_finalize_all_reduce_residual_norm(
             handoff.routed_output,
             handoff.permuted_indices.reshape(-1),
@@ -178,12 +362,15 @@ class CustomAllReduceFusion:
             residual_out=torch.empty_like(residual),
         )
 
-    def _eligible(self, plan, forward_batch: ForwardBatch, m: int) -> bool:
+    def _eligible(
+        self, plan, forward_batch: ForwardBatch, m: int, cap: Optional[int] = None
+    ) -> bool:
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
         mode = forward_batch.forward_mode
         return bool(
-            (mode.is_decode() or mode.is_target_verify())
+            (cap is None or m <= cap)
+            and (mode.is_decode() or mode.is_target_verify())
             # Gate the producer too: an unsupported norm must not request a
             # deferred finalize that the terminal consumer cannot fuse.
             and _bf16_norm_gamma(plan.norm) is not None

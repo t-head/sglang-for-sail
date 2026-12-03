@@ -79,8 +79,13 @@ class DSAMetadataManagementMixin:
         # Track whether fused kernel succeeded
         fused_kernel_succeeded = False
 
-        # Use fused CUDA kernel for all copy operations
-        if not _is_hip:
+        # Use fused CUDA kernel when copying the wide page_table_1; when the wide
+        # table is dropped, the compact copies below avoid the non-null ABI.
+        if (
+            not _is_hip
+            and precomputed.page_indices is not None
+            and metadata.page_table_1 is not None
+        ):
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_cuda,
@@ -163,17 +168,25 @@ class DSAMetadataManagementMixin:
             # Mode-specific copy logic
             if forward_mode.is_decode_or_idle():
                 # Decode mode
-                metadata.page_table_1[:, : precomputed.max_len].copy_(
-                    precomputed.page_indices
-                )
+                if (
+                    precomputed.page_indices is not None
+                    and metadata.page_table_1 is not None
+                ):
+                    metadata.page_table_1[:, : precomputed.max_len].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
                 # seqlens_expanded is same as cache_seqlens (already copied)
 
             elif forward_mode.is_target_verify():
                 # Target verify mode
-                metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
-                    precomputed.page_indices
-                )
+                if (
+                    precomputed.page_indices is not None
+                    and metadata.page_table_1 is not None
+                ):
+                    metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_seqlens_expanded.copy_(precomputed.seqlens_expanded)
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
 

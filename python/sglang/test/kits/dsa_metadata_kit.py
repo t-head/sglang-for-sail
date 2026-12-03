@@ -29,7 +29,7 @@ def inputs(lengths, requests):
     )
 
 
-def make_backend(mode, seq, req, *, fusion=True):
+def make_backend(mode, seq, req, *, fusion=True, draft_decode_len=0):
     backend = object.__new__(DeepseekSparseAttnBackend)
     backend.device = torch.device("cuda")
     backend.device_sm_major = torch.cuda.get_device_capability()[0]
@@ -41,6 +41,7 @@ def make_backend(mode, seq, req, *, fusion=True):
     backend.dsa_index_topk = TOPK
     backend.dsa_index_kpool = POOL
     backend.speculative_num_draft_tokens = NEXT_N
+    backend.draft_decode_len = draft_decode_len
     backend.dsa_drop_wide_page_table = False
     backend.dsa_decode_impl = "fa3"
     backend.dsa_prefill_impl = "fa3"
@@ -55,6 +56,7 @@ def make_backend(mode, seq, req, *, fusion=True):
     backend.req_to_token = torch.arange(
         8 * WIDTH, device="cuda", dtype=torch.int32
     ).view(8, WIDTH)
+    backend.max_kv_len = WIDTH
     backend._arange_buf = torch.arange(
         BS * NEXT_N + 1, device="cuda", dtype=torch.int32
     )

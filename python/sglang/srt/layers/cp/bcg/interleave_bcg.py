@@ -77,11 +77,12 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
         return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
 
-    # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids) and the dense-DSA GLM MoE
-    # family (GLM-5.2 / GLM-5.3 and their fine-tunes) share the interleave BCG
-    # path.
+    # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids), GLM LoopLM and the dense-DSA
+    # GLM MoE family (GLM-5.2 / GLM-5.3 and their fine-tunes) share the
+    # interleave BCG path.
     _SUPPORTED_ARCHITECTURES = (
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "KimiK31ForConditionalGeneration",
     )

@@ -17,6 +17,9 @@ ARG SGL_KERNEL_VERSION=0.4.11
 ARG MANYLINUX_IMAGE=pytorch/manylinuxaarch64-builder:cuda13.4
 ARG DEEPGEMM_REF=v0.2.9
 ARG SGL_DEEP_GEMM_VERSION=0.2.9
+# sgl-flash-mla releases are cut from sgl-project/FlashMLA `sgl` without tags; 1.0.4 is this commit.
+ARG FLASHMLA_REF=46b6727a226e3d0c23e15ec076e0045daa0e577d
+ARG SGL_FLASH_MLA_VERSION=1.0.4
 ARG DEEPEP_SOURCE_REF=sgl-deepep
 ARG SGL_DEEP_EP_VERSION=0.1.2.post1
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
@@ -310,6 +313,10 @@ RUN --mount=type=cache,id=cu134-wheels-pip,target=/root/.cache/pip \
 RUN git clone --recursive --depth 1 --branch "${DEEPGEMM_REF}" \
         https://${GITHUB_ARTIFACTORY}/sgl-project/DeepGEMM.git /deepgemm
 
+# Only the source build carries these; SGL_WHEELS_SOURCE=pypi installs the released wheel.
+COPY docker/patches/deep_gemm /deepgemm-patches
+RUN set -eux; cd /deepgemm; for p in /deepgemm-patches/*.patch; do git apply "$p"; done
+
 COPY scripts/rename_sgl_deep_gemm_whl.sh /rename_sgl_deep_gemm_whl.sh
 
 RUN --mount=type=cache,id=cu134-wheels-pip,target=/root/.cache/pip \
@@ -318,6 +325,45 @@ RUN --mount=type=cache,id=cu134-wheels-pip,target=/root/.cache/pip \
     printf '%s' "${SGL_DEEP_GEMM_VERSION}" > sgl_deep_gemm/VERSION; \
     bash build_sgl_deep_gemm.sh; \
     bash /rename_sgl_deep_gemm_whl.sh dist cu134 "$(uname -m)"; \
+    mkdir -p /wheels && cp dist/*.whl /wheels/; \
+    ls -la /wheels
+
+########################################################
+# cu134 wheel: sgl-flash-mla
+########################################################
+FROM cu134_wheel_base AS cu134_wheel_flashmla
+
+ARG FLASHMLA_REF
+ARG SGL_FLASH_MLA_VERSION
+ARG BUILD_JOBS=0
+
+RUN yum install -y --nogpgcheck git gcc gcc-c++ make \
+ && yum clean all && rm -rf /var/cache/yum
+
+RUN --mount=type=cache,id=cu134-wheels-pip,target=/root/.cache/pip \
+    ${PYTHON_ROOT_PATH}/bin/pip install ninja setuptools wheel build numpy
+
+RUN set -eux; \
+    git init /flashmla; \
+    cd /flashmla; \
+    git remote add origin https://${GITHUB_ARTIFACTORY}/sgl-project/FlashMLA.git; \
+    git fetch --depth 1 origin "${FLASHMLA_REF}"; \
+    git checkout --detach FETCH_HEAD; \
+    git submodule update --init --recursive --depth 1
+
+# Only the source build carries these; SGL_WHEELS_SOURCE=pypi installs the released wheel.
+COPY docker/patches/flash_mla /flashmla-patches
+RUN set -eux; cd /flashmla; for p in /flashmla-patches/*.patch; do git apply "$p"; done
+
+COPY scripts/rename_sgl_flash_mla_whl.sh /rename_sgl_flash_mla_whl.sh
+
+RUN --mount=type=cache,id=cu134-wheels-pip,target=/root/.cache/pip \
+    set -eux; \
+    cd /flashmla; \
+    printf '%s' "${SGL_FLASH_MLA_VERSION}" > flash_mla/VERSION; \
+    if [ "${BUILD_JOBS}" != "0" ]; then export MAX_JOBS="${BUILD_JOBS}"; fi; \
+    ${PYTHON_ROOT_PATH}/bin/pip wheel --no-build-isolation --no-deps . -w dist; \
+    PYTHON=${PYTHON_ROOT_PATH}/bin/python bash /rename_sgl_flash_mla_whl.sh dist cu134 "$(uname -m)"; \
     mkdir -p /wheels && cp dist/*.whl /wheels/; \
     ls -la /wheels
 
@@ -381,12 +427,13 @@ RUN --mount=type=cache,id=cu134-wheels-pip,target=/root/.cache/pip \
     rm -rf "${raw_dir}"; \
     ls -la /wheels
 
-# Collect all three so torch_deps can COPY from a single stage.
+# Collect all four so torch_deps can COPY from a single stage.
 FROM base AS cu134_wheels_source
 COPY --from=cu134_wheel_sglkernel /wheels /wheels
 COPY --from=cu134_wheel_deepgemm  /wheels /wheels
+COPY --from=cu134_wheel_flashmla  /wheels /wheels
 COPY --from=cu134_wheel_deepep    /wheels /wheels
-RUN ls -la /wheels && test "$(ls /wheels/*.whl | wc -l)" -eq 3
+RUN ls -la /wheels && test "$(ls /wheels/*.whl | wc -l)" -eq 4
 
 # BuildKit skips the source builders when released wheels are selected.
 FROM base AS cu134_wheels_pypi
@@ -498,7 +545,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
                sed -i 's|"torchcodec==[0-9.]*|"torchcodec|' pyproject.toml && \
                sed -i 's|^  "sglang-kernel==.*|  "sglang-kernel",|' pyproject.toml && \
                sed -i 's|^  "sgl-deep-ep==.*|  "sgl-deep-ep",|' pyproject.toml && \
-               sed -i 's|^  "sgl-deep-gemm==.*|  "sgl-deep-gemm",|' pyproject.toml; \
+               sed -i 's|^  "sgl-deep-gemm==.*|  "sgl-deep-gemm",|' pyproject.toml && \
+               sed -i 's|^  "sgl-flash-mla==.*|  "sgl-flash-mla",|' pyproject.toml; \
            fi; \
        else \
            TORCH_INDEX="https://download.pytorch.org/whl/cu${CUINDEX}"; \

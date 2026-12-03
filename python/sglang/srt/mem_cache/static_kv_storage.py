@@ -946,7 +946,6 @@ def _static_state_entries(
     from sglang.srt.disaggregation.utils import remap_draft_layer_ids
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
         NPUMHATokenToKVPool,
-        NPUMLATokenToKVPool,
     )
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -1005,6 +1004,20 @@ def _static_state_entries(
                 tail_item_lens,
             )
 
+    def add_dsa_index_state(dsa_pool) -> None:
+        """``dsa_pool``'s index cache and kpool tail, the draft's appended."""
+        pools = [dsa_pool]
+        if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+            pools.append(draft_token_to_kv_pool)
+        index_infos = [pool.get_state_buf_infos() for pool in pools]
+        tail_infos = [pool.get_compress_tail_buf_infos() for pool in pools]
+        add(StateType.DSA, *(sum(parts, []) for parts in zip(*index_infos)))
+        tail_ptrs, tail_lens, tail_item_lens = (
+            sum(parts, []) for parts in zip(*tail_infos)
+        )
+        if tail_ptrs:
+            add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+
     if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
         add(
             StateType.BLOCK_SCALE,
@@ -1062,6 +1075,10 @@ def _static_state_entries(
                 ):
                     if isinstance(pool, MHATokenToKVPoolMXFP8):
                         add(state_type, *pool.get_kv_scale_buf_infos())
+                # The index cache stays with the full-attention sub-pool; the
+                # window state above carries no indexer rows.
+                if isinstance(token_to_kv_pool.full_kv_pool, DSATokenToKVPool):
+                    add_dsa_index_state(token_to_kv_pool.full_kv_pool)
             # unified_kv: the SWA ring lives in the unified buffers (no separate
             # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
             if getattr(token_to_kv_pool, "_unified_kv", False) and hasattr(
@@ -1214,35 +1231,10 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
-            tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    token_to_kv_pool.get_compress_tail_buf_infos()
-                )
-            if draft_token_to_kv_pool is not None and isinstance(
-                draft_token_to_kv_pool, DSATokenToKVPool
-            ):
-                (
-                    draft_data_ptrs,
-                    draft_data_lens,
-                    draft_item_lens,
-                ) = draft_token_to_kv_pool.get_state_buf_infos()
-                data_ptrs = data_ptrs + draft_data_ptrs
-                data_lens = data_lens + draft_data_lens
-                item_lens = item_lens + draft_item_lens
-                draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                    draft_token_to_kv_pool.get_compress_tail_buf_infos()
-                )
-                tail_ptrs = tail_ptrs + draft_tail_ptrs
-                tail_lens = tail_lens + draft_tail_lens
-                tail_item_lens = tail_item_lens + draft_tail_item_lens
-            # An NPU MLA pool sends its index and tail with the KV (PD reads
-            # its buffer groups from the pool), so it adds no state entry.
-            if not isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
-                add(StateType.DSA, data_ptrs, data_lens, item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+        # An NPU MLA pool sends its index and tail with the KV (PD reads its
+        # buffer groups from the pool), so it adds no state entry.
+        elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            add_dsa_index_state(token_to_kv_pool)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         from sglang.srt.disaggregation.ascend.conn import AscendStateType

@@ -14,7 +14,9 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import (
+    INDEX_K_PART,
     KV_PART,
+    DerivedPartDecl,
     IndexKeyGeometry,
     KVLayerDecl,
     MLAGeometry,
@@ -230,7 +232,7 @@ def _unit_view(
             model_layer_ids=part.layer_ids,
         )
     if isinstance(geometry, IndexKeyGeometry):
-        return IndexKeyView(
+        return IndexKeyView.in_unit(
             arena=arena,
             spec=sub_pool.spec,
             geometry=geometry,
@@ -244,7 +246,8 @@ def _unit_view(
 
 
 def _bind_unit_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
-    """Routes each composite sub-pool's non-KV parts by part name."""
+    """Routes each composite sub-pool's non-KV parts by part name, and the
+    index keys a plain sub-pool keeps as a page part."""
     for sub_pool in plan.sub_pools:
         for part in sub_pool.parts:
             if part.name == KV_PART:
@@ -255,6 +258,22 @@ def _bind_unit_parts(router, plan: KVStoragePlan, arena: KVArena) -> None:
                 view=_unit_view(part, sub_pool, arena, plan),
                 indices={layer_id: i for i, layer_id in enumerate(part.layer_ids)},
             )
+    for derived in plan.derived_parts:
+        if derived.part.name != INDEX_K_PART:
+            continue
+        layer_ids = derived.part.layer_ids
+        router.bind_part(
+            sub_pool=derived.sub_pool,
+            part=INDEX_K_PART,
+            view=IndexKeyView.in_page_part(
+                arena=arena,
+                derived=derived,
+                page_size=plan.page_size,
+                layer_index=range(len(layer_ids)),
+                model_layer_ids=layer_ids,
+            ),
+            indices={layer_id: i for i, layer_id in enumerate(layer_ids)},
+        )
 
 
 def build_kv_storage(
@@ -441,6 +460,7 @@ def build_unified_pools(
     sizing: KVSizingInputs,
     ctx: UnifiedBuildContext,
     fused_draft: Optional[FusedDraftPlacement] = None,
+    derived_parts: Sequence[DerivedPartDecl] = (),
 ) -> KVStorage:
     """Declarations -> plan -> sizing -> the unified KV storage."""
     plan = plan_kv_storage(
@@ -448,6 +468,7 @@ def build_unified_pools(
         page_size=page_size,
         fused_draft=fused_draft,
         speculative_num_draft_tokens=ctx.speculative_num_draft_tokens,
+        derived_parts=derived_parts,
     )
     sizing = msgspec.structs.replace(
         sizing,

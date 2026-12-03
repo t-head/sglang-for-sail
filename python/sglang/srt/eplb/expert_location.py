@@ -19,7 +19,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, List, Optional
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
 import torch.distributed
@@ -177,6 +177,10 @@ class ExpertLocationMetadata:
             return None
 
         model_config_for_expert_location = common["model_config_for_expert_location"]
+        _check_shared_layers_agree(
+            physical_to_logical_map=physical_to_logical_map,
+            shared_layers=model_config_for_expert_location.shared_layers,
+        )
         if common["num_physical_experts"] > common["base_num_physical_experts"]:
             if physical_to_logical_map.shape[-1] == common["base_num_physical_experts"]:
                 physical_to_logical_map = append_trivial_expert_slots(
@@ -221,6 +225,7 @@ class ExpertLocationMetadata:
             return None
 
         model_config_for_expert_location = common["model_config_for_expert_location"]
+        shared_layers = model_config_for_expert_location.shared_layers
         num_physical_experts = common["num_physical_experts"]
         num_groups = model_config_for_expert_location.num_groups
         num_nodes = 1 if use_flat_topology else get_parallel().nnodes
@@ -236,6 +241,9 @@ class ExpertLocationMetadata:
         ]
 
         if use_async_deepseek_cpp:
+            logical_count = _fold_shared_layer_counts(
+                logical_count=logical_count, shared_layers=shared_layers
+            )
             logical_count = logical_count.sum(dim=0)
             logical_count_pin = get_buffer(
                 f"eplb.logical_count:{tuple(logical_count.shape)}:{logical_count.dtype}",
@@ -264,7 +272,9 @@ class ExpertLocationMetadata:
         else:
             physical_to_logical_map, logical_to_all_physical_map, expert_count = (
                 eplb_algorithms.rebalance_experts(
-                    tokens_per_expert=logical_count,
+                    tokens_per_expert=_fold_shared_layer_counts(
+                        logical_count=logical_count, shared_layers=shared_layers
+                    ),
                     num_physical_experts=num_physical_experts,
                     num_local_physical_experts=num_physical_experts
                     // common["ep_size"],
@@ -276,10 +286,12 @@ class ExpertLocationMetadata:
 
         return ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],
-            physical_to_logical_map=physical_to_logical_map.to(get_device().device),
-            logical_to_all_physical_map=logical_to_all_physical_map.to(
-                get_device().device
-            ),
+            physical_to_logical_map=_copy_owner_rows(
+                per_layer=physical_to_logical_map, shared_layers=shared_layers
+            ).to(get_device().device),
+            logical_to_all_physical_map=_copy_owner_rows(
+                per_layer=logical_to_all_physical_map, shared_layers=shared_layers
+            ).to(get_device().device),
             physical_to_logical_map_cpu=(
                 physical_to_logical_map if use_async_deepseek_cpp else None
             ),
@@ -996,11 +1008,51 @@ def _fair_choices(arr: List, k: int, r: random.Random) -> List:
     return ans
 
 
+def _fold_shared_layer_counts(
+    logical_count: torch.Tensor, shared_layers: Tuple[Tuple[int, int], ...]
+) -> torch.Tensor:
+    # Summing assumes the sharing layers favor similar experts, as measured on AgentX traces.
+    # TODO(yz-wqf): per-layer replica routing for layers whose hot experts diverge.
+    if not shared_layers:
+        return logical_count
+    folded = logical_count.clone()
+    for layer, owner in shared_layers:
+        folded[..., owner, :] += logical_count[..., layer, :]
+    return folded
+
+
+def _copy_owner_rows(
+    per_layer: torch.Tensor, shared_layers: Tuple[Tuple[int, int], ...]
+) -> torch.Tensor:
+    if not shared_layers:
+        return per_layer
+    per_layer = per_layer.clone()
+    for layer, owner in shared_layers:
+        per_layer[layer] = per_layer[owner]
+    return per_layer
+
+
+def _check_shared_layers_agree(
+    physical_to_logical_map: torch.Tensor, shared_layers: Tuple[Tuple[int, int], ...]
+) -> None:
+    for layer, owner in shared_layers:
+        if not torch.equal(
+            physical_to_logical_map[layer], physical_to_logical_map[owner]
+        ):
+            raise ValueError(
+                f"Layers {layer} and {owner} share expert weights, so the expert "
+                "placement must give them the same physical_to_logical_map row"
+            )
+
+
 @dataclass
 class ModelConfigForExpertLocation:
     num_layers: int
     num_logical_experts: int
     num_groups: Optional[int] = None
+    # (layer, owner) pairs whose MoE layers hold the same expert weight storage,
+    # so both must route through one placement: the owner's.
+    shared_layers: Tuple[Tuple[int, int], ...] = ()
 
     @staticmethod
     def from_model_config(model_config: ModelConfig):

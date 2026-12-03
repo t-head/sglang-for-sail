@@ -201,5 +201,51 @@ def test_ties(k):
     run_bf16(scores, indices, count, thr, k)
 
 
+@pytest.mark.parametrize("k", [512, 2048])
+def test_fp32_deterministic_and_slab_order_invariant(k):
+    """FP32 candidate top-k emits bitwise-identical sorted indices across repeated launches
+    and arbitrary candidate slab permutations, including equal-score and +/-0.0 ties."""
+    _requires_sm100()
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    counts = [k // 2, k, k + 1, 6000, 9000, 3000]
+    scores, indices, count, thr = make_rows(len(counts), k, counts, gen)
+    # Force an equal-score radix straddle (>64 ties) and a +/-0.0 tie.
+    s4 = scores[4, : counts[4]]
+    vk = s4.sort(descending=True).values[k - 1]
+    s4[s4.argsort(descending=True)[k - 90 : k + 90]] = vk
+    thr[4] = s4.min().half().float()
+    s5 = scores[5, :3000]
+    s5[: k - 80] = 5.0
+    s5[k - 80 : k + 80] = 0.0
+    s5[k - 80 : k + 80 : 2] = -0.0
+    thr[5] = s5.min().half().float()
+
+    R = len(counts)
+    off = torch.arange(R, dtype=torch.int32, device="cuda") * 100
+    ref = torch.empty((R, k), dtype=torch.int32, device="cuda")
+    topk_candidates(scores, indices, count, thr, ref, out_offsets=off)
+    torch.cuda.synchronize()
+    check(scores, indices, count, k, torch.where(ref >= 0, ref - off[:, None], ref))
+
+    # Repeated launches must be bitwise identical.
+    for _ in range(5):
+        out = torch.empty_like(ref)
+        topk_candidates(scores, indices, count, thr, out, out_offsets=off)
+        torch.cuda.synchronize()
+        assert torch.equal(out, ref)
+
+    # Shuffling candidate slab order per row must yield the exact same output.
+    perm_scores = scores.clone()
+    perm_indices = indices.clone()
+    for r, n in enumerate(counts):
+        p = torch.randperm(n, device="cuda", generator=gen)
+        perm_scores[r, :n] = scores[r, :n][p]
+        perm_indices[r, :n] = indices[r, :n][p]
+    out_perm = torch.empty_like(ref)
+    topk_candidates(perm_scores, perm_indices, count, thr, out_perm, out_offsets=off)
+    torch.cuda.synchronize()
+    assert torch.equal(out_perm, ref)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

@@ -193,5 +193,26 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
         )
 
 
+class TestUnifiedMemoryPDBackends(CustomTestCase):
+    def test_nixl_and_mooncake_pd_restrictions(self):
+        """Only Mooncake ships an EAGLE draft's KV, fused in the target's page
+        envelope; NIXL keeps every other PD restriction Mooncake has."""
+        for backend in ("nixl", "mooncake"):
+            fields = dict(
+                disaggregation_mode="prefill", disaggregation_transfer_backend=backend
+            )
+            with (
+                self.subTest(backend=backend),
+                patch(
+                    "sglang.srt.arg_groups.kv_cache_hook.get_platform",
+                    return_value=SimpleNamespace(is_cuda=True),
+                ),
+            ):
+                self.assertTrue(_accepts(None, **fields))
+                self.assertEqual(_accepts("EAGLE", **fields), backend == "mooncake")
+                self.assertFalse(_accepts(None, pp_size=2, **fields))
+                self.assertFalse(_accepts(None, dcp_size=2, **fields))
+
+
 if __name__ == "__main__":
     unittest.main()

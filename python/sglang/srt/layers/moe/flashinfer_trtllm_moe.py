@@ -2,7 +2,85 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.custom_op import register_custom_op
+
+
+def _fp8_local_rows_available(
+    *,
+    device,
+    num_experts,
+    local_num_experts,
+    use_shuffled_weight,
+    fp8_quantization_type,
+    activation_type,
+) -> bool:
+    """Whether block-FP8 experts on ``device`` can take the local-row kernel,
+    whatever the batch size."""
+    if (
+        local_num_experts > num_experts
+        or not envs.SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS.get()
+        or use_shuffled_weight
+    ):
+        return False
+    import flashinfer
+    from flashinfer.fused_moe.core import ActivationType, Fp8QuantizationType
+
+    from sglang.kernels.ops.moe.trtllm_local_rows import (
+        SUPPORTED_FLASHINFER_VERSIONS,
+    )
+
+    return (
+        flashinfer.__version__ in SUPPORTED_FLASHINFER_VERSIONS
+        and fp8_quantization_type == Fp8QuantizationType.DeepSeekFp8
+        and activation_type == ActivationType.Swiglu
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+    )
+
+
+def _use_fp8_local_rows(hidden_states, num_experts, local_num_experts, kwargs):
+    if hidden_states.shape[0] < 1024:
+        return False
+    from flashinfer.fused_moe.core import ActivationType, Fp8QuantizationType
+
+    return _fp8_local_rows_available(
+        device=hidden_states.device,
+        num_experts=num_experts,
+        local_num_experts=local_num_experts,
+        use_shuffled_weight=kwargs["use_shuffled_weight"],
+        fp8_quantization_type=kwargs.get(
+            "fp8_quantization_type", Fp8QuantizationType.DeepSeekFp8
+        ),
+        activation_type=kwargs.get("activation_type", ActivationType.Swiglu),
+    )
+
+
+def prewarm_fp8_local_rows(
+    *, device, num_experts: int, local_num_experts: int, activation_type: int
+) -> None:
+    """Build the local-row module at model load, not in the first large prefill:
+    a cold build takes minutes, longer than the watchdog lets a forward run."""
+    from flashinfer.fused_moe.core import ActivationType, Fp8QuantizationType
+
+    if not _fp8_local_rows_available(
+        device=device,
+        num_experts=num_experts,
+        local_num_experts=local_num_experts,
+        use_shuffled_weight=False,
+        fp8_quantization_type=Fp8QuantizationType.DeepSeekFp8,
+        activation_type=ActivationType(activation_type),
+    ):
+        return
+    from sglang.kernels.ops.moe.trtllm_local_rows import prewarm_local_rows
+
+    try:
+        prewarm_local_rows()
+    except Exception as e:
+        raise RuntimeError(
+            "The TRT-LLM local-row MoE module failed to build; set "
+            "SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS=0 to serve on FlashInfer's kernel."
+        ) from e
 
 
 def _fake_fp8_block_scale_moe_out(
@@ -124,7 +202,14 @@ def trtllm_fp8_block_scale_moe_out_wrapper(
     if fc1_output_dtype is not None:
         kwargs["fc1_output_dtype"] = fc1_output_dtype
 
-    trtllm_fp8_block_scale_moe(**kwargs)
+    if _use_fp8_local_rows(hidden_states, num_experts, local_num_experts, kwargs):
+        from sglang.kernels.ops.moe.trtllm_local_rows import (
+            trtllm_fp8_block_scale_local_rows,
+        )
+
+        trtllm_fp8_block_scale_local_rows(**kwargs)
+    else:
+        trtllm_fp8_block_scale_moe(**kwargs)
 
 
 def _fake_fp8_block_scale_routed_moe_out(
@@ -248,7 +333,14 @@ def trtllm_fp8_block_scale_routed_moe_out_wrapper(
         kwargs["silu_clamp_mode"] = silu_clamp_mode
     if fc1_output_dtype is not None:
         kwargs["fc1_output_dtype"] = fc1_output_dtype
-    trtllm_fp8_block_scale_routed_moe(**kwargs)
+    if _use_fp8_local_rows(hidden_states, num_experts, local_num_experts, kwargs):
+        from sglang.kernels.ops.moe.trtllm_local_rows import (
+            trtllm_fp8_block_scale_local_rows,
+        )
+
+        trtllm_fp8_block_scale_local_rows(**kwargs)
+    else:
+        trtllm_fp8_block_scale_routed_moe(**kwargs)
 
 
 def _fake_fp8_per_tensor_scale_moe(

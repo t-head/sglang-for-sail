@@ -1692,11 +1692,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         if not get_memory().enable_unified_memory:
             return
-        if dst_attn_tp_size is not None and self.attn_tp_size != dst_attn_tp_size:
+        if (
+            dst_attn_tp_size is not None
+            and self.attn_tp_size != dst_attn_tp_size
+            and not self.is_mla_backend
+        ):
             # The unified mamba state ships as one whole-slot envelope with no
             # per-tensor dims, so `_send_mamba_state_slice` cannot reslice it and
             # silently falls back to an unsliced copy. Reject here, before any KV
-            # is written, rather than in `maybe_send_extra` afterwards.
+            # is written, rather than in `maybe_send_extra` afterwards. A pool of
+            # MLA latents alone holds the same envelope on every attention TP
+            # rank, so one rank's serves any decode TP size unsliced.
             raise RuntimeError(
                 "--enable-unified-memory does not support different prefill / "
                 f"decode attention TP sizes (prefill={self.attn_tp_size}, "

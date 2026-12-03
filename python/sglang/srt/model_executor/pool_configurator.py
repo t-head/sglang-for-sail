@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
+from sglang.srt.mem_cache.kv.sizing import estimate_default_max_running_requests
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_minimax_sparse_index_dtype,
@@ -808,11 +809,17 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._sliding_window_size = kvc.sliding_window_size
         self._page_size = kvc.page_size
         self._enable_unified_memory = get_memory().enable_unified_memory
+        # DSA index keys: per draft layer, and once over the full layers that keep
+        # them (a layer that reuses another's Top-K allocates none).
+        self._index_per_layer = 0
+        self._full_index_bytes = 0
 
         if model_config.attention_arch == AttentionArch.MLA:
             # MLA pool sizing uses latent dimensions rather than MHA heads.
             from sglang.srt.mem_cache.kv_cache_configurator import (
+                _should_elide_dsa_index_k,
                 calculate_mla_kv_cache_dim,
+                calculate_swa_mla_kv_cache_dim,
             )
 
             self._full_per_token = (
@@ -834,12 +841,26 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
-                self._full_per_token += index_elements * torch._utils._element_size(
+                self._index_per_layer = index_elements * torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
+                full_layer_ids = kvc.layer_info.full_attention_layer_ids
+                if _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker):
+                    # As _build_hybrid_mla_swa_kv_pool allocates them.
+                    index_layers = sum(
+                        not dsa_layer_skips_topk(model_config.hf_config, layer_id)
+                        for layer_id in full_layer_ids
+                    )
+                else:
+                    index_layers = len(full_layer_ids)
+                self._full_index_bytes = self._index_per_layer * index_layers
             self._swa_per_token = (
-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
-            ) * kv_size
+                calculate_swa_mla_kv_cache_dim(
+                    model_config=model_config,
+                    kv_cache_dtype=kv_cache_dtype,
+                )
+                * kv_size
+            )
         else:
             # Full layer per-token memory (bytes)
             self._full_per_token = (
@@ -853,6 +874,17 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 model_config.get_swa_num_kv_heads(tp_size)
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
                 * kv_size
+            )
+
+        # HiSparse keeps a device row per full token of the running buffers, but
+        # the index keys and a private draft pool are addressed by the
+        # host-backed logical ids, this many per device row.
+        self._logical_ids_per_full_row = 1
+        if get_memory().enable_hisparse and not kvc.is_draft_worker:
+            from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+            self._logical_ids_per_full_row = (
+                parse_hisparse_config().host_to_device_ratio
             )
 
         if self.kv_cache_dtype_str == "mxfp8":
@@ -921,13 +953,22 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         self._recompute_cell_size()
 
+    def _draft_full_layer_bytes(self) -> int:
+        """Bytes per token of one private draft full layer, its index keys included."""
+        return self._full_per_token + self._index_per_layer
+
     def _full_cell_bytes(self) -> int:
         """Bytes per full-side token: the fused entry when the draft is placed
         there, else the target's rows plus the private draft's full rows."""
         if self._fused_full_entry is not None:
             return self._fused_full_entry
-        return self._full_per_token * (
-            self._full_layers_num + self._draft_full_layers_num
+        return (
+            self._full_per_token * self._full_layers_num
+            + (
+                self._full_index_bytes
+                + self._draft_full_layer_bytes() * self._draft_full_layers_num
+            )
+            * self._logical_ids_per_full_row
         )
 
     def _swa_cell_bytes(self) -> int:
@@ -944,7 +985,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._full_layers_num == 0:
             self._cell_size = (
                 self._swa_per_token * self._swa_layers_num
-                + self._full_per_token * self._draft_full_layers_num
+                + self._draft_full_layer_bytes() * self._draft_full_layers_num
                 + self._swa_per_token * self._draft_swa_layers_num
                 + self._swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
@@ -959,7 +1000,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
     def _draft_pool_bytes_per_token(self) -> int:
         return int(
-            self._full_per_token * self._draft_full_layers_num
+            self._draft_full_layer_bytes() * self._draft_full_layers_num
             + self._swa_per_token
             * (self._draft_swa_layers_num + self._draft_swa_full_layers_num)
             + self._draft_cell_size
@@ -971,7 +1012,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         target's own rows. A private draft pool is priced separately."""
         if self._fused_full_entry is not None:
             return self._fused_full_entry
-        return self._full_per_token * self._full_layers_num
+        return self._full_per_token * self._full_layers_num + self._full_index_bytes
 
     def _unified_pool_bytes(self, full_tokens: int, swa_tokens: int) -> int:
         return (
@@ -1764,8 +1805,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             return self.requested_max_running_requests_per_worker
 
         full_token = int(available_bytes / self.bytes_per_full_token)
-        estimated = int(full_token / self.context_len * 512)
-        estimated = max(min(estimated, 4096), 2048)
+        estimated = estimate_default_max_running_requests(full_token, self.context_len)
         return min(estimated, full_token // 2)
 
     def _fixed_swa_bytes(self, max_running_requests: int) -> int:

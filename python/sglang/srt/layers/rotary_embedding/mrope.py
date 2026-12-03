@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.attention.rotary_triton import (
     triton_ernie45_rope_fused_inplace,
     triton_mrope_fused,
+    triton_mrope_fused_into,
 )
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
@@ -107,6 +108,13 @@ class MRotaryEmbedding(RotaryEmbedding):
                 )
 
         self.register_buffer("axis_map", self._build_axis_map(), persistent=False)
+        if self.axis_map is not None:
+            self.register_buffer("_row_axes", self.axis_map.repeat(2), persistent=False)
+            self.register_buffer(
+                "_row_lanes",
+                torch.arange(self.rotary_dim, device=self.axis_map.device),
+                persistent=False,
+            )
         if self._force_native:
             self._forward_method = self.forward_native
 
@@ -137,6 +145,14 @@ class MRotaryEmbedding(RotaryEmbedding):
             axes = [axis for axis, size in enumerate(section) for _ in range(size)]
         return torch.tensor(axes, dtype=torch.long, device=self.cos_sin_cache.device)
 
+    def cos_sin_rows(self, positions: torch.Tensor) -> torch.Tensor:
+        """``[tokens, rotary_dim]`` fp32 ``[cos..., sin...]`` at each token's axis
+        positions, for rotary kernels that read one cache row per token: index it
+        with ``arange(tokens)``."""
+        return self.cos_sin_cache[
+            positions[self._row_axes].t(), self._row_lanes
+        ].float()
+
     @property
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
         """The map only where the older rope kernels read it; one is out of tree."""
@@ -150,7 +166,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
+        if self.mrope_interleaved_glm:
+            axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+            cos = cos.gather(0, axes).squeeze(0)
+            sin = sin.gather(0, axes).squeeze(0)
+        elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
             if support_triton(prefill_backend) and support_triton(decode_backend):
@@ -201,7 +221,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved:
+            if self.mrope_interleaved_glm:
+                axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+                cos = cos.gather(0, axes).squeeze(0)
+                sin = sin.gather(0, axes).squeeze(0)
+            elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
             else:
@@ -275,6 +299,36 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        if query.ndim == key.ndim == 3 and query.stride(-1) == key.stride(-1) == 1:
+            # MLA passes q_pe and k_pe as strided slices; rotating them into
+            # fresh tensors gives the bits of rotating contiguous copies.
+            query_out, key_out = (
+                t
+                if t.is_contiguous()
+                else torch.empty(t.shape, dtype=t.dtype, device=t.device)
+                for t in (query, key)
+            )
+            triton_mrope_fused_into(
+                query,
+                key,
+                query_out,
+                key_out,
+                self.cos_sin_cache,
+                positions,
+                self.mrope_section,
+                self.rotary_dim,
+                self.mrope_interleaved,
+                self.mrope_interleaved_glm,
+                self.is_neox_style,
+                self._legacy_axis_map,
+            )
+            return query_out, key_out
+        # The kernel indexes rows of [num_tokens, num_heads * head_size].
+        query_shape, key_shape = query.shape, key.shape
+        if query.ndim > 2:
+            query = query.contiguous().view(query_shape[0], -1)
+        if key.ndim > 2:
+            key = key.contiguous().view(key_shape[0], -1)
         triton_mrope_fused(
             query,
             key,
@@ -288,7 +342,43 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.is_neox_style,
             self._legacy_axis_map,
         )
-        return query, key
+        return query.view(query_shape), key.view(key_shape)
+
+    def forward_into(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        query_out: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotate ``[tokens, heads, head_size]`` q into ``query_out`` and return k.
+
+        q and k may be strided slices, as MLA's q_pe and k_pe are; the rotated
+        key comes back contiguous, as from :meth:`forward`. Where ``forward``
+        would run the Triton kernel this rotates without its contiguous copies,
+        bit for bit; elsewhere it runs ``forward`` and copies.
+        """
+        if _is_cuda and positions.ndim == 2 and self.mrope_section and query.numel():
+            self._match_cos_sin_cache_dtype(query)
+            key_out = torch.empty(key.shape, dtype=key.dtype, device=key.device)
+            triton_mrope_fused_into(
+                query,
+                key,
+                query_out,
+                key_out,
+                self.cos_sin_cache,
+                positions,
+                self.mrope_section,
+                self.rotary_dim,
+                self.mrope_interleaved,
+                self.mrope_interleaved_glm,
+                self.is_neox_style,
+                self._legacy_axis_map,
+            )
+            return key_out
+        query, key = self(positions, query, key)
+        query_out.copy_(query)
+        return key
 
     def forward_npu(
         self,

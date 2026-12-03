@@ -68,6 +68,8 @@ def _runner_ids(v2p):
         reads_are_translated=True,
         is_translating=True,
         page_size=PAGE,
+        # A K3.1-shaped model's layers all attend fully.
+        window_sub_pools=(),
         space=lambda kind: space if kind == IdSpaceKind.FULL else None,
     )
 

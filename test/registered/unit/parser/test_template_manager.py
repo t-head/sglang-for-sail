@@ -1412,6 +1412,29 @@ class TestResolveAutoParsers(CustomTestCase):
         self.assertEqual(_declared(args, "reasoning_parser"), "deepseek-v3")
         self.assertEqual(_declared(args, "tool_call_parser"), "deepseekv32")
 
+    def test_glm_loop_architecture_fallback_is_specific(self):
+        for arch, model_type, expected in (
+            ("GlmLoopForConditionalGeneration", "glm_loop", ("glm45", "glm47")),
+            ("Glm4vForConditionalGeneration", "glm4v", (None, None)),
+            ("Glm4MoeForCausalLM", "glm4_moe", (None, None)),
+        ):
+            with self.subTest(arch=arch):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                config = SimpleNamespace(architectures=[arch], model_type=model_type)
+                with _patch_hf_transformers(
+                    Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
+                ):
+                    resolve_auto_parsers(args)
+                self.assertEqual(
+                    (
+                        _declared(args, "reasoning_parser"),
+                        _declared(args, "tool_call_parser"),
+                    ),
+                    expected,
+                )
+
     def test_explicit_non_jinja_template_skips_architecture_fallback(self):
         args = self._make_server_args(
             reasoning_parser="auto",

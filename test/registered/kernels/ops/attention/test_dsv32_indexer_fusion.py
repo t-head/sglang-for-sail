@@ -389,6 +389,64 @@ def test_neox_hadamard_q_matches_reference():
     assert ((deq - ref).abs() <= 0.0625 * ref.abs() + scale).all()
 
 
+# ----------------------------------------------------------------------------
+# Merged wk_weights_proj GEMM on tiny_gemm at decode rows
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 24, 32, 64, 256, 257])
+def test_wk_weights_tiny_gemm_matches_linear(rows):
+    _skip_if_unavailable()
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("tiny_gemm dispatch needs sm90+")
+    from sglang.srt.layers.attention.dsa import dsa_indexer
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+    n_heads, hidden = 32, 6144
+    n = HEAD_DIM + n_heads
+    cap = dsa_indexer._wk_weights_tiny_gemm_max_m(n, hidden)
+    assert dsa_indexer._wk_weights_tiny_gemm_max_m(n + 16, hidden) == -1
+    assert cap == dsa_indexer._WK_WEIGHTS_TINY_GEMM_MAX_M > 0
+
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    w = torch.randn(n, hidden, device="cuda", generator=g).mul_(0.02).bfloat16()
+    hs = torch.randn(rows, hidden + 64, device="cuda", generator=g).bfloat16()
+    x = hs[:, :hidden]  # row-strided, like a sliced hidden_states
+
+    class _Proj:
+        weight = w
+
+        def __call__(self, x):
+            return torch.nn.functional.linear(x, w), None
+
+    indexer = Indexer.__new__(Indexer)
+    indexer.wk_weights_proj = _Proj()
+    indexer.head_dim, indexer.n_heads = HEAD_DIM, n_heads
+    indexer.wk_weights_tiny_gemm_max_m = cap
+
+    key, weights_raw = indexer._fused_k_weights(x)
+    torch.cuda.synchronize()
+    out = torch.cat([key, weights_raw], dim=-1)
+    lin = torch.nn.functional.linear(x, w)
+    assert out.dtype == lin.dtype == torch.bfloat16 and out.shape == lin.shape
+
+    from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
+
+    # Batch-invariant mode keeps the projection's own GEMM at every row count.
+    with set_batch_invariant_mode(True):
+        key_bi, weights_bi = indexer._fused_k_weights(x)
+        lin_bi = torch.nn.functional.linear(x, w)
+    assert torch.equal(torch.cat([key_bi, weights_bi], dim=-1), lin_bi)
+
+    if rows > cap:
+        assert torch.equal(out, lin)
+        return
+    ref = x.float() @ w.float().T
+    err = (out.float() - ref).abs().max().item()
+    lin_err = (lin.float() - ref).abs().max().item()
+    # Both round an fp32 accumulation to bf16 once: half a bf16 ulp of the output.
+    assert err <= ref.abs().max().item() * 2**-8 + 1e-6, (err, lin_err)
+    assert err <= 2 * lin_err + 1e-6, (err, lin_err)
+
+
 if __name__ == "__main__":
     import sys
 

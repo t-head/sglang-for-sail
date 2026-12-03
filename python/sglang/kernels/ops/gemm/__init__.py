@@ -253,6 +253,26 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.fp8_block_gemm_sm100",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.fp8_block_gemm_sm100:fp8_block_gemm_sm100",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.fp8_block_gemm_sm100_large",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.fp8_block_gemm_sm100:fp8_block_gemm_sm100_large",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.qwen3x_nvfp4",
         backend=KernelBackend.KDA,
         target=f"{_KDA_PACKAGE}.qwen3x_nvfp4_gemm:try_qwen3x_nvfp4_gemm",

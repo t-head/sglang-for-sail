@@ -12,7 +12,7 @@ from torch.nn import Module
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.moe import mxfp4_decode_moe
+from sglang.kernels.ops.moe import fp8_block_decode_moe, mxfp4_decode_moe
 from sglang.kernels.ops.moe.moe_finalize_fuse_shared import moe_finalize_fuse_shared
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
@@ -30,6 +30,7 @@ from sglang.srt.layers.dp_attention import (
     deployment_attn_dp_size,
     is_allocation_symmetric,
 )
+from sglang.srt.layers.moe import route_quant_handoff
 from sglang.srt.layers.moe.flashinfer_trtllm_moe import (
     trtllm_fp8_block_scale_moe_out_wrapper,
     trtllm_fp8_block_scale_routed_moe_out_wrapper,
@@ -42,6 +43,11 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_fused_func,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -1149,6 +1155,135 @@ def _run_fp8_per_tensor_scale_moe(
     return output
 
 
+def localize_fp8_block_decode_experts(layer: torch.nn.Module) -> None:
+    """Homes experts [0, E / 2) and [E / 2, E) of the block-FP8 W13 / W2 in the two
+    locality domains (same layout, so the TRT-LLM fallback reads them unchanged) and
+    hands the CUDA decode kernel the SM -> domain map. No-op without localization, and
+    off SM107 (measured neutral to slower on SM103, where interleaved pages already
+    stream near the local rate), under --enable-memory-saver (the per-domain pages
+    are cuMemCreate allocations its release / resume cannot see), and for weights the
+    offloader parked on the host or on meta (--offload-mode)."""
+    from sglang.kernels.arch import current_arch
+
+    if not current_arch().is_sm(10, 7):
+        return
+    if get_exec().features.enable_memory_saver:
+        print_info_once(
+            "flashinfer_trtllm_fp8_block_decode: experts not localized "
+            "(--enable-memory-saver)"
+        )
+        return
+    try:
+        from deep_gemm import locality_domain
+    except ImportError:
+        return
+    if (
+        not locality_domain.is_localization_available()
+        or locality_domain.get_num_locality_domains() != 2
+    ):
+        return
+    w13, w2 = layer.w13_weight.data, layer.w2_weight.data
+    if not (w13.is_cuda and w2.is_cuda):
+        return
+    granularity = locality_domain.get_granularity()
+    if w13.shape[0] % 2 != 0 or any(
+        w.numel() * w.element_size() // 2 % granularity != 0 for w in (w13, w2)
+    ):
+        print_info_once(
+            "flashinfer_trtllm_fp8_block_decode: experts not localized (shape)"
+        )
+        return
+    layer.w13_weight.data, layer.w2_weight.data = (
+        fp8_block_decode_moe.localize_fp8_block_experts(w13, w2)
+    )
+    layer.w13_weight.fp8_block_sm_domain = locality_domain.get_sm_locality_domains()
+    del w13, w2
+    torch.cuda.empty_cache()
+
+
+def _try_cuda_fp8_block_decode_moe(
+    hidden_states: torch.Tensor,
+    topk_output,
+    quant_info: FlashInferTrtllmFp8MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> Optional[FlashInferTrtllmDeferredFinalizeOutput]:
+    """A routed deferred-finalize call of block-FP8 experts (fp32 scales per
+    128 x 128) on the CUDA decode kernels (--moe-runner-backend
+    flashinfer_trtllm_fp8_block_decode),
+    or None when they do not cover it."""
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+    if not get_moe_runner_backend().is_flashinfer_trtllm_fp8_block_decode():
+        return None
+    routing = _get_routing_for_flashinfer_routed(topk_output, promote_half_scores=True)
+    packed = not isinstance(routing, tuple)
+    ids = routing if packed else routing[0]
+    num_tokens, hidden = hidden_states.shape
+    trtllm_layout = getattr(quant_info.w13_weight, "mxfp8_trtllm_layout", False)
+    mismatch = None
+    if quant_info.weight_block_k != (32 if trtllm_layout else 128):
+        mismatch = f"weight block {quant_info.weight_block_k}"
+    elif (
+        runner_config.activation != "silu"
+        or not runner_config.is_gated
+        or runner_config.gemm1_alpha is not None
+        or runner_config.gemm1_beta is not None
+    ):
+        mismatch = (
+            f"activation {runner_config.activation} (gated {runner_config.is_gated}) "
+            "with alpha / beta"
+        )
+    elif hidden_states.dtype != torch.bfloat16:
+        mismatch = f"{hidden_states.dtype} activations"
+    elif not fp8_block_decode_moe.is_supported_arch():
+        mismatch = "not SM100 / SM103 / SM107"
+    elif not fp8_block_decode_moe.is_supported_shape(
+        quant_info.local_num_experts, ids.shape[1], hidden, quant_info.intermediate_size
+    ):
+        mismatch = "shape not supported"
+    if mismatch is not None:
+        print_info_once(
+            f"flashinfer_trtllm_fp8_block_decode: CUDA decode kernel not used ({mismatch})"
+        )
+        return None
+    if num_tokens > fp8_block_decode_moe.MAX_TOKENS:
+        return None
+    limit = runner_config.gemm1_clamp_limit
+    if limit is None:
+        limit = runner_config.swiglu_limit
+    gemm2_out, expanded_idx, packed_weights = fp8_block_decode_moe.fp8_block_decode_moe(
+        hidden_states,
+        ids if ids.dtype == torch.int32 else ids.to(torch.int32),
+        quant_info.w13_weight,
+        quant_info.w13_weight_scale_inv,
+        quant_info.w2_weight,
+        quant_info.w2_weight_scale_inv,
+        swiglu_limit=limit,
+        expert_offset=quant_info.local_expert_offset,
+        packed=packed,
+        sm_domain=getattr(quant_info.w13_weight, "fp8_block_sm_domain", None),
+        mx=trtllm_layout,
+        sm_margin=(
+            envs.SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN.get()
+            if num_tokens <= 4
+            and has_forward_context()
+            and get_forward_context().forward_mode
+            in (
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.DRAFT_EXTEND_V2,
+            )
+            else 0
+        ),
+    )
+    return FlashInferTrtllmDeferredFinalizeOutput(
+        gemm2_out=gemm2_out,
+        expert_weights=packed_weights if packed else routing[1],
+        expanded_idx_to_permuted_idx=expanded_idx,
+        top_k=ids.shape[1],
+    )
+
+
 def fused_experts_none_to_flashinfer_trtllm_fp8(
     dispatch_output: StandardDispatchOutput | FlashinferDispatchOutput,
     quant_info: FlashInferTrtllmFp8MoeQuantInfo,
@@ -1216,6 +1351,12 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
 
         if quant_info.use_mxfp8:
             assert quant_info.weight_block_k == 32
+            if defer_finalize and use_routed_topk:
+                deferred = _try_cuda_fp8_block_decode_moe(
+                    hidden_states, topk_output, quant_info, runner_config
+                )
+                if deferred is not None:
+                    return StandardCombineInput(hidden_states=deferred)
             if dispatch_output.hidden_states_scale is not None:
                 a_q = hidden_states
                 a_sf_t = dispatch_output.hidden_states_scale
@@ -1237,9 +1378,23 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
             assert a_sf_t.dtype == torch.uint8
             assert a_sf_t.shape[1] == hidden_states.shape[1] // 32
         else:
-            a_q, a_sf = per_token_group_quant_fp8(
-                hidden_states, quant_info.weight_block_k, column_major_scales=True
+            if defer_finalize and use_routed_topk:
+                deferred = _try_cuda_fp8_block_decode_moe(
+                    hidden_states, topk_output, quant_info, runner_config
+                )
+                if deferred is not None:
+                    return StandardCombineInput(hidden_states=deferred)
+            prepared = (
+                route_quant_handoff.take(hidden_states)
+                if quant_info.weight_block_k == 128
+                else None
             )
+            if prepared is not None:
+                _, a_q, a_sf = prepared
+            else:
+                a_q, a_sf = per_token_group_quant_fp8(
+                    hidden_states, quant_info.weight_block_k, column_major_scales=True
+                )
             a_sf_t = a_sf.t()
 
         symm_output = None
@@ -1732,8 +1887,6 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         from flashinfer import trtllm_fp4_block_scale_moe
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
         from flashinfer.tllm_enums import ActivationType, RoutingMethodType
-
-        from sglang.srt.layers.moe import route_quant_handoff
 
         prepared_routing = (
             route_quant_handoff.take_prepared_routing(prepared_packed_topk)
@@ -2422,6 +2575,8 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
 
 
 @register_fused_func("none", "flashinfer_trtllm")
+@register_fused_func("none", "flashinfer_trtllm_fp8_block_decode")
+@register_fused_func("none", "flashinfer_trtllm_mxfp8_decode")
 def fused_experts_none_to_flashinfer_trtllm(
     dispatch_output: StandardDispatchOutput,
     quant_info: MoeQuantInfo,

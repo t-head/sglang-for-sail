@@ -115,6 +115,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
     post_experts_all_reduce,
+    route_quant_handoff,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
@@ -146,7 +147,7 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
@@ -588,6 +589,12 @@ class MoEGate(nn.Module):
         self.rocm_router_max_tokens = (
             _hip_moe.router_max_tokens(self, config, is_hash_moe) if _is_hip else -1
         )
+        # A model whose reference deployment computes fp32 router logits with
+        # one cuBLAS GEMM at every batch size sets this: the small-batch kernel
+        # sums in another order, which can swap a near-tied expert.
+        self.cublas_fp32_logits = _is_cuda and getattr(
+            config, "router_logits_cublas_fp32", False
+        )
 
     def forward(
         self,
@@ -605,6 +612,9 @@ class MoEGate(nn.Module):
                 None,  # bias
                 True,  # is_vnni
             )
+
+        if self.cublas_fp32_logits:
+            return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
 
         if get_exec().deterministic.enable_deterministic_inference:
             if _is_cuda or _is_hip:
@@ -832,6 +842,7 @@ class DeepseekV2MoE(nn.Module):
                 routed_scaling_factor=self.routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
                 fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
+                aot_gate_numerics=getattr(config, "router_aot_gate_numerics", False),
                 is_draft=is_nextn,
                 # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
                 # and requires the output format to be standard (except trtllm). We use quant_config to determine the output format.
@@ -895,6 +906,8 @@ class DeepseekV2MoE(nn.Module):
         self.shared_experts: Optional[DeepseekV2MLP] = None
         self._shared_expert_tp1 = False
         self.mega_shared_l1_weights = None
+        # SMs a separate shared expert keeps beside a decode MegaMoE (0: none).
+        self.mega_moe_decode_reserved_sms = 0
         self.mega_shared_l2_weights = None
         # Shared experts: skip when fused into MoE kernel
         # (self.num_fused_shared_experts > 0) or when DeepEP/MegaMOE fusion is enabled.
@@ -1210,6 +1223,23 @@ class DeepseekV2MoE(nn.Module):
                 use_vision_topk=use_vision_topk,
             )
 
+    @cached_property
+    def _stages_route_quant(self) -> bool:
+        """The AOT-numics router can hand its fused fp8 group-128 quant to the
+        FP8 TRT-LLM runner (sigmoid_topk_fp8_quant)."""
+        qm = self.experts.quant_method
+        topk_config = getattr(self.topk, "topk_config", None)
+        block = getattr(getattr(qm, "quant_config", None), "weight_block_size", None)
+        return bool(
+            getattr(topk_config, "aot_gate_numerics", False)
+            and get_moe_runner_backend().is_flashinfer_trtllm()
+            and get_moe_a2a_backend().is_none()
+            and getattr(qm, "block_quant", False)
+            and not getattr(qm, "use_mxfp8", True)
+            and block is not None
+            and block[-1] == 128
+        )
+
     def forward_normal_dual_stream(
         self,
         hidden_states: torch.Tensor,
@@ -1234,6 +1264,7 @@ class DeepseekV2MoE(nn.Module):
             if use_flashinfer_trtllm_bypass
             else self._maybe_quant_moe_input_once(hidden_states)
         )
+        staged = False
         self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
@@ -1274,6 +1305,9 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global,
                 )
             else:
+                staged = pre_quant_input is None and self._stages_route_quant
+                if staged:
+                    route_quant_handoff.stage(hidden_states)
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
@@ -1318,6 +1352,8 @@ class DeepseekV2MoE(nn.Module):
             )
         else:
             final_hidden_states = self.experts(hidden_states, topk_output)
+        if staged:
+            route_quant_handoff.clear()
         if (
             not _is_cuda
             and not _is_musa
@@ -2113,6 +2149,21 @@ class DeepseekV2MoE(nn.Module):
         )
 
 
+# The methods that run attention over materialized K/V heads rather than the
+# absorbed latent, so they produce no DSA Top-K.
+_MHA_FORWARD_METHODS = frozenset(
+    {
+        AttnForwardMethod.MHA,
+        AttnForwardMethod.MHA_CHUNKED_KV,
+        AttnForwardMethod.MHA_ONE_SHOT,
+        AttnForwardMethod.MHA_NPU,
+        AttnForwardMethod.MHA_ROCM,
+        AttnForwardMethod.MHA_ONE_SHOT_ROCM,
+        AttnForwardMethod.MHA_CHUNKED_KV_ROCM,
+    }
+)
+
+
 class DeepseekV2AttentionMLA(
     nn.Module,
     DeepseekMHAForwardMixin,
@@ -2176,7 +2227,10 @@ class DeepseekV2AttentionMLA(
         self.kv_cache_dtype = get_model().kv_cache_dtype
 
         # NOTE modification to rope_scaling must be done early enough, b/c e.g. Indexer needs it
-        if rope_scaling:
+        # GLM multimodal checkpoints carry an MRoPE section in the same field;
+        # that layout is selected by the rope factory, not by DeepSeek YaRN.
+        is_mrope = bool(rope_scaling and "mrope_section" in rope_scaling)
+        if rope_scaling and not is_mrope:
             rope_scaling["rope_type"] = "deepseek_yarn"
 
         # For tensor parallel attention
@@ -2217,6 +2271,13 @@ class DeepseekV2AttentionMLA(
         self.skip_topk = None
         self.next_skip_topk = None
         self.indexer = None
+        # GLM LoopLM: a cycle-0 loop slot must run MLA and hand its Top-K to
+        # the paired later-cycle slot (see models/glm_loop).
+        self.loop_force_mla = False
+        self.loop_return_topk = False
+        # GLM LoopLM: the dsa_loop.PaddedQueryBuffer this slot assembles its
+        # MLA query in when the sparse kernel reads a head-padded one.
+        self.loop_query_buffer = None
         if self.use_dsa:
             # Refer: https://arxiv.org/abs/2603.12201 for more details.
             # skip_topk: when True, this layer will skip computation and reuse previous layer's topk indices.
@@ -2266,6 +2327,12 @@ class DeepseekV2AttentionMLA(
             prefix=add_prefix("kv_b_proj", prefix),
             parallel_group="attn_tp",
         )
+        if (
+            _is_cuda
+            and isinstance(self.kv_b_proj.quant_method, Fp8LinearMethod)
+            and self.kv_b_proj.quant_method.use_mxfp8
+        ):
+            self.kv_b_proj.keep_plain_weight_layout = True
         # O projection.
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,
@@ -2294,11 +2361,15 @@ class DeepseekV2AttentionMLA(
                 device=get_device().device,
             )
 
-            if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):
+            if (
+                rope_scaling
+                and not is_mrope
+                and rope_scaling.get("apply_yarn_scaling", True)
+            ):
                 self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
         else:
             self.rotary_emb = None
-        self.use_deepseek_yarn_rope = rope_scaling is not None
+        self.use_deepseek_yarn_rope = rope_scaling is not None and not is_mrope
 
         self.attn_mqa = RadixAttention(
             self.num_local_heads,
@@ -2463,7 +2534,13 @@ class DeepseekV2AttentionMLA(
         self.current_attention_backend = attention_backend
 
         handler = AttentionBackendRegistry.get_handler(attention_backend)
-        return resolve_rocm_forward_method(handler(self, forward_batch))
+        forward_method = resolve_rocm_forward_method(handler(self, forward_batch))
+        if self.loop_force_mla and forward_method in _MHA_FORWARD_METHODS:
+            # A GLM LoopLM loop slot cannot take the backend's batch-level MHA
+            # one-shot: cycle 0 has to run the DSA indexer, and a later cycle
+            # has to read its two cache banks. Only this layer is overridden.
+            return AttnForwardMethod.MLA
+        return forward_method
 
     def op_prepare(self, state):
         state.attn_intermediate_state = self.forward_prepare(
@@ -2760,7 +2837,13 @@ class DeepseekV2DecoderLayer(nn.Module):
             rope_theta = config.rope_parameters["rope_theta"]
             assert rope_theta is not None, f"rope_theta not found in config: {config}"
             rope_type = config.rope_parameters.get("rope_type")
-            rope_scaling = config.rope_parameters if rope_type != "default" else None
+            # A default-typed MRoPE still carries the multimodal section/axis
+            # layout the rope factory selects on.
+            rope_scaling = (
+                config.rope_parameters
+                if rope_type != "default" or "mrope_section" in config.rope_parameters
+                else None
+            )
         else:
             rope_theta = config.rope_theta
             rope_scaling = config.rope_scaling

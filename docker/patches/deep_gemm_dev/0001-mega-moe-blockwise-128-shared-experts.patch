@@ -1,0 +1,124 @@
+Mega MoE: shared experts with blockwise-128 FP8 SFs, in the `gate_up_concat` layout too
+
+Blockwise-128 (recipe (1, 1, 128): 1x128 activation and 128x128 weight SFs) now
+takes shared experts. The kernel's blockwise L1 epilogue (cluster-wide 1x128
+amax, one SF byte per group) and the per-four-K-block SF word reuse already
+treat shared tiles like routed ones; only the host asserts are lifted.
+
+`gate_up_concat` (checkpoint `[gate; up]` L1, plain L2, `gate_up_block8` SFs)
+now takes a shared expert too: its L1 goes through the same 5-D TMA descriptor
+as a routed expert's (one expert), SharedLinear1 loads with it, and L2 is plain.
+
+test_mega_moe_bwsh.py (EP8, fp8xfp8, gran-k 128): the shared expert (fused
+output minus a routed-only run) matches an FP32 reference of the kernel's
+quantization (calc_diff <= 1.25e-4) at 4096, 32 and 1000 masked tokens per
+rank; gate_up_concat equals gate_up_block8 bitwise with and without the shared
+expert.
+
+Base: sgl-project/DeepGEMM dev 6eddf92 with docker/patches/deep_gemm/0001
+(rebased onto it). Dockerfile.cu134 does not apply this folder: its DeepGEMM
+v0.2.9 predates blockwise-128 (sgl-project/DeepGEMM#150).
+
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 35be1f5..de93c51 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -123,9 +123,6 @@ get_symm_buffer_size_for_mega_moe(
+         get_granularities_for_mega_moe(recipe, recipe_a, recipe_b, mma_kind);
+     DG_HOST_ASSERT(gran_m == 1 and gran_n == 1);
+     DG_HOST_ASSERT(gran_k == get_sf_gran_k(mma_kind) or gran_k == 128);
+-    // Shared expert reuses the L1 epilogue that quantizes blockwise-128 activations, so it is routed-only
+-    DG_HOST_ASSERT((gran_k == get_sf_gran_k(mma_kind) or num_shared_experts == 0)
+-                   and "blockwise-128 SFs (recipe gran_k=128) do not support shared experts");
+     const auto mega_buffer = layout::MegaMoEBuffer(
+         nullptr, hidden, intermediate_hidden,
+         num_ranks, num_experts, num_max_tokens_per_rank,
+@@ -275,9 +272,6 @@ static void fp8_fp4_mega_moe(
+                             "allocate the symmetric buffer with one of those");
+     // Blockwise-128 SFs only exist for FP8 e4m3 operands under `fp8xfp4`
+     DG_HOST_ASSERT(not blockwise_128 or mma_kind == MmaKind::MXFP8FP4);
+-    // Shared expert reuses the blockwise-128 L1 epilogue, so blockwise-128 is routed-only
+-    DG_HOST_ASSERT((not blockwise_128 or not shared_l1_weights_tuple_opt.has_value())
+-                   and "blockwise-128 SFs (recipe gran_k=128) do not support shared experts");
+     if (gran_k != get_sf_gran_k(mma_kind) and not blockwise_128)
+         DG_HOST_UNREACHABLE("recipe K granularity " + std::to_string(gran_k) +
+                             " does not match `" + mma_type + "` (expected " +
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+index b78e505..6c1372d 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+@@ -210,7 +210,7 @@ static void sm100_fp8_fp4_mega_moe(
+         DG_HOST_ASSERT(mma_kind == MmaKind::NVFP4 or
+                        (mma_kind == MmaKind::MXFP8FP4 and l1_weights.scalar_type() == torch::kFloat8_e4m3fn));
+     if (use_concat_weights)
+-        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and num_shared_experts == 0 and
++        DG_HOST_ASSERT(mma_kind == MmaKind::MXFP8FP4 and
+                        config.block_n % 16 == 0 and not config.use_sm107_k64);
+ 
+     // Make tensormap
+@@ -318,7 +318,16 @@ static void sm100_fp8_fp4_mega_moe(
+         config.sf_block_m, kGranK,
+         1, 0, 0, false,
+         sf_smem_outer_dim, static_cast<int>(shared_l1_acts_sf.stride(-1))) : tensor_map_l1_acts_sf;
+-    const auto tensor_map_shared_l1_weights = num_shared_experts > 0 ?
++    // `gate_up_concat`: the shared expert's checkpoint `[gate; up]` L1 loads like a routed expert's (one expert)
++    const bool shared_concat = num_shared_experts > 0 and use_concat_weights;
++    const auto tensor_map_shared_l1_weights = shared_concat ?
++        make_tma_5d_desc(shared_l1_weights,
++                         hidden, 8, 2, shared_intermediate_hidden / 8, 1,
++                         block_k_inner, 8, 2, config.load_block_n / 16, 1,
++                         shared_l1_weights.stride(-2), shared_intermediate_hidden * shared_l1_weights.stride(-2),
++                         8 * shared_l1_weights.stride(-2), 2 * shared_intermediate_hidden * shared_l1_weights.stride(-2),
++                         config.swizzle_weights_mode) :
++        num_shared_experts > 0 ?
+         make_tma_weights_2d_desc(weight_tensor(shared_l1_weights), shared_block_k_inner, config.load_block_n, shared_weights_swizzle_mode) : tensor_map_l1_weights;
+     const auto tensor_map_shared_l1_weights_sf = num_shared_experts > 0 ? make_tma_sf_desc(
+         cute::UMMA::Major::MN, shared_l1_weights_sf,
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index 690650d..158a2c0 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -206,9 +206,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                                                       cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>))),
+                      "TRT weight layout requires routed NVFP4 or FP8xFP8 experts");
+     DG_STATIC_ASSERT(not kUseConcatWeights or
+-                     (kNumSharedExperts == 0 and kMmaKind == MmaKind::MXFP8FP4 and
+-                      cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>),
+-                     "Gate/up concatenated weight layout requires routed FP8xFP8 experts");
++                     (kMmaKind == MmaKind::MXFP8FP4 and cute::is_same_v<weight_dtype_t, cutlass::float_e4m3_t>),
++                     "Gate/up concatenated weight layout requires FP8xFP8 experts (the shared expert in it too)");
+     DG_STATIC_ASSERT(not kUseInterleavedWeights or
+                      (kNumSharedExperts == 0 and
+                       (kMmaKind == MmaKind::NVFP4 or (kMmaKind == MmaKind::MXFP8FP4 and
+@@ -1341,8 +1340,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                             shared_storage.full_barriers[stage_idx].arrive(0u);
+                         }
+                     } else if (task_info.is_shared()) {
+-                        tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
+-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
++                        if (kUseConcatWeights and task_info.block_phase == sched::BlockPhase::SharedLinear1) {
++                            // `[gate; up]` rows, read like a routed expert's (the shared expert is expert 0 of its own tensor)
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 5>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, 0u, 0u, n_idx / 16, 0u);
++                        } else {
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, shared_b_dtype_t, 4>(
++                                tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
++                        }
+                         if (load_sfb) {
+                             tma::copy<BLOCK_N, 1, 0>(
+                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index dde57e4..3851982 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -274,7 +274,9 @@ def _validate_weight_layout(weight_layout, shared_l1_weights, shared_l2_weights)
+     if weight_layout not in _WEIGHT_LAYOUTS:
+         raise ValueError(f'Unsupported MegaMoE weight layout: {weight_layout!r}')
+     weight_layout = _WEIGHT_LAYOUTS[weight_layout]
+-    if weight_layout != 'gate_up_block8' and (shared_l1_weights is not None or shared_l2_weights is not None):
++    # `gate_up_concat` also takes a shared expert: checkpoint `[gate; up]` L1 with `gate_up_block8` SFs
++    if weight_layout not in ('gate_up_block8', 'gate_up_concat') and \
++            (shared_l1_weights is not None or shared_l2_weights is not None):
+         raise ValueError(f'{weight_layout} weight layout does not support shared experts')
+     return weight_layout
+ 

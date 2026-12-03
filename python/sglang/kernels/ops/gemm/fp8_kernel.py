@@ -8,6 +8,9 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops.gemm import fp8_block_gemm_sm100 as sm100_block_gemm
+from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
@@ -21,6 +24,54 @@ from sglang.srt.utils.custom_op import register_custom_op
 _is_cuda = is_cuda()
 _is_gfx1250 = is_gfx1250_supported()
 logger = logging.getLogger(__name__)
+
+
+@cache_once
+def _sm100_block_gemm_enabled() -> bool:
+    return (
+        _is_cuda
+        and envs.SGLANG_OPT_SM100_BLOCK_FP8_GEMM.get()
+        and sm100_block_gemm.is_supported_arch()
+    )
+
+
+def _sm100_block_gemm_kernel(
+    *,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    block_size: List[int],
+):
+    """The SM10x kernel that serves this call, or None for Triton (see its module for the coverage)."""
+    if not (
+        M > 0
+        and block_size[0] == 128
+        and block_size[1] == 128
+        and K % 128 == 0
+        and K <= sm100_block_gemm.MAX_K
+        and C.dtype == torch.bfloat16
+        and As.dtype == torch.float32
+        and Bs.dtype == torch.float32
+        and As.stride(-1) == 1
+        and Bs.stride(-1) == 1
+        # TMA takes 16-byte aligned bases
+        and (A.data_ptr() | B.data_ptr()) % 16 == 0
+        and _sm100_block_gemm_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    sms = sm100_block_gemm.num_sms(A.device.index)
+    if sm100_block_gemm.use_small_batch_kernel(M, N, K, sms):
+        return functools.partial(
+            sm100_block_gemm.fp8_block_gemm_sm100,
+            weight_rows=sm100_block_gemm.small_batch_weight_rows(M, N, sms),
+        )
+    return sm100_block_gemm.fp8_block_gemm_sm100_large
 
 
 @register_custom_op(mutates_args=["C"])
@@ -610,6 +661,18 @@ def w8a8_block_fp8_matmul_triton(
     block_n, block_k = block_size
 
     configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
+    # Without a tuned file this kernel runs its default tiles (64 x 128 x 128, tcgen05 f8f6f4),
+    # and the SM10x kernels compute exactly those bits; a tuned file may pick another instruction.
+    sm100_kernel = (
+        None
+        if configs
+        else _sm100_block_gemm_kernel(
+            A=A, B=B, As=As, Bs=Bs, C=C, M=M, N=N, K=K, block_size=block_size
+        )
+    )
+    if sm100_kernel is not None:
+        sm100_kernel(A.view(M, K), As.view(M, -1), B, Bs, C.view(M, N))
+        return C
     if configs:
         # If an optimal configuration map has been found, look up the
         # optimal config

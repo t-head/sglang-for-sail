@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.ops.memory.adler32 import adler32_strided_checksum
 from sglang.srt.constants import is_health_check_request
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPool
@@ -104,10 +105,11 @@ def _state_indices(
     if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
-        tails = kv_storage_of(
+        storage = kv_storage_of(
             scheduler.req_to_token_pool, scheduler.token_to_kv_pool_allocator
-        ).retained_window_lengths()
-        return _window_rows(
+        )
+        tails = storage.retained_window_lengths()
+        window_rows = _window_rows(
             scheduler,
             req,
             scheduler.token_to_kv_pool_allocator.id_spaces()[
@@ -117,13 +119,28 @@ def _state_indices(
             seq_len,
             start_idx,
         )
-    if isinstance(pool, (DSATokenToKVPool, MiniMaxSparseKVPool)):
-        device_page_size = pool.page_size
-        kv_full = scheduler.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, start_idx:seq_len
+        state_types = [entry.state_type for entry in storage.wire_entries()]
+        index_types = (StateType.DSA, StateType.DSA_TAIL)
+        if not any(state_type in index_types for state_type in state_types):
+            return window_rows
+        # The index cache rides beside the window state, on the full ids.
+        index_pages = _full_page_indices(scheduler, req, seq_len, start_idx)
+        return [
+            index_pages if state_type in index_types else window_rows
+            for state_type in state_types
         ]
-        return _to_page_indices_gpu(kv_full, device_page_size)
+    if isinstance(pool, (DSATokenToKVPool, MiniMaxSparseKVPool)):
+        return _full_page_indices(scheduler, req, seq_len, start_idx)
     return None
+
+
+def _full_page_indices(scheduler, req: Req, seq_len: int, start_idx: int):
+    kv_full = scheduler.req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, start_idx:seq_len
+    ]
+    return _to_page_indices_gpu(
+        kv_full, scheduler.token_to_kv_pool_allocator.get_kvcache().page_size
+    )
 
 
 class KvChecksumComputer:

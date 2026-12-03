@@ -2,6 +2,7 @@ import logging
 import math
 from array import array
 from contextlib import nullcontext
+from functools import partial
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -13,6 +14,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.kernels.ops.layernorm.norm import RMSNormMode, precompile_rmsnorm
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -39,6 +41,14 @@ from sglang.srt.layers.layer_boundary import (
     get_attn_tp_context,
     is_dense_ffn_fully_dp,
 )
+from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+    CustomAllReduceFusion,
+    oproj_push,
+    oproj_push_scope,
+    push_plane_fusion_supported,
+    take_attn_input_fp8,
+)
+from sglang.srt.layers.layer_boundary.fusions.dp_add_norm import DpAddNormFusion
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -59,6 +69,9 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+    register_fused_all_reduce_comm,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -94,6 +107,7 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
+    _load_fused_indexer_wk,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _device_sm,
@@ -113,11 +127,13 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchMerger,
 )
 from sglang.srt.models.utils import WeightsMapper, bind_or_assign
+from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.runtime_context import (
+    get_forward,
     get_lora,
     get_mm,
     get_parallel,
@@ -152,11 +168,37 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
 
 
+# Push-plane boundary caps on VR TP8 over 2 nodes, past which FlashInfer's
+# fusion is faster, and the row count above which qkv_a / q_b leave the bf16 GEMV.
+_PUSH_AR_MAX_ROWS = 28
+_PUSH_AR_MAX_FINALIZE_ROWS = 64
+_FP8_INPUT_MIN_ROWS = 8
+# SMs the decode shared expert runs on beside MegaMoE (VR DEP8).
+_MEGA_MOE_SHARED_EXPERT_SMS = 16
+_PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS = 32
+
+
+def _uses_push_ar_fusion() -> bool:
+    """Fuse the decode TP boundaries into one push-plane kernel each."""
+    return (
+        envs.SGLANG_GLM5_PUSH_AR_FUSION.get()
+        and get_parallel().tp_size > 1
+        and push_plane_fusion_supported()
+    )
+
+
+def _uses_dp_add_norm_fusion() -> bool:
+    """Fuse the MoE shared-expert add, the residual add, the input norm and the qkv_a
+    FP8 quant at each attention-DP decode input (no collective there)."""
+    return _is_cuda and is_dp_attention_enabled()
+
+
 @torch.compile
-def swiglu_clamped(y: torch.Tensor, limit: float):
+def swiglu_clamped(y: torch.Tensor, limit: Optional[float]):
     gate, up = torch.chunk(y, 2, dim=-1)
-    gate = torch.clamp(gate, max=limit)
-    up = torch.clamp(up, min=-limit, max=limit)
+    if limit is not None:
+        gate = torch.clamp(gate, max=limit)
+        up = torch.clamp(up, min=-limit, max=limit)
     return F.silu(gate) * up
 
 
@@ -165,7 +207,7 @@ class Glm5NextVisionMLP(GlmOcrVisionMLP):
         self,
         in_features: int,
         hidden_features: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         bias: bool = False,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
@@ -193,7 +235,8 @@ class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
         self,
         d_model: int,
         context_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
+        layer_norm_eps: float,
         quant_config: Optional[QuantizationConfig] = None,
         bias: bool = False,
         prefix: str = "",
@@ -206,6 +249,7 @@ class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
             bias=bias,
             prefix=prefix,
             use_data_parallel=use_data_parallel,
+            layer_norm_eps=layer_norm_eps,
         )
         self.swiglu_limit = swiglu_limit
 
@@ -224,7 +268,7 @@ class Glm5NextVisionBlock(GlmOcrVisionBlock):
         dim: int,
         intermediate_dim: int,
         num_heads: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         attn_qkv_bias: bool = True,
@@ -328,6 +372,7 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
             prefix=add_prefix("merger", prefix),
             use_data_parallel=use_data_parallel,
             swiglu_limit=vision_config.swiglu_limit,
+            layer_norm_eps=vision_config.rms_norm_eps,
         )
 
         # These non-overlapping patches are equivalent to unfold + linear and
@@ -754,6 +799,13 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
 
+def _shares_storage(*, a: torch.Tensor, b: Optional[torch.Tensor]) -> bool:
+    return (
+        isinstance(b, torch.Tensor)
+        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+    )
+
+
 class Glm5NextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -807,7 +859,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=add_prefix("self_attn", prefix),
                 alt_stream=alt_stream,
                 is_nextn=is_nextn,
-                skip_rope=True,
+                # A NoPE checkpoint rotates nothing in MLA; one that carries a
+                # rope split applies it here.
+                skip_rope=config.qk_rope_head_dim == 0,
             )
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
@@ -829,6 +883,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 reduce_results=False,
             )
+            self.mlp.mega_moe_decode_reserved_sms = _MEGA_MOE_SHARED_EXPERT_SMS
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
             self.mlp = Glm5NextMLP(
@@ -883,18 +938,64 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_last_layer=terminal,
             ).residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
+        fusion_options = {}
+        if _uses_push_ar_fusion() and not is_nextn and not config.mhc:
+            fusion_options["fusions"] = CustomAllReduceFusion(
+                hidden_size=config.hidden_size,
+                max_rows=_PUSH_AR_MAX_ROWS,
+                max_finalize_rows=_PUSH_AR_MAX_FINALIZE_ROWS,
+                defers_finalize=self.is_layer_sparse
+                and (
+                    self.mlp.experts.supports_deferred_finalize
+                    or self.mlp.experts.supports_routed_deferred_finalize
+                )
+                and self.mlp.num_fused_shared_experts == 0
+                and not self.mlp._shared_expert_tp1,
+            )
+        elif _uses_dp_add_norm_fusion() and not is_nextn and not config.mhc:
+            fusion_options["fusions"] = DpAddNormFusion(hidden_size=config.hidden_size)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
                 attn,
                 self.input_layernorm,
                 {
-                    "qkv_latent_func": self.self_attn.prepare_qkv_latent
-                    if not self.is_linear_attn
-                    else None,
+                    "qkv_latent_func": (
+                        None
+                        if self.is_linear_attn
+                        else self._qkv_latent_from_fused_fp8
+                        if fusion_options
+                        else self.self_attn.prepare_qkv_latent
+                    ),
+                    **fusion_options,
                 },
             ),
-            (ffn, self.post_attention_layernorm),
+            (ffn, self.post_attention_layernorm, fusion_options),
         )
+
+    def _oproj_push_scope(self, forward_batch, *, sp_active: bool):
+        """The attention -> FFN-input span over which this forward's MLA o_proj pushes
+        its output into the plane, when the FFN-input boundary will take it pre-pushed;
+        a no-op scope otherwise."""
+        if sp_active or self.is_linear_attn:
+            return nullcontext()
+        fusion = self.ffn_boundary.fusions
+        o_proj = self.self_attn.o_proj
+        if not isinstance(fusion, CustomAllReduceFusion) or not (
+            fusion.ffn_input_takes_push(self.ffn_boundary.plan, forward_batch, o_proj)
+        ):
+            return nullcontext()
+        return oproj_push_scope(self.self_attn, partial(oproj_push, o_proj))
+
+    def _qkv_latent_from_fused_fp8(self, hidden_states, forward_batch):
+        quant = take_attn_input_fp8(hidden_states)
+        if quant is not None:
+            return self.self_attn.fused_qkv_a_proj_with_mqa(quant)[0]
+        return self.self_attn.prepare_qkv_latent(hidden_states, forward_batch)
+
+    def _qkv_a_takes_fp8(self) -> bool:
+        proj = getattr(self.self_attn, "fused_qkv_a_proj_with_mqa", None)
+        scale = getattr(proj, "weight_scale_inv", None)
+        return scale is not None and scale.dtype == torch.int32
 
     @classmethod
     def stage_facts(cls, config, layer_id, *, is_nextn=False, mhc=None):
@@ -1039,22 +1140,23 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states, forward_batch, capture=capture_output
         )
 
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-            input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
-            prev_topk_indices=prev_topk_indices,
-        )
-        if isinstance(hidden_states, tuple):
-            hidden_states, topk_indices = hidden_states
-        else:
-            topk_indices = None
-        get_attn_tp_context().clear_attn_inputs()
+        with self._oproj_push_scope(forward_batch, sp_active=get_forward().sp_active):
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
+                prev_topk_indices=prev_topk_indices,
+            )
+            if isinstance(hidden_states, tuple):
+                hidden_states, topk_indices = hidden_states
+            else:
+                topk_indices = None
+            get_attn_tp_context().clear_attn_inputs()
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1063,7 +1165,13 @@ class Glm5NextDecoderLayer(nn.Module):
             isinstance(self.mlp, Glm5NextMoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
+            and isinstance(hidden_states_orig, torch.Tensor)
             and hidden_states_orig.shape[0] == hidden_states.shape[0]
+            # GLM LoopLM's region entry writes its input as the residual; when the add+norm
+            # updated it in place, the MoE output must not reuse that storage.
+            and not _shares_storage(
+                a=hidden_states_orig, b=forward_batch.residual_stream.residual
+            )
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
@@ -1071,13 +1179,13 @@ class Glm5NextDecoderLayer(nn.Module):
         else:
             _mlp_ctx = nullcontext()
 
-        with _mlp_ctx:
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
             hidden_states = self.mlp(
                 hidden_states,
                 forward_batch,
                 gemm_output_zero_allocator,
             )
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = ffn_exit.finish(hidden_states)
 
         return (hidden_states, topk_indices)
 
@@ -1119,13 +1227,7 @@ class Glm5NextModel(nn.Module):
 
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: Glm5NextDecoderLayer(
-                config=config,
-                layer_id=idx,
-                quant_config=quant_config,
-                prefix=prefix,
-                alt_stream=self.alt_stream,
-            ),
+            lambda idx, prefix: self._build_layer(idx, prefix, quant_config),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
@@ -1189,6 +1291,16 @@ class Glm5NextModel(nn.Module):
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
+
+    def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
+        """One decoder layer; the extension point a repeated-layer model takes."""
+        return Glm5NextDecoderLayer(
+            config=self.config,
+            layer_id=idx,
+            quant_config=quant_config,
+            prefix=prefix,
+            alt_stream=self.alt_stream,
+        )
 
     def _prepare_aux_hidden_state(self, aux_hidden_state: torch.Tensor) -> torch.Tensor:
         if self.dflash_capture and self.config.mhc:
@@ -1335,6 +1447,52 @@ class Glm5NextForConditionalGeneration(nn.Module):
     }
     fall_back_to_pt_during_load = False
 
+    def precompile_kernels_after_loading(self) -> None:
+        if _uses_push_ar_fusion():
+            register_fused_all_reduce_comm(
+                max_push_size=4 * 1024 * 1024,
+                max_push_blocks=512,
+                multinode_two_shot_min_tokens=_PUSH_AR_MULTINODE_TWO_SHOT_MIN_ROWS,
+            )
+        fp8_layers = q_a_layers = 0
+        fusion = None
+        for layer in self.model.layers:
+            enable = getattr(layer.self_attn, "enable_q_a_norm_fp8", None)
+            if enable is not None and enable(_FP8_INPUT_MIN_ROWS):
+                q_a_layers += 1
+            fusion = getattr(layer.__dict__.get("attn_boundary"), "fusions", None)
+            if fusion is not None and layer._qkv_a_takes_fp8():
+                fusion.attn_input_fp8_min_rows = _FP8_INPUT_MIN_ROWS
+                fp8_layers += 1
+        if fp8_layers or q_a_layers:
+            log_info_on_rank0(
+                logger,
+                f"FP8 inputs: qkv_a from the {type(fusion).__name__} boundary on "
+                f"{fp8_layers} layers, q-LoRA norm on {q_a_layers} layers",
+            )
+        if q_a_layers:
+            precompile_rmsnorm(
+                self.config.q_lora_rank,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                g128=True,
+            )
+        if isinstance(fusion, DpAddNormFusion):
+            for g128 in (False, True):
+                precompile_rmsnorm(
+                    self.config.hidden_size,
+                    torch.bfloat16,
+                    RMSNormMode.FUSED_ADD,
+                    False,
+                    addend=True,
+                    g128=g128,
+                )
+
+    encoder_media_processor_config = EncoderMediaProcessorConfig(
+        image_decode_mode=True, smart_rgb_conversion=True
+    )
+
     @classmethod
     def register_modelslim_projection_aliases(
         cls, quant_config: Optional[QuantizationConfig]
@@ -1380,8 +1538,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.num_fused_shared_experts = get_num_fused_shared_experts()
             if self.num_fused_shared_experts:
                 log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
-            self.model = Glm5NextModel(
-                text_config, quant_config, prefix=add_prefix("model", prefix)
+            self.model = self._build_model(
+                text_config, quant_config, add_prefix("model", prefix)
             )
             if self.pp_group.is_last_rank:
                 if self.pp_group.world_size == 1 and text_config.tie_word_embeddings:
@@ -1437,6 +1595,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 "get_input_embeddings() is not available in encoder-only mode"
             )
         return self.model.embed_tokens
+
+    def _build_model(self, text_config, quant_config, prefix: str) -> nn.Module:
+        """The backbone; the extension point a repeated-layer model takes."""
+        return Glm5NextModel(text_config, quant_config, prefix=prefix)
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -1851,6 +2013,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             return name
 
         weight_names = []
+        pending_indexer_wk = {}
         for name, loaded_weight in weights:
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
@@ -1906,6 +2069,16 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
             if "hc_head" in name:
+                continue
+            if (
+                ".indexer.wk." in name or ".indexer.weights_proj." in name
+            ) and _load_fused_indexer_wk(
+                name,
+                loaded_weight,
+                params_dict,
+                pending_indexer_wk,
+                self.quant_config,
+            ):
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
@@ -2018,6 +2191,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+
+        if pending_indexer_wk:
+            raise ValueError(
+                "Incomplete DSA indexer wk weights: "
+                + ", ".join(sorted(pending_indexer_wk)[:6])
+            )
 
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):

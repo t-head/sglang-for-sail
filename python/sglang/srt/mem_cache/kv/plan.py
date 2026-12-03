@@ -412,6 +412,15 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
             )
         )
 
+    def page_part_entries(self) -> frozenset:
+        """``(sub_pool, part)`` of the wire entries that carry page parts: their
+        ids name the sub-pool's physical pages, as its own token KV's do."""
+        return frozenset(
+            (declared.sub_pool, declared.wire)
+            for declared in self.derived_parts
+            if declared.wire is not None
+        )
+
 
 def _unit(lifetime: KVLifetime, page_size: int) -> int:
     return 1 if isinstance(lifetime, (StateLifetime, RequestLifetime)) else page_size

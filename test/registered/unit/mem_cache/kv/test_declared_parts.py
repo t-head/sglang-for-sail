@@ -623,6 +623,7 @@ class TestDeclaredParts(CustomTestCase):
         cfg.spec_algorithm = SpeculativeAlgorithm.DSPARK
         cfg.page_size = 4
         cfg.attn_dp_size = 1
+        cfg.use_mla_backend = False
         cfg.model_config = SimpleNamespace(context_len=2048, sliding_window_size=16)
         dense = MHAGeometry(
             head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import List, NamedTuple, Optional
 
 import torch
 import triton
@@ -186,6 +188,43 @@ def set_mla_kv_buffer_naive(
             rows[at[0], at[1], span] = rope
 
 
+class MLARowWrite(NamedTuple):
+    kv_buffer: torch.Tensor
+    loc: torch.Tensor
+    cache_k_nope: torch.Tensor
+    cache_k_rope: Optional[torch.Tensor]
+    reserved_skip_index: int
+
+
+_captured_writes: ContextVar[Optional[List[MLARowWrite]]] = ContextVar(
+    "_captured_mla_row_writes", default=None
+)
+
+
+@contextmanager
+def capture_mla_row_writes():
+    """Within the block, each MLA row scatter is recorded in the yielded list
+    instead of launched, with the buffer and ids its pool routing resolved; a
+    kernel that computes the rows writes them itself. DCP-sharded writes raise."""
+    writes: List[MLARowWrite] = []
+    token = _captured_writes.set(writes)
+    try:
+        yield writes
+    finally:
+        _captured_writes.reset(token)
+
+
+def _row_addressing(kv_buffer: torch.Tensor, dcp_world_size: int):
+    """``(row_stride, {PAGE_SIZE, PAGE_STRIDE})`` for set_mla_kv_buffer_kernel to
+    address token rows in ``kv_buffer``, flat or paged (``paged_layout``)."""
+    paged = paged_layout(kv_buffer)
+    if paged is None:
+        return kv_buffer.stride(0), {"PAGE_SIZE": 1, "PAGE_STRIDE": 0}
+    assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+    page_size, page_stride, row_stride = paged
+    return row_stride, {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
+
+
 def _set_mla_kv_buffer_impl(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -224,6 +263,15 @@ def _set_mla_kv_buffer_impl(
     Shared body of the two entry points below; the owner rule reaches it as
     ``1, 0`` (nothing to select) or as the live topology.
     """
+    captured = _captured_writes.get()
+    if captured is not None:
+        if dcp_world_size != 1:
+            raise RuntimeError("a captured MLA row write cannot select DCP owners")
+        captured.append(
+            MLARowWrite(kv_buffer, loc, cache_k_nope, cache_k_rope, reserved_skip_index)
+        )
+        return
+
     # Imported here, not at module scope: `current_platform` is a lazy module
     # attribute, so a top-level `from ... import` resolves the platform during
     # this module's import.
@@ -244,13 +292,7 @@ def _set_mla_kv_buffer_impl(
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     n_loc = loc.numel()
     nope_dim = cache_k_nope.shape[-1]
-    paged = paged_layout(kv_buffer)
-    if paged is None:
-        page_size, page_stride, row_stride = 1, 0, kv_buffer.stride(0)
-    else:
-        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
-        page_size, page_stride, row_stride = paged
-    page_kwargs = {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
+    row_stride, page_kwargs = _row_addressing(kv_buffer, dcp_world_size)
 
     if not has_rope:
         BLOCK = triton.next_power_of_2(nope_dim)
@@ -379,6 +421,7 @@ def set_mla_kv_buffer_cast_triton(
     """Scatter bf16 rows into a lower-precision buffer (raw fp8), casting on
     store: one kernel instead of a cast per input plus the copy."""
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
+    row_stride, page_kwargs = _row_addressing(kv_buffer, dcp_world_size)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     set_mla_kv_buffer_kernel[(loc.numel(), 1)](
         kv_buffer,
@@ -386,7 +429,7 @@ def set_mla_kv_buffer_cast_triton(
         cache_k_rope,
         loc,
         reserved_skip_index,
-        kv_buffer.stride(0),
+        row_stride,
         cache_k_nope.stride(0),
         cache_k_rope.stride(0),
         nope_dim,
@@ -394,6 +437,7 @@ def set_mla_kv_buffer_cast_triton(
         BLOCK=triton.next_power_of_2(nope_dim + rope_dim),
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
+        **page_kwargs,
         **pdl_kwargs,
     )
 

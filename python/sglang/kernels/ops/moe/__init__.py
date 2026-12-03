@@ -22,6 +22,26 @@ _HIP = frozenset({CapabilityRequirement.HIP})
 
 register_kernel(
     KernelSpec(
+        op="moe.trtllm_fp8_block_scale_local_rows",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.trtllm_local_rows:trtllm_fp8_block_scale_local_rows",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.zero_moe_padding_rows",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.dp_padding:zero_moe_padding_rows",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.sigmoid_gate_mul_add_bf16",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_gate_finalize:sigmoid_gate_mul_add_bf16",
@@ -264,6 +284,24 @@ register_kernel(
         op="moe.record_physical_counts",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.eplb_map_record:record_physical_counts",
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.sigmoid_topk_fp8_quant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.sigmoid_topk_fp8_quant:sigmoid_topk_fp8_quant",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.sigmoid_topk_mega_pre_dispatch",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.sigmoid_topk_mega_pre_dispatch:sigmoid_topk_mega_pre_dispatch",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
     )
 )
 

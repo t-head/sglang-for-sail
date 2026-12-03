@@ -43,7 +43,7 @@ _SAIL_GPU_ARCHS = (
 def cuda_home() -> str:
     """CUDA install root, resolved the way tvm-ffi resolves it.
 
-    `arch._jit_cuda_version` probes this nvcc to pick the compile target.
+    `arch.jit_cuda_version` probes this nvcc to pick the compile target.
     """
     configured = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     if configured is not None:

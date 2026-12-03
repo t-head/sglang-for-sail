@@ -586,6 +586,49 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
 
+    @patch(
+        "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+        return_value=576,
+    )
+    def test_dsa_index_keys_priced_on_producer_full_layers_only(
+        self, _mock_calculate_mla_kv_cache_dim
+    ):
+        """A full layer that reuses another's Top-K allocates no index keys, so
+        pricing them on every full layer leaves part of the KV budget unused."""
+        full_layers, swa_layers, ratio = 4, 2, 0.1
+        mr = _make_model_runner(
+            self,
+            use_mla_backend=True,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(full_layers)),
+            swa_attention_layer_ids=list(range(full_layers, full_layers + swa_layers)),
+            swa_kv_lora_rank=512,
+            swa_qk_rope_head_dim=64,
+            swa_full_tokens_ratio=ratio,
+        )
+        _configure_dsa_model(mr)
+        # Full layers 0 and 2 run the indexer; 1 and 3 reuse their Top-K.
+        mr.model_config.hf_config.indexer_types = [
+            "full",
+            "shared",
+            "full",
+            "shared",
+            "shared",
+            "shared",
+        ]
+        with mock_cpu_env(kv_size=1):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+
+        producer_layers = 2
+        self.assertEqual(
+            cfg._cell_size,
+            576 * full_layers + 132 * producer_layers + ratio * 576 * swa_layers,
+        )
+
     def test_ratio_respected(self):
         """swa_tokens ~= full_tokens * ratio (within page alignment)"""
         available = 10_000_000

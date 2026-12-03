@@ -725,6 +725,23 @@ class Envs:
     SGLANG_AITER_DECODE_PARTITION_BUCKETS = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    # GLM LoopLM: run the few-row sparse decode of an fp8 KV cache on the fused CUDA
+    # kernels (glm_loop_fp8_sparse_decode, SM100 / SM103 / SM107) instead of the Triton
+    # split-K; a JIT toolchain older than CUDA 13.0 keeps the split-K.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE = EnvBool(True)
+    # Auto-enable compact KV staging addresses on SM100 at 64 heads per rank.
+    # Set 0 to use remapped indices, or 1 to opt in on other SM10x configurations.
+    SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE = EnvBool(None)
+    # GLM LoopLM at 64 query heads per rank (DP attention) on an fp8 KV cache: run the
+    # decode-phase sparse MLA of up to 32 rows, both banks of a later cycle in one
+    # launch and one softmax, on the tcgen05 kernel glm_loop_fp8_dual_bank_decode_h64
+    # (SM100 / SM103) instead of the Triton split-K or trtllm-gen.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE = EnvBool(True)
+    # GLM LoopLM decode at 16 / 8 heads per rank on the split-K sparse decode: one kernel
+    # rotates the query's and the key's RoPE parts (MRoPE), writes the query's in bf16
+    # and stores the KV row as e4m3 (glm_loop_decode_prep), instead of the Triton MRoPE
+    # and the pool's cast + scatter.
+    SGLANG_ENABLE_GLM_LOOP_DECODE_PREP = EnvBool(True)
     # Index a compact-window DFLASH draft KV pool by the hybrid-SWA target's
     # sliding-window slots (pool and HiCache host pool sized like the target's
     # SWA pool) instead of its full-attention slots. Needs draft window <= the
@@ -1121,6 +1138,14 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN = EnvInt(0)
+    # Under --moe-a2a-backend megamoe, run the CUDA-graph forwards of block-FP8 (fp8xfp8) experts with at most 32
+    # tokens per rank on the expert-parallel block-FP8 decode MoE (kernels/ops/moe/ep_fp8_block_decode_moe.py) instead
+    # of DeepGEMM MegaMoE; eager forwards (prefill) keep MegaMoE.
+    # Its core is block-scaled (MXFP8 tokens and intermediate), so the experts need power-of-two block scales, as
+    # MegaMoE's loader leaves them; every captured graph must hold at most 32 tokens per rank. It reads MegaMoE's copy
+    # of the experts: SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT's, or the checkpoint layout under _BLOCKWISE_128.
+    SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
@@ -1174,6 +1199,8 @@ class Envs:
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
     # explicitly to force on/off on any platform.
     SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(_default_hip)
+    SGLANG_OPT_DP_COLLECTIVES = EnvBool(True)
+    SGLANG_OPT_ZERO_DP_PAD_MOE = EnvBool(True)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
@@ -1409,6 +1436,9 @@ class Envs:
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
+    # SM100 / SM103: block-FP8 linears that Triton would run under its default tiles go to the
+    # TMA + tcgen05 kernels that compute the same bits (ops/gemm/fp8_block_gemm_sm100).
+    SGLANG_OPT_SM100_BLOCK_FP8_GEMM = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
@@ -1475,6 +1505,11 @@ class Envs:
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
+    SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS = EnvBool(True)
+    # Requantize 128x128 block-FP8 MoE experts to MXFP8 at load on SM100, so the
+    # TRT-LLM MoE runs native block-scaled GEMMs. Unset: the quantization config
+    # decides (GLM LoopLM takes it for expert-parallel experts).
+    SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8 = EnvBool(None)
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
@@ -1756,6 +1791,16 @@ class Envs:
     )
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Block-FP8 or MXFP8 experts: rewrite them at load into the FlashInfer trtllm-gen MXFP8
+    # layout and read that copy in place (DeepGEMM `row_shuffled`).
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT = EnvBool(False)
+    # Block-FP8 experts: run MegaMoE's blockwise-128 FP8 recipe on the checkpoint's 128x128 block scales
+    # (1x128 activation scales) instead of expanding them to per-32 MX scales; needs DeepGEMM with blockwise-128.
+    # Exclusive with _MXFP8_LAYOUT.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 = EnvBool(False)
+    # Block-FP8 shared expert: MegaMoE runs it in-kernel from its block-FP8 weights (needs _BLOCKWISE_128 and a
+    # DeepGEMM whose `gate_up_concat` takes a shared expert); the EP decode MoE still runs it beside.
+    SGLANG_OPT_MEGA_MOE_FUSED_SHARED_EXPERT = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -2655,6 +2700,17 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+
+    # ===================================================================
+    # GLM-5
+    # ===================================================================
+    # Decode/verify TP boundaries on the CustomAllReduceV2 push plane: the MoE
+    # finalize + shared add + all-reduce + residual + RMSNorm, and the attention
+    # all-reduce + residual + RMSNorm, one kernel each, instead of FlashInfer's
+    # all-reduce fusion. Needs the flashinfer_trtllm block-FP8 MoE runner. On rows the
+    # small-M block-FP8 GEMV serves, the attention o_proj also pushes its output tile by
+    # tile into the plane (fp8_block_gemv_push + all_reduce_residual_norm_prepushed).
+    SGLANG_GLM5_PUSH_AR_FUSION = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

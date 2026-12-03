@@ -4457,6 +4457,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "tail_extra_slots", 0)
 
     @property
+    def fp8_cast_on_write(self) -> bool:
+        return getattr(self.full_kv_pool, "fp8_cast_on_write", False)
+
+    @property
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
 

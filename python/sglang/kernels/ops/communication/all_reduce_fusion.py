@@ -58,9 +58,17 @@ _TWO_SHOT_GEOMETRY = {
 _COMMS = CommRegistry("all_reduce_fusion")
 
 
-def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
+def register_comm(
+    provider: Callable[[], Communicator],
+    *,
+    world_size: int,
+    two_shot_min_tokens: Optional[int] = None,
+) -> None:
     """Register the provider of the communicator these ops launch over; it runs on
     first launch (see ``CommRegistry``). The fused kernels stage through its push plane.
+
+    ``two_shot_min_tokens`` is a multinode two-shot hint accepted for API parity;
+    this platform's push-plane fusion is CUDA SM90+ only and does not consume it.
     """
     _COMMS.register(provider, world_size=world_size)
 

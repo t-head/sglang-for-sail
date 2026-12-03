@@ -58,6 +58,7 @@ from sglang.srt.mem_cache.allocator import (
 )
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
+    HiSparseSWATokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
@@ -138,6 +139,15 @@ from sglang.srt.utils.device import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def kv_fp8_cast_on_write(hf_config) -> bool:
+    """Whether an fp8 MLA pool takes bf16 rows and casts them as it writes them (one
+    cast + scatter kernel), so the attention backend need not cast K first. Kimi-K3.1;
+    GLM LoopLM, whose split-K decode reads the bf16 query and needs no fp8 copy of it."""
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    return is_kimi_k31(hf_config) or is_glm_loop_config(hf_config)
 
 
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
@@ -344,6 +354,22 @@ class _UnifiedSWAHeadGeometry(msgspec.Struct, frozen=True, kw_only=True):
     swa_v_head_dim: int
 
 
+class _UnifiedSparseRows(msgspec.Struct, frozen=True, kw_only=True):
+    """How a sparse-attention model's full layers store their latent rows and
+    the indexer keys on the unified pool.
+
+    ``row_format`` None keeps raw latent rows token-major, read by trtllm-gen by
+    row id; the index keys are then a page part of the sub-pool
+    (`index_key_page_part`). Otherwise the rows are block-scaled and laid out
+    layer-major beside their index keys in one unit, for the flashmla_kv
+    kernels.
+    """
+
+    row_format: Optional[Any]  # MLARowFormat
+    index_layer_ids: Tuple[int, ...]
+    index_geometry: Any  # IndexKeyGeometry
+
+
 class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     max_total_num_tokens: int
     max_running_requests: int
@@ -523,18 +549,29 @@ class KVCacheConfigurator:
                 if max_total_tokens is not None
                 else capacity
             )
-        return full_capacity or swa_capacity
+        if full_capacity:
+            return full_capacity * self.logical_ids_per_full_row()
+        return swa_capacity
 
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
         """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
         # SWA allocators never widen under DCP.
         if self.is_hybrid_swa:
-            return max_total_num_tokens
+            return max_total_num_tokens * self.logical_ids_per_full_row()
         # Target rows widen into attn_dcp_size ids; a draft that spans the
         # widened space carries that widening in its own size (loc_space_scale).
         return (
             max_total_num_tokens * get_parallel().attn_dcp_size // self.loc_space_scale
         )
+
+    def logical_ids_per_full_row(self) -> int:
+        """Request ids each full-attention device row backs: HiSparse puts
+        `host_to_device_ratio` host-backed ids behind every device-buffer row."""
+        if get_memory().enable_hisparse and not self.is_draft_worker:
+            from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+            return parse_hisparse_config().host_to_device_ratio
+        return 1
 
     def _resolve_kv_shard(self) -> None:
         """Resolve the logical-page KV sharding identity: ``(rank, size)`` of
@@ -1068,17 +1105,14 @@ class KVCacheConfigurator:
         )
         return has_window, has_state
 
-    def _unified_sparse_attention(self, full_layer_ids):
+    def _unified_sparse_attention(self, full_layer_ids) -> Optional[_UnifiedSparseRows]:
         """How an MLA model's full layers store sparse attention on the unified
-        pool: their latent rows' format (layer-major FP8 rows with block scales)
-        and the indexer keys the layers that select top-k keep beside them; None
-        when its layers attend densely."""
+        pool; None when its layers attend densely."""
         hf_config = self.model_config.hf_config
         if not is_deepseek_dsa(hf_config):
             return None
         from sglang.srt.mem_cache.kv.decl import (
             FP8_DS_MLA,
-            FullLayerParts,
             IndexKeyGeometry,
             MLARowFormat,
         )
@@ -1094,39 +1128,111 @@ class KVCacheConfigurator:
                 "decode context parallelism yet; drop --dcp-size or "
                 "--enable-unified-memory."
             )
+        index_geometry = IndexKeyGeometry(
+            index_head_dim=get_dsa_index_head_dim(hf_config),
+            use_fp4=DSATokenToKVPool.use_fp4_indexer_for_current_platform(),
+        )
+        index_layer_ids = tuple(
+            layer_id
+            for layer_id in full_layer_ids
+            if not dsa_layer_skips_topk(hf_config, layer_id)
+        )
         row_bytes = calculate_mla_kv_cache_dim(
             model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
         )
         if (
-            self.kv_cache_dtype != torch.float8_e4m3fn
-            or row_bytes
+            row_bytes
             == self.model_config.kv_lora_rank + self.model_config.qk_rope_head_dim
         ):
+            if index_geometry.use_fp4:
+                raise ValueError(
+                    "--enable-unified-memory keeps FP8 index keys beside raw "
+                    "latent rows; drop --enable-fp4-indexer."
+                )
+            return _UnifiedSparseRows(
+                row_format=None,
+                index_layer_ids=index_layer_ids,
+                index_geometry=index_geometry,
+            )
+        if self.kv_cache_dtype != torch.float8_e4m3fn:
             raise ValueError(
-                "--enable-unified-memory serves sparse attention from FP8 latent "
-                "rows with block scales, which the flashmla_kv DSA backends read; "
-                f"this configuration stores {row_bytes}-byte "
+                "--enable-unified-memory serves sparse attention from raw latent "
+                "rows (the trtllm DSA backends) or from FP8 latent rows with block "
+                f"scales (flashmla_kv); this configuration stores {row_bytes}-byte "
                 f"{self.kv_cache_dtype} rows."
             )
-        row_format = MLARowFormat(
-            name=FP8_DS_MLA, row_bytes=row_bytes, scale_ue8m0=is_kimi_k31(hf_config)
-        )
-        index_keys = FullLayerParts(
-            layer_ids=tuple(
-                layer_id
-                for layer_id in full_layer_ids
-                if not dsa_layer_skips_topk(hf_config, layer_id)
+        return _UnifiedSparseRows(
+            row_format=MLARowFormat(
+                name=FP8_DS_MLA, row_bytes=row_bytes, scale_ue8m0=is_kimi_k31(hf_config)
             ),
-            geometry=IndexKeyGeometry(
-                index_head_dim=get_dsa_index_head_dim(hf_config),
-                use_fp4=DSATokenToKVPool.use_fp4_indexer_for_current_platform(),
-            ),
+            index_layer_ids=index_layer_ids,
+            index_geometry=index_geometry,
         )
-        return row_format, index_keys
+
+    def _kv_derived_parts(self, placement) -> tuple:
+        """The page parts the unified plan keeps beside the owner's token
+        entries: a sparse model's index keys when its latent rows stay raw, for
+        the target's indexer layers and a fused sparse draft's lanes."""
+        if not self.use_mla_backend:
+            return ()
+        from sglang.srt.mem_cache.kv.decl import INDEX_K_PART, IndexKeyGeometry
+        from sglang.srt.mem_cache.kv.layout.index_key import (
+            DRAFT_INDEX_K_PART,
+            index_key_page_part,
+        )
+
+        sparse = self._unified_sparse_attention(self._unified_full_layer_ids())
+        if sparse is None or sparse.row_format is not None:
+            return ()
+        owner = self._unified_host_names()[0]
+        parts = []
+        if sparse.index_layer_ids:
+            parts.append(
+                index_key_page_part(
+                    sub_pool=owner,
+                    name=INDEX_K_PART,
+                    layer_ids=sparse.index_layer_ids,
+                    page_size=self.page_size,
+                    geometry=sparse.index_geometry,
+                )
+            )
+        region = None if placement is None else placement.region(owner)
+        draft = self.spec_aux_config.draft_model_config
+        if (
+            region is not None
+            and draft is not None
+            and is_deepseek_dsa(draft.hf_config)
+        ):
+            parts.append(
+                index_key_page_part(
+                    sub_pool=owner,
+                    name=DRAFT_INDEX_K_PART,
+                    layer_ids=range(region.lane_num),
+                    page_size=self.page_size,
+                    geometry=IndexKeyGeometry(
+                        index_head_dim=get_dsa_index_head_dim(draft.hf_config)
+                    ),
+                )
+            )
+        return tuple(parts)
+
+    def _unified_full_layer_ids(self) -> list:
+        """This stage's full-attention layer ids, as the unified plan declares
+        them."""
+        has_window, _ = self._unified_window_and_state()
+        if has_window:
+            # Not the HF config's full_attention_layer_ids: a hybrid-SWA model with
+            # state lists ALL its layers there.
+            return list(self.layer_info.full_attention_layer_ids)
+        start, end = self.layer_info.start_layer, self.layer_info.end_layer
+        return [
+            i for i in self.mambaish_config.full_attention_layer_ids if start <= i < end
+        ]
 
     def _kv_layer_decls(self) -> tuple:
         """This runner's per-layer KV and state declarations for the unified pool."""
         from sglang.srt.mem_cache.kv.decl import (
+            FullLayerParts,
             MHAGeometry,
             MLAGeometry,
             StateGeometry,
@@ -1145,21 +1251,9 @@ class KVCacheConfigurator:
                 "--enable-unified-memory for this model."
             )
         start, end = self.layer_info.start_layer, self.layer_info.end_layer
-        if has_window:
-            assert not self.use_mla_backend, (
-                "the unified memory pool does not support an MLA full side with "
-                "sliding-window layers yet"
-            )
-            # Not the HF config's full_attention_layer_ids: a hybrid-SWA model with
-            # state lists ALL its layers there.
-            full_layer_ids = self.layer_info.full_attention_layer_ids
-        else:
-            full_layer_ids = [
-                i
-                for i in self.mambaish_config.full_attention_layer_ids
-                if start <= i < end
-            ]
+        full_layer_ids = self._unified_full_layer_ids()
         full_layer_parts = ()
+        sparse = None
         if self.use_mla_backend:
             sparse = self._unified_sparse_attention(full_layer_ids)
             full_geometry = MLAGeometry(
@@ -1167,16 +1261,20 @@ class KVCacheConfigurator:
                 qk_rope_head_dim=self.model_config.qk_rope_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
             )
-            if sparse is not None:
-                row_format, index_keys = sparse
+            if sparse is not None and sparse.row_format is not None:
                 full_geometry = MLAGeometry(
                     kv_lora_rank=self.model_config.kv_lora_rank,
                     qk_rope_head_dim=self.model_config.qk_rope_head_dim,
                     kv_cache_dtype=self.kv_cache_dtype,
-                    row_format=row_format,
+                    row_format=sparse.row_format,
                     layer_major=True,
                 )
-                full_layer_parts = (index_keys,)
+                full_layer_parts = (
+                    FullLayerParts(
+                        layer_ids=sparse.index_layer_ids,
+                        geometry=sparse.index_geometry,
+                    ),
+                )
         elif has_window:
             geometry = self._unified_swa_head_geometry()
             full_geometry = MHAGeometry(
@@ -1196,15 +1294,29 @@ class KVCacheConfigurator:
             )
         window = {}
         if has_window:
-            geometry = self._unified_swa_head_geometry()
-            window = dict(
-                window_layer_ids=self.layer_info.swa_attention_layer_ids,
-                window_geometry=MHAGeometry(
+            if self.use_mla_backend:
+                if sparse is None or sparse.row_format is not None:
+                    raise ValueError(
+                        "the unified memory pool serves an MLA full side with "
+                        "sliding-window layers only for sparse attention on raw "
+                        "latent rows (the trtllm DSA backends)"
+                    )
+                window_geometry = MLAGeometry(
+                    kv_lora_rank=self.model_config.swa_kv_lora_rank,
+                    qk_rope_head_dim=self.model_config.swa_qk_rope_head_dim,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+            else:
+                geometry = self._unified_swa_head_geometry()
+                window_geometry = MHAGeometry(
                     head_num=geometry.swa_head_num,
                     head_dim=geometry.swa_head_dim,
                     v_head_dim=geometry.swa_v_head_dim,
                     kv_cache_dtype=self.kv_cache_dtype,
-                ),
+                )
+            window = dict(
+                window_layer_ids=self.layer_info.swa_attention_layer_ids,
+                window_geometry=window_geometry,
                 # The window the layers attend over, as the runner resolved it.
                 window=self.sliding_window_size,
             )
@@ -1548,7 +1660,10 @@ class KVCacheConfigurator:
         if region is None:
             return None
         plan = plan_kv_storage(
-            self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
+            self._kv_layer_decls(),
+            page_size=self.page_size,
+            fused_draft=placement,
+            derived_parts=self._kv_derived_parts(placement),
         )
         return plan.sub_pool(sub_pool_name).spec.entry_bytes()
 
@@ -1936,6 +2051,7 @@ class KVCacheConfigurator:
             token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                max_running_requests=req_to_token_pool.req_to_token.shape[0],
                 is_dsa_model=is_dsa_model,
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
@@ -2574,7 +2690,7 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+            fp8_cast_on_write=kv_fp8_cast_on_write(self.model_config.hf_config),
             use_fp4_indexer=DSATokenToKVPool.use_fp4_indexer_for_current_platform(
                 get_dsa_index_kpool(self.model_config.hf_config)
             ),
@@ -2587,6 +2703,7 @@ class KVCacheConfigurator:
         *,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
+        max_running_requests: int,
         is_dsa_model: bool,
         mla_pool_class: type,
         dsa_pool_class: type,
@@ -2609,16 +2726,55 @@ class KVCacheConfigurator:
             "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
         }
         if is_dsa_model:
+            hf_config = self.model_config.hf_config
             full_pool_kwargs.update(
-                index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
+                index_head_dim=get_dsa_index_head_dim(hf_config),
                 kv_cache_dim=calculate_mla_kv_cache_dim(
                     model_config=self.model_config,
                     kv_cache_dtype=self.kv_cache_dtype,
                 ),
                 use_fp4_indexer=DSATokenToKVPool.use_fp4_indexer_for_current_platform(
-                    get_dsa_index_kpool(self.model_config.hf_config)
+                    get_dsa_index_kpool(hf_config)
                 ),
+                index_kpool=get_dsa_index_kpool(hf_config),
+                index_kpool_compress=get_dsa_index_kpool_compress(hf_config),
+                tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
+                max_running_requests=max_running_requests,
+                kv_scale_ue8m0=is_kimi_k31(hf_config),
+                fp8_cast_on_write=kv_fp8_cast_on_write(hf_config),
             )
+            if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
+                # Indexed by the full sub-pool's own layer order.
+                full_pool_kwargs["skip_topk_layers"] = [
+                    dsa_layer_skips_topk(hf_config, layer_id)
+                    for layer_id in self.layer_info.full_attention_layer_ids
+                ]
+            if get_memory().enable_hisparse and not self.is_draft_worker:
+                reject_out_of_tree_path(
+                    current_platform, subsystem="the HiSparse DSA KV pool"
+                )
+                from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+                # The full sub-pool holds device-buffer rows; the window
+                # sub-pool stays device-resident.
+                full_pool_class = HiSparseDSATokenToKVPool
+                full_pool_kwargs["host_to_device_ratio"] = (
+                    parse_hisparse_config().host_to_device_ratio
+                )
+
+        swa_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+        }
+        swa_row_width = calculate_swa_mla_kv_cache_dim(
+            model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
+        )
+        if swa_row_width != (
+            self.model_config.swa_kv_lora_rank + self.model_config.swa_qk_rope_head_dim
+        ):
+            # The packed fp8 rows are the MLA pool's DSA layout.
+            swa_pool_kwargs.update(use_dsa=True, override_kv_cache_dim=swa_row_width)
 
         return SWAKVPool(
             size=full_max_total_num_tokens,
@@ -2633,11 +2789,7 @@ class KVCacheConfigurator:
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,
             full_kv_pool_kwargs=full_pool_kwargs,
-            swa_kv_pool_kwargs={
-                **common,
-                "kv_lora_rank": self.model_config.swa_kv_lora_rank,
-                "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
-            },
+            swa_kv_pool_kwargs=swa_pool_kwargs,
         )
 
     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
@@ -2878,7 +3030,7 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+                    fp8_cast_on_write=kv_fp8_cast_on_write(self.model_config.hf_config),
                     skip_topk_layers=(
                         None
                         if self.is_draft_worker
@@ -3110,6 +3262,35 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _build_hisparse_swa_allocator(
+        self,
+        *,
+        sizes: _PoolSizes,
+        token_to_kv_pool: KVCache,
+        need_sort: bool,
+        req_to_token_pool: ReqToTokenPool,
+    ) -> HiSparseSWATokenToKVPoolAllocator:
+        """The full side hands out ids over the host-backed logical space, each
+        request keeping a device buffer of them; the window side is unchanged."""
+        from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+        host_to_device_ratio = parse_hisparse_config().host_to_device_ratio
+        logical_attn_allocator = SWATokenToKVPoolAllocator(
+            sizes.full_max_total_num_tokens * host_to_device_ratio,
+            sizes.swa_max_total_num_tokens,
+            page_size=get_schedule().page_size,
+            dtype=self.kv_cache_dtype,
+            device=self.device,
+            kvcache=token_to_kv_pool,
+            need_sort=need_sort,
+            req_to_token_pool=req_to_token_pool,
+        )
+        return HiSparseSWATokenToKVPoolAllocator(
+            logical_attn_allocator,
+            size=sizes.full_max_total_num_tokens,
+            host_to_device_ratio=host_to_device_ratio,
+        )
+
     def _build_token_to_kv_pool_allocator(
         self,
         *,
@@ -3191,6 +3372,15 @@ class KVCacheConfigurator:
                         device=self.device,
                         kvcache=token_to_kv_pool,
                         need_sort=need_sort,
+                    )
+                elif isinstance(token_to_kv_pool, SWAKVPool) and isinstance(
+                    token_to_kv_pool.full_kv_pool, HiSparseDSATokenToKVPool
+                ):
+                    token_to_kv_pool_allocator = self._build_hisparse_swa_allocator(
+                        sizes=sizes,
+                        token_to_kv_pool=token_to_kv_pool,
+                        need_sort=need_sort,
+                        req_to_token_pool=req_to_token_pool,
                     )
                 elif self.is_hybrid_swa:
                     token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
@@ -3642,6 +3832,7 @@ class KVCacheConfigurator:
                 speculative_num_draft_tokens=None
                 if _pd_prefill_skips_mamba_spec_state()
                 else max_speculative_num_draft_tokens(),
+                derived_parts=self._kv_derived_parts(placement),
             )
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 
@@ -4040,6 +4231,27 @@ class KVCacheConfigurator:
             1 << 30
         )
         return total_rest_memory - mamba_state_memory
+
+
+def calculate_swa_mla_kv_cache_dim(
+    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
+) -> int:
+    """Row width of a hybrid pool's sliding-window MLA sub-pool.
+
+    A GLM LoopLM later cycle reads its window rows next to its prefix bank's
+    full rows in one softmax, so the window rows are packed whenever those are.
+    """
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    row_width = model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+    full_is_packed = calculate_mla_kv_cache_dim(
+        model_config=model_config, kv_cache_dtype=kv_cache_dtype
+    ) != (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+    if full_is_packed and is_glm_loop_config(model_config.hf_config):
+        return fp8_ds_mla_row_width(
+            model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
+        )
+    return row_width
 
 
 def calculate_mla_kv_cache_dim(

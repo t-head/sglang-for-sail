@@ -1,0 +1,1540 @@
+From 6081778de2f5e828a3cf0e50d7c33a4b05028453 Mon Sep 17 00:00:00 2001
+From: Baizhou Zhang <sobereddiezhang@gmail.com>
+Date: Sun, 22 Nov 2026 19:45:19 -0800
+Subject: [PATCH] [Perf] [GB300] glm5_5: Measure a persistent decode GEMV chain
+ against the PDL-chained kernels
+
+Exploration for GLM-5.5 (FP8 block) decode: a persistent kernel that streams every
+weight chunk into shared memory with TMA ahead of the activation dependency, the
+grid-barrier variants it needs, and two cheaper levers on the stock fp8_block_gemv
+(early PDL trigger, pre-quantized activation). The persistent chain is slower than the
+PDL chain (19.2 against 13.9 us per layer of three GEMVs at 4 rows, TP8); the numbers
+and why are in docs/models/glm5_5.md. No slot is registered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ benchmark/bench_glm5_5_gemv_chain_pdl.py      |  81 ++++
+ benchmark/bench_glm5_5_grid_barrier.py        |  29 ++
+ benchmark/bench_glm5_5_persistent_gemv.py     | 120 ++++++
+ docs/models/glm5_5.md                         |  70 ++++
+ sgl_nvidia_mega/glm5_5/__init__.py            |  17 +
+ .../csrc/fp8_block_gemv_early_trigger.cuh     | 339 +++++++++++++++++
+ .../csrc/fp8_block_gemv_no_amax_proxy.cuh     | 334 ++++++++++++++++
+ .../glm5_5/csrc/grid_barrier_bench.cuh        |  98 +++++
+ .../glm5_5/csrc/persistent_gemv_chain.cuh     | 360 ++++++++++++++++++
+ 9 files changed, 1448 insertions(+)
+ create mode 100644 benchmark/bench_glm5_5_gemv_chain_pdl.py
+ create mode 100644 benchmark/bench_glm5_5_grid_barrier.py
+ create mode 100644 benchmark/bench_glm5_5_persistent_gemv.py
+ create mode 100644 docs/models/glm5_5.md
+ create mode 100644 sgl_nvidia_mega/glm5_5/__init__.py
+ create mode 100644 sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_early_trigger.cuh
+ create mode 100644 sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_no_amax_proxy.cuh
+ create mode 100644 sgl_nvidia_mega/glm5_5/csrc/grid_barrier_bench.cuh
+ create mode 100644 sgl_nvidia_mega/glm5_5/csrc/persistent_gemv_chain.cuh
+
+diff --git a/benchmark/bench_glm5_5_gemv_chain_pdl.py b/benchmark/bench_glm5_5_gemv_chain_pdl.py
+new file mode 100644
+index 0000000..6f88cb6
+--- /dev/null
++++ b/benchmark/bench_glm5_5_gemv_chain_pdl.py
+@@ -0,0 +1,81 @@
++"""A chain of dependent FP8 block GEMVs (o_proj -> qkv_a -> q_b -> o_proj ...), each layer its own weights,
++in a CUDA graph: the stock kernel (PDL trigger at exit) against the same kernel triggering its dependent at entry."""
++import os, sys, torch
++from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit, make_cpp_args
++from sglang.kernels.ops.gemm import fp8_block_gemv as fg
++HERE = os.path.dirname(os.path.abspath(__file__))
++CSRC = os.path.join(HERE, "..", "sgl_nvidia_mega", "glm5_5", "csrc")
++dev = torch.device("cuda")
++
++@cache_once
++def etmod(m, k, nw, bpw, split):
++    args = make_cpp_args(m, k, nw, bpw, split, is_arch_support_pdl())
++    return load_jit("glm5_5_fp8_block_gemv_early_trigger", *args, cuda_files=[os.path.join(CSRC, "fp8_block_gemv_early_trigger.cuh")],
++                    cuda_wrappers=[("run", f"Fp8BlockGemvET<{args}>::run")], extra_cuda_cflags=["-O3"])
++
++def et_gemv(x, w, sf, out):
++    m, k = x.shape; n = w.shape[0]
++    nw, bpw, split = fg.gemv_config(m, n, k)
++    partial, counter = (fg._split_scratch(x.device, n, split) if split > 1 else (out, out))
++    etmod(m, k, nw, bpw, split).run(x, w, sf, partial, counter, out)
++
++def stock_gemv(x, w, sf, out):
++    m, k = x.shape; n = w.shape[0]
++    nw, bpw, split = fg.gemv_config(m, n, k)
++    partial, counter = (fg._split_scratch(x.device, n, split) if split > 1 else (out, out))
++    fg._jit_module(m, k, nw, bpw, split).run(x, w, sf, partial, counter, out)
++
++@cache_once
++def nqmod(m, k, nw, bpw, split):
++    args = make_cpp_args(m, k, nw, bpw, split, is_arch_support_pdl())
++    return load_jit("glm5_5_fp8_block_gemv_no_amax", *args, cuda_files=[os.path.join(CSRC, "fp8_block_gemv_no_amax_proxy.cuh")],
++                    cuda_wrappers=[("run", f"Fp8BlockGemvNQ<{args}>::run")], extra_cuda_cflags=["-O3"])
++
++def nq_gemv(x, w, sf, out):
++    m, k = x.shape; n = w.shape[0]
++    nw, bpw, split = fg.gemv_config(m, n, k)
++    partial, counter = (fg._split_scratch(x.device, n, split) if split > 1 else (out, out))
++    nqmod(m, k, nw, bpw, split).run(x, w, sf, partial, counter, out)
++
++def mk(n, k):
++    mag = torch.randint(0, 0x77, (n, k), dtype=torch.uint8, device=dev)
++    w = (mag | (torch.randint(0, 2, (n, k), dtype=torch.uint8, device=dev) << 7)).view(torch.float8_e4m3fn)
++    sfk = (k + 511) // 512
++    return w, torch.randint(124, 128, (sfk, n, 4), dtype=torch.uint8, device=dev).view(torch.int32).view(sfk, n).t()
++
++TP = int(sys.argv[1]) if len(sys.argv) > 1 else 4
++M = int(sys.argv[2]) if len(sys.argv) > 2 else 4
++H = 6144; NH = 64 // TP
++L = 24
++layers = [(mk(H, NH * 256), mk(2624, H), mk(NH * 256, 2048)) for _ in range(L)]
++xo = torch.randn(M, NH * 256, dtype=torch.bfloat16, device=dev) * 0.1
++h = torch.empty(M, H, dtype=torch.bfloat16, device=dev)
++a = torch.empty(M, 2624, dtype=torch.bfloat16, device=dev)
++q = torch.empty(M, NH * 256, dtype=torch.bfloat16, device=dev)
++
++def chain(fn):
++    x = xo
++    for (wo, so), (wa, sa), (wb, sb) in layers:
++        fn(x, wo, so, h); fn(h, wa, sa, a); fn(a[:, :2048], wb, sb, q); x = q
++    return h.clone(), a.clone(), q.clone()
++
++
++def timeit(fn):
++    for _ in range(2): chain(fn)
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        chain(fn)
++    g.replay(); torch.cuda.synchronize()
++    e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True); e0.record()
++    for _ in range(20): g.replay()
++    e1.record(); torch.cuda.synchronize()
++    return e0.elapsed_time(e1) * 1000 / 20 / L
++
++# numerics: the early trigger must give the same bits
++r_et = chain(et_gemv); torch.cuda.synchronize()
++r_st = chain(stock_gemv); torch.cuda.synchronize()
++same = all(torch.equal(u, v) for u, v in zip(r_et, r_st))
++print(f"TP{TP} M={M} bit-identical {same}")
++for _ in range(2):
++    print(f"  stock, per layer of 3 GEMVs: {timeit(stock_gemv):6.2f} us   early trigger: {timeit(et_gemv):6.2f} us   no amax (proxy): {timeit(nq_gemv):6.2f} us")
+diff --git a/benchmark/bench_glm5_5_grid_barrier.py b/benchmark/bench_glm5_5_grid_barrier.py
+new file mode 100644
+index 0000000..581170c
+--- /dev/null
++++ b/benchmark/bench_glm5_5_grid_barrier.py
+@@ -0,0 +1,29 @@
++import os, torch
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++HERE = os.path.dirname(os.path.abspath(__file__))
++CSRC = os.path.join(HERE, "..", "sgl_nvidia_mega", "glm5_5", "csrc")
++dev = torch.device("cuda")
++SMS = torch.cuda.get_device_properties(0).multi_processor_count
++@cache_once
++def mod(mode):
++    args = make_cpp_args(mode)
++    return load_jit("glm5_5_grid_barrier", *args, cuda_files=[os.path.join(CSRC, "grid_barrier_bench.cuh")],
++                    cuda_wrappers=[("run", f"gbar::GBar<{args}>::run")], extra_cuda_cflags=["-O3"])
++S = 200
++st = torch.empty(S, dtype=torch.int8, device=dev)
++names = {0: "per-CTA flags, relaxed poll", 1: "one counter, relaxed poll", 2: "cooperative grid.sync()",
++         3: "one counter, volatile poll", 4: "per-CTA flags, volatile poll"}
++for mode in (0, 1, 2, 3, 4):
++    flags = torch.zeros(S * SMS, dtype=torch.int32, device=dev)
++    m = mod(mode)
++    def fn():
++        flags.zero_(); m.run(flags, st)
++    for _ in range(3): fn()
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g): fn()
++    g.replay(); torch.cuda.synchronize()
++    e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True); e0.record()
++    for _ in range(20): g.replay()
++    e1.record(); torch.cuda.synchronize()
++    print(f"{names[mode]:30s} {e0.elapsed_time(e1) * 1000 / 20 / S:6.3f} us per barrier ({SMS} CTAs)")
+diff --git a/benchmark/bench_glm5_5_persistent_gemv.py b/benchmark/bench_glm5_5_persistent_gemv.py
+new file mode 100644
+index 0000000..0f6f037
+--- /dev/null
++++ b/benchmark/bench_glm5_5_persistent_gemv.py
+@@ -0,0 +1,120 @@
++"""bench_pchain2.py TP M SLOTS: the GEMV chain (o_proj -> qkv_a -> q_b per layer, each layer its own weights) as one
++persistent kernel (pgemv_chain2.cuh) against the stock fp8_block_gemv launches, in a CUDA graph; numerics on one layer
++against the stock kernels; per-stage timestamps."""
++import os, statistics, struct, sys, torch
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++from sglang.kernels.ops.gemm import fp8_block_gemv as fg
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++CSRC = os.path.join(HERE, "..", "sgl_nvidia_mega", "glm5_5", "csrc")
++dev = torch.device("cuda")
++TP = int(sys.argv[1]) if len(sys.argv) > 1 else 8
++M = int(sys.argv[2]) if len(sys.argv) > 2 else 4
++SLOTS = int(sys.argv[3]) if len(sys.argv) > 3 else 5
++L = 24
++H = 6144; NQ = 64 // TP * 256; QKV = 2624; CH = 2048
++SMS = torch.cuda.get_device_properties(0).multi_processor_count
++SHAPES = ((H, NQ), (QKV, H), (NQ, CH))
++MAXC = max(k // CH for _, k in SHAPES)
++MAXITEMS = max(-(-(n // 16) // SMS) for n, _ in SHAPES)
++
++
++@cache_once
++def pmod(m, slots, maxc, maxitems, now=False):
++    args = make_cpp_args(m, slots, maxc, maxitems, now)
++    return load_jit("glm5_5_persistent_gemv_chain", *args, cuda_files=[os.path.join(CSRC, "persistent_gemv_chain.cuh")],
++                    cuda_wrappers=[("run", f"pgemv2::PgemvChain2<{args}>::run")], extra_cuda_cflags=["-O3"])
++
++
++def mk(n, k):
++    mag = torch.randint(0, 0x77, (n, k), dtype=torch.uint8, device=dev)
++    w = (mag | (torch.randint(0, 2, (n, k), dtype=torch.uint8, device=dev) << 7)).view(torch.float8_e4m3fn)
++    sfk = (k + 511) // 512
++    return w, torch.randint(118, 122, (sfk, n, 4), dtype=torch.uint8, device=dev).view(torch.int32).view(sfk, n).t()
++
++
++torch.manual_seed(0)
++layers = [(mk(H, NQ), mk(QKV, H), mk(NQ, CH)) for _ in range(L)]
++xo = torch.randn(M, NQ, dtype=torch.bfloat16, device=dev)
++h = torch.empty(M, H, dtype=torch.bfloat16, device=dev)
++a = torch.empty(M, QKV, dtype=torch.bfloat16, device=dev)
++q = torch.empty(M, NQ, dtype=torch.bfloat16, device=dev)
++
++
++def stock_gemv(x, w, sf, out):
++    m, k = x.shape; n = w.shape[0]
++    nw, bpw, split = fg.gemv_config(m, n, k)
++    partial, counter = (fg._split_scratch(x.device, n, split) if split > 1 else (out, out))
++    fg._jit_module(m, k, nw, bpw, split).run(x, w, sf, partial, counter, out)
++
++
++def stock_chain(nl=L):
++    x = xo
++    for (wo, so), (wa, sa), (wb, sb) in layers[:nl]:
++        stock_gemv(x, wo, so, h); stock_gemv(h, wa, sa, a); stock_gemv(a[:, :CH], wb, sb, q); x = q
++
++
++def table(nl):
++    recs = []
++    for li, ((wo, so), (wa, sa), (wb, sb)) in enumerate(layers[:nl]):
++        x = xo if li == 0 else q
++        for (w, sf), n, k, out, inp in (((wo, so), H, NQ, h, x), ((wa, sa), QKV, H, a, h), ((wb, sb), NQ, CH, q, a)):
++            recs.append(struct.pack("<QQqiiQQii", w.data_ptr(), sf.data_ptr(), sf.stride(1), n, k,
++                                    out.data_ptr(), inp.data_ptr(), out.stride(0), inp.stride(0)))
++    return torch.frombuffer(bytearray(b"".join(recs)), dtype=torch.uint8).to(dev), len(recs)
++
++
++mod = pmod(M, SLOTS, MAXC, MAXITEMS, os.environ.get('NOW') == '1')
++EPOCH = torch.zeros(1, dtype=torch.int32, device=dev)
++NOTS = torch.zeros(1, dtype=torch.int64, device=dev)
++
++
++def p_chain(tab, flags, ts=NOTS):
++    flags.zero_()
++    mod.run(tab, flags, EPOCH, ts)
++
++
++def timeit(fn, reps=20):
++    for _ in range(2): fn()
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        fn()
++    g.replay(); torch.cuda.synchronize()
++    e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True); e0.record()
++    for _ in range(reps): g.replay()
++    e1.record(); torch.cuda.synchronize()
++    return e0.elapsed_time(e1) * 1000 / reps / L
++
++
++# numerics: one layer
++tab1, n1 = table(1)
++fl1 = torch.zeros(n1 * SMS, dtype=torch.int32, device=dev)
++stock_chain(1); torch.cuda.synchronize(); ref = [t.float().clone() for t in (h, a, q)]
++for t in (h, a, q): t.zero_()
++p_chain(tab1, fl1); torch.cuda.synchronize(); got = [t.float().clone() for t in (h, a, q)]
++errs = [((g_ - r_).abs().max() / r_.abs().max()).item() for g_, r_ in zip(got, ref)]
++print(f"TP{TP} M={M} slots={SLOTS} maxitems={MAXITEMS} SMs={SMS} one-layer rel err vs stock "
++      f"o_proj {errs[0]:.1e} qkv_a {errs[1]:.1e} q_b {errs[2]:.1e}")
++
++tab, n = table(L)
++flags = torch.zeros(n * SMS, dtype=torch.int32, device=dev)
++for _ in range(2):
++    print(f"  per layer of 3 GEMVs: stock {timeit(stock_chain):6.2f} us   persistent {timeit(lambda: p_chain(tab, flags)):6.2f} us")
++
++TS = torch.zeros(n * SMS * 6, dtype=torch.int64, device=dev)
++p_chain(tab, flags, TS); torch.cuda.synchronize()
++t = TS.view(n, SMS, 6).cpu().double()
++names = ["o_proj", "qkv_a", "q_b"]
++rows = []
++for s_ in range(3, n):
++    tt = t[s_]; has = tt[:, 1] > 0
++    prev_pub = t[s_ - 1, :, 4].max()
++    rows.append((s_ % 3, (tt[has, 1].median() - prev_pub).item(), (tt[has, 2] - tt[has, 1]).median().item(),
++                 (tt[has, 3] - tt[has, 2]).median().item(), (tt[has, 3] - tt[has, 2]).max().item(),
++                 (tt[has, 4] - tt[has, 3]).median().item(), (tt[:, 4].max() - prev_pub).item()))
++for g in range(3):
++    r = [x for x in rows if x[0] == g]
++    med = lambda i: statistics.median(x[i] for x in r) / 1000
++    print(f"  {names[g]:7s} release {med(1):5.2f}  act+quant {med(2):5.2f}  mma med {med(3):5.2f} max {med(4):5.2f}  "
++          f"reduce+store {med(5):5.2f}  stage {med(6):5.2f} us")
+diff --git a/docs/models/glm5_5.md b/docs/models/glm5_5.md
+new file mode 100644
+index 0000000..56001a9
+--- /dev/null
++++ b/docs/models/glm5_5.md
+@@ -0,0 +1,70 @@
++# GLM-5.5 (FP8 block): persistent decode kernel, exploration
++
++Not a served model yet: no slot is registered and `--enable-nvidia-megakernel` leaves GLM-5.5 on SGLang's own path.
++This page records what a persistent kernel buys on GLM-5.5's decode, measured on one GB300 tray (152 SMs), CUDA 13.0,
++against the PDL-chained `fp8_block_gemv` launches SGLang runs today.
++
++## The question
++
++GLM-5.5 decode at concurrency 1 (pure TP8, 4-row MTP verify) is a chain of short dependent kernels. The three dense
++projections of a layer (o_proj, fused q_a / kv_a, q_b) take 13.9 us per layer at 4 rows (11.5 us at 1 row) for 33 MB of
++FP8 weights, which HBM would stream in under 5 us. A persistent kernel could stream every weight into shared memory
++ahead of its activation and keep only the dependency on the critical path.
++
++## What was built
++
++`csrc/persistent_gemv_chain.cuh`: one CTA per SM, 288 threads.
++
++- A producer warp walks every 2048-wide weight chunk of the CTA's tiles across all stages and copies it into a
++  5-slot shared-memory ring with TMA bulk copies (`cp.async.bulk`, one per 16-byte-padded row), gated only by the
++  ring's empty barriers, never by the activation.
++- Eight consumer warps per stage: wait for the previous stage (one arrival counter per stage, polled by one thread),
++  load the bf16 activation slices and quantize them per 128 (UE8M0, e4m3, as `fp8_block_gemv`), run `mma.sync`
++  m16n8k32 e4m3 over each owned 16-row tile's full K from the ring, sum the warps in order and store bf16.
++- Results match the stock kernel bit for bit at 1 row and within its split-K reordering at 4 rows (relative error
++  1.2e-3 on o_proj, 3.6e-5 on qkv_a).
++
++## Results
++
++Per layer of the three projections, 24 layers each with its own weights, in a CUDA graph (`bench_glm5_5_persistent_gemv.py 8 <rows> 5`):
++
++| Rows | Stock, PDL chain | Persistent |
++|---:|---:|---:|
++| 4 | 13.9 us | 19.2 us |
++| 1 | 11.5 us | 15.9 us |
++
++Where a persistent stage spends its time at 4 rows (globaltimer, 0.26 us resolution):
++
++| Stage | Release after the previous stage | Activation load + quant | MMA from shared memory | Stage |
++|---|---:|---:|---:|---:|
++| o_proj | 1.8 | 1.3 | 1.3 | 5.4 |
++| qkv_a | 2.0 | 2.6 | 1.3 (2.6 on the CTAs with two tiles) | 9.0 |
++| q_b | 2.0 | 1.3 | 0.5 | 4.6 |
++
++The weight prefetch works (the MMA on a staged tile takes about 1 us), but each stage still pays a grid-wide
++handoff and an L2 round trip for its activation, which is what a PDL kernel boundary costs too:
++
++| Grid barrier, 152 CTAs (`bench_glm5_5_grid_barrier.py`) | us |
++|---|---:|
++| One arrival counter, one polling thread | 1.14 |
++| `cooperative_groups` grid sync | 1.19 |
++| One flag per CTA, a warp polling all | 3.75 |
++
++Two cheaper levers on the stock kernel, same chain (`bench_glm5_5_gemv_chain_pdl.py`):
++
++| | 4 rows, TP8 | 1 row, TP8 | 4 rows, TP4 |
++|---|---:|---:|---:|
++| Stock | 14.1 | 11.6 | 19.3 |
++| PDL trigger at entry (the next GEMV issues its weight loads early) | 16.2 | 11.1 | 23.6 |
++| No cross-lane amax (upper bound of a pre-quantized activation) | 13.1 | 11.5 | 16.5 |
++
++An early trigger lets the dependent's CTAs take SM slots the producer still needs; a pre-quantized activation is
++worth about 1 us per layer at 4 rows.
++
++## Conclusion
++
++On GB300 a grid-wide handoff inside a persistent kernel costs about what a PDL boundary does, and the dense decode
++GEMVs are bound by their dependency chain (handoff, activation fetch, quantization, reduction), not by weight
++bandwidth. Prefetching weights across the dependency does not pay for itself at these shapes. What remains for a
++GLM-5.5 megakernel is work that can overlap rather than chain: the o_proj epilogue publishing straight into the
++all-reduce mailboxes (as GLM-5.3's o_proj hop does), and fewer handoffs per layer, not faster ones.
+diff --git a/sgl_nvidia_mega/glm5_5/__init__.py b/sgl_nvidia_mega/glm5_5/__init__.py
+new file mode 100644
+index 0000000..5445035
+--- /dev/null
++++ b/sgl_nvidia_mega/glm5_5/__init__.py
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: Apache-2.0
++"""GLM-5.5 (FP8 block) megakernel: exploration, not yet a served spec.
++
++GLM-5.5 (``GlmLoop``, ``glm_moe_dsa`` shapes with 128 x 128 block-FP8 weights) is
++decoded at concurrency 1 as pure TP8 over two GB300 trays. This package holds the
++persistent-kernel prototype measured against the PDL-chained kernels SGLang runs
++(``csrc/``, ``benchmark/bench_glm5_5_*``); ``docs/models/glm5_5.md`` has the numbers.
++No slot is registered: ``--enable-nvidia-megakernel`` does not cover GLM-5.5 yet.
++"""
++
++MODEL_TYPE = "glm_moe_dsa"
++TP_SIZE = 8
++HIDDEN = 6144
++# The dense decode projections the prototype chains, per rank at TP8: (N, K)
++O_PROJ = (HIDDEN, 64 // TP_SIZE * 256)
++QKV_A = (2048 + 576, HIDDEN)
++Q_B = (64 // TP_SIZE * 256, 2048)
+diff --git a/sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_early_trigger.cuh b/sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_early_trigger.cuh
+new file mode 100644
+index 0000000..a96d2f9
+--- /dev/null
++++ b/sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_early_trigger.cuh
+@@ -0,0 +1,339 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++#include <cuda_fp8.h>
++
++namespace sglang {
++
++namespace fp8_block_gemv {
++
++/// Elements of one quantization block along K (the checkpoint's 128 x 128 weight blocks).
++inline constexpr uint32_t kBlockK = 128;
++/// Output rows of one tile: the M of the m16n8k32 MMA, which runs weights as A.
++inline constexpr uint32_t kTileN = 16;
++/// Activation rows of one MMA: its N.
++inline constexpr uint32_t kMmaN = 8;
++
++SGL_DEVICE float pow2(int32_t e) {
++  return __uint_as_float(static_cast<uint32_t>(e + 127) << 23);
++}
++
++/// ceil(log2(x)) of a positive normal float, from its bits; the rule the sglang
++/// per-token-group quant applies with UE8M0 scales.
++SGL_DEVICE int32_t log2_ceil(float x) {
++  const uint32_t bits = __float_as_uint(x);
++  return static_cast<int32_t>((bits >> 23) & 0xff) - 127 + ((bits & 0x7fffff) != 0);
++}
++
++/// d += a (16 x 32, e4m3, row) * b (32 x 8, e4m3, col), fp32 accumulate.
++SGL_DEVICE void mma_e4m3(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++SGL_DEVICE uint4 load_weight(const uint8_t* ptr) {
++  uint4 v;
++  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
++               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++               : "l"(ptr));
++  return v;
++}
++
++}  // namespace fp8_block_gemv
++
++/**
++ * \brief out[m, n] = sum_k x[m, k] * w[n, k] for a few rows of x, on block-FP8 weights.
++ *
++ * The activations are quantized per 128 along K with power-of-two (UE8M0) scales, as
++ * sglang_per_token_group_quant_fp8(scale_ue8m0=True) does, so each 128 block contributes
++ * (fp8 dot) * x_scale * w_scale exactly as in DeepGEMM; only the fp32 summation order differs.
++ * Within a 128 block K is permuted identically for both operands so that every thread's
++ * weight bytes are contiguous: quad q takes bytes [32q, 32q + 32), 8 of them per MMA k step.
++ *
++ * \tparam kM             Activation rows, 1..8
++ * \tparam K              Reduction length, a multiple of kSplit * kNumWarps * kBlocksPerWarp * 128
++ * \tparam kNumWarps      Warps per CTA; each takes kBlocksPerWarp blocks of the CTA's K range
++ * \tparam kBlocksPerWarp 128 blocks per warp, all loaded before the first MMA
++ * \tparam kSplit         CTAs per 16-row tile; the last to finish sums the partials in order
++ * \tparam kUsePDL        Programmatic dependent launch
++ * \param out      [kM, N] bf16, row stride ld_out
++ * \param x        [kM, K] bf16, row stride ld_x
++ * \param w        [N, K] fp8 e4m3, contiguous
++ * \param w_sf     UE8M0 weight exponents, packed 4 per int32 along K: byte kb % 4 of
++ *                 w_sf[n + (kb / 4) * sf_stride] scales block kb of row n
++ * \param partial  [N / 16, kSplit, 16, 8] fp32 scratch (unused when kSplit == 1)
++ * \param counter  [N / 16] int32, zero between calls (unused when kSplit == 1)
++ */
++template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kBlocksPerWarp, uint32_t kSplit, bool kUsePDL>
++__global__ void __launch_bounds__(kNumWarps * 32) fp8_block_gemv_et_kernel(
++    bf16_t* __restrict__ out,
++    const int64_t ld_out,
++    const bf16_t* __restrict__ x,
++    const int64_t ld_x,
++    const uint8_t* __restrict__ w,
++    const int32_t* __restrict__ w_sf,
++    const int64_t sf_stride,
++    float* __restrict__ partial,
++    int32_t* __restrict__ counter) {
++  using namespace fp8_block_gemv;
++  constexpr uint32_t kKPerWarp = kBlocksPerWarp * kBlockK;
++  constexpr uint32_t kKPerCta = kNumWarps * kKPerWarp;
++  // +16 bytes per row keeps the 16-byte fragment loads of the 8 activation rows on
++  // distinct bank groups.
++  constexpr uint32_t kXRowBytes = kKPerWarp + 16;
++  static_assert(K == kSplit * kKPerCta, "K must split evenly over CTAs, warps and blocks");
++  static_assert(kM >= 1 && kM <= kMmaN, "1..8 activation rows");
++
++  __shared__ __align__(16) uint8_t s_xq[kNumWarps][kM][kXRowBytes];
++  __shared__ float s_xs[kNumWarps][kM][kBlocksPerWarp];
++  __shared__ float s_red[kNumWarps][kTileN][kMmaN];
++  __shared__ int32_t s_last;
++
++  const uint32_t warp = threadIdx.x / 32;
++  const uint32_t lane = threadIdx.x % 32;
++  const uint32_t group = lane / 4;  // weight rows group, group + 8; activation row group
++  const uint32_t quad = lane % 4;   // 32-byte slice of each 128 block
++  const uint32_t tile = blockIdx.x / kSplit;
++  const uint32_t split = blockIdx.x % kSplit;
++  const uint32_t n0 = tile * kTileN;
++  const uint32_t k0 = split * kKPerCta + warp * kKPerWarp;
++
++  // The weights do not depend on the preceding kernel: issue every load of this warp
++  // before waiting for it.
++  uint4 wv[kBlocksPerWarp][4];
++  const uint8_t* w_lo = w + static_cast<size_t>(n0 + group) * K + k0 + quad * 32;
++  const uint8_t* w_hi = w_lo + static_cast<size_t>(8) * K;
++#pragma unroll
++  for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++    wv[j][0] = load_weight(w_lo + j * kBlockK);
++    wv[j][1] = load_weight(w_lo + j * kBlockK + 16);
++    wv[j][2] = load_weight(w_hi + j * kBlockK);
++    wv[j][3] = load_weight(w_hi + j * kBlockK + 16);
++  }
++  float w_scale[kBlocksPerWarp][2];
++#pragma unroll
++  for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++    const uint32_t kb = (k0 + j * kBlockK) / kBlockK;
++    const int64_t col = static_cast<int64_t>(kb / 4) * sf_stride;
++    const uint32_t shift = (kb % 4) * 8;
++    w_scale[j][0] = pow2(static_cast<int32_t>((static_cast<uint32_t>(w_sf[n0 + group + col]) >> shift) & 0xff) - 127);
++    w_scale[j][1] =
++        pow2(static_cast<int32_t>((static_cast<uint32_t>(w_sf[n0 + group + 8 + col]) >> shift) & 0xff) - 127);
++  }
++
++  // Early trigger: the next kernel's CTAs may launch now and issue their weight loads.
++  device::PDLTriggerSecondary<kUsePDL>();
++  device::PDLWaitPrimary<kUsePDL>();
++
++  // Quantize this warp's slice of the activations: lane i holds 4 values of a block.
++  // Every load is issued before the first reduction needs one.
++  uint2 raw[kM][kBlocksPerWarp];
++#pragma unroll
++  for (uint32_t m = 0; m < kM; ++m) {
++#pragma unroll
++    for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++      raw[m][j] = *reinterpret_cast<const uint2*>(x + m * ld_x + k0 + j * kBlockK + lane * 4);
++    }
++  }
++#pragma unroll
++  for (uint32_t m = 0; m < kM; ++m) {
++#pragma unroll
++    for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++      const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[m][j].x));
++      const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[m][j].y));
++      float amax = fmaxf(fmaxf(fabsf(v01.x), fabsf(v01.y)), fmaxf(fabsf(v23.x), fabsf(v23.y)));
++      amax = fmaxf(amax, 1e-10f);
++#pragma unroll
++      for (uint32_t off = 16; off > 0; off >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
++      }
++      const int32_t e = log2_ceil(amax * (1.0f / 448.0f));
++      const float scale = pow2(-e);
++      float2 q01 = {v01.x * scale, v01.y * scale};
++      float2 q23 = {v23.x * scale, v23.y * scale};
++      q01.x = fminf(fmaxf(q01.x, -448.0f), 448.0f);
++      q01.y = fminf(fmaxf(q01.y, -448.0f), 448.0f);
++      q23.x = fminf(fmaxf(q23.x, -448.0f), 448.0f);
++      q23.y = fminf(fmaxf(q23.y, -448.0f), 448.0f);
++      const uint32_t lo = __nv_cvt_float2_to_fp8x2(q01, __NV_SATFINITE, __NV_E4M3);
++      const uint32_t hi = __nv_cvt_float2_to_fp8x2(q23, __NV_SATFINITE, __NV_E4M3);
++      *reinterpret_cast<uint32_t*>(&s_xq[warp][m][j * kBlockK + lane * 4]) = lo | (hi << 16);
++      if (lane == 0) {
++        s_xs[warp][m][j] = pow2(e);
++      }
++    }
++  }
++  __syncwarp();
++
++  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++  for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++    uint4 xv0 = make_uint4(0, 0, 0, 0);
++    uint4 xv1 = make_uint4(0, 0, 0, 0);
++    if (group < kM) {
++      const uint8_t* xrow = &s_xq[warp][group][j * kBlockK + quad * 32];
++      xv0 = *reinterpret_cast<const uint4*>(xrow);
++      xv1 = *reinterpret_cast<const uint4*>(xrow + 16);
++    }
++    // k step s uses bytes [8s, 8s + 8) of each thread's 32: the first word as a0 / a1 /
++    // b0, the second as a2 / a3 / b1.
++    const uint32_t wl[8] = {
++        wv[j][0].x, wv[j][0].y, wv[j][0].z, wv[j][0].w, wv[j][1].x, wv[j][1].y, wv[j][1].z, wv[j][1].w};
++    const uint32_t wh[8] = {
++        wv[j][2].x, wv[j][2].y, wv[j][2].z, wv[j][2].w, wv[j][3].x, wv[j][3].y, wv[j][3].z, wv[j][3].w};
++    const uint32_t xw[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (uint32_t s = 0; s < 4; ++s) {
++      const uint32_t a[4] = {wl[2 * s], wh[2 * s], wl[2 * s + 1], wh[2 * s + 1]};
++      const uint32_t b[2] = {xw[2 * s], xw[2 * s + 1]};
++      mma_e4m3(d, a, b);
++    }
++    // d[0], d[1]: row group, columns 2 quad, 2 quad + 1; d[2], d[3]: row group + 8.
++    const uint32_t c0 = 2 * quad;
++    const float xs0 = c0 < kM ? s_xs[warp][c0][j] : 0.0f;
++    const float xs1 = c0 + 1 < kM ? s_xs[warp][c0 + 1][j] : 0.0f;
++    acc[0] = fmaf(d[0], xs0 * w_scale[j][0], acc[0]);
++    acc[1] = fmaf(d[1], xs1 * w_scale[j][0], acc[1]);
++    acc[2] = fmaf(d[2], xs0 * w_scale[j][1], acc[2]);
++    acc[3] = fmaf(d[3], xs1 * w_scale[j][1], acc[3]);
++  }
++
++  s_red[warp][group][2 * quad] = acc[0];
++  s_red[warp][group][2 * quad + 1] = acc[1];
++  s_red[warp][group + 8][2 * quad] = acc[2];
++  s_red[warp][group + 8][2 * quad + 1] = acc[3];
++  __syncthreads();
++
++  // The tile's (row, column) entries, summed over the warps in order; a CTA of
++  // fewer than 128 threads takes several entries per thread.
++  constexpr uint32_t kThreads = kNumWarps * 32;
++  constexpr uint32_t kEntries = kTileN * kMmaN;
++  constexpr uint32_t kEntriesPerThread = (kEntries + kThreads - 1) / kThreads;
++  const uint32_t t = threadIdx.x;
++  float sum[kEntriesPerThread];
++#pragma unroll
++  for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++    const uint32_t e = t + i * kThreads;
++    sum[i] = 0.0f;
++    if (e < kEntries) {
++#pragma unroll
++      for (uint32_t w = 0; w < kNumWarps; ++w) {
++        sum[i] += s_red[w][e / kMmaN][e % kMmaN];
++      }
++    }
++  }
++
++  if constexpr (kSplit == 1) {
++#pragma unroll
++    for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++      const uint32_t e = t + i * kThreads;
++      if (e < kEntries && e % kMmaN < kM) {
++        out[(e % kMmaN) * ld_out + n0 + e / kMmaN] = __float2bfloat16_rn(sum[i]);
++      }
++    }
++  } else {
++    float* tile_partial = partial + static_cast<size_t>(tile) * kSplit * kEntries;
++#pragma unroll
++    for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++      const uint32_t e = t + i * kThreads;
++      if (e < kEntries) {
++        tile_partial[split * kEntries + e] = sum[i];
++      }
++    }
++    __threadfence();
++    __syncthreads();
++    if (t == 0) {
++      s_last = atomicAdd(counter + tile, 1) == static_cast<int32_t>(kSplit - 1);
++    }
++    __syncthreads();
++    if (s_last) {
++      __threadfence();
++#pragma unroll
++      for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++        const uint32_t e = t + i * kThreads;
++        if (e < kEntries && e % kMmaN < kM) {
++          float total = 0.0f;
++#pragma unroll
++          for (uint32_t s = 0; s < kSplit; ++s) {
++            total += __ldcg(tile_partial + s * kEntries + e);
++          }
++          out[(e % kMmaN) * ld_out + n0 + e / kMmaN] = __float2bfloat16_rn(total);
++        }
++      }
++      if (t == 0) {
++        counter[tile] = 0;
++      }
++    }
++  }
++}
++
++/**
++ * \brief Launch fp8_block_gemv_et_kernel on validated tensors.
++ *
++ * \param x       [kM, K] bf16, last dim contiguous, 8-byte aligned rows
++ * \param w       [N, K] fp8 e4m3, contiguous
++ * \param w_sf    [N, ceil(K / 512)] int32 packed UE8M0, strides (1, sf_stride)
++ * \param partial [N / 16 * kSplit * 128] fp32 scratch
++ * \param counter [N / 16] int32, zero-initialized
++ * \param out     [kM, N] bf16, last dim contiguous
++ */
++template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kBlocksPerWarp, uint32_t kSplit, bool kUsePDL>
++struct Fp8BlockGemvET {
++  static void
++  run(const tvm::ffi::TensorView x,
++      const tvm::ffi::TensorView w,
++      const tvm::ffi::TensorView w_sf,
++      const tvm::ffi::TensorView partial,
++      const tvm::ffi::TensorView counter,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto N = SymbolicSize{"N"};
++    auto ld_x = SymbolicSize{"ld_x"};
++    auto ld_out = SymbolicSize{"ld_out"};
++    auto sf_k = SymbolicSize{"sf_k"};
++    auto sf_stride = SymbolicSize{"sf_stride"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    TensorMatcher({kM, K}).with_strides({ld_x, 1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(
++        x);
++    TensorMatcher({N, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(w);
++    TensorMatcher({N, sf_k}).with_strides({1, sf_stride}).with_dtype<int32_t>().with_device(device).verify(w_sf);
++    TensorMatcher({kM, N}).with_strides({ld_out, 1}).with_dtype<bf16_t>().with_device(device).verify(out);
++    const int64_t n = N.unwrap();
++    CHECK_HOST(n % fp8_block_gemv::kTileN == 0) << "N must be a multiple of 16, got " << n;
++    CHECK_HOST(sf_k.unwrap() * 4 * fp8_block_gemv::kBlockK >= K) << "w_sf covers too few K blocks";
++    const int64_t tiles = n / fp8_block_gemv::kTileN;
++    if constexpr (kSplit > 1) {
++      TensorMatcher({tiles * kSplit * fp8_block_gemv::kTileN * fp8_block_gemv::kMmaN})
++          .with_dtype<fp32_t>()
++          .with_device(device)
++          .verify(partial);
++      TensorMatcher({tiles}).with_dtype<int32_t>().with_device(device).verify(counter);
++    }
++    LaunchKernel(static_cast<uint32_t>(tiles * kSplit), kNumWarps * 32, device.unwrap())
++        .enable_pdl(kUsePDL)(
++            fp8_block_gemv_et_kernel<kM, K, kNumWarps, kBlocksPerWarp, kSplit, kUsePDL>,
++            static_cast<bf16_t*>(out.data_ptr()),
++            ld_out.unwrap(),
++            static_cast<const bf16_t*>(x.data_ptr()),
++            ld_x.unwrap(),
++            static_cast<const uint8_t*>(w.data_ptr()),
++            static_cast<const int32_t*>(w_sf.data_ptr()),
++            sf_stride.unwrap(),
++            static_cast<float*>(partial.data_ptr()),
++            static_cast<int32_t*>(counter.data_ptr()));
++  }
++};
++
++}  // namespace sglang
+diff --git a/sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_no_amax_proxy.cuh b/sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_no_amax_proxy.cuh
+new file mode 100644
+index 0000000..748345f
+--- /dev/null
++++ b/sgl_nvidia_mega/glm5_5/csrc/fp8_block_gemv_no_amax_proxy.cuh
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++#include <cuda_fp8.h>
++
++namespace sglang {
++
++namespace fp8_block_gemv {
++
++/// Elements of one quantization block along K (the checkpoint's 128 x 128 weight blocks).
++inline constexpr uint32_t kBlockK = 128;
++/// Output rows of one tile: the M of the m16n8k32 MMA, which runs weights as A.
++inline constexpr uint32_t kTileN = 16;
++/// Activation rows of one MMA: its N.
++inline constexpr uint32_t kMmaN = 8;
++
++SGL_DEVICE float pow2(int32_t e) {
++  return __uint_as_float(static_cast<uint32_t>(e + 127) << 23);
++}
++
++/// ceil(log2(x)) of a positive normal float, from its bits; the rule the sglang
++/// per-token-group quant applies with UE8M0 scales.
++SGL_DEVICE int32_t log2_ceil(float x) {
++  const uint32_t bits = __float_as_uint(x);
++  return static_cast<int32_t>((bits >> 23) & 0xff) - 127 + ((bits & 0x7fffff) != 0);
++}
++
++/// d += a (16 x 32, e4m3, row) * b (32 x 8, e4m3, col), fp32 accumulate.
++SGL_DEVICE void mma_e4m3(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++SGL_DEVICE uint4 load_weight(const uint8_t* ptr) {
++  uint4 v;
++  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
++               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++               : "l"(ptr));
++  return v;
++}
++
++}  // namespace fp8_block_gemv
++
++/**
++ * \brief out[m, n] = sum_k x[m, k] * w[n, k] for a few rows of x, on block-FP8 weights.
++ *
++ * The activations are quantized per 128 along K with power-of-two (UE8M0) scales, as
++ * sglang_per_token_group_quant_fp8(scale_ue8m0=True) does, so each 128 block contributes
++ * (fp8 dot) * x_scale * w_scale exactly as in DeepGEMM; only the fp32 summation order differs.
++ * Within a 128 block K is permuted identically for both operands so that every thread's
++ * weight bytes are contiguous: quad q takes bytes [32q, 32q + 32), 8 of them per MMA k step.
++ *
++ * \tparam kM             Activation rows, 1..8
++ * \tparam K              Reduction length, a multiple of kSplit * kNumWarps * kBlocksPerWarp * 128
++ * \tparam kNumWarps      Warps per CTA; each takes kBlocksPerWarp blocks of the CTA's K range
++ * \tparam kBlocksPerWarp 128 blocks per warp, all loaded before the first MMA
++ * \tparam kSplit         CTAs per 16-row tile; the last to finish sums the partials in order
++ * \tparam kUsePDL        Programmatic dependent launch
++ * \param out      [kM, N] bf16, row stride ld_out
++ * \param x        [kM, K] bf16, row stride ld_x
++ * \param w        [N, K] fp8 e4m3, contiguous
++ * \param w_sf     UE8M0 weight exponents, packed 4 per int32 along K: byte kb % 4 of
++ *                 w_sf[n + (kb / 4) * sf_stride] scales block kb of row n
++ * \param partial  [N / 16, kSplit, 16, 8] fp32 scratch (unused when kSplit == 1)
++ * \param counter  [N / 16] int32, zero between calls (unused when kSplit == 1)
++ */
++template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kBlocksPerWarp, uint32_t kSplit, bool kUsePDL>
++__global__ void __launch_bounds__(kNumWarps * 32) fp8_block_gemv_nq_kernel(
++    bf16_t* __restrict__ out,
++    const int64_t ld_out,
++    const bf16_t* __restrict__ x,
++    const int64_t ld_x,
++    const uint8_t* __restrict__ w,
++    const int32_t* __restrict__ w_sf,
++    const int64_t sf_stride,
++    float* __restrict__ partial,
++    int32_t* __restrict__ counter) {
++  using namespace fp8_block_gemv;
++  constexpr uint32_t kKPerWarp = kBlocksPerWarp * kBlockK;
++  constexpr uint32_t kKPerCta = kNumWarps * kKPerWarp;
++  // +16 bytes per row keeps the 16-byte fragment loads of the 8 activation rows on
++  // distinct bank groups.
++  constexpr uint32_t kXRowBytes = kKPerWarp + 16;
++  static_assert(K == kSplit * kKPerCta, "K must split evenly over CTAs, warps and blocks");
++  static_assert(kM >= 1 && kM <= kMmaN, "1..8 activation rows");
++
++  __shared__ __align__(16) uint8_t s_xq[kNumWarps][kM][kXRowBytes];
++  __shared__ float s_xs[kNumWarps][kM][kBlocksPerWarp];
++  __shared__ float s_red[kNumWarps][kTileN][kMmaN];
++  __shared__ int32_t s_last;
++
++  const uint32_t warp = threadIdx.x / 32;
++  const uint32_t lane = threadIdx.x % 32;
++  const uint32_t group = lane / 4;  // weight rows group, group + 8; activation row group
++  const uint32_t quad = lane % 4;   // 32-byte slice of each 128 block
++  const uint32_t tile = blockIdx.x / kSplit;
++  const uint32_t split = blockIdx.x % kSplit;
++  const uint32_t n0 = tile * kTileN;
++  const uint32_t k0 = split * kKPerCta + warp * kKPerWarp;
++
++  // The weights do not depend on the preceding kernel: issue every load of this warp
++  // before waiting for it.
++  uint4 wv[kBlocksPerWarp][4];
++  const uint8_t* w_lo = w + static_cast<size_t>(n0 + group) * K + k0 + quad * 32;
++  const uint8_t* w_hi = w_lo + static_cast<size_t>(8) * K;
++#pragma unroll
++  for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++    wv[j][0] = load_weight(w_lo + j * kBlockK);
++    wv[j][1] = load_weight(w_lo + j * kBlockK + 16);
++    wv[j][2] = load_weight(w_hi + j * kBlockK);
++    wv[j][3] = load_weight(w_hi + j * kBlockK + 16);
++  }
++  float w_scale[kBlocksPerWarp][2];
++#pragma unroll
++  for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++    const uint32_t kb = (k0 + j * kBlockK) / kBlockK;
++    const int64_t col = static_cast<int64_t>(kb / 4) * sf_stride;
++    const uint32_t shift = (kb % 4) * 8;
++    w_scale[j][0] = pow2(static_cast<int32_t>((static_cast<uint32_t>(w_sf[n0 + group + col]) >> shift) & 0xff) - 127);
++    w_scale[j][1] =
++        pow2(static_cast<int32_t>((static_cast<uint32_t>(w_sf[n0 + group + 8 + col]) >> shift) & 0xff) - 127);
++  }
++
++  device::PDLWaitPrimary<kUsePDL>();
++
++  // Quantize this warp's slice of the activations: lane i holds 4 values of a block.
++  // Every load is issued before the first reduction needs one.
++  uint2 raw[kM][kBlocksPerWarp];
++#pragma unroll
++  for (uint32_t m = 0; m < kM; ++m) {
++#pragma unroll
++    for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++      raw[m][j] = *reinterpret_cast<const uint2*>(x + m * ld_x + k0 + j * kBlockK + lane * 4);
++    }
++  }
++#pragma unroll
++  for (uint32_t m = 0; m < kM; ++m) {
++#pragma unroll
++    for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++      const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[m][j].x));
++      const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[m][j].y));
++      float amax = fmaxf(fmaxf(fabsf(v01.x), fabsf(v01.y)), fmaxf(fabsf(v23.x), fabsf(v23.y)));
++      amax = fmaxf(amax, 1e-10f);
++      const int32_t e = 0; (void)amax;
++      const float scale = pow2(-e);
++      float2 q01 = {v01.x * scale, v01.y * scale};
++      float2 q23 = {v23.x * scale, v23.y * scale};
++      q01.x = fminf(fmaxf(q01.x, -448.0f), 448.0f);
++      q01.y = fminf(fmaxf(q01.y, -448.0f), 448.0f);
++      q23.x = fminf(fmaxf(q23.x, -448.0f), 448.0f);
++      q23.y = fminf(fmaxf(q23.y, -448.0f), 448.0f);
++      const uint32_t lo = __nv_cvt_float2_to_fp8x2(q01, __NV_SATFINITE, __NV_E4M3);
++      const uint32_t hi = __nv_cvt_float2_to_fp8x2(q23, __NV_SATFINITE, __NV_E4M3);
++      *reinterpret_cast<uint32_t*>(&s_xq[warp][m][j * kBlockK + lane * 4]) = lo | (hi << 16);
++      if (lane == 0) {
++        s_xs[warp][m][j] = pow2(e);
++      }
++    }
++  }
++  __syncwarp();
++
++  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++  for (uint32_t j = 0; j < kBlocksPerWarp; ++j) {
++    uint4 xv0 = make_uint4(0, 0, 0, 0);
++    uint4 xv1 = make_uint4(0, 0, 0, 0);
++    if (group < kM) {
++      const uint8_t* xrow = &s_xq[warp][group][j * kBlockK + quad * 32];
++      xv0 = *reinterpret_cast<const uint4*>(xrow);
++      xv1 = *reinterpret_cast<const uint4*>(xrow + 16);
++    }
++    // k step s uses bytes [8s, 8s + 8) of each thread's 32: the first word as a0 / a1 /
++    // b0, the second as a2 / a3 / b1.
++    const uint32_t wl[8] = {
++        wv[j][0].x, wv[j][0].y, wv[j][0].z, wv[j][0].w, wv[j][1].x, wv[j][1].y, wv[j][1].z, wv[j][1].w};
++    const uint32_t wh[8] = {
++        wv[j][2].x, wv[j][2].y, wv[j][2].z, wv[j][2].w, wv[j][3].x, wv[j][3].y, wv[j][3].z, wv[j][3].w};
++    const uint32_t xw[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (uint32_t s = 0; s < 4; ++s) {
++      const uint32_t a[4] = {wl[2 * s], wh[2 * s], wl[2 * s + 1], wh[2 * s + 1]};
++      const uint32_t b[2] = {xw[2 * s], xw[2 * s + 1]};
++      mma_e4m3(d, a, b);
++    }
++    // d[0], d[1]: row group, columns 2 quad, 2 quad + 1; d[2], d[3]: row group + 8.
++    const uint32_t c0 = 2 * quad;
++    const float xs0 = c0 < kM ? s_xs[warp][c0][j] : 0.0f;
++    const float xs1 = c0 + 1 < kM ? s_xs[warp][c0 + 1][j] : 0.0f;
++    acc[0] = fmaf(d[0], xs0 * w_scale[j][0], acc[0]);
++    acc[1] = fmaf(d[1], xs1 * w_scale[j][0], acc[1]);
++    acc[2] = fmaf(d[2], xs0 * w_scale[j][1], acc[2]);
++    acc[3] = fmaf(d[3], xs1 * w_scale[j][1], acc[3]);
++  }
++
++  s_red[warp][group][2 * quad] = acc[0];
++  s_red[warp][group][2 * quad + 1] = acc[1];
++  s_red[warp][group + 8][2 * quad] = acc[2];
++  s_red[warp][group + 8][2 * quad + 1] = acc[3];
++  __syncthreads();
++
++  // The tile's (row, column) entries, summed over the warps in order; a CTA of
++  // fewer than 128 threads takes several entries per thread.
++  constexpr uint32_t kThreads = kNumWarps * 32;
++  constexpr uint32_t kEntries = kTileN * kMmaN;
++  constexpr uint32_t kEntriesPerThread = (kEntries + kThreads - 1) / kThreads;
++  const uint32_t t = threadIdx.x;
++  float sum[kEntriesPerThread];
++#pragma unroll
++  for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++    const uint32_t e = t + i * kThreads;
++    sum[i] = 0.0f;
++    if (e < kEntries) {
++#pragma unroll
++      for (uint32_t w = 0; w < kNumWarps; ++w) {
++        sum[i] += s_red[w][e / kMmaN][e % kMmaN];
++      }
++    }
++  }
++
++  if constexpr (kSplit == 1) {
++#pragma unroll
++    for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++      const uint32_t e = t + i * kThreads;
++      if (e < kEntries && e % kMmaN < kM) {
++        out[(e % kMmaN) * ld_out + n0 + e / kMmaN] = __float2bfloat16_rn(sum[i]);
++      }
++    }
++  } else {
++    float* tile_partial = partial + static_cast<size_t>(tile) * kSplit * kEntries;
++#pragma unroll
++    for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++      const uint32_t e = t + i * kThreads;
++      if (e < kEntries) {
++        tile_partial[split * kEntries + e] = sum[i];
++      }
++    }
++    __threadfence();
++    __syncthreads();
++    if (t == 0) {
++      s_last = atomicAdd(counter + tile, 1) == static_cast<int32_t>(kSplit - 1);
++    }
++    __syncthreads();
++    if (s_last) {
++      __threadfence();
++#pragma unroll
++      for (uint32_t i = 0; i < kEntriesPerThread; ++i) {
++        const uint32_t e = t + i * kThreads;
++        if (e < kEntries && e % kMmaN < kM) {
++          float total = 0.0f;
++#pragma unroll
++          for (uint32_t s = 0; s < kSplit; ++s) {
++            total += __ldcg(tile_partial + s * kEntries + e);
++          }
++          out[(e % kMmaN) * ld_out + n0 + e / kMmaN] = __float2bfloat16_rn(total);
++        }
++      }
++      if (t == 0) {
++        counter[tile] = 0;
++      }
++    }
++  }
++  device::PDLTriggerSecondary<kUsePDL>();
++}
++
++/**
++ * \brief Launch fp8_block_gemv_nq_kernel on validated tensors.
++ *
++ * \param x       [kM, K] bf16, last dim contiguous, 8-byte aligned rows
++ * \param w       [N, K] fp8 e4m3, contiguous
++ * \param w_sf    [N, ceil(K / 512)] int32 packed UE8M0, strides (1, sf_stride)
++ * \param partial [N / 16 * kSplit * 128] fp32 scratch
++ * \param counter [N / 16] int32, zero-initialized
++ * \param out     [kM, N] bf16, last dim contiguous
++ */
++template <uint32_t kM, uint32_t K, uint32_t kNumWarps, uint32_t kBlocksPerWarp, uint32_t kSplit, bool kUsePDL>
++struct Fp8BlockGemvNQ {
++  static void
++  run(const tvm::ffi::TensorView x,
++      const tvm::ffi::TensorView w,
++      const tvm::ffi::TensorView w_sf,
++      const tvm::ffi::TensorView partial,
++      const tvm::ffi::TensorView counter,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto N = SymbolicSize{"N"};
++    auto ld_x = SymbolicSize{"ld_x"};
++    auto ld_out = SymbolicSize{"ld_out"};
++    auto sf_k = SymbolicSize{"sf_k"};
++    auto sf_stride = SymbolicSize{"sf_stride"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    TensorMatcher({kM, K}).with_strides({ld_x, 1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(
++        x);
++    TensorMatcher({N, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(w);
++    TensorMatcher({N, sf_k}).with_strides({1, sf_stride}).with_dtype<int32_t>().with_device(device).verify(w_sf);
++    TensorMatcher({kM, N}).with_strides({ld_out, 1}).with_dtype<bf16_t>().with_device(device).verify(out);
++    const int64_t n = N.unwrap();
++    CHECK_HOST(n % fp8_block_gemv::kTileN == 0) << "N must be a multiple of 16, got " << n;
++    CHECK_HOST(sf_k.unwrap() * 4 * fp8_block_gemv::kBlockK >= K) << "w_sf covers too few K blocks";
++    const int64_t tiles = n / fp8_block_gemv::kTileN;
++    if constexpr (kSplit > 1) {
++      TensorMatcher({tiles * kSplit * fp8_block_gemv::kTileN * fp8_block_gemv::kMmaN})
++          .with_dtype<fp32_t>()
++          .with_device(device)
++          .verify(partial);
++      TensorMatcher({tiles}).with_dtype<int32_t>().with_device(device).verify(counter);
++    }
++    LaunchKernel(static_cast<uint32_t>(tiles * kSplit), kNumWarps * 32, device.unwrap())
++        .enable_pdl(kUsePDL)(
++            fp8_block_gemv_nq_kernel<kM, K, kNumWarps, kBlocksPerWarp, kSplit, kUsePDL>,
++            static_cast<bf16_t*>(out.data_ptr()),
++            ld_out.unwrap(),
++            static_cast<const bf16_t*>(x.data_ptr()),
++            ld_x.unwrap(),
++            static_cast<const uint8_t*>(w.data_ptr()),
++            static_cast<const int32_t*>(w_sf.data_ptr()),
++            sf_stride.unwrap(),
++            static_cast<float*>(partial.data_ptr()),
++            static_cast<int32_t*>(counter.data_ptr()));
++  }
++};
++
++}  // namespace sglang
+diff --git a/sgl_nvidia_mega/glm5_5/csrc/grid_barrier_bench.cuh b/sgl_nvidia_mega/glm5_5/csrc/grid_barrier_bench.cuh
+new file mode 100644
+index 0000000..6105d8a
+--- /dev/null
++++ b/sgl_nvidia_mega/glm5_5/csrc/grid_barrier_bench.cuh
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: Apache-2.0
++// Grid barrier latency microbench: num_stages back-to-back barriers in one persistent grid.
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++#include <sgl_kernel/utils.cuh>
++#include <tvm/ffi/container/tensor.h>
++#include <cooperative_groups.h>
++#include <cstdint>
++
++namespace sglang {
++namespace gbar {
++
++__device__ __forceinline__ int32_t ld_relaxed(const int32_t* p) {
++  int32_t v;
++  asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++  return v;
++}
++__device__ __forceinline__ int32_t ld_volatile(const int32_t* p) {
++  int32_t v;
++  asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++  return v;
++}
++__device__ __forceinline__ void st_release(int32_t* p, int32_t v) {
++  asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
++__device__ __forceinline__ void red_release_add(int32_t* p, int32_t v) {
++  asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
++
++// mode 0: per-CTA flags, warp 0 polls all with relaxed loads; 1: one counter per stage, thread 0 polls (relaxed);
++// 2: cooperative_groups grid.sync(); 3: one counter, thread 0 polls with ld.volatile; 4: per-CTA flags, volatile polls
++template <int kMode>
++__global__ void __launch_bounds__(288, 1) gbar_kernel(int32_t* flags, int32_t num_stages) {
++  const int32_t G = gridDim.x, b = blockIdx.x;
++  const uint32_t lane = threadIdx.x % 32, warp = threadIdx.x / 32;
++  for (int32_t s = 0; s < num_stages; ++s) {
++    if constexpr (kMode == 2) {
++      cooperative_groups::this_grid().sync();
++      continue;
++    }
++    if (s > 0) {
++      if constexpr (kMode == 0 || kMode == 4) {
++        if (warp == 0) {
++          const int32_t* f = flags + static_cast<size_t>(s - 1) * G;
++          bool all = false;
++          while (!all) {
++            int32_t v[8];
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++              const int32_t c = lane + r * 32;
++              v[r] = c < G ? (kMode == 0 ? ld_relaxed(f + c) : ld_volatile(f + c)) : 1;
++            }
++            bool ok = true;
++#pragma unroll
++            for (int r = 0; r < 8; ++r) ok &= v[r] == 1;
++            all = __all_sync(0xffffffff, ok);
++          }
++          asm volatile("fence.acq_rel.gpu;" ::: "memory");
++        }
++      } else {
++        if (threadIdx.x == 0) {
++          const int32_t* f = flags + (s - 1);
++          if constexpr (kMode == 1)
++            while (ld_relaxed(f) < G) {
++            }
++          else
++            while (ld_volatile(f) < G) {
++            }
++          asm volatile("fence.acq_rel.gpu;" ::: "memory");
++        }
++      }
++      __syncthreads();
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++      if constexpr (kMode == 0 || kMode == 4)
++        st_release(flags + static_cast<size_t>(s) * G + b, 1);
++      else
++        red_release_add(flags + s, 1);
++    }
++  }
++}
++
++template <int kMode>
++struct GBar {
++  static void run(const tvm::ffi::TensorView flags, const tvm::ffi::TensorView stages) {
++    using namespace host;
++    int dev = 0, sms = 0;
++    cudaGetDevice(&dev);
++    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++    LaunchKernel(static_cast<uint32_t>(sms), 288, flags.device(), 200 * 1024 * 0)
++        .enable_cooperative(true)(gbar_kernel<kMode>, static_cast<int32_t*>(flags.data_ptr()),
++                                  static_cast<int32_t>(stages.size(0)));
++  }
++};
++
++}  // namespace gbar
++}  // namespace sglang
+diff --git a/sgl_nvidia_mega/glm5_5/csrc/persistent_gemv_chain.cuh b/sgl_nvidia_mega/glm5_5/csrc/persistent_gemv_chain.cuh
+new file mode 100644
+index 0000000..02c2560
+--- /dev/null
++++ b/sgl_nvidia_mega/glm5_5/csrc/persistent_gemv_chain.cuh
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: Apache-2.0
++// GLM-5.5 exploration (docs/models/glm5_5.md): a persistent kernel running a chain of dependent FP8 block GEMVs, one CTA
++// per SM. A producer warp streams every weight chunk this CTA will need into a shared-
++// memory ring with TMA bulk copies, ahead of the activation dependency. Eight consumer
++// warps wait for the previous stage (one arrival counter per stage, polled by one thread),
++// load its bf16 output and quantize it (UE8M0 per 128, e4m3, as fp8_block_gemv), and
++// multiply each owned 16-row tile over its full K (chunks of 2048) with mma.sync, writing
++// bf16 directly. Measured slower than the PDL-chained fp8_block_gemv (19.2 against
++// 13.9 us per layer of three GEMVs at 4 rows, TP8); kept as the reference for that result.
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++
++namespace sglang {
++namespace pgemv2 {
++
++inline constexpr uint32_t kChunk = 2048;
++inline constexpr uint32_t kTileN = 16;
++inline constexpr uint32_t kRowStride = kChunk + 16;
++inline constexpr uint32_t kConsumerWarps = 8;
++inline constexpr uint32_t kWarpK = kChunk / kConsumerWarps;  // 256: two 128 blocks per warp per chunk
++inline constexpr uint32_t kThreads = (kConsumerWarps + 1) * 32;
++
++struct Stage {
++  const uint8_t* w;   // [n, k] e4m3
++  const int32_t* sf;  // packed UE8M0, element (row, k / 512) at row + (k / 512) * sf_stride
++  int64_t sf_stride;
++  int32_t n;
++  int32_t k;
++  __nv_bfloat16* out;      // [kM, ld_out]
++  const __nv_bfloat16* in;  // [kM, ld_in], the first k columns
++  int32_t ld_out;
++  int32_t ld_in;
++};
++
++SGL_DEVICE float pow2(int32_t e) {
++  return __uint_as_float(static_cast<uint32_t>(e + 127) << 23);
++}
++SGL_DEVICE int32_t log2_ceil(float x) {
++  const uint32_t bits = __float_as_uint(x);
++  return static_cast<int32_t>((bits >> 23) & 0xff) - 127 + ((bits & 0x7fffff) != 0);
++}
++SGL_DEVICE void mma_e4m3(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++SGL_DEVICE uint32_t smem_u32(const void* p) {
++  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
++}
++SGL_DEVICE void mbar_init(uint64_t* bar, uint32_t count) {
++  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
++}
++SGL_DEVICE void mbar_arrive(uint64_t* bar) {
++  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
++}
++SGL_DEVICE void mbar_expect_tx(uint64_t* bar, uint32_t bytes) {
++  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
++}
++SGL_DEVICE void mbar_wait(uint64_t* bar, uint32_t parity) {
++  uint32_t ok = 0;
++  do {
++    asm volatile(
++        "{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
++        : "=r"(ok)
++        : "r"(smem_u32(bar)), "r"(parity)
++        : "memory");
++  } while (!ok);
++}
++SGL_DEVICE void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
++  asm volatile(
++      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(smem_u32(dst)),
++      "l"(src),
++      "r"(bytes),
++      "r"(smem_u32(bar))
++      : "memory");
++}
++SGL_DEVICE void consumers_sync() {
++  asm volatile("bar.sync 1, %0;" ::"n"(kConsumerWarps * 32) : "memory");
++}
++SGL_DEVICE int32_t ld_acquire(const int32_t* p) {
++  int32_t v;
++  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++  return v;
++}
++SGL_DEVICE int32_t ld_relaxed(const int32_t* p) {
++  int32_t v;
++  asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++  return v;
++}
++SGL_DEVICE void st_release(int32_t* p, int32_t v) {
++  asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
++SGL_DEVICE uint64_t gtime() {
++  uint64_t t;
++  asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
++  return t;
++}
++
++#define TS(k)                                                                         \
++  do {                                                                                \
++    if (ts != nullptr && threadIdx.x == 0)                                            \
++      ts[(static_cast<size_t>(s) * gridDim.x + blockIdx.x) * 6 + (k)] = gtime();      \
++  } while (0)
++
++/// kMaxC: chunks of the widest K; kMaxItems: tiles per CTA in the widest stage.
++template <uint32_t kM, uint32_t kSlots, uint32_t kMaxC, uint32_t kMaxItems, bool kNoWeights = false>
++__global__ void __launch_bounds__(kThreads, 1) pgemv_chain2_kernel(
++    const Stage* __restrict__ stages, int32_t num_stages, int32_t* flags, int32_t epoch, uint64_t* ts) {
++  extern __shared__ __align__(128) uint8_t smem[];
++  uint8_t* ring = smem;
++  uint8_t* p = smem + kSlots * kTileN * kRowStride;
++  auto* s_xq = reinterpret_cast<uint8_t(*)[kMaxC][kM][kWarpK]>(p);
++  p += kConsumerWarps * kMaxC * kM * kWarpK;
++  auto* s_xs = reinterpret_cast<float(*)[kMaxC][kM][2]>(p);
++  p += kConsumerWarps * kMaxC * kM * 2 * 4;
++  auto* s_red = reinterpret_cast<float(*)[kConsumerWarps][kTileN][8]>(p);
++  __shared__ __align__(8) uint64_t full[kSlots];
++  __shared__ __align__(8) uint64_t empty[kSlots];
++
++  const uint32_t warp = threadIdx.x / 32;
++  const uint32_t lane = threadIdx.x % 32;
++  const int32_t G = static_cast<int32_t>(gridDim.x);
++  const int32_t b = static_cast<int32_t>(blockIdx.x);
++
++  if (threadIdx.x == 0) {
++    for (uint32_t i = 0; i < kSlots; ++i) {
++      mbar_init(&full[i], 1);
++      mbar_init(&empty[i], kConsumerWarps);
++    }
++    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
++    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
++  }
++  __syncthreads();
++
++  if (warp == kConsumerWarps) {
++    if constexpr (kNoWeights) return;
++    uint32_t use = 0;
++    for (int32_t s = 0; s < num_stages; ++s) {
++      const Stage st = stages[s];
++      const int32_t C = st.k / static_cast<int32_t>(kChunk);
++      const int32_t tiles = st.n / static_cast<int32_t>(kTileN);
++      for (int32_t tile = b; tile < tiles; tile += G) {
++        for (int32_t kc = 0; kc < C; ++kc, ++use) {
++          const uint32_t slot = use % kSlots;
++          if (use >= kSlots) mbar_wait(&empty[slot], ((use / kSlots) - 1) & 1);
++          if (lane == 0) mbar_expect_tx(&full[slot], kTileN * kChunk);
++          __syncwarp();
++          if (lane < kTileN) {
++            bulk_g2s(
++                ring + (slot * kTileN + lane) * kRowStride,
++                st.w + static_cast<size_t>(tile * kTileN + lane) * st.k + static_cast<size_t>(kc) * kChunk,
++                kChunk,
++                &full[slot]);
++          }
++        }
++      }
++    }
++    return;
++  }
++
++  const uint32_t group = lane / 4;
++  const uint32_t quad = lane % 4;
++  uint32_t use = 0;
++  for (int32_t s = 0; s < num_stages; ++s) {
++    const Stage st = stages[s];
++    const int32_t C = st.k / static_cast<int32_t>(kChunk);
++    const int32_t tiles = st.n / static_cast<int32_t>(kTileN);
++    const int32_t mine = tiles > b ? (tiles - b + G - 1) / G : 0;
++    TS(0);
++    if (mine > 0) {
++      float w_scale[kMaxItems][kMaxC][2][2];
++#pragma unroll
++      for (uint32_t t = 0; t < kMaxItems; ++t) {
++#pragma unroll
++        for (uint32_t c = 0; c < kMaxC; ++c) {
++          if (static_cast<int32_t>(t) < mine && static_cast<int32_t>(c) < C) {
++            const int32_t n0 = (b + static_cast<int32_t>(t) * G) * kTileN;
++#pragma unroll
++            for (uint32_t j = 0; j < 2; ++j) {
++              const uint32_t kb = (c * kChunk + warp * kWarpK) / 128 + j;
++              const int64_t col = static_cast<int64_t>(kb / 4) * st.sf_stride;
++              const uint32_t shift = (kb % 4) * 8;
++              w_scale[t][c][j][0] = pow2(
++                  static_cast<int32_t>((static_cast<uint32_t>(__ldg(st.sf + n0 + group + col)) >> shift) & 0xff) - 127);
++              w_scale[t][c][j][1] = pow2(
++                  static_cast<int32_t>((static_cast<uint32_t>(__ldg(st.sf + n0 + group + 8 + col)) >> shift) & 0xff) -
++                  127);
++            }
++          }
++        }
++      }
++
++      if (s > 0) {
++        if (threadIdx.x == 0) {
++          // One arrival counter per stage, polled by one thread (bench_gbar: 1.1 us per barrier
++          // against 3.7 us for per-CTA flags polled by a warp), then one acquire fence.
++          const int32_t* f = flags + (s - 1);
++          while (ld_relaxed(f) < G * epoch) {
++          }
++          asm volatile("fence.acq_rel.gpu;" ::: "memory");
++        }
++        consumers_sync();
++      }
++      TS(1);
++
++      // Every load of this warp's activation slices first, then the per-128 quantization.
++      uint2 raw[kMaxC][kM][2];
++#pragma unroll
++      for (uint32_t c = 0; c < kMaxC; ++c) {
++#pragma unroll
++        for (uint32_t m = 0; m < kM; ++m) {
++#pragma unroll
++          for (uint32_t j = 0; j < 2; ++j) {
++            raw[c][m][j] = static_cast<int32_t>(c) < C
++                               ? __ldcg(reinterpret_cast<const uint2*>(
++                                     st.in + static_cast<size_t>(m) * st.ld_in + c * kChunk + warp * kWarpK + j * 128 +
++                                     lane * 4))
++                               : make_uint2(0, 0);
++          }
++        }
++      }
++#pragma unroll
++      for (uint32_t c = 0; c < kMaxC; ++c) {
++        if (static_cast<int32_t>(c) >= C) continue;
++#pragma unroll
++        for (uint32_t m = 0; m < kM; ++m) {
++#pragma unroll
++          for (uint32_t j = 0; j < 2; ++j) {
++            const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[c][m][j].x));
++            const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[c][m][j].y));
++            float amax = fmaxf(fmaxf(fabsf(v01.x), fabsf(v01.y)), fmaxf(fabsf(v23.x), fabsf(v23.y)));
++            amax = fmaxf(amax, 1e-10f);
++#pragma unroll
++            for (uint32_t off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
++            const int32_t e = log2_ceil(amax * (1.0f / 448.0f));
++            const float scale = pow2(-e);
++            float2 q01 = {fminf(fmaxf(v01.x * scale, -448.f), 448.f), fminf(fmaxf(v01.y * scale, -448.f), 448.f)};
++            float2 q23 = {fminf(fmaxf(v23.x * scale, -448.f), 448.f), fminf(fmaxf(v23.y * scale, -448.f), 448.f)};
++            const uint32_t lo = __nv_cvt_float2_to_fp8x2(q01, __NV_SATFINITE, __NV_E4M3);
++            const uint32_t hi = __nv_cvt_float2_to_fp8x2(q23, __NV_SATFINITE, __NV_E4M3);
++            *reinterpret_cast<uint32_t*>(&s_xq[warp][c][m][j * 128 + lane * 4]) = lo | (hi << 16);
++            if (lane == 0) s_xs[warp][c][m][j] = pow2(e);
++          }
++        }
++      }
++      __syncwarp();
++      TS(2);
++
++#pragma unroll
++      for (uint32_t t = 0; t < kMaxItems; ++t) {
++        if (static_cast<int32_t>(t) >= mine) continue;
++        float acc[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++        for (uint32_t c = 0; c < kMaxC; ++c) {
++          if (static_cast<int32_t>(c) >= C) continue;
++          const uint32_t u = use + t * static_cast<uint32_t>(C) + c;
++          const uint32_t slot = u % kSlots;
++          if constexpr (!kNoWeights) mbar_wait(&full[slot], (u / kSlots) & 1);
++          const uint8_t* wt = ring + slot * kTileN * kRowStride;
++#pragma unroll
++          for (uint32_t j = 0; j < 2; ++j) {
++            const uint32_t kl = warp * kWarpK + j * 128 + quad * 32;
++            const uint4 l0 = *reinterpret_cast<const uint4*>(wt + group * kRowStride + kl);
++            const uint4 l1 = *reinterpret_cast<const uint4*>(wt + group * kRowStride + kl + 16);
++            const uint4 h0 = *reinterpret_cast<const uint4*>(wt + (group + 8) * kRowStride + kl);
++            const uint4 h1 = *reinterpret_cast<const uint4*>(wt + (group + 8) * kRowStride + kl + 16);
++            uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
++            if (group < kM) {
++              const uint8_t* xrow = &s_xq[warp][c][group][j * 128 + quad * 32];
++              xv0 = *reinterpret_cast<const uint4*>(xrow);
++              xv1 = *reinterpret_cast<const uint4*>(xrow + 16);
++            }
++            const uint32_t wl[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
++            const uint32_t wh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
++            const uint32_t xw[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
++            float d[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++            for (uint32_t q = 0; q < 4; ++q) {
++              const uint32_t a[4] = {wl[2 * q], wh[2 * q], wl[2 * q + 1], wh[2 * q + 1]};
++              const uint32_t bb[2] = {xw[2 * q], xw[2 * q + 1]};
++              mma_e4m3(d, a, bb);
++            }
++            const uint32_t c0 = 2 * quad;
++            const float xs0 = c0 < kM ? s_xs[warp][c][c0][j] : 0.f;
++            const float xs1 = c0 + 1 < kM ? s_xs[warp][c][c0 + 1][j] : 0.f;
++            acc[0] = fmaf(d[0], xs0 * w_scale[t][c][j][0], acc[0]);
++            acc[1] = fmaf(d[1], xs1 * w_scale[t][c][j][0], acc[1]);
++            acc[2] = fmaf(d[2], xs0 * w_scale[t][c][j][1], acc[2]);
++            acc[3] = fmaf(d[3], xs1 * w_scale[t][c][j][1], acc[3]);
++          }
++          __syncwarp();
++          if (!kNoWeights && lane == 0) mbar_arrive(&empty[slot]);
++        }
++        s_red[t][warp][group][2 * quad] = acc[0];
++        s_red[t][warp][group][2 * quad + 1] = acc[1];
++        s_red[t][warp][group + 8][2 * quad] = acc[2];
++        s_red[t][warp][group + 8][2 * quad + 1] = acc[3];
++      }
++      use += static_cast<uint32_t>(mine * C);
++      TS(3);
++      consumers_sync();
++      for (uint32_t e = threadIdx.x; e < static_cast<uint32_t>(mine) * kTileN * 8; e += kConsumerWarps * 32) {
++        const uint32_t t = e / (kTileN * 8), r = (e / 8) % kTileN, m = e % 8;
++        if (m < kM) {
++          const int32_t n0 = (b + static_cast<int32_t>(t) * G) * kTileN;
++          float sum = 0.f;
++#pragma unroll
++          for (uint32_t w = 0; w < kConsumerWarps; ++w) sum += s_red[t][w][r][m];
++          st.out[static_cast<size_t>(m) * st.ld_out + n0 + r] = __float2bfloat16_rn(sum);
++        }
++      }
++    }
++    consumers_sync();
++    TS(4);
++    if (threadIdx.x == 0) {
++      asm volatile("red.release.gpu.global.add.s32 [%0], 1;" ::"l"(flags + s) : "memory");
++    }
++  }
++}
++
++template <uint32_t kM, uint32_t kSlots, uint32_t kMaxC, uint32_t kMaxItems, bool kNoWeights = false>
++struct PgemvChain2 {
++  static constexpr size_t kSmem = kSlots * kTileN * kRowStride + kConsumerWarps * kMaxC * kM * kWarpK +
++                                  kConsumerWarps * kMaxC * kM * 2 * 4 + kMaxItems * kConsumerWarps * kTileN * 8 * 4;
++  static void run(
++      const tvm::ffi::TensorView stages,
++      const tvm::ffi::TensorView flags,
++      const tvm::ffi::TensorView epoch,
++      const tvm::ffi::TensorView ts) {
++    using namespace host;
++    const int32_t num_stages = static_cast<int32_t>(stages.size(0) / sizeof(Stage));
++    int dev = 0, sms = 0;
++    cudaGetDevice(&dev);
++    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++    auto kernel = pgemv_chain2_kernel<kM, kSlots, kMaxC, kMaxItems, kNoWeights>;
++    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
++    LaunchKernel(static_cast<uint32_t>(sms), kThreads, flags.device(), kSmem)
++        .enable_cooperative(true)(
++            kernel,
++            static_cast<const Stage*>(stages.data_ptr()),
++            num_stages,
++            static_cast<int32_t*>(flags.data_ptr()),
++            static_cast<int32_t>(epoch.size(0)),
++            ts.size(0) > 1 ? static_cast<uint64_t*>(ts.data_ptr()) : nullptr);
++  }
++};
++
++}  // namespace pgemv2
++}  // namespace sglang
+-- 
+2.50.1 (Apple Git-155)
+

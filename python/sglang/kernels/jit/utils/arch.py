@@ -47,7 +47,7 @@ class CompileArch(msgspec.Struct, frozen=True):
 
 
 @cache_once
-def _jit_cuda_version() -> tuple[int, ...]:
+def jit_cuda_version() -> tuple[int, ...]:
     """CUDA version of the nvcc that JIT builds actually run.
 
     The target has to match the compiler, not the toolkit PyTorch was built
@@ -94,7 +94,7 @@ def _cuda_arch_suffix(major: int, minor: int) -> str:
     if major == 9:
         return "a"
     if major == 12:
-        if minor == 0 and _jit_cuda_version() >= (12, 9):
+        if minor == 0 and jit_cuda_version() >= (12, 9):
             return "f"
         return "a"
     if major >= 10:
