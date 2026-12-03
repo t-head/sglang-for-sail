@@ -708,6 +708,8 @@ class SpecSamplingMaskKit:
     """return_sampling_mask on a mixed greedy/sampling batch: one mask per output
     token, each output token inside its mask, and greedy rows as singletons."""
 
+    sampling_mask_timeout = 60
+
     def test_sampling_mask(self):
         response = requests.post(
             self.base_url + "/generate",
@@ -737,7 +739,7 @@ class SpecSamplingMaskKit:
                     "support",
                 ],
             },
-            timeout=60,
+            timeout=self.sampling_mask_timeout,
         )
         self.assertEqual(response.status_code, 200, response.text)
         outputs = response.json()

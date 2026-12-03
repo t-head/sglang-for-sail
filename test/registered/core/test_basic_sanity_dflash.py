@@ -44,6 +44,8 @@ class TestBasicSanityDFlash(
 
     model = DEFAULT_TARGET_MODEL_DFLASH
     mmlu_accept_length_thres = 2.8
+    # The first DFlash sampling-mask request can take over a minute on PPU.
+    sampling_mask_timeout = 180
 
     attention_backend = "triton"
     draft_attention_backend = "triton"
