@@ -111,11 +111,11 @@ class TestDsaKOnlyPPU(CustomTestCase):
         self.stack.enter_context(envs.SGLANG_OPT_USE_TOPK_V2.override(False))
         self.stack.enter_context(envs.SGLANG_DSA_FUSE_TOPK.override(True))
 
-    def _indexer(self, dtype, fusion, *, skip_rope=False):
+    def _indexer(self, dtype, fusion, *, skip_rope=False, heads=32, neox=False):
         idx = self.dsa.Indexer.__new__(self.dsa.Indexer)
         torch.nn.Module.__init__(idx)
         idx.head_dim, idx.rope_head_dim = 128, 64
-        idx.n_heads, idx.hidden_size, idx.q_lora_rank = 32, 256, 128
+        idx.n_heads, idx.hidden_size, idx.q_lora_rank = heads, 256, 128
         idx.index_topk, idx.block_size, idx.scale_fmt = 2048, 128, None
         idx.softmax_scale = 128**-0.5
         idx.use_fp4 = dtype == "mxfp4"
@@ -132,7 +132,7 @@ class TestDsaKOnlyPPU(CustomTestCase):
 
         idx.k_norm = LayerNorm(128).cuda()
         idx.rotary_emb = self.rope_cls(
-            64, 64, 8192, 10000, False, torch.bfloat16
+            64, 64, 8192, 10000, neox, torch.bfloat16
         ).cuda()
 
         def weight(out, inp):
@@ -140,14 +140,46 @@ class TestDsaKOnlyPPU(CustomTestCase):
                 out, inp, device="cuda", dtype=torch.bfloat16
             ) / math.sqrt(inp)
 
-        wk, gate = weight(128, 256), weight(32, 256)
+        wk, gate = weight(128, 256), weight(heads, 256)
         if fusion:
             idx.wk_weights_proj = _Projection(torch.cat((wk, gate)))
         else:
             idx.wk = _Projection(wk)
             idx.weights_proj = _Projection(gate)
-        idx.wq_b = _Projection(weight(32 * 128, 128))
+        idx.wq_b = _Projection(weight(heads * 128, 128))
         return idx
+
+    def test_neox_fp4_prefill_matches_separate_query_and_key_cache(self):
+        if self.dsa.get_device_sm() != 89:
+            self.skipTest("NeoX FP4 fusion requires an M890 PPU")
+        from sglang.kernels.ops.attention.dsa.triton_kernel import (
+            downcast_to_mxfp4_indexer,
+        )
+
+        idx = self._indexer("mxfp4", False, heads=64, neox=True)
+        batch, _, x, q_lora, positions = self._batch(prefill=True)
+        reference, candidate = _Pool("mxfp4"), _Pool("mxfp4")
+        with patch.object(self.dsa, "get_is_capture_mode", return_value=False):
+            self.assertTrue(idx._use_ppu_index_q(batch, False))
+            self.assertFalse(idx._use_ppu_index_q(batch, True))
+            decode, *_ = self._batch(prefill=False)
+            self.assertFalse(idx._use_ppu_index_q(decode, False))
+            idx.dsa_enable_prefill_cp = True
+            self.assertFalse(idx._use_ppu_index_q(batch, False))
+            idx.dsa_enable_prefill_cp = False
+        with patch.object(self.dsa, "get_is_capture_mode", return_value=True):
+            self.assertFalse(idx._use_ppu_index_q(batch, False))
+
+        query, key, _ = idx._get_q_k_bf16(q_lora, x, positions, False, batch)
+        fused_q, fused_k, _ = idx._get_q_k_bf16(
+            q_lora, x, positions, False, batch, fuse_ppu_index_q=True
+        )
+        for actual, expected in zip(fused_q, downcast_to_mxfp4_indexer(query, -1)):
+            self.assertTrue(torch.equal(actual, expected))
+        for pool, k in ((reference, key), (candidate, fused_k)):
+            with patch.object(self.dsa, "get_token_to_kv_pool", return_value=pool):
+                idx._store_index_k_cache(batch, 0, k, act_quant=self.act_quant)
+        self.assertTrue(torch.equal(reference.buffer, candidate.buffer))
 
     def _batch(self, prefill, *, padded=0):
         if prefill:
