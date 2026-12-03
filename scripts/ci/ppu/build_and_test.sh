@@ -171,6 +171,10 @@ if [[ "$phase" == legacy ]]; then
 else
     python3 "$repo/test/run_suite.py" --hw ppu --suite extra-test-1-gpu-ppu --timeout-per-file 1200 \
         2>&1 | tee "$artifacts/sanity.log"
-    # Require five model sanity files, twelve kernel regressions and the DSA unit file.
-    grep -Fxq 'Test Summary: 18/18 passed' "$artifacts/sanity.log"
+    # Require every registered model, kernel and DSA test file to pass:
+    # 19 enabled files at the current release tip + 2 added by this PR = 21.
+    # Merge order is #633 -> #634 -> #635; when this PR is rebased after the
+    # other two land, the submitter must raise this gate to 25/25 and merge
+    # the suite assertion lists accordingly.
+    grep -Fxq 'Test Summary: 21/21 passed' "$artifacts/sanity.log"
 fi
