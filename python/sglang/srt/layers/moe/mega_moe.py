@@ -684,6 +684,7 @@ def forward_mega_moe_local_experts(
     *,
     group,
     activation_clamp: Optional[float],
+    expert_ids_are_local: bool = False,
 ) -> torch.Tensor:
     import deep_gemm
 
@@ -700,6 +701,7 @@ def forward_mega_moe_local_experts(
                     topk_weights[start : start + cap],
                     group=group,
                     activation_clamp=activation_clamp,
+                    expert_ids_are_local=expert_ids_are_local,
                 )
                 for start in range(0, num_tokens, cap)
             ]
@@ -716,8 +718,14 @@ def forward_mega_moe_local_experts(
         activation="swiglu_step" if ppu else "swiglu",
     )
     if ppu:
-        local_ids = topk_ids.to(torch.int32) - experts._expert_storage_rank * num_local
-        local_ids = torch.where((local_ids >= 0) & (local_ids < num_local), local_ids, -1)
+        local_ids = topk_ids
+        if not expert_ids_are_local:
+            local_ids = (
+                topk_ids.to(torch.int32) - experts._expert_storage_rank * num_local
+            )
+            local_ids = torch.where(
+                (local_ids >= 0) & (local_ids < num_local), local_ids, -1
+            )
         deep_gemm.mega_moe_pre_dispatch(
             hidden_states.contiguous(),
             local_ids.contiguous(),

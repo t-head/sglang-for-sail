@@ -724,6 +724,7 @@ class Envs:
     SGLANG_SAIL_STEP5_FUSED_SWA_DECODE = EnvBool(True)
     # Opt-in M890 Step5 router fusion.
     SGLANG_SAIL_STEP5_FUSED_ROUTER = EnvBool(False)
+    SGLANG_USE_STEP5_MEGA_GATE = EnvBool(True)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBoolWithAlias(

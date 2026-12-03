@@ -10,12 +10,14 @@ import logging
 import re
 import weakref
 from collections.abc import Iterable, Mapping
-from functools import partial
+from functools import cache, partial
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
 import torch
+from packaging.version import Version
 from torch import nn
 
 from sglang.kernels.ops.activation import SiluClampAndMulOp
@@ -180,6 +182,29 @@ class Step5MLP(nn.Module):
         return output
 
 
+# DeepGEMM mega_gate_layout::kNumMaxTokens on PPU.
+_MEGA_GATE_MAX_TOKENS = 1 << 20
+
+
+@cache
+def _get_step5_mega_gate():
+    try:
+        import deep_gemm
+
+        # Earlier PPU builds expose the same symbol with sqrtsoftplus only.
+        if Version(version("deep-gemm")) >= Version("1.1.0+v1.1.0.ppu2.2.1"):
+            gate = getattr(deep_gemm, "bf16_mega_gate", None)
+            if gate is not None:
+                return gate
+    except ImportError:
+        pass
+    logging.getLogger(__name__).warning(
+        "Step5 Mega Gate requires DeepGEMM with PPU sigmoid routing support. "
+        "Using the existing Step5 router."
+    )
+    return None
+
+
 class Step5Router(nn.Module):
     """BF16 gate with FP32 logits, bias and routing weights."""
 
@@ -198,6 +223,17 @@ class Step5Router(nn.Module):
     ) -> None:
         super().__init__()
         self.kernel_routing = kernel_routing
+        self.mega_gate = None
+        if (
+            fused_gate
+            and envs.SGLANG_USE_STEP5_MEGA_GATE.get()
+            and is_sail()
+            and torch.cuda.get_device_capability() == (8, 9)
+            and (hidden_size, num_experts, top_k) == (4096, 352, 8)
+        ):
+            self.mega_gate = _get_step5_mega_gate()
+        self.routed_scaling_factor = routed_scaling_factor
+        self._mega_gate_routing_buffers = None
         self.fused_gate = (
             fused_gate
             and envs.SGLANG_SAIL_STEP5_FUSED_ROUTER.get()
@@ -264,6 +300,92 @@ class Step5Router(nn.Module):
             gating_output, self.router_bias, num_token_non_padded=num_token_non_padded
         )
 
+    def _wait_for_expert_weights(self) -> None:
+        updater = get_global_expert_location_updater()
+        if updater is not None:
+            updater.set_current_layer_id(
+                self.topk.layer_id, is_nextn=self.topk.is_nextn
+            )
+            updater.wait_gpu_stage()
+
+    def try_mega_gate(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: torch.Tensor | None,
+        *,
+        expert_rank: int,
+        num_local_experts: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return rank-local expert IDs and weights for MXFP4 pre-dispatch."""
+        gate = self.mega_gate
+        weight, bias = self.gate.weight, self.router_bias
+        exec_config = get_exec()
+        if (
+            gate is None
+            or not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or not 0 < hidden_states.shape[0] <= _MEGA_GATE_MAX_TOKENS
+            or hidden_states.shape[1] != 4096
+            or hidden_states.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+            or bias.dtype != torch.float32
+            or any(not t.is_contiguous() for t in (hidden_states, weight, bias))
+            or exec_config.deterministic.enable_deterministic_inference
+            or exec_config.features.enable_return_routed_experts
+            or exec_config.moe.enable_eplb
+            or exec_config.moe.enable_eplb_async
+            or exec_config.moe.init_expert_location != "trivial"
+            or exec_config.moe.expert_distribution_recorder_mode is not None
+            or not precomputed_topk_postprocess_is_noop(self.topk.topk_config)
+        ):
+            return None
+
+        device = hidden_states.device
+        key = (device, expert_rank, num_local_experts)
+        cached = self._mega_gate_routing_buffers
+        if cached is None or cached[0] != key:
+            # Keep persistent routing tensors out of a graph's private pool.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            # Reuse row indices for small padded decode batches.
+            rows = torch.arange(128, device=device, dtype=torch.int32)
+            local_ids = (
+                torch.arange(weight.shape[0], device=device, dtype=torch.int32)
+                - expert_rank * num_local_experts
+            )
+            expert_map = torch.where(
+                (local_ids >= 0) & (local_ids < num_local_experts), local_ids, -1
+            ).unsqueeze(1)
+            logical_count = torch.ones_like(local_ids)
+            cached = self._mega_gate_routing_buffers = (
+                key,
+                rows,
+                expert_map,
+                logical_count,
+            )
+        _, rows, expert_map, logical_count = cached
+        mask = None
+        if num_token_non_padded is not None:
+            num_tokens = hidden_states.shape[0]
+            if num_tokens > rows.numel():
+                rows = torch.arange(num_tokens, device=device, dtype=torch.int32)
+            mask = rows[:num_tokens] < num_token_non_padded
+        self._wait_for_expert_weights()
+        return gate(
+            hidden_states,
+            weight,
+            num_topk=8,
+            use_shared_as_routed=False,
+            num_shared_experts=0,
+            routed_scaling_factor=self.routed_scaling_factor,
+            ep_rank=expert_rank,
+            scoring_func="sigmoid",
+            mask=mask,
+            bias=bias,
+            to_physical_map=expert_map,
+            logical_count=logical_count,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -292,12 +414,7 @@ class Step5Router(nn.Module):
 
             # TopK also registers the current layer and waits for any expert
             # placement update before returning IDs to the MoE runner.
-            updater = get_global_expert_location_updater()
-            if updater is not None:
-                updater.set_current_layer_id(
-                    self.topk.layer_id, is_nextn=self.topk.is_nextn
-                )
-                updater.wait_gpu_stage()
+            self._wait_for_expert_weights()
             # The kernel masks the padded suffix itself before the capture and
             # expert distribution hooks consume the selected IDs.
             weights, ids = step5_fused_router(
@@ -756,22 +873,45 @@ class Step5MoE(nn.Module):
         # Every EP rank sees the same gathered rows. MegaMoE consumes global
         # expert IDs and filters to this rank's experts; ordinary runners use
         # StandardDispatcher. Both return partials for the single reduction below.
-        topk = self.router(gathered)
         if self.use_mega_moe:
-            routed = forward_mega_moe_local_experts(
-                self.experts,
-                gathered,
-                topk.topk_ids,
-                topk.topk_weights,
-                group=get_moe_tp_group().device_group,
-                activation_clamp=self.swiglu_limit,
-            )
+            routed = self._forward_mega_moe(gathered)
         else:
-            routed = self.experts(gathered, topk)
+            routed = self.experts(gathered, self.router(gathered))
         routed = tensor_model_parallel_all_reduce(routed)
         local = torch.empty_like(hidden_states)
         dp_scatter(local, routed, forward_batch, fuse_zero_copy=use_all_reduce)
         return local
+
+    def _forward_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        local_routes = None
+        if (
+            self.router.mega_gate is not None
+            and self.experts.mega_moe_mma_type == "fp4xfp4"
+        ):
+            local_routes = self.router.try_mega_gate(
+                hidden_states,
+                num_token_non_padded,
+                expert_rank=self.experts._expert_storage_rank,
+                num_local_experts=self.experts.num_local_experts,
+            )
+        if local_routes is None:
+            topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
+            ids, weights = topk.topk_ids, topk.topk_weights
+        else:
+            ids, weights = local_routes
+        return forward_mega_moe_local_experts(
+            self.experts,
+            hidden_states,
+            ids,
+            weights,
+            group=get_moe_tp_group().device_group,
+            activation_clamp=self.swiglu_limit,
+            expert_ids_are_local=local_routes is not None,
+        )
 
     def forward(
         self,
@@ -801,25 +941,21 @@ class Step5MoE(nn.Module):
             hidden_states.record_stream(self.alt_stream)
         else:
             shared_output = self.share_expert(hidden_states)
-        topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
         if self.use_mega_moe:
-            routed_output = forward_mega_moe_local_experts(
-                self.experts,
-                hidden_states,
-                topk.topk_ids,
-                topk.topk_weights,
-                group=get_moe_tp_group().device_group,
-                activation_clamp=self.swiglu_limit,
-            )
-        elif (
-            self.fuse_shared_finalize
-            and hidden_states.dtype == torch.bfloat16
-            and get_moe_runner_backend().value
-            in ("flashinfer_trtllm_routed", "flashinfer_trtllm")
-        ):
-            routed_output = self.experts.forward_deferred_finalize(hidden_states, topk)
+            routed_output = self._forward_mega_moe(hidden_states, num_token_non_padded)
         else:
-            routed_output = self.experts(hidden_states, topk)
+            topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
+            if (
+                self.fuse_shared_finalize
+                and hidden_states.dtype == torch.bfloat16
+                and get_moe_runner_backend().value
+                in ("flashinfer_trtllm_routed", "flashinfer_trtllm")
+            ):
+                routed_output = self.experts.forward_deferred_finalize(
+                    hidden_states, topk
+                )
+            else:
+                routed_output = self.experts(hidden_states, topk)
         if overlap:
             with torch.cuda.stream(self.alt_stream):
                 shared_output = self.share_expert(hidden_states)
