@@ -54,7 +54,7 @@ from ppu_recipe import (
 from recipe_bundle import sha256, wheel_inventory
 from recipe_cluster_config import BACKEND_SHA, CONFIG_NAME, load_settings
 from recipe_cluster_diagnostics import diagnostic_codes, recent_failures
-from recipe_publish import publish, validate
+from recipe_publish import publish, validate, validate_legacy
 from recipe_report import legacy_result
 from recipe_report import main as report_recipe
 from recipe_retention import retain
@@ -66,6 +66,123 @@ from recipe_runner import (
     run,
 )
 from recipe_select import cluster_width, select
+
+CI_INFRA_PIN = "12efc34a3d8faacaf0da1039f76532aadd58d9fe"
+CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
+
+
+def _parse_github_output(path: Path) -> dict[str, str]:
+    outputs: dict[str, str] = {}
+    if not path.exists():
+        return outputs
+    lines = path.read_text(encoding="utf-8").splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
+        if "<<" in line:
+            key, delim = line.split("<<", 1)
+            chunk = []
+            while idx < len(lines) and lines[idx] != delim:
+                chunk.append(lines[idx])
+                idx += 1
+            if idx < len(lines) and lines[idx] == delim:
+                idx += 1
+            outputs[key] = "\n".join(chunk)
+        elif "=" in line:
+            key, val = line.split("=", 1)
+            outputs[key] = val
+    return outputs
+
+
+def _parse_extra_env(raw: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    if not raw:
+        return parsed
+    for pair in raw.split(","):
+        if not pair:
+            continue
+        key, val = pair.split("=", 1)
+        parsed[key] = val
+    return parsed
+
+
+def _strip_mask_commands(stdout: str) -> str:
+    # GitHub Actions runner consumes ::add-mask:: directives internally and never logs them.
+    return "\n".join(
+        line for line in stdout.splitlines() if not line.startswith("::add-mask::")
+    )
+
+
+def _run_prepare_then_finalize(
+    scripts: Path,
+    workspace: Path,
+    base_env: dict[str, str],
+    *,
+    simulate_cluster=None,
+    job_name: str = "sglang-test-job-abcd1234",
+    queue_seconds: str = "3",
+    timeout: int = 20,
+):
+    root = workspace.parent
+    out_file = root / "gha-output"
+    summary_file = root / "gha-summary"
+    out_file.write_text("", encoding="utf-8")
+    prep_env = {
+        **base_env,
+        "GITHUB_OUTPUT": str(out_file),
+        "PPU_PUBLIC_SUMMARY": str(summary_file),
+    }
+    prep_proc = subprocess.run(
+        ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+        cwd=workspace,
+        env=prep_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    outputs = _parse_github_output(out_file)
+    prep_outcome = "success" if prep_proc.returncode == 0 else "failure"
+    cluster_outcome = "skipped"
+    cluster_status = ""
+    if prep_proc.returncode == 0 and outputs.get("ready") == "true":
+        log_dir = Path(outputs["log_dir"])
+        setup_dir = log_dir / "_setup"
+        job_log_dir = log_dir / job_name
+        setup_dir.mkdir(parents=True, exist_ok=True)
+        job_log_dir.mkdir(parents=True, exist_ok=True)
+        (
+            setup_dir
+            / f"setup-{base_env.get('GITHUB_RUN_ID', '1')}-{base_env.get('GITHUB_RUN_ATTEMPT', '1')}.log"
+        ).write_text("kubectl ready\n", encoding="utf-8")
+        worker_env = _parse_extra_env(outputs.get("extra_env", ""))
+        if simulate_cluster is not None:
+            cluster_outcome, cluster_status = simulate_cluster(
+                outputs, worker_env, job_log_dir
+            )
+        else:
+            cluster_outcome, cluster_status = "success", "succeeded"
+    fin_out = root / "gha-finalize-output"
+    fin_out.write_text("", encoding="utf-8")
+    fin_env = {
+        **base_env,
+        "GITHUB_OUTPUT": str(fin_out),
+        "PPU_PUBLIC_SUMMARY": str(summary_file),
+        "PREPARE_OUTCOME": prep_outcome,
+        "CLUSTER_OUTCOME": cluster_outcome,
+        "CLUSTER_JOB_NAME": job_name if cluster_outcome != "skipped" else "",
+        "CLUSTER_JOB_STATUS": cluster_status,
+        "CLUSTER_QUEUE_SECONDS": queue_seconds,
+    }
+    fin_proc = subprocess.run(
+        ["bash", str(scripts / "run_recipe_cluster.sh"), "--finalize"],
+        cwd=workspace,
+        env=fin_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return prep_proc, outputs, fin_proc, summary_file
 
 
 def fast_result():
@@ -1136,9 +1253,18 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             root = Path(temp)
             scripts = root / "scripts/ci/ppu"
             scripts.mkdir(parents=True)
+            launcher = scripts / "run_recipe_cluster.sh"
+            launcher.write_bytes(
+                (REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh").read_bytes()
+            )
+            launcher.chmod(0o755)
             (scripts / "recipe_cluster_config.py").write_text("raise SystemExit(29)\n")
             process = subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh")],
+                [
+                    "bash",
+                    str(launcher),
+                    "--prepare",
+                ],
                 cwd=root,
                 env={
                     **os.environ,
@@ -1163,7 +1289,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             runner_temp = root / "runner-temp"
             staging_mount = root / "stage-mount"
             tools = root / "bin"
-            backend = workspace / ".ppu-infra/cluster-run"
+            backend = workspace / ".ppu-infra/cluster-run/scripts"
             scripts = workspace / "scripts/ci/ppu"
             config_dir = staging_mount / CONFIG_NAME
             retained = config_dir / "output/retained"
@@ -1186,22 +1312,22 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             cfg_archive.chmod(0o755)
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
             shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
-            (backend / "action.yml").write_text(
-                f'STAGE_TARBALL="{staging_mount}/${{GITHUB_RUN_ID}}-bundle.tar.gz"\n',
+            (backend / "stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging_mount}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
                 encoding="utf-8",
             )
             (tools / "git").write_text(
-                f"#!/bin/bash\necho {BACKEND_SHA}\n", encoding="utf-8"
+                f"#!/bin/bash\necho {CI_INFRA_PIN}\n", encoding="utf-8"
             )
             (tools / "git").chmod(0o700)
             captured_path = root / "captured-env.json"
             (scripts / "run_recipe_cluster.sh").write_text(
                 "#!/usr/bin/env bash\n"
                 f"{sys.executable} -c 'import json, os, sys; "
-                'open(sys.argv[1], "w").write(json.dumps({k: os.environ.get(k) for k in '
+                'open(sys.argv[1], "w").write(json.dumps({"argv": sys.argv[2:], "env": {k: os.environ.get(k) for k in '
                 '("PPU_CI_K8S_HOST_SCRATCH_ROOT", "PPU_CI_PRIVATE_RESULTS_ROOT", '
-                '"PPU_CI_K8S_PRIVATE_WORKER_ROOT", "PPU_CI_K8S_LOADED_CONFIG_SHA256")}))\' '
-                f'"{captured_path}"\n',
+                '"PPU_CI_K8S_PRIVATE_WORKER_ROOT", "PPU_CI_K8S_LOADED_CONFIG_SHA256")}}))\' '
+                f'"{captured_path}" "$@"\n',
                 encoding="utf-8",
             )
             (scripts / "run_recipe_cluster.sh").chmod(0o700)
@@ -1279,7 +1405,12 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             self.assertEqual(list(probe_dir.glob(".probe-*")), [])
 
             exec_env = subprocess.run(
-                [sys.executable, "-B", str(scripts / "recipe_cluster_config.py")],
+                [
+                    sys.executable,
+                    "-B",
+                    str(scripts / "recipe_cluster_config.py"),
+                    "--prepare",
+                ],
                 cwd=workspace,
                 env=env_case,
                 capture_output=True,
@@ -1288,10 +1419,15 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             )
             self.assertEqual(exec_env.returncode, 0, exec_env.stdout + exec_env.stderr)
             captured = json.loads(captured_path.read_text(encoding="utf-8"))
-            self.assertEqual(captured["PPU_CI_K8S_HOST_SCRATCH_ROOT"], str(retained))
-            self.assertEqual(captured["PPU_CI_PRIVATE_RESULTS_ROOT"], str(env_archive))
+            self.assertEqual(captured["argv"], ["--prepare"])
             self.assertEqual(
-                captured["PPU_CI_K8S_PRIVATE_WORKER_ROOT"], "/worker/retained"
+                captured["env"]["PPU_CI_K8S_HOST_SCRATCH_ROOT"], str(retained)
+            )
+            self.assertEqual(
+                captured["env"]["PPU_CI_PRIVATE_RESULTS_ROOT"], str(env_archive)
+            )
+            self.assertEqual(
+                captured["env"]["PPU_CI_K8S_PRIVATE_WORKER_ROOT"], "/worker/retained"
             )
 
             # 2. Config value is used when env is unset or empty.
@@ -1326,7 +1462,12 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             self.assertNotIn(str(cfg_archive), check_cfg.stdout + check_cfg.stderr)
 
             exec_cfg = subprocess.run(
-                [sys.executable, "-B", str(scripts / "recipe_cluster_config.py")],
+                [
+                    sys.executable,
+                    "-B",
+                    str(scripts / "recipe_cluster_config.py"),
+                    "--prepare",
+                ],
                 cwd=workspace,
                 env=cfg_case,
                 capture_output=True,
@@ -1335,8 +1476,13 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             )
             self.assertEqual(exec_cfg.returncode, 0, exec_cfg.stdout + exec_cfg.stderr)
             captured = json.loads(captured_path.read_text(encoding="utf-8"))
-            self.assertEqual(captured["PPU_CI_K8S_HOST_SCRATCH_ROOT"], str(retained))
-            self.assertEqual(captured["PPU_CI_PRIVATE_RESULTS_ROOT"], str(cfg_archive))
+            self.assertEqual(captured["argv"], ["--prepare"])
+            self.assertEqual(
+                captured["env"]["PPU_CI_K8S_HOST_SCRATCH_ROOT"], str(retained)
+            )
+            self.assertEqual(
+                captured["env"]["PPU_CI_PRIVATE_RESULTS_ROOT"], str(cfg_archive)
+            )
 
             # 3. Fallback to output/retained when neither env nor config sets it.
             digest_fallback = write_config(
@@ -1383,7 +1529,12 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             )
 
             exec_fallback = subprocess.run(
-                [sys.executable, "-B", str(scripts / "recipe_cluster_config.py")],
+                [
+                    sys.executable,
+                    "-B",
+                    str(scripts / "recipe_cluster_config.py"),
+                    "--prepare",
+                ],
                 cwd=workspace,
                 env=fallback_case,
                 capture_output=True,
@@ -1394,8 +1545,13 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
                 exec_fallback.returncode, 0, exec_fallback.stdout + exec_fallback.stderr
             )
             captured = json.loads(captured_path.read_text(encoding="utf-8"))
-            self.assertEqual(captured["PPU_CI_K8S_HOST_SCRATCH_ROOT"], str(retained))
-            self.assertEqual(captured["PPU_CI_PRIVATE_RESULTS_ROOT"], str(retained))
+            self.assertEqual(captured["argv"], ["--prepare"])
+            self.assertEqual(
+                captured["env"]["PPU_CI_K8S_HOST_SCRATCH_ROOT"], str(retained)
+            )
+            self.assertEqual(
+                captured["env"]["PPU_CI_PRIVATE_RESULTS_ROOT"], str(retained)
+            )
 
             # 4. Invalid external roots fail closed without leaking paths.
             bad_symlink = root / "bad-link"
@@ -1822,7 +1978,7 @@ class ClusterTransportTest(unittest.TestCase):
                     summary["diagnostic"] = injected
                 (workspace / "fixture.json").write_text(json.dumps(summary))
                 (tools / "git").write_text(
-                    '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                    f'#!/bin/bash\ncase "$1" in -C) echo {CI_INFRA_PIN};; '
                     f"*) echo {result['source_sha']};; esac\n"
                 )
                 kube_content = json.dumps(
@@ -1844,27 +2000,8 @@ class ClusterTransportTest(unittest.TestCase):
                 (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
                 for tool in tools.iterdir():
                     tool.chmod(0o700)
-                (backend / "submit.sh").write_text(
-                    f'test "$INPUT_NNODES/$INPUT_NPROC_PER_NODE/$INPUT_NODE_SELECTOR" = "0/{width}/board-type=ZW-M890P" || exit 1\n'
-                    'test -f "$SOURCE_STAGE_DIR" || exit 1\n'
-                    'jq -e --arg cache "$PPU_CI_HF_CACHE_ROOT" --arg model "$MODEL_KEY" '
-                    '--arg width "$INPUT_NPROC_PER_NODE" --arg revision "$EXPECTED_REVISION" '
-                    "'.PPU_CI_HF_CACHE_ROOT == $cache and .MODEL_KEY == $model and "
-                    '.RECIPE_PPU_COUNT == $width and (.PPU_CI_HF_MODEL_REVISION // "") == $revision\' '
-                    '<<< "$USER_ENV_JSON" >/dev/null || exit 1\n'
-                    'printf "%s\\n" "$INJECTED_FIXTURE"\n'
-                    'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=7\\n" >> "$GITHUB_OUTPUT"\n'
-                )
-                (backend / "monitor.sh").write_text(
-                    'printf "%s\\n" "$INJECTED_FIXTURE" >> "$GITHUB_STEP_SUMMARY"\n'
-                    'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                    'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                    'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-                )
-                (backend / "cleanup.sh").write_text(
-                    'printf "%s\\n" "$INJECTED_FIXTURE"\n'
-                    'unlink "$SOURCE_STAGE_DIR"\n'
-                    'rmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
+                (backend / "stage-source.sh").write_text(
+                    f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
                 )
                 export_env = {
                     **os.environ,
@@ -1878,8 +2015,6 @@ class ClusterTransportTest(unittest.TestCase):
                     "TIER": "fast_sanity",
                     "MODEL_KEY": model,
                     "RECIPE_PPU_COUNT": str(width),
-                    "GITHUB_OUTPUT": str(root / "gha-output"),
-                    "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
                     "GITHUB_WORKSPACE": str(workspace),
                     "RUNNER_TEMP": str(root / "runner-temp"),
                     "GITHUB_RUN_ID": "12",
@@ -1904,31 +2039,74 @@ class ClusterTransportTest(unittest.TestCase):
                     + result["runtime_image"],
                     "INJECTED_FIXTURE": injected,
                 }
-                process = subprocess.run(
-                    ["bash", str(scripts / "run_recipe_cluster.sh")],
-                    cwd=workspace,
-                    env=export_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
+
+                def simulate(outputs, worker_env, job_log_dir):
+                    self.assertEqual(
+                        f"{outputs['nnodes']}/{outputs['nproc_per_node']}/{outputs['node_selector']}",
+                        f"0/{width}/board-type=ZW-M890P",
+                    )
+                    self.assertEqual(
+                        worker_env["PPU_CI_HF_CACHE_ROOT"], str(root / "cache")
+                    )
+                    self.assertEqual(worker_env["MODEL_KEY"], model)
+                    self.assertEqual(worker_env["RECIPE_PPU_COUNT"], str(width))
+                    self.assertEqual(
+                        worker_env.get("PPU_CI_HF_MODEL_REVISION", ""),
+                        export_env["EXPECTED_REVISION"],
+                    )
+                    worker_art = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
+                    (worker_art / "results").mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(
+                        workspace / "fixture.json", worker_art / "results/summary.json"
+                    )
+                    (job_log_dir / "pod-status.json").write_text(
+                        kube_content, encoding="utf-8"
+                    )
+                    (job_log_dir / "submit.log").write_text(
+                        injected + "\n", encoding="utf-8"
+                    )
+                    (job_log_dir / "monitor.log").write_text(
+                        injected + "\n", encoding="utf-8"
+                    )
+                    return "success", "succeeded"
+
+                prep_proc, outputs, fin_proc, job_summary = _run_prepare_then_finalize(
+                    scripts,
+                    workspace,
+                    export_env,
+                    simulate_cluster=simulate,
+                    queue_seconds="7",
                 )
                 artifact = workspace / "ppu-public/recipe.json"
-                job_summary = root / "gha-summary"
                 self.assertEqual(
-                    process.returncode, int(tampered), process.stdout + process.stderr
+                    prep_proc.returncode, 0, prep_proc.stdout + prep_proc.stderr
                 )
-                self.assertNotIn(injected, process.stdout + process.stderr)
+                self.assertFalse((workspace / ".ppu-infra").exists())
+                self.assertIn(f"::add-mask::{retained}", prep_proc.stdout)
+                self.assertIn(
+                    "::add-mask::registry.internal/team/sglang", prep_proc.stdout
+                )
+                self.assertEqual(
+                    fin_proc.returncode,
+                    int(tampered),
+                    fin_proc.stdout + fin_proc.stderr,
+                )
+                combined_console = (
+                    _strip_mask_commands(prep_proc.stdout)
+                    + prep_proc.stderr
+                    + fin_proc.stdout
+                    + fin_proc.stderr
+                )
+                self.assertNotIn(injected, combined_console)
                 self.assertEqual(list(staging.iterdir()), [])
                 if tampered:
                     self.assertFalse(artifact.exists())
                     self.assertFalse(job_summary.exists())
-                    self.assertFalse((root / "gha-output").exists())
                 else:
                     public_record = json.loads(artifact.read_text())
                     self.assertEqual(public_record, {**result, "queue_s": 7})
                     self.assertIn(artifact.read_text(), job_summary.read_text())
-                    self.assertIn(artifact.read_text(), process.stdout)
-                    self.assertFalse((root / "gha-output").exists())
+                    self.assertIn(artifact.read_text(), fin_proc.stdout)
                     self.assertNotIn(
                         injected, artifact.read_text() + job_summary.read_text()
                     )
@@ -1936,8 +2114,7 @@ class ClusterTransportTest(unittest.TestCase):
                         "registry.internal",
                         artifact.read_text()
                         + job_summary.read_text()
-                        + process.stdout
-                        + process.stderr,
+                        + combined_console,
                     )
                 (original_log,) = retained.glob("cluster.*/launcher.log")
                 self.assertIn(injected, original_log.read_text())
@@ -2009,16 +2186,8 @@ class ClusterTransportTest(unittest.TestCase):
             (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
             for tool in tools.iterdir():
                 tool.chmod(0o700)
-            (backend / "submit.sh").write_text(
-                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "monitor.sh").write_text(
-                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "cleanup.sh").write_text(
-                'unlink "$SOURCE_STAGE_DIR"\nrmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
+            (backend / "stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
             )
             export_env = {
                 **os.environ,
@@ -2032,8 +2201,6 @@ class ClusterTransportTest(unittest.TestCase):
                 "TIER": "fast_sanity",
                 "MODEL_KEY": "qwen3.8-27b",
                 "RECIPE_PPU_COUNT": "2",
-                "GITHUB_OUTPUT": str(root / "gha-output"),
-                "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner-temp"),
                 "GITHUB_RUN_ID": "42",
@@ -2050,15 +2217,29 @@ class ClusterTransportTest(unittest.TestCase):
                 "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
                 + result["runtime_image"],
             }
-            process = subprocess.run(
-                ["bash", str(scripts / "run_recipe_cluster.sh")],
-                cwd=workspace,
-                env=export_env,
-                capture_output=True,
-                text=True,
-                timeout=20,
+
+            def simulate(outputs, worker_env, job_log_dir):
+                worker_art = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
+                (worker_art / "results").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(
+                    workspace / "fixture.json", worker_art / "results/summary.json"
+                )
+                (job_log_dir / "pod-status.json").write_text(
+                    kube_content, encoding="utf-8"
+                )
+                return "success", "succeeded"
+
+            prep_proc, outputs, fin_proc, job_summary = _run_prepare_then_finalize(
+                scripts,
+                workspace,
+                export_env,
+                simulate_cluster=simulate,
+                queue_seconds="3",
             )
-            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            self.assertEqual(
+                prep_proc.returncode, 0, prep_proc.stdout + prep_proc.stderr
+            )
+            self.assertEqual(fin_proc.returncode, 0, fin_proc.stdout + fin_proc.stderr)
             self.assertEqual(len(list(scratch.glob("cluster.*/launcher.log"))), 1)
             self.assertEqual(list(archive.glob("cluster.*")), [])
             archived_dir = (
@@ -2069,9 +2250,11 @@ class ClusterTransportTest(unittest.TestCase):
             self.assertTrue((archived_dir / "launcher.log").is_file())
             public_text = (
                 (workspace / "ppu-public/recipe.json").read_text()
-                + (root / "gha-summary").read_text()
-                + process.stdout
-                + process.stderr
+                + job_summary.read_text()
+                + _strip_mask_commands(prep_proc.stdout)
+                + prep_proc.stderr
+                + fin_proc.stdout
+                + fin_proc.stderr
             )
             self.assertNotIn(str(archive), public_text)
             self.assertNotIn(str(scratch), public_text)
@@ -2611,7 +2794,7 @@ exit 1
                 json.dumps({"sglang": "0.5.23+sail", "torch": "2.13.0"})
             )
             (tools / "git").write_text(
-                '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                f'#!/bin/bash\ncase "$1" in -C) echo {CI_INFRA_PIN};; '
                 f"*) echo {source_sha};; esac\n"
             )
             kube_content = json.dumps(
@@ -2632,21 +2815,8 @@ exit 1
             (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
             for tool in tools.iterdir():
                 tool.chmod(0o700)
-            (backend / "submit.sh").write_text(
-                f'test "$INPUT_IMAGE" = "registry.internal/team/sglang@{digest}" || exit 1\n'
-                'jq -e \'.PPU_CI_SKIP_WHEEL_INSTALL == "true" and .PPU_CI_RECIPE_TREE_SHA256 == "'
-                + tree_sha
-                + '"\' <<< "$USER_ENV_JSON" >/dev/null || exit 1\n'
-                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=5\\n" >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "monitor.sh").write_text(
-                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                'cp versions.json "$PPU_CI_WORKER_ARTIFACT_DIR/runtime-versions.json"\n'
-                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "cleanup.sh").write_text(
-                'unlink "$SOURCE_STAGE_DIR"\nrmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
+            (backend / "stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
             )
             export_env = {
                 **os.environ,
@@ -2660,8 +2830,6 @@ exit 1
                 "TIER": "fast_sanity",
                 "MODEL_KEY": "qwen3.8-27b",
                 "RECIPE_PPU_COUNT": "2",
-                "GITHUB_OUTPUT": str(root / "gha-output"),
-                "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner-temp"),
                 "GITHUB_RUN_ID": "99",
@@ -2680,15 +2848,37 @@ exit 1
                 "PPU_CI_RUNTIME_IMAGE_DIGEST": digest,
                 "PPU_CI_SKIP_WHEEL_INSTALL": "true",
             }
-            process = subprocess.run(
-                ["bash", str(scripts / "run_recipe_cluster.sh")],
-                cwd=workspace,
-                env=export_env,
-                capture_output=True,
-                text=True,
-                timeout=20,
+
+            def simulate(outputs, worker_env, job_log_dir):
+                self.assertEqual(
+                    outputs["image"], f"registry.internal/team/sglang@{digest}"
+                )
+                self.assertEqual(worker_env["PPU_CI_SKIP_WHEEL_INSTALL"], "true")
+                self.assertEqual(worker_env["PPU_CI_RECIPE_TREE_SHA256"], tree_sha)
+                worker_art = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
+                (worker_art / "results").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(
+                    workspace / "fixture.json", worker_art / "results/summary.json"
+                )
+                shutil.copy2(
+                    workspace / "versions.json", worker_art / "runtime-versions.json"
+                )
+                (job_log_dir / "pod-status.json").write_text(
+                    kube_content, encoding="utf-8"
+                )
+                return "success", "succeeded"
+
+            prep_proc, outputs, fin_proc, job_summary = _run_prepare_then_finalize(
+                scripts,
+                workspace,
+                export_env,
+                simulate_cluster=simulate,
+                queue_seconds="5",
             )
-            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            self.assertEqual(
+                prep_proc.returncode, 0, prep_proc.stdout + prep_proc.stderr
+            )
+            self.assertEqual(fin_proc.returncode, 0, fin_proc.stdout + fin_proc.stderr)
             public_record = json.loads(
                 (workspace / "ppu-public/recipe.json").read_text()
             )
@@ -2701,9 +2891,11 @@ exit 1
             self.assertNotIn(
                 "registry.internal",
                 (workspace / "ppu-public/recipe.json").read_text()
-                + (root / "gha-summary").read_text()
-                + process.stdout
-                + process.stderr,
+                + job_summary.read_text()
+                + _strip_mask_commands(prep_proc.stdout)
+                + prep_proc.stderr
+                + fin_proc.stdout
+                + fin_proc.stderr,
             )
 
     def test_nightly_workflow_has_no_plaintext_runtime_image_and_exposes_safe_inputs(
@@ -2749,8 +2941,6 @@ exit 1
             "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS",
         )
         call_secrets = workflow["on"]["workflow_call"]["secrets"]
-        recipe_env = workflow["jobs"]["recipe-sanity"]["env"]
-        recipe_810e_env = workflow["jobs"]["recipe-sanity-810e"]["env"]
         pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(
                 encoding="utf-8"
@@ -2758,14 +2948,28 @@ exit 1
             Loader=yaml.BaseLoader,
         )
         pr_fast_secrets = pr_workflow["jobs"]["ppu-fast-sanity"]["secrets"]
+        for job_name in ("recipe-sanity", "recipe-sanity-810e"):
+            job_obj = workflow["jobs"][job_name]
+            job_env = job_obj["env"]
+            steps_by_id = {s["id"]: s for s in job_obj["steps"] if "id" in s}
+            prep_env = steps_by_id["prepare"]["env"]
+            fin_env = steps_by_id["finalize"]["env"]
+            for secret_key in expected_secrets:
+                # Secrets must stay off job-level env so cluster-run USER_ENV_JSON never injects them into Pods.
+                self.assertNotIn(secret_key, job_env, f"{job_name}.env.{secret_key}")
+                expected_expr = f"${{{{ secrets.{secret_key} }}}}"
+                self.assertEqual(prep_env[secret_key], expected_expr)
+                self.assertEqual(fin_env[secret_key], expected_expr)
+            for tag_key in ("PPU_CI_RUNTIME_IMAGE_TAG", "PPU_CI_RUNTIME_IMAGE_DIGEST"):
+                self.assertNotIn(tag_key, job_env, f"{job_name}.env.{tag_key}")
+                self.assertIn(tag_key, prep_env)
         for secret_key in expected_secrets:
             self.assertEqual(
                 str(call_secrets[secret_key].get("required", "")).lower(), "false"
             )
-            expected_expr = f"${{{{ secrets.{secret_key} }}}}"
-            self.assertEqual(recipe_env[secret_key], expected_expr)
-            self.assertEqual(recipe_810e_env[secret_key], expected_expr)
-            self.assertEqual(pr_fast_secrets[secret_key], expected_expr)
+            self.assertEqual(
+                pr_fast_secrets[secret_key], f"${{{{ secrets.{secret_key} }}}}"
+            )
 
     def test_nightly_model_sanity_throttles_concurrency(self):
         import yaml
@@ -2804,229 +3008,6 @@ exit 1
             workflow["on"]["workflow_call"]["outputs"]["sanity-result"]["value"],
         )
 
-    def test_fast_sanity_decouples_queue_timeout_from_exec_deadline(self):
-        import hashlib
-
-        result = dict(fast_result(), model="glm-5.3")
-        for label, extra_env, fin_epoch, expected_rc, exp_queue_min, exp_deadline in (
-            ("single_fast", {}, 5401, 0, "90", "5401"),
-            ("single_fast_overrun_1801s", {}, 5402, 1, "90", "5401"),
-            (
-                "model_sanity",
-                {"TIER": "model_sanity"},
-                5401,
-                0,
-                "330",
-                "19803",
-            ),
-            (
-                "bad_queue_timeout",
-                {"PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES": "0"},
-                5401,
-                1,
-                None,
-                None,
-            ),
-            (
-                "bad_exec_timeout",
-                {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
-                5401,
-                1,
-                None,
-                None,
-            ),
-        ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                workspace = root / "checkout"
-                staging = root / "staging"
-                retained = root / "retained"
-                tools = root / "bin"
-                backend = workspace / ".ppu-infra/cluster-run/scripts"
-                payloads = workspace / "wheels"
-                eval_wheels = workspace / "evalscope-wheels"
-                for folder in (
-                    staging,
-                    retained,
-                    tools,
-                    backend,
-                    payloads,
-                    eval_wheels,
-                ):
-                    folder.mkdir(parents=True)
-                scripts = workspace / "scripts/ci/ppu"
-                shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-                shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
-                shutil.copytree(
-                    REPO_ROOT / "test/ppu/recipes", workspace / "test/ppu/recipes"
-                )
-                shutil.copytree(
-                    REPO_ROOT / "test/ppu/golden", workspace / "test/ppu/golden"
-                )
-                (scripts / "recipe_bundle.py").write_text("# stub\n")
-                (payloads / "recipe-manifest.json").write_text(
-                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
-                )
-                (eval_wheels / "dummy.whl").write_text("wheel\n")
-                whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
-                (eval_wheels / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n")
-                tier = extra_env.get("TIER", "fast_sanity")
-                summary = {
-                    "outcome": "pass",
-                    "parser_checked": True,
-                    "sse_verified": True,
-                    "cold_start_s": 3.0,
-                    "queue_s": 0,
-                    "layer_override": None,
-                    "config_digest": result["config_digest"],
-                }
-                if tier == "model_sanity":
-                    summary.pop("layer_override", None)
-                    summary.update(
-                        {
-                            "eval_s": 16,
-                            "bench_s": 1,
-                            "gsm8k_count": 1319,
-                            "gsm8k_correct": 1278,
-                            "gsm8k_score": 0.9689,
-                            "golden_score": 0.9689,
-                            "accuracy_within_band": True,
-                            "baseline_established": True,
-                            "kv_gauge_zero_verified": True,
-                            "c1_passed": True,
-                            "c16_passed": True,
-                            "cache_mode": "sanity_throughput_guard",
-                        }
-                    )
-                (workspace / "fixture.json").write_text(json.dumps(summary))
-                (tools / "git").write_text(
-                    '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
-                    f"*) echo {result['source_sha']};; esac\n"
-                )
-                pod_proto = {
-                    "status": {
-                        "conditions": [
-                            {
-                                "type": "PodScheduled",
-                                "status": "True",
-                                "lastTransitionTime": "1970-01-01T01:00:01Z",
-                            }
-                        ],
-                        "containerStatuses": [
-                            {
-                                "name": "worker",
-                                "imageID": "docker-pullable://registry.internal/team/sglang"
-                                + result["runtime_image"],
-                            }
-                        ],
-                    }
-                }
-                (root / "pod.json").write_text(json.dumps(pod_proto))
-                (tools / "kubectl").write_text(
-                    f"""#!/bin/bash
-if [[ "$*" == *" -o name"* ]]; then
-  exit 0
-fi
-if [[ "$*" == *"get pods"* && "$*" == *"-o json"* ]]; then
-  job_label=$(printf '%s\\n' "$@" | sed -n 's/^ppu-job=//p' | head -n1)
-  {sys.executable} -c '
-import copy, json, sys
-proto = json.load(open(sys.argv[1]))
-p = copy.deepcopy(proto)
-p["metadata"] = {{"name": f"{{sys.argv[2]}}-worker-0"}}
-print(json.dumps({{"items": [p]}}))
-' "{root / "pod.json"}" "$job_label"
-  exit 0
-fi
-if [[ "$*" == *"get pod "* && "$*" == *"-o json"* ]]; then
-  cat "{root / "pod.json"}"
-  exit 0
-fi
-"""
-                )
-                (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
-                (tools / "date").write_text(
-                    '#!/bin/bash\nif [[ "${1:-}" == "+%s" ]]; then echo 3630; else /bin/date "$@"; fi\n'
-                )
-                for tool in tools.iterdir():
-                    tool.chmod(0o700)
-                captured = root / "captured.json"
-                (backend / "submit.sh").write_text(
-                    f'printf "%s" "$INPUT_TIMEOUT_MINUTES" > "{root / "submit_timeout"}"\n'
-                    'printf "job_status=scheduled\\nstart_time=3\\ndeadline=19803\\nqueue_duration_seconds=0\\n" >> "$GITHUB_OUTPUT"\n'
-                )
-                (backend / "monitor.sh").write_text(
-                    f'{sys.executable} -c \'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"start": os.environ["JOB_START_TIME"], "deadline": os.environ["JOB_DEADLINE"]}}))\' "{captured}"\n'
-                    'printf "queue_duration_seconds=3598\\n" >> "$GITHUB_OUTPUT"\n'
-                    f"if (( {fin_epoch} > JOB_DEADLINE )); then\n"
-                    '  echo job_status=timeout >> "$GITHUB_OUTPUT"\n'
-                    "  exit 0\n"
-                    "fi\n"
-                    'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                    'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                    'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-                )
-                (backend / "cleanup.sh").write_text(
-                    'unlink "$SOURCE_STAGE_DIR"\nrmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
-                )
-                proc = subprocess.run(
-                    ["bash", str(scripts / "run_recipe_cluster.sh")],
-                    cwd=workspace,
-                    env={
-                        **os.environ,
-                        "PATH": os.pathsep.join(
-                            (
-                                str(tools),
-                                str(Path(sys.executable).parent),
-                                os.environ["PATH"],
-                            )
-                        ),
-                        "TIER": "fast_sanity",
-                        "MODEL_KEY": "glm-5.3",
-                        "RECIPE_PPU_COUNT": "8",
-                        "GITHUB_OUTPUT": str(root / "gha-output"),
-                        "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
-                        "GITHUB_WORKSPACE": str(workspace),
-                        "RUNNER_TEMP": str(root / "runner-temp"),
-                        "GITHUB_RUN_ID": "12",
-                        "GITHUB_RUN_ATTEMPT": "1",
-                        "PPU_CI_K8S_CONFIG_SHA256": "",
-                        "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
-                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
-                        "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
-                        "PPU_CI_K8S_STAGE_ROOT": str(staging),
-                        "PPU_CI_SOURCE_SHA": result["source_sha"],
-                        "PPU_CI_JIT_ROOT": str(root / "jit"),
-                        "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
-                        "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
-                        "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
-                        + result["runtime_image"],
-                        "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
-                        **extra_env,
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                if exp_queue_min is None:
-                    self.assertEqual(proc.returncode, expected_rc)
-                    self.assertFalse((root / "submit_timeout").exists())
-                else:
-                    self.assertEqual(
-                        proc.returncode, expected_rc, proc.stdout + proc.stderr
-                    )
-                    self.assertEqual(
-                        (root / "submit_timeout").read_text(), exp_queue_min
-                    )
-                    mon = json.loads(captured.read_text())
-                    self.assertEqual(mon, {"start": "3", "deadline": exp_deadline})
-                    pub = json.loads((workspace / "ppu-public/recipe.json").read_text())
-                    if expected_rc == 0:
-                        self.assertEqual(pub["outcome"], "pass")
-                        self.assertEqual(pub["queue_s"], 3598)
-                    else:
-                        self.assertEqual(pub["outcome"], "fail")
-
     def test_ppu_workflows_declare_minimal_secrets_and_fork_checkout_policy(self):
         import yaml
 
@@ -3047,7 +3028,7 @@ fi
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 4}
+        expected_counts = {"pr-test-ppu.yml": 3, "nightly-test-ppu.yml": 4}
         for filename, expected_candidate_count in expected_counts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
@@ -4333,26 +4314,18 @@ class PresetCatalogContractTest(unittest.TestCase):
             (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
             for tool in tools.iterdir():
                 tool.chmod(0o700)
-            captured_env_file = root / "captured-user-env.json"
-            (backend / "submit.sh").write_text(
-                f'printf "%s" "$USER_ENV_JSON" > "{captured_env_file}"\n'
-                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=4\\n" >> "$GITHUB_OUTPUT"\n'
+            (backend / "stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
             )
-            (backend / "monitor.sh").write_text(
-                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "cleanup.sh").write_text(
-                'unlink "$SOURCE_STAGE_DIR"\nrmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
-            )
+            out_file = root / "gha-output"
+            out_file.write_text("", encoding="utf-8")
             export_env = {
                 **os.environ,
                 "PATH": os.pathsep.join((str(tools), os.environ["PATH"])),
                 "TIER": "fast_sanity",
                 "MODEL_KEY": "glm-5.3",
                 "RECIPE_PPU_COUNT": "8",
-                "GITHUB_OUTPUT": str(root / "gha-output"),
+                "GITHUB_OUTPUT": str(out_file),
                 "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner-temp"),
@@ -4372,7 +4345,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             }
 
             proc = subprocess.run(
-                ["bash", str(scripts / "run_recipe_cluster.sh")],
+                ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
                 cwd=workspace,
                 env=export_env,
                 capture_output=True,
@@ -4380,7 +4353,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 timeout=20,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            user_env = json.loads(captured_env_file.read_text())
+            user_env = _parse_extra_env(_parse_github_output(out_file)["extra_env"])
             self.assertEqual(user_env["PPU_CI_HF_MODEL_REVISION"], rev_mxfp4)
             self.assertEqual(user_env["PPU_CI_HF_MODEL_REVISION_REPO"], mxfp4_id)
 
@@ -6896,14 +6869,13 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_oam_810e_whole_node_caps_memory_at_1600gi(self):
         with tempfile.TemporaryDirectory() as temp:
             result = dict(fast_result(), model="glm-5.3")
-            root = Path(temp)
+            root = Path(temp).resolve()
             workspace = root / "checkout"
             staging = root / "staging"
             retained = root / "retained"
             tools = root / "bin"
-            backend = workspace / ".ppu-infra/cluster-run/scripts"
             payloads = workspace / "wheels"
-            for folder in (staging, retained, tools, backend, payloads):
+            for folder in (staging, retained, tools, payloads):
                 folder.mkdir(parents=True)
             scripts = workspace / "scripts/ci/ppu"
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
@@ -6912,52 +6884,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             (payloads / "recipe-manifest.json").write_text(
                 json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
             )
-            summary = {
-                "outcome": "pass",
-                "parser_checked": True,
-                "sse_verified": True,
-                "cold_start_s": 3.0,
-                "queue_s": 0,
-                "layer_override": None,
-                "config_digest": result["config_digest"],
-            }
-            (workspace / "fixture.json").write_text(json.dumps(summary))
             (tools / "git").write_text(
-                '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                f'#!/bin/bash\ncase "$1" in -C) echo {CI_INFRA_PIN};; '
                 f"*) echo {result['source_sha']};; esac\n"
-            )
-            kube_content = json.dumps(
-                {
-                    "status": {
-                        "containerStatuses": [
-                            {
-                                "name": "worker",
-                                "imageID": "docker-pullable://registry.internal/team/sglang"
-                                + result["runtime_image"],
-                            }
-                        ]
-                    }
-                }
-            )
-            (tools / "kubectl").write_text(
-                f"#!/bin/bash\nif [[ \"$*\" == *'get pod '* ]]; then echo '{kube_content}'; fi\n"
             )
             (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
             for tool in tools.iterdir():
                 tool.chmod(0o700)
-            captured_opts = root / "captured-container-options.txt"
-            (backend / "submit.sh").write_text(
-                f'printf "%s" "$CONTAINER_OPTIONS" > "{captured_opts}"\n'
-                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "monitor.sh").write_text(
-                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "cleanup.sh").write_text(
-                'unlink "$SOURCE_STAGE_DIR"\necho job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-            )
             cases = [
                 (
                     "glm-5.3-flash-810e-w8a8",
@@ -6972,8 +6905,13 @@ class PresetCatalogContractTest(unittest.TestCase):
                 cases, 1
             ):
                 with self.subTest(model=model_key, board=board, ppu_count=ppu_count):
-                    (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
-                    captured_opts.unlink(missing_ok=True)
+                    backend = workspace / ".ppu-infra/cluster-run/scripts"
+                    backend.mkdir(parents=True, exist_ok=True)
+                    (backend / "stage-source.sh").write_text(
+                        f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
+                    )
+                    out_file = root / f"gha-output-{idx}"
+                    out_file.write_text("", encoding="utf-8")
                     export_env = {
                         "PATH": os.pathsep.join(
                             (
@@ -6986,6 +6924,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                         "MODEL_KEY": model_key,
                         "PPU_CI_BOARD": board,
                         "RECIPE_PPU_COUNT": ppu_count,
+                        "GITHUB_OUTPUT": str(out_file),
                         "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
                         "GITHUB_WORKSPACE": str(workspace),
                         "RUNNER_TEMP": str(root / "runner-temp"),
@@ -7005,7 +6944,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                         + result["runtime_image"],
                     }
                     process = subprocess.run(
-                        ["bash", str(scripts / "run_recipe_cluster.sh")],
+                        ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
                         cwd=workspace,
                         env=export_env,
                         capture_output=True,
@@ -7015,20 +6954,41 @@ class PresetCatalogContractTest(unittest.TestCase):
                     self.assertEqual(
                         process.returncode, 0, process.stdout + process.stderr
                     )
-                    self.assertEqual(
-                        captured_opts.read_text(encoding="utf-8"), expected_opts
-                    )
+                    outputs = _parse_github_output(out_file)
+                    self.assertEqual(outputs["container_options"], expected_opts)
 
     def test_cluster_keepalive_emits_safe_heartbeat_and_cleans_up_sleep(self):
-        import signal
-        import time
-
-        real_sleep = shutil.which("sleep")
-        self.assertIsNotNone(real_sleep)
+        # Keepalive moved from custom run_backend() in run_recipe_cluster.sh into ci-infra/cluster-run@12efc34a via log_dir.
         injected = "/" + "nas" + "_aisw/fixture " + ".".join(("10", "4", "5", "6"))
+        cluster_sh = (REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("run_backend(", cluster_sh)
+        self.assertNotIn("stop_keepalive(", cluster_sh)
+
+        for wf_name in ("pr-test-ppu.yml", "nightly-test-ppu.yml"):
+            wf = yaml.load(
+                (REPO_ROOT / ".github/workflows" / wf_name).read_text(encoding="utf-8"),
+                Loader=yaml.BaseLoader,
+            )
+            for job_id, job in wf["jobs"].items():
+                cluster_steps = [
+                    s for s in job.get("steps", []) if s.get("id") == "cluster"
+                ]
+                if not cluster_steps:
+                    continue
+                self.assertEqual(
+                    cluster_steps[0]["uses"], CI_INFRA_ACTION, f"{wf_name}:{job_id}"
+                )
+                self.assertEqual(
+                    cluster_steps[0]["with"]["log_dir"],
+                    "${{ steps.prepare.outputs.log_dir }}",
+                    f"{wf_name}:{job_id}",
+                )
+
         with tempfile.TemporaryDirectory() as temp:
             result = dict(fast_result(), model="glm-5.3")
-            root = Path(temp)
+            root = Path(temp).resolve()
             workspace = root / "checkout"
             staging = root / "staging"
             retained = root / "retained"
@@ -7055,7 +7015,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             }
             (workspace / "fixture.json").write_text(json.dumps(summary))
             (tools / "git").write_text(
-                '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                f'#!/bin/bash\ncase "$1" in -C) echo {CI_INFRA_PIN};; '
                 f"*) echo {result['source_sha']};; esac\n"
             )
             kube_content = json.dumps(
@@ -7077,20 +7037,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
             for tool in tools.iterdir():
                 tool.chmod(0o700)
-            (backend / "submit.sh").write_text(
-                f'"{real_sleep}" 1.8\n'
-                'printf "%s\\n" "$INJECTED_FIXTURE"\n'
-                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "monitor.sh").write_text(
-                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
-                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
-                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
-            )
-            (backend / "cleanup.sh").write_text(
-                'unlink "$SOURCE_STAGE_DIR"\necho job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            (backend / "stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
             )
             export_env = {
+                **os.environ,
                 "PATH": os.pathsep.join(
                     (
                         str(tools),
@@ -7101,7 +7052,6 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "TIER": "fast_sanity",
                 "MODEL_KEY": "glm-5.3",
                 "RECIPE_PPU_COUNT": "8",
-                "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner-temp"),
                 "GITHUB_RUN_ID": "99",
@@ -7118,80 +7068,51 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
                 "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
                 + result["runtime_image"],
-                "PPU_CI_KEEPALIVE_INTERVAL_SECONDS": "1",
-                "INJECTED_FIXTURE": injected,
             }
-            process = subprocess.run(
-                ["bash", str(scripts / "run_recipe_cluster.sh")],
-                cwd=workspace,
-                env=export_env,
-                capture_output=True,
-                text=True,
-                timeout=20,
+
+            captured_log_dir = []
+
+            def simulate(outputs, worker_env, job_log_dir):
+                log_dir_path = Path(outputs["log_dir"])
+                captured_log_dir.append(log_dir_path)
+                self.assertFalse(log_dir_path.is_symlink())
+                self.assertNotEqual(log_dir_path.resolve(), workspace.resolve())
+                self.assertNotIn(workspace.resolve(), log_dir_path.resolve().parents)
+                worker_art = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
+                (worker_art / "results").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(
+                    workspace / "fixture.json", worker_art / "results/summary.json"
+                )
+                (job_log_dir / "monitor.log").write_text(
+                    injected + "\nmonitor ok\n", encoding="utf-8"
+                )
+                (job_log_dir / "pod-status.json").write_text(
+                    kube_content, encoding="utf-8"
+                )
+                return "success", "succeeded"
+
+            prep_proc, outputs, fin_proc, job_summary = _run_prepare_then_finalize(
+                scripts,
+                workspace,
+                export_env,
+                simulate_cluster=simulate,
             )
-            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
-            self.assertIn(
-                "[ppu-ci] keepalive phase=cluster_submit elapsed_s=1", process.stdout
+            self.assertEqual(
+                prep_proc.returncode, 0, prep_proc.stdout + prep_proc.stderr
             )
-            combined_public = process.stdout + process.stderr
+            self.assertEqual(fin_proc.returncode, 0, fin_proc.stdout + fin_proc.stderr)
+            self.assertIn(f"::add-mask::{outputs['log_dir']}", prep_proc.stdout)
+            self.assertFalse(captured_log_dir[0].exists())
+            combined_public = (
+                _strip_mask_commands(prep_proc.stdout)
+                + prep_proc.stderr
+                + fin_proc.stdout
+                + fin_proc.stderr
+                + job_summary.read_text()
+            )
             self.assertNotIn(injected, combined_public)
             self.assertNotIn("registry.internal", combined_public)
             self.assertNotIn(str(retained), combined_public)
-
-            # Immediate fd-3 & keepalive PID cleanup proof on a 60s interval:
-            # if stop_keepalive failed to kill the single keepalive process,
-            # subprocess.run(..., capture_output=True) would hang until timeout=5.
-            (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
-            (backend / "submit.sh").write_text(
-                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
-            )
-            export_env["GITHUB_RUN_ID"] = "100"
-            export_env["PPU_CI_KEEPALIVE_INTERVAL_SECONDS"] = "60"
-            started_fast = time.monotonic()
-            fast_proc = subprocess.run(
-                ["bash", str(scripts / "run_recipe_cluster.sh")],
-                cwd=workspace,
-                env=export_env,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            self.assertEqual(
-                fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr
-            )
-            self.assertLess(time.monotonic() - started_fast, 4.0)
-
-            # Cancel (SIGTERM) while submit.sh traps TERM for 1.6s: finish() must
-            # stop keepalive before waiting for child so no extra ticks fire.
-            term_flag = root / "term-submit.ready"
-            (backend / "submit.sh").write_text(
-                f"trap '{real_sleep} 1.6; exit 0' TERM\n"
-                f'touch "{term_flag}"\n'
-                f'"{real_sleep}" 10 &\n'
-                "wait $!\n"
-            )
-            export_env["GITHUB_RUN_ID"] = "101"
-            export_env["PPU_CI_KEEPALIVE_INTERVAL_SECONDS"] = "1"
-            (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
-            proc = subprocess.Popen(
-                ["bash", str(scripts / "run_recipe_cluster.sh")],
-                cwd=workspace,
-                env=export_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            deadline = time.monotonic() + 10.0
-            while not term_flag.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(term_flag.exists())
-            time.sleep(0.2)
-            proc.send_signal(signal.SIGTERM)
-            stdout_term, stderr_term = proc.communicate(timeout=15)
-            self.assertNotIn(
-                "[ppu-ci] keepalive phase=cluster_submit",
-                stdout_term + stderr_term,
-            )
 
     def test_evidence_gate_fails_closed_when_cluster_exits_zero_without_passing_evidence(
         self,
@@ -7297,6 +7218,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 1,
                 False,
+                False,
             ),
             (
                 "nightly_fail_on_success",
@@ -7307,6 +7229,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "glm-5.3",
                 False,
                 1,
+                False,
                 False,
             ),
             (
@@ -7319,6 +7242,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 1,
                 False,
+                False,
             ),
             (
                 "nightly_pass_on_success",
@@ -7330,6 +7254,19 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 0,
                 True,
+                True,
+            ),
+            (
+                "nightly_pass_on_failure",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                pass_recipe,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+                False,
             ),
             (
                 "nightly_fail_on_failure",
@@ -7341,6 +7278,19 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 0,
                 True,
+                False,
+            ),
+            (
+                "nightly_wrong_sha_on_failure",
+                nightly_step["run"],
+                "ppu-public/recipe.json",
+                {**fail_recipe, "source_sha": "b" * 40},
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+                False,
             ),
             (
                 "nightly_missing_on_failure",
@@ -7351,6 +7301,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "glm-5.3",
                 False,
                 0,
+                False,
                 False,
             ),
             (
@@ -7363,6 +7314,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 True,
                 0,
                 True,
+                True,
             ),
             (
                 "nightly_old_candidate_fail_upload",
@@ -7374,6 +7326,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 True,
                 0,
                 True,
+                False,
             ),
             (
                 "legacy_missing_on_success",
@@ -7384,6 +7337,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "glm-5.3",
                 False,
                 1,
+                False,
                 False,
             ),
             (
@@ -7396,6 +7350,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 1,
                 False,
+                False,
             ),
             (
                 "legacy_pass_on_success",
@@ -7407,6 +7362,19 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 0,
                 True,
+                True,
+            ),
+            (
+                "legacy_pass_on_failure",
+                legacy_step["run"],
+                "ppu-public/legacy.json",
+                pass_legacy,
+                "failure",
+                "glm-5.3",
+                False,
+                0,
+                False,
+                False,
             ),
             (
                 "legacy_fail_on_failure",
@@ -7418,6 +7386,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 False,
                 0,
                 True,
+                False,
             ),
             (
                 "legacy_missing_on_failure",
@@ -7428,6 +7397,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "glm-5.3",
                 False,
                 0,
+                False,
                 False,
             ),
             (
@@ -7440,6 +7410,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 True,
                 0,
                 True,
+                True,
             ),
             (
                 "legacy_old_candidate_fail_upload",
@@ -7451,6 +7422,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 True,
                 0,
                 True,
+                False,
             ),
         )
         for (
@@ -7463,23 +7435,28 @@ class PresetCatalogContractTest(unittest.TestCase):
             use_old_stub,
             expect_rc,
             expect_approved,
+            expect_passed,
         ) in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
                 ws = Path(temp)
-                scripts_dir = ws / "scripts/ci/ppu"
-                scripts_dir.mkdir(parents=True)
+                runner_temp = ws / "runner-temp"
                 shutil.copytree(REPO_ROOT / "test/ppu/policy", ws / "test/ppu/policy")
-                for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
-                    (scripts_dir / mod).write_text(
-                        (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(
-                            encoding="utf-8"
-                        ),
-                        encoding="utf-8",
-                    )
-                if use_old_stub:
-                    (scripts_dir / "recipe_publish.py").write_text(
-                        legacy_publisher_stub, encoding="utf-8"
-                    )
+                for scripts_dir in (
+                    ws / "scripts/ci/ppu",
+                    runner_temp / "ppu-trusted-ci/scripts/ci/ppu",
+                ):
+                    scripts_dir.mkdir(parents=True)
+                    for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
+                        (scripts_dir / mod).write_text(
+                            (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(
+                                encoding="utf-8"
+                            ),
+                            encoding="utf-8",
+                        )
+                    if use_old_stub:
+                        (scripts_dir / "recipe_publish.py").write_text(
+                            legacy_publisher_stub, encoding="utf-8"
+                        )
                 if payload is not None:
                     ev = ws / rel_path
                     ev.parent.mkdir(parents=True, exist_ok=True)
@@ -7496,6 +7473,8 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "MODEL_KEY": model_key,
                     "TIER": "fast_sanity",
                     "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_WORKSPACE": str(ws),
+                    "RUNNER_TEMP": str(runner_temp),
                 }
                 if label in ("nightly_fail_on_success", "legacy_fail_on_success"):
                     proc_env["PYTHONOPTIMIZE"] = "1"
@@ -7513,6 +7492,17 @@ class PresetCatalogContractTest(unittest.TestCase):
                     self.assertIn("approved=true", out_text)
                 else:
                     self.assertNotIn("approved=true", out_text)
+                if expect_passed:
+                    self.assertIn("passed=true", out_text)
+                else:
+                    self.assertNotIn("passed=true", out_text)
+
+        for job_name in ("recipe-sanity", "recipe-sanity-810e"):
+            self.assertIn(
+                "steps.evidence.outputs.passed == 'true'",
+                nightly_wf["jobs"][job_name]["outputs"]["result"],
+                job_name,
+            )
 
     @unittest.skipUnless(shutil.which("jq"), "jq is required")
     def test_hardware_filter_selector_plan_and_finish_isolation(self):
@@ -7894,6 +7884,1987 @@ class PresetCatalogContractTest(unittest.TestCase):
                 )
                 self.assertFalse((artifacts / "hf-cache").exists())
                 self.assertFalse(hf_home.exists())
+
+
+class ClusterRunR1RegressionTest(unittest.TestCase):
+    def _setup_cluster_test_env(self, root: Path, staging: Path):
+        ws = root / "ws"
+        ws.mkdir(parents=True)
+        shutil.copytree(DEFAULT_POLICY_ROOT, ws / "test/ppu/policy")
+        (ws / "scripts/ci/ppu").mkdir(parents=True)
+        for fn in (REPO_ROOT / "scripts/ci/ppu").glob("*"):
+            if fn.is_file():
+                shutil.copy2(fn, ws / "scripts/ci/ppu" / fn.name)
+        infra = ws / ".ppu-infra/cluster-run/scripts"
+        infra.mkdir(parents=True)
+        (infra / "stage-source.sh").write_text(
+            f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "ci@example.com"], cwd=ws, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "CI"], cwd=ws, check=True)
+        subprocess.run(["git", "add", "test", "scripts"], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=ws, check=True)
+        source_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+        ).strip()
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "git").write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [[ "$1" == "-C" && "$3" == "rev-parse" ]]; then echo {CI_INFRA_PIN}; exit 0; fi\n'
+            'exec /usr/bin/git "$@"\n',
+            encoding="utf-8",
+        )
+        (fake_bin / "git").chmod(0o755)
+        (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+        (fake_bin / "kubectl").chmod(0o755)
+        retained = root / "retained"
+        retained.mkdir(mode=0o700)
+        scratch = root / "scratch"
+        scratch.mkdir(mode=0o700)
+        runner_temp = root / "runner-temp"
+        runner_temp.mkdir()
+        summary = root / "summary.md"
+        gh_out = root / "gha-output"
+        run_id = str(9800000 + (os.getpid() % 100000))
+        digest_ok = "sha256:" + "a" * 64
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "TIER": "fast_sanity",
+            "MODEL_KEY": "glm-5.3",
+            "RECIPE_PPU_COUNT": "8",
+            "PPU_CI_BOARD": "ZW-M890P",
+            "PPU_CI_SKIP_WHEEL_INSTALL": "true",
+            "PPU_CI_RUNTIME_IMAGE_DIGEST": digest_ok,
+            "PPU_CI_K8S_RUNTIME_DIGEST": f"registry.internal/team/sglang@{digest_ok}",
+            "PPU_CI_RECIPE_IMAGE_REPO": "registry.internal/team/sglang",
+            "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": "registry.internal/team/",
+            "PPU_PUBLIC_SUMMARY": str(summary),
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_WORKSPACE": str(ws),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_RUN_ID": run_id,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "PPU_CI_K8S_CONFIG_SHA256": "",
+            "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
+            "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
+            "PPU_CI_K8S_HOST_SCRATCH_ROOT": str(scratch),
+            "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
+            "PPU_CI_SOURCE_SHA": source_sha,
+            "PPU_CI_JIT_ROOT": str(root / "jit"),
+            "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+        }
+        return ws, runner_temp, gh_out, env, run_id
+
+    def test_finalize_fails_closed_on_log_dir_or_context_removal_failure_and_cleans_local_tarball(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, gh_out, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            local_tarball = Path(f"/tmp/source-{run_id}-1.tar.gz")
+            try:
+                # 1) Normal run cleans log_dir, context_file, and /tmp/source-*.tar.gz
+                prep = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                outputs = _parse_github_output(gh_out)
+                log_dir = Path(outputs["log_dir"])
+                job_name = "sglang-recipe-cafebabe12345678"
+                (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+                (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+                (log_dir / job_name / "pod-status.json").write_text(
+                    json.dumps(
+                        {
+                            "status": {
+                                "containerStatuses": [
+                                    {
+                                        "name": "worker",
+                                        "imageID": "registry.internal/team/sglang@sha256:"
+                                        + "a" * 64,
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                raw_dir = sorted(
+                    Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+                )[0]
+                (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+                (raw_dir / "results/summary.json").write_text(
+                    json.dumps({"outcome": "pass"}), encoding="utf-8"
+                )
+                local_tarball.write_text("leftover-local-tar", encoding="utf-8")
+
+                # Make runner_temp read-only so rm -rf "$log_dir" & rm -f "$context_file" fail.
+                runner_temp.chmod(0o500)
+                try:
+                    fin_fail = subprocess.run(
+                        [
+                            "bash",
+                            str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                            "--finalize",
+                        ],
+                        cwd=ws,
+                        env={
+                            **env,
+                            "PREPARE_OUTCOME": "success",
+                            "CLUSTER_OUTCOME": "success",
+                            "CLUSTER_JOB_NAME": job_name,
+                            "CLUSTER_JOB_STATUS": "succeeded",
+                            "CLUSTER_QUEUE_SECONDS": "1",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                finally:
+                    runner_temp.chmod(0o700)
+                self.assertNotEqual(fin_fail.returncode, 0)
+                pub = json.loads(
+                    (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(pub["outcome"], "fail")
+                self.assertEqual(pub["failure_phase"], "cleanup")
+                self.assertFalse(local_tarball.exists())
+                from recipe_diagnostics import failure_reason
+                from recipe_retention import RETENTION_SUBPATH
+
+                retained = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"])
+                arc_list = list(
+                    retained.joinpath(*RETENTION_SUBPATH, f"{run_id}-1").glob(
+                        "*/fast_sanity/glm-5.3"
+                    )
+                )
+                self.assertEqual(len(arc_list), 1)
+                self.assertEqual(failure_reason(arc_list[0]), "cleanup")
+                self.assertEqual(
+                    (arc_list[0] / "recipe-phase.txt")
+                    .read_text(encoding="utf-8")
+                    .strip(),
+                    "cleanup",
+                )
+            finally:
+                local_tarball.unlink(missing_ok=True)
+
+    def test_prepare_derives_stage_root_ignoring_legacy_env_and_clears_stale_ppu_public(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, _, _, env, _ = self._setup_cluster_test_env(root, staging)
+            runner_temp = Path(env["RUNNER_TEMP"])
+            stale = ws / "ppu-public/recipe.json"
+            stale.parent.mkdir(parents=True)
+            stale.write_text('{"stale": true}', encoding="utf-8")
+            legacy_stage = str(root / "other-stage")
+
+            good = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--prepare",
+                ],
+                cwd=ws,
+                env={**env, "PPU_CI_K8S_STAGE_ROOT": legacy_stage},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertFalse(stale.exists())
+            self.assertIn(f"::add-mask::{legacy_stage}", good.stdout)
+            ctx = json.loads(
+                (runner_temp / "ppu-cluster-context.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(ctx["stage_root"], str(staging))
+
+    def test_fast_sanity_decouples_queue_timeout_from_exec_deadline(self):
+        result = dict(fast_result(), model="glm-5.3")
+        for (
+            label,
+            extra_env,
+            fin_status,
+            cluster_out,
+            expected_rc,
+            exp_queue_min,
+            exp_cmd_prefix,
+        ) in (
+            (
+                "single_fast",
+                {},
+                "succeeded",
+                "success",
+                0,
+                "120",
+                "timeout --signal=TERM --kill-after=30s 1800s ",
+            ),
+            (
+                "single_fast_exec_timeout",
+                {},
+                "failed",
+                "failure",
+                1,
+                "120",
+                "timeout --signal=TERM --kill-after=30s 1800s ",
+            ),
+            (
+                "model_sanity",
+                {"TIER": "model_sanity"},
+                "succeeded",
+                "success",
+                0,
+                "330",
+                "exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh",
+            ),
+            (
+                "bad_queue_timeout",
+                {"PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES": "0"},
+                "",
+                "skipped",
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_exec_timeout",
+                {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
+                "",
+                "skipped",
+                1,
+                None,
+                None,
+            ),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as raw_root:
+                root = Path(raw_root).resolve()
+                staging = root / "staging"
+                staging.mkdir(mode=0o700)
+                ws, runner_temp, _, env, _ = self._setup_cluster_test_env(root, staging)
+                fake_bin = root / "bin"
+                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+                (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                    "# stub\n", encoding="utf-8"
+                )
+                (ws / "wheels").mkdir(parents=True, exist_ok=True)
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                    encoding="utf-8",
+                )
+                env = {
+                    **env,
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                    "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                }
+                tier = extra_env.get("TIER", "fast_sanity")
+                if tier == "model_sanity":
+                    import hashlib
+
+                    ew = ws / "evalscope-wheels"
+                    ew.mkdir(parents=True, exist_ok=True)
+                    (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8")
+                    whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
+                    (ew / "SHA256SUMS").write_text(
+                        f"{whl_sum}  dummy.whl\n", encoding="utf-8"
+                    )
+                (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+                (fake_bin / "kubectl").chmod(0o755)
+                prep = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env={**env, **extra_env},
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                outputs = _parse_github_output(Path(env["GITHUB_OUTPUT"]))
+                if exp_queue_min is None:
+                    self.assertNotEqual(prep.returncode, 0)
+                    self.assertNotIn("ready", outputs)
+                    continue
+                self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                self.assertEqual(outputs["timeout_minutes"], exp_queue_min)
+                self.assertTrue(outputs["command"].startswith(exp_cmd_prefix))
+
+                raw_dir = sorted(
+                    Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+                )[0]
+                log_dir = Path(outputs["log_dir"])
+                job_name = "sglang-recipe-timeouttest1234"
+                (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+                (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+                (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                    json.dumps(
+                        {
+                            "status": {
+                                "containerStatuses": [
+                                    {
+                                        "name": "worker",
+                                        "imageID": "docker-pullable://"
+                                        + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                summary = {
+                    "outcome": "pass",
+                    "parser_checked": True,
+                    "sse_verified": True,
+                    "cold_start_s": 3.0,
+                    "queue_s": 0,
+                    "layer_override": None,
+                    "config_digest": result["config_digest"],
+                }
+                if tier == "model_sanity":
+                    summary.pop("layer_override", None)
+                    summary.update(
+                        {
+                            "eval_s": 16,
+                            "bench_s": 1,
+                            "gsm8k_count": 1319,
+                            "gsm8k_correct": 1278,
+                            "gsm8k_score": 0.9689,
+                            "golden_score": 0.9689,
+                            "accuracy_within_band": True,
+                            "baseline_established": True,
+                            "kv_gauge_zero_verified": True,
+                            "c1_passed": True,
+                            "c16_passed": True,
+                            "cache_mode": "sanity_throughput_guard",
+                        }
+                    )
+                (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+                (raw_dir / "results/summary.json").write_text(
+                    json.dumps(summary), encoding="utf-8"
+                )
+                fin = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--finalize",
+                    ],
+                    cwd=ws,
+                    env={
+                        **env,
+                        **extra_env,
+                        "PREPARE_OUTCOME": "success",
+                        "CLUSTER_OUTCOME": cluster_out,
+                        "CLUSTER_JOB_NAME": job_name,
+                        "CLUSTER_JOB_STATUS": fin_status,
+                        "CLUSTER_QUEUE_SECONDS": "3598",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(fin.returncode, expected_rc, fin.stdout + fin.stderr)
+                pub = json.loads(
+                    (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+                )
+                if expected_rc == 0:
+                    self.assertEqual(pub["outcome"], "pass")
+                    self.assertEqual(pub["queue_s"], 3598)
+                else:
+                    self.assertEqual(pub["outcome"], "fail")
+
+    def test_finalize_cancel_mid_cluster_captures_live_pod_waits_sigterm_before_retain_and_preserves_phase(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, _, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            fake_bin = root / "bin"
+            prep = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--prepare",
+                ],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            outputs = _parse_github_output(Path(env["GITHUB_OUTPUT"]))
+            log_dir = Path(outputs["log_dir"])
+            raw_dir = sorted(
+                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            retained = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"])
+            job_name = "sglang-recipe-canceltest1234"
+            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "monitor.log").write_text(
+                "streaming pod logs\n", encoding="utf-8"
+            )
+            (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                json.dumps({"status": {"phase": "Pending"}}), encoding="utf-8"
+            )
+            staged_job = staging / f"{run_id}-1" / job_name / "source.tar.gz"
+            staged_job.parent.mkdir(parents=True, exist_ok=True)
+            staged_job.write_text("tar", encoding="utf-8")
+            live_flag = root / "pod-alive"
+            live_flag.write_text("1", encoding="utf-8")
+            ctx_path = runner_temp / "ppu-cluster-context.json"
+            digest = "registry.internal/team/sglang@sha256:" + "a" * 64
+            live_pod_json = json.dumps(
+                {
+                    "kind": "Pod",
+                    "status": {
+                        "phase": "Running",
+                        "containerStatuses": [
+                            {"name": "worker", "imageID": f"docker-pullable://{digest}"}
+                        ],
+                    },
+                }
+            )
+            from recipe_retention import RETENTION_SUBPATH
+
+            archive_parent = retained.joinpath(*RETENTION_SUBPATH, f"{run_id}-1")
+            kubectl_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"get pod "* && "$*" == *"-o json"* && -f "{live_flag}" ]]; then
+  printf '%s\n' '{live_pod_json}'
+  exit 0
+fi
+if [[ "$*" == *"get pods "* && "$*" == *"-o name"* ]]; then
+  if [[ -f "{live_flag}" ]]; then
+    echo "pod/{job_name}-worker-0"
+  fi
+  exit 0
+fi
+if [[ "$*" == *"delete pod "* && "$*" == *"--wait=true"* ]]; then
+  test -d "{log_dir}"
+  test -f "{ctx_path}"
+  test ! -d "{archive_parent}"
+  printf 'server_startup\n' > "{raw_dir}/worker-phase.txt"
+  printf 'partial stderr from worker\n' > "{raw_dir}/runtime.log"
+  rm -f "{live_flag}"
+  exit 0
+fi
+exit 0
+"""
+            (fake_bin / "kubectl").write_text(kubectl_script, encoding="utf-8")
+            (fake_bin / "kubectl").chmod(0o755)
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "failure",
+                    "WORKFLOW_CANCELLED": "true",
+                    "CLUSTER_JOB_NAME": "",
+                    "CLUSTER_JOB_STATUS": "",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(fin.returncode, 1, fin.stdout + fin.stderr)
+            archived_dirs = list((archive_parent).glob("*/fast_sanity/glm-5.3"))
+            self.assertEqual(len(archived_dirs), 1, list(archive_parent.rglob("*")))
+            arc = archived_dirs[0]
+            self.assertEqual(
+                json.loads((arc / "pod-status.json").read_text(encoding="utf-8"))[
+                    "status"
+                ]["phase"],
+                "Running",
+            )
+            self.assertTrue((arc / "provenance.json").is_file())
+            self.assertEqual(
+                (arc / "worker-phase.txt").read_text(encoding="utf-8").strip(),
+                "server_startup",
+            )
+            self.assertEqual(
+                (arc / "runtime.log").read_text(encoding="utf-8").strip(),
+                "partial stderr from worker",
+            )
+            self.assertEqual(
+                (arc / "recipe-phase.txt").read_text(encoding="utf-8").strip(),
+                "cluster_worker",
+            )
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "fail")
+            self.assertTrue(pub["private_retention"])
+            self.assertEqual(pub["failure_phase"], "server_startup")
+            self.assertIn('"cleanup_verified": true', fin.stdout)
+            self.assertFalse(log_dir.exists())
+            self.assertFalse(ctx_path.exists())
+            self.assertFalse(staged_job.exists())
+            self.assertFalse(staged_job.parent.exists())
+
+            # Subcase (P1-2): Pod already deleted by action cleanup and no pod-status snapshot exists.
+            run_id_2 = str(int(run_id) + 1)
+            env2 = {**env, "GITHUB_RUN_ID": run_id_2}
+            ws2 = ws
+            infra2 = ws2 / ".ppu-infra/cluster-run/scripts"
+            infra2.mkdir(parents=True, exist_ok=True)
+            (infra2 / "stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+                encoding="utf-8",
+            )
+            prep2 = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env2,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep2.returncode, 0, prep2.stdout + prep2.stderr)
+            out2 = _parse_github_output(Path(env2["GITHUB_OUTPUT"]))
+            log_dir2 = Path(out2["log_dir"])
+            (log_dir2 / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir2 / "sglang-recipe-nosnap1234").mkdir(parents=True, exist_ok=True)
+            (log_dir2 / "sglang-recipe-nosnap1234" / "monitor.log").write_text(
+                "started\n", encoding="utf-8"
+            )
+            (fake_bin / "kubectl").write_text(
+                "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
+            )
+            (fake_bin / "kubectl").chmod(0o755)
+            fin2 = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env2,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "failure",
+                    "WORKFLOW_CANCELLED": "true",
+                    "CLUSTER_JOB_NAME": "",
+                    "CLUSTER_JOB_STATUS": "",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(fin2.returncode, 1, fin2.stdout + fin2.stderr)
+            arc2_list = list(
+                retained.joinpath(*RETENTION_SUBPATH, f"{run_id_2}-1").glob(
+                    "*/fast_sanity/glm-5.3"
+                )
+            )
+            self.assertEqual(len(arc2_list), 1)
+            arc2 = arc2_list[0]
+            pod_stub = json.loads(
+                (arc2 / "pod-status.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pod_stub["status"]["reason"], "PodSnapshotUnavailable")
+            self.assertIn(
+                "pod-status snapshot unavailable",
+                (arc2 / "launcher.log").read_text(encoding="utf-8"),
+            )
+
+    def test_legacy_local_cleanup_failure_preserves_valid_legacy_schema_without_failure_phase(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, _, env_base, _ = self._setup_cluster_test_env(
+                root, staging
+            )
+            fake_bin = root / "bin"
+            (fake_bin / "kubectl").write_text(
+                "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
+            )
+            (fake_bin / "kubectl").chmod(0o755)
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            legacy_env = {
+                **env_base,
+                "TIER": "legacy",
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_RUNTIME_IMAGE": "registry.internal/team/sglang:legacy",
+                "PPU_CI_TARGET_MODEL_PATH": "/models/target",
+                "PPU_CI_EAGLE3_MODEL_PATH": "/models/eagle3",
+                "PPU_CI_DFLASH_MODEL_PATH": "/models/dflash",
+                "PPU_CI_EVAL_CACHE": "/cache/eval",
+            }
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=legacy_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            raw_dir = sorted(
+                Path(legacy_env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "ppu-legacy-sanity/v1",
+                        "source_sha": legacy_env["PPU_CI_SOURCE_SHA"],
+                        "board": "ZW-M890P",
+                        "outcome": "pass",
+                        "private_retention": True,
+                        "cases": {
+                            "dflash": {"status": "pass", "duration_s": 1.0},
+                            "eagle3": {"status": "pass", "duration_s": 1.0},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runner_temp.chmod(0o500)
+            try:
+                fin = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--finalize",
+                    ],
+                    cwd=ws,
+                    env={
+                        **legacy_env,
+                        "PREPARE_OUTCOME": "success",
+                        "CLUSTER_OUTCOME": "success",
+                        "CLUSTER_JOB_NAME": "sglang-recipe-legacytest1234",
+                        "CLUSTER_JOB_STATUS": "succeeded",
+                        "CLUSTER_QUEUE_SECONDS": "1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            finally:
+                runner_temp.chmod(0o700)
+            self.assertNotEqual(fin.returncode, 0)
+            pub_path = ws / "ppu-public/legacy.json"
+            pub = json.loads(pub_path.read_text(encoding="utf-8"))
+            self.assertEqual(pub["outcome"], "fail")
+            self.assertNotIn("failure_phase", pub)
+            validate_legacy(pub)
+            verify = subprocess.run(
+                [
+                    sys.executable,
+                    str(ws / "scripts/ci/ppu/recipe_publish.py"),
+                    "--verify-only",
+                    str(pub_path),
+                ],
+                cwd=ws,
+                env=legacy_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+            self.assertEqual(
+                (raw_dir / "recipe-phase.txt").read_text(encoding="utf-8").strip(),
+                "cleanup",
+            )
+            import hashlib
+
+            sums_lines = (
+                (raw_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            )
+            sums_map = {}
+            for line in sums_lines:
+                digest_hex, rel_path = line.split("  ", 1)
+                rel_clean = rel_path.removeprefix("./")
+                sums_map[rel_clean] = digest_hex
+                self.assertEqual(
+                    hashlib.sha256((raw_dir / rel_clean).read_bytes()).hexdigest(),
+                    digest_hex,
+                )
+            self.assertIn("recipe-phase.txt", sums_map)
+
+    def test_fast_sanity_pod_guard_and_finalize_reject_queue_overrun(self):
+        import time
+
+        result = dict(fast_result(), model="glm-5.3")
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, _, gh_out, env, run_id = self._setup_cluster_test_env(root, staging)
+            fake_bin = root / "bin"
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "kubectl").chmod(0o755)
+            (fake_bin / "timeout").write_text(
+                '#!/usr/bin/env bash\nwhile [[ "${1:-}" == -* ]]; do shift; done\nshift\nexec "$@"\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "timeout").chmod(0o755)
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            prep = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--prepare",
+                ],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            outputs = _parse_github_output(gh_out)
+            stub_pod = root / "stub_pod.sh"
+            pod_marker = root / "pod_ran"
+            stub_pod.write_text(
+                f'#!/usr/bin/env bash\ntouch "{pod_marker}"\nexit 0\n',
+                encoding="utf-8",
+            )
+            stub_pod.chmod(0o755)
+            pod_cmd = outputs["command"].replace(
+                "/workspace/source/scripts/ci/ppu/run_recipe_pod.sh",
+                str(stub_pod),
+            )
+            pod_art = root / "pod-art"
+            pod_art.mkdir()
+            now_s = int(time.time())
+            late_proc = subprocess.run(
+                ["bash", "-c", pod_cmd],
+                cwd=ws,
+                env={
+                    **env,
+                    "PPU_DEADLINE": str(now_s + 600),
+                    "PPU_CI_WORKER_ARTIFACT_DIR": str(pod_art),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                late_proc.returncode, 124, late_proc.stdout + late_proc.stderr
+            )
+            self.assertFalse(pod_marker.exists())
+            self.assertEqual(
+                (pod_art / "worker-phase.txt").read_text(encoding="utf-8").strip(),
+                "cluster_submit",
+            )
+            ok_proc = subprocess.run(
+                ["bash", "-c", pod_cmd],
+                cwd=ws,
+                env={
+                    **env,
+                    "PPU_DEADLINE": str(now_s + 2400),
+                    "PPU_CI_WORKER_ARTIFACT_DIR": str(pod_art),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertTrue(pod_marker.exists())
+
+            raw_dir = sorted(
+                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            log_dir = Path(outputs["log_dir"])
+            job_name = "sglang-recipe-queueoverrun1"
+            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                json.dumps(
+                    {
+                        "status": {
+                            "containerStatuses": [
+                                {
+                                    "name": "worker",
+                                    "imageID": "docker-pullable://"
+                                    + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "parser_checked": True,
+                        "sse_verified": True,
+                        "cold_start_s": 3.0,
+                        "queue_s": 0,
+                        "layer_override": None,
+                        "config_digest": result["config_digest"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "success",
+                    "CLUSTER_JOB_NAME": job_name,
+                    "CLUSTER_JOB_STATUS": "succeeded",
+                    "CLUSTER_QUEUE_SECONDS": "6600",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(fin.returncode, 0)
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "fail")
+            self.assertEqual(pub["failure_phase"], "cluster_submit")
+
+    def test_finalize_rejects_untrusted_preexisting_raw_pod_status_when_snapshots_missing(
+        self,
+    ):
+        result = dict(fast_result(), model="glm-5.3")
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, _, gh_out, env, run_id = self._setup_cluster_test_env(root, staging)
+            fake_bin = root / "bin"
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "kubectl").chmod(0o755)
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            prep = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--prepare",
+                ],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            outputs = _parse_github_output(gh_out)
+            log_dir = Path(outputs["log_dir"])
+            job_name = "sglang-recipe-untrustedpod1"
+            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            raw_dir = sorted(
+                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            spoofed_pod = json.dumps(
+                {
+                    "status": {
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://"
+                                + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                            }
+                        ]
+                    }
+                }
+            )
+            (raw_dir / "pod-status-worker-0.json").write_text(
+                spoofed_pod, encoding="utf-8"
+            )
+            (raw_dir / "pod-status.json").write_text(spoofed_pod, encoding="utf-8")
+            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "parser_checked": True,
+                        "sse_verified": True,
+                        "cold_start_s": 3.0,
+                        "queue_s": 0,
+                        "layer_override": None,
+                        "config_digest": result["config_digest"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "success",
+                    "CLUSTER_JOB_NAME": job_name,
+                    "CLUSTER_JOB_STATUS": "succeeded",
+                    "CLUSTER_QUEUE_SECONDS": "2",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(fin.returncode, 0)
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "fail")
+            self.assertEqual(pub["failure_phase"], "image_resolution")
+
+    def test_prepare_emits_execution_timeout_and_autodetects_queue_budget(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, _, gh_out, env, run_id = self._setup_cluster_test_env(root, staging)
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": fast_result()["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            action_yml = ws / ".ppu-infra/cluster-run/action.yml"
+            action_yml.write_text(
+                "inputs:\n  timeout_minutes:\n    default: '60'\n", encoding="utf-8"
+            )
+            gh_out.write_text("", encoding="utf-8")
+            p1 = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            out1 = _parse_github_output(gh_out)
+            self.assertEqual(out1["timeout_minutes"], "120")
+            self.assertEqual(out1["execution_timeout_minutes"], "")
+
+            gh_out.write_text("", encoding="utf-8")
+            p1_bad = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env={**env, "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p1_bad.returncode, 2, p1_bad.stdout + p1_bad.stderr)
+
+            (ws / ".ppu-infra/cluster-run/scripts").mkdir(parents=True, exist_ok=True)
+            (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+                encoding="utf-8",
+            )
+            action_yml.write_text(
+                "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
+                encoding="utf-8",
+            )
+            gh_out.write_text("", encoding="utf-8")
+            p2 = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            out2 = _parse_github_output(gh_out)
+            self.assertEqual(out2["timeout_minutes"], "120")
+            self.assertEqual(out2["execution_timeout_minutes"], "")
+
+            (ws / ".ppu-infra/cluster-run/scripts").mkdir(parents=True, exist_ok=True)
+            (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+                encoding="utf-8",
+            )
+            action_yml.write_text(
+                "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
+                encoding="utf-8",
+            )
+            gh_out.write_text("", encoding="utf-8")
+            p3 = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env={**env, "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+            out3 = _parse_github_output(gh_out)
+            self.assertEqual(out3["timeout_minutes"], "90")
+            self.assertEqual(out3["execution_timeout_minutes"], "30")
+
+    def test_interrupted_finalize_cleanup_preserves_logs_and_context_for_retry(self):
+        result = dict(fast_result(), model="glm-5.3")
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, gh_out, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            log_dir = Path(_parse_github_output(gh_out)["log_dir"])
+            job_name = "sglang-recipe-interrupt01"
+            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "monitor.log").write_text(
+                "diagnostic marker 42\n", encoding="utf-8"
+            )
+            (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "Pod",
+                        "status": {
+                            "containerStatuses": [
+                                {
+                                    "name": "worker",
+                                    "imageID": "docker-pullable://"
+                                    + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            staged = staging / f"{run_id}-1" / job_name / "source.tar.gz"
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_text("tar", encoding="utf-8")
+            raw_dir = sorted(
+                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "parser_checked": True,
+                        "sse_verified": True,
+                        "cold_start_s": 3.0,
+                        "queue_s": 0,
+                        "layer_override": None,
+                        "config_digest": result["config_digest"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            clean = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws,
+                env={**env, "CLUSTER_JOB_NAME": job_name},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            self.assertTrue(json.loads(clean.stdout)["cleanup_verified"])
+            self.assertFalse(staged.exists())
+            self.assertFalse((runner_temp / "ppu-cleanup-state.json").exists())
+            self.assertTrue(log_dir.is_dir())
+            self.assertTrue((runner_temp / "ppu-cluster-context.json").is_file())
+            from recipe_retention import RETENTION_SUBPATH
+
+            fb_launcher = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"]).joinpath(
+                *RETENTION_SUBPATH, f"{run_id}-1", "_fallback", job_name, "launcher.log"
+            )
+            self.assertTrue(fb_launcher.is_file())
+            self.assertIn(
+                "diagnostic marker 42", fb_launcher.read_text(encoding="utf-8")
+            )
+
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "success",
+                    "CLUSTER_JOB_NAME": job_name,
+                    "CLUSTER_JOB_STATUS": "succeeded",
+                    "CLUSTER_QUEUE_SECONDS": "2",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(fin.returncode, 0, fin.stdout + fin.stderr)
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "pass")
+
+            arc_list = list(
+                Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"])
+                .joinpath(*RETENTION_SUBPATH, f"{run_id}-1")
+                .glob("*/fast_sanity/glm-5.3")
+            )
+            self.assertEqual(len(arc_list), 1)
+            self.assertIn(
+                "diagnostic marker 42",
+                (arc_list[0] / "launcher.log").read_text(encoding="utf-8"),
+            )
+            self.assertFalse(fb_launcher.exists())
+            self.assertFalse(log_dir.exists())
+            self.assertFalse((runner_temp / "ppu-cluster-context.json").exists())
+            self.assertTrue((runner_temp / "ppu-archive-committed.json").is_file())
+
+    def test_cleanup_archives_fallback_without_context_and_never_deletes_unarchived(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, gh_out, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": fast_result()["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            fake_bin = root / "bin"
+            (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "kubectl").chmod(0o755)
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env={
+                    **env,
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                    "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            log_dir = Path(_parse_github_output(gh_out)["log_dir"])
+            job_name = "sglang-recipe-nocontext01"
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "monitor.log").write_text(
+                "no-ctx diagnostic\n", encoding="utf-8"
+            )
+            (runner_temp / "ppu-cluster-context.json").unlink()
+            clean = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws,
+                env={**env, "CLUSTER_JOB_NAME": job_name},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            self.assertTrue(json.loads(clean.stdout)["cleanup_verified"])
+            from recipe_retention import RETENTION_SUBPATH
+
+            fb_launcher = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"]).joinpath(
+                *RETENTION_SUBPATH, f"{run_id}-1", "_fallback", job_name, "launcher.log"
+            )
+            self.assertTrue(fb_launcher.is_file())
+            self.assertIn("no-ctx diagnostic", fb_launcher.read_text(encoding="utf-8"))
+            self.assertFalse(log_dir.exists())
+
+        with tempfile.TemporaryDirectory() as raw_root2:
+            root2 = Path(raw_root2).resolve()
+            staging2 = root2 / "staging"
+            staging2.mkdir(mode=0o700)
+            ws2, runner_temp2, gh_out2, env2, _ = self._setup_cluster_test_env(
+                root2, staging2
+            )
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws2 / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws2 / "test/ppu/golden")
+            (ws2 / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws2 / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws2 / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": fast_result()["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            fake_bin2 = root2 / "bin"
+            (fake_bin2 / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin2 / "kubectl").chmod(0o755)
+            bad_results = root2 / "retained_bad"
+            bad_results.mkdir(mode=0o700)
+            env2 = {
+                **env2,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                "PPU_CI_PRIVATE_RESULTS_ROOT": str(bad_results),
+            }
+            prep2 = subprocess.run(
+                [
+                    "bash",
+                    str(ws2 / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--prepare",
+                ],
+                cwd=ws2,
+                env=env2,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep2.returncode, 0, prep2.stdout + prep2.stderr)
+            shutil.rmtree(bad_results)
+            log_dir2 = Path(_parse_github_output(gh_out2)["log_dir"])
+            (log_dir2 / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir2 / job_name / "monitor.log").write_text(
+                "keep-unarchived\n", encoding="utf-8"
+            )
+            (runner_temp2 / "ppu-cluster-context.json").unlink()
+            clean2 = subprocess.run(
+                ["bash", str(ws2 / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws2,
+                env={**env2, "CLUSTER_JOB_NAME": job_name},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(clean2.returncode, 0, clean2.stdout + clean2.stderr)
+            self.assertTrue(log_dir2.is_dir())
+            self.assertTrue((log_dir2 / job_name / "monitor.log").is_file())
+
+    def test_cleanup_fallback_retains_pod_snapshots_and_isolates_unscheduled_matrix_jobs(
+        self,
+    ):
+        from recipe_retention import RETENTION_SUBPATH
+
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, gh_out, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            fake_bin = root / "bin"
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": fast_result()["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "kubectl").chmod(0o755)
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env={
+                    **env,
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                    "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            log_dir = Path(_parse_github_output(gh_out)["log_dir"])
+            job_name = "sglang-recipe-snaps01"
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "monitor.log").write_text(
+                "worker terminated\n", encoding="utf-8"
+            )
+            snap0 = {
+                "kind": "Pod",
+                "metadata": {"name": f"{job_name}-worker-0"},
+                "status": {"phase": "Failed", "reason": "OOMKilled"},
+            }
+            (log_dir / job_name / "pod-status.json").write_text(
+                json.dumps(snap0), encoding="utf-8"
+            )
+            (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                json.dumps(snap0), encoding="utf-8"
+            )
+            (runner_temp / "ppu-cluster-context.json").unlink()
+            clean = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws,
+                env={**env, "CLUSTER_JOB_NAME": job_name},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            self.assertFalse(log_dir.exists())
+            fb_dir = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"]).joinpath(
+                *RETENTION_SUBPATH, f"{run_id}-1", "_fallback", job_name
+            )
+            self.assertEqual(
+                json.loads((fb_dir / "pod-status.json").read_text(encoding="utf-8")),
+                snap0,
+            )
+            self.assertEqual(
+                json.loads(
+                    (fb_dir / "pod-status-worker-0.json").read_text(encoding="utf-8")
+                ),
+                snap0,
+            )
+            self.assertIn(
+                "worker terminated",
+                (fb_dir / "launcher.log").read_text(encoding="utf-8"),
+            )
+
+            # Retrying cleanup after state_file and log_dir are already gone preserves snapshots.
+            retry = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws,
+                env={**env, "CLUSTER_JOB_NAME": job_name},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+            self.assertTrue((fb_dir / "pod-status.json").is_file())
+            self.assertTrue((fb_dir / "pod-status-worker-0.json").is_file())
+            self.assertTrue((fb_dir / "launcher.log").is_file())
+
+        # Unnamed matrix jobs in same run_id/attempt must isolate _fallback keys and survive retry.
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            shared_results = root / "shared-results"
+            shared_results.mkdir(mode=0o700)
+            jobs = []
+            for idx in (1, 2):
+                sub_root = root / f"job-{idx}"
+                staging = sub_root / "staging"
+                staging.mkdir(mode=0o700, parents=True)
+                ws, runner_temp, gh_out, env, run_id = self._setup_cluster_test_env(
+                    sub_root, staging
+                )
+                fake_bin = sub_root / "bin"
+                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+                (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                    "# stub\n", encoding="utf-8"
+                )
+                (ws / "wheels").mkdir(parents=True, exist_ok=True)
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps(
+                        {"recipe_tree_sha256": fast_result()["recipe_tree_sha256"]}
+                    ),
+                    encoding="utf-8",
+                )
+                (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+                (fake_bin / "kubectl").chmod(0o755)
+                job_env = {
+                    **env,
+                    "GITHUB_RUN_ID": "888001",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "PPU_CI_PRIVATE_RESULTS_ROOT": str(shared_results),
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                    "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                }
+                prep = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env=job_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                log_dir = Path(_parse_github_output(gh_out)["log_dir"])
+                (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+                (log_dir / "_setup" / "setup-888001-1.log").write_text(
+                    f"matrix-setup-marker-{idx}\n", encoding="utf-8"
+                )
+                (runner_temp / "ppu-cluster-context.json").unlink()
+                jobs.append((ws, runner_temp, log_dir, job_env))
+
+            ws1, rt1, log1, env1 = jobs[0]
+            ws2, rt2, log2, env2 = jobs[1]
+            c1_miss = subprocess.run(
+                ["bash", str(ws1 / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws1,
+                env={**env1, "PPU_CI_PRIVATE_RESULTS_ROOT": str(root / "missing")},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(c1_miss.returncode, 0, c1_miss.stdout + c1_miss.stderr)
+            self.assertTrue(log1.is_dir())
+            c2 = subprocess.run(
+                ["bash", str(ws2 / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws2,
+                env=env2,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(c2.returncode, 0, c2.stdout + c2.stderr)
+            self.assertFalse(log2.exists())
+            c1_retry = subprocess.run(
+                ["bash", str(ws1 / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws1,
+                env=env1,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(c1_retry.returncode, 0, c1_retry.stdout + c1_retry.stderr)
+            self.assertFalse(log1.exists())
+
+            fb_base = shared_results.joinpath(
+                *RETENTION_SUBPATH, "888001-1", "_fallback"
+            )
+            archived_logs = sorted(fb_base.glob("unscheduled-*/launcher.log"))
+            self.assertEqual(len(archived_logs), 2)
+            combined = [p.read_text(encoding="utf-8") for p in archived_logs]
+            self.assertTrue(any("matrix-setup-marker-1" in txt for txt in combined))
+            self.assertTrue(any("matrix-setup-marker-2" in txt for txt in combined))
+            fk1 = json.loads(
+                (rt1 / "ppu-fallback-meta.json").read_text(encoding="utf-8")
+            )["fallback_key"]
+            fk2 = json.loads(
+                (rt2 / "ppu-fallback-meta.json").read_text(encoding="utf-8")
+            )["fallback_key"]
+            self.assertNotEqual(fk1, fk2)
+
+    def test_prepare_failure_before_log_dir_retains_launcher_and_publishes_failure(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, _, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            fake_bin = root / "bin"
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            real_mktemp = shutil.which("mktemp")
+            (fake_bin / "mktemp").write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$*" == *"ppu-cluster-logs."* ]]; then exit 1; fi\n'
+                f'exec "{real_mktemp}" "$@"\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "mktemp").chmod(0o755)
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 2)
+            ctx_path = runner_temp / "ppu-cluster-context.json"
+            self.assertTrue(ctx_path.is_file())
+            self.assertFalse(json.loads(ctx_path.read_text())["prepare_completed"])
+
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PREPARE_OUTCOME": "failure",
+                    "CLUSTER_OUTCOME": "skipped",
+                    "CLUSTER_JOB_NAME": "",
+                    "CLUSTER_JOB_STATUS": "",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(fin.returncode, 0)
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "fail")
+            self.assertTrue(pub["private_retention"])
+            from recipe_retention import RETENTION_SUBPATH
+
+            arc_list = list(
+                Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"])
+                .joinpath(*RETENTION_SUBPATH, f"{run_id}-1")
+                .glob("*/fast_sanity/glm-5.3")
+            )
+            self.assertEqual(len(arc_list), 1)
+            self.assertTrue((arc_list[0] / "launcher.log").is_file())
+            clean = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/cleanup_recipe_cluster.sh")],
+                cwd=ws,
+                env={**env, "CLUSTER_JOB_NAME": ""},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+            self.assertTrue(json.loads(clean.stdout)["cleanup_verified"])
+
+    def test_finalize_restores_prepare_image_allowlist_over_incoming_secrets(self):
+        result = dict(fast_result(), model="glm-5.3")
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, _, gh_out, env, run_id = self._setup_cluster_test_env(root, staging)
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            log_dir = Path(_parse_github_output(gh_out)["log_dir"])
+            job_name = "sglang-recipe-allowlist01"
+            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "Pod",
+                        "status": {
+                            "containerStatuses": [
+                                {
+                                    "name": "worker",
+                                    "imageID": "docker-pullable://"
+                                    + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw_dir = sorted(
+                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "parser_checked": True,
+                        "sse_verified": True,
+                        "cold_start_s": 3.0,
+                        "queue_s": 0,
+                        "layer_override": None,
+                        "config_digest": result["config_digest"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": "other.registry/only/",
+                    "PPU_CI_RECIPE_IMAGE_REPO": "other.registry/wrong",
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "success",
+                    "CLUSTER_JOB_NAME": job_name,
+                    "CLUSTER_JOB_STATUS": "succeeded",
+                    "CLUSTER_QUEUE_SECONDS": "2",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(fin.returncode, 0, fin.stdout + fin.stderr)
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "pass")
+
+    def test_collect_pod_statuses_fails_closed_on_purge_failure_and_ignores_forged_raw(
+        self,
+    ):
+        result = dict(fast_result(), model="glm-5.3")
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, _, gh_out, env, run_id = self._setup_cluster_test_env(root, staging)
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                "# stub\n", encoding="utf-8"
+            )
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            prep = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+            log_dir = Path(_parse_github_output(gh_out)["log_dir"])
+            job_name = "sglang-recipe-purgefail1"
+            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
+            (log_dir / job_name / "pod-status-worker-0.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "Pod",
+                        "status": {
+                            "containerStatuses": [
+                                {
+                                    "name": "worker",
+                                    "imageID": "docker-pullable://"
+                                    + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw_dir = sorted(
+                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
+            )[0]
+            (raw_dir / "pod-status-worker-0.json").mkdir()
+            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "parser_checked": True,
+                        "sse_verified": True,
+                        "cold_start_s": 3.0,
+                        "queue_s": 0,
+                        "layer_override": None,
+                        "config_digest": result["config_digest"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fin = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "success",
+                    "CLUSTER_JOB_NAME": job_name,
+                    "CLUSTER_JOB_STATUS": "succeeded",
+                    "CLUSTER_QUEUE_SECONDS": "2",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(fin.returncode, 0)
+            pub = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub["outcome"], "fail")
+            self.assertEqual(pub["failure_phase"], "image_resolution")
+
+            run_id_b = str(int(run_id) + 1)
+            env_b = {**env, "GITHUB_RUN_ID": run_id_b}
+            (ws / ".ppu-infra/cluster-run/scripts").mkdir(parents=True, exist_ok=True)
+            (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
+                f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+                encoding="utf-8",
+            )
+            prep_b = subprocess.run(
+                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env_b,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep_b.returncode, 0, prep_b.stdout + prep_b.stderr)
+            log_dir_b = Path(_parse_github_output(gh_out)["log_dir"])
+            job_b = "sglang-recipe-forgedraw1"
+            (log_dir_b / "_setup").mkdir(parents=True, exist_ok=True)
+            (log_dir_b / job_b).mkdir(parents=True, exist_ok=True)
+            (log_dir_b / job_b / "pod-status-worker-0.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "Pod",
+                        "status": {
+                            "containerStatuses": [
+                                {
+                                    "name": "worker",
+                                    "imageID": "docker-pullable://"
+                                    + env_b["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw_b = sorted(
+                Path(env_b["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob(
+                    f"cluster.{run_id_b}.*"
+                )
+            )[0]
+            (raw_b / "pod-status-worker-0.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "Pod",
+                        "status": {
+                            "containerStatuses": [
+                                {
+                                    "name": "worker",
+                                    "imageID": "docker-pullable://other.registry/evil@sha256:"
+                                    + "f" * 64,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (raw_b / "results").mkdir(parents=True, exist_ok=True)
+            (raw_b / "results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "parser_checked": True,
+                        "sse_verified": True,
+                        "cold_start_s": 3.0,
+                        "queue_s": 0,
+                        "layer_override": None,
+                        "config_digest": result["config_digest"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fin_b = subprocess.run(
+                [
+                    "bash",
+                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                    "--finalize",
+                ],
+                cwd=ws,
+                env={
+                    **env_b,
+                    "PREPARE_OUTCOME": "success",
+                    "CLUSTER_OUTCOME": "success",
+                    "CLUSTER_JOB_NAME": job_b,
+                    "CLUSTER_JOB_STATUS": "succeeded",
+                    "CLUSTER_QUEUE_SECONDS": "2",
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(fin_b.returncode, 0, fin_b.stdout + fin_b.stderr)
+            pub_b = json.loads(
+                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(pub_b["outcome"], "pass")
+
+    def test_trusted_orchestrator_runs_against_historical_workspace_checkout(self):
+        result = dict(fast_result(), model="glm-5.3")
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, gh_out, env, _ = self._setup_cluster_test_env(
+                root, staging
+            )
+            fake_bin = root / "bin"
+            trusted_dir = runner_temp / "ppu-trusted-ci/scripts/ci/ppu"
+            trusted_dir.mkdir(parents=True)
+            for fn in (ws / "scripts/ci/ppu").glob("*"):
+                if fn.is_file():
+                    shutil.copy2(fn, trusted_dir / fn.name)
+            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+            (ws / "scripts/ci/ppu/recipe_cluster_config.py").write_text(
+                'BACKEND_SHA = "0" * 40\nraise SystemExit("Cluster Run revision mismatch")\n',
+                encoding="utf-8",
+            )
+            (trusted_dir / "recipe_bundle.py").write_text("# stub\n", encoding="utf-8")
+            (ws / "wheels").mkdir(parents=True, exist_ok=True)
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                encoding="utf-8",
+            )
+            env = {
+                **env,
+                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+            }
+            prep = subprocess.run(
+                ["bash", str(trusted_dir / "run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
 
 
 if __name__ == "__main__":
