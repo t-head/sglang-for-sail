@@ -134,26 +134,50 @@ async def voice_chat(disaggregation_mode: str, tokenizer_manager: TokenizerManag
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
 
 
+_MAX_PREFILL_WARMUP_TOKENS = 32768
+
+
+def prefill_warmup_input_limit(
+    context_len: int | None, num_reserved_tokens: int, max_req_input_len: int | None
+) -> int:
+    """Inclusive prompt limit for a warmup that asks for one output token."""
+    limit = _MAX_PREFILL_WARMUP_TOKENS
+    if context_len is not None:
+        limit = min(limit, context_len - num_reserved_tokens - 1)
+    if max_req_input_len is not None:
+        limit = min(limit, max_req_input_len)
+    return max(0, limit)
+
+
 @warmup("prefill_shapes", rust_server=True)
 async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
-    """Warmup Triton kernels across a wide range of prefill seq_lens (up to 32K).
+    """Warm Triton kernels at powers of two, intermediate sizes, and the legal edge."""
+    limit = getattr(tokenizer_manager, "prefill_shape_limit", None)
+    if limit is None:
+        limit = prefill_warmup_input_limit(
+            getattr(tokenizer_manager, "context_len", None),
+            getattr(tokenizer_manager, "num_reserved_tokens", 0),
+            getattr(tokenizer_manager, "max_req_input_len", None),
+        )
+    cold_limit = getattr(tokenizer_manager, "cold_prefill_input_limit", None)
+    if cold_limit is not None:
+        limit = min(limit, cold_limit)
+    if limit == 0:
+        logger.info("Skipping prefill_shapes warmup: no positive prompt length fits")
+        return
 
-    Uses power-of-2 sizes plus intermediate points to cover the shape space
-    that fused_moe, attention extend, and other Triton kernels may encounter.
-    """
     page_size = 64
-    sizes = set()
-    base = 64
-    while base <= 32768:
+    sizes = {limit}
+    base = page_size
+    while base <= limit:
         sizes.add(base)
         mid = base * 3 // 2
         mid = (mid + page_size - 1) // page_size * page_size
-        if mid <= 32768:
+        if mid <= limit:
             sizes.add(mid)
         base *= 2
-    sizes = sorted(sizes)
 
-    for size in tqdm.tqdm(sizes, desc="Warmup prefill shapes (up to 32K)"):
+    for size in tqdm.tqdm(sorted(sizes), desc="Warmup prefill shapes"):
         generate_req_input = GenerateReqInput(
             input_ids=(np.random.randint(2**16, size=[size])).tolist(),
             sampling_params={

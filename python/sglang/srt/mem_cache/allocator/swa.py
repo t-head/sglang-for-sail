@@ -177,6 +177,98 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
         )
 
+    def max_new_tokens_for_memory(
+        self,
+        input_tokens: int,
+        max_new_tokens: int,
+        *,
+        token_capacity: int,
+        sliding_window_size: int | None,
+        chunk_size: int | None,
+        prefill_retire_lag: int,
+        eviction_interval: int,
+        checkpoint_interval: int = 0,
+        decode_retire_lag: int = 0,
+        chunk_align: int | None = None,
+        allow_cached_prefill: bool = False,
+    ) -> int | None:
+        full_limit = super().max_new_tokens_for_memory(
+            input_tokens,
+            max_new_tokens,
+            token_capacity=token_capacity,
+            sliding_window_size=sliding_window_size,
+            chunk_size=chunk_size,
+            prefill_retire_lag=prefill_retire_lag,
+            eviction_interval=eviction_interval,
+            checkpoint_interval=checkpoint_interval,
+            decode_retire_lag=decode_retire_lag,
+            chunk_align=chunk_align,
+            allow_cached_prefill=allow_cached_prefill,
+        )
+        if (
+            full_limit is None
+            or type(self) is not SWATokenToKVPoolAllocator
+            or self.swa_req_ring
+        ):
+            return full_limit
+
+        from sglang.srt.layers.cp.base import is_cp_sharded_padded
+        from sglang.srt.layers.cp.utils import (
+            from_cp_sharded,
+            get_cp_sharded_padded_allocation_tokens,
+        )
+        from sglang.srt.mem_cache.kv.alloc.demand import smallest_admissible_chunk
+        from sglang.srt.mem_cache.prefill_budget import (
+            estimate_swa_kv_tokens,
+            paged_swa_chunk_capacity,
+        )
+
+        page = self.page_size
+        # For regular requests, the prefix match determines the actual
+        # uncached extension. Only cold warmup has a known zero prefix.
+        extend = 0 if allow_cached_prefill else input_tokens
+        capacity = self.size_swa
+        if is_cp_sharded_padded():
+            page = from_cp_sharded(page)
+            capacity = from_cp_sharded(capacity)
+            extend = get_cp_sharded_padded_allocation_tokens(extend, prefix_tokens=0)
+        paged_extend = -(-extend // page) * page
+        chunk_limit = chunk_size if chunk_size and chunk_size > 0 else None
+        min_chunk = smallest_admissible_chunk(chunk_limit, page, chunk_align)
+
+        def reserve(rows, new_tokens, limit=None):
+            return estimate_swa_kv_tokens(
+                rows,
+                new_tokens,
+                sliding_window_size=sliding_window_size,
+                page_size=page,
+                allocation_limit=limit,
+            )
+
+        def fits(new_tokens):
+            needed = reserve(paged_extend, new_tokens, chunk_limit)
+            if needed < capacity:
+                return True
+            if not min_chunk:
+                return False
+            cap = paged_swa_chunk_capacity(
+                capacity, reserve(0, new_tokens), page, prefix_tokens=0
+            )
+            return cap >= min_chunk
+
+        if fits(full_limit):
+            return full_limit
+        if not fits(0):
+            return None
+        low, high = 0, full_limit
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(mid):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
     def window_pool_names(self):
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 
