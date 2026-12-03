@@ -594,6 +594,38 @@ def topk_transform_flashinfer_fused(
     )
 
 
+def supports_sail_block_topk(
+    logits, seq_lens, page_table, output, page_size: int, *, compact_candidates=False
+) -> bool:
+    return (
+        envs.SGLANG_OPT_DSV41_INDEX_TOPK_FROM_BLOCKS.get()
+        and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+        and is_sail()
+        and get_platform().device_sm == 89
+        and logits.dtype == torch.bfloat16
+        and logits.ndim == 2
+        and logits.stride(1) == 1
+        and (
+            logits.shape == (1024, 16384)
+            if compact_candidates
+            else 16384 < logits.shape[1] <= 147456
+        )
+        and seq_lens.dtype == torch.int32
+        and page_table.dtype == torch.int32
+        and output.dtype == torch.int32
+        and seq_lens.is_contiguous()
+        and page_table.ndim == 2
+        and page_table.shape[0] == logits.shape[0]
+        and output.ndim == 2
+        and output.stride(1) == 1
+        and 0 < seq_lens.numel() == logits.shape[0] <= 1024
+        and page_table.stride(1) == 1
+        and output.shape == (logits.shape[0], 512)
+        and page_size >= 8
+        and not (page_size & (page_size - 1))
+    )
+
+
 def topk_transform_paged_bf16(
     logits: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -601,7 +633,38 @@ def topk_transform_paged_bf16(
     out_page_indices: torch.Tensor,
     page_size: int,
 ) -> None:
-    """DeepSelect paged top-k of bf16 logits: pool slots only, unordered."""
+    """Return the unordered pool slots of the highest-scoring valid BF16 tokens."""
+    if supports_sail_block_topk(
+        logits, seq_lens, page_table, out_page_indices, page_size
+    ):
+        # Compressed 128K verify uses three token-only sources of ~65K scores.
+        # The vector filter requires aligned rows. Keep other shapes on block selection.
+        if (
+            logits.shape[0] == 1024
+            and 65536 <= logits.shape[1] <= 67584
+            and logits.stride(0) % 8 == 0
+            and logits.storage_offset() % 8 == 0
+        ):
+            from sglang.kernels.ops.attention.dsv4.sampled_topk_sail import (
+                topk_transform_sampled,
+            )
+
+            topk_transform_sampled(
+                logits, seq_lens.reshape(-1), page_table, out_page_indices, page_size
+            )
+            return
+
+        from sglang.kernels.ops.attention.dsv4.source_topk_sail import (
+            prepare_source_topk,
+        )
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_sparse
+
+        compact, blocks, lengths, _, _ = prepare_source_topk(
+            logits, seq_lens.reshape(-1), page_table, page_size, publish_blocks=False
+        )
+        topk_transform_sparse(compact, lengths, blocks, out_page_indices)
+        return
+
     from sglang.kernels.ops.attention.deep_select import topk_page_transform
 
     topk_page_transform(

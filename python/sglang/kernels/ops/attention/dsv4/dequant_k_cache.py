@@ -84,6 +84,24 @@ def dequantize_k_cache_paged_dsv4(
         (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
     """
     layout = KVLayout.parse(layout)
+    if layout is KVLayout.UNIFORM_FP8:
+        assert quant_k_cache.is_contiguous()
+        assert quant_k_cache.shape[1] == page_size * 512
+        num_tokens = page_table_1_flattened.shape[0]
+        if out is None:
+            out = torch.empty(
+                (num_tokens, 1, 512), dtype=torch.bfloat16, device=quant_k_cache.device
+            )
+        assert out.shape == (num_tokens, 1, 512) and out.dtype == torch.bfloat16
+        if num_tokens:
+            _gather_uniform_fp8[(num_tokens,)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                page_table_1_flattened,
+                out,
+                out.stride(0),
+                num_warps=4,
+            )
+        return out
     if layout is not KVLayout.V4:
         return dequantize_k_cache_paged_v41(
             quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
@@ -367,6 +385,15 @@ def _dequantize_k_cache_paged_kernel(
         rope_data,
         mask=tmask[:, None],
     )
+
+
+@triton.jit
+def _gather_uniform_fp8(CACHE, IDS, OUT, STRIDE: tl.constexpr):
+    row = tl.program_id(0)
+    index = tl.load(IDS + row).to(tl.int64)
+    columns = tl.arange(0, 512)
+    value = tl.load(CACHE + index * 512 + columns)
+    tl.store(OUT + row * STRIDE + columns, value.to(tl.bfloat16))
 
 
 @triton.jit

@@ -1812,6 +1812,9 @@ class Envs:
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
     # FlashMLA's 2026.09.30 kernels) or "auto" (v41 on SM100, v4 elsewhere).
     SGLANG_DSV4_KV_LAYOUT = EnvStr("v4")
+    # PPU V4.1 MegaAttention: native E4M3 QK/PV and 512-byte unit-scale KV.
+    # Both the SWA and compressed pools use this format for the server lifetime.
+    SGLANG_OPT_DSV41_MEGA_FP8 = EnvBool(False)
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
     SGLANG_DSV4_COMPRESSED_KV_LAYOUT = EnvStr("auto")
@@ -1900,6 +1903,8 @@ class Envs:
     # of fp32 (the reference ranks bf16 scores); every consumer of those logits must take bf16.
     # Unset: bf16 on SM100 and on SAIL/PPU from sm89 (with bf16 head weights on SM100), fp32 elsewhere.
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
+    # Reuse physical block scores for long-context PPU verify top-k.
+    SGLANG_OPT_DSV41_INDEX_TOPK_FROM_BLOCKS = EnvBool(False)
     # DeepSeek-V4.1 eager prefill indexer top-k: select through the two-level
     # candidate structure (block maxima, then only the kept blocks) instead of a
     # full-width pass. 0 restores the dense top-k for A/B.
