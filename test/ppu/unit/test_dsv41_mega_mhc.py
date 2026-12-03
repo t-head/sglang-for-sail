@@ -1,4 +1,4 @@
-"""AST-isolated CPU dispatch/state regressions for shifted MegaMHC.
+"""AST-isolated CPU dispatch/state regressions for MegaMHC boundaries.
 
 Execute the actual HcState and pre/post orchestration, with tensor/kernel and
 msgspec dependencies stubbed. This is not numerical or accelerator acceptance.
@@ -312,6 +312,61 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
         self.assertEqual(len(old), 3)
         self.assertEqual(old[1].shape, normalized.shape)
         self.assertEqual([t.shape for t in old[2]], [t.shape for t in stats])
+
+    def test_non_shifted_contract_returns_no_next_pre(self):
+        args = inputs(hidden=4096)
+        args[2] = None
+        self.assertIsNone(self.ns["try_mhc_mega_boundary"](*args, 1e-6, 2e-6, 3e-6, 10))
+        self.backend.mega_mhc.assert_not_called()
+        self.backend._C = SimpleNamespace(mega_mhc_h4096_fp32_variance=True)
+        self.ns["_mega_mhc_kernel"].cache_clear()
+        self.ns["ENABLE_JIT_DEEPGEMM"] = False
+        self.assertIsNone(self.ns["try_mhc_mega_boundary"](*args, 1e-6, 2e-6, 3e-6, 10))
+        self.ns["ENABLE_JIT_DEEPGEMM"] = True
+        self.ns["_mega_mhc_kernel"].cache_clear()
+
+        updated, normalized, stats = self.ns["try_mhc_mega_boundary"](
+            *args, 1e-6, 2e-6, 3e-6, 10
+        )
+        kw = self.backend.mega_mhc.call_args.kwargs
+        self.assertIs(kw["new_residual"], updated)
+        self.assertIs(kw["y_bf16"], normalized)
+        self.assertIsNone(kw["shifted_prev_mix"])
+        self.assertIsNone(kw["new_prev_mix"])
+        self.assertIsNone(stats[0])
+        self.assertIs(stats[1].source, kw["new_post_mix"])
+        self.assertIs(stats[2], kw["new_comb_res_mix"])
+
+        self.backend.mega_mhc.reset_mock()
+        for hidden, sail in ((5120, True), (4096, False)):
+            with self.subTest(hidden=hidden, sail=sail):
+                restricted = inputs(hidden=hidden)
+                restricted[2] = None
+                self.ns["_is_sail"] = sail
+                self.assertIsNone(
+                    self.ns["try_mhc_mega_boundary"](*restricted, 1e-6, 2e-6, 3e-6, 10)
+                )
+        self.backend.mega_mhc.assert_not_called()
+        self.ns["_is_sail"] = True
+
+    def test_glm_opt_out_is_scoped_to_unshifted_boundaries(self):
+        self.backend._C = SimpleNamespace(mega_mhc_h4096_fp32_variance=True)
+        self.ns["_mega_mhc_kernel"].cache_clear()
+        unshifted = inputs(hidden=4096)
+        unshifted[2] = None
+        disabled = self.ns["envs"].SGLANG_DISABLE_GLM_MEGA_MHC
+        with disabled.override(True):
+            self.assertIsNone(
+                self.ns["try_mhc_mega_boundary"](*unshifted, 1e-6, 2e-6, 3e-6, 10)
+            )
+            self.backend.mega_mhc.assert_not_called()
+            shifted = self.ns["try_mhc_mega_boundary"](*inputs(), 1e-6, 2e-6, 3e-6, 10)
+            self.assertIsNotNone(shifted)
+            self.assertEqual(self.backend.mega_mhc.call_count, 1)
+        with disabled.override(False):
+            self.assertIsNotNone(
+                self.ns["try_mhc_mega_boundary"](*unshifted, 1e-6, 2e-6, 3e-6, 10)
+            )
 
     def test_invalid_inputs_decline_before_launch(self):
         cases = [
@@ -724,7 +779,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     ),
                     decoder_replay_tail=None,
                     tail_writes_source_kv=False,
-                    _check_late_layer_tail_readers=lambda batch, tail: None,
+                    _check_late_layer_tail_readers=lambda *args: None,
                 )
 
                 class HashIDs:
