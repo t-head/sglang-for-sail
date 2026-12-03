@@ -212,6 +212,7 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
                 "sglang.srt.configs.model_config.get_generation_config",
                 return_value=None,
             ),
+            patch("huggingface_hub.HfApi.file_exists", return_value=False),
             envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
         ):
             args.resolve_once()
