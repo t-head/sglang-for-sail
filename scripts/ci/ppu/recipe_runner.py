@@ -1181,8 +1181,12 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
         ):
             raise ValueError("offline model snapshot lacks tokenizer metadata")
     if require_weights:
-        index = json.loads((snapshot / "model.safetensors.index.json").read_text())
-        shards = set(index["weight_map"].values())
+        try:
+            index_text = (snapshot / "model.safetensors.index.json").read_text()
+        except FileNotFoundError:
+            shards = {"model.safetensors"}
+        else:
+            shards = set(json.loads(index_text)["weight_map"].values())
         if not shards or any(
             Path(name).is_absolute()
             or ".." in Path(name).parts

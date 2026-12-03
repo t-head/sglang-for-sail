@@ -1300,6 +1300,13 @@ class RecipeContractTest(unittest.TestCase):
                     cached_model_path(repo_id, revision, require_weights=False),
                     (str(checkpoint.resolve()), revision),
                 )
+                with self.assertRaisesRegex(ValueError, "missing shards"):
+                    cached_model_path(repo_id, revision)
+                (checkpoint / "model.safetensors").write_bytes(b"single weight file")
+                self.assertEqual(
+                    cached_model_path(repo_id, revision),
+                    (str(checkpoint.resolve()), revision),
+                )
 
     def test_kimi_snapshot_accepts_only_complete_tiktoken_metadata(self):
         repo_id = "T-HEAD/Kimi-K2.6-MXFP4-FP8"

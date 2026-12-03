@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.kvcache.dsv4_main_kv_store import GetKAndS
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -13,6 +14,10 @@ register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-l
 register_ppu_ci(est_time=10, suite="extra-test-1-gpu-ppu")
 
 
+@unittest.skipIf(
+    is_sail() and get_device_sm() == 80,
+    "The Triton V4 gather uses fp8e4nv, unavailable on 810E",
+)
 class TestDSV4MainKVGather(CustomTestCase):
     def _check(self, page, dtype):
         size, stride = 64, 37440
