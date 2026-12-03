@@ -13,11 +13,26 @@ import torch
 from sglang.kernels.ops.attention.qsa import deep_gemm_avg as avg
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
 from sglang.srt.layers.attention.qsa import mqa
+from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseAttnMetadata,
 )
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, kv_layer_decls
+from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+from sglang.srt.mem_cache.qsa_kv_pool import (
+    QSAUnifiedKVCache,
+    qsa_cache_factory,
+    with_qsa_storage,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import reset_context
 from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 
 @pytest.fixture(autouse=True)
@@ -243,6 +258,24 @@ def test_fa3_quantized_cache_uses_original_backend(monkeypatch):
     monkeypatch.setattr(backend_module, "is_sail", lambda: True)
     q = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
     kv = torch.empty(2, 1, 256, dtype=torch.float8_e4m3fn)
+    assert not QwenSparseAttnBackend()._fa3_qsa_supported(
+        q, SimpleNamespace(head_dim=256, tp_q_head_num=4), kv, kv
+    )
+
+
+def test_fa3_strided_cache_uses_original_backend(monkeypatch):
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.setattr(backend_module, "is_sail", lambda: True)
+    monkeypatch.setattr(
+        backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", lambda: object()
+    )
+    q = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
+    contig = torch.empty(4, 1, 256, dtype=torch.bfloat16)
+    assert QwenSparseAttnBackend()._fa3_qsa_supported(
+        q, SimpleNamespace(head_dim=256, tp_q_head_num=4), contig, contig
+    )
+    kv = contig[::2]
+    assert not kv.is_contiguous()
     assert not QwenSparseAttnBackend()._fa3_qsa_supported(
         q, SimpleNamespace(head_dim=256, tp_q_head_num=4), kv, kv
     )
@@ -481,3 +514,238 @@ def test_fa3_sparse_padded_production_width(rows):
             json.dumps(diagnostics, indent=2)
         )
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+def _build_qsa_storage(device, head_dim, context_len):
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=head_dim, budget=4096, compress_ratio=4
+    )
+    decls = kv_layer_decls(
+        full_layer_ids=(0, 1),
+        full_geometry=MHAGeometry(
+            head_num=1,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            kv_cache_dtype=torch.bfloat16,
+        ),
+    )
+    plan = with_qsa_storage(
+        plan_kv_storage(decls, page_size=64),
+        profile,
+        torch.bfloat16,
+        draft_profile=None,
+        max_verify_tokens=4,
+    )
+    sized = size_plan(
+        plan,
+        KVSizingInputs(
+            full_tokens=256,
+            state_slots=0,
+            max_running_requests=2,
+            context_len=context_len,
+            alignment=1,
+        ),
+    )
+    storage = build_kv_storage(
+        plan,
+        sized,
+        UnifiedBuildContext(
+            device=device,
+            start_layer=0,
+            end_layer=2,
+            enable_memory_saver=False,
+            need_sort=False,
+            max_num_reqs=2,
+            model_context_len=context_len,
+            state_cache_params=None,
+            cache_factory=qsa_cache_factory(profile),
+        ),
+    )
+    pool = storage.allocator.get_kvcache()
+    assert isinstance(pool, QSAUnifiedKVCache)
+    assert pool.qsa_pending_ring_size == 8
+    return storage
+
+
+def test_unified_translated_metadata_without_req_to_token():
+    setup_allocator_context()
+    try:
+        storage = _build_qsa_storage("cpu", head_dim=8, context_len=40960)
+        allocator = storage.allocator
+        pool = allocator.get_kvcache()
+        pages = [allocator.alloc(64) for _ in range(3)]
+        logical = torch.cat((pages[2], pages[0]))
+        physical = allocator.full_attn_allocator.ids.translate(logical)
+        req_to_token = storage.requests.req_to_token
+        req_to_token[1, :128] = logical.int()
+        runner_ids = RunnerIds(
+            req_to_token=req_to_token,
+            token_to_kv_pool_allocator=allocator,
+            token_to_kv_pool=pool,
+            page_size=64,
+            device="cpu",
+        )
+        backend = QwenSparseAttnBackend(
+            SimpleNamespace(
+                runner_ids=runner_ids,
+                device="cpu",
+                token_to_kv_pool=pool,
+                req_to_token_pool=SimpleNamespace(req_to_token=None),
+                model_config=SimpleNamespace(
+                    context_len=40960,
+                    hf_config=SimpleNamespace(indexer_compress_ratio=4),
+                ),
+            )
+        )
+        assert backend.req_to_token is None
+        assert backend.max_context_len == 40960
+        assert backend._reads_are_translated
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=SimpleNamespace(topk=1, draft_token_num=4),
+            req_pool_indices=torch.tensor([1], dtype=torch.int32),
+            seq_lens=torch.tensor([3], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+            extend_seq_lens=torch.tensor([4], dtype=torch.int32),
+            positions=torch.arange(3, 7),
+        )
+        iteration = runner_ids.plan(
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=batch.seq_lens,
+            seq_lens_cpu=batch.seq_lens_cpu,
+            write_virtual=logical[3:7],
+            read_extent=4,
+        )
+        iteration.bind(batch, runner_ids)
+        table = runner_ids.read_table(batch.iteration_ids, rows=1)
+        assert table.entry_page_size == 64
+        torch.testing.assert_close(table.ids[0, :1], physical[:1].int() // 64)
+
+        metadata = backend._metadata_from_forward_batch(batch)
+
+        torch.testing.assert_close(
+            metadata.token_slot_table, physical[:7].int().expand(4, -1)
+        )
+        assert metadata.sequence_lengths.tolist() == [4, 5, 6, 7]
+        slots = metadata.indexer_metadata.pending_ring_slots
+        assert slots.tolist() == [11, 12, 13, 14]
+        assert (slots % pool.qsa_pending_ring_size).tolist() == [3, 4, 5, 6]
+        assert slots.unique().numel() == 4
+        assert backend.max_context_len == 40960
+    finally:
+        reset_context()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_sail_fa3_env_strided_unified_extend_matches_reference(monkeypatch):
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.setattr(backend_module, "is_sail", lambda: True)
+
+    def reject_fa3():
+        raise AssertionError("strided unified KV must fall back before resolving FA3")
+
+    monkeypatch.setattr(backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", reject_fa3)
+    setup_allocator_context()
+    try:
+        storage = _build_qsa_storage("cuda", head_dim=256, context_len=128)
+        allocator = storage.allocator
+        pool = allocator.get_kvcache()
+        k_buffer, v_buffer = pool.layer_router.read(0).kv()
+        assert not k_buffer.is_contiguous()
+        assert not v_buffer.is_contiguous()
+        pages = [allocator.alloc(64) for _ in range(3)]
+        logical = torch.cat((pages[2], pages[0]))
+        physical = allocator.full_attn_allocator.ids.translate(logical).long()
+        req_to_token = storage.requests.req_to_token
+        req_to_token[1, :128] = logical.int()
+        runner_ids = RunnerIds(
+            req_to_token=req_to_token,
+            token_to_kv_pool_allocator=allocator,
+            token_to_kv_pool=pool,
+            page_size=64,
+            device="cuda",
+        )
+        backend = QwenSparseAttnBackend(
+            SimpleNamespace(
+                runner_ids=runner_ids,
+                device="cuda",
+                token_to_kv_pool=pool,
+                req_to_token_pool=SimpleNamespace(req_to_token=None),
+                model_config=SimpleNamespace(
+                    context_len=128,
+                    hf_config=SimpleNamespace(indexer_compress_ratio=4),
+                ),
+            )
+        )
+        assert backend._reads_are_translated
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=torch.tensor([1], device="cuda", dtype=torch.int32),
+            seq_lens=torch.tensor([68], device="cuda", dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([68], dtype=torch.int32),
+            extend_seq_lens=torch.tensor([4], device="cuda", dtype=torch.int32),
+            extend_seq_lens_cpu=[4],
+            positions=torch.arange(64, 68, device="cuda"),
+            input_ids=torch.zeros(4, device="cuda", dtype=torch.int64),
+            mrope_positions=None,
+        )
+        iteration = runner_ids.plan(
+            req_pool_indices=batch.req_pool_indices,
+            seq_lens=batch.seq_lens,
+            seq_lens_cpu=batch.seq_lens_cpu,
+            write_virtual=logical[64:68],
+            read_extent=0,
+        )
+        iteration.bind(batch, runner_ids)
+        backend.forward_metadata = backend._metadata_from_forward_batch(batch)
+        torch.testing.assert_close(
+            backend.forward_metadata.token_slot_table, physical[:68].int()[None]
+        )
+        write_loc = backend._cache_write_loc(batch)
+        assert write_loc.physical
+        torch.testing.assert_close(write_loc.loc.long(), physical[64:68])
+
+        generator = torch.Generator(device="cuda").manual_seed(46)
+        q = torch.randn(
+            4, 4, 256, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        k = torch.randn(
+            68, 1, 256, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        v = torch.randn(
+            68, 1, 256, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        k_buffer[physical[:64]] = k[:64]
+        v_buffer[physical[:64]] = v[:64]
+        k_buffer[physical[64:68]] = 0
+        v_buffer[physical[64:68]] = 0
+        columns = torch.arange(128, device="cuda", dtype=torch.int32)
+        causal = columns[None, :] <= torch.arange(64, 68, device="cuda")[:, None]
+        indices = torch.where(causal, columns[None, :], -1)
+        layer = RadixAttention(
+            num_heads=4, head_dim=256, scaling=1 / 16, num_kv_heads=1, layer_id=0
+        )
+
+        actual = backend.forward_extend(
+            q,
+            k[64:68],
+            v[64:68],
+            layer,
+            batch,
+            save_kv_cache=True,
+            topk_indices=indices,
+        )
+
+        torch.testing.assert_close(k_buffer[physical[64:68]], k[64:68])
+        torch.testing.assert_close(v_buffer[physical[64:68]], v[64:68])
+        q_ref = q.cpu().float()
+        k_ref, v_ref = k[:, 0].cpu().float(), v[:, 0].cpu().float()
+        expected = []
+        for row in range(4):
+            selected = indices[row][indices[row] >= 0].cpu().long()
+            scores = q_ref[row] @ k_ref[selected].T * layer.scaling
+            expected.append(scores.softmax(-1) @ v_ref[selected])
+        expected = torch.stack(expected).reshape(4, -1)
+        torch.testing.assert_close(actual.float().cpu(), expected, rtol=0.02, atol=0.02)
+    finally:
+        reset_context()
