@@ -7,9 +7,26 @@ umask 077
 
 state_file="${RUNNER_TEMP:-/tmp}/ppu-cleanup-state.json"
 verified_marker="${RUNNER_TEMP:-/tmp}/ppu-cleanup-verified.json"
+archive_committed_marker="${RUNNER_TEMP:-/tmp}/ppu-archive-committed.json"
 context_file="${RUNNER_TEMP:-/tmp}/ppu-cluster-context.json"
 if [[ ! -f "$state_file" ]]; then
     if [[ -f "$verified_marker" && ! -L "$verified_marker" ]]; then
+        if [[ -f "$archive_committed_marker" && ! -L "$archive_committed_marker" ]]; then
+            if [[ -f "$context_file" && ! -L "$context_file" ]]; then
+                _ctx_log_dir=$(python3 -I -B - "$context_file" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+val = str(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("log_dir", ""))
+if val.startswith("/") and ".." not in val.split("/"):
+    print(val)
+PY
+                )
+                if [[ -n "$_ctx_log_dir" && ! -L "$_ctx_log_dir" ]]; then
+                    rm -rf -- "$_ctx_log_dir" || true
+                fi
+                rm -f -- "$context_file" || true
+            fi
+        fi
         cat -- "$verified_marker"
         exit 0
     fi
@@ -36,6 +53,8 @@ if key in ("run_id", "run_attempt") and val and not re.fullmatch(r"[0-9]+", val)
     raise SystemExit(2)
 if key in ("source_stage_dir", "stage_root", "log_dir") and val and (not val.startswith("/") or ".." in val.split("/")):
     raise SystemExit(2)
+if key == "prepare_completed":
+    val = "true" if bool(data.get(key, True)) else "false"
 print(val)
 PY
 }
@@ -52,6 +71,7 @@ INPUT_NNODES=$(read_state nnodes)
 SOURCE_STAGE_DIR=$(read_state source_stage_dir)
 STAGE_ROOT=$(read_state stage_root)
 LOG_DIR=$(read_state log_dir)
+PREPARE_COMPLETED=$(read_state prepare_completed)
 STATE_RUN_ID=$(read_state run_id)
 STATE_RUN_ATTEMPT=$(read_state run_attempt)
 EFF_RUN_ID="${GITHUB_RUN_ID:-${STATE_RUN_ID:-0}}"
@@ -75,6 +95,21 @@ fi
 
 if [[ -z "$SOURCE_STAGE_DIR" && -n "$JOB_NAME" && -n "$STAGE_ROOT" ]]; then
     SOURCE_STAGE_DIR="${STAGE_ROOT%/}/${EFF_RUN_ID}-${EFF_RUN_ATTEMPT}/${JOB_NAME}/source.tar.gz"
+fi
+
+state_sync_ok=true
+if [[ -n "$JOB_NAME" || -n "$SOURCE_STAGE_DIR" ]]; then
+    if jq \
+        --arg job_name "$JOB_NAME" \
+        --arg source_stage_dir "$SOURCE_STAGE_DIR" \
+        '. + {job_name:$job_name, source_stage_dir:$source_stage_dir}' \
+        "$state_file" > "${state_file}.tmp.$$" 2>/dev/null &&
+        mv -- "${state_file}.tmp.$$" "$state_file" 2>/dev/null; then
+        state_sync_ok=true
+    else
+        rm -f -- "${state_file}.tmp.$$" 2>/dev/null || true
+        state_sync_ok=false
+    fi
 fi
 
 count_lines() {
@@ -142,7 +177,7 @@ if [[ -n "$JOB_NAME" ]]; then
         fi
     fi
 else
-    if [[ -z "$LOG_DIR" || ! -d "$LOG_DIR" || -L "$LOG_DIR" ]]; then
+    if [[ "$PREPARE_COMPLETED" == true ]] && [[ -z "$LOG_DIR" || ! -d "$LOG_DIR" || -L "$LOG_DIR" ]]; then
         cleanup_rc=1
     fi
 fi
@@ -154,15 +189,20 @@ if [[ -n "$LOCAL_STAGE_TARBALL" ]]; then
     fi
 fi
 
+[[ "$state_sync_ok" == true ]] || cleanup_rc=1
+
 if (( cleanup_rc == 0 && leftover_pods == 0 && leftover_services == 0 && leftover_podgroups == 0 && leftover_staging == 0 )); then
-    if [[ -n "$LOG_DIR" ]]; then
-        if [[ -L "$LOG_DIR" ]] || ! rm -rf -- "$LOG_DIR" || [[ -e "$LOG_DIR" || -L "$LOG_DIR" ]]; then
-            cleanup_rc=1
+    if [[ -f "$archive_committed_marker" && ! -L "$archive_committed_marker" ]] ||
+        [[ ! -e "$context_file" && ! -L "$context_file" ]]; then
+        if [[ -n "$LOG_DIR" ]]; then
+            if [[ -L "$LOG_DIR" ]] || ! rm -rf -- "$LOG_DIR" || [[ -e "$LOG_DIR" || -L "$LOG_DIR" ]]; then
+                cleanup_rc=1
+            fi
         fi
-    fi
-    if (( cleanup_rc == 0 )) && [[ -n "$context_file" ]]; then
-        if ! rm -f -- "$context_file" || [[ -e "$context_file" || -L "$context_file" ]]; then
-            cleanup_rc=1
+        if (( cleanup_rc == 0 )) && [[ -n "$context_file" && ( -e "$context_file" || -L "$context_file" ) ]]; then
+            if ! rm -f -- "$context_file" || [[ -e "$context_file" || -L "$context_file" ]]; then
+                cleanup_rc=1
+            fi
         fi
     fi
 fi
