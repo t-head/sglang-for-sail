@@ -36,9 +36,9 @@ function extractPlannerScript(stepId = "refs") {
   assert.fail("Missing planner script block in nightly-dispatch-ppu.yml");
 }
 
-test("scheduled dispatch defaults to both versions and supports release cutover", async () => {
+test("scheduled dispatch defaults to both versions", async () => {
   assert.deepEqual(await selectRefs({event: "schedule"}), {
-    v0523: "release/v0.5.23", v100: "yuhe/v1.0.0",
+    v0523: "release/v0.5.23", v100: "release/v1.0.0",
   });
   assert.deepEqual(await selectRefs({
     event: "schedule", activeRefs: "release/v0.5.23, release/v1.0.0",
@@ -48,9 +48,9 @@ test("scheduled dispatch defaults to both versions and supports release cutover"
   }), {v0523: "", v100: "release/v1.0.0"});
 });
 
-test("scheduled dispatch rejects duplicates, competing v1 branches and unknown refs", async () => {
+test("scheduled dispatch rejects duplicates, retired transition branch and unknown refs", async () => {
   for (const activeRefs of [
-    "release/v0.5.23,release/v0.5.23", "yuhe/v1.0.0,release/v1.0.0", "main",
+    "release/v0.5.23,release/v0.5.23", "yuhe/v1.0.0", "release/v0.5.23,yuhe/v1.0.0", "main",
   ]) {
     await assert.rejects(() => selectRefs({event: "schedule", activeRefs}), /ACTIVE_REFS/);
   }
@@ -60,6 +60,9 @@ test("DevOps dispatch resolves one version independently of the cron configurati
   const event = "workflow_dispatch";
   const sha = "a".repeat(40);
   const getHead = async ref => ref === "release/v0.5.23" ? sha : "b".repeat(40);
+  assert.deepEqual(await selectRefs({event, target: ""}), {
+    v0523: "", v100: "release/v1.0.0",
+  });
   assert.deepEqual(await selectRefs({event, target: "release/v0.5.23"}), {
     v0523: "release/v0.5.23", v100: "",
   });
@@ -67,6 +70,7 @@ test("DevOps dispatch resolves one version independently of the cron configurati
     v0523: "", v100: "release/v1.0.0",
   });
   assert.deepEqual(await selectRefs({event, target: sha, getHead}), {v0523: sha, v100: ""});
+  await assert.rejects(() => selectRefs({event, target: "yuhe/v1.0.0", getHead}), /target_ref/);
   await assert.rejects(() => selectRefs({event, target: "main", getHead}), /target_ref/);
 });
 
@@ -421,12 +425,12 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
     await runPlanner(githubStub, {...dispatchCtx, eventName: "schedule"}, core, localRequire);
     assert.deepEqual(
       {v0523: outputs.v0523, v100: outputs.v100, hardware: outputs.hardware},
-      {v0523: "release/v0.5.23", v100: "yuhe/v1.0.0", hardware: expectedPool},
+      {v0523: "release/v0.5.23", v100: "release/v1.0.0", hardware: expectedPool},
     );
   }
 
   // Native actors (schedule, allowlisted t-head-pr-security-bot[bot], and write maintainer) pass ppu_approval.resolve().
-  for (const branch of ["release/v0.5.23", "yuhe/v1.0.0"]) {
+  for (const branch of ["release/v0.5.23", "release/v1.0.0"]) {
     resetEnv({GITHUB_REF_PROTECTED: "true"});
     const cronRes = await ppuApproved.resolve({
       github: githubStub,

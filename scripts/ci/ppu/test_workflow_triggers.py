@@ -115,7 +115,10 @@ class TestWorkflowTriggers(unittest.TestCase):
             nightly_jobs["release-v100"]["needs"],
             ["pr-gate", "pr-gate-multinode"],
         )
-        self.assertIn("needs.pr-gate-multinode.outputs.sha == needs.pr-gate.outputs.sha", nightly_jobs["release-v100"]["if"])
+        self.assertIn(
+            "needs.pr-gate-multinode.outputs.sha == needs.pr-gate.outputs.sha",
+            nightly_jobs["release-v100"]["if"],
+        )
         finish_steps = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"]
         result_step = next(
             step
