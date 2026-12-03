@@ -15,8 +15,11 @@ tiers:
     pr_default: false
     probe:
       prompt: "Compute 6 * 7 and reply with the integer only."
-      max_tokens: 16
-      temperature: 0.0
+      max_tokens: 64
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+      seed: 42
   model_sanity:
     stages:
       - id: sanity

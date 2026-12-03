@@ -600,7 +600,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 135 || 360 }}
+    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 150 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.tier == 'fast_sanity' && 4 || 2 }}

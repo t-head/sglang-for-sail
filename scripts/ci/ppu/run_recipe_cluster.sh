@@ -347,7 +347,11 @@ case "$mode" in
             INPUT_TIMEOUT_MINUTES=330
             if [[ "$mode" == fast_sanity ]]; then
                 INPUT_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
-                EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+                if [[ "$PPU_CI_BOARD" == OAM-810E ]]; then
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-45}
+                else
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+                fi
                 [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
             fi
         fi

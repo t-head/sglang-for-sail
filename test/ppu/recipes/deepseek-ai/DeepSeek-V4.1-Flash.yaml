@@ -69,6 +69,8 @@ variants:
       - "auto"
       - --tool-call-parser
       - "auto"
+      - --engram-config
+      - '{"lookup":"all_reduce"}'
     extra_env:
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
 presets:

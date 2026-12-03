@@ -520,9 +520,11 @@ class RecipeContractTest(unittest.TestCase):
             ("glm-5.3", 1350, 8),
             ("glm-5.3-tp4", 1350, 4),
             ("glm-5.3-flash", 1000, 2),
+            ("glm-5.3-flash-810e-w8a8", 2100, 16),
             ("deepseek-v4-flash", 1000, 8),
             ("deepseek-v4-flash-tp8", 1000, 8),
             ("deepseek-v4-pro", 1000, 8),
+            ("deepseek-v4-pro-810e-w4a8", 2100, 16),
             ("deepseek-v4.1-flash", 1350, 8),
             ("deepseek-v4.1-flash-1017", 1350, 8),
             ("kimi-k2.6", 1000, 8),
@@ -538,11 +540,17 @@ class RecipeContractTest(unittest.TestCase):
                 patch.dict(
                     os.environ,
                     {
-                        "PPU_RECIPE_CONTAINER_MODEL": temp,
+                        (
+                            "PPU_CI_HF_CACHE_ROOT"
+                            if "-810e-" in model
+                            else "PPU_RECIPE_CONTAINER_MODEL"
+                        ): temp,
                         "RECIPE_PPU_COUNT": str(width),
+                        "PPU_CI_BOARD": "OAM-810E" if "-810e-" in model else "ZW-M890P",
                     },
                 ),
                 patch("recipe_runner.RESULTS", Path(temp) / "results"),
+                patch("recipe_runner.cached_model_path", return_value=(temp, "a" * 40)),
                 patch("recipe_runner.server", side_effect=ready) as server,
                 patch("recipe_runner.probes") as probes,
             ):
@@ -2838,7 +2846,7 @@ exit 1
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
+            "${{ inputs.tier == 'fast_sanity' && 150 || 360 }}",
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
