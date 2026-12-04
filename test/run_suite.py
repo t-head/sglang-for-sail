@@ -139,6 +139,7 @@ PER_COMMIT_SUITES = {
     ],
     HWBackend.PPU: [
         "extra-test-1-gpu-ppu",
+        "extra-test-2-gpu-ppu-sm80",
     ],
     HWBackend.MLU: [
         "extra-test-1-mlu",
