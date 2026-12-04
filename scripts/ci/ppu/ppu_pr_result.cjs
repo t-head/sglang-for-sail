@@ -58,6 +58,18 @@ function latestExecutions(jobs, target) {
   return latest;
 }
 
+async function verifyCurrentApproval({github, context, pr, targetBranch}) {
+  const current = await approval.resolve({
+    github, context, label: "run-ci-ppu", ref: pr.head.sha, includeReason: true,
+  });
+  if (!current.approved || current.sha !== pr.head.sha || current.targetBranch !== targetBranch) {
+    const detail = !current.approved && current.reason
+      ? ` ${approval.formatDenialMessage(current.reason, {label: "run-ci-ppu", sha: pr.head.sha})}`
+      : "";
+    throw new Error(`PR approval or target branch changed while Fast Sanity was running.${detail}`);
+  }
+}
+
 module.exports = async function requireFastSanity({github, context, needs, runAttempt}) {
   const pr = context.payload.pull_request;
   const gate = needs["pr-gate"];
@@ -94,6 +106,7 @@ module.exports = async function requireFastSanity({github, context, needs, runAt
   if (!passed(build) || !stepPassed(build, "Upload PPU wheels") || !passed(plan) || !passed(summary) ||
       build.executedIn > plan.executedIn || summary.executedIn < plan.executedIn ||
       [target, sanity].some(name => latestByName.get(name)?.run_attempt >= plan.run_attempt)) {
+    await verifyCurrentApproval({github, context, pr, targetBranch});
     throw new Error("The delegated workflow did not complete Fast Sanity for this PR head.");
   }
   // A new plan can change the matrix. Validate every model listed since that
@@ -117,13 +130,5 @@ module.exports = async function requireFastSanity({github, context, needs, runAt
     throw new Error("The Fast Sanity wheel bundle is missing for the approved PR head and build attempt.");
   }
 
-  const current = await approval.resolve({
-    github, context, label: "run-ci-ppu", ref: pr.head.sha, includeReason: true,
-  });
-  if (!current.approved || current.sha !== pr.head.sha || current.targetBranch !== targetBranch) {
-    const detail = !current.approved && current.reason
-      ? ` ${approval.formatDenialMessage(current.reason, {label: "run-ci-ppu", sha: pr.head.sha})}`
-      : "";
-    throw new Error(`PR approval or target branch changed while Fast Sanity was running.${detail}`);
-  }
+  await verifyCurrentApproval({github, context, pr, targetBranch});
 };

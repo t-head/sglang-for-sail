@@ -943,3 +943,26 @@ test("requireFastSanity and formatDenialMessage emit actionable messages and san
   assert.doesNotMatch(sanitized, /evil|not-a-sha/);
   assert.match(approved.formatDenialMessage("missing_label", {label: "run-ci-ppu", sha: head}), new RegExp(`head \\(${head.slice(0, 8)}\\)`));
 });
+
+test("requireFastSanity surfaces approval revocation reason when delegated workflow skips", async () => {
+  for (const branch of [base, "release/v1.0.0"]) {
+    // Counterexample: top-level gate approved, then labeler permission downgraded to read so release gate skipped.
+    const revoked = fastSanityFixture(branch);
+    revoked.jobs.length = 0;
+    revoked.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission: "read"}});
+    await assert.rejects(
+      requireFastSanity(revoked),
+      /PR approval or target branch changed while Fast Sanity was running\. PPU Fast Sanity approval gate: .*without repository write permission.*remove and re-apply `run-ci-ppu`/,
+      `counterexample failed for ${branch}`,
+    );
+
+    // Control: delegated jobs skipped/missing while approval remains valid still reports incomplete Fast Sanity.
+    const validMissingJobs = fastSanityFixture(branch);
+    validMissingJobs.jobs.length = 0;
+    await assert.rejects(
+      requireFastSanity(validMissingJobs),
+      /The delegated workflow did not complete Fast Sanity for this PR head\./,
+      `control failed for ${branch}`,
+    );
+  }
+});
