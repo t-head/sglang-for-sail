@@ -96,6 +96,34 @@ test("the same approved SHA works for either label notification and bot reruns",
   }
 });
 
+test("release Fast Sanity authorizes only a fresh, unedited maintainer comment", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  f.timeline[0].created_at = "2026-11-20T09:55:00Z";
+  const comment = {
+    body: "/approve-ci",
+    created_at: "2026-11-20T10:01:00Z",
+    updated_at: "2026-11-20T10:01:00Z",
+    user: {login: "maintainer"},
+  };
+  const paginate = f.github.paginate;
+  const comments = Symbol("comments");
+  f.github.rest.issues.listComments = comments;
+  f.github.paginate = async (route, args) => route === comments ? [comment] : paginate(route, args);
+  assert.equal(await approved(f), true);
+  f.change.timestamp = "2026-11-20T10:02:00Z";
+  assert.equal(await approved(f), false, "a force-push back to the same SHA still requires approval");
+  f.change.timestamp = "2026-11-20T10:00:00Z";
+  comment.updated_at = "2026-11-20T10:03:00Z";
+  assert.equal(await approved(f), false, "an edited comment does not approve");
+  comment.updated_at = comment.created_at;
+  comment.user.login = "contributor";
+  assert.equal(await approved(f), false, "an unprivileged commenter does not approve");
+  comment.user.login = "maintainer";
+  comment.body = "/rerun-failed-ci";
+  assert.equal(await approved(f), false, "retry does not approve");
+});
+
 test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },
