@@ -518,8 +518,8 @@ mv -- "${cleanup_state}.tmp" "$cleanup_state"
 [[ -s "$cleanup_state" ]]
 mkdir -m 0700 -- "$stage_dir"
 seed_run=${PPU_CI_DEEPGEMM_SEED_RUN:-}
-seed_source_sha=${PPU_CI_DEEPGEMM_SEED_SOURCE_SHA:-$PPU_CI_SOURCE_SHA}
 if [[ -n "$seed_run" ]]; then
+    seed_source_sha=${PPU_CI_DEEPGEMM_SEED_SOURCE_SHA:-$PPU_CI_SOURCE_SHA}
     [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${EXPECTED_IMAGE_DIGEST:?}" == sha256:* ]]
     [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]
     [[ "$seed_source_sha" =~ ^[0-9a-f]{40}$ ]]
