@@ -8,6 +8,7 @@ module.exports = async function handlePpuCommand({github, context}) {
   const getPr = async () => (await github.rest.pulls.get({...repo, pull_number: issue.issue_number})).data;
   const label = "run-ci-ppu";
   const {comment} = context.payload;
+  if (!comment?.body || !comment.user?.login) return;
   const command = comment.body.split("\n", 1)[0].trim();
   const initial = command === "/tag-and-rerun-ci ppu";
   const retry = command === "/rerun-failed-ci";

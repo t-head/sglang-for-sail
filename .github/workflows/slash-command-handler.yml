@@ -71,7 +71,7 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            const command = context.payload.comment.body.split('\n', 1)[0].trim();
+            const command = context.payload.comment?.body?.split('\n', 1)[0].trim();
             const commands = ['/tag-and-rerun-ci ppu', '/approve-ci', '/rerun-failed-ci'];
             core.setOutput('handled', commands.includes(command));
 
