@@ -14,10 +14,11 @@
 """Gated-injection hyper-connection residual streams."""
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import torch
 
+from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.facts import residual_facts
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.runtime_context import get_parallel
@@ -55,9 +56,13 @@ class GatedResidualState:
     attn_combine: Callable
     ffn_combine: Callable
     attn_reads_every_row: bool = False
+    ffn_input_fusions: Tuple[ReadoutFusion, ...] = ()
     # Produced by a stage's read and consumed by that same stage's write-back.
     normed: Optional[torch.Tensor] = None
     gate_partials: Optional[torch.Tensor] = None
+
+    def accepts_attn_update(self, update) -> bool:
+        return isinstance(update, _AttnUpdate) and update.state is self
 
     def _read(self, mix, residual, out_norm):
         if out_norm is not None:
@@ -197,13 +202,16 @@ class _FfnReadout:
     bind = None
 
     is_plain_norm = False
-    completing_fusions = ()
     gathering_reads = ()
     reads_before_dp_gather = False
     reads_after_attn_tp_gather = False
 
     def __init__(self, state: GatedResidualState):
         self.state = state
+
+    @property
+    def completing_fusions(self) -> Tuple[ReadoutFusion, ...]:
+        return self.state.ffn_input_fusions
 
     def init_residual(self, hidden_states):
         return self.state.expand(hidden_states)
