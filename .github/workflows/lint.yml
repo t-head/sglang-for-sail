@@ -97,6 +97,39 @@ jobs:
             fi
           fi
 
+      - name: Notify PPU recipe contract SHA-256 changes
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE_SHA" ]; then
+            exit 0
+          fi
+          changed_recipe_parser="$(git diff --name-only "${BASE_SHA}...HEAD" -- scripts/ci/ppu/ppu_recipe.py)"
+          if [ -n "$changed_recipe_parser" ]; then
+            merge_base_sha="$(git merge-base "${BASE_SHA}" HEAD 2>/dev/null || echo "${BASE_SHA}")"
+            if git cat-file -e "${merge_base_sha}:scripts/ci/ppu/ppu_recipe.py" 2>/dev/null; then
+              old_sha="$(git show "${merge_base_sha}:scripts/ci/ppu/ppu_recipe.py" | sha256sum | awk '{print $1}')"
+            else
+              old_sha="none"
+            fi
+            if git cat-file -e "HEAD:scripts/ci/ppu/ppu_recipe.py" 2>/dev/null; then
+              new_sha="$(git show "HEAD:scripts/ci/ppu/ppu_recipe.py" | sha256sum | awk '{print $1}')"
+            else
+              new_sha="deleted"
+            fi
+            echo "::warning title=PPU Recipe Contract Changed::scripts/ci/ppu/ppu_recipe.py changed (${old_sha} -> ${new_sha}). Sync the downstream Day-0 allowlist before merge and request review from @Yunzshi310 or @zhuyonghong5117."
+            {
+              echo "### PPU Recipe Contract Change Notice"
+              echo ""
+              echo "- File: \`scripts/ci/ppu/ppu_recipe.py\`"
+              echo "- Base SHA-256: \`${old_sha}\`"
+              echo "- Head SHA-256: \`${new_sha}\`"
+              echo "- **Action required**: Sync this SHA-256 to the downstream Day-0 allowlist before merge, and obtain review from PPU CI maintainers (\`@Yunzshi310\` / \`@zhuyonghong5117\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Run lychee docs checks (offline references)
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2
         with:
