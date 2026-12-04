@@ -120,6 +120,34 @@ if torch_ver:
     versions["torch"] = torch_ver
 Path(sys.argv[1]).write_text(json.dumps(versions, sort_keys=True) + "\n", encoding="utf-8")
 PY
+# Reuse the Recipe allocation before loading model weights; keep logs private.
+python3 -I -B - "$source_dir" "$artifact_dir" <<'PY'
+import subprocess
+import sys
+from pathlib import Path
+
+import torch
+
+if torch.cuda.get_device_capability() == (8, 0) and torch.cuda.device_count() >= 2:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I", "-B", str(Path(sys.argv[1]) / "test/run_suite.py"),
+            "--hw", "ppu",
+            "--suite", "extra-test-2-gpu-ppu-sm80",
+            "--timeout-per-file", "1200",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    Path(sys.argv[2], "sm80-int8-megamoe.log").write_text(result.stdout, encoding="utf-8")
+    print(result.stdout, end="", flush=True)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    if "Test Summary: 1/1 passed" not in result.stdout.splitlines():
+        raise SystemExit("SM80 INT8 MegaMoE suite did not execute its registered test")
+PY
 # The wrapper adds only the checked-in executor directory to the isolated path.
 python3 -I -B - "$@" <<'PY'
 import runpy

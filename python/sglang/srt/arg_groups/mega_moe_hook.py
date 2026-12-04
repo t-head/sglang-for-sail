@@ -7,7 +7,10 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    max_speculative_num_draft_tokens,
+)
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -98,6 +101,7 @@ MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
         ERNIE5_5_MOE_ARCH,
         "KimiK31ForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
+        "GlmMoeDsaForCausalLMNextN",
         "Glm5NextForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",
@@ -136,11 +140,11 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         raise ValueError(
             "PPU SM80 INT8 MegaMoE does not support remote instance loading."
         )
-    if sm80_int8 and cfg.load_format == "presharded":
+    if sm80_int8 and cfg.load_format in ("presharded", "sharded_state"):
         raise ValueError(
-            "PPU SM80 INT8 MegaMoE does not support --load-format presharded: "
-            "cached experts are already packed. Use --load-format auto to load "
-            "and validate the original checkpoint."
+            "PPU SM80 INT8 MegaMoE does not support postprocessed sharded "
+            "checkpoints. Use --load-format auto or safetensors with the "
+            "original INT8 checkpoint."
         )
     if remote_instance:
         return
@@ -149,15 +153,16 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if sm80_int8:
         if not (
             (
-                model_config.hf_config.model_type == "deepseek_v41"
+                model_arch in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN")
+                or model_config.hf_config.model_type == "deepseek_v41"
                 or model_arch in _MINIMAX_M3_ARCHS
             )
             and model_config.quantization == "w8a8_int8"
             and not model_config.is_fp4_experts
         ):
             raise ValueError(
-                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 or MiniMax-M3 "
-                "with INT8 experts and --quantization w8a8_int8."
+                "--moe-a2a-backend megamoe on PPU SM80 requires GLM-5.3, DeepSeek-V4.1, "
+                "or MiniMax-M3 with INT8 experts and --quantization w8a8_int8."
             )
         from sglang.srt.layers.moe.mega_moe_sm80 import (
             require_sm80_int8_mega_moe_apis,
@@ -364,7 +369,7 @@ def validate_mega_moe_token_budget(
             # verify past the largest graph bucket has no fallback either.
             eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
-                (cfg.speculative_num_draft_tokens or 1)
+                (max_speculative_num_draft_tokens(server_args) or 1)
                 if cfg.speculative_algorithm
                 else 1
             )
@@ -397,6 +402,10 @@ def validate_mega_moe_token_budget(
         return
 
     if cfg.pp_size > 1 and cfg.enable_dynamic_chunking:
+        if require_eager_decode_bound:
+            raise ValueError(
+                "PPU SM80 INT8 MegaMoE does not support unbounded PP dynamic chunking."
+            )
         return
 
     if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
@@ -411,7 +420,7 @@ def validate_mega_moe_token_budget(
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi or minimax:
+    if kimi or minimax or require_eager_decode_bound:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
@@ -451,7 +460,9 @@ def validate_mega_moe_token_budget(
             cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
             1,
         )
-        local_chunked_prefill_size = cfg.chunked_prefill_size
+        local_chunked_prefill_size = (
+            prefill_tokens if require_eager_decode_bound else cfg.chunked_prefill_size
+        )
         # CP has its own padding and layout; keep its existing budget.
         if cfg.attn_cp_size == 1 and token_alignment > 1:
             graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
