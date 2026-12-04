@@ -75,6 +75,8 @@ class TestWorkflowTriggers(unittest.TestCase):
             "target_branch", approval_workflow["on"]["workflow_call"]["outputs"]
         )
         self.assertIn("target_branch", approval_workflow["jobs"]["approval"]["outputs"])
+        self.assertIn("reason", approval_workflow["on"]["workflow_call"]["outputs"])
+        self.assertIn("reason", approval_workflow["jobs"]["approval"]["outputs"])
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
             self.assertEqual(

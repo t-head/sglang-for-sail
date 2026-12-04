@@ -862,3 +862,107 @@ test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branc
   );
   assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
 });
+
+test("resolve with includeReason returns specific PR denial reason codes", async () => {
+  const cases = [
+    ["missing_label", f => { f.pr.labels = []; }],
+    ["missing_label_has_run_ci", f => { f.pr.labels = [{name: "run-ci"}]; }],
+    ["draft_pr", f => { f.pr.draft = true; }],
+    ["draft_pr", f => { f.pr.draft = true; f.pr.labels = []; }],
+    ["stale_label", f => { f.change.timestamp = f.timeline[0].created_at; }],
+    ["stale_label", f => { f.change.timestamp = "2026-11-21T00:00:00Z"; }],
+    ["activity_timestamp_invalid", f => { f.change.timestamp = null; }],
+    ["label_actor_not_authorized", f => { f.timeline.push({...f.timeline[0], actor: {login: "contributor"}}); }],
+    ["head_moved", f => { f.pr.head.sha = other; }],
+    ["pr_not_open", f => { f.pr.state = "closed"; }],
+    ["unsupported_target_branch", f => { f.pr.base.ref = f.context.payload.pull_request.base.ref = "main"; }],
+    ["missing_label_event", f => { f.timeline.length = 0; }],
+    ["missing_label_event", f => { f.timeline.push({...f.timeline[0], event: "unlabeled"}); }],
+    ["head_activity_unavailable", f => {
+      f.github.request = async () => {
+        const err = new Error("Not Found");
+        err.status = 404;
+        throw err;
+      };
+    }],
+    ["head_activity_unavailable", f => {
+      f.github.request = async () => ({data: []});
+    }],
+    ["head_activity_mismatch", f => { f.change.after = other; }],
+    ["pr_metadata_mismatch", f => { f.pr.head.repo.id++; }],
+    ["invalid_pr_event", f => { f.ref = other; }],
+  ];
+  for (const [expectedReason, update] of cases) {
+    const f = fixture();
+    update(f);
+    assert.deepEqual(
+      await approved.resolve({...f, includeReason: true}),
+      {approved: false, sha: "", reason: expectedReason},
+      expectedReason,
+    );
+    // Default resolve() stays backward-compatible without reason.
+    assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
+  }
+});
+
+test("requireFastSanity and formatDenialMessage emit actionable messages and sanitize untrusted inputs", async () => {
+  const cases = [
+    ["missing_label", /does not have the `run-ci-ppu` label/],
+    ["missing_label_has_run_ci", /has `run-ci` but is missing `run-ci-ppu`/],
+    ["stale_label", /predates the latest push.*remove and re-apply `run-ci-ppu`/],
+    ["draft_pr", /is a draft.*Ready for review/],
+    ["label_actor_not_authorized", /without repository write permission/],
+  ];
+  for (const [reason, pattern] of cases) {
+    const f = fastSanityFixture();
+    f.needs["pr-gate"] = {result: "success", outputs: {approved: "false", sha: "", target_branch: "", reason}};
+    await assert.rejects(requireFastSanity(f), pattern, reason);
+  }
+
+  const cancelled = fastSanityFixture();
+  cancelled.needs["pr-gate"] = {result: "cancelled", outputs: {approved: "false", sha: "", target_branch: ""}};
+  await assert.rejects(requireFastSanity(cancelled), /gate was cancelled/);
+
+  const fallback = fastSanityFixture();
+  fallback.needs["pr-gate"] = {result: "success", outputs: {approved: "false", sha: "", target_branch: "", reason: "unknown_code"}};
+  await assert.rejects(requireFastSanity(fallback), /^Error: Fast Sanity requires fresh run-ci-ppu approval for the current PR head\.$/);
+
+  const midRunStale = fastSanityFixture();
+  midRunStale.change.timestamp = "2026-11-21T00:00:00Z";
+  await assert.rejects(
+    requireFastSanity(midRunStale),
+    /PR approval or target branch changed while Fast Sanity was running\. PPU Fast Sanity approval gate .*predates the latest push/,
+  );
+
+  // formatDenialMessage ignores untrusted label and sha inputs.
+  const sanitized = approved.formatDenialMessage("missing_label", {
+    label: "evil`label",
+    sha: "not-a-sha",
+  });
+  assert.match(sanitized, /`run-ci-ppu`/);
+  assert.doesNotMatch(sanitized, /evil|not-a-sha/);
+  assert.match(approved.formatDenialMessage("missing_label", {label: "run-ci-ppu", sha: head}), new RegExp(`head \\(${head.slice(0, 8)}\\)`));
+});
+
+test("requireFastSanity surfaces approval revocation reason when delegated workflow skips", async () => {
+  for (const branch of [base, "release/v1.0.0"]) {
+    // Counterexample: top-level gate approved, then labeler permission downgraded to read so release gate skipped.
+    const revoked = fastSanityFixture(branch);
+    revoked.jobs.length = 0;
+    revoked.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission: "read"}});
+    await assert.rejects(
+      requireFastSanity(revoked),
+      /PR approval or target branch changed while Fast Sanity was running\. PPU Fast Sanity approval gate: .*without repository write permission.*remove and re-apply `run-ci-ppu`/,
+      `counterexample failed for ${branch}`,
+    );
+
+    // Control: delegated jobs skipped/missing while approval remains valid still reports incomplete Fast Sanity.
+    const validMissingJobs = fastSanityFixture(branch);
+    validMissingJobs.jobs.length = 0;
+    await assert.rejects(
+      requireFastSanity(validMissingJobs),
+      /The delegated workflow did not complete Fast Sanity for this PR head\./,
+      `control failed for ${branch}`,
+    );
+  }
+});
