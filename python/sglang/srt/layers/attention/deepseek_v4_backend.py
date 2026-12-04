@@ -3227,6 +3227,28 @@ class DeepseekV4AttnBackend(
                 self.forward_metadata.core_attn_metadata.request_window_layout
             )
 
+    def _use_ppu_cp_sparse_q8_prefill(self, forward_batch: ForwardBatch) -> bool:
+        if not (
+            self.dsv4_prefill_backend == "flashmla_sparse_q8"
+            and self.is_dsv41
+            and _q8kv8_ppu_supported()
+            and get_parallel().attn_dp_size == 1
+            and get_spec().speculative_algorithm is None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch._original_forward_mode is None
+            and forward_batch.tbo_parent_token_range is None
+        ):
+            return False
+
+        # The BF16 gather is a resizable workspace owned by the eager backend.
+        piecewise_context = get_tc_piecewise_forward_context()
+        return not (
+            is_in_breakable_cuda_graph()
+            or is_in_tc_piecewise_cuda_graph()
+            or (piecewise_context is not None and piecewise_context.full_graph)
+            or torch.cuda.is_current_stream_capturing()
+        )
+
     def _use_sparse_prefill(
         self, forward_batch: ForwardBatch, *, num_qo_tokens: int
     ) -> bool:
@@ -3244,7 +3266,10 @@ class DeepseekV4AttnBackend(
                 forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
             )
             and forward_batch.attn_cp_metadata.local_index is None
-            and not use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+            and (
+                not use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+                or self._use_ppu_cp_sparse_q8_prefill(forward_batch)
+            )
         )
 
         return (
