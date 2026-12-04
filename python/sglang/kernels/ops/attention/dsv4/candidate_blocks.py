@@ -17,6 +17,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .topk import topk_transform_paged
 from .utils import make_name
@@ -194,31 +195,90 @@ def candidate_block_mask(
     return keep[..., :num_blocks].repeat_interleave(block_size, dim=-1)[..., :width]
 
 
-def select_candidate_block_ids(
-    logits: torch.Tensor,
-    compress_lens: Union[torch.Tensor, int],
-    topk_blocks: int,
-    block_size: int,
+@cache_once
+def _jit_prefill_publisher_block_keys_module():
+    args = make_cpp_args(False, torch.bfloat16, torch.bfloat16)
+    return load_jit(
+        make_name("prefill_publisher_block_keys"),
+        *args,
+        cuda_files=["deepseek_v4/block_amax.cuh"],
+        cuda_wrappers=[
+            (
+                "prefill_publisher_block_keys",
+                f"BlockAmaxKernel<{args}>::prefill_publisher_block_keys",
+            )
+        ],
+    )
+
+
+def _prefill_publisher_block_keys_ppu(
+    logits: torch.Tensor, compress_lens: Union[torch.Tensor, int], block_size: int
+) -> Optional[torch.Tensor]:
+    if (
+        block_size != CANDIDATE_BLOCK_SIZE
+        or logits.device.type != "cuda"
+        or logits.dtype != torch.bfloat16
+        or logits.ndim != 2
+        or not logits.shape[0]
+        or not 0 < logits.shape[1] <= 131072
+        or logits.stride(1) != 1
+        or logits.stride(0) < logits.shape[1]
+        or not isinstance(compress_lens, torch.Tensor)
+        or compress_lens.device != logits.device
+        or compress_lens.dtype != torch.int32
+        or compress_lens.shape != (logits.shape[0], 1)
+        or not is_sail_runtime()
+        or "M890P" not in torch.cuda.get_device_name(logits.device)
+        # The BF16 NaN/signed-zero contract follows SAIL Torch 2.13's K8 reduce.
+        or str(torch.__version__).partition("+")[0] != "2.13.0"
+    ):
+        return None
+    keys = logits.new_empty((logits.shape[0], triton.cdiv(logits.shape[1], block_size)))
+    _jit_prefill_publisher_block_keys_module().prefill_publisher_block_keys(
+        logits, compress_lens.squeeze(1), keys
+    )
+    return keys
+
+
+def _publisher_block_keys_torch(
+    logits: torch.Tensor, compress_lens: Union[torch.Tensor, int], block_size: int
 ) -> torch.Tensor:
-    """Per row the ids of the ``topk_blocks`` blocks with the largest score, the
-    block of position ``compress_lens - 1`` always kept: int32
-    ``[rows, min(topk_blocks, blocks)]``, unordered, ``-1`` past the finite blocks.
-    ``compress_lens`` is a nonnegative int or a ``[rows, 1]`` tensor. Logits past each
-    row's causal length may be uninitialized; the input is not modified."""
     width = logits.size(-1)
     padding = -width % block_size
     scores = F.pad(logits, (0, padding), value=-torch.inf) if padding else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    num_blocks = scores.size(-1)
     last = (compress_lens - 1) // block_size
-    block_ids = torch.arange(num_blocks, device=logits.device)
+    block_ids = torch.arange(scores.size(-1), device=logits.device)
     # Earlier blocks are wholly valid. The newest (possibly partial) block is
     # forced to +inf, so its invalid tail cannot affect selection. Drop later
     # blocks after reduction, avoiding a full [rows, width] causal mask. This
     # also overwrites NaNs from uninitialized tails; length zero has last=-1.
     scores.masked_fill_(block_ids > last, -torch.inf)
     scores.masked_fill_(block_ids == last, torch.inf)
-    top = scores.topk(min(topk_blocks, num_blocks), dim=-1)
+    return scores
+
+
+def select_candidate_block_ids(
+    logits: torch.Tensor,
+    compress_lens: Union[torch.Tensor, int],
+    topk_blocks: int,
+    block_size: int,
+    *,
+    prefill_publisher: bool = False,
+) -> torch.Tensor:
+    """Per row the ids of the ``topk_blocks`` blocks with the largest score, the
+    block of position ``compress_lens - 1`` always kept: int32
+    ``[rows, min(topk_blocks, blocks)]``, unordered, ``-1`` past the finite blocks.
+    ``compress_lens`` is a nonnegative int or a ``[rows, 1]`` tensor. Logits past each
+    row's causal length may be uninitialized; the input is not modified."""
+    scores = (
+        _prefill_publisher_block_keys_ppu(logits, compress_lens, block_size)
+        if prefill_publisher
+        else None
+    )
+    if scores is None:
+        scores = _publisher_block_keys_torch(logits, compress_lens, block_size)
+    top = scores.topk(min(topk_blocks, scores.size(-1)), dim=-1)
     return top.indices.to(torch.int32).masked_fill_(~(top.values > -torch.inf), -1)
 
 
