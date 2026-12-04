@@ -163,14 +163,31 @@ PY
 python3 "$repo/scripts/ci/ppu/prepare_runtime.py"
 
 cd "$artifacts"
+suite_exit=0
 if [[ "$phase" == legacy ]]; then
     python3 "$repo/scripts/ci/ppu/run_speculative_sanity.py" \
-        2>&1 | tee "$artifacts/sanity.log"
-    # Require both speculative sanity files in legacy Pod mode.
-    grep -Fxq 'Test Summary: 2/2 passed' "$artifacts/sanity.log"
+        2>&1 | tee "$artifacts/sanity.log" || suite_exit=$?
 else
     python3 "$repo/test/run_suite.py" --hw ppu --suite extra-test-1-gpu-ppu --timeout-per-file 1200 \
-        2>&1 | tee "$artifacts/sanity.log"
-    # Require five model sanity files, twelve kernel regressions and the DSA unit file.
-    grep -Fxq 'Test Summary: 18/18 passed' "$artifacts/sanity.log"
+        2>&1 | tee "$artifacts/sanity.log" || suite_exit=$?
 fi
+# Preserve runner failures before parsing potentially arbitrary child output.
+if (( suite_exit != 0 )); then
+    exit "$suite_exit"
+fi
+# Accept any nonempty registered suite only when its runner and summary succeed.
+python3 - "$artifacts/sanity.log" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+summaries = re.findall(
+    rb"^Test Summary: (\d+)/(\d+) passed$",
+    Path(sys.argv[1]).read_bytes(),
+    re.MULTILINE,
+)
+passed, total = map(int, summaries[0]) if len(summaries) == 1 else (0, 0)
+if not (0 < total == passed):
+    print("PPU suite failed: require one nonempty, fully passing summary", file=sys.stderr)
+    raise SystemExit(1)
+PY

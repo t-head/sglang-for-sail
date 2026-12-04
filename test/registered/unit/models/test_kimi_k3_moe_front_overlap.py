@@ -75,6 +75,7 @@ class TestKimiK3FrontOverlapScope(CustomTestCase):
             use_latent_moe=True,
             _use_mega_moe=False,
             _sbo_shared_overlap=False,
+            _sail_shared_tp_comm_overlap=False,
             _can_overlap_shared_experts_npu=Mock(return_value=False),
             _ep_front=Mock(return_value=(topk, latent)),
             _ep_front_overlap=Mock(),

@@ -221,11 +221,13 @@ class HcReadCall(HcRead):
             if not isinstance(residual, mhc.HcState):
                 residual = mhc.HcState(residual)
             streams = residual.residual
-            stream = (
-                layer.hc_stats_stream
-                if mhc.use_stats_stream(layer.hc_cfg, self.batch, streams)
-                else None
-            )
+            stats = residual.stats
+            # Only independent coefficient computation needs a stats stream.
+            stream = None
+            if stats is None and mhc.use_stats_stream(
+                layer.hc_cfg, self.batch, streams
+            ):
+                stream = layer.hc_stats_stream
             if (
                 self.attention
                 and stream is not None
@@ -241,7 +243,6 @@ class HcReadCall(HcRead):
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
             x = mhc.combine(hc, residual, quantized)
-            stats = residual.stats
             residual.release()
             return x, ReadState(
                 streams,

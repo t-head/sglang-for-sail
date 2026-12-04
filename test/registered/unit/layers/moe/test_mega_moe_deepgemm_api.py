@@ -1770,7 +1770,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     self.assertNotIn("activation", get_buffer.call_args.kwargs)
                 if ppu:
                     dispatch_args = deep_gemm.mega_moe_pre_dispatch.call_args.args
-                    self.assertEqual(dispatch_args[1].dtype, torch.int64)
+                    self.assertEqual(dispatch_args[1].dtype, torch.int32)
                     for tensor in dispatch_args[:3]:
                         self.assertTrue(tensor.is_contiguous())
                     for actual, expected in zip(
@@ -1825,7 +1825,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     deep_gemm.fp8_fp4_mega_moe.assert_called_once()
                     deep_gemm.fp4_fp4_mega_moe.assert_not_called()
 
-    def test_kimi_ppu_precision_masks_padded_rows_and_scales_routes_once(self):
+    def test_kimi_ppu_precision_passes_int32_without_eager_mask_and_scales_routes_once(
+        self,
+    ):
         from sglang.srt.models.kimi_k3 import KimiK3MoE
 
         routed_input = torch.tensor(
@@ -1857,16 +1859,22 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             self.assertEqual(num_tokens, 3)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
-            self.assertEqual(ids.dtype, torch.int64)
-            self.assertTrue(torch.isfinite(x).all())
-            valid = int(valid_token_count)
-            self.assertTrue(torch.all(ids[valid:] == -1))
-            self.assertTrue(torch.all(weights[valid:] == 0))
-            staged.update(x=x, weights=weights)
+            self.assertEqual(ids.dtype, torch.int32)
+            # PPU relies on TopK masking padded rows to -1 and DeepGEMM skipping
+            # negative routes without launching eager masked_fill kernels.
+            self.assertIs(x, routed_input)
+            self.assertIs(ids, current_topk.topk_ids)
+            self.assertIs(weights, current_topk.topk_weights)
+            staged.update(x=x, ids=ids, weights=weights)
 
         def kernel(y, l1, l2, buf, **kwargs):
-            y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
-            y[int(valid_token_count) :].fill_(float("nan"))
+            # Real DeepGEMM skips negative routes and writes zeros for unrouted rows.
+            y.zero_()
+            valid_mask = (staged["ids"] >= 0).any(dim=-1)
+            y[valid_mask] = (
+                staged["x"][valid_mask]
+                * staged["weights"][valid_mask].sum(-1, keepdim=True)
+            ).to(y.dtype)
 
         for mma_type in ("mxf4xmxf4", "fp8xmxfp4", "bf16xmxfp4"):
             expected_mma_type = {
@@ -1891,11 +1899,6 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         _mega_moe_buffer=lambda: buffer,
                         routed_scaling_factor=2.0,
                     )
-                    topk = SimpleNamespace(
-                        topk_ids=torch.tensor([[0, 1]] * 3, dtype=torch.int32),
-                        topk_weights=torch.tensor([[0.25, 0.75]] * 3)
-                        * (2.0 if scale_in_topk else 1.0),
-                    )
                     deep_gemm = ModuleType("deep_gemm")
                     deep_gemm.mega_moe_pre_dispatch = pre_dispatch
                     deep_gemm.fp4_fp4_mega_moe = kernel
@@ -1915,10 +1918,19 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     ):
                         for valid in (1, 0, 2):
                             valid_token_count.fill_(valid)
+                            ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
+                            ids[valid:] = -1
+                            weights = torch.tensor(
+                                [[0.25, 0.75]] * 3, dtype=torch.float32
+                            ) * (2.0 if scale_in_topk else 1.0)
+                            weights[valid:] = float("nan")
+                            current_topk = SimpleNamespace(
+                                topk_ids=ids, topk_weights=weights
+                            )
                             actual = KimiK3MoE._forward_mega_experts(
                                 owner,
                                 routed_input,
-                                topk,
+                                current_topk,
                                 valid_token_count=valid_token_count,
                             )
                             expected = torch.zeros_like(routed_input)

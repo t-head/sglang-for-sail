@@ -85,12 +85,11 @@ def handle_ppu_backends(server_args: Any):
         envs.SGLANG_OPT_USE_TOPK_V2.set(False)
     # K3's Blackwell-specific fused paths cannot run on PPU. Keep the
     # flags false so an explicit environment setting cannot re-enable them.
-    # SGLANG_K3_FUSED_FRONT stays at its default (True): the PPU W4A16
-    # MMA/fused-MoE path relies on the fused MoE front.
     for field in (
         envs.SGLANG_K3_AR_FUSION,
         envs.SGLANG_K3_SP_COLLECTIVE,
         envs.SGLANG_K3_SP_ATTN_RES,
+        envs.SGLANG_K3_FUSED_FRONT,
     ):
         field.set(False)
     # Disable shared experts fusion for mxfp4 and mixed_precision_w4: those

@@ -295,6 +295,7 @@ def _wheel_topk(
     return values, indices
 
 
+# TODO: Remove this fallback once all supported PPU wheels expose topk_page_transform.
 def _wheel_page_transform(
     input: torch.Tensor,
     topk: int,
@@ -653,6 +654,24 @@ def topk_page_transform(
     value sort. Returns the int32 ``[rows, topk]`` indices.
     """
     if _wheel_available():
+        from deep_select import interface as wheel
+
+        fused = getattr(wheel, "topk_page_transform", None)
+        if fused is not None and input.dtype == torch.bfloat16:
+            scores = _wheel_scores(input)
+            if end is not None:
+                end = end.reshape(-1).to(torch.int32).contiguous()
+            return fused(
+                scores,
+                topk,
+                page_table=page_table,
+                page_size=page_size,
+                end=end,
+                sorted_index=sorted_index,
+                output_idx=output_idx,
+                idx_oob_fill_value=idx_oob_fill_value,
+                abort_when_nan_found=abort_when_nan_found,
+            )
         if abort_when_nan_found:
             raise NotImplementedError("the DeepSelect wheel cannot abort on NaN")
         return _wheel_page_transform(

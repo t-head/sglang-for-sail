@@ -170,3 +170,56 @@ def test_fp32_fallback_without_backend(monkeypatch: pytest.MonkeyPatch) -> None:
         idx_oob_fill_value=-1,
     )
     torch.testing.assert_close(out.sort(dim=-1).values, expected)
+
+
+def test_page_transform_uses_fused_wheel_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from deep_select import interface as wheel
+
+    device, rows, width, k, page_size = torch.device("cuda"), 5, 4096, 128, 64
+    scores = _distinct_bf16_rows(rows, width, device, seed=11)
+    seq_lens = torch.tensor([4096, 2048, 128, 17, 0], dtype=torch.int32, device=device)
+    page_tables = torch.randint(
+        0, 32, (rows, width // page_size), device=device, dtype=torch.int32
+    )
+    expected = _reference_page(scores, seq_lens, page_tables, k, page_size)
+
+    fused = getattr(wheel, "topk_page_transform", None)
+    if fused is not None:
+        calls = {"fused": 0, "fallback": 0}
+        orig_fallback = ds._wheel_page_transform
+
+        def spy_fused(*args, **kwargs):
+            calls["fused"] += 1
+            return fused(*args, **kwargs)
+
+        def spy_fallback(*args, **kwargs):
+            calls["fallback"] += 1
+            return orig_fallback(*args, **kwargs)
+
+        monkeypatch.setattr(wheel, "topk_page_transform", spy_fused)
+        monkeypatch.setattr(ds, "_wheel_page_transform", spy_fallback)
+
+        out = torch.full((rows, k), -999, dtype=torch.int32, device=device)
+        got = ds.topk_page_transform(
+            scores,
+            k,
+            page_table=page_tables,
+            page_size=page_size,
+            end=seq_lens,
+            sorted_index=True,
+            output_idx=out,
+        )
+        assert got.data_ptr() == out.data_ptr()
+        assert calls == {"fused": 1, "fallback": 0}
+        torch.testing.assert_close(
+            got.sort(dim=-1).values, expected.sort(dim=-1).values
+        )
+
+    # Simulate an older wheel that does not expose topk_page_transform.
+    monkeypatch.setattr(wheel, "topk_page_transform", None, raising=False)
+    got_fb = ds.topk_page_transform(
+        scores, k, page_table=page_tables, page_size=page_size, end=seq_lens
+    )
+    torch.testing.assert_close(got_fb.sort(dim=-1).values, expected.sort(dim=-1).values)

@@ -121,3 +121,31 @@
 /docs/docs/advanced_features/paged_experts.mdx @N3mezis @BBuf
 /python/sglang/srt/layers/cp/ @Fridge003 @Shunkangz
 /python/sglang/srt/mem_cache/page_interleave.py @Shunkangz
+
+# --- PPU Recipe CI Infrastructure & Gate Policies (auto-request review) ---
+/scripts/ci/ppu/                                     @Yunzshi310 @zhuyonghong5117
+/test/ppu/policy/                                    @Yunzshi310 @zhuyonghong5117
+/test/ppu/golden/                                    @Yunzshi310 @zhuyonghong5117
+/test/ppu/AUTHORING.md                               @Yunzshi310 @zhuyonghong5117
+/.github/workflows/*ppu*                             @Yunzshi310 @zhuyonghong5117
+
+# --- PPU Model Recipes (model owners + framework lead backup) ---
+/test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml   @chunjianghc @Vinsmoke86
+/test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml @chunjianghc @Vinsmoke86
+/test/ppu/recipes/deepseek-ai/DeepSeek-V4-Pro.yaml       @chunjianghc @yuhe-drinks-soda
+/test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml     @chunjianghc @yuhe-drinks-soda
+/test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml           @yuhe-drinks-soda @Vinsmoke86
+/test/ppu/recipes/Qwen/Qwen3.8-Flash-Next-TP4.yaml       @yuhe-drinks-soda @Vinsmoke86
+/test/ppu/recipes/Qwen/Qwen3.8-2.4T-A95B.yaml            @yuhe-drinks-soda @Vinsmoke86 @panxua-ali
+/test/ppu/recipes/Qwen/Qwen3.8-2.4T-MXFP4.yaml           @yuhe-drinks-soda @Vinsmoke86
+/test/ppu/recipes/Qwen/Qwen3.8-27B.yaml                  @yuhe-drinks-soda @Vinsmoke86
+/test/ppu/recipes/Qwen/Qwen3.5-397B-A17B.yaml            @yuhe-drinks-soda @Vinsmoke86 @panxua-ali
+/test/ppu/recipes/zai-org/GLM-5.3-Flash.yaml             @YaohuiiiiPeng @linkewy
+/test/ppu/recipes/zai-org/GLM-5.3.yaml                   @linkewy @Vinsmoke86 @xujiantaoxjt-cyber
+/test/ppu/recipes/zai-org/GLM-5.3-TP4.yaml               @linkewy @Vinsmoke86
+/test/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml      @coldpudding-ali @Vinsmoke86
+/test/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml              @coldpudding-ali @Vinsmoke86
+/test/ppu/recipes/MiniMaxAI/MiniMax-M3-FP8.yaml          @coldpudding-ali @Vinsmoke86
+/test/ppu/recipes/moonshotai/Kimi-K3.1.yaml              @YaohuiiiiPeng @Vinsmoke86
+/test/ppu/recipes/moonshotai/Kimi-K3.yaml                @YaohuiiiiPeng @Vinsmoke86
+/test/ppu/recipes/moonshotai/Kimi-K2.6.yaml              @xuehengz @Vinsmoke86
