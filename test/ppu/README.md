@@ -8,6 +8,19 @@ using the same selector logic (`scripts/ci/ppu/recipe_select.py`) as GitHub Acti
 For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md](AUTHORING.md).
 For runner orchestration, cluster provisioning, and CI labels, see [`scripts/ci/ppu/README.md`](../../scripts/ci/ppu/README.md).
 
+## CI Coverage Summary
+
+Each combination is a recipe, hardware, variant, and preset. Hard-gated counts
+the union of PR core and Nightly with a committed accuracy golden. PR on-change
+can overlap with Nightly. Nightly without golden tracks runs with a pending accuracy baseline.
+Static only counts catalog combinations outside the displayed PR and Nightly lanes.
+
+| Hardware | Defined | PR core | PR on-change | Nightly with golden | Nightly without golden | Hard-gated | Static only |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Zhenwu 810E | 22 | 2 | 5 | 0 | 8 | 2 (9.1%) | 10 |
+| Zhenwu M890 | 48 | 15 | 0 | 13 | 0 | 18 (37.5%) | 30 |
+| Total | 70 | 17 | 5 | 13 | 8 | 20 (28.6%) | 40 |
+
 ## Directory Layout
 
 | Path | Schema / Kind | Purpose |
