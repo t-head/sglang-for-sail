@@ -171,7 +171,18 @@ if [[ "$ab" == true ]]; then
     run_recipe "$@"
     python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py compare "$results"
 else
-    if [[ -n "${MODEL_KEY:-}" ]]; then
+    seed_run="${PPU_CI_DEEPGEMM_SEED_RUN:-}"
+    if [[ "$seed_run" == record ]]; then
+        run_recipe "$@"
+        mkdir -m 0700 -- "$artifact_dir/deepgemm-cache-export"
+        python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed \
+            "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export"
+        exit
+    elif [[ -n "$seed_run" ]]; then
+        seed="$source_dir/.ppu-deepgemm-seed"
+        [[ -d "$seed" && ! -L "$seed" ]]
+        python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$seed" "$DG_JIT_CACHE_DIR"
+    elif [[ -n "${MODEL_KEY:-}" ]]; then
         # The immutable runtime image provides seeds across PRs and nodes.
         seed="/opt/sglang/deepgemm-seeds/${PPU_CI_BOARD:?}/${RECIPE_PPU_COUNT:?}/$MODEL_KEY"
         python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$seed" "$DG_JIT_CACHE_DIR"

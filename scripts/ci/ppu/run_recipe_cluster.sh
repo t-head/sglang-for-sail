@@ -448,6 +448,16 @@ if os.environ.get("PPU_CI_DEEPGEMM_CACHE_AB") == "true":
     ):
         raise ValueError("DeepGEMM A/B requires single-node Fast Sanity")
     values["PPU_CI_DEEPGEMM_CACHE_AB"] = "true"
+seed_run = os.environ.get("PPU_CI_DEEPGEMM_SEED_RUN", "")
+if seed_run:
+    if (
+        values["TIER"] != "fast_sanity"
+        or values.get("RECIPE_NNODES") != "1"
+        or "PPU_CI_DEEPGEMM_CACHE_AB" in values
+        or not re.fullmatch(r"record|[1-9][0-9]*-[1-9][0-9]*", seed_run)
+    ):
+        raise ValueError("invalid independent DeepGEMM seed experiment")
+    values["PPU_CI_DEEPGEMM_SEED_RUN"] = seed_run
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -468,6 +478,7 @@ for key, value in values.items():
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
         "PPU_CI_DEEPGEMM_CACHE_AB",
+        "PPU_CI_DEEPGEMM_SEED_RUN",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -506,6 +517,23 @@ jq -n \
 mv -- "${cleanup_state}.tmp" "$cleanup_state"
 [[ -s "$cleanup_state" ]]
 mkdir -m 0700 -- "$stage_dir"
+seed_run=${PPU_CI_DEEPGEMM_SEED_RUN:-}
+if [[ -n "$seed_run" ]]; then
+    [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${EXPECTED_IMAGE_DIGEST:?}" == sha256:* ]]
+    [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]
+    if [[ "$seed_run" == record ]]; then
+        seed_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    fi
+    seed_parent="$root/.deepgemm-seeds/$seed_run/$PPU_CI_SOURCE_SHA/$PPU_CI_RECIPE_IMAGE_KEY/$PPU_CI_BOARD/$RECIPE_PPU_COUNT"
+    if [[ "$PPU_CI_DEEPGEMM_SEED_RUN" != record ]]; then
+        seed_source="$seed_parent/$MODEL_KEY"
+        [[ -d "$seed_source" && ! -L "$seed_source" ]]
+        [[ ! -e "$GITHUB_WORKSPACE/.ppu-deepgemm-seed" && ! -L "$GITHUB_WORKSPACE/.ppu-deepgemm-seed" ]]
+        mkdir -m 0700 -- "$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
+        python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" seed \
+            "$seed_source" "$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
+    fi
+fi
 tar -czf "$SOURCE_STAGE_DIR" --exclude='./.ppu-infra' --exclude='./.ppu-trusted-ci' \
     --exclude='./.git/config' \
     --exclude='./.git/config.worktree' --exclude='./.git/hooks' \
@@ -535,5 +563,17 @@ if [[ "$mode" != legacy ]]; then
     record_runtime_image
     jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" > "$raw/summary.tmp"
     mv -- "$raw/summary.tmp" "$raw/results/summary.json"
+fi
+if [[ "${PPU_CI_DEEPGEMM_SEED_RUN:-}" == record ]]; then
+    [[ -d "$raw/deepgemm-cache-export" && ! -L "$raw/deepgemm-cache-export" ]]
+    mkdir -p -m 0700 -- "$seed_parent"
+    seed_pending=$(mktemp -d "$seed_parent/.pending.XXXXXXXX")
+    if ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" seed \
+        "$raw/deepgemm-cache-export" "$seed_pending" ||
+        ! mv -T -- "$seed_pending" "$seed_parent/$MODEL_KEY"; then
+        rm -rf -- "$seed_pending"
+        exit 1
+    fi
+    rm -rf -- "$raw/deepgemm-cache-export"
 fi
 INPUT_WORKFLOW_STATUS=success

@@ -102,6 +102,14 @@ is visible. Cases without logged warmup can run both legs with an empty seed.
 Seed copy time is excluded from `cold_start_s`. This sequential A/B can also warm OS and driver state, so
 use the DeepGEMM progress times to attribute the warmup savings.
 
+To measure independent Pods on the pinned experiment runtime, dispatch
+`pr-test-ppu.yml` with `deepgemm_seed_run=record`. After all cold jobs pass,
+dispatch the same branch and commit again with `deepgemm_seed_run=<run-id>-<attempt>`.
+Each case starts the server once. The cold job saves the compiled files in
+private CI scratch. The warm job stages the matching source SHA, image
+digest, board, card count and model seed into a fresh Pod. Seed files are
+not included in the public job artifacts. Leave `deepgemm_cache_ab` off.
+
 For local structure checks, install PyYAML and use these commands. `test/ppu/README.md` is generated from the recipes and policies by `render-matrix` and checked in `test_recipe_ci.py`. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
 ```bash
