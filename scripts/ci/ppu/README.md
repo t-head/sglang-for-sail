@@ -78,6 +78,38 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
+Fast Sanity gives each worker a fresh DeepGEMM cache. A trusted runtime image
+build can ship a seed under
+`/opt/sglang/deepgemm-seeds/<board>/<card-count>/<model-key>/`. For example,
+the initial case uses `ZW-M890P/8/qwen3.8-flash-next`. Populate the seed with
+the DeepGEMM cache generated using the same runtime image stack and Recipe,
+then publish and pin the resulting image digest. Keep the seed readable by
+the worker. The worker copies seed files into its private cache and never
+publishes PR-generated cache files. Runners with an image without the seed
+start with an empty private cache.
+
+Dispatch `pr-test-ppu.yml` on a same-repository maintainer branch with
+`deepgemm_cache_ab=true` and the other mode inputs left at their defaults.
+Leave `model_filter` blank to run all single-node Fast Sanity cases on both
+boards, or provide a comma-separated list of case keys. Each case runs both
+legs on the same Pod with the same candidate wheels and runtime image. The first leg starts
+empty. The second uses a fresh cache seeded only from the first leg's
+DeepGEMM cache. Each leg gets a fresh Triton cache. See
+`deepgemm-cache-ab.json` in the private results for completed warmup groups,
+warmup seconds, cold startup seconds, seed copy time, and absolute savings.
+The report includes both config digests so a layer fallback in only one leg
+is visible. Cases without logged warmup can run both legs with an empty seed.
+Seed copy time is excluded from `cold_start_s`. This sequential A/B can also warm OS and driver state, so
+use the DeepGEMM progress times to attribute the warmup savings.
+
+To measure independent Pods on the pinned experiment runtime, dispatch
+`pr-test-ppu.yml` with `deepgemm_seed_run=record`. After all cold jobs pass,
+dispatch the same branch and commit again with `deepgemm_seed_run=<run-id>-<attempt>`.
+Each case starts the server once. The cold job saves the compiled files in
+private CI scratch. The warm job stages the matching source SHA, image
+digest, board, card count and model seed into a fresh Pod. Seed files are
+not included in the public job artifacts. Leave `deepgemm_cache_ab` off.
+
 For local structure checks, install PyYAML and use these commands. `test/ppu/README.md` is generated from the recipes and policies by `render-matrix` and checked in `test_recipe_ci.py`. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
 ```bash
