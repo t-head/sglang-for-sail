@@ -36,6 +36,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     is_sm90_fp8_mega_moe_available,
     run_sm90_mega_routed,
 )
+from sglang.srt.layers.moe.mega_moe_tirx import TirxRoutedWorkspace
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
@@ -167,6 +168,28 @@ def _get_mega_moe_symm_buffer(
     import deep_gemm
 
     channelwise = _is_sail and mma_type == "fp8xfp8_channelwise"
+    if (
+        _is_sail
+        and _device_sm == 89
+        and envs.SGLANG_EXPERIMENT_PPU_TIRX_W4A4.get()
+        and TirxRoutedWorkspace.supports(
+            group.size(),
+            num_experts,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            num_max_tokens_per_rank,
+            num_shared_experts,
+            mma_type,
+            activation,
+        )
+    ):
+        key = (TirxRoutedWorkspace, group, num_max_tokens_per_rank)
+        if key not in _MEGA_MOE_SYMM_BUFFER:
+            _MEGA_MOE_SYMM_BUFFER[key] = TirxRoutedWorkspace(
+                group, num_max_tokens_per_rank
+            )
+        return _MEGA_MOE_SYMM_BUFFER[key]
     if _is_sail:
         mma_type = _ppu_mega_moe_mma_type(mma_type)
 
@@ -689,6 +712,24 @@ def run_mega_routed_experts(
         assert not routing_in_buffer
         if not jit_pre_dispatch:
             topk_weights_in = topk_weights_in * routed_scaling_factor
+
+    if isinstance(buf, TirxRoutedWorkspace):
+        if (
+            routing_in_buffer
+            or activation_alpha is not None
+            or any(w is not None for w in (shared_l1_weights, shared_l2_weights))
+        ):
+            raise ValueError(
+                "TIRx W4A4 requires routed-only SwiGLU with explicit top-k"
+            )
+        return buf.forward(
+            hidden_states,
+            topk_ids_in,
+            topk_weights_in,
+            experts,
+            eplb_load_row,
+            activation_clamp,
+        )
 
     if mma_type == SM80_INT8_MMA_TYPE:
         return run_sm80_mega_routed(
