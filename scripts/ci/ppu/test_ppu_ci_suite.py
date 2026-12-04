@@ -509,13 +509,86 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         steps = {step["id"]: step for step in sanity["steps"] if "id" in step}
         self.assertIn(
-            "recipe_publish.py --verify-only ppu-public/legacy.json",
+            'recipe_publish.py" --verify-only ppu-public/legacy.json',
             steps["evidence"]["run"],
         )
-        self.assertIn(
-            "exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh",
-            steps["cluster"]["run"],
+        self.assertEqual(
+            steps["cluster"]["uses"],
+            "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
         )
+        self.assertEqual(
+            steps["cluster"]["with"]["log_dir"],
+            "${{ steps.prepare.outputs.log_dir }}",
+        )
+        self.assertIn(
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare',
+            steps["prepare"]["run"],
+        )
+        self.assertIn(
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize',
+            steps["finalize"]["run"],
+        )
+        expected_cancelled = (
+            "${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled'"
+            " || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}"
+        )
+        self.assertEqual(
+            steps["finalize"]["env"]["WORKFLOW_CANCELLED"],
+            expected_cancelled,
+        )
+        for wf_name in ("pr-test-ppu.yml", "nightly-test-ppu.yml"):
+            wf = yaml.load(
+                (RUNNER.parent.parent / ".github/workflows" / wf_name).read_text(),
+                Loader=yaml.BaseLoader,
+            )
+            for key, val in (wf.get("env") or {}).items():
+                self.assertNotIn("cancelled()", str(val), f"{wf_name} env.{key}")
+            for job_id, job in (wf.get("jobs") or {}).items():
+                for key, val in (job.get("env") or {}).items():
+                    self.assertNotIn(
+                        "cancelled()", str(val), f"{wf_name} jobs.{job_id}.env.{key}"
+                    )
+                for step in job.get("steps") or []:
+                    for key, val in (step.get("env") or {}).items():
+                        self.assertNotIn(
+                            "cancelled()",
+                            str(val),
+                            f"{wf_name} jobs.{job_id}.steps.{key}",
+                        )
+                job_steps = job.get("steps") or []
+                for idx, step in enumerate(job_steps):
+                    if str(step.get("uses", "")).startswith(
+                        "t-head/ci-infra/cluster-run@"
+                    ):
+                        prep = next(
+                            (s for s in job_steps if s.get("id") == "prepare"), None
+                        )
+                        self.assertIsNotNone(prep, f"{wf_name}:{job_id}")
+                        opt_in = (prep.get("env") or {}).get(
+                            "PPU_CI_FORWARD_EXECUTION_TIMEOUT"
+                        ) == "true"
+                        self.assertEqual(
+                            opt_in,
+                            "execution_timeout_minutes" in (step.get("with") or {}),
+                            f"{wf_name}:{job_id}",
+                        )
+                        if wf_name == "nightly-test-ppu.yml":
+                            self.assertTrue(opt_in, f"{wf_name}:{job_id}")
+                            self.assertEqual(
+                                (step.get("with") or {}).get(
+                                    "execution_timeout_minutes"
+                                ),
+                                "${{ steps.prepare.outputs.execution_timeout_minutes }}",
+                                f"{wf_name}:{job_id}",
+                            )
+                    if "cleanup_recipe_cluster.sh" in str(step.get("run", "")):
+                        self.assertTrue(
+                            any(
+                                "--finalize" in str(later.get("run", ""))
+                                for later in job_steps[idx + 1 :]
+                            ),
+                            f"{wf_name}:{job_id} missing post-cleanup finalize recovery",
+                        )
 
     def test_legacy_mode_is_explicit_and_separate_from_recipe_ci(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
