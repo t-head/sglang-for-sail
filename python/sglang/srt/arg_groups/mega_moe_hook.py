@@ -36,24 +36,11 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "decomposition; disable --enable-two-batch-overlap and "
             "--enable-single-batch-overlap."
         )
-    platform = get_platform()
     if is_sail():
-        model = model_config_of(server_args)
-        if (
-            model.hf_config.architectures[0]
-            not in ("Step5ForCausalLM", "Step5ForConditionalGeneration")
-            or model.quantization != "mxfp4"
-            or platform.device_sm < 89
-        ):
-            raise ValueError("PPU MegaMoE requires Step5 MXFP4 on SM89 or newer")
-        from deep_gemm import (
-            fp4_fp4_mega_moe,  # noqa: F401
-            get_symm_buffer_for_mega_moe,  # noqa: F401
-            mega_moe_pre_dispatch,  # noqa: F401
-            transform_weights_for_mega_moe,  # noqa: F401
-        )
-
+        # PPU runs the DeepGEMM-for-sail FP4 x FP4 MegaMoE kernel on
+        # local experts; the model gate is in check_mega_moe_ppu_model.
         return
+    platform = get_platform()
     if not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
@@ -90,6 +77,24 @@ def mega_moe_needs_token_budget(
         hf_quant_config.get("quant_algo", "")
     )
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
+
+
+def check_mega_moe_ppu_model(server_args: ServerArgs) -> None:
+    # PPU MegaMoE is only wired for Step5 MXFP4 experts.
+    cfg = resolving_view(server_args)
+    if cfg.moe_a2a_backend != "megamoe" or not is_sail():
+        return
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        return
+    from sglang.srt.configs.step5 import get_step5_text_config
+
+    hf_config = model_config_of(server_args).hf_config
+    if get_step5_text_config(hf_config) is None:
+        raise ValueError(
+            "--moe-a2a-backend megamoe on PPU is only wired for Step5 MXFP4 "
+            f"experts, got {hf_config.architectures[0]}; use "
+            "--moe-a2a-backend none."
+        )
 
 
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:

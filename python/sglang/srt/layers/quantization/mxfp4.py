@@ -903,6 +903,38 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
+    def _process_weights_for_ppu_mega_moe(self, layer) -> None:
+        # DeepGEMM-for-sail MegaMoE runs FP4 x FP4 on raw checkpoint MXFP4:
+        # it interleaves L1 gate/up rows itself and packs both scales, so feed
+        # the unpadded [gate; up] weights and uint8 UE8M0 scales unchanged.
+        from deep_gemm import transform_weights_for_mega_moe
+
+        if self.with_bias:
+            raise ValueError("PPU MXFP4 MegaMoE does not support expert bias.")
+        l1_pair, l2_pair = transform_weights_for_mega_moe(
+            (
+                layer.w13_weight.data.view(torch.uint8).contiguous(),
+                layer.w13_weight_scale.data.view(torch.uint8).contiguous(),
+            ),
+            (
+                layer.w2_weight.data.view(torch.uint8).contiguous(),
+                layer.w2_weight_scale.data.view(torch.uint8).contiguous(),
+            ),
+            activation="swiglu_step",
+        )
+        # MegaMoE serves every batch, so drop the checkpoint layout to keep
+        # a single copy of the experts resident.
+        layer.w13_weight = Parameter(l1_pair[0], requires_grad=False)
+        layer.w13_weight_scale = Parameter(l1_pair[1], requires_grad=False)
+        layer.w2_weight = Parameter(l2_pair[0], requires_grad=False)
+        layer.w2_weight_scale = Parameter(l2_pair[1], requires_grad=False)
+        layer.mega_l1_weights = (layer.w13_weight.data, layer.w13_weight_scale.data)
+        layer.mega_l2_weights = (layer.w2_weight.data, layer.w2_weight_scale.data)
+        layer.mega_moe_mma_type = "fp4xfp4"
+        layer._mega_moe_weights_built = True
+        layer._mxfp4_backend = "mega_moe"
+        torch.cuda.empty_cache()
+
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
@@ -985,6 +1017,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # recipe=(1,32) and f8f8 APIs that accept logical-K recipes; PPU's
             # nopad f8f8 kernel compares physical K and asserts
             # m/k/n mismatch (weight K is packed K/2).
+            if _is_sail and self.use_mega_moe:
+                self._process_weights_for_ppu_mega_moe(layer)
+                return
             if _is_sail:
                 if self.use_mega_moe:
                     if getattr(layer, "_mega_moe_weights_built", False):

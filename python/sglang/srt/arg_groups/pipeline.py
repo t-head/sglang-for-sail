@@ -315,9 +315,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_flashinfer_a2a_token_budget, server_args)
 
     from sglang.srt.arg_groups.mega_moe_hook import (
+        check_mega_moe_ppu_model,
         validate_mega_moe_token_budget_for_model,
     )
 
+    run_hook(check_mega_moe_ppu_model, server_args)
     run_hook(validate_mega_moe_token_budget_for_model, server_args)
 
     run_hook(handle_load_format, server_args)

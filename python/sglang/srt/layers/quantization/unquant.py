@@ -433,7 +433,7 @@ def try_sail_bf16_linear(
     if x_2d.shape[0] == 0:
         return out.view(*x.shape[:-1], n)
 
-    stats = get_buffer("sail_bf16_dense_stats", lambda: {"hit": 0, "error": 0})
+    stats = get_buffer("sail_bf16_dense_stats", lambda: {"error": 0})
     try:
         deep_gemm_wrapper.gemm_nt_bf16bf16bf16(x_2d, weight, out)
     except (AttributeError, RuntimeError) as exc:
@@ -447,11 +447,6 @@ def try_sail_bf16_linear(
                 exc,
             )
         return None
-    stats["hit"] += 1
-    if stats["hit"] <= 20 or stats["hit"] % 500 == 0:
-        logger.warning(
-            "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s", stats["hit"], x_2d.shape[0], n, k
-        )
     return out.view(*x.shape[:-1], n)
 
 
