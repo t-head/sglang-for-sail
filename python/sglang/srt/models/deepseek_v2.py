@@ -1841,6 +1841,24 @@ class DeepseekV2MoE(nn.Module):
             fused_in_topk=self.routed_scaling_factor_fused_in_topk,
         )
 
+    def accepts_ppu_mhc_shared_fp8_input(self) -> bool:
+        if not (
+            get_platform().is_sail
+            and _is_cuda
+            and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()
+            and self.num_fused_shared_experts == 0
+            and getattr(self, "mega_shared_l1_weights", None) is None
+            and self.shared_experts is not None
+        ):
+            return False
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+
+        gate_up = getattr(self.shared_experts, "gate_up_proj", None)
+        return (
+            is_per_token_fp8_linear(gate_up)
+            and gate_up.weight.shape[0] == self.config.hidden_size
+        )
+
     def _forward_shared_experts(
         self,
         hidden_states,
@@ -1848,9 +1866,23 @@ class DeepseekV2MoE(nn.Module):
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
-            if pre_quant_input is None and _is_hip:
-                # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
-                pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
+            if pre_quant_input is None:
+                if _is_hip:
+                    # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
+                    pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
+                elif get_platform().is_sail:
+                    candidate = getattr(
+                        hidden_states, "_ppu_mhc_shared_token_fp8", None
+                    )
+                    if (
+                        candidate is not None
+                        and candidate.values.shape == hidden_states.shape
+                        and self.accepts_ppu_mhc_shared_fp8_input()
+                    ):
+                        cur_stream = torch.cuda.current_stream()
+                        candidate.values.record_stream(cur_stream)
+                        candidate.scale.record_stream(cur_stream)
+                        pre_quant_input = candidate
             if pre_quant_input is not None:
                 # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
                 # multiple of 4; the padded rows flow through the MLP (all ops

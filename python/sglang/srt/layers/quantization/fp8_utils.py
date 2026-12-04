@@ -3058,6 +3058,50 @@ def apply_fp8_linear_bmm_flashinfer(
     return output.view(*output_shape)
 
 
+def is_per_token_fp8_linear(linear: Optional[torch.nn.Module]) -> bool:
+    """Whether ``linear`` uses dynamic per-token FP8 activations with per-channel
+    FP8 weights and accepts a pre-quantized ``(qinput, x_scale, out_dtype)`` tuple."""
+    if linear is None:
+        return False
+    method = getattr(linear, "quant_method", None)
+    if method is None:
+        return False
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+    if isinstance(method, W8A8Fp8LinearMethod):
+        if not (
+            getattr(method, "cutlass_fp8_supported", False) or get_platform().is_sail
+        ):
+            return False
+    elif isinstance(method, Fp8LinearMethod):
+        if (
+            getattr(method, "block_quant", False)
+            or getattr(method, "use_mxfp8", False)
+            or getattr(method, "use_marlin", False)
+            or getattr(linear, "input_scale", None) is not None
+            or not getattr(method, "use_per_token_if_dynamic", True)
+            or not (
+                getattr(method, "cutlass_fp8_supported", False)
+                or get_platform().is_sail
+            )
+        ):
+            return False
+    else:
+        return False
+
+    weight = getattr(linear, "weight", None)
+    scale = getattr(linear, "weight_scale", None)
+    return (
+        weight is not None
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.ndim == 2
+        and scale is not None
+        and scale.dtype == torch.float32
+        and scale.numel() == weight.shape[1]
+    )
+
+
 def apply_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,

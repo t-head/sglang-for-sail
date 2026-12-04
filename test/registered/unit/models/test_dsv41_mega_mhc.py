@@ -136,7 +136,10 @@ def adapter_namespace():
             Tensor=Tensor,
             bfloat16="bf16",
             float32="fp32",
-            empty_like=lambda t: Tensor(t.shape, t.dtype, t.device),
+            float8_e4m3fn="fp8",
+            empty_like=lambda t, dtype=None: Tensor(
+                t.shape, dtype or t.dtype, t.device
+            ),
             empty=lambda shape, **kw: Tensor(shape, kw["dtype"], kw["device"]),
         ),
         "functools": functools,
@@ -145,6 +148,7 @@ def adapter_namespace():
         "ENABLE_JIT_DEEPGEMM": True,
         "get_device_sm": lambda: 89,
         "_is_sail": True,
+        "get_platform": lambda: SimpleNamespace(is_sail=namespace["_is_sail"]),
         "is_cuda": lambda: True,
     }
     nodes = [
@@ -421,9 +425,9 @@ def mhc_namespace(namespace):
         msgspec=SimpleNamespace(Struct=StructStub),
         run_deferred_attn_stats_fork=lambda: None,
         get_forward=lambda: flags,
-        get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
+        get_parallel=lambda: SimpleNamespace(attn_dp_size=1, attn_tp_size=1),
         get_platform=lambda: SimpleNamespace(
-            is_blackwell=False, is_sm90=False, is_sail=False
+            is_blackwell=False, is_sm90=False, is_sail=namespace["_is_sail"]
         ),
         DECODE_POST_COMBINE_MAX_ROWS=256,
         _is_hip=False,
@@ -436,19 +440,23 @@ def mhc_namespace(namespace):
         empty_deepgemm_mxfp8_pair=lambda *args: (None, None),
     )
     load_definitions(MEGA_MOE, ["MhcExpertPair"], namespace)
+    namespace["PPU_MHC_SHARED_FP8_TAG"] = "_ppu_mhc_shared_token_fp8"
     return load_definitions(
         MHC,
         [
             "HcConfig",
             "HcSubLayer",
             "HcNormed",
+            "HcTokenFP8Input",
             "HcQuantized",
             "AttnOutput",
             "HcPending",
             "HcState",
             "HcNextBoundary",
+            "accepts_shared_token_fp8",
             "make_boundary",
             "combine",
+            "combine_attention",
             "_combine",
             "post",
             "mix_stats",
@@ -635,6 +643,155 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                         stats_stream.wait_stream.call_count, int(stats is None)
                     )
 
+    def test_token_fp8_all_rows_prefill_decode_verify_and_fallback(self):
+        envs = self.ns["envs"]
+        token_env = envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8
+        # Without y_token_sf in the backend signature, dual-output FP8 declines
+        # and mega_mhc still runs BF16-only without passing y_token_sf.
+        self.next = self.next._replace(accepts_token_fp8=True)
+        with self.env.override(True), token_env.override(True):
+            self.backend.mega_mhc.__doc__ = "mega_mhc(x, residual) -> None"
+            self.ns["_supports_token_fp8_binding"].cache_clear()
+            state = self.boundary(inputs(64))
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            self.assertNotIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+
+            # With native y_token_sf binding, all positive row counts emit FP8.
+            self.backend.mega_mhc.__doc__ = (
+                "mega_mhc(..., y_fp8: Tensor | None = None, "
+                "y_token_sf: Tensor | None = None) -> None"
+            )
+            self.ns["_supports_token_fp8_binding"].cache_clear()
+            for rows in (1, 16, 24, 32, 64, 128, 192, 256, 512, 4096):
+                state = self.boundary(inputs(rows))
+                kw = self.backend.mega_mhc.call_args.kwargs
+                self.assertEqual(kw["y_fp8"].shape, (rows, 5120))
+                self.assertEqual(kw["y_fp8"].dtype, "fp8")
+                self.assertEqual(kw["y_token_sf"].shape, (rows, 1))
+                self.assertEqual(kw["y_token_sf"].dtype, "fp32")
+                self.assertIsInstance(state.input, self.ns["HcQuantized"])
+                self.assertIsInstance(state.input.pair, self.ns["HcTokenFP8Input"])
+                self.assertIs(state.input.pair.scale, kw["y_token_sf"])
+                for accept in (True, False):
+                    attention = SimpleNamespace(
+                        accepts_ppu_mhc_token_fp8_input=lambda: accept,
+                        accepts_mxfp8_swizzled_input=lambda: False,
+                    )
+                    rows_out, pair = self.ns["combine_attention"](
+                        self.hc, state, attention
+                    )
+                    self.assertIs(rows_out, state.input.rows)
+                    self.assertIs(pair, state.input.pair if accept else None)
+
+            # Disabling the env var reverts cleanly to BF16-only.
+            with token_env.override(False):
+                state = self.boundary(inputs(128))
+                self.assertIsInstance(state.input, self.ns["HcNormed"])
+                self.assertNotIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+
+            # Decode and target-verify modes are accepted by can_use_mega_mhc_token_fp8
+            # across all positive row counts (ready for stacking with PR #629).
+            self.batch.forward_mode.is_extend_without_speculative = lambda: False
+            with envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True):
+                for verify in (False, True):
+                    self.batch.forward_mode.is_decode = lambda: not verify
+                    self.batch.forward_mode.is_target_verify = lambda: verify
+                    for rows in (16, 32, 64, 128, 192, 256):
+                        self.assertTrue(
+                            self.ns["can_use_mega_mhc_token_fp8"](self.batch, rows)
+                        )
+                    self.assertFalse(
+                        self.ns["can_use_mega_mhc_token_fp8"](self.batch, 0)
+                    )
+
+            # Non-SAIL platforms never activate dual-output FP8 even if env is set.
+            orig_get_platform = self.ns["get_platform"]
+            self.ns["get_platform"] = lambda: SimpleNamespace(
+                is_blackwell=False, is_sm90=False, is_sail=False
+            )
+            try:
+                self.assertFalse(self.ns["can_use_mega_mhc_token_fp8"](self.batch, 64))
+                self.batch.forward_mode.is_extend_without_speculative = lambda: True
+                state = self.boundary(inputs(64))
+                self.assertIsInstance(state.input, self.ns["HcNormed"])
+                self.assertNotIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+            finally:
+                self.ns["get_platform"] = orig_get_platform
+
+    def test_shared_token_fp8_tag_and_transport_policy(self):
+        envs = self.ns["envs"]
+        token_env = envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(..., y_token_sf: Tensor | None = None)"
+        )
+        self.ns["_supports_token_fp8_binding"].cache_clear()
+        self.next = self.next._replace(
+            accepts_token_fp8=False, accepts_shared_token_fp8=True
+        )
+        with self.env.override(True), token_env.override(True):
+            state = self.boundary(inputs(128))
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            tag = getattr(state.input.rows, self.ns["PPU_MHC_SHARED_FP8_TAG"], None)
+            self.assertIsInstance(tag, self.ns["HcTokenFP8Input"])
+            self.assertEqual(tag.values.shape, (128, 5120))
+            self.assertEqual(tag.scale.shape, (128, 1))
+            # Narrowing drops the attribute tag on the new tensor.
+            narrowed = state.take_rows(
+                lambda t: Tensor((16, *t.shape[1:]), t.dtype, t.device)
+            )
+            self.assertIsNone(
+                getattr(narrowed.input.rows, self.ns["PPU_MHC_SHARED_FP8_TAG"], None)
+            )
+
+            # Transport policy: DP16/EP16 enabled; TP16/EP16 disabled (scatter drops rows).
+            moe_mod = ModuleType("sglang.srt.layers.moe")
+            transport_mod = ModuleType(
+                "sglang.srt.models.deepseek_common.moe_transport"
+            )
+            layer = SimpleNamespace(
+                mlp=SimpleNamespace(accepts_ppu_mhc_shared_fp8_input=lambda: True)
+            )
+            with patch.dict(
+                sys.modules,
+                {moe_mod.__name__: moe_mod, transport_mod.__name__: transport_mod},
+            ):
+                # DP16/EP16: attn_tp_size=1, ep=True -> enabled
+                moe_mod.get_moe_a2a_backend = lambda: SimpleNamespace(
+                    is_none=lambda: False
+                )
+                self.ns["get_parallel"] = lambda: SimpleNamespace(
+                    attn_dp_size=16, attn_tp_size=1
+                )
+                self.assertTrue(self.ns["accepts_shared_token_fp8"](layer))
+
+                # TP16/EP16: attn_tp_size=16, ep=True -> disabled (avoid wasting 15/16 rows)
+                self.ns["get_parallel"] = lambda: SimpleNamespace(
+                    attn_dp_size=1, attn_tp_size=16
+                )
+                self.assertFalse(self.ns["accepts_shared_token_fp8"](layer))
+
+                # DP without EP: follows shared_expert_runs_locally
+                moe_mod.get_moe_a2a_backend = lambda: SimpleNamespace(
+                    is_none=lambda: True
+                )
+                self.ns["get_parallel"] = lambda: SimpleNamespace(
+                    attn_dp_size=16, attn_tp_size=1
+                )
+                transport_mod.shared_expert_runs_locally = lambda mlp: False
+                self.assertFalse(self.ns["accepts_shared_token_fp8"](layer))
+                transport_mod.shared_expert_runs_locally = lambda mlp: True
+                self.assertTrue(self.ns["accepts_shared_token_fp8"](layer))
+
+                # Non-SAIL platforms never enable shared token FP8.
+                orig_get_platform = self.ns["get_platform"]
+                self.ns["get_platform"] = lambda: SimpleNamespace(
+                    is_blackwell=False, is_sm90=False, is_sail=False
+                )
+                try:
+                    self.assertFalse(self.ns["accepts_shared_token_fp8"](layer))
+                finally:
+                    self.ns["get_platform"] = orig_get_platform
+
     def test_two_boundaries_use_hcstate_stats_once(self):
         namespace = self.ns
         layer = SimpleNamespace(
@@ -657,6 +814,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
         class Attention:
             attn_tp_size = 1
             accepts_mxfp8_swizzled_input = staticmethod(lambda: False)
+            accepts_ppu_mhc_token_fp8_input = staticmethod(lambda: False)
             maybe_use_decode_attn_tp = staticmethod(lambda batch: nullcontext())
 
             def __call__(self, **kwargs):
