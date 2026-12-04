@@ -347,18 +347,45 @@ def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.
 def _adjacent_absorbed_q(
     q_nope: torch.Tensor, q_rope: torch.Tensor
 ) -> Optional[torch.Tensor]:
-    if q_nope.dim() != 3 or q_rope.dim() != 3 or q_nope.dtype != q_rope.dtype:
+    if (
+        q_nope.dim() != 3
+        or q_rope.dim() != 3
+        or q_nope.dtype != q_rope.dtype
+        or q_nope.device != q_rope.device
+    ):
         return None
     num_tokens, num_heads, nope_dim = q_nope.shape
     if tuple(q_rope.shape[:2]) != (num_tokens, num_heads):
         return None
-    head_dim = nope_dim + q_rope.shape[2]
-    strides = (num_heads * head_dim, head_dim, 1)
-    if q_nope.stride() != strides or q_rope.stride() != strides:
+    rope_dim = q_rope.shape[2]
+    head_dim = nope_dim + rope_dim
+    if num_tokens == 0 or num_heads == 0:
+        return q_nope.new_empty((num_tokens, num_heads, head_dim))
+    if nope_dim == 0 or rope_dim == 0:
         return None
-    if q_rope.data_ptr() != q_nope.data_ptr() + nope_dim * q_nope.element_size():
+    s_nope = q_nope.untyped_storage()
+    s_rope = q_rope.untyped_storage()
+    if s_nope.data_ptr() == 0 or s_nope.data_ptr() != s_rope.data_ptr():
         return None
-    return q_nope.as_strided((num_tokens, num_heads, head_dim), strides)
+    base_offset = q_nope.storage_offset()
+    if q_rope.storage_offset() != base_offset + nope_dim:
+        return None
+    if (
+        base_offset + num_tokens * num_heads * head_dim
+    ) * q_nope.element_size() > s_nope.nbytes():
+        return None
+    if q_nope.stride(2) != 1 or q_rope.stride(2) != 1:
+        return None
+    if num_heads > 1 and (q_nope.stride(1) != head_dim or q_rope.stride(1) != head_dim):
+        return None
+    row_stride = num_heads * head_dim
+    if num_tokens > 1 and (
+        q_nope.stride(0) != row_stride or q_rope.stride(0) != row_stride
+    ):
+        return None
+    return q_nope.as_strided(
+        (num_tokens, num_heads, head_dim), (row_stride, head_dim, 1)
+    )
 
 
 def _flashmla_kv_padded_heads(num_heads: int) -> int:
@@ -612,6 +639,49 @@ def _small_heads_prefill_enabled(
         and kv_lora_rank == 512
         and kv_lora_rank + qk_rope_head_dim in (512, 576)
         and prefill_impl in ("flashmla_sparse", "flashmla_auto")
+    )
+
+
+def _can_use_sail_native_small_head_sparse_mla(
+    q_all: torch.Tensor,
+    kv_dtype: torch.dtype,
+    v_head_dim: int,
+    device_capability: Optional[Tuple[int, int]],
+    kv_last_stride: int = 1,
+) -> bool:
+    """Whether Sail SM89 FlashMLA sparse attention should run natively without 64-head padding.
+
+    In Sail's ``flash_mla_cuda`` library on ZW-M890P (SM89, SDK 2.2.1), BF16
+    sparse MLA (``head_dim in (512, 576)``, ``v_head_dim == 512``) dispatches
+    across three compiled ``kBlockM`` kernel templates:
+      - ``kBlockM=16`` (4 warps, ``kNWarps=1``): used for ``1 <= num_heads <= 16``,
+        outperforming 64-head padding (1.05x-1.19x across B=1..1024 including
+        avoided Q/sink pad and output slice copies).
+      - ``kBlockM=32`` (8 warps, ``kNWarps=1``): used for ``17 <= num_heads <= 32``,
+        which lacks N-dimension warp splitting and runs 10%-16% slower than
+        ``kBlockM=64`` (16 warps, ``kNWarps=2``).
+
+    Accordingly, ``num_heads > 16`` retains 64-head padding until ``flash_mla``
+    optimizes its ``kBlockM=32`` (or predicated ``kBlockM=64``) dispatch.
+    """
+    if not (
+        _is_sail
+        and device_capability == (8, 9)
+        and envs.SGLANG_OPT_SAIL_FLASHMLA_SMALL_HEADS.get()
+    ):
+        return False
+    if q_all.dim() != 3:
+        return False
+    num_tokens, num_heads, head_dim = q_all.shape
+    return (
+        num_tokens > 0
+        and 1 <= num_heads <= 16
+        and head_dim in (512, 576)
+        and v_head_dim == 512
+        and q_all.dtype == torch.bfloat16
+        and kv_dtype == torch.bfloat16
+        and q_all.is_contiguous()
+        and kv_last_stride == 1
     )
 
 
@@ -1106,7 +1176,7 @@ class DeepseekSparseAttnBackend(
             and self.qk_rope_head_dim == 64
             and not get_exec().overlap.enable_two_batch_overlap
         )
-        self._sink_pad_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._sink_pad_cache: dict[tuple[int, int, int], torch.Tensor] = {}
         # Keep graph-captured buffers alive per stream.
         self._triton_sparse_mla_workspaces: dict[
             int, list[tuple[torch.Tensor, torch.Tensor]]
@@ -3473,8 +3543,10 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if q_all is None and q_rope is not None:
+                q_all = _adjacent_absorbed_q(q_nope, q_rope)
+                if q_all is None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
                 return self._forward_sail_flashmla_sparse_q8_decode(
                     q_all=q_all,
@@ -3487,25 +3559,6 @@ class DeepseekSparseAttnBackend(
                     and forward_batch.forward_mode.is_target_verify(),
                     attn_sink=attn_sink,
                 )
-
-            # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
-            # its padding contract independently of the community helper's
-            # architecture-specific padding.
-            if (
-                _is_sail
-                and not self.kimi_k31
-                and dsa_impl != "flashmla_sparse_q8"
-                and layer.tp_q_head_num % self.flashmla_padding != 0
-            ):
-                assert self.flashmla_padding % layer.tp_q_head_num == 0
-                print_info_once(
-                    f"padding num_heads to {self.flashmla_padding} due to sparse attn kernel requirement"
-                )
-                q_padded = q_all.new_empty(
-                    (q_all.shape[0], self.flashmla_padding, q_all.shape[2])
-                )
-                q_padded[:, : layer.tp_q_head_num, :] = q_all
-                q_all = q_padded
 
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 _has_prefix = any(forward_batch.extend_prefix_lens_cpu)
@@ -3615,16 +3668,6 @@ class DeepseekSparseAttnBackend(
                     attn_sink=attn_sink,
                     has_kpool=self.dsa_index_kpool > 1,
                 )
-            if _is_sail:
-                return self._forward_flashmla_sparse(
-                    q_all=q_all,
-                    kv_cache=kv_cache,
-                    page_table_1=page_table_1,
-                    sm_scale=layer.scaling,
-                    v_head_dim=layer.v_head_dim,
-                    topk_length=metadata.dsa_cache_seqlens_int32,
-                    attn_sink=attn_sink,
-                )[:, : layer.tp_q_head_num, :]
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3633,7 +3676,7 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
-                allow_small_heads=True,
+                allow_small_heads=not _is_sail,
             )
         elif dsa_impl == "flashinfer_sparse_mla":
             if q_rope is not None:
@@ -3836,8 +3879,10 @@ class DeepseekSparseAttnBackend(
             )
 
         if dsa_impl == "flashmla_sparse":
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if q_all is None and q_rope is not None:
+                q_all = _adjacent_absorbed_q(q_nope, q_rope)
+                if q_all is None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3871,6 +3916,8 @@ class DeepseekSparseAttnBackend(
                 reuse_buffers=True,
             )
         elif _is_sail and dsa_impl == "flashmla_sparse_q8":
+            if q_all is None and q_rope is not None:
+                q_all = _adjacent_absorbed_q(q_nope, q_rope)
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_sail_flashmla_sparse_q8_decode(
@@ -4076,22 +4123,45 @@ class DeepseekSparseAttnBackend(
         required_padding = (
             64 if use_small_heads else (128 if self.device_sm_major >= 10 else 64)
         )
-        if _is_sail and self.kimi_k31:
+        if _is_sail and getattr(self, "kimi_k31", False):
             required_padding = (
                 (num_heads + required_padding - 1) // required_padding
             ) * required_padding
 
-        need_padding = num_heads % required_padding != 0
+        sail_native_small_heads = (
+            _is_sail
+            and _can_use_sail_native_small_head_sparse_mla(
+                q_all=q_all,
+                kv_dtype=kv_cache.dtype,
+                v_head_dim=v_head_dim,
+                device_capability=getattr(self, "device_capability", None),
+                kv_last_stride=kv_cache.stride(-1),
+            )
+        )
+        if attn_sink is not None:
+            assert attn_sink.ndim == 1 and attn_sink.shape[0] == num_heads, (
+                f"Expected 1D attn_sink of length {num_heads}, "
+                f"got shape {tuple(attn_sink.shape)}"
+            )
+
+        need_padding = num_heads % required_padding != 0 and not sail_native_small_heads
 
         if need_padding:
-            assert (
-                use_small_heads
-                or required_padding % num_heads == 0
-                or (_is_sail and self.kimi_k31 and num_heads < required_padding)
+            assert use_small_heads or (
+                0 < num_heads < required_padding
+                if _is_sail
+                else required_padding % num_heads == 0
             ), (
                 f"num_heads {num_heads} cannot be padded to {required_padding}. "
                 f"TP size may be too large for this model."
             )
+            if _is_sail and (
+                not torch.cuda.is_available()
+                or not torch.cuda.is_current_stream_capturing()
+            ):
+                print_info_once(
+                    f"padding num_heads to {required_padding} due to sparse attn kernel requirement"
+                )
 
             # Pad q to required size
             q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
@@ -4102,11 +4172,13 @@ class DeepseekSparseAttnBackend(
 
         sink_input = attn_sink
         if need_padding and attn_sink is not None:
-            key = (attn_sink.data_ptr(), required_padding)
+            key = (attn_sink.data_ptr(), num_heads, required_padding)
             sink_input = self._sink_pad_cache.get(key)
             if sink_input is None:
                 sink_input = attn_sink.new_zeros(required_padding)
                 self._sink_pad_cache[key] = sink_input
+            else:
+                sink_input[num_heads:].zero_()
             sink_input[:num_heads].copy_(attn_sink)
 
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
@@ -6228,7 +6300,7 @@ class DeepseekSparseAttnMultiStepBackend:
         self.runner_ids = model_runner.runner_ids
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
-        self._sink_pad_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._sink_pad_cache: dict[tuple[int, int, int], torch.Tensor] = {}
         self.attn_backends = []
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends.append(
