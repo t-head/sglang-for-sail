@@ -6243,6 +6243,8 @@ class DeepseekV4ForCausalLM(
                             "w8a8_int8",
                             "w8a8_fp8",
                             "w4a8_int8",
+                            # Only channelwise mixed-precision scales use this mapping.
+                            "mixed_precision_w4",
                         ) or (
                             quant.get_name() == "fp8"
                             and (
