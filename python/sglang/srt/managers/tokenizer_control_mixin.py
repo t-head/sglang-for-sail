@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
@@ -95,6 +96,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_lora,
     get_parallel,
+    get_platform,
     get_serving,
     get_spec,
 )
@@ -180,6 +182,29 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
         result.success or lora_name in (result.loaded_adapters or {})
         for result in results
     )
+
+
+def _is_kimi_ppu_w8a8_selected(manager: TokenizerManager, selector: str = "all") -> bool:
+    if not (get_platform().is_sail and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"):
+        return False
+    from sglang.srt.configs.model_config import ModelConfig, is_kimi_k3
+
+    if selector != "draft" and is_kimi_k3(manager.model_config.hf_config):
+        return True
+    spec = get_spec()
+    if (
+        selector != "target"
+        and spec is not None
+        and spec.speculative_algorithm not in (None, "NGRAM")
+    ):
+        draft = ModelConfig.from_server_args(
+            manager.server_args,
+            model_path=spec.speculative_draft_model_path,
+            model_revision=spec.speculative_draft_model_revision,
+            is_draft_model=True,
+        )
+        return is_kimi_k3(draft.hf_config)
+    return False
 
 
 class TokenizerControlMixin:
@@ -499,6 +524,13 @@ class TokenizerControlMixin:
         obj: BeginWeightUpdateReqInput,
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
+        # Reject before fan-out: some PP stages may host no selected layers.
+        if _is_kimi_ppu_w8a8_selected(self, obj.selector):
+            return False, (
+                "Kimi online W8A8 does not support begin_weight_update: "
+                "restoring all BF16 projections can exhaust device memory. "
+                "Use update_weights_from_disk for checkpoint reloads."
+            )
         return await self._weight_update_session_call(
             self.begin_weight_update_communicator, obj
         )
@@ -629,6 +661,12 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         """Update weights via IPC for checkpoint-engine integration."""
+        if _is_kimi_ppu_w8a8_selected(self, "all"):
+            return False, (
+                "Kimi online W8A8 does not support update_weights_from_ipc: "
+                "IPC updates bypass BF16 restore and FP8 requantization. "
+                "Use update_weights_from_disk for checkpoint reloads."
+            )
         self.auto_create_handle_loop()
         try:
             # For now, we only support single data parallel instance
