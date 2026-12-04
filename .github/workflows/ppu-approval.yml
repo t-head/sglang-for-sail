@@ -16,6 +16,9 @@ on:
       target_branch:
         description: "Resolved target branch for PR dispatch (direct base or stack root)"
         value: ${{ jobs.approval.outputs.target_branch }}
+      reason:
+        description: "Machine-readable denial reason code when approved is false"
+        value: ${{ jobs.approval.outputs.reason }}
 permissions:
   contents: read
   pull-requests: read
@@ -26,6 +29,7 @@ jobs:
       approved: ${{ steps.policy.outputs.result }}
       sha: ${{ steps.policy.outputs.sha }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
+      reason: ${{ steps.policy.outputs.reason }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,7 +54,15 @@ jobs:
               ref: process.env.CANDIDATE_REF,
               workflowSha: process.env.WORKFLOW_SHA,
               allowedDispatchBots: process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || '',
+              includeReason: true,
             });
             core.setOutput('sha', res.sha);
             core.setOutput('target_branch', res.targetBranch || '');
+            core.setOutput('reason', res.approved ? '' : (res.reason || ''));
+            if (!res.approved && res.reason) {
+              core.info(approved.formatDenialMessage(res.reason, {
+                label: process.env.WORKLOAD_LABEL,
+                sha: context.payload.pull_request?.head?.sha || '',
+              }));
+            }
             return res.approved;

@@ -65,7 +65,15 @@ module.exports = async function requireFastSanity({github, context, needs, runAt
   const target = targets.get(targetBranch);
   if (gate.result !== "success" || gate.outputs.approved !== "true" ||
       gate.outputs.sha !== pr.head.sha || !/^[0-9a-f]{40}$/.test(pr.head.sha)) {
-    throw new Error("Fast Sanity requires fresh run-ci-ppu approval for the current PR head.");
+    const reason = gate.result === "cancelled"
+      ? "gate_cancelled"
+      : (gate.result === "success" && gate.outputs?.approved !== "true"
+        ? (gate.outputs?.reason || "")
+        : "");
+    throw new Error(approval.formatDenialMessage(reason, {
+      label: "run-ci-ppu",
+      sha: pr.head.sha,
+    }));
   }
   if (!target || needs[target]?.result !== "success") {
     throw new Error("The target branch's PPU workflow did not succeed.");
@@ -109,8 +117,13 @@ module.exports = async function requireFastSanity({github, context, needs, runAt
     throw new Error("The Fast Sanity wheel bundle is missing for the approved PR head and build attempt.");
   }
 
-  const current = await approval.resolve({github, context, label: "run-ci-ppu", ref: pr.head.sha});
+  const current = await approval.resolve({
+    github, context, label: "run-ci-ppu", ref: pr.head.sha, includeReason: true,
+  });
   if (!current.approved || current.sha !== pr.head.sha || current.targetBranch !== targetBranch) {
-    throw new Error("PR approval or target branch changed while Fast Sanity was running.");
+    const detail = !current.approved && current.reason
+      ? ` ${approval.formatDenialMessage(current.reason, {label: "run-ci-ppu", sha: pr.head.sha})}`
+      : "";
+    throw new Error(`PR approval or target branch changed while Fast Sanity was running.${detail}`);
   }
 };
