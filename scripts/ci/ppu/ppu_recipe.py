@@ -4710,16 +4710,16 @@ def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
     return f"test/ppu/golden/accuracy_{golden_key}_{chip}.json", chip
 
 
-def _format_golden(resolved: dict[str, Any], *, base_dir: Path) -> str:
+def _format_golden(resolved: dict[str, Any], *, base_dir: Path) -> tuple[str, bool]:
     golden_key = resolved.get("golden_model_key")
     if not golden_key:
-        return _md_code("none")
+        return _md_code("none"), False
     rel_path, chip = golden_path_for(resolved)
     if (REPO_ROOT / rel_path).is_file():
-        return _md_link(golden_key, rel_path, base_dir=base_dir)
+        return _md_link(golden_key, rel_path, base_dir=base_dir), True
     if chip == "810e":
-        return f"{_md_code(golden_key)} (baseline pending)"
-    return _md_code(golden_key)
+        return f"{_md_code(golden_key)} (baseline pending)", False
+    return _md_code(golden_key), False
 
 
 def _render_md_table(headers: list[str], rows: list[list[str]]) -> list[str]:
@@ -4762,6 +4762,69 @@ def _format_catalog_gate_tiers(tiers: Sequence[str]) -> str:
     return ", ".join(_md_code(t) for t in ordered)
 
 
+def _render_ci_coverage_summary(
+    catalog_gates: Mapping[tuple[str, str, str, str | None], set[str]],
+) -> list[str]:
+    hardware_names = {"zhenwu_810e": "Zhenwu 810E", "zhenwu_m890": "Zhenwu M890"}
+    by_hardware: dict[str, list[set[str]]] = {}
+    for (_, _, hardware, _), gates in catalog_gates.items():
+        by_hardware.setdefault(hardware, []).append(gates)
+
+    rows: list[list[str]] = []
+    example: list[str] = []
+    for hardware, combinations in [
+        *sorted(by_hardware.items()),
+        ("Total", list(catalog_gates.values())),
+    ]:
+        pr_core = sum("PR core" in gates for gates in combinations)
+        nightly_golden = sum("nightly_golden" in gates for gates in combinations)
+        hard_gated = sum(
+            bool(gates & {"PR core", "nightly_golden"}) for gates in combinations
+        )
+        total = len(combinations)
+        hard_gate_rate = hard_gated / total if total else 0.0
+        rows.append(
+            [
+                hardware_names.get(hardware, hardware),
+                str(total),
+                str(pr_core),
+                str(sum("PR on-change" in gates for gates in combinations)),
+                str(nightly_golden),
+                str(
+                    sum(
+                        "model_sanity" in gates and "nightly_golden" not in gates
+                        for gates in combinations
+                    )
+                ),
+                f"{hard_gated} ({hard_gate_rate:.1%})",
+                str(sum(not gates for gates in combinations)),
+            ]
+        )
+        if hardware == "zhenwu_m890":
+            overlap = pr_core + nightly_golden - hard_gated
+            example = [
+                "",
+                f"For Zhenwu M890, **{pr_core} PR core + {nightly_golden} Nightly with golden"
+                f" − {overlap} in both = {hard_gated} hard-gated** out of {total} ({hard_gate_rate:.1%}).",
+            ]
+    return (
+        _render_md_table(
+            [
+                "Hardware",
+                "Defined",
+                "PR core",
+                "PR on-change",
+                "Nightly with golden",
+                "Nightly without golden",
+                "Hard-gated",
+                "Static only",
+            ],
+            rows,
+        )
+        + example
+    )
+
+
 def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
@@ -4782,6 +4845,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
 
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
 
+    default_fast_keys = {
+        entry["model"] for entry in selector.select("fast_sanity", "")["include"]
+    }
     fast_keys: list[str] = []
     fast_rows: list[list[str]] = []
     for entry in selector.select("fast_sanity", "", include_all_810e=True)["include"]:
@@ -4800,14 +4866,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
+        pr_mode = "PR core" if model_key in default_fast_keys else "PR on-change"
+        gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
         hw_cards = f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}"
         if resolved["hardware"] == "zhenwu_810e":
-            pr_mode = (
-                "PR core"
-                if pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
-                else "PR on-change"
-            )
             hw_cards = f"{hw_cards} ({pr_mode})"
         fast_rows.append(
             [
@@ -4839,7 +4901,11 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("model_sanity")
+        golden, has_golden = _format_golden(resolved, base_dir=doc_dir)
+        gates = gate_tiers_by_key.setdefault(gate_key, set())
+        gates.add("model_sanity")
+        if has_golden:
+            gates.add("nightly_golden")
         nightly_rows.append(
             [
                 _md_link(model_key, policy_rel, base_dir=doc_dir),
@@ -4848,12 +4914,13 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_model_sanity_stages(pol_doc),
-                _format_golden(resolved, base_dir=doc_dir),
+                golden,
                 _format_flags_and_env(resolved["flags"], resolved["server_env"]),
             ]
         )
 
     catalog_rows: list[list[str]] = []
+    catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}
     recipes_root = REPO_ROOT / "test" / "ppu" / "recipes"
     if recipes_root.is_dir():
         recipe_files = sorted(
@@ -4876,7 +4943,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     item["hardware"],
                     preset_name,
                 )
-                tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
+                gates = gate_tiers_by_key.get(gate_key, set())
+                catalog_gates[gate_key] = gates
                 preset_cell = (
                     _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
@@ -4886,7 +4954,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
-                        _format_catalog_gate_tiers(tiers),
+                        _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
                             resolved["flags"], resolved["server_env"]
                         ),
@@ -4905,6 +4973,18 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         f"({_md_link('.github/workflows/pr-test-ppu.yml', '.github/workflows/pr-test-ppu.yml', base_dir=doc_dir)}).",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
         f"For runner orchestration, cluster provisioning, and CI labels, see {_md_link('scripts/ci/ppu/README.md', 'scripts/ci/ppu/README.md', base_dir=doc_dir)}.",
+        "",
+        "## CI Coverage Summary",
+        "",
+        "Each combination is a recipe, hardware, variant, and preset.",
+        "",
+        "- **PR core** is the default `fast_sanity` selection for a general code PR.",
+        "- **PR on-change** adds 810E `fast_sanity` combinations when their Recipe, policy, or golden changes.",
+        "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. Conditional PR and baseline-only Nightly combinations qualify when they also have one of those gates.",
+        "- **Nightly without golden** counts Nightly combinations with a pending accuracy baseline.",
+        "- **Static only** counts catalog combinations outside the displayed PR and Nightly lanes.",
+        "",
+        *_render_ci_coverage_summary(catalog_gates),
         "",
         "## Directory Layout",
         "",
