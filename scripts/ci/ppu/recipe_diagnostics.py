@@ -14,6 +14,7 @@ PHASES = {
     "eval_environment",
     "platform_check",
     "recipe_validation",
+    "masked_mxfp4_oai_regressions",
     "model_cache_check",
     "page_cache_warm",
     "server_startup",

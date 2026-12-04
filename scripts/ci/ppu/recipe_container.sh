@@ -120,6 +120,28 @@ if torch_ver:
     versions["torch"] = torch_ver
 Path(sys.argv[1]).write_text(json.dumps(versions, sort_keys=True) + "\n", encoding="utf-8")
 PY
+# Masked MXFP4 OAI regressions run once in the MiniMax-M3 wheel-overlay lane.
+# Keep prebuilt-image validation and multi-node workers on their existing contract.
+if [[ "${2:-}" == fast_sanity && "${MODEL_KEY:-}" == minimax-m3 &&
+    "${RECIPE_NNODES:-1}" == 1 && "$skip_wheel_install" == false ]]; then
+    phase masked_mxfp4_oai_regressions
+    for regression in \
+        test/registered/unit/layers/moe/test_masked_mxfp4_oai.py \
+        test/registered/kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py; do
+        SGLANG_IS_IN_CI=0 SGLANG_TEST_MAX_RETRY=0 python3 -I -B - "$regression" <<'PY'
+import runpy
+import sys
+import unittest
+from types import SimpleNamespace
+
+path = sys.argv[1]
+module = SimpleNamespace(**runpy.run_path(path))
+result = unittest.main(module=module, argv=[path, "-f"], exit=False, verbosity=2).result
+if not result.wasSuccessful() or result.testsRun == 0 or result.skipped:
+    raise SystemExit(1)
+PY
+    done
+fi
 # The wrapper adds only the checked-in executor directory to the isolated path.
 python3 -I -B - "$@" <<'PY'
 import runpy

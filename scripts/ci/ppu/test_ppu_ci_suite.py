@@ -219,6 +219,23 @@ class TestPPUCISuite(unittest.TestCase):
                         {test.filename for test in execute.call_args.args[0]}, expected
                     )
 
+    def test_masked_oai_regressions_remain_enabled_in_their_suites(self):
+        registered = RUNNER.parent / "registered"
+        kernel = (
+            registered
+            / "kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py"
+        )
+        routing = registered / "unit/layers/moe/test_masked_mxfp4_oai.py"
+        tests = registry.collect_tests([str(kernel), str(routing)])
+        runner = load_runner()
+        for backend, suite, path in (
+            (registry.HWBackend.PPU, "extra-test-1-gpu-ppu", kernel),
+            (registry.HWBackend.CPU, "base-a-test-cpu", routing),
+        ):
+            with self.subTest(path=path):
+                enabled, _ = runner.filter_tests(tests, backend, [suite])
+                self.assertEqual([test.filename for test in enabled], [str(path)])
+
     def test_ppu_suite_contains_both_speculative_sanity_files(self):
         registered = RUNNER.parent / "registered"
         ppu_tests = select_tests(RUNNER.parent.parent)
@@ -255,6 +272,13 @@ class TestPPUCISuite(unittest.TestCase):
             )
             (root / "scripts/ci/ppu/run_speculative_sanity.py").write_text(fixture)
             (root / "test/run_suite.py").write_text(fixture)
+            routing = root / "test/registered/unit/layers/moe/test_masked_mxfp4_oai.py"
+            routing.parent.mkdir(parents=True)
+            routing.write_text(
+                "import os, sys\n"
+                "print('routing fixture', file=sys.stderr)\n"
+                "sys.exit(int(os.environ.get('FIXTURE_ROUTING_EXIT', '0')))\n"
+            )
             cases = (
                 ("Test Summary: 1/1 passed", 0, 0),
                 ("Test Summary: 19/19 passed", 0, 0),
@@ -301,6 +325,134 @@ class TestPPUCISuite(unittest.TestCase):
                                 bytes.fromhex(raw),
                                 (artifacts / "sanity.log").read_bytes(),
                             )
+                        self.assertEqual(
+                            b"routing fixture" in result.stdout + result.stderr,
+                            phase == "test",
+                        )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env=dict(
+                    os.environ,
+                    phase="test",
+                    repo=str(root),
+                    artifacts=str(artifacts),
+                    FIXTURE_SUMMARY="Test Summary: 20/20 passed",
+                    FIXTURE_EXIT="0",
+                    FIXTURE_RAW="",
+                    FIXTURE_ROUTING_EXIT="7",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertNotIn("Test Summary:", result.stdout + result.stderr)
+
+    def test_recipe_oai_regressions_fail_closed_before_model_launch(self):
+        """A missing, skipped or failing regression must not launch the model."""
+        from recipe_diagnostics import failure_reason
+
+        source = Path(__file__).with_name("recipe_container.sh").read_text()
+        start = "# Masked MXFP4 OAI regressions run once"
+        end = "# The wrapper adds only the checked-in executor directory"
+        block = source[source.index(start) : source.index(end)]
+        script = (
+            "set -euo pipefail\n"
+            "phase() { printf '%s\\n' \"$1\" > worker-phase.txt; }\n"
+            + block
+            + "printf '%s\\n' model-launch\n"
+        )
+        paths = (
+            "test/registered/unit/layers/moe/test_masked_mxfp4_oai.py",
+            "test/registered/kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = root / "executed.jsonl"
+            for failure in (None, "routing", "kernel", "skip", "empty", "missing"):
+                with self.subTest(failure=failure):
+                    record.write_text("")
+                    for index, name in enumerate(paths):
+                        path = root / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        fixture = (
+                            "import json, os, sys, unittest\n"
+                            "with open(os.environ['FIXTURE_RECORD'], 'a') as output:\n"
+                            f"    output.write(json.dumps({name!r}) + '\\n')\n"
+                        )
+                        if not (failure == "empty" and index == 1):
+                            if failure == "skip" and index == 1:
+                                fixture += "@unittest.skip('fixture')\n"
+                            fixture += (
+                                "class Check(unittest.TestCase):\n"
+                                "    def test_result(self):\n"
+                                "        self.assertEqual(os.environ['SGLANG_IS_IN_CI'], '0')\n"
+                                "        self.assertEqual(os.environ['SGLANG_TEST_MAX_RETRY'], '0')\n"
+                                "        self.assertTrue(sys.flags.isolated)\n"
+                                f"        self.assertNotEqual(os.environ.get('FIXTURE_FAILURE'), {name!r})\n"
+                            )
+                        path.write_text(fixture)
+                    if failure == "missing":
+                        (root / paths[1]).unlink()
+                    result = subprocess.run(
+                        ["bash", "-c", script, "fixture", "policy.yaml", "fast_sanity"],
+                        cwd=root,
+                        env=dict(
+                            os.environ,
+                            MODEL_KEY="minimax-m3",
+                            RECIPE_NNODES="1",
+                            skip_wheel_install="false",
+                            FIXTURE_RECORD=str(record),
+                            FIXTURE_FAILURE=(
+                                paths[0]
+                                if failure == "routing"
+                                else paths[1] if failure == "kernel" else ""
+                            ),
+                        ),
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(
+                        result.returncode == 0,
+                        failure is None,
+                        result.stdout + result.stderr,
+                    )
+                    self.assertEqual("model-launch" in result.stdout, failure is None)
+                    executed = [
+                        json.loads(line) for line in record.read_text().splitlines()
+                    ]
+                    expected = paths[:1] if failure in ("routing", "missing") else paths
+                    self.assertEqual(executed, list(expected))
+                    if failure is not None:
+                        self.assertEqual(
+                            failure_reason(root), "masked_mxfp4_oai_regressions"
+                        )
+            for overrides in (
+                {"MODEL_KEY": "minimax-m3-fp8"},
+                {"RECIPE_NNODES": "2"},
+                {"skip_wheel_install": "true"},
+            ):
+                with self.subTest(overrides=overrides):
+                    record.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-c", script, "fixture", "policy.yaml", "fast_sanity"],
+                        cwd=root,
+                        env=dict(
+                            os.environ,
+                            MODEL_KEY="minimax-m3",
+                            RECIPE_NNODES="1",
+                            skip_wheel_install="false",
+                            FIXTURE_RECORD=str(record),
+                        )
+                        | overrides,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(record.read_text(), "")
+                    self.assertIn("model-launch", result.stdout)
 
 
 class TestPPUCIWorkflow(unittest.TestCase):

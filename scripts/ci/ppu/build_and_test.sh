@@ -168,6 +168,9 @@ if [[ "$phase" == legacy ]]; then
     python3 "$repo/scripts/ci/ppu/run_speculative_sanity.py" \
         2>&1 | tee "$artifacts/sanity.log" || suite_exit=$?
 else
+    # CPU registration does not include routing regressions in the PPU suite.
+    python3 "$repo/test/registered/unit/layers/moe/test_masked_mxfp4_oai.py" -f \
+        2>&1 | tee "$artifacts/masked-mxfp4-oai-routing.log"
     python3 "$repo/test/run_suite.py" --hw ppu --suite extra-test-1-gpu-ppu --timeout-per-file 1200 \
         2>&1 | tee "$artifacts/sanity.log" || suite_exit=$?
 fi
