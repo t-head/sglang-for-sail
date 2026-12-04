@@ -31,6 +31,7 @@ function fixture(label = "run-ci-ppu") {
     event: "labeled", label: {name: label}, actor: {login: "maintainer"},
     created_at: "2026-11-20T10:01:00Z",
   }];
+  const comments = [];
   const change = {after: head, ref: "refs/heads/feature/topic", timestamp: "2026-11-20T10:00:00Z"};
   const branchActivity = {
     "refs/heads/sail_ci_cd": {after: other, ref: "refs/heads/sail_ci_cd", actor: {login: "maintainer"}},
@@ -39,7 +40,7 @@ function fixture(label = "run-ci-ppu") {
   const github = {
     rest: {
       pulls: {get: async () => ({data: pr})},
-      issues: {listEventsForTimeline: Symbol("timeline")},
+      issues: {listEventsForTimeline: Symbol("timeline"), listComments: Symbol("comments")},
       repos: {
         get: async () => ({data: {default_branch: repo.defaultBranch}}),
         getCollaboratorPermissionLevel: async ({username}) => ({
@@ -56,6 +57,7 @@ function fixture(label = "run-ci-ppu") {
       },
     },
     paginate: async (route, args) => {
+      if (route === github.rest.issues.listComments) return [...comments];
       if (route === github.rest.repos.listBranches) {
         assert.deepEqual(args, {owner: repo.owner, repo: repo.repo, protected: true, per_page: 100});
         return [
@@ -80,8 +82,23 @@ function fixture(label = "run-ci-ppu") {
       return {data: [change]};
     },
   };
-  return {github, context, label, pr, timeline, change, repo, branchActivity};
+  return {github, context, label, pr, timeline, change, repo, branchActivity, comments};
 }
+
+test("the default dispatcher accepts a fresh maintainer approval on the v1 release", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  f.timeline[0].created_at = "2026-11-20T09:55:00Z";
+  f.comments.push({
+    body: "/approve-ci",
+    created_at: "2026-11-20T10:01:00Z",
+    updated_at: "2026-11-20T10:01:00Z",
+    user: {login: "maintainer"},
+  });
+  assert.equal(await approved(f), true);
+  f.change.timestamp = "2026-11-20T10:02:00Z";
+  assert.equal(await approved(f), false);
+});
 
 test("the same approved SHA works for either label notification and bot reruns", async () => {
   for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
