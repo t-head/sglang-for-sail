@@ -2687,6 +2687,10 @@ class ClusterTransportTest(unittest.TestCase):
                     self.assertEqual(outputs["nproc_per_node"], str(width))
                     self.assertEqual(outputs["node_selector"], f"board-type={board}")
                     self.assertEqual(
+                        "PPU_CI_TARGET_MODEL_PATH" in worker_env, tier == "unit_test"
+                    )
+                    self.assertNotIn("PPU_CI_MLA_MODEL_PATH", worker_env)
+                    self.assertEqual(
                         worker_env["PPU_CI_HF_CACHE_ROOT"], str(root / "cache")
                     )
                     self.assertEqual(worker_env["MODEL_KEY"], model)
@@ -11435,9 +11439,7 @@ const policy = req('./ppu_approval.cjs');
                 self.assertEqual(output["skip_wheel_install"], "false")
                 self.assertEqual(output["has_single_node"], "true")
                 self.assertEqual(output["has_810e"], "true")
-                self.assertEqual(
-                    json.loads(output["all_models"]), select("light_perf")
-                )
+                self.assertEqual(json.loads(output["all_models"]), select("light_perf"))
         m890_models = {
             m["model"] for m in json.loads(m890_out["all_models"])["include"]
         }

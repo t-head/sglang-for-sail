@@ -170,7 +170,9 @@ def _worker(rows, keys, dim, output_dir):
         actual = actual.cpu().double()
         # Output column zero represents the row's start. Padding is unspecified.
         columns = torch.arange(keys)[None, :]
-        valid_rows, offsets = (columns < (ends - starts)[:, None]).nonzero(as_tuple=True)
+        valid_rows, offsets = (columns < (ends - starts)[:, None]).nonzero(
+            as_tuple=True
+        )
         a = actual[valid_rows, offsets]
         b = expected[valid_rows, starts[valid_rows] + offsets]
         assert bool(torch.isfinite(a).all()), "nonfinite valid logits"
