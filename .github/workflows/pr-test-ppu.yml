@@ -17,6 +17,18 @@ on:
         description: "Comma-separated Fast Sanity policy keys. Empty runs all models."
         type: string
         default: ''
+      deepgemm_cache_ab:
+        description: "Run cold and warm DeepGEMM cache legs for the selected Fast Sanity matrix"
+        type: boolean
+        default: false
+      deepgemm_seed_run:
+        description: "Independent Fast Sanity experiment: record a private seed or provide its run-id-attempt"
+        type: string
+        default: ''
+      deepgemm_seed_source_sha:
+        description: "Optional full SHA of a compatible seed producer for the cross-PR experiment"
+        type: string
+        default: ''
       run_model_sanity:
         description: "Run Nightly Model Sanity instead of Fast Sanity for selected models"
         type: boolean
@@ -409,6 +421,10 @@ jobs:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: ${{ inputs.preflight_only && 'cluster_preflight' || (github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'model_sanity' || 'fast_sanity') }}
       model_filter: ${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}
+      deepgemm_cache_ab: ${{ github.event_name == 'workflow_dispatch' && inputs.deepgemm_cache_ab && !inputs.preflight_only && !inputs.run_model_sanity }}
+      deepgemm_seed_run: ${{ github.event_name == 'workflow_dispatch' && inputs.deepgemm_seed_run || '' }}
+      deepgemm_seed_source_sha: ${{ github.event_name == 'workflow_dispatch' && inputs.deepgemm_seed_source_sha || '' }}
+      image_digest: ${{ github.event_name == 'workflow_dispatch' && inputs.deepgemm_seed_run != '' && 'sha256:bcc10dbf0587c7dfc601d729008620cf923c926463eeac5d99c062d7517b24a5' || '' }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:

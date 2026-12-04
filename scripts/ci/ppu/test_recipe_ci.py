@@ -2860,13 +2860,17 @@ exit 1
             Loader=yaml.BaseLoader,
         )
         strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
+        single_node_timeout = (
+            "${{ inputs.deepgemm_cache_ab && 165 || "
+            "(inputs.tier == 'fast_sanity' && 135 || 360) }}"
+        )
         self.assertEqual(
             strategy["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
+            single_node_timeout,
         )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
@@ -2875,7 +2879,7 @@ exit 1
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
+            single_node_timeout,
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],

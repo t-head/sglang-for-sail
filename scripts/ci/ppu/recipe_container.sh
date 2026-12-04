@@ -24,9 +24,8 @@ if [[ -n "${PPU_CI_HF_CACHE_ROOT:-}" ]]; then
     export HUGGINGFACE_HUB_CACHE="$HF_HUB_CACHE"
 fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
-export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
-export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
-mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
+export TRITON_CACHE_DIR="$jit_dir/triton"
+mkdir -p "$TRITON_CACHE_DIR"
 cd "$source_dir"
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
 [[ "$skip_wheel_install" == true || "$skip_wheel_install" == false ]] || exit 2
@@ -120,8 +119,16 @@ if torch_ver:
     versions["torch"] = torch_ver
 Path(sys.argv[1]).write_text(json.dumps(versions, sort_keys=True) + "\n", encoding="utf-8")
 PY
-# The wrapper adds only the checked-in executor directory to the isolated path.
-python3 -I -B - "$@" <<'PY'
+set_deepgemm_cache() {
+    export DG_CACHE_DIR="$1/deepgemm"
+    export DG_JIT_CACHE_DIR="$DG_CACHE_DIR"
+    export SGLANG_DG_CACHE_DIR="$DG_CACHE_DIR"
+    mkdir -p "$DG_CACHE_DIR"
+}
+
+run_recipe() {
+    # The wrapper adds only the checked-in executor directory to the isolated path.
+    python3 -I -B - "$@" <<'PY'
 import runpy
 import sys
 from pathlib import Path
@@ -129,3 +136,56 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+}
+
+if [[ "$2" != fast_sanity ]]; then
+    export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
+    export DG_CACHE_DIR="$jit_dir/deepgemm"
+    mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR"
+    run_recipe "$@"
+    exit
+fi
+
+cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
+cleanup_dirs+=("$cache_work")
+set_deepgemm_cache "$cache_work/run"
+ab="${PPU_CI_DEEPGEMM_CACHE_AB:-false}"
+if [[ "$ab" == true ]]; then
+    [[ "${RECIPE_NNODES:-1}" == 1 ]]
+    export TRITON_CACHE_DIR="$cache_work/triton-cold"
+    mkdir -- "$TRITON_CACHE_DIR"
+    run_recipe "$@"
+    results="$artifact_dir/results"
+    mv -- "$results/summary.json" "$results/deepgemm-cold-summary.json"
+    for label in fast_2l fast_full; do
+        if [[ -f "$results/sglang_serve_$label.log" ]]; then
+            mv -- "$results/sglang_serve_$label.log" "$results/deepgemm-cold-$label.log"
+        fi
+    done
+    cold_cache="$DG_JIT_CACHE_DIR"
+    set_deepgemm_cache "$cache_work/warm"
+    export TRITON_CACHE_DIR="$cache_work/triton-warm"
+    mkdir -- "$TRITON_CACHE_DIR"
+    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$cold_cache" "$DG_JIT_CACHE_DIR" \
+        --metrics "$results/deepgemm-seed.json"
+    run_recipe "$@"
+    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py compare "$results"
+else
+    seed_run="${PPU_CI_DEEPGEMM_SEED_RUN:-}"
+    if [[ "$seed_run" == record ]]; then
+        run_recipe "$@"
+        mkdir -m 0700 -- "$artifact_dir/deepgemm-cache-export"
+        python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed \
+            "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export"
+        exit
+    elif [[ -n "$seed_run" ]]; then
+        seed="$source_dir/.ppu-deepgemm-seed"
+        [[ -d "$seed" && ! -L "$seed" ]]
+        python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$seed" "$DG_JIT_CACHE_DIR"
+    elif [[ -n "${MODEL_KEY:-}" ]]; then
+        # The immutable runtime image provides seeds across PRs and nodes.
+        seed="/opt/sglang/deepgemm-seeds/${PPU_CI_BOARD:?}/${RECIPE_PPU_COUNT:?}/$MODEL_KEY"
+        python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py seed "$seed" "$DG_JIT_CACHE_DIR"
+    fi
+    run_recipe "$@"
+fi
