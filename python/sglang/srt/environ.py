@@ -1828,6 +1828,9 @@ class Envs:
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
+    # Lock-free symmetric IPC AllReduce / AllGather / ReduceScatter fast path
+    # for small/medium intra-node decode collectives (world_size 2..16) on Sail/PPU.
+    SGLANG_OPT_SAIL_IPC_COLLECTIVES = EnvBool(True)
 
     # ===================================================================
     # RoPE cache
