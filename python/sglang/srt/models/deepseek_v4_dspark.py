@@ -605,9 +605,11 @@ class DSparkV4StageMixin:
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
             # The draft stages carry the target's shifted mHC seam, so on SAIL
             # their internal boundaries may fuse exactly like the main layers.
-            # Off SAIL this fused seam is unvalidated, so keep it disabled and
-            # preserve the original no-fusion behavior.
-            boundary_mhc_fusions=get_platform().is_sail,
+            # Off SAIL, or for non-shifted V4 drafts, this fused seam is
+            # unvalidated, so keep it disabled and preserve the original
+            # no-fusion behavior.
+            boundary_mhc_fusions=get_platform().is_sail
+            and config.hc_pre_from_prev_sublayer,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
@@ -677,7 +679,8 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=get_platform().is_sail,
+            allow_cross_layer_fusion=get_platform().is_sail
+            and self.hc_pre_from_prev_sublayer,
         )
 
 

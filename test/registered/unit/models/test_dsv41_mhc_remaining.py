@@ -3,14 +3,15 @@
 Two things are checked without an accelerator or a serving stack:
 
 1. ``_mix_stats_impl`` picks the fused split-K/Sinkhorn kernel on SAIL SM89 for
-   every row count, and keeps the explicit ``hc_mix_stats`` + ``hc_split_sinkhorn``
-   split path everywhere else (other devices, SM80, and batch-invariant mode).
+   every row count when ``hc_mult == 4``, and keeps the explicit
+   ``hc_mix_stats`` + ``hc_split_sinkhorn`` split path everywhere else (other
+   devices, SM80, non-power-of-two ``hc_mult``, and batch-invariant mode).
 2. The DSpark draft stages opt into the same boundary fusion as the main layers
-   only on SAIL: ``DSparkAttention`` advertises
-   ``accepts_deepgemm_mxfp8_input() -> False``, and both fusion flags
-   (``boundary_mhc_fusions`` / ``allow_cross_layer_fusion``) read
-   ``get_platform().is_sail`` so non-SAIL platforms keep the original disabled
-   behavior.
+   only on SAIL and only for the shifted ``hc_pre_from_prev_sublayer`` drafts:
+   ``DSparkAttention`` advertises ``accepts_deepgemm_mxfp8_input() -> False``,
+   and both fusion flags (``boundary_mhc_fusions`` / ``allow_cross_layer_fusion``)
+   read ``get_platform().is_sail`` and ``hc_pre_from_prev_sublayer`` so non-SAIL
+   platforms and non-shifted V4 drafts keep the original disabled behavior.
 
 This mirrors the AST-isolated style of ``test_dsv41_mega_mhc.py``; hardware
 numerics and CUDA Graph replay live in ``test_dsv41_mhc_remaining_ppu.py``.
@@ -22,7 +23,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-SRC = Path(__file__).resolve().parents[3] / "python/sglang"
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+SRC = Path(__file__).resolve().parents[4] / "python/sglang"
 MHC = SRC / "srt/models/deepseek_v4_mhc.py"
 DSPARK = SRC / "srt/models/deepseek_v4_dspark.py"
 
@@ -109,7 +114,7 @@ def platform(is_sail=False, device_sm=89):
 class MixStatsFixture:
     """Loads ``_mix_stats_impl`` with recording kernel stubs."""
 
-    def build(self, *, sail, sm, batch_invariant, rows=192):
+    def build(self, *, sail, sm, batch_invariant, rows=192, mult=4):
         calls = []
 
         def record(name):
@@ -142,6 +147,9 @@ class MixStatsFixture:
                 version=SimpleNamespace(cuda="12.0"),
             ),
             "get_platform": lambda: platform(is_sail=sail, device_sm=sm),
+            # The definition is executed standalone, so every module-level name
+            # the body touches has to be present here as well.
+            "is_batch_invariant_mode_enabled": lambda: batch_invariant,
             "envs": SimpleNamespace(
                 SGLANG_OPT_DEEPGEMM_HC_PRENORM=SimpleNamespace(get=lambda: False)
             ),
@@ -160,14 +168,16 @@ class MixStatsFixture:
         try:
             impl = load_definition(MHC, "_mix_stats_impl", namespace)
             hc = SimpleNamespace(
-                cfg=SimpleNamespace(mult=4, sinkhorn_iters=10, rms_eps=1e-6, eps=1e-6),
-                fn=Tensor((24, 4 * 8)),
+                cfg=SimpleNamespace(
+                    mult=mult, sinkhorn_iters=10, rms_eps=1e-6, eps=1e-6
+                ),
+                fn=Tensor((24, mult * 8)),
                 scale=Tensor((3,)),
                 base=Tensor((24,)),
                 tf32_parts=None,
                 bf16_parts=None,
             )
-            x = Tensor((rows, 4, 8))
+            x = Tensor((rows, mult, 8))
             impl(hc, x)
         finally:
             for name, previous in saved.items():
@@ -191,6 +201,11 @@ class TestSailFusedStatsDispatch(MixStatsFixture, unittest.TestCase):
                 self.assert_fused(
                     self.build(sail=True, sm=89, batch_invariant=False, rows=rows)
                 )
+
+    def test_non_power_of_two_mult_keeps_split_path(self):
+        # The fused reduction tiles with tl.arange(0, HC), so hc_mult=3 must not
+        # reach it; only the validated hc_mult=4 contract fuses.
+        self.assert_split(self.build(sail=True, sm=89, batch_invariant=False, mult=3))
 
     def test_batch_invariant_keeps_split_path(self):
         self.assert_split(self.build(sail=True, sm=89, batch_invariant=True))
@@ -245,14 +260,25 @@ class TestDSparkStageWiring(unittest.TestCase):
                 return {kw.arg: kw.value for kw in node.keywords}
         self.fail(f"{class_name}.{method_name} has no super call")
 
-    def _eval_flag(self, value, *, is_sail):
+    def _eval_flag(self, value, *, is_sail, shifted):
         # Minimal allowlisted interpreter for the flag expression (Name, Call,
-        # Attribute); avoids eval of source while still exercising the value.
-        names = {"get_platform": lambda: Platform(is_sail=is_sail)}
+        # Attribute, BoolOp); avoids eval of source while still exercising it.
+        names = {
+            "get_platform": lambda: Platform(is_sail=is_sail),
+            "self": SimpleNamespace(hc_pre_from_prev_sublayer=shifted),
+            "config": SimpleNamespace(hc_pre_from_prev_sublayer=shifted),
+        }
 
         def interpret(node):
             if isinstance(node, ast.Name):
                 return names[node.id]
+            if isinstance(node, ast.BoolOp):
+                operands = [interpret(v) for v in node.values]
+                if isinstance(node.op, ast.And):
+                    return all(operands)
+                if isinstance(node.op, ast.Or):
+                    return any(operands)
+                raise AssertionError(f"unexpected boolean op: {ast.dump(node.op)}")
             if isinstance(node, ast.Call):
                 self.assertEqual(node.args, [], "flag call takes no args")
                 self.assertEqual(node.keywords, [], "flag call takes no kwargs")
@@ -263,27 +289,47 @@ class TestDSparkStageWiring(unittest.TestCase):
 
         return interpret(value)
 
-    def _assert_sail_gated(self, class_name, method_name, kwarg):
+    def _assert_sail_gated(self, class_name, method_name, kwarg, owner):
         value = self._super_kwargs(class_name, method_name)[kwarg]
-        # The flag must read `get_platform().is_sail`, not a bare constant.
-        self.assertIsInstance(value, ast.Attribute)
-        self.assertEqual(value.attr, "is_sail")
-        self.assertIsInstance(value.value, ast.Call)
-        self.assertIsInstance(value.value.func, ast.Name)
-        self.assertEqual(value.value.func.id, "get_platform")
-        # Off SAIL the flag stays disabled, matching the pre-fusion default.
-        self.assertIs(self._eval_flag(value, is_sail=False), False)
-        # On SAIL the flag enables the fused boundary path.
-        self.assertIs(self._eval_flag(value, is_sail=True), True)
+        self.assertIsInstance(value, ast.BoolOp, ast.dump(value))
+        self.assertIsInstance(value.op, ast.And)
+        self.assertEqual(len(value.values), 2, ast.dump(value))
+        platform_gate = [
+            operand
+            for operand in value.values
+            if isinstance(operand, ast.Attribute)
+            and operand.attr == "is_sail"
+            and isinstance(operand.value, ast.Call)
+            and isinstance(operand.value.func, ast.Name)
+            and operand.value.func.id == "get_platform"
+        ]
+        shift_gate = [
+            operand
+            for operand in value.values
+            if isinstance(operand, ast.Attribute)
+            and operand.attr == "hc_pre_from_prev_sublayer"
+            and isinstance(operand.value, ast.Name)
+            and operand.value.id == owner
+        ]
+        self.assertEqual(len(platform_gate), 1, ast.dump(value))
+        self.assertEqual(len(shift_gate), 1, ast.dump(value))
+        # Truth table: the fused boundary is reserved for SAIL shifted drafts.
+        for is_sail in (False, True):
+            for shifted in (False, True):
+                with self.subTest(is_sail=is_sail, shifted=shifted):
+                    self.assertIs(
+                        self._eval_flag(value, is_sail=is_sail, shifted=shifted),
+                        is_sail and shifted,
+                    )
 
-    def test_stage_mixin_gates_boundary_fusion_on_sail(self):
+    def test_stage_mixin_gates_boundary_fusion_on_sail_and_shift(self):
         self._assert_sail_gated(
-            "DSparkV4StageMixin", "__init__", "boundary_mhc_fusions"
+            "DSparkV4StageMixin", "__init__", "boundary_mhc_fusions", "config"
         )
 
-    def test_cuda_stage_gates_cross_layer_fusion_on_sail(self):
+    def test_cuda_stage_gates_cross_layer_fusion_on_sail_and_shift(self):
         self._assert_sail_gated(
-            "DSparkV4CudaStage", "forward", "allow_cross_layer_fusion"
+            "DSparkV4CudaStage", "forward", "allow_cross_layer_fusion", "self"
         )
 
 

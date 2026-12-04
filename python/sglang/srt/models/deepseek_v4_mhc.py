@@ -422,9 +422,13 @@ def _mix_stats_impl(
     # SAIL SM89 runs the fused split-K/Sinkhorn reduction at every row count; the
     # separate reduce kernel leaves only 16 CTAs busy (CU under 2%). Batch-invariant
     # mode keeps the explicit split path so the rounding order is unchanged.
+    # The fused reduction tiles with ``tl.arange(0, HC)``, which needs a
+    # power-of-two extent, so only the validated ``hc_mult == 4`` shapes take it;
+    # other multiples keep the split Sinkhorn path.
     sail_fused_stats = (
         get_platform().is_sail
         and get_platform().device_sm >= 89
+        and cfg.mult == 4
         and not is_batch_invariant_mode_enabled()
     )
     # gfx950 uses the fused Triton port at every row count (MI350X).

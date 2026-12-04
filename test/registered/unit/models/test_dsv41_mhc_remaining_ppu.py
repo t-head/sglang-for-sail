@@ -17,10 +17,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
+register_ppu_ci(est_time=300, suite="extra-test-1-gpu-ppu")
+
 MHC = (
-    Path(__file__).resolve().parents[3] / "python/sglang/srt/models/deepseek_v4_mhc.py"
+    Path(__file__).resolve().parents[4] / "python/sglang/srt/models/deepseek_v4_mhc.py"
 )
 
 
@@ -233,9 +236,12 @@ class TestDraftBoundarySeam(_PPUSailBase):
         hc = mhc.HcSubLayer(cfg, fn, scale, base, norm)
         # extend=False models the draft seam seen in TARGET_VERIFY/DECODE.
         boundary = mhc.make_boundary(norm, accepts_mxfp8=False, hc=hc, extend=False)
+        # A real TARGET_VERIFY batch is not a decode batch; setting is_decode to
+        # False makes the test take the verify branch of the seam gate instead of
+        # being short-circuited by can_use_mega_mhc_decode()'s decode predicate.
         batch = SimpleNamespace(
             forward_mode=SimpleNamespace(
-                is_decode=lambda: True,
+                is_decode=lambda: False,
                 is_target_verify=lambda: True,
                 is_extend_without_speculative=lambda: False,
             )
@@ -260,7 +266,25 @@ class TestDraftBoundarySeam(_PPUSailBase):
                 x.mul_(factor)
                 graph.replay()
                 torch.cuda.synchronize()
-            self.assertIsInstance(result.input, mhc.HcNormed)
+                # The captured state must follow the new input, so compare every
+                # replayed tensor against a fresh eager run on the same input.
+                eager = mhc._post_fusion(
+                    hc, x, residual, (pre, post, comb), boundary, batch
+                )
+                self.assertIsInstance(eager.input, mhc.HcNormed)
+                self.assertIsNotNone(eager.stats)
+                torch.testing.assert_close(
+                    result.streams, eager.streams, rtol=0, atol=0, msg="residual"
+                )
+                torch.testing.assert_close(
+                    result.input.rows, eager.input.rows, rtol=0, atol=0, msg="normed"
+                )
+                for name, got, want in zip(
+                    ("pre", "post", "comb"), result.stats, eager.stats, strict=True
+                ):
+                    torch.testing.assert_close(
+                        got, want, rtol=0, atol=0, msg=f"stats.{name}"
+                    )
 
 
 if __name__ == "__main__":
