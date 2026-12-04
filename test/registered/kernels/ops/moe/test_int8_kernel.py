@@ -1,5 +1,6 @@
 import itertools
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -170,6 +171,190 @@ class TestW8A8Int8FusedMoE(CustomTestCase):
                 seed=params[7],
             ):
                 self._w8a8_int8_fused_moe(*params)
+
+
+class TestSm80Int8MegaMoeKernel(CustomTestCase):
+    """INT8 routed output and graph replay, including remote and empty EP ranks."""
+
+    @classmethod
+    def setUpClass(cls):
+        import os
+        import socket
+
+        import torch.distributed as dist
+
+        from sglang.srt.utils import is_sail
+
+        if not is_sail() or not torch.cuda.is_available():
+            raise unittest.SkipTest("requires PPU SM80 and INT8 DeepGEMM")
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        if torch.cuda.get_device_capability() != (8, 0):
+            raise unittest.SkipTest("requires PPU SM80")
+        cls.owns_group = not dist.is_initialized()
+        if cls.owns_group:
+            if "RANK" in os.environ:
+                dist.init_process_group("nccl")
+            else:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                dist.init_process_group(
+                    "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=0, world_size=1
+                )
+        cls.group = dist.group.WORLD
+
+    @classmethod
+    def tearDownClass(cls):
+        import torch.distributed as dist
+
+        from sglang.srt.layers.moe import mega_moe
+
+        if not hasattr(cls, "owns_group"):
+            # setUpClass did not complete; skip cleanup.
+            return
+        torch.cuda.synchronize()
+        for buf in mega_moe._MEGA_MOE_SYMM_BUFFER.values():
+            buf.destroy()
+        mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
+        if cls.owns_group:
+            dist.destroy_process_group()
+
+    @staticmethod
+    def _reference(x, w1, w2, s1, s2, ids, weights, limit):
+        device = x.device
+        x, w1, w2, s1, s2, ids, weights = (
+            tensor.cpu() for tensor in (x, w1, w2, s1, s2, ids, weights)
+        )
+
+        def quantize(rows, *, nearest_even=False):
+            rows = rows.float()
+            scales = rows.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 127
+            scaled = rows / scales
+            quantized = scaled.round() if nearest_even else scaled.trunc()
+            return quantized.clamp(-128, 127), scales
+
+        # Input conversion rounds to nearest-even; activated BF16 scratch truncates.
+        xq, xs = quantize(x, nearest_even=True)
+        output = torch.zeros_like(x, dtype=torch.float32)
+        for expert in range(w1.shape[0]):
+            token, slot = torch.where(ids == expert)
+            if token.numel() == 0:
+                continue
+            gate, up = (
+                (xq[token] @ w1[expert].float().T) * xs[token] * s1[expert]
+            ).chunk(2, -1)
+            if limit is not None:
+                gate = gate.clamp(max=limit)
+                up = up.clamp(-limit, limit)
+            act = (torch.nn.functional.silu(gate) * up).bfloat16()
+            aq, a_scale = quantize(act)
+            expert_output = (
+                (aq @ w2[expert].float().T) * a_scale * s2[expert]
+            ).bfloat16()
+            output.index_add_(
+                0, token, expert_output.float() * weights[token, slot, None]
+            )
+        return output.bfloat16().to(device)
+
+    def test_full_glm53_int8_geometry(self):
+        """Full GLM-5.3 checkpoint geometry: H6144/I2048/E256/topk8."""
+        self._exercise_geometry(256, 6144, 2048, 8)
+
+    def _exercise_geometry(
+        self, experts_count, hidden, intermediate, topk, *, limit=None
+    ):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe import mega_moe
+        from sglang.srt.layers.moe.mega_moe_sm80 import (
+            build_sm80_mega_moe_experts_weights,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        rank, world = self.group.rank(), self.group.size()
+        torch.manual_seed(42)
+        w1 = torch.randint(
+            -32,
+            32,
+            (experts_count, 2 * intermediate, hidden),
+            device="cuda",
+            dtype=torch.int8,
+        )
+        w2 = torch.randint(
+            -32,
+            32,
+            (experts_count, hidden, intermediate),
+            device="cuda",
+            dtype=torch.int8,
+        )
+        s1 = torch.full((experts_count, 2 * intermediate), 0.007, device="cuda")
+        s2 = torch.full((experts_count, hidden), 0.009, device="cuda")
+        local = slice(
+            rank * experts_count // world, (rank + 1) * experts_count // world
+        )
+        experts = torch.nn.Module()
+        experts.num_experts = experts_count
+        experts._mega_moe_weights_built = False
+        experts._mega_moe_nvfp4 = False
+        experts._mega_moe_w4a4 = False
+        for name, value in (
+            ("w13_weight", w1[local].clone()),
+            ("w2_weight", w2[local].clone()),
+            ("w13_weight_scale", s1[local, :, None].clone()),
+            ("w2_weight_scale", s2[local, :, None].clone()),
+        ):
+            experts.register_parameter(
+                name, torch.nn.Parameter(value, requires_grad=False)
+            )
+        build_sm80_mega_moe_experts_weights(experts)
+        with (
+            get_parallel().override(
+                moe_ep_group=SimpleNamespace(device_group=self.group)
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
+        ):
+            for rows in (1, 9, 0 if rank == 0 else 7):
+                with self.subTest(rows=rows, limit=limit):
+                    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+                    ids = (
+                        torch.arange(rows * topk, device="cuda").reshape(rows, topk)
+                        + (rank + 1) * experts_count // world
+                        - topk // 2
+                    ) % experts_count
+                    weights = torch.full((rows, topk), 1 / topk, device="cuda")
+                    reference = self._reference(
+                        x, w1, w2, s1, s2, ids, weights * 2.5, limit
+                    )
+
+                    def run():
+                        return mega_moe.run_mega_routed_experts(
+                            experts,
+                            x,
+                            ids,
+                            weights,
+                            hidden_size=hidden,
+                            intermediate_size=intermediate,
+                            top_k=topk,
+                            num_tokens=rows,
+                            routed_scaling_factor=2.5,
+                            activation_clamp=limit,
+                        )
+
+                    for _ in range(3):
+                        actual = run()
+                    torch.cuda.synchronize()
+                    if rows:
+                        relative_error = (
+                            actual.float() - reference.float()
+                        ).abs().mean() / reference.float().abs().mean()
+                        self.assertLess(relative_error.item(), 0.05)
+                    self.assertEqual(actual.shape, (rows, hidden))
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        replay_output = run()
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(replay_output, actual, rtol=0, atol=0)
+                    del graph
 
 
 if __name__ == "__main__":

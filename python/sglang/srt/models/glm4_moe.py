@@ -89,7 +89,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import WeightsMapper, apply_qk_norm
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform, get_stream
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -1286,6 +1286,21 @@ class Glm4MoeForCausalLM(nn.Module):
 
 
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
+    @classmethod
+    def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        platform = get_platform()
+        if (
+            platform.is_sail
+            and platform.device_sm == 80
+            and quant_config is not None
+            and quant_config.get_name() == "w8a8_int8"
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            return "PPU SM80 INT8 MegaMoE requires separate shared experts."
+        return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
+
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
     # Mapping from fused module names to their component weight names.
     # Required for quantization configs to correctly identify
@@ -1324,6 +1339,19 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
 
     @classmethod
+    def _get_int8_nextn_mapper(cls, config):
+        # Match the standalone/embedded layer index used by the weight loader.
+        nextn_layer_id = (
+            0 if config.num_hidden_layers == 1 else config.num_hidden_layers
+        )
+        prefix = f"model.layers.{nextn_layer_id}"
+        rules = {
+            f"{prefix}.{name}": f"model.{name}" for name in cls._NEXTN_SPEC_WEIGHT_NAMES
+        }
+        rules[prefix] = "model.decoder"
+        return WeightsMapper(orig_to_new_substr=rules)
+
+    @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
         # The Gluon draft kernel keeps the BF16 shared expert native. Pin the
         # model-level loader decision as well as the layer-level decision so
@@ -1334,6 +1362,17 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        platform = get_platform()
+        if (
+            platform.is_sail
+            and platform.device_sm == 80
+            and quant_config is not None
+            and quant_config.get_name() == "w8a8_int8"
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            return "PPU SM80 INT8 MegaMoE requires separate shared experts."
         # The PTPC cast only rewrites routed experts, so the shared expert never
         # matches the FP8 per-channel slot it would be fused into.
         if should_apply_glm_nextn_moe_ptpc(quant_config, hf_config.num_hidden_layers):
@@ -1396,6 +1435,12 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
             return None
 
         quant_method = quant_config.get_name()
+        if quant_method == "w8a8_int8":
+            draft_quant_config = copy.deepcopy(quant_config)
+            draft_quant_config.apply_weight_name_mapper(
+                self._get_int8_nextn_mapper(config)
+            )
+            return draft_quant_config
         if quant_method == "mxfp4":
             # Serialized MXFP4 checkpoints can keep dense layers in FP8 and
             # selected modules in BF16. Their lists use checkpoint names,

@@ -28,6 +28,7 @@ from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.mega_moe_sm80 import Sm80Int8ExpertCheckpointValidator
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
@@ -238,6 +239,7 @@ def _load_fused_expert_tensor(
     name: str,
     loaded_weight: torch.Tensor,
     params_dict: Dict[str, torch.Tensor],
+    int8_validator: Optional[Sm80Int8ExpertCheckpointValidator] = None,
 ) -> bool:
     mappings = (
         (".experts.gate_up_proj_scale", ".experts.w13_weight_scale_inv", "w13"),
@@ -256,11 +258,18 @@ def _load_fused_expert_tensor(
         for expert_id, expert_weight in enumerate(loaded_weight):
             if shard_id == "w13":
                 gate, up = expert_weight.chunk(2, dim=0)
+                if int8_validator is not None:
+                    gate = int8_validator.validate(param_name, gate, expert_id, "w1")
+                    up = int8_validator.validate(param_name, up, expert_id, "w3")
                 weight_loader(
                     param, gate, param_name, shard_id="w1", expert_id=expert_id
                 )
                 weight_loader(param, up, param_name, shard_id="w3", expert_id=expert_id)
             else:
+                if int8_validator is not None:
+                    expert_weight = int8_validator.validate(
+                        param_name, expert_weight, expert_id, "w2"
+                    )
                 weight_loader(
                     param,
                     expert_weight,
@@ -336,6 +345,12 @@ class DeepseekV2WeightLoaderMixin:
         cached_a_proj = {} if fuse_qkv_a_proj else None
 
         pending_indexer_wk: Dict[str, Dict[str, torch.Tensor]] = {}
+        int8_validator = Sm80Int8ExpertCheckpointValidator(
+            self.named_modules()
+            if self.quant_config is not None
+            and self.quant_config.get_name() == "w8a8_int8"
+            else ()
+        )
 
         if self.num_fused_shared_experts > 0:
             assert self.num_fused_shared_experts == 1
@@ -423,7 +438,9 @@ class DeepseekV2WeightLoaderMixin:
                     if name is None:
                         continue
 
-                if _load_fused_expert_tensor(name, loaded_weight, params_dict):
+                if _load_fused_expert_tensor(
+                    name, loaded_weight, params_dict, int8_validator
+                ):
                     continue
 
                 if "rotary_emb.inv_freq" in name:
@@ -487,6 +504,9 @@ class DeepseekV2WeightLoaderMixin:
                             continue
                         param = params_dict[name]
                         weight_loader = param.weight_loader
+                        loaded_weight = int8_validator.validate(
+                            name, loaded_weight, expert_id, shard_id
+                        )
                         maybe_executor_submit(
                             executor=executor,
                             futures=futures,
@@ -622,6 +642,7 @@ class DeepseekV2WeightLoaderMixin:
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        int8_validator.finish()
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
     def _initialize_nextn_conf(self, is_nextn: bool) -> NextNConfig:
