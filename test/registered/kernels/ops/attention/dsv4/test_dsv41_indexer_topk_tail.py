@@ -39,8 +39,13 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     _jit_topk_bf16_small_module,
     topk_transform_bf16_small,
 )
-from sglang.test.ci.ci_register import register_ppu_ci
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 
+# The isolation contract (non-SAIL dispatch assertions and the JIT comparisons)
+# must run on NVIDIA too, so register the H100 and B200 kernel-unit suites
+# alongside the PPU suite.
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
@@ -89,6 +94,47 @@ def _multiset_eq(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.numel() == b.numel() and (
         a.numel() == 0 or torch.allclose(a, b, equal_nan=True)
     )
+
+
+def _nonidentity_pages(rows: int, num_pages: int, page_size: int) -> torch.Tensor:
+    """Distinct physical pages per row, so a fused kernel that returns logical
+    positions instead of physical slots cannot pass the checks below."""
+    step = torch.arange(num_pages, dtype=torch.int32, device="cuda") * 3
+    offsets = (torch.arange(rows, dtype=torch.int32, device="cuda") * 2 + 1)[:, None]
+    return step[None, :] + offsets
+
+
+def _page_slots(page_row: torch.Tensor, page_size: int) -> torch.Tensor:
+    """``[width]`` physical slot of every logical position of one row."""
+    offsets = torch.arange(page_size, dtype=torch.int64, device=page_row.device)
+    return (page_row.to(torch.int64)[:, None] * page_size + offsets).reshape(-1)
+
+
+def _slots_to_positions(
+    slots: torch.Tensor, page_row: torch.Tensor, page_size: int
+) -> torch.Tensor:
+    """Invert the page mapping: physical slots -> logical positions."""
+    page_slots = _page_slots(page_row, page_size)
+    order = torch.argsort(page_slots)
+    sorted_slots = page_slots[order]
+    picked = order[torch.searchsorted(sorted_slots, slots.to(torch.int64))]
+    assert torch.equal(page_slots[picked], slots.to(torch.int64)), "unknown slot"
+    return picked
+
+
+def _normalize_presorted(
+    blocks: torch.Tensor, seq_lens: torch.Tensor, topk_blocks: int
+) -> torch.Tensor:
+    """Turn the fp32 fallback ids (any order, ``-1`` padded) into the
+    DeepSelect presorted contract: ascending ids, ``INT32_MAX`` past the row's
+    count, so the presorted mapper can be exercised without the wheel."""
+    nblocks = (seq_lens + BLOCK - 1) // BLOCK
+    out = torch.full_like(blocks, INT32_MAX)
+    for r in range(blocks.shape[0]):
+        ids = blocks[r][blocks[r] >= 0].sort().values
+        count = min(topk_blocks, int(nblocks[r]))
+        out[r, :count] = ids[:count]
+    return out
 
 
 class TestBlockSelection:
@@ -149,7 +195,6 @@ class TestBlockSelection:
     def test_sort_presorted_equals_full_sort(self):
         torch.manual_seed(1)
         rows, width, topk = 8, 131072, TOP_K_BLOCKS
-        page_size = 8
         logits = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
         seq = torch.tensor(
             [1, 4096, 16384, 65536, 131072, 100000, 50000, 9],
@@ -157,27 +202,35 @@ class TestBlockSelection:
             device="cuda",
         )
         nblocks = (seq + BLOCK - 1) // BLOCK
-        pages = torch.randint(
-            0,
-            1 << 18,
-            (rows, 2 * 1024 * 1024 // page_size),
-            dtype=torch.int32,
-            device="cuda",
-        )
         presorted = candidate_blocks_presorted(logits)
-        pre = amax_topk_blocks(logits, seq, nblocks, topk, presorted=presorted)
-        full = pre.clone()
-        # pre_sorted path vs the general counting sort on the same block ids
-        pages_pre = torch.empty_like(pre)
-        pages_full = torch.empty_like(full)
-        sort_candidate_blocks(
-            pre, seq, pages, page_size, out_pages=pages_pre, pre_sorted=True
-        )
-        sort_candidate_blocks(
-            full, seq, pages, page_size, out_pages=pages_full, pre_sorted=False
-        )
-        torch.testing.assert_close(pre, full)
-        torch.testing.assert_close(pages_pre, pages_full)
+        # page_size 8 keeps page_bits 0; 128 exercises the production shift/mask
+        # mapping of the sparse DeepGEMM index pool.
+        for page_size in (8, 128):
+            with self.subTest(page_size=page_size):
+                pages = torch.randint(
+                    0,
+                    1 << 18,
+                    (rows, 2 * 1024 * 1024 // page_size),
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+                pre = amax_topk_blocks(logits, seq, nblocks, topk, presorted=presorted)
+                if not presorted:
+                    # Without the wheel the ids are unordered and -1 padded; give
+                    # the presorted mapper the contract it reads.
+                    pre = _normalize_presorted(pre, seq, topk)
+                full = pre.clone()
+                # pre_sorted path vs the general counting sort on the same block ids
+                pages_pre = torch.empty_like(pre)
+                pages_full = torch.empty_like(full)
+                sort_candidate_blocks(
+                    pre, seq, pages, page_size, out_pages=pages_pre, pre_sorted=True
+                )
+                sort_candidate_blocks(
+                    full, seq, pages, page_size, out_pages=pages_full, pre_sorted=False
+                )
+                torch.testing.assert_close(pre, full)
+                torch.testing.assert_close(pages_pre, pages_full)
 
 
 def _consumer_oracle(scores, valid_lens, page_table, page_size, k):
@@ -201,18 +254,16 @@ class TestSparseConsumer:
             width, page_size = 16384, 8
             scores = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
             valid = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-            pages = torch.arange(
-                width // page_size, dtype=torch.int32, device="cuda"
-            ).repeat(rows, 1)
+            pages = _nonidentity_pages(rows, width // page_size, page_size)
             out = torch.full((rows, K), -1, dtype=torch.int32, device="cuda")
             topk_transform_bf16_small(scores, valid, pages, out, page_size)
             for r in range(rows):
-                sel = out[r][
-                    out[r] >= 0
-                ].long()  # identity page table: slot == position
-                assert sel.numel() == K
+                slots = out[r][out[r] >= 0].long()
+                assert slots.numel() == K
+                # the kernel returns physical slots: invert the page table back
+                pos = _slots_to_positions(slots, pages[r], page_size)
                 assert _multiset_eq(
-                    scores[r, sel],
+                    scores[r, pos],
                     _consumer_oracle(
                         scores[r : r + 1],
                         valid[r : r + 1],
@@ -229,18 +280,17 @@ class TestSparseConsumer:
         valid = torch.tensor(
             [1, 7, 8, 511, 512, 513, 4096, 16384] * 2, dtype=torch.int32, device="cuda"
         )
-        pages = torch.arange(
-            width // page_size, dtype=torch.int32, device="cuda"
-        ).repeat(rows, 1)
+        pages = _nonidentity_pages(rows, width // page_size, page_size)
         out = torch.full((rows, K), -1, dtype=torch.int32, device="cuda")
         topk_transform_bf16_small(scores, valid, pages, out, page_size)
         for r in range(rows):
             n = min(K, int(valid[r]))
-            sel = out[r][out[r] >= 0].long()
-            assert sel.numel() == n, (r, sel.numel(), n)
-            assert (sel < int(valid[r])).all()
+            slots = out[r][out[r] >= 0].long()
+            assert slots.numel() == n, (r, slots.numel(), n)
+            pos = _slots_to_positions(slots, pages[r], page_size)
+            assert (pos < int(valid[r])).all()
             assert _multiset_eq(
-                scores[r, sel],
+                scores[r, pos],
                 _consumer_oracle(
                     scores[r : r + 1], valid[r : r + 1], pages[r : r + 1], page_size, K
                 )[0],
@@ -254,17 +304,16 @@ class TestSparseConsumer:
         valid = torch.tensor(
             [1, 512, 4096, 16384] * (rows // 4), dtype=torch.int32, device="cuda"
         )
-        pages = torch.arange(
-            width // page_size, dtype=torch.int32, device="cuda"
-        ).repeat(rows, 1)
+        pages = _nonidentity_pages(rows, width // page_size, page_size)
         out = torch.full((rows, K), -1, dtype=torch.int32, device="cuda")
         _jit_topk_bf16_small_module().topk_transform(
             scores, valid, pages, out, page_size
         )
         for r in range(rows):
-            sel = out[r][out[r] >= 0].long()
+            slots = out[r][out[r] >= 0].long()
+            pos = _slots_to_positions(slots, pages[r], page_size)
             assert _multiset_eq(
-                scores[r, sel],
+                scores[r, pos],
                 _consumer_oracle(
                     scores[r : r + 1], valid[r : r + 1], pages[r : r + 1], page_size, K
                 )[0],
@@ -273,9 +322,7 @@ class TestSparseConsumer:
     def test_cuda_graph_replay(self):
         rows, width, page_size = 64, 16384, 8
         valid = torch.full((rows,), width, dtype=torch.int32, device="cuda")
-        pages = torch.arange(
-            width // page_size, dtype=torch.int32, device="cuda"
-        ).repeat(rows, 1)
+        pages = _nonidentity_pages(rows, width // page_size, page_size)
         scores = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
         out = torch.full((rows, K), -1, dtype=torch.int32, device="cuda")
         for _ in range(3):
@@ -289,11 +336,12 @@ class TestSparseConsumer:
         graph.replay()
         torch.cuda.synchronize()
         for r in range(rows):
-            sel = out[r][out[r] >= 0].long()
+            slots = out[r][out[r] >= 0].long()
+            pos = _slots_to_positions(slots, pages[r], page_size)
             exp = _consumer_oracle(
                 replay[r : r + 1], valid[r : r + 1], pages[r : r + 1], page_size, K
             )[0]
-            assert _multiset_eq(replay[r, sel], exp)
+            assert _multiset_eq(replay[r, pos], exp)
 
 
 CSRC = Path(sglang.__file__).parent / "kernels/jit/csrc/deepseek_v4"
@@ -321,8 +369,15 @@ def test_sail_sm89_macro_gate_contract():
         r"__global__\s+__launch_bounds__\(256, 8\) void sort_blocks_presorted",
         candidate,
     ), "sort_blocks_presorted must sit inside the SAIL sm89 gate"
-    assert "#else\n        .pre_sorted = 0u," in candidate, (
-        "host dispatch must force the counting sort off SAIL"
+    # The presorted ids are only ever mapped by sort_blocks_presorted: the host
+    # dispatch returns before the counting sort, so the kernel has no presorted
+    # branch or parameter field left.
+    assert "if (pre_sorted)" in candidate, "host dispatch must route presorted ids"
+    assert "params.pre_sorted" not in candidate, (
+        "the unreachable in-kernel presorted branch must be gone"
+    )
+    assert "uint32_t pre_sorted;" not in candidate, (
+        "CandidateBlockTableParams must not carry a dead pre_sorted field"
     )
     if_guard = topk.index("#ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH")
     sink_bin = topk.index("kSinkBinX2")
@@ -334,7 +389,14 @@ def test_sail_sm89_macro_gate_contract():
         assert "if get_platform().is_sail else []" in source
         assert "-DSGL_DSV4_INDEXER_TOPK_TAIL_SAIL" in source
     for source in (blocks_py, topk_py):
-        assert "get_platform().is_sail and deep_select._wheel_available()" in source
+        assert "get_platform().is_sail" in source
+        assert "get_device_sm() >= 89" in source, (
+            "the wheel backend must require SM89+, as its support hook does"
+        )
+    # The sparse consumer needs the separate fused page-transform export, not
+    # only the general wheel top-k.
+    assert "deep_select._wheel_page_transform_available()" in topk_py
+    assert "deep_select._wheel_available()" in blocks_py
 
 
 @pytest.mark.skipif(
@@ -359,7 +421,12 @@ def test_sail_platform_gate_and_dispatch():
         pytest.skip("DeepSelect wheel unavailable; the presorted path is off")
     assert candidate_blocks_presorted(logits) is True
     assert candidate_blocks_presorted(logits.float()) is False
-    assert _bf16_sparse_page_topk_backend() is True
+    # The sparse consumer additionally needs the fused page-transform export; a
+    # wheel that only ships topk keeps it on the JIT kernel.
+    assert (
+        _bf16_sparse_page_topk_backend()
+        is deep_select._wheel_page_transform_available()
+    )
 
 
 if __name__ == "__main__":

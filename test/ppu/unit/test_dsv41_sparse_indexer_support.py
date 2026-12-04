@@ -1069,6 +1069,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
             "topk_transform_paged": naive_paged_topk,
             "topk_transform_paged_bf16": Mock(),
             "candidate_row_lens": cand_lens,
+            "candidate_blocks_presorted": lambda _logits: False,
             "amax_topk_blocks": amax_blocks,
             "sort_candidate_blocks": sort_blocks,
             "build_sparse_indexer_schedule": build_sched,

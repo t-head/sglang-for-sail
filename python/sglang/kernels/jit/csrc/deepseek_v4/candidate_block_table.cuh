@@ -79,8 +79,7 @@ struct CandidateBlockTableParams {
   int64_t indices_stride;
   int64_t out_pages_stride;
   uint32_t topk;
-  uint32_t page_bits;   // log2(page_size / kBlockTokens)
-  uint32_t pre_sorted;  // indices already ascending with INT32_MAX padding: skip the sort
+  uint32_t page_bits;  // log2(page_size / kBlockTokens)
 };
 
 /// One CTA per row.
@@ -112,23 +111,6 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
     indices[rank] = C::kPad;
     pages[rank] = C::kPad;
   };
-
-  if (params.pre_sorted) {
-#ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
-    // The block ids already ascend with INT32_MAX past the row's count (the
-    // DeepSelect sorted top-k): only the page mapping and padding remain.
-    const auto nblk = static_cast<uint32_t>(nblocks);
-    const auto count = nblk < params.topk ? nblk : params.topk;
-    for (uint32_t t = tx; t < params.topk; t += C::kBlockSize) {
-      if (t < count) {
-        emit(t, indices[t]);
-      } else {
-        pad(t);
-      }
-    }
-    return PDLTriggerSecondary<kUsePDL>();
-#endif
-  }
 
   if (nblocks <= params.topk) {  // every block is selected: the identity table
     for (uint32_t t = tx; t < params.topk; t += C::kBlockSize) {
@@ -218,7 +200,7 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
 /// launch is a single resident wave on 39 CUs.
 ///
 /// SAIL PPU (sm89) only; every other target keeps the counting-sort path above
-/// (host dispatch and the pre_sorted branch are compiled out below).
+/// (the host dispatch below compiles the presorted route out).
 #ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
 template <bool kUsePDL>
 __global__
@@ -320,17 +302,11 @@ struct CandidateBlockTableKernel {
         .out_pages_stride = Sp.unwrap(),
         .topk = topk,
         .page_bits = static_cast<uint32_t>(std::countr_zero(page_size / C::kBlockTokens)),
-    // Both the fast mapping kernel and the in-kernel pre_sorted branch are
-    // SAIL-PPU-only; every other target always takes the counting sort.
-#ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
-        .pre_sorted = static_cast<uint32_t>(pre_sorted),
-#else
-        .pre_sorted = 0u,
-#endif
     };
 #ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
     if (pre_sorted) {
       // The ids are already final: only the page mapping, with no smem and 8x ILP.
+      // The counting sort below never sees a presorted input.
       RuntimeCheck(topk <= 256 * 8, "presorted mapping covers at most 2048 top-k");
       LaunchKernel(static_cast<uint32_t>(B.unwrap()), 256, device_.unwrap())
           .config({.use_pdl = kPDL})

@@ -92,6 +92,7 @@ class TestCandidateTopkV1(unittest.TestCase):
                     ),
                     "deep_gemm_fp4_paged_mqa_logits": Mock(return_value=logits),
                     "candidate_row_lens": Mock(return_value=(nblocks, Mock())),
+                    "candidate_blocks_presorted": lambda _logits: False,
                     "amax8_varlen": Mock(),
                     "sort_candidate_blocks": Mock(return_value=Mock()),
                     "build_sparse_indexer_schedule": Mock(return_value=Mock()),
@@ -231,10 +232,11 @@ class TestCandidateTopkV1(unittest.TestCase):
             "deep_gemm_fp4_paged_mqa_logits": score,
             "topk_transform_paged": topk,
             "candidate_row_lens": lambda lens, k: (lens, lens),
-            "amax_topk_blocks": lambda logits, *args: _Rows(
+            "candidate_blocks_presorted": lambda _logits: False,
+            "amax_topk_blocks": lambda logits, *args, **kwargs: _Rows(
                 [row.copy() for row in logits.data]
             ),
-            "sort_candidate_blocks": lambda blocks, *args: blocks,
+            "sort_candidate_blocks": lambda blocks, *args, **kwargs: blocks,
             "build_sparse_indexer_schedule": lambda *args: object(),
             "_SparseTable": SimpleNamespace,
         }

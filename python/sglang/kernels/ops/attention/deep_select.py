@@ -226,6 +226,20 @@ def _wheel_available() -> bool:
 
 
 @functools.cache
+def _wheel_page_transform_available() -> bool:
+    """Whether the wheel exposes the fused page-transformed top-k the sparse
+    consumer uses. Older wheels ship only ``topk`` / ``get_stride_requirement``;
+    the fused entry is a separate export, so check it on its own."""
+    if not _wheel_available():
+        return False
+    try:
+        from deep_select.interface import topk_page_transform
+    except ImportError:
+        return False
+    return callable(topk_page_transform)
+
+
+@functools.cache
 def _wheel_stride_requirement() -> Tuple[int, int]:
     from deep_select.interface import get_stride_requirement
 

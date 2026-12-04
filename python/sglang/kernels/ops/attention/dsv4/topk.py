@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_sail, is_xpu
+from sglang.srt.utils.device import get_device_sm
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
@@ -110,11 +111,35 @@ def _jit_topk_bf16_small_module():
 @cache_once
 def _bf16_sparse_page_topk_backend() -> bool:
     """Whether the SAIL PPU DeepSelect wheel provides the page-transformed bf16
-    top-k the sparse consumer uses (``page_size == CANDIDATE_BLOCK_SIZE``). Off
-    SAIL (or without the wheel) the dedicated JIT kernel below runs unchanged."""
+    top-k the sparse consumer uses (``page_size == CANDIDATE_BLOCK_SIZE``).
+
+    The wheel backend requires SM89+ (as its support hook does) and the separate
+    fused ``topk_page_transform`` export; an older wheel that only ships ``topk``
+    must keep the JIT kernel. Off SAIL (or without those) the dedicated JIT kernel
+    below runs unchanged."""
     from .. import deep_select
 
-    return get_platform().is_sail and deep_select._wheel_available()
+    return (
+        get_platform().is_sail
+        and get_device_sm() >= 89
+        and deep_select._wheel_page_transform_available()
+    )
+
+
+# The wheel writes into 32 B aligned rows, i.e. 8 int32 columns: a caller buffer
+# with another width or row stride must take the JIT kernel instead.
+_WHEEL_OUTPUT_ALIGN = 8
+
+
+def _wheel_output_compatible(out: torch.Tensor) -> bool:
+    return (
+        out.dim() == 2
+        and out.dtype == torch.int32
+        and out.stride(1) == 1
+        and out.stride(0) % _WHEEL_OUTPUT_ALIGN == 0
+        and out.shape[1] % _WHEEL_OUTPUT_ALIGN == 0
+        and out.data_ptr() % (out.element_size() * _WHEEL_OUTPUT_ALIGN) == 0
+    )
 
 
 def topk_transform_bf16_small(
@@ -138,10 +163,13 @@ def topk_transform_bf16_small(
     On PPU the DeepSelect wheel performs the same page-transformed bf16 top-k;
     it is value-equivalent to the JIT kernel (ties broken arbitrarily either way)
     and several times faster, so it takes the sparse consumer's 16384-wide path.
+    The wheel requires 32 B aligned output rows, so a caller buffer with another
+    width or stride keeps the JIT kernel instead of failing.
     """
     if (
         page_size == CANDIDATE_BLOCK_SIZE
         and scores.dtype == torch.bfloat16
+        and _wheel_output_compatible(out_page_indices)
         and _bf16_sparse_page_topk_backend()
     ):
         # The wheel's own fused page transform; the high-level wrapper emulates the
