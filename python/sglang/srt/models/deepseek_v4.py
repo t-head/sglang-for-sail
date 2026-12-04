@@ -67,6 +67,7 @@ from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.arg_groups.choices import DSV4_MEGA_Q8_PREFILL_BACKEND
 from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
@@ -164,7 +165,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -182,6 +183,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
+    is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
@@ -1591,6 +1593,7 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
+        self.mega_q8_prefill = False
         # The DeepGEMM MXFP8-pair input is a Blackwell path; PPU MegaAttention
         # feeds wo_a with per-token fp8 and keeps wo_b on its bf16 input.
         if self.use_mega_attention and not _is_sail:
@@ -1645,6 +1648,7 @@ class MQALayer(MqaAttentionBase):
             quantize_wo_a,
         )
 
+        self.mega_q8_prefill = False
         self.mega_wq_b_permuted = (
             self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
         )
@@ -1672,12 +1676,17 @@ class MQALayer(MqaAttentionBase):
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
         elif self.n_local_heads in (64, 128) and self._wq_b_is_ppu_per_channel_fp8():
-            # One scale per output row: permuting rows and scales together makes
-            # wq_b emit the kernel's [32][heads][16] q directly, so pack_query's
-            # strided copy is skipped.
-            for param in (self.wq_b.weight, self.wq_b.weight_scale):
-                param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
-            self.mega_wq_b_permuted = True
+            self.mega_q8_prefill = (
+                get_exec().kernel.dsv4_prefill_backend == DSV4_MEGA_Q8_PREFILL_BACKEND
+                and self.n_local_heads == 8 * self.n_local_groups
+            )
+            if not self.mega_q8_prefill:
+                # Keep each output row's scale aligned with the native Mega layout.
+                for param in (self.wq_b.weight, self.wq_b.weight_scale):
+                    param.data.copy_(
+                        interleave_query_rows(param.data, self.n_local_heads)
+                    )
+                self.mega_wq_b_permuted = True
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:
             # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
@@ -1743,7 +1752,25 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
-        if not self.mega_wq_b_permuted:
+        # Attention DP can promote another rank's Decode step to EXTEND for
+        # global scheduling without changing its work.
+        original_mode = (
+            forward_batch._original_forward_mode or forward_batch.forward_mode
+        )
+        mega_q_head_major = (
+            self.mega_q8_prefill
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not get_is_capture_mode()
+            and not is_in_tc_piecewise_cuda_graph()
+            and (
+                is_cp_active(forward_batch)
+                or (
+                    forward_batch.forward_mode == original_mode == ForwardMode.EXTEND
+                    and forward_batch.tbo_parent_token_range is None
+                )
+            )
+        )
+        if not self.mega_wq_b_permuted and not mega_q_head_major:
             out = attn_backend.packed_query_buffer(
                 rows=q.shape[0], padded_heads=kernel_num_heads, dtype=q.dtype
             )
@@ -1765,11 +1792,62 @@ class MQALayer(MqaAttentionBase):
             bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)
             return o
         return self._mega_core(
-            q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=True
+            q,
+            attn_sink,
+            forward_batch,
+            attn_backend,
+            allow_mxfp8_output=True,
+            mega_q_head_major=mega_q_head_major,
         )
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
         return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+
+    def _get_mega_q8_ordinary_wo_a(
+        self, device: torch.device
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, Tuple[int, int, int]]]:
+        # The serialized channelwise loader exposes the checkpoint bytes as a
+        # transposed view. Use the current storage so reload/offload cannot
+        # leave a cached view behind or require another persistent weight copy.
+        wo_a = self.wo_a
+        method = getattr(wo_a, "quant_method", None)
+        if (
+            not self.wo_a_fp8
+            or (self.n_local_heads, self.n_local_groups, self.head_dim) != (64, 8, 512)
+            or not isinstance(method, W8A8Fp8LinearMethod)
+            or not getattr(
+                getattr(method, "quantization_config", None),
+                "is_checkpoint_fp8_serialized",
+                False,
+            )
+            or self.wo_b.deepgemm_mxfp8_input
+        ):
+            return None
+
+        weight = getattr(wo_a, "weight", None)
+        scale = getattr(wo_a, "weight_scale", None)
+        rows = self.n_local_groups * self.o_lora_rank
+        width = 4096
+        if (
+            not isinstance(weight, torch.Tensor)
+            or not isinstance(scale, torch.Tensor)
+            or weight.dtype != torch.float8_e4m3fn
+            or weight.shape != (width, rows)
+            or weight.device != device
+            or scale.dtype != torch.float32
+            or scale.numel() != rows
+            or not scale.is_contiguous()
+            or scale.device != device
+        ):
+            return None
+        row_weight = weight.t()
+        if not row_weight.is_contiguous():
+            return None
+        return (
+            row_weight.view(self.n_local_groups, self.o_lora_rank, width),
+            scale.view(self.n_local_groups, self.o_lora_rank, 1),
+            (1, 1, width),
+        )
 
     def _mega_core(
         self,
@@ -1779,10 +1857,23 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         allow_mxfp8_output: bool = False,
         out: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None,
+        mega_q_head_major: bool = False,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """``out`` is a bf16 tensor or an (fp8, DeepGEMM-packed scale) pair."""
         mhc.run_deferred_attn_stats_fork()
-        data, scale = attn_backend.forward(
+        ordinary_wo_a = (
+            self._get_mega_q8_ordinary_wo_a(q.device)
+            if _is_sail
+            and mega_q_head_major
+            and (forward_batch._original_forward_mode or forward_batch.forward_mode)
+            == ForwardMode.EXTEND
+            and not isinstance(out, tuple)
+            else None
+        )
+        output_kwargs = (
+            {"mega_q8_ordinary_output": True} if ordinary_wo_a is not None else {}
+        )
+        result = attn_backend.forward(
             q=q,
             k=q,
             v=q,
@@ -1792,7 +1883,21 @@ class MQALayer(MqaAttentionBase):
             attn_sink=attn_sink,
             save_kv_cache=False,
             cos_sin_cache=self.mega_cos_sin_cache,
+            mega_q_head_major=mega_q_head_major,
+            **output_kwargs,
         )
+        data, scale = result
+        weight, weight_scale = self.mega_wo_a
+        recipe = self.mega_wo_a_recipe
+        if ordinary_wo_a is not None:
+            from sglang.kernels.ops.attention.dsv4.mega_q8_prefill import (
+                OrdinaryQ8PrefillOutput,
+            )
+
+            # Native paged/Decode fallback still returns an interleaved tuple,
+            # even when its requested query layout was head-major.
+            if isinstance(result, OrdinaryQ8PrefillOutput):
+                weight, weight_scale, recipe = ordinary_wo_a
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
@@ -1808,13 +1913,14 @@ class MQALayer(MqaAttentionBase):
             _fp8_wo_a_einsum(
                 o_fp8,
                 o_s,
-                *self.mega_wo_a,
-                recipe=self.mega_wo_a_recipe,
+                weight,
+                weight_scale,
+                recipe=recipe,
                 out=(y.view(rows, groups, -1), y_sf),
             )
             return deepgemm_mxfp8_linear_input(y, y_sf)
         return _fp8_wo_a_einsum(
-            o_fp8, o_s, *self.mega_wo_a, recipe=self.mega_wo_a_recipe, out=out
+            o_fp8, o_s, weight, weight_scale, recipe=recipe, out=out
         )
 
     def _get_npu_rope_position_cache(
