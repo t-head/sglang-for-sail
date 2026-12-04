@@ -32,6 +32,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
+    can_use_mega_mhc_token_fp8,
     try_mhc_mega_boundary,
 )
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
@@ -156,18 +157,29 @@ class HcSubLayer(NamedTuple):
 # ---------------------------------------------------------------------------
 
 
+PPU_MHC_SHARED_FP8_TAG = "_ppu_mhc_shared_token_fp8"
+
+
 class HcNormed(NamedTuple):
     """Summed and normed; the sublayer can take these rows as they are."""
 
     rows: torch.Tensor
 
 
+class HcTokenFP8Input(NamedTuple):
+    """Per-token E4M3 activations + FP32 row scale emitted alongside BF16 rows."""
+
+    values: torch.Tensor
+    scale: torch.Tensor
+    output_dtype: torch.dtype
+
+
 class HcQuantized(NamedTuple):
     """Normed, and already quantized for the sublayer's first projection."""
 
     rows: torch.Tensor
-    # An Mxfp8SwizzledInput (FlashInfer 128x4) or a DeepGEMM-packed (fp8, scale) pair.
-    pair: Tuple[torch.Tensor, torch.Tensor]
+    # FlashInfer 128x4 / DeepGEMM MXFP8, or a per-token E4M3 + FP32 row-scale tuple.
+    pair: Tuple[torch.Tensor, torch.Tensor] | HcTokenFP8Input
 
 
 HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
@@ -270,6 +282,8 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    accepts_token_fp8: bool = False
+    accepts_shared_token_fp8: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -301,6 +315,33 @@ def mega_moe_input_of(
     return partial(mega_moe_input_target, mlp, forward_batch=forward_batch)
 
 
+def accepts_shared_token_fp8(layer) -> bool:
+    """Whether the MoE's shared experts will consume all local ATTN->MOE rows
+    as per-token FP8 without row scatter/gather discarding the pre-quantized tag."""
+    if not (get_platform().is_sail and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()):
+        return False
+    mlp = getattr(layer, "mlp", None)
+    accepts_fn = getattr(mlp, "accepts_ppu_mhc_shared_fp8_input", None)
+    if not callable(accepts_fn) or not accepts_fn():
+        return False
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+
+    parallel = get_parallel()
+    ep_active = not get_moe_a2a_backend().is_none()
+    if parallel.attn_tp_size > 1 and ep_active:
+        # MoeRowTransport scatters 1/attn_tp_size rows to each rank; emitting
+        # full-batch y_fp8 in MegaMHC would quantize discarded rows.
+        return False
+    if parallel.attn_dp_size > 1 and not ep_active:
+        from sglang.srt.models.deepseek_common.moe_transport import (
+            shared_expert_runs_locally,
+        )
+
+        if not shared_expert_runs_locally(mlp):
+            return False
+    return True
+
+
 def make_boundary(
     norm: RMSNorm,
     *,
@@ -309,6 +350,8 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    accepts_token_fp8: bool = False,
+    accepts_shared_token_fp8: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -327,6 +370,8 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        accepts_token_fp8=accepts_token_fp8,
+        accepts_shared_token_fp8=accepts_shared_token_fp8,
     )
 
 
@@ -539,6 +584,18 @@ def combine(
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
     return _combine(hc, state, quantized)
+
+
+def combine_attention(hc: HcSubLayer, state: HcState, attention):
+    shortcut = state.input
+    if isinstance(shortcut, HcQuantized) and isinstance(shortcut.pair, HcTokenFP8Input):
+        # Keep BF16 rows for Indexer/Compressor even when wqkv_a skips quantization.
+        accepts = getattr(attention, "accepts_ppu_mhc_token_fp8_input", None)
+        pair = shortcut.pair if (callable(accepts) and accepts()) else None
+        return shortcut.rows, pair
+    quantized = [] if attention.accepts_mxfp8_swizzled_input() else None
+    rows = combine(hc, state, quantized)
+    return rows, quantized[0] if quantized else None
 
 
 def _combine(
@@ -783,7 +840,7 @@ def _post_fusion(
         and y.shape[0] > 0
     ):
         next_hc = next.hc
-        y_fp8 = y_sf = moe_input = None
+        y_fp8 = y_sf = y_token_sf = moe_input = None
         if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
             y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                 *y.shape,
@@ -792,6 +849,16 @@ def _post_fusion(
             )
         elif next.mega_moe_input is not None:
             moe_input = next.mega_moe_input(y)
+        if (
+            y_fp8 is None
+            and moe_input is None
+            and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
+            and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
+        ):
+            y_fp8 = torch.empty_like(y, dtype=torch.float8_e4m3fn)
+            y_token_sf = torch.empty(
+                (y.shape[0], 1), device=y.device, dtype=torch.float32
+            )
         result = try_mhc_mega_boundary(
             y,
             residual,
@@ -809,12 +876,21 @@ def _post_fusion(
             y_fp8=y_fp8,
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
+            y_token_sf=y_token_sf,
         )
         if result is not None:
             updated, normalized, stats = result
             # Pre belongs to this post; input/stats belong to the next rows.
             # Existing take_rows/with_residual/release own their lifecycle.
             if y_fp8 is not None:
+                if y_token_sf is not None:
+                    pair = HcTokenFP8Input(y_fp8, y_token_sf, normalized.dtype)
+                    if next.accepts_shared_token_fp8:
+                        # Only reuse quantization on this exact, untransported
+                        # tensor. Torch views/copies drop the tag cleanly.
+                        setattr(normalized, PPU_MHC_SHARED_FP8_TAG, pair)
+                        return HcState(updated, pre, HcNormed(normalized), stats)
+                    return HcState(updated, pre, HcQuantized(normalized, pair), stats)
                 return HcState(
                     updated,
                     pre,
