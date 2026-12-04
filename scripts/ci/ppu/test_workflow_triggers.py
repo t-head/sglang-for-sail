@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 import json
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -125,8 +126,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         result_step = next(
             step
             for step in finish_steps
-            if step.get("name")
-            == "Require Fast Sanity results for the approved PR head"
+            if step.get("name") == "Require lane results for the approved PR head"
         )
         self.assertEqual(
             result_step["env"]["PPU_RUN_ATTEMPT"], "${{ github.run_attempt }}"
@@ -154,6 +154,209 @@ class TestWorkflowTriggers(unittest.TestCase):
                 "workflows": [".github/workflows/pr-test-ppu-extra.yml"],
             },
         )
+
+    def routing(
+        self,
+        label="run-ci-ppu",
+        action="labeled",
+        branch="release/v1.0.0",
+        event="pull_request_target",
+        approved="true",
+        gate="success",
+        **inputs,
+    ):
+        workflow = self.workflows["pr"]
+        jobs = workflow["jobs"]
+        expressions = {
+            "group": workflow["concurrency"]["group"],
+            "gate": jobs["pr-gate"]["if"],
+            "label": jobs["pr-gate"]["with"]["label"],
+            "v100": jobs["release-v100"]["if"],
+            "sha": jobs["release-v100"]["with"]["ref"],
+            "lane": jobs["release-v100"]["with"]["ppu_lane"],
+            "finish": jobs["pr-test-ppu-finish"]["name"],
+            "finish_lane": jobs["pr-test-ppu-finish"]["steps"][1]["env"]["PPU_LANE"],
+            "v0523": jobs["release-v0523"]["if"],
+            "finish_if": jobs["pr-test-ppu-finish"]["if"],
+        }
+        scope = {
+            "inputs": {
+                "legacy_call": False,
+                "run_legacy_sanity": False,
+                "run_model_sanity": False,
+                "ref": "",
+                **inputs,
+            },
+            "github": {
+                "event_name": event,
+                "run_id": 10,
+                "ref": "refs/heads/sail_ci_cd",
+                "event": {
+                    "action": action,
+                    "label": {"name": label},
+                    "pull_request": {
+                        "number": 589,
+                        "labels": [
+                            {"name": "run-ci-ppu"},
+                            {"name": "run-ci-ppu-e2e-perf"},
+                        ],
+                    },
+                },
+            },
+            "needs": {
+                "pr-gate": {
+                    "result": gate,
+                    "outputs": {
+                        "approved": approved,
+                        "sha": "a" * 40,
+                        "target_branch": branch,
+                    },
+                }
+            },
+        }
+        script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {expressions, scope} = JSON.parse(fs.readFileSync(0, 'utf8'));
+Object.assign(scope, {fromJSON: JSON.parse, always: () => true,
+  contains: (values, value) => values.includes(value),
+  format: (pattern, ...args) => pattern.replace(/\{(\d+)\}/g, (_, i) => args[i])});
+function evaluate(text) {
+  const expression = text.replace(/'(?:[^']|'')*'|\.([A-Za-z_][\w-]*)/g,
+    (match, key) => key ? '[' + JSON.stringify(key) + ']' : match);
+  return vm.runInNewContext(expression, scope, {timeout: 1000});
+}
+function resolve(text) {
+  const exact = text.match(/^\s*\$\{\{([\s\S]*?)\}\}\s*$/);
+  if (exact) return evaluate(exact[1]);
+  if (text.includes('${{')) return text.replace(/\$\{\{([\s\S]*?)\}\}/g,
+    (_, expression) => evaluate(expression));
+  return evaluate(text);
+}
+process.stdout.write(JSON.stringify(Object.fromEntries(
+  Object.entries(expressions).map(([name, text]) => [name, resolve(text)]))));
+"""
+        result = subprocess.run(
+            ["node", "-e", script],
+            input=json.dumps({"expressions": expressions, "scope": scope}),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(result.stdout)
+
+    def test_label_orders_keep_independent_lanes(self):
+        for order in (
+            ("run-ci-ppu", "run-ci-ppu-e2e-perf"),
+            ("run-ci-ppu-e2e-perf", "run-ci-ppu"),
+        ):
+            active = {}
+            for label in order:
+                with self.subTest(order=order, label=label):
+                    result = self.routing(label)
+                    lane = "e2e-perf" if label.endswith("e2e-perf") else "fast_sanity"
+                    self.assertEqual(
+                        result["group"], f"pr-test-ppu-dispatch-{lane}-589"
+                    )
+                    self.assertTrue(result["gate"])
+                    self.assertTrue(result["v100"])
+                    self.assertEqual(result["label"], label)
+                    self.assertEqual(result["sha"], "a" * 40)
+                    self.assertEqual(result["lane"], lane)
+                    self.assertEqual(result["finish_lane"], lane)
+                    self.assertEqual(
+                        result["finish"],
+                        "pr-test-ppu-e2e-perf-finish"
+                        if lane == "e2e-perf"
+                        else "pr-test-ppu-finish",
+                    )
+                    active[result["group"]] = label
+            self.assertCountEqual(active.values(), order)
+        self.assertEqual(
+            self.workflows["pr"]["concurrency"]["cancel-in-progress"], "true"
+        )
+
+    def test_unlabel_only_cancels_its_own_lane(self):
+        for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
+            labeled = self.routing(label)
+            unlabeled = self.routing(label, action="unlabeled", approved="false")
+            self.assertEqual(unlabeled["group"], labeled["group"])
+            self.assertTrue(unlabeled["gate"])
+            self.assertFalse(unlabeled["v100"])
+            self.assertFalse(unlabeled["v0523"])
+            self.assertEqual(unlabeled["finish"], labeled["finish"])
+
+    def test_non_label_events_do_not_approve_performance(self):
+        for action in (
+            "opened",
+            "synchronize",
+            "reopened",
+            "ready_for_review",
+            "converted_to_draft",
+        ):
+            with self.subTest(action=action):
+                result = self.routing("run-ci-ppu-e2e-perf", action=action)
+                self.assertEqual(result["lane"], "fast_sanity")
+                self.assertEqual(result["label"], "run-ci-ppu")
+                self.assertEqual(result["finish"], "pr-test-ppu-finish")
+        for action in ("labeled", "unlabeled"):
+            for label in (
+                "run-ci",
+                "documentation",
+                "run-ci-ppu-nightly",
+                "run-ci-ppu-multinode",
+            ):
+                result = self.routing(label, action=action, gate="skipped")
+                self.assertFalse(result["gate"])
+                self.assertFalse(result["finish_if"])
+                self.assertIn("ignored-label-10", result["group"])
+                self.assertEqual(result["finish"], "ignored-ppu-dispatch-finish")
+
+    def test_denied_approval_and_unsupported_performance_target(self):
+        for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
+            for branch in (*BRANCHES.values(), "unknown"):
+                result = self.routing(label, branch=branch, approved="false")
+                self.assertFalse(result["v100"])
+                self.assertFalse(result["v0523"])
+            for gate in ("failure", "cancelled"):
+                self.assertTrue(self.routing(label, gate=gate)["finish_if"])
+        for action in ("labeled", "unlabeled"):
+            perf = self.routing(
+                "run-ci-ppu-e2e-perf", action=action, branch="release/v0.5.23"
+            )
+            self.assertFalse(perf["v100"])
+            self.assertFalse(perf["v0523"])
+        self.assertTrue(self.routing(branch="release/v0.5.23")["v0523"])
+        self.assertNotIn(
+            "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
+        )
+
+    def test_manual_and_legacy_groups_and_finish_trust_are_preserved(self):
+        for event in ("workflow_dispatch", "workflow_call"):
+            for inputs, group in (
+                ({}, "recipe"),
+                ({"legacy_call": True}, "reusable"),
+                ({"run_legacy_sanity": True}, "legacy"),
+                ({"run_model_sanity": True}, "model-sanity"),
+            ):
+                result = self.routing("run-ci-ppu-e2e-perf", event=event, **inputs)
+                self.assertEqual(result["group"], f"pr-test-ppu-dispatch-{group}-589")
+                self.assertFalse(result["gate"])
+        checkout = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][0]
+        self.assertEqual(
+            checkout["with"]["repository"], "${{ job.workflow_repository }}"
+        )
+        self.assertEqual(checkout["with"]["ref"], "${{ job.workflow_sha }}")
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        self.assertEqual(
+            self.workflows["pr"]["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
+        )
+        script = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][1]["with"][
+            "script"
+        ]
+        self.assertIn("lane: process.env.PPU_LANE", script)
+        self.assertIn("runAttempt: Number(process.env.PPU_RUN_ATTEMPT)", script)
 
     def test_missing_value_is_detected_on_its_own_event(self):
         for name, event, prop, required in (
