@@ -148,6 +148,130 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         self.assertAlmostEqual(v_scale, 0.018)
 
 
+class TestFP4MXBlock16KVCacheMethod(CustomTestCase):
+    """Test FP4MXBlock16KVCacheMethod buffer creation and roundtrip."""
+
+    def test_properties(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4MXBlock16KVCacheMethod,
+            KVCacheAttentionAccessKind,
+        )
+
+        m = FP4MXBlock16KVCacheMethod()
+        self.assertEqual(m.name, "fp4_mx_block16")
+        self.assertFalse(m.needs_dequant_workspace())
+        self.assertTrue(m.needs_plain_kv_dequant_read())
+        self.assertFalse(m.needs_global_scale())
+        self.assertEqual(m.plain_attention_kv_dtype(), torch.bfloat16)
+        self.assertEqual(
+            m.resolve_attention_access("prefill", "triton").kind,
+            KVCacheAttentionAccessKind.PLAIN,
+        )
+        self.assertEqual(
+            m.resolve_attention_access("decode", "trtllm_mha").kind,
+            KVCacheAttentionAccessKind.PLAIN,
+        )
+        self.assertIsNone(m.resolve_attention_access("prefill", "flashinfer"))
+        self.assertIsNone(m.resolve_attention_access("decode", "flashinfer"))
+
+    def test_create_buffers_shapes(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4MXBlock16KVCacheMethod,
+        )
+
+        m = FP4MXBlock16KVCacheMethod()
+        size, heads, dim, layers = 64, 8, 128, 4
+        bufs = m.create_buffers(size, heads, dim, layers, "cpu")
+
+        self.assertEqual(len(bufs["k_buffer"]), layers)
+        self.assertEqual(bufs["k_buffer"][0].shape, (size, heads, dim // 2))
+        # Block-16 FP4 flattens head dims for scales
+        self.assertEqual(bufs["k_scale_buffer"][0].shape, (size, (heads * dim) // 16))
+        self.assertIsNone(bufs["dq_k_buffer"])
+        self.assertIsNone(bufs["dq_v_buffer"])
+
+    def test_quantize_dequantize_roundtrip_cpu(self):
+        """Test block-16 FP4 quantize->dequantize roundtrip on CPU."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4MXBlock16KVCacheMethod,
+        )
+
+        m = FP4MXBlock16KVCacheMethod()
+        size, heads, dim = 32, 8, 128
+        bufs = m.create_buffers(size, heads, dim, 1, "cpu")
+
+        k = torch.randn(4, heads, dim, dtype=torch.bfloat16)
+        v = torch.randn(4, heads, dim, dtype=torch.bfloat16)
+        loc = torch.arange(4)
+
+        # Quantize
+        m.quantize_and_store(
+            bufs["k_buffer"][0],
+            bufs["v_buffer"][0],
+            bufs["k_scale_buffer"][0],
+            bufs["v_scale_buffer"][0],
+            loc,
+            k,
+            v,
+        )
+
+        # Dequantize
+        k_fp4 = bufs["k_buffer"][0][loc]
+        k_scales = bufs["k_scale_buffer"][0][loc]
+        v_fp4 = bufs["v_buffer"][0][loc]
+        v_scales = bufs["v_scale_buffer"][0][loc]
+        k_out, v_out = m.dequantize_prev_kv(k_fp4, k_scales, v_fp4, v_scales, 0)
+
+        self.assertEqual(k_out.shape, (4, heads, dim))
+        self.assertEqual(v_out.shape, (4, heads, dim))
+        self.assertEqual(k_out.dtype, torch.bfloat16)
+        self.assertEqual(v_out.dtype, torch.bfloat16)
+
+
+class TestFP4E4M3Block16KVCacheMethod(CustomTestCase):
+    def test_properties_and_buffers(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4E4M3Block16KVCacheMethod,
+            get_kv_cache_quant_method,
+            resolve_kv_cache_quant,
+        )
+
+        self.assertEqual(resolve_kv_cache_quant("fp4_e4m3_block16"), "fp4_e4m3_block16")
+        m = get_kv_cache_quant_method("fp4_e4m3_block16")
+        self.assertIsInstance(m, FP4E4M3Block16KVCacheMethod)
+        self.assertFalse(m.needs_dequant_workspace())
+        self.assertTrue(m.needs_plain_kv_dequant_read())
+        self.assertEqual(m.plain_attention_kv_dtype(), torch.bfloat16)
+        self.assertFalse(m.needs_native_fp4_scales())
+        self.assertFalse(m.needs_global_scale())
+
+        size, heads, dim, layers = 64, 2, 256, 3
+        bufs = m.create_buffers(size, heads, dim, layers, "cpu")
+        self.assertEqual(len(bufs["k_buffer"]), layers)
+        self.assertEqual(bufs["k_buffer"][0].shape, (size, heads, dim // 2))
+        self.assertEqual(bufs["v_scale_buffer"][0].shape, (size, heads, dim // 16))
+        self.assertEqual(bufs["k_buffer"][0].dtype, torch.uint8)
+        self.assertIsNone(bufs["dq_k_buffer"])
+        self.assertEqual(
+            m.compute_cell_size(heads, dim, layers, 1),
+            heads * (dim // 2 + dim // 16) * layers * 2,
+        )
+
+    def test_dequantize_nibble_order_and_scale(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4E4M3Block16KVCacheMethod,
+        )
+
+        codes = torch.full((1, 1, 8), 0x71, dtype=torch.uint8)
+        codes[0, 0, 1] = 0xA3
+        scales = torch.full((1, 1, 1), 2.0).to(torch.float8_e4m3fn).view(torch.uint8)
+        out = FP4E4M3Block16KVCacheMethod().dequantize_kv_tensor(
+            codes, scales, 0, torch.float32
+        )
+        expected = torch.tensor([1.0, 12.0, 3.0, -2.0] + [1.0, 12.0] * 6)
+        self.assertTrue(torch.equal(out.flatten(), expected))
+
+
 class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
     """Test the existing block-16 FP4 FP4MXBlock16KVQuantizeUtil roundtrip."""
 

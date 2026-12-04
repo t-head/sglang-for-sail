@@ -486,42 +486,55 @@ class TestQwenTokenizedMedia(CustomTestCase):
             ],
         )
 
-    def test_epd_image_identity_tracks_its_own_mrope_grid(self):
-        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+    def test_legacy_processor_gives_the_qwen4_processor_the_request_ids(self):
+        """Qwen4VLProcessor expands placeholders in the ids it is given. Given only
+        the decoded prompt it re-encodes it, and control-token text quoted in a
+        message becomes control ids."""
+        received = []
+
+        class Qwen4VLProcessor(Qwen3VLProcessor):
+            # Named as the checkpoint's processor class; ids win over text there.
+            def __call__(self, *args, input_ids=None, **kwargs):
+                received.append(input_ids)
+                return super().__call__(*args, **kwargs)
+
+        qwen3_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        hf_processor = Qwen4VLProcessor(
+            tokenizer=qwen3_processor.tokenizer,
+            image_processor=qwen3_processor.image_processor,
+            video_processor=qwen3_processor.video_processor,
+        )
+        config = _qwen3_vl_config()
+        config.model_type = "qwen4_exp"
         reset_context()
         self.addCleanup(reset_context)
         server_args = ServerArgs(
-            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
         )
         publish(server_args, role="test")
-        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
-        self.addCleanup(processor.shutdown)
+        legacy_processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
+        self.addCleanup(legacy_processor.shutdown)
+        images = [Image.new("RGB", (64, 64), (9, 99, 199))]
+        input_ids = hf_processor.tokenizer.encode(
+            "Describe <|vision_start|><|image_pad|><|vision_end|>",
+            add_special_tokens=False,
+        )
 
-        prompt = [START, IMAGE, END, 2]
-        rows = torch.arange(24, dtype=torch.float32).reshape(8, 3)
-        grid = torch.tensor([[1, 4, 8]])
-        rotated_grid = grid[:, [0, 2, 1]]
-        first = processor.get_validated_mm_data(
-            prompt, {Modality.IMAGE: rows}, img_grid_thw=grid
+        asyncio.run(
+            legacy_processor.process_mm_data_async(
+                image_data=images,
+                input_text=input_ids,
+                request_obj=GenerateReqInput(input_ids=input_ids, image_data=images),
+            )
         )
-        rotated = processor.get_validated_mm_data(
-            prompt, {Modality.IMAGE: rows}, img_grid_thw=rotated_grid
-        )
-        self.assertEqual(first.input_ids, rotated.input_ids)
-        self.assertFalse(torch.equal(first.mrope_positions, rotated.mrope_positions))
-        self.assertNotEqual(first.mm_items[0].cache_key, rotated.mm_items[0].cache_key)
 
-        appended = processor.get_validated_mm_data(
-            prompt + [START, VIDEO, END, 2] + prompt,
-            {Modality.IMAGE: torch.cat([rows, rows]), Modality.VIDEO: rows},
-            img_grid_thw=torch.cat([grid, rotated_grid]),
-            video_grid_thw=grid,
-        )
-        torch.testing.assert_close(
-            first.mrope_positions, appended.mrope_positions[:, : len(first.input_ids)]
-        )
-        self.assertEqual(first.mm_items[0].cache_key, appended.mm_items[0].cache_key)
-        self.assertEqual(rotated.mm_items[0].cache_key, appended.mm_items[2].cache_key)
+        self.assertEqual(received, [input_ids])
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))

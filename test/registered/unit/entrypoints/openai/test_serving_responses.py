@@ -46,6 +46,7 @@ from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
 )
+from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_detection import ReasoningToggleConfig
 from sglang.srt.runtime_context import (
@@ -893,6 +894,735 @@ class OutputItemsTestCase(CustomTestCase):
                 }
             ],
         )
+
+    def test_qwen4_call_unfinished_at_a_natural_stop_raises_the_typed_error(self):
+        serving = self.serving
+        output = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+        with patch.object(serving, "tool_call_parser", "qwen4"):
+            with self.assertRaises(ToolCallParseError) as raised:
+                serving._make_response_output_items(
+                    self._function_tool_request(),
+                    output,
+                    tokenizer=Mock(),
+                    require_reasoning=False,
+                    finish_reason={"type": "stop", "matched": None},
+                )
+            self.assertEqual(raised.exception.error_type, "incomplete_tool_call")
+
+            output_items = serving._make_response_output_items(
+                self._function_tool_request(),
+                output,
+                tokenizer=Mock(),
+                require_reasoning=False,
+                finish_reason={"type": "length"},
+            )
+        (message,) = output_items
+        self.assertEqual(message.content[0].text, "On it. ")
+
+    def test_function_tool_call_extracted_via_parser(self):
+        serving = self.serving
+        fake_call = ToolCallItem(
+            tool_index=0, name="get_weather", parameters='{"city": "Beijing"}'
+        )
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
+        ) as parser_cls:
+            instance = parser_cls.return_value
+            instance.has_tool_call.return_value = True
+            instance.parse_non_stream.return_value = ("trailing text", [fake_call])
+            output_items = serving._make_response_output_items(
+                self._function_tool_request(),
+                "raw model output with <tool_call>",
+                tokenizer=Mock(),
+                require_reasoning=False,
+            )
+
+        tool_calls = [
+            item for item in output_items if isinstance(item, ResponseFunctionToolCall)
+        ]
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0].name, "get_weather")
+        self.assertEqual(tool_calls[0].arguments, '{"city": "Beijing"}')
+
+        message_items = [
+            item for item in output_items if isinstance(item, ResponseOutputMessage)
+        ]
+        self.assertEqual(len(message_items), 1)
+        self.assertEqual(message_items[0].content[0].text, "trailing text")
+
+    def test_prose_emitted_before_tool_call_item(self):
+        serving = self.serving
+        fake_call = ToolCallItem(
+            tool_index=0, name="get_weather", parameters='{"city": "Beijing"}'
+        )
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
+        ) as parser_cls:
+            instance = parser_cls.return_value
+            instance.has_tool_call.return_value = True
+            instance.parse_non_stream.return_value = (
+                "I'll check the weather.",
+                [fake_call],
+            )
+            output_items = serving._make_response_output_items(
+                self._function_tool_request(),
+                "raw model output",
+                tokenizer=Mock(),
+                require_reasoning=False,
+            )
+
+        types = [type(item).__name__ for item in output_items]
+        self.assertEqual(types, ["ResponseOutputMessage", "ResponseFunctionToolCall"])
+        self.assertEqual(output_items[0].phase, "commentary")
+
+    def test_required_tool_choice_parses_json_array_without_native_parser(self):
+        serving = self.serving
+        serving.tool_call_parser = None
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            tool_choice="required",
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {"type": "object"},
+                }
+            ],
+            store=False,
+        )
+        raw = '[{"name": "get_weather", "parameters": {"city": "Beijing"}}]'
+
+        output_items = serving._make_response_output_items(
+            request, raw, tokenizer=Mock(), require_reasoning=False
+        )
+
+        tool_calls = [
+            item for item in output_items if isinstance(item, ResponseFunctionToolCall)
+        ]
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0].name, "get_weather")
+        self.assertEqual(tool_calls[0].arguments, '{"city": "Beijing"}')
+        self.assertEqual(
+            [item for item in output_items if isinstance(item, ResponseOutputMessage)],
+            [],
+        )
+
+    def test_required_tool_choice_skips_json_fallback_for_native_parser(self):
+        """muse reports parses_required_natively, so required output must not
+        be pushed through the orjson JSON-array fallback (mirrors chat)."""
+        serving = self.serving
+        serving.tool_call_parser = "muse"
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            tool_choice="required",
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {"type": "object"},
+                }
+            ],
+            store=False,
+        )
+        raw = '[{"name": "get_weather", "parameters": {"city": "Beijing"}}]'
+
+        output_items = serving._make_response_output_items(
+            request, raw, tokenizer=Mock(), require_reasoning=False
+        )
+
+        self.assertEqual(
+            [
+                item
+                for item in output_items
+                if isinstance(item, ResponseFunctionToolCall)
+            ],
+            [],
+        )
+        message_items = [
+            item for item in output_items if isinstance(item, ResponseOutputMessage)
+        ]
+        self.assertEqual(len(message_items), 1)
+        self.assertEqual(message_items[0].content[0].text, raw)
+
+    def test_no_tool_call_extraction_when_tool_choice_none(self):
+        serving = self.serving
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            store=False,
+            tool_choice="none",
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {"type": "object"},
+                }
+            ],
+        )
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
+        ) as parser_cls:
+            output_items = serving._make_response_output_items(
+                request,
+                "just a plain answer",
+                tokenizer=Mock(),
+                require_reasoning=False,
+            )
+            parser_cls.assert_not_called()
+
+        self.assertEqual(len(output_items), 1)
+        self.assertIsInstance(output_items[0], ResponseOutputMessage)
+
+
+class InklingOutputItemsTestCase(CustomTestCase):
+    """Inkling output items come from sampled token IDs in both response modes."""
+
+    def setUp(self):
+        self.serving = make_serving()
+        self.serving.tokenizer_manager.tokenizer = None
+        self.serving.chat_encoding_spec = "inkling"
+        self.serving.reasoning_parser = self.serving.tool_call_parser = "inkling"
+        self.serving._encoding_adapter = self.serving._build_chat_encoding_adapter()
+        self.request = ResponsesRequest(
+            model="x",
+            input="weather?",
+            stream=True,
+            store=False,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "weather",
+                    "parameters": {"type": "object"},
+                }
+            ],
+        )
+
+    @staticmethod
+    def _output_ids() -> list[int]:
+        from sglang.srt.parser.inkling_renderer import load_tml_renderers
+
+        tokenizer = load_tml_renderers().tokenizer
+        special, text = tokenizer.encode_special, tokenizer.encode_ordinary
+        return [
+            special("message_model"),
+            special("content_thinking"),
+            *text("plan"),
+            special("end_message"),
+            special("message_model"),
+            special("content_text"),
+            *text("see <|end_message|> here"),
+            special("end_message"),
+            special("message_model"),
+            *text("weather"),
+            special("content_invoke_tool_json"),
+            *text('{"name":"weather","args":{"city":"SF"}}'),
+            special("end_message"),
+            special("content_model_end_sampling"),
+        ]
+
+    @staticmethod
+    def _summary(items: list[dict]) -> list[tuple]:
+        summary = []
+        for item in items:
+            if item["type"] == "function_call":
+                summary.append((item["name"], orjson.loads(item["arguments"])))
+            else:
+                summary.append((item["type"], item["content"][0]["text"]))
+        return summary
+
+    def test_stream_and_non_stream_items_match(self):
+        output_ids = self._output_ids()
+        finish = {"type": "stop", "matched": output_ids[-1]}
+        expected = [
+            ("reasoning", "plan"),
+            ("message", "see <|end_message|> here"),
+            ("weather", {"city": "SF"}),
+        ]
+        items = self.serving._make_response_output_items(
+            self.request,
+            "",
+            Mock(),
+            require_reasoning=False,
+            output_ids=output_ids,
+            finish_reason=finish,
+        )
+        self.assertEqual(self._summary([i.model_dump() for i in items]), expected)
+
+        for split in (3, len(output_ids) // 2, len(output_ids) - 2):
+            with self.subTest(split=split):
+                chunks = []
+                for ids, finish_reason in (
+                    (output_ids[:split], None),
+                    (output_ids, finish),
+                ):
+                    chunk = engine_chunk("", len(ids))
+                    chunk["output_ids"] = ids
+                    chunk["meta_info"]["finish_reason"] = finish_reason
+                    chunks.append(chunk)
+                events = StreamFixture(self.serving, self.request).run(chunks)
+                output = event_payloads(events)[-1]["response"]["output"]
+                self.assertEqual(self._summary(output), expected)
+
+    def test_required_tool_choice_parses_json_array_without_native_parser(self):
+        """With only the Inkling reasoning parser, required/named tool output is
+        the generic JSON array and must still become function_call items."""
+        from sglang.srt.parser.inkling_renderer import load_tml_renderers
+
+        self.serving.tool_call_parser = None
+        self.serving._encoding_adapter = self.serving._build_chat_encoding_adapter()
+        tokenizer = load_tml_renderers().tokenizer
+        special, text = tokenizer.encode_special, tokenizer.encode_ordinary
+        thinking = [
+            special("message_model"),
+            special("content_thinking"),
+            *text("plan"),
+            special("end_message"),
+        ]
+        calls = text(
+            '[{"name": "weather", "parameters": {"city": "SF"}}, '
+            '{"name": "weather", "parameters": {"city": "NYC"}}]'
+        )
+        eos = special("content_model_end_sampling")
+        # Headerless after thinking, or framed as a text message as the Inkling
+        # constraint frame samples it.
+        shapes = {
+            "headerless": [*thinking, *calls, eos],
+            "framed": [
+                *thinking,
+                special("message_model"),
+                special("content_text"),
+                *calls,
+                special("end_message"),
+                eos,
+            ],
+        }
+        expected = [
+            ("reasoning", "plan"),
+            ("weather", {"city": "SF"}),
+            ("weather", {"city": "NYC"}),
+        ]
+
+        for shape, output_ids in shapes.items():
+            finish = {"type": "stop", "matched": eos}
+            # Engine chunks may batch tokens; arguments must not depend on where
+            # the JSON payload is split, including a final stop-only chunk.
+            chunkings = {
+                "per_token": list(range(1, len(output_ids) + 1)),
+                "stop_only_last_chunk": [len(output_ids) - 1, len(output_ids)],
+                "single_terminal_chunk": [len(output_ids)],
+            }
+            for tool_choice in ("required", {"type": "function", "name": "weather"}):
+                request = self.request.model_copy(update={"tool_choice": tool_choice})
+                with self.subTest(shape=shape, tool_choice=tool_choice, stream=False):
+                    items = self.serving._make_response_output_items(
+                        request,
+                        "",
+                        Mock(),
+                        require_reasoning=False,
+                        output_ids=output_ids,
+                        finish_reason=finish,
+                    )
+                    self.assertEqual(
+                        self._summary([i.model_dump() for i in items]), expected
+                    )
+                for chunking, ends in chunkings.items():
+                    with self.subTest(
+                        shape=shape, tool_choice=tool_choice, stream=chunking
+                    ):
+                        chunks = []
+                        for end in ends:
+                            chunk = engine_chunk("", end)
+                            chunk["output_ids"] = output_ids[:end]
+                            chunk["meta_info"]["finish_reason"] = (
+                                finish if end == len(output_ids) else None
+                            )
+                            chunks.append(chunk)
+                        events = StreamFixture(self.serving, request).run(chunks)
+                        output = event_payloads(events)[-1]["response"]["output"]
+                        self.assertEqual(self._summary(output), expected)
+
+
+class ChatEncodingAdapterDispatchTestCase(CustomTestCase):
+    @staticmethod
+    def _hooks():
+        from sglang.srt.entrypoints.openai import chat_encoding_adapters
+
+        return chat_encoding_adapters.ChatOutputHooks(
+            thinking_requested=Mock(),
+            tool_call_parsing_active=Mock(),
+            history_tool_calls_count=Mock(),
+            tool_call_id=Mock(),
+            effective_tools=Mock(),
+            split_assistant_prefix=Mock(),
+            append_assistant_prefix=Mock(),
+        )
+
+    def test_only_a_selected_inkling_encoding_requires_tml_renderers(self):
+        """Serving another model must not need tml-renderers, while selecting
+        Inkling must still fail at construction when it is missing."""
+        from sglang.srt.entrypoints.openai import chat_encoding_adapters
+        from sglang.srt.parser.inkling_renderer import load_tml_renderers
+
+        load_tml_renderers.cache_clear()
+        self.addCleanup(load_tml_renderers.cache_clear)
+
+        def ctx(encoding):
+            return chat_encoding_adapters.ChatEncodingAdapterContext(
+                chat_encoding_spec=encoding,
+                tokenizer=None,
+                reasoning_parser="inkling",
+                tool_call_parser="inkling",
+                chat_hooks=self._hooks(),
+                hf_config=SimpleNamespace(model_type="kimi_k3"),
+                model_path="model",
+                revision=None,
+            )
+
+        with patch.dict(sys.modules, {"tml_renderers": None}):
+            self.assertIsNone(
+                chat_encoding_adapters.build_chat_encoding_adapter(ctx("dsv32"))
+            )
+            self.assertIsNotNone(
+                chat_encoding_adapters.build_chat_encoding_adapter(ctx("kimi_k3"))
+            )
+            with self.assertRaises(ImportError):
+                chat_encoding_adapters.build_chat_encoding_adapter(ctx("inkling"))
+
+    def test_inkling_parser_cannot_be_mixed_with_another_parser(self):
+        from sglang.srt.entrypoints.openai.serving_inkling import (
+            InklingChatEncodingAdapter,
+        )
+
+        for reasoning_parser, tool_call_parser in (
+            ("inkling", "qwen"),
+            ("qwen3", "inkling"),
+        ):
+            with self.subTest(reasoning=reasoning_parser, tool=tool_call_parser):
+                with self.assertRaises(ValueError):
+                    InklingChatEncodingAdapter(
+                        tokenizer=None,
+                        reasoning_parser=reasoning_parser,
+                        tool_call_parser=tool_call_parser,
+                        chat_hooks=self._hooks(),
+                    )
+        for reasoning_parser, tool_call_parser in (("inkling", None), (None, None)):
+            with self.subTest(reasoning=reasoning_parser, tool=tool_call_parser):
+                InklingChatEncodingAdapter(
+                    tokenizer=None,
+                    reasoning_parser=reasoning_parser,
+                    tool_call_parser=tool_call_parser,
+                    chat_hooks=self._hooks(),
+                )
+
+    def test_inkling_adapter_rejects_a_served_tokenizer_with_other_ids(self):
+        """The served tokenizer detokenizes and matches stops, while prompts and
+        outputs go through tml-renderers; a vocabulary that differs must fail boot."""
+        from sglang.srt.entrypoints.openai.serving_inkling import (
+            InklingChatEncodingAdapter,
+        )
+        from sglang.srt.parser.inkling_renderer import load_tml_renderers
+
+        tml = load_tml_renderers().tokenizer
+
+        def served(shift_token=None, ordinary=tml.encode_ordinary):
+            # Only encode(), as on the tiktoken tokenizer wrapper.
+            def encode(text, add_special_tokens):
+                if text.startswith("<|") and text.endswith("|>"):
+                    return [tml.encode_special(text[2:-2]) + (text == shift_token)]
+                return list(ordinary(text))
+
+            return SimpleNamespace(encode=encode)
+
+        build = functools.partial(
+            InklingChatEncodingAdapter,
+            reasoning_parser="inkling",
+            tool_call_parser="inkling",
+            chat_hooks=self._hooks(),
+        )
+        build(tokenizer=served())
+        with self.assertRaisesRegex(ValueError, "<\\|end_message\\|>"):
+            build(tokenizer=served(shift_token="<|end_message|>"))
+        with self.assertRaisesRegex(ValueError, "ordinary text"):
+            build(tokenizer=served(ordinary=lambda text: tml.encode_ordinary(text)[1:]))
+
+    def test_responses_adapter_hooks_belong_to_the_handler(self):
+        """The Responses handler reuses the adapter from its base init; its
+        chat hooks must belong to that handler, not to another instance."""
+        from sglang.srt.entrypoints.openai import (
+            chat_encoding_adapters,
+            serving_inkling,
+        )
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
+        with (
+            patch.object(
+                OpenAIServingChat, "_resolve_chat_encoding_spec", return_value="inkling"
+            ),
+            patch.object(serving_inkling, "check_served_tokenizer"),
+            patch.object(
+                chat_encoding_adapters,
+                "build_chat_encoding_adapter",
+                wraps=chat_encoding_adapters.build_chat_encoding_adapter,
+            ) as build,
+        ):
+            serving = make_serving()
+
+        hooks = build.call_args.args[0].chat_hooks
+        self.assertIs(hooks.tool_call_id.__self__, serving)
+        self.assertIsNotNone(serving._encoding_adapter)
+
+
+class HarmonyResponsesTestCase(CustomTestCase):
+    def test_developer_message_skips_unsupported_tool_types(self):
+        from sglang.srt.entrypoints.harmony_utils import get_developer_message
+        from sglang.srt.entrypoints.openai.protocol import ResponseTool
+
+        tools = [
+            ResponseTool(
+                type="function",
+                name="get_weather",
+                description="Look up weather.",
+                parameters={"type": "object"},
+            ),
+            ResponseTool(type="web_search"),
+            ResponseTool(type="namespace", name="codex"),
+            ResponseTool(type="mcp"),
+        ]
+        msg = get_developer_message(instructions="be helpful", tools=tools)
+        self.assertIsNotNone(msg)
+
+
+class StatusFromFinishReasonTestCase(CustomTestCase):
+    def test_only_length_maps_to_incomplete(self):
+        fn = OpenAIServingResponses._status_from_finish_reason
+        self.assertEqual(fn({"type": "length"}), "incomplete")
+        self.assertEqual(fn("length"), "incomplete")
+        for other in ({"type": "stop"}, {"type": "tool_calls"}, "stop", None):
+            self.assertEqual(fn(other), "completed", other)
+
+
+class BuildOutputTextLogprobsTestCase(CustomTestCase):
+    def test_tokens_and_top_logprobs_are_converted(self):
+        meta_info = {
+            "output_token_logprobs": [(-0.1, 10, "Hello"), (-0.2, 11, " world")],
+            "output_top_logprobs": [
+                [(-0.1, 10, "Hello"), (-2.0, 12, "Hi")],
+                [(-0.2, 11, " world"), (-3.0, 13, " earth")],
+            ],
+        }
+        out = _build_output_text_logprobs(meta_info)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0].token, "Hello")
+        self.assertEqual(out[0].logprob, -0.1)
+        self.assertEqual(out[0].bytes, list("Hello".encode("utf-8")))
+        self.assertEqual(len(out[0].top_logprobs), 2)
+        self.assertEqual(out[0].top_logprobs[0].token, "Hello")
+        self.assertEqual(out[1].token, " world")
+
+    def test_no_top_logprobs_yields_empty_lists(self):
+        meta_info = {
+            "output_token_logprobs": [(-0.5, 7, "hi")],
+            "output_top_logprobs": None,
+        }
+        out = _build_output_text_logprobs(meta_info)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].top_logprobs, [])
+
+
+class ChatToolChoiceConversionTestCase(CustomTestCase):
+    def test_conversion(self):
+        fn = OpenAIServingResponses._chat_tool_choice
+        for s in ("auto", "required", "none"):
+            self.assertEqual(fn(s), s)
+        # Input is an effective_tool_choice() result, so the only object form
+        # reaching here is a named function; degrading the rest to "auto"
+        # happens there, once, so the echoed and the honored value agree.
+        self.assertEqual(
+            fn({"type": "function", "name": "get_weather"}),
+            {"type": "function", "function": {"name": "get_weather"}},
+        )
+
+
+class EnginePassthroughTestCase(CustomTestCase):
+    """Both flags cross hops with no type contract, and dropping either fails
+    silently."""
+
+    def _capture(self, serving, request, raw_request=None):
+        # Let the real _process_messages run: it is the hop that turns
+        # skip_special_tokens off, so mocking it would make that assertion vacuous.
+        # chat_template_name=None routes it through the tokenizer's template
+        # (mocked) instead of the conversation registry, which has no fixture entry.
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        captured = {}
+
+        async def fake_generate(
+            request_id,
+            request_prompt,
+            adapted_request,
+            sampling_params,
+            context,
+            **kwargs,
+        ):
+            captured["adapted_request"] = adapted_request
+            captured["sampling_params"] = sampling_params
+            context.append_output(
+                {
+                    "text": "ok",
+                    "meta_info": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "cached_tokens": 0,
+                    },
+                }
+            )
+            yield context
+
+        serving._generate_with_builtin_tools = fake_generate
+        asyncio.run(serving.create_responses(request, raw_request=raw_request))
+        return captured
+
+    def test_pd_routing_fields_forwarded_to_engine(self):
+        serving = make_serving()
+        raw_request = Mock(headers={"x-data-parallel-rank": "2"}, state=Mock())
+
+        captured = self._capture(
+            serving,
+            ResponsesRequest(
+                model="x",
+                input="hi",
+                bootstrap_host="10.0.0.1",
+                bootstrap_port=8998,
+                bootstrap_room=42,
+                routed_dp_rank=1,
+                disagg_prefill_dp_rank=0,
+                store=False,
+            ),
+            raw_request=raw_request,
+        )
+
+        adapted_request = captured["adapted_request"]
+        self.assertEqual(adapted_request.bootstrap_host, "10.0.0.1")
+        self.assertEqual(adapted_request.bootstrap_port, 8998)
+        self.assertEqual(adapted_request.bootstrap_room, 42)
+        self.assertEqual(adapted_request.routed_dp_rank, 2)
+        self.assertEqual(adapted_request.disagg_prefill_dp_rank, 0)
+
+    def test_require_reasoning_forwarded_when_reasoning_parser_configured(self):
+        serving = make_serving()
+        serving.reasoning_parser = "deepseek-r1"
+        serving.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="thinking", default_enabled=True
+        )
+
+        captured = self._capture(
+            serving, ResponsesRequest(model="x", input="hi", store=False)
+        )
+
+        self.assertTrue(captured["adapted_request"].require_reasoning)
+
+    def test_prefilled_think_template_opens_the_parser(self):
+        """``force_reasoning`` is a template property, not a request one, so it
+        drives the parser but never the engine flag -- as on the chat path."""
+        serving = make_serving()
+        serving.reasoning_parser = "deepseek-r1"
+        serving.template_manager.force_reasoning = True
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
+        ) as parser_cls:
+            parser_cls.return_value.parse_non_stream.return_value = (None, "hi")
+            serving._make_response_output_items(
+                ResponsesRequest(model="x", input="hi", store=False),
+                "hi",
+                tokenizer=Mock(),
+                require_reasoning=False,
+            )
+
+        self.assertTrue(parser_cls.call_args.kwargs["force_reasoning"])
+
+    def test_require_reasoning_false_without_reasoning_parser(self):
+        serving = make_serving()
+        serving.reasoning_parser = None
+
+        captured = self._capture(
+            serving, ResponsesRequest(model="x", input="hi", store=False)
+        )
+
+        self.assertFalse(captured["adapted_request"].require_reasoning)
+
+    def test_skip_special_tokens_disabled_for_tool_requests(self):
+        # _process_messages turns it off so tool-call markers survive detokenize;
+        # create_responses must re-apply it to the engine sampling dict.
+        serving = make_serving()
+        serving.tool_call_parser = "qwen"
+
+        captured = self._capture(
+            serving,
+            ResponsesRequest(
+                model="x",
+                input="weather",
+                store=False,
+                tools=[
+                    {
+                        "type": "function",
+                        "name": "get_weather",
+                        "parameters": {"type": "object"},
+                    }
+                ],
+            ),
+        )
+
+        self.assertFalse(captured["sampling_params"]["skip_special_tokens"])
+
+
+class CancelIdempotencyTestCase(CustomTestCase):
+    def test_cancelling_a_terminal_response_returns_it_not_an_error(self):
+        publish(
+            ServerArgs(model_path="dummy", enable_response_store=True), role="tokenizer"
+        )
+        from sglang.srt.entrypoints.openai.protocol import ResponsesResponse
+
+        for status in ("cancelled", "completed"):
+            serving = make_serving()
+            resp = ResponsesResponse.from_request(
+                ResponsesRequest(model="x", input="hi", store=False),
+                sampling_params={},
+                model_name="x",
+                created_time=0,
+                output=[],
+                status=status,
+                usage=None,
+            )
+            serving.response_store[resp.id] = resp
+
+            out = asyncio.run(serving.cancel_responses(resp.id))
+
+            self.assertIs(out, resp, status)
+            self.assertEqual(out.status, status)
+
+
+class StreamingLogprobsRejectionTestCase(CustomTestCase):
+    def test_stream_with_logprobs_include_rejected(self):
+        import orjson
+
+        serving = make_serving()
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            store=False,
+            stream=True,
+            include=["message.output_text.logprobs"],
+        )
+        result = asyncio.run(serving.create_responses(request))
+        self.assertEqual(result.status_code, 400)
+        body = orjson.loads(result.body)
+        self.assertIn("streaming mode", body["error"]["message"])
 
 
 STORE_DISABLED_MESSAGE = (

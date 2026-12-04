@@ -994,7 +994,7 @@ class KVCacheConfigurator:
                 "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
                 "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
-                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
         return _InitializedPools(
             req_to_token_pool=req_to_token_pool,
@@ -1610,7 +1610,7 @@ class KVCacheConfigurator:
                 "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
                 "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
                 "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
-                "{nvfp4, fp4_mx_block16}."
+                "{nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -3001,6 +3001,7 @@ class KVCacheConfigurator:
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
