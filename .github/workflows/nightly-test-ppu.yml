@@ -64,6 +64,9 @@ on:
       deepgemm_seed_run:
         type: string
         default: ''
+      deepgemm_seed_source_sha:
+        type: string
+        default: ''
       skip_wheel_build:
         type: boolean
         default: false
@@ -525,6 +528,7 @@ jobs:
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_DEEPGEMM_CACHE_AB: ${{ inputs.deepgemm_cache_ab }}
       PPU_CI_DEEPGEMM_SEED_RUN: ${{ inputs.deepgemm_seed_run }}
+      PPU_CI_DEEPGEMM_SEED_SOURCE_SHA: ${{ inputs.deepgemm_seed_source_sha }}
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
       PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -652,6 +656,7 @@ jobs:
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_DEEPGEMM_CACHE_AB: ${{ inputs.deepgemm_cache_ab }}
       PPU_CI_DEEPGEMM_SEED_RUN: ${{ inputs.deepgemm_seed_run }}
+      PPU_CI_DEEPGEMM_SEED_SOURCE_SHA: ${{ inputs.deepgemm_seed_source_sha }}
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
       PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}

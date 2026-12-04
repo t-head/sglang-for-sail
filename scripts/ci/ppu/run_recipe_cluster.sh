@@ -518,13 +518,23 @@ mv -- "${cleanup_state}.tmp" "$cleanup_state"
 [[ -s "$cleanup_state" ]]
 mkdir -m 0700 -- "$stage_dir"
 seed_run=${PPU_CI_DEEPGEMM_SEED_RUN:-}
+seed_source_sha=${PPU_CI_DEEPGEMM_SEED_SOURCE_SHA:-$PPU_CI_SOURCE_SHA}
 if [[ -n "$seed_run" ]]; then
     [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${EXPECTED_IMAGE_DIGEST:?}" == sha256:* ]]
     [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]
+    [[ "$seed_source_sha" =~ ^[0-9a-f]{40}$ ]]
     if [[ "$seed_run" == record ]]; then
+        [[ "$seed_source_sha" == "$PPU_CI_SOURCE_SHA" ]]
         seed_run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    elif [[ "$seed_source_sha" != "$PPU_CI_SOURCE_SHA" ]]; then
+        # The two-PR experiment varies only its CI control files.
+        git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$seed_source_sha"
+        git diff --quiet "$seed_source_sha" "$PPU_CI_SOURCE_SHA" -- . \
+            ':(exclude).github/workflows/pr-test-ppu.yml' \
+            ':(exclude).github/workflows/nightly-test-ppu.yml' \
+            ':(exclude)scripts/ci/ppu/run_recipe_cluster.sh'
     fi
-    seed_parent="$root/.deepgemm-seeds/$seed_run/$PPU_CI_SOURCE_SHA/$PPU_CI_RECIPE_IMAGE_KEY/$PPU_CI_BOARD/$RECIPE_PPU_COUNT"
+    seed_parent="$root/.deepgemm-seeds/$seed_run/$seed_source_sha/$PPU_CI_RECIPE_IMAGE_KEY/$PPU_CI_BOARD/$RECIPE_PPU_COUNT"
     if [[ "$PPU_CI_DEEPGEMM_SEED_RUN" != record ]]; then
         seed_source="$seed_parent/$MODEL_KEY"
         [[ -d "$seed_source" && ! -L "$seed_source" ]]
