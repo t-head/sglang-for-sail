@@ -2813,6 +2813,9 @@ class Envs:
     SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8 = EnvBoolWithAlias(
         True, deprecated_name="SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"
     )
+    # Use Sail/PPU SM89 native small-head (1 <= num_heads <= 16) FlashMLA sparse
+    # attention instead of padding Q (and attn_sink) up to 64 heads.
+    SGLANG_OPT_SAIL_FLASHMLA_SMALL_HEADS = EnvBool(True)
     # Shared SAIL PLA switch for eligible GDN/KDA prefill and existing
     # decode/MTP paths. PPU initialization defaults it to True; explicit 0
     # selects Triton. Unsupported PLA shapes, mapped MIS outputs, checkpoints
