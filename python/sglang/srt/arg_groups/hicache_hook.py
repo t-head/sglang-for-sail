@@ -200,6 +200,15 @@ def resolve_storage_layout_compatibility(server_args: Any):
         # DCP MLA pages support Mooncake multi-buffer transfers. Keep startup
         # and runtime attachment on the same requested host layout.
         return
+    # Keep layer_first: the Indexer LayerSplit per-layer backup path does
+    # not implement page_first; Mooncake can transfer its layer buffers.
+    if (
+        cfg.hicache_storage_backend == "mooncake"
+        and cfg.hicache_mem_layout == "layer_first"
+        and cfg.enable_dsa_cache_layer_split
+        and cfg.hicache_io_backend == "kernel"
+    ):
+        return
     if (
         cfg.hicache_storage_backend not in ("mooncake", "npu_memcache")
         or cfg.hicache_mem_layout != "layer_first"

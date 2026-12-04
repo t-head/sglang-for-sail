@@ -469,6 +469,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"_page{storage_config.logical_page_size}"
                     f"_pp{storage_config.pp_size}_cp{storage_config.attn_cp_size}"
                 )
+            if storage_config is not None and storage_config.layer_shard_size > 1:
+                if not (
+                    0
+                    <= storage_config.layer_shard_rank
+                    < storage_config.layer_shard_size
+                ):
+                    raise ValueError("Invalid Mooncake layer shard rank")
+                config_prefix_parts.append(
+                    f"layershard-{storage_config.layer_shard_size}-{storage_config.layer_shard_rank}"
+                )
             if config_prefix_parts:
                 self.config_prefix = "_".join(config_prefix_parts)
                 logger.info(f"Using Mooncake config prefix: {self.config_prefix}")

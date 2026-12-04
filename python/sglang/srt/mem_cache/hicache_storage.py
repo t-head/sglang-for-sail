@@ -44,6 +44,8 @@ class HiCacheStorageConfig:
     dcp_size: int = 1
     dcp_rank: int = 0
     logical_page_size: Optional[int] = None
+    layer_shard_size: int = 1
+    layer_shard_rank: int = 0
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
