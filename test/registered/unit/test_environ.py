@@ -58,6 +58,12 @@ class TestEnvField(unittest.TestCase):
         envs.SGLANG_TEST_RETRACT.clear()
         self.addCleanup(envs.SGLANG_TEST_RETRACT.clear)
 
+    @patch.dict(os.environ)
+    def test_sail_pla_cuda_defaults_to_false(self):
+        os.environ.pop("SGLANG_SAIL_PLA_CUDA", None)
+        os.environ.pop("SGLANG_SAIL_FLA_CUDA", None)
+        self.assertFalse(envs.SGLANG_SAIL_PLA_CUDA.get())
+
     def test_set_get_clear_is_set(self):
         self.assertFalse(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)

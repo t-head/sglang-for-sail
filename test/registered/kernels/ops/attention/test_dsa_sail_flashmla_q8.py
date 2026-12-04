@@ -242,6 +242,9 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
         ):
             view = ResolvedView(
                 SimpleNamespace(
+                    _model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(qk_rope_head_dim=64)
+                    ),
                     kv_cache_dtype="fp8_e4m3",
                     attention_backend="dsa",
                     prefill_attention_backend=None,
