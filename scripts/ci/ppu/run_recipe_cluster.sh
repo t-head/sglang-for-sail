@@ -310,7 +310,10 @@ EXEC_TIMEOUT_MINUTES=""
 RECIPE_NNODES=${RECIPE_NNODES:-1}
 [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
 case "$mode" in
-    fast_sanity|model_sanity)
+    fast_sanity|model_sanity|e2e-perf)
+        if [[ "$mode" == e2e-perf ]]; then
+            (( RECIPE_NNODES > 1 )) && [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
+        fi
         [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
         export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
         case "$PPU_CI_BOARD" in

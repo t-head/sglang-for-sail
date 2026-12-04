@@ -56,3 +56,55 @@ tiers:
         warmup_count_by_concurrency:
           1: 2
           16: 8
+  e2e-perf:
+    pd:
+      nodes:
+        prefill-0: {rank: 0, devices: 8}
+        prefill-1: {rank: 1, devices: 8}
+        decode-0: {rank: 2, devices: 8}
+        decode-1: {rank: 3, devices: 8}
+      roles:
+        prefill-0:
+          preset: pd_prefill
+          placements:
+            - {node: prefill-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+          port: 2000
+          nccl_port: 2020
+          bootstrap_port: 2030
+        prefill-1:
+          preset: pd_prefill
+          placements:
+            - {node: prefill-1, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+          port: 2000
+          nccl_port: 2020
+          bootstrap_port: 2030
+        decode:
+          preset: pd_decode
+          placements:
+            - {node: decode-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+            - {node: decode-1, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+          port: 2000
+          nccl_port: 2020
+          bootstrap_port: 2030
+          dist_port: 2040
+      router: {node: prefill-0, port: 8008, policy: round_robin}
+      network: {host_network: true, rdma: true}
+      ready_timeout_s: 3600
+      request_timeout_s: 3600
+    stages:
+      - id: bench-100k-1k-c128-prefix97
+        kind: bench
+        engine: sglang_bench
+        input:
+          input_length: 102400
+          output_length: 1024
+          range_ratio: 1.0
+          prefix_length: 99328
+        concurrencies: [128]
+        request_count: 1280
+        warmup_count: 32
+        seed: 42
+        ignore_eos: true
+        cache: enabled
+        timeout_s: 1800
+        repeats: 1

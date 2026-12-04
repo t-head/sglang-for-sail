@@ -501,6 +501,7 @@ cd /workspace/source
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
 export PPU_CI_WHEEL_DIR="$PWD/wheels" PPU_CI_RECIPE_SOURCE_DIR="$PWD"
 [[ $(git rev-parse HEAD) == "${PPU_CI_SOURCE_SHA:?}" ]]
+case "${TIER:?}" in fast_sanity|model_sanity|e2e-perf|legacy) ;; *) exit 2 ;; esac
 if [[ "$TIER" == legacy ]]; then
     export SGLANG_TEST_METRICS_FILE="$PPU_CI_ARTIFACT_DIR/suite-metrics.jsonl"
     run_pod_workload bash scripts/ci/ppu/build_and_test.sh legacy
