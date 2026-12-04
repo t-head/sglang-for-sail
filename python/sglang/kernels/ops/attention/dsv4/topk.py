@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_sail, is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
@@ -93,12 +94,27 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
 @cache_once
 def _jit_topk_bf16_small_module():
     args = make_cpp_args(is_arch_support_pdl())
+    # The Pass-2 sink-bin removal is validated on the SAIL PPU only; this flag
+    # keeps the original formulation on every NVIDIA/other build (SM90/SM100
+    # included, where the sink bin is the tuned path).
+    flags = ["-DSGL_DSV4_INDEXER_TOPK_TAIL_SAIL"] if get_platform().is_sail else []
     return load_jit(
         make_name("topk_bf16_small"),
         *args,
+        extra_cuda_cflags=flags,
         cuda_files=["deepseek_v4/topk_bf16_small.cuh"],
         cuda_wrappers=[("topk_transform", f"TopKBF16Kernel<{args}>::transform")],
     )
+
+
+@cache_once
+def _bf16_sparse_page_topk_backend() -> bool:
+    """Whether the SAIL PPU DeepSelect wheel provides the page-transformed bf16
+    top-k the sparse consumer uses (``page_size == CANDIDATE_BLOCK_SIZE``). Off
+    SAIL (or without the wheel) the dedicated JIT kernel below runs unchanged."""
+    from .. import deep_select
+
+    return get_platform().is_sail and deep_select._wheel_available()
 
 
 def topk_transform_bf16_small(
@@ -118,7 +134,37 @@ def topk_transform_bf16_small(
     ``min(k, seq_lens[b])``. Selection is exact (two radix passes over the raw
     bf16 bytes locate the k-th largest value); which of the elements equal to
     it fill the last slots is arbitrary. NaN scores are not supported.
+
+    On PPU the DeepSelect wheel performs the same page-transformed bf16 top-k;
+    it is value-equivalent to the JIT kernel (ties broken arbitrarily either way)
+    and several times faster, so it takes the sparse consumer's 16384-wide path.
     """
+    if (
+        page_size == CANDIDATE_BLOCK_SIZE
+        and scores.dtype == torch.bfloat16
+        and _bf16_sparse_page_topk_backend()
+    ):
+        # The wheel's own fused page transform; the high-level wrapper emulates the
+        # page-table gather in torch, which costs far more than the kernel here.
+        from deep_select.interface import topk_page_transform as wheel_page_topk
+
+        from .. import deep_select
+
+        end = seq_lens.reshape(-1)
+        if end.stride(0) != 1:
+            end = end.contiguous()
+        wheel_page_topk(
+            deep_select._wheel_scores(scores),
+            out_page_indices.shape[1],
+            page_table=page_table,
+            page_size=page_size,
+            end=end,
+            sorted_index=False,
+            output_idx=out_page_indices,
+            idx_oob_fill_value=-1,
+            abort_when_nan_found=False,
+        )
+        return
     _jit_topk_bf16_small_module().topk_transform(
         scores, seq_lens, page_table, out_page_indices, page_size
     )
