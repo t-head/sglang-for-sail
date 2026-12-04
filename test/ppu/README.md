@@ -10,16 +10,21 @@ For runner orchestration, cluster provisioning, and CI labels, see [`scripts/ci/
 
 ## CI Coverage Summary
 
-Each combination is a recipe, hardware, variant, and preset. Hard-gated counts
-the union of PR core and Nightly with a committed accuracy golden. PR on-change
-can overlap with Nightly. Nightly without golden tracks runs with a pending accuracy baseline.
-Static only counts catalog combinations outside the displayed PR and Nightly lanes.
+Each combination is a recipe, hardware, variant, and preset.
+
+- **PR core** is the default `fast_sanity` selection for a general code PR.
+- **PR on-change** adds 810E `fast_sanity` combinations when their Recipe, policy, or golden changes.
+- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. Conditional PR and baseline-only Nightly combinations qualify when they also have one of those gates.
+- **Nightly without golden** counts Nightly combinations with a pending accuracy baseline.
+- **Static only** counts catalog combinations outside the displayed PR and Nightly lanes.
 
 | Hardware | Defined | PR core | PR on-change | Nightly with golden | Nightly without golden | Hard-gated | Static only |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Zhenwu 810E | 22 | 2 | 5 | 0 | 8 | 2 (9.1%) | 10 |
 | Zhenwu M890 | 48 | 15 | 0 | 13 | 0 | 18 (37.5%) | 30 |
 | Total | 70 | 17 | 5 | 13 | 8 | 20 (28.6%) | 40 |
+
+For Zhenwu M890, **15 PR core + 13 Nightly with golden − 10 in both = 18 hard-gated** out of 48 (37.5%).
 
 ## Directory Layout
 

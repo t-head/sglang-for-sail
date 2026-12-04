@@ -4771,10 +4771,13 @@ def _render_ci_coverage_summary(
         by_hardware.setdefault(hardware, []).append(gates)
 
     rows: list[list[str]] = []
+    example: list[str] = []
     for hardware, combinations in [
         *sorted(by_hardware.items()),
         ("Total", list(catalog_gates.values())),
     ]:
+        pr_core = sum("PR core" in gates for gates in combinations)
+        nightly_golden = sum("nightly_golden" in gates for gates in combinations)
         hard_gated = sum(
             bool(gates & {"PR core", "nightly_golden"}) for gates in combinations
         )
@@ -4784,9 +4787,9 @@ def _render_ci_coverage_summary(
             [
                 hardware_names.get(hardware, hardware),
                 str(total),
-                str(sum("PR core" in gates for gates in combinations)),
+                str(pr_core),
                 str(sum("PR on-change" in gates for gates in combinations)),
-                str(sum("nightly_golden" in gates for gates in combinations)),
+                str(nightly_golden),
                 str(
                     sum(
                         "model_sanity" in gates and "nightly_golden" not in gates
@@ -4797,18 +4800,28 @@ def _render_ci_coverage_summary(
                 str(sum(not gates for gates in combinations)),
             ]
         )
-    return _render_md_table(
-        [
-            "Hardware",
-            "Defined",
-            "PR core",
-            "PR on-change",
-            "Nightly with golden",
-            "Nightly without golden",
-            "Hard-gated",
-            "Static only",
-        ],
-        rows,
+        if hardware == "zhenwu_m890":
+            overlap = pr_core + nightly_golden - hard_gated
+            example = [
+                "",
+                f"For Zhenwu M890, **{pr_core} PR core + {nightly_golden} Nightly with golden"
+                f" − {overlap} in both = {hard_gated} hard-gated** out of {total} ({hard_gate_rate:.1%}).",
+            ]
+    return (
+        _render_md_table(
+            [
+                "Hardware",
+                "Defined",
+                "PR core",
+                "PR on-change",
+                "Nightly with golden",
+                "Nightly without golden",
+                "Hard-gated",
+                "Static only",
+            ],
+            rows,
+        )
+        + example
     )
 
 
@@ -4963,10 +4976,13 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "## CI Coverage Summary",
         "",
-        "Each combination is a recipe, hardware, variant, and preset. Hard-gated counts",
-        "the union of PR core and Nightly with a committed accuracy golden. PR on-change",
-        "can overlap with Nightly. Nightly without golden tracks runs with a pending accuracy baseline.",
-        "Static only counts catalog combinations outside the displayed PR and Nightly lanes.",
+        "Each combination is a recipe, hardware, variant, and preset.",
+        "",
+        "- **PR core** is the default `fast_sanity` selection for a general code PR.",
+        "- **PR on-change** adds 810E `fast_sanity` combinations when their Recipe, policy, or golden changes.",
+        "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. Conditional PR and baseline-only Nightly combinations qualify when they also have one of those gates.",
+        "- **Nightly without golden** counts Nightly combinations with a pending accuracy baseline.",
+        "- **Static only** counts catalog combinations outside the displayed PR and Nightly lanes.",
         "",
         *_render_ci_coverage_summary(catalog_gates),
         "",

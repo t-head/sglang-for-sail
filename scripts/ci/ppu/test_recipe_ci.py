@@ -920,6 +920,8 @@ class RecipeContractTest(unittest.TestCase):
                 "| Zhenwu 810E | 3 | 1 | 1 | 0 | 2 | 1 (33.3%) | 1 |",
                 "| Zhenwu M890 | 2 | 1 | 0 | 2 | 0 | 2 (100.0%) | 0 |",
                 "| Total | 5 | 2 | 1 | 2 | 2 | 3 (60.0%) | 1 |",
+                "",
+                "For Zhenwu M890, **1 PR core + 2 Nightly with golden − 1 in both = 2 hard-gated** out of 2 (100.0%).",
             ],
         )
 
