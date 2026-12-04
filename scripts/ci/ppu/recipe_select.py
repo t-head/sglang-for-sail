@@ -111,7 +111,10 @@ def cluster_topology(
             )
         return (1, devices_per_node)
     if (
-        kind in {"multi_node", "multi_node_ep"}
+        (
+            kind in {"multi_node", "multi_node_ep"}
+            or (tier == "e2e-perf" and kind == "pd_disagg" and "pd_config" in resolved)
+        )
         and type(nodes) is int
         and nodes >= 2
         and devices_per_node == 8
@@ -162,16 +165,84 @@ def select(
         if DEFAULT_POLICY_ROOT != _BASE_DEFAULT_POLICY_ROOT
         else (REPO_ROOT / "test" / "ppu" / "policy")
     )
-    validate_paths(sorted(policy_root.rglob("*.yaml")), sglang_parser_mode="skip")
+    if tier != "e2e-perf":
+        validate_paths(
+            sorted(policy_root.rglob("*.yaml")),
+            sglang_parser_mode="skip",
+            policy_tier=tier,
+        )
     models: dict[str, Path] = {}
     policy_docs: dict[str, dict] = {}
+    requested_keys = (
+        {key.strip() for key in model_filter.split(",")} if model_filter else set()
+    )
     for path in sorted((policy_root / "models").glob("*.yaml")):
         if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", path.stem):
             raise ValueError("invalid policy model key")
-        doc = _load_yaml(path)
-        if tier in doc.get("tiers", {}):
+        try:
+            doc = _load_yaml(path)
+        except ValueError:
+            if tier != "e2e-perf":
+                raise
+            if path.stem in requested_keys:
+                models[path.stem], policy_docs[path.stem] = path, {}
+            continue
+        tiers = doc.get("tiers")
+        if (isinstance(tiers, dict) and tier in tiers) or (
+            tier == "e2e-perf"
+            and path.stem in requested_keys
+            and not isinstance(tiers, dict)
+        ):
             models[path.stem] = path
             policy_docs[path.stem] = doc
+
+    if tier == "e2e-perf":
+        requested = (
+            [key.strip() for key in model_filter.split(",")]
+            if model_filter
+            else list(models)
+        )
+        if model_filter and (
+            any(not key for key in requested)
+            or len(requested) != len(set(requested))
+            or set(requested) - set(models)
+        ):
+            raise ValueError(
+                "model filter must contain distinct policy model keys for this tier"
+            )
+        include = []
+        for key in requested:
+            pol_path, pol_doc = models[key], policy_docs[key]
+            declared_hw = pol_doc.get("hardware")
+            if (
+                hardware is not None
+                and isinstance(declared_hw, str)
+                and declared_hw in BOARD_BY_HARDWARE
+                and declared_hw != hardware
+            ):
+                if model_filter:
+                    raise ValueError(
+                        f"recipe policy {key!r} targets different hardware"
+                    )
+                continue
+            try:
+                rec_path = REPO_ROOT / pol_doc["recipe"]
+                resolved = resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
+                nodes, width = cluster_topology(
+                    pol_path, tier, resolved=resolved, recipe_doc=_load_yaml(rec_path)
+                )
+                if hardware is not None and resolved["hardware"] != hardware:
+                    raise ValueError("hardware mismatch")
+                if topology == "single_node" and nodes != 1:
+                    continue
+                if topology == "multi_node" and nodes < 2:
+                    continue
+                include.append(_matrix_entry(key, nodes, width, resolved["hardware"]))
+            except (ValueError, TypeError, KeyError, OSError, OverflowError):
+                include.append({"model": key, "validation_error": True})
+        if not include and topology == "all":
+            raise ValueError("no policies found for this tier")
+        return {"include": include}
 
     if model_filter:
         requested = [key.strip() for key in model_filter.split(",")]
@@ -333,7 +404,7 @@ def select(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("tier", choices=("fast_sanity", "model_sanity"))
+    parser.add_argument("tier", choices=("fast_sanity", "model_sanity", "e2e-perf"))
     parser.add_argument("--model-filter", default="")
     parser.add_argument("--changed-files-file", type=Path, default=None)
     parser.add_argument("--include-all-810e", action="store_true")

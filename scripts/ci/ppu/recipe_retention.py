@@ -238,7 +238,7 @@ def retain(environ) -> None:
         "attempt": environ["GITHUB_RUN_ATTEMPT"],
     }
     if (
-        index["tier"] not in {"fast_sanity", "model_sanity"}
+        index["tier"] not in {"fast_sanity", "model_sanity", "e2e-perf"}
         or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", index["model_key"])
         or not re.fullmatch(r"[0-9a-f]{40}", index["checkout_sha"])
         or not all(re.fullmatch(r"[0-9]+", index[key]) for key in ("run_id", "attempt"))
@@ -283,6 +283,17 @@ def retain(environ) -> None:
         if not partial:
             required.update(RESULT_FILES)
         entries = ["launcher.log", *RESULT_FILES, *OPTIONAL_FILES]
+        if index["tier"] == "e2e-perf":
+            for pattern in (
+                "results/bench-*.log",
+                "results/bench-*.jsonl",
+                "results/sglang_serve_*.log",
+                "results/router-validation.log",
+                "results/pd-*.json",
+            ):
+                for path in sorted(source_dir.glob(pattern)):
+                    if _is_safe_relative_regular_file(source_dir, path):
+                        entries.append(path.relative_to(source_dir).as_posix())
         for path in sorted(source_dir.glob("pod-status-worker-*.json")):
             if _is_safe_relative_regular_file(source_dir, path):
                 entries.append(path.relative_to(source_dir).as_posix())

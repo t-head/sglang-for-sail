@@ -7,6 +7,11 @@ on:
     types: [labeled, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      collection:
+        description: Recipe collection (performance uses tier e2e-perf)
+        type: choice
+        default: ptg
+        options: [ptg, e2e-perf]
       target_ref:
         description: Target branch or 40-char commit SHA (blank uses default/caller ref)
         type: string
@@ -94,31 +99,31 @@ permissions:
 concurrency:
   # Serialize Nightly runs per hardware pool; omitted hardware_filter on Nightly
   # defaults to zhenwu_m890 so legacy callers share sglang-ppu-nightly-m890.
-  group: ${{ (inputs.tier || 'model_sanity') == 'model_sanity' &&
+  group: ${{ inputs.collection != 'e2e-perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
     (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
     (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
     ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
      ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890') ||
      format('sglang-ppu-nightly-invalid-{0}', github.run_id)) ||
-    format('ppu-{0}-{1}-{2}', inputs.tier || 'model_sanity', github.ref, github.run_id) }}
+    format('ppu-{0}-{1}-{2}', inputs.collection == 'e2e-perf' && 'e2e-perf' || inputs.tier || 'model_sanity', github.ref, github.run_id) }}
   queue: max
 
 env:
   PPU_CI_K8S_CONFIG_SHA256: '08609857c83319190c9f01861e0714231bd787adf001bbe288760f22e25f0f14'
   GIT_CONFIG_NOSYSTEM: '1'
-  TIER: ${{ inputs.tier || 'model_sanity' }}
+  TIER: ${{ inputs.collection == 'e2e-perf' && 'e2e-perf' || inputs.tier || 'model_sanity' }}
 
 jobs:
   pr-gate:
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
-      (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' ||
+      (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' || inputs.tier == 'e2e-perf' ||
        github.event.action != 'labeled' ||
        contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name))
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: ${{ inputs.tier == 'fast_sanity' && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
+      label: ${{ (inputs.tier == 'e2e-perf' || inputs.collection == 'e2e-perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' && 'run-ci-ppu' || 'run-ci-ppu-nightly') }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
 
   pr-gate-multinode:
@@ -169,6 +174,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
@@ -221,7 +227,9 @@ jobs:
         run: |
           set -euo pipefail
           source=$(git rev-parse HEAD)
-          [[ -z "${APPROVED_SHA:-}" || "$source" == "$APPROVED_SHA" ]]
+          [[ -z "${APPROVED_SHA:-}" || "$source" == "$APPROVED_SHA" ]] || exit 1
+          case "$TIER" in fast_sanity|model_sanity|e2e-perf) ;; *) exit 2 ;; esac
+          printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
           if [[ -n "$INPUT_REF" && -n "$INPUT_TARGET_REF" && "$INPUT_REF" != "$INPUT_TARGET_REF" ]]; then
             echo "::error::Conflicting ref and target_ref inputs" >&2
             exit 1
@@ -271,7 +279,8 @@ jobs:
           deduped_noop=false
           if [[ "$has_multi_node" == true ]]; then
             multinode_ok=false
-            if [[ "${MULTINODE_APPROVED:-}" == true && "${MULTINODE_APPROVED_SHA:-}" == "$source" ]]; then
+            if [[ "$TIER" == e2e-perf && "${APPROVED_SHA:-}" == "$source" ]] ||
+               [[ "$TIER" != e2e-perf && "${MULTINODE_APPROVED:-}" == true && "${MULTINODE_APPROVED_SHA:-}" == "$source" ]]; then
               multinode_ok=true
             fi
             if [[ "$multinode_ok" != true ]]; then
@@ -457,7 +466,7 @@ jobs:
 
   evalscope-wheels:
     needs: plan
-    if: needs.plan.outputs.deduped-noop != 'true' && inputs.tier != 'fast_sanity'
+    if: needs.plan.outputs.deduped-noop != 'true' && inputs.tier != 'fast_sanity' && inputs.tier != 'e2e-perf' && inputs.collection != 'e2e-perf'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -499,7 +508,7 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-single-node == 'true' &&
-      (inputs.tier == 'fast_sanity' || needs.evalscope-wheels.result == 'success') &&
+      (inputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e-perf' || needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
@@ -513,6 +522,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
@@ -541,7 +551,7 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
-        if: inputs.tier != 'fast_sanity'
+        if: inputs.tier != 'fast_sanity' && needs.plan.outputs.tier != 'e2e-perf'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -568,6 +578,10 @@ jobs:
         id: cluster
         shell: bash
         run: |
+          if [[ "$RECIPE_VALIDATION_ERROR" == true ]]; then
+            echo "::error::Selected recipe validation failed before allocation"
+            exit 2
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
       - name: Guarantee cluster cleanup on cancel or interrupt
@@ -624,7 +638,7 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-810e == 'true' &&
-      (inputs.tier == 'fast_sanity' || needs.evalscope-wheels.result == 'success') &&
+      (inputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e-perf' || needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
@@ -638,6 +652,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
@@ -666,7 +681,7 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
-        if: inputs.tier != 'fast_sanity'
+        if: inputs.tier != 'fast_sanity' && needs.plan.outputs.tier != 'e2e-perf'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -693,6 +708,10 @@ jobs:
         id: cluster
         shell: bash
         run: |
+          if [[ "$RECIPE_VALIDATION_ERROR" == true ]]; then
+            echo "::error::Selected recipe validation failed before allocation"
+            exit 2
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
       - name: Guarantee cluster cleanup on cancel or interrupt
@@ -744,15 +763,16 @@ jobs:
   recipe-sanity-multinode:
     outputs:
       result: ${{ steps.cluster.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && 'success' || 'failure' }}
-    name: ${{ inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
+    name: ${{ needs.plan.outputs.tier == 'e2e-perf' && 'E2E Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
     needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels, recipe-sanity]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-multi-node == 'true' &&
-      needs.pr-gate-multinode.outputs.approved == 'true' &&
-      needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha &&
+      (needs.plan.outputs.tier == 'e2e-perf' ||
+       (needs.pr-gate-multinode.outputs.approved == 'true' &&
+        needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha)) &&
       needs.recipe-sanity.result != 'cancelled' &&
-      (inputs.tier == 'fast_sanity' || needs.evalscope-wheels.result == 'success') &&
+      (inputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e-perf' || needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
@@ -766,6 +786,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.multinode-models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: ${{ matrix.nnodes || 2 }}
@@ -794,7 +815,7 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
-        if: inputs.tier != 'fast_sanity'
+        if: inputs.tier != 'fast_sanity' && needs.plan.outputs.tier != 'e2e-perf'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -821,6 +842,10 @@ jobs:
         id: cluster
         shell: bash
         run: |
+          if [[ "$RECIPE_VALIDATION_ERROR" == true ]]; then
+            echo "::error::Selected recipe validation failed before allocation"
+            exit 2
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
       - name: Guarantee cluster cleanup on cancel or interrupt
@@ -908,7 +933,7 @@ jobs:
     needs: [pr-gate, plan, ppu-build, evalscope-wheels, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode, recipe-sanity-finish]
     if: >-
       always() && !cancelled() && github.repository == 't-head/sglang-for-sail' &&
-      (inputs.tier || 'model_sanity') == 'model_sanity' &&
+      inputs.collection != 'e2e-perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
       ((github.event_name == 'schedule' && startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/')) ||
        (github.event_name == 'workflow_dispatch' && inputs.model_filter == '' &&
         needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' &&
