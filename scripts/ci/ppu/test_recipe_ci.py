@@ -32,6 +32,7 @@ from ppu_recipe import (
     _load_yaml,
     _md_code,
     _redact_error_text,
+    _render_ci_coverage_summary,
     _scan_text,
     _validate_flag_list,
     golden_path_for,
@@ -875,6 +876,7 @@ class RecipeContractTest(unittest.TestCase):
             "python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md",
         )
         self.assertEqual(_scan_text(actual, context="test/ppu/README.md"), [])
+        self.assertIn("## CI Coverage Summary", actual)
         self.assertIn("## PR CI (`fast_sanity`)", actual)
         self.assertIn("## Nightly CI (`model_sanity`)", actual)
         self.assertIn("`default` (none)", actual)
@@ -887,6 +889,41 @@ class RecipeContractTest(unittest.TestCase):
             self.assertIn(f"[`{entry['model']}`]", fast_section)
         for entry in select("model_sanity", "")["include"]:
             self.assertIn(f"[`{entry['model']}`]", nightly_section)
+
+    def test_coverage_summary_deduplicates_hard_gates_and_tracks_pending_goldens(self):
+        catalog = {
+            ("a.yaml", "default", "zhenwu_m890", None): {
+                "fast_sanity",
+                "PR core",
+                "model_sanity",
+                "nightly_golden",
+            },
+            ("a.yaml", "default", "zhenwu_m890", "decode"): {
+                "model_sanity",
+                "nightly_golden",
+            },
+            ("b.yaml", "default", "zhenwu_810e", None): {
+                "fast_sanity",
+                "PR core",
+                "model_sanity",
+            },
+            ("b.yaml", "default", "zhenwu_810e", "decode"): {
+                "fast_sanity",
+                "PR on-change",
+                "model_sanity",
+            },
+            ("c.yaml", "default", "zhenwu_810e", None): set(),
+        }
+        self.assertEqual(
+            _render_ci_coverage_summary(catalog)[2:],
+            [
+                "| Zhenwu 810E | 3 | 1 | 1 | 0 | 2 | 1 (33.3%) | 1 |",
+                "| Zhenwu M890 | 2 | 1 | 0 | 2 | 0 | 2 (100.0%) | 0 |",
+                "| Total | 5 | 2 | 1 | 2 | 2 | 3 (60.0%) | 1 |",
+                "",
+                "For Zhenwu M890, **1 PR core + 2 Nightly with golden − 1 in both = 2 hard-gated** out of 2 (100.0%).",
+            ],
+        )
 
     def test_render_matrix_uses_enforced_accuracy_band(self):
         glm_policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
