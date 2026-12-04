@@ -201,6 +201,13 @@ def resolve_storage_layout_compatibility(server_args: Any):
         # and runtime attachment on the same requested host layout.
         return
     if (
+        cfg.hicache_storage_backend == "mooncake"
+        and cfg.hicache_mem_layout == "layer_first"
+        and cfg.enable_dsa_cache_layer_split
+        and cfg.hicache_io_backend == "kernel"
+    ):
+        return
+    if (
         cfg.hicache_storage_backend not in ("mooncake", "npu_memcache")
         or cfg.hicache_mem_layout != "layer_first"
     ):
