@@ -16,7 +16,7 @@ from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=90, suite="stage-a-test-1-gpu-ppu")
+register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
 
 _WHEEL_READY = is_sail() and torch.cuda.is_available() and ds._wheel_available()
 
@@ -83,7 +83,8 @@ class TestDeepSelectDecodePaged(CustomTestCase):
             self.assertTrue(torch.equal(valid, exp_valid))
             self.assertTrue(
                 torch.equal(
-                    got[row][valid].sort().values, expected[row][exp_valid].sort().values
+                    got[row][valid].sort().values,
+                    expected[row][exp_valid].sort().values,
                 )
             )
             if bool(valid.any()):
