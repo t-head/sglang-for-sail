@@ -122,6 +122,14 @@ test("release Fast Sanity authorizes only a fresh, unedited maintainer comment",
   comment.user.login = "maintainer";
   comment.body = "/rerun-failed-ci";
   assert.equal(await approved(f), false, "retry does not approve");
+
+  // The initial command precedes the label applied by the handler.
+  f.timeline[0].actor.login = "github-actions[bot]";
+  f.timeline[0].created_at = "2026-11-20T10:02:00Z";
+  comment.body = "/approve-ci";
+  assert.equal(await approved(f), false, "approval requires an existing label");
+  comment.body = "/tag-and-rerun-ci ppu";
+  assert.equal(await approved(f), true, "the maintainer's initial command approves the head");
 });
 
 test("reject stale, missing and withdrawn approvals", async () => {
