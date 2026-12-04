@@ -5856,6 +5856,10 @@ class DeepseekV4ForCausalLM(
                 "w8a8_int8",
                 "w8a8_fp8",
                 "w4a8_int8",
+                # mixed_precision_w4 assumes channelwise scales here. This
+                # rename also affects blockwise weight_scale_inv, so blockwise
+                # quantization is currently unsupported by this mapping.
+                "mixed_precision_w4",
             ):
                 name = name.replace(".weight_scale_inv", ".weight_scale")
 
