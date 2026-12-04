@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.weight_cache.protocol import (
     CacheConfig,
     UnsupportedQuantForIPCError,
@@ -346,6 +347,94 @@ class TestDaemonLaunchConfiguration(CustomTestCase):
 
 
 class TestIpcQuantAllowlist(CustomTestCase):
+    def test_kimi_online_w8a8_rejected_on_ppu(self):
+        kimi = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+        other = SimpleNamespace(architectures=["LlamaForCausalLM"])
+        for side in ("daemon", "client"):
+            with self.subTest(side=side), override_platform(is_sail=True):
+                with envs.SGLANG_PPU_DENSE_GEMM_MODE.override("w8a8"):
+                    with self.assertRaisesRegex(
+                        UnsupportedQuantForIPCError, "--weight-cache-mode off"
+                    ):
+                        check_ipc_quant_support("", None, where=side, hf_config=kimi)
+                    check_ipc_quant_support("", None, where=side, hf_config=other)
+                with envs.SGLANG_PPU_DENSE_GEMM_MODE.override("bf16"):
+                    check_ipc_quant_support("", None, where=side, hf_config=kimi)
+        with (
+            override_platform(is_sail=False),
+            envs.SGLANG_PPU_DENSE_GEMM_MODE.override("w8a8"),
+        ):
+            check_ipc_quant_support("", None, where="client", hf_config=kimi)
+
+    def test_kimi_online_w8a8_rejects_sharded_and_remote_loaders(self):
+        from sglang.srt.model_loader.loader import (
+            RemoteInstanceModelLoader,
+            ShardedStateLoader,
+        )
+
+        kimi_cfg = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+        )
+        load_cfg = SimpleNamespace(
+            model_loader_extra_config=None,
+            remote_instance_weight_loader_backend=None,
+        )
+        with (
+            override_platform(is_sail=True),
+            envs.SGLANG_PPU_DENSE_GEMM_MODE.override("w8a8"),
+        ):
+            with self.assertRaisesRegex(ValueError, "sharded_state"):
+                ShardedStateLoader(load_cfg).load_model(
+                    model_config=kimi_cfg, device_config=SimpleNamespace(device="cpu")
+                )
+            with self.assertRaisesRegex(ValueError, "remote_instance"):
+                RemoteInstanceModelLoader(load_cfg).load_model(
+                    model_config=kimi_cfg, device_config=SimpleNamespace(device="cpu")
+                )
+
+    def test_kimi_moe_merge_front_weights_skips_fp8_shared_projections(self):
+        from unittest.mock import patch
+
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        for fp8_gate_up, fp8_down in ((True, False), (False, True)):
+            with self.subTest(fp8_gate_up=fp8_gate_up, fp8_down=fp8_down):
+                moe = SimpleNamespace(
+                    use_latent_moe=True,
+                    shared_experts=SimpleNamespace(
+                        gate_up_proj=SimpleNamespace(
+                            quant_method=SimpleNamespace(
+                                channelwise_ppu_fp8=fp8_gate_up
+                            ),
+                            weight=torch.zeros((4, 4), dtype=torch.bfloat16),
+                        ),
+                        down_proj=SimpleNamespace(
+                            quant_method=SimpleNamespace(channelwise_ppu_fp8=fp8_down),
+                            weight=torch.zeros((4, 4), dtype=torch.bfloat16),
+                        ),
+                    ),
+                    gate=SimpleNamespace(
+                        weight=torch.zeros((4, 4), dtype=torch.bfloat16)
+                    ),
+                    routed_expert_down_proj=SimpleNamespace(
+                        weight=torch.zeros((4, 4), dtype=torch.bfloat16)
+                    ),
+                    _front_w=None,
+                )
+                with (
+                    override_platform(is_cuda=True, is_sail=True),
+                    patch(
+                        "sglang.srt.models.kimi_k3.get_moe_a2a_backend",
+                        return_value=SimpleNamespace(is_none=lambda: True),
+                    ),
+                    patch(
+                        "sglang.srt.models.kimi_k3._merge_weights_as_views"
+                    ) as merge_mock,
+                ):
+                    KimiK3MoE._merge_front_weights(moe)
+                    merge_mock.assert_not_called()
+                    self.assertIsNone(moe._front_w)
+
     def test_unquantized_is_supported(self):
         self.assertTrue(is_ipc_quant_supported("", None))
 
