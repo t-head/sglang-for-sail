@@ -14,7 +14,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-BACKEND_SHA = "96e25147971f5d2a04d828f8ad508cae38a4fa8a"
+BACKEND_SHA = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CONFIG_NAME = ".sglang-recipe-ci-v0523"
 PINNED_MODEL_REVISION_SPECS = {
     "glm-5.3": (
@@ -59,7 +59,13 @@ SETTINGS = {
 def staging_root(backend):
     # The pinned Action defines the shared staging mount. Read its contract
     # locally so the mount path never needs to appear in this repository.
-    manifest = (backend / "cluster-run/action.yml").read_text(encoding="utf-8")
+    stage_script = backend / "cluster-run/scripts/stage-source.sh"
+    manifest_path = (
+        stage_script
+        if stage_script.is_file() and not stage_script.is_symlink()
+        else backend / "cluster-run/action.yml"
+    )
+    manifest = manifest_path.read_text(encoding="utf-8")
     (root,) = re.findall(
         r'^\s*STAGE_TARBALL="(/[A-Za-z0-9_./-]+)/\$\{GITHUB_RUN_ID\}-',
         manifest,
@@ -173,7 +179,7 @@ def main():
     launcher = str(Path(__file__).resolve().with_name("run_recipe_cluster.sh"))
     os.execvpe(
         "bash",
-        ["bash", launcher],
+        ["bash", launcher, *sys.argv[1:]],
         {
             **os.environ,
             **values,

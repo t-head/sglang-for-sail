@@ -223,7 +223,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Verify the private staging configuration
@@ -330,7 +330,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -343,43 +343,102 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Orchestrate PPU Pod with private logs
+      - name: Prepare private Cluster Run inputs
+        id: prepare
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
+          mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
+      - name: Run PPU job via Cluster Run action
         id: cluster
+        if: success() && steps.prepare.outputs.ready == 'true'
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        with:
+          launch_mode: ${{ steps.prepare.outputs.launch_mode }}
+          nnodes: ${{ steps.prepare.outputs.nnodes }}
+          nproc_per_node: ${{ steps.prepare.outputs.nproc_per_node }}
+          command: ${{ steps.prepare.outputs.command }}
+          image: ${{ steps.prepare.outputs.image }}
+          namespace: ${{ steps.prepare.outputs.namespace }}
+          timeout_minutes: ${{ steps.prepare.outputs.timeout_minutes }}
+          host_volumes: ${{ steps.prepare.outputs.host_volumes }}
+          extra_env: ${{ steps.prepare.outputs.extra_env }}
+          source_dir: ${{ steps.prepare.outputs.source_dir }}
+          node_selector: ${{ steps.prepare.outputs.node_selector }}
+          dmesg_policy: ${{ steps.prepare.outputs.dmesg_policy }}
+          log_dir: ${{ steps.prepare.outputs.log_dir }}
+          container_options: ${{ steps.prepare.outputs.container_options }}
+      - name: Finalize PPU evidence and logs
+        id: finalize
+        if: always() && steps.prepare.outcome != 'skipped'
+        env:
+          WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          CLUSTER_JOB_STATUS: ${{ steps.cluster.outputs.job_status }}
+          CLUSTER_QUEUE_SECONDS: ${{ steps.cluster.outputs.queue_duration_seconds }}
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize
       - name: Guarantee cluster cleanup on cancel or interrupt
-        if: always() && steps.cluster.outcome != 'skipped'
+        if: always() && steps.prepare.outcome != 'skipped'
+        env:
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
         shell: bash
-        run: bash .ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh
+        run: bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh"
+      - name: Recover unarchived evidence after interrupted finalize
+        if: always() && steps.prepare.outcome != 'skipped' && steps.finalize.outcome != 'success'
+        env:
+          WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled' || steps.finalize.outcome == 'cancelled') && 'true' || 'false' }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome == 'cancelled' && 'cancelled' || 'failure' }}
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          CLUSTER_JOB_STATUS: ${{ steps.cluster.outputs.job_status }}
+          CLUSTER_QUEUE_SECONDS: ${{ steps.cluster.outputs.queue_duration_seconds }}
+        shell: bash
+        run: |
+          if [[ ! -f "$RUNNER_TEMP/ppu-archive-committed.json" && -f "$RUNNER_TEMP/ppu-cluster-context.json" ]]; then
+            export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+            timeout 60s bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize || true
+          fi
       - name: Approve only the checked single-device evidence file
         id: evidence
-        if: always() && steps.cluster.outcome != 'skipped'
+        if: always() && steps.finalize.outcome != 'skipped'
         env:
-          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+          CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |
           if [[ -f ppu-public/legacy.json && ! -L ppu-public/legacy.json ]] &&
-            python3 -I -B .ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/legacy.json >/dev/null 2>&1; then
-            if [[ "$CLUSTER_OUTCOME" != "success" ]] || python3 -I -B - ppu-public/legacy.json <<'PY' >/dev/null 2>&1
+            python3 -I -B "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py" --verify-only ppu-public/legacy.json >/dev/null 2>&1 &&
+            python3 -I -B - ppu-public/legacy.json <<'PY' >/dev/null 2>&1
           import json
           import os
           import sys
           from pathlib import Path
 
           record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected_outcome = (
+              "pass" if os.environ.get("CLUSTER_OUTCOME") == "success" else "fail"
+          )
           if (
-              record.get("outcome") != "pass"
+              record.get("outcome") != expected_outcome
               or record.get("source_sha") != os.environ["PPU_CI_SOURCE_SHA"]
               or record.get("board") != os.environ["PPU_CI_BOARD"]
           ):
               raise SystemExit(1)
           PY
-            then
-              printf 'approved=true\n' >> "$GITHUB_OUTPUT"
-              exit 0
+          then
+            printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+            if [[ "$CLUSTER_OUTCOME" == "success" ]]; then
+              printf 'passed=true\n' >> "$GITHUB_OUTPUT"
+            else
+              printf 'passed=false\n' >> "$GITHUB_OUTPUT"
             fi
+            exit 0
           fi
           if [[ "$CLUSTER_OUTCOME" == "success" ]]; then
             echo "::error::Single-device cluster step exited 0 without checked passing public evidence"
