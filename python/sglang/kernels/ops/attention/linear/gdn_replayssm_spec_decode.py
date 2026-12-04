@@ -39,14 +39,29 @@ mask, so this kernel is valid only for linear draft chains
 
 from __future__ import annotations
 
+import functools
+import importlib
+import inspect
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.device import is_sail
+from sglang.srt.utils.log_utils import print_info_once
 
 _IS_GFX95 = is_gfx95_supported()
+_PLA_FLUSH_DTYPES = (torch.int8, torch.int32, torch.int64)
+_PLA_SHARED_MEMORY_LIMIT = 48 * 1024
+_PLA_SGLANG_FUNCTIONS = (
+    "gdn_replayssm_spec_decode",
+    "commit_gdn_replayssm_spec",
+    "commit_gdn_replayssm_circular",
+    "commit_gdn_replayssm_after_verify",
+)
 
 
 @triton.jit
@@ -1142,6 +1157,51 @@ def _launch_gdn_exact_fold(
     )
 
 
+def _is_pla_device(device: torch.device) -> bool:
+    return device.type == "cuda"
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+@functools.lru_cache(maxsize=16)
+def _cursor_accepts_state_batch_indices(fn) -> bool:
+    try:
+        return "state_batch_indices" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@functools.lru_cache(maxsize=4)
+def _get_pla_gdn_replayssm_module_cached(is_sail_device: bool, use_pla_cuda: bool):
+    if not (is_sail_device and use_pla_cuda):
+        return None
+    try:
+        mod = importlib.import_module("pla.decode.gdn_replayssm_sglang")
+    except ImportError:
+        print_info_once(
+            "PPU PLA module pla.decode.gdn_replayssm_sglang is unavailable; "
+            "using the Triton GDN ReplaySSM kernel."
+        )
+        return None
+    if not all(
+        callable(getattr(mod, name, None)) for name in _PLA_SGLANG_FUNCTIONS
+    ) or not _cursor_accepts_state_batch_indices(mod.commit_gdn_replayssm_spec):
+        print_info_once(
+            "Installed PPU PLA build lacks the current SGLang GDN ReplaySSM ABI; "
+            "using the Triton GDN ReplaySSM kernel."
+        )
+        return None
+    return mod
+
+
+def _pla_gdn_replayssm_module():
+    return _get_pla_gdn_replayssm_module_cached(
+        is_sail(), envs.SGLANG_SAIL_PLA_CUDA.get()
+    )
+
+
 def gdn_replayssm_spec_decode(
     q: torch.Tensor,  # [total_tokens, H, K]  post-conv
     k: torch.Tensor,  # [total_tokens, H, K]  post-conv
@@ -1197,6 +1257,89 @@ def gdn_replayssm_spec_decode(
     """
     if scale is None:
         scale = checkpoint_state.shape[-1] ** -0.5
+    if is_flush.dtype != torch.int8:
+        is_flush = is_flush.to(torch.int8)
+    if launch_mode in ("both", "flush"):
+        if rawv_cache is None or rawk_cache is None or beta_cache is None:
+            raise ValueError("raw replay buffers are required for exact-fold launch")
+
+    pla_mod = _pla_gdn_replayssm_module()
+    if pla_mod is not None:
+        key_dim = q.shape[-1]
+        steps = triton.next_power_of_2(max(1, max_spec_len))
+        verify_shared = 4 * (
+            3 * steps * key_dim
+            + 2 * steps * steps
+            + 2 * max_cache_len * steps
+            + max_cache_len
+            + 3 * steps
+            + 1
+        )
+        if (
+            _is_pla_device(q.device)
+            and launch_mode in ("both", "verify", "flush")
+            and dot_precision in ("tf32", "ieee")
+            and _is_power_of_two(key_dim)
+            and key_dim <= 256
+            and 1 <= max_spec_len <= 32
+            and _is_power_of_two(max_cache_len)
+            and max_cache_len >= max_spec_len
+            and verify_shared <= _PLA_SHARED_MEMORY_LIMIT
+        ):
+            # Triton widens A_log/dt_bias to FP32 in-kernel; PLA requires FP32
+            # 1D parameter vectors at the C++ ABI boundary. Widening BF16/FP16
+            # here is exact and leaves stored model weights unchanged.
+            pla_a_log = (
+                A_log if A_log.dtype == torch.float32 else A_log.to(torch.float32)
+            )
+            pla_dt_bias = (
+                dt_bias if dt_bias.dtype == torch.float32 else dt_bias.to(torch.float32)
+            )
+            print_info_once("USE PPU SAIL CUDA PLA kernel: gdn_replayssm_spec_decode")
+            return pla_mod.gdn_replayssm_spec_decode(
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=pla_a_log,
+                dt_bias=pla_dt_bias,
+                checkpoint_state=checkpoint_state,
+                d_cache=d_cache,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                rawv_cache=rawv_cache,
+                rawk_cache=rawk_cache,
+                beta_cache=beta_cache,
+                out=out,
+                query_start_loc=query_start_loc,
+                ssm_state_indices=ssm_state_indices,
+                replay_indices=replay_indices,
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
+                max_cache_len=max_cache_len,
+                max_spec_len=max_spec_len,
+                scale=scale,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                null_block_id=null_block_id,
+                block_v=block_v,
+                num_warps=num_warps,
+                num_stages=num_stages,
+                nk=nk,
+                bs_min=bs_min,
+                block_v_flush=block_v_flush,
+                num_warps_flush=num_warps_flush,
+                num_stages_flush=num_stages_flush,
+                nk_flush=nk_flush,
+                launch_mode=launch_mode,
+                dot_precision=dot_precision,
+            )
+        print_info_once(
+            "PPU PLA does not support this GDN ReplaySSM verify config; "
+            "using the Triton kernel."
+        )
+
     batch_size = query_start_loc.shape[0] - 1
     # At the Qwen3.5 MTP shape, one wide V tile avoids duplicating q/k and gate
     # work across two programs on gfx950.
@@ -1209,12 +1352,8 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
-    if is_flush.dtype != torch.int8:
-        is_flush = is_flush.to(torch.int8)
 
     if launch_mode in ("both", "flush"):
-        if rawv_cache is None or rawk_cache is None or beta_cache is None:
-            raise ValueError("raw replay buffers are required for exact-fold launch")
         # Must precede the flush-output launch: it reads the folded checkpoint.
         _launch_gdn_exact_fold(
             checkpoint_state,
@@ -1328,6 +1467,39 @@ def commit_gdn_replayssm_spec(
     """
     if max_spec_len is None and not fold_every_commit:
         raise ValueError("the lazy fold needs max_spec_len for its early flush")
+    pla_mod = _pla_gdn_replayssm_module()
+    if pla_mod is not None:
+        buf_len = max_cache_len if cache_buf_len is None else cache_buf_len
+        if (
+            _is_pla_device(write_pos.device)
+            and is_flush.dtype in _PLA_FLUSH_DTYPES
+            and _is_power_of_two(max_cache_len)
+            and _is_power_of_two(buf_len)
+            and buf_len >= max_cache_len
+            and (
+                fold_every_commit
+                or (1 <= max_spec_len <= 32 and max_cache_len >= max_spec_len)
+            )
+        ):
+            print_info_once("USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_spec")
+            pla_mod.commit_gdn_replayssm_spec(
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
+                num_accepted=num_accepted,
+                replay_indices=replay_indices,
+                state_batch_indices=state_batch_indices,
+                max_cache_len=max_cache_len,
+                max_spec_len=max_spec_len,
+                fold_every_commit=fold_every_commit,
+                cache_buf_len=cache_buf_len,
+                null_block_id=null_block_id,
+            )
+            return
+        print_info_once(
+            "PPU PLA does not support this GDN ReplaySSM cursor config; "
+            "using the Triton kernel."
+        )
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
     n_rows = replay_indices.shape[0]
@@ -1380,6 +1552,43 @@ def commit_gdn_replayssm_circular(
     the exact state at the requested accepted step without disturbing the active
     checkpoint.
     """
+    pla_mod = _pla_gdn_replayssm_module()
+    if pla_mod is not None:
+        key_dim = checkpoint_state.shape[-1]
+        max_cache_len = d_cache.shape[-2]
+        if (
+            _is_pla_device(checkpoint_state.device)
+            and is_flush.dtype in _PLA_FLUSH_DTYPES
+            and _is_power_of_two(key_dim)
+            and key_dim <= 256
+            and _is_power_of_two(max_cache_len)
+            and 4 * (max_cache_len * (key_dim + 10) + 2) <= _PLA_SHARED_MEMORY_LIMIT
+        ):
+            print_info_once(
+                "USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_circular"
+            )
+            pla_mod.commit_gdn_replayssm_circular(
+                checkpoint_state=checkpoint_state,
+                d_cache=d_cache,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                d_residual_cache=d_residual_cache,
+                k_residual_cache=k_residual_cache,
+                state_batch_indices=state_batch_indices,
+                replay_indices=replay_indices,
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
+                accept_lens=accept_lens,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                null_block_id=null_block_id,
+            )
+            return
+        print_info_once(
+            "PPU PLA does not support this GDN ReplaySSM commit config; "
+            "using the Triton kernel."
+        )
     num_layers, _, HV, V, K = checkpoint_state.shape
     H = k_cache.shape[2]
     max_cache_len = d_cache.shape[-2]
@@ -1491,6 +1700,50 @@ def commit_gdn_replayssm_after_verify(
     ``temporal``, and rolls back the conv state. Rejected drafts are never
     read: the next verify overwrites them.
     """
+    pla_mod = _pla_gdn_replayssm_module()
+    if pla_mod is not None:
+        key_dim = spec_state.temporal.shape[-1]
+        max_cache_len = spec_state.replayssm_d.shape[-2]
+        if (
+            _is_pla_device(write_pos.device)
+            and is_flush.dtype in _PLA_FLUSH_DTYPES
+            and _is_power_of_two(key_dim)
+            and key_dim <= 256
+            and _is_power_of_two(max_cache_len)
+            and 4 * (max_cache_len * (key_dim + 10) + 2) <= _PLA_SHARED_MEMORY_LIMIT
+            and (
+                fold_every_commit
+                or (
+                    max_spec_len is not None
+                    and 1 <= max_spec_len <= 32
+                    and max_cache_len >= max_spec_len
+                )
+            )
+        ):
+            print_info_once(
+                "USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_after_verify"
+            )
+            pla_mod.commit_gdn_replayssm_after_verify(
+                spec_state=spec_state,
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
+                state_batch_indices=state_batch_indices,
+                replay_indices=replay_indices,
+                accept_lens=accept_lens,
+                last_correct_step_indices=last_correct_step_indices,
+                fold_every_commit=fold_every_commit,
+                max_spec_len=max_spec_len,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                src_indices_raw=src_indices_raw,
+                null_block_id=null_block_id,
+            )
+            return
+        print_info_once(
+            "PPU PLA does not support this GDN ReplaySSM after-verify config; "
+            "using the Triton kernel."
+        )
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
     )
