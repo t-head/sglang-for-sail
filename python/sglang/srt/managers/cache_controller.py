@@ -887,6 +887,14 @@ class HiCacheController:
 
     @property
     def backup_skip(self) -> bool:
+        # LayerSplit owners hold different layers, so choosing a single MLA
+        # writer would omit the other owners' data. Back up every shard under
+        # its own Mooncake key.
+        if (
+            self.storage_backend_type == "mooncake"
+            and self.storage_config.layer_shard_size > 1
+        ):
+            return False
         return not self.storage_config.is_storage_writer
 
     def _generate_storage_config(
@@ -985,6 +993,16 @@ class HiCacheController:
             dcp_size=dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
             logical_page_size=self.page_size if dcp_size > 1 else None,
+            layer_shard_size=(
+                self.mem_pool_device.layer_shard_size
+                if self.mem_pool_device.layer_shard_enabled
+                else 1
+            ),
+            layer_shard_rank=(
+                self.mem_pool_device.layer_shard_rank
+                if self.mem_pool_device.layer_shard_enabled
+                else 0
+            ),
         )
 
     def _build_unified_plan(
