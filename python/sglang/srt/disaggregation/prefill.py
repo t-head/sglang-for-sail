@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 import numpy as np
 import torch
 
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -358,6 +359,36 @@ class PrefillBootstrapQueue:
         else:
             self.scheduler.kv_checksum_computer = None
 
+    def _check_draft_kv_transfer(self) -> None:
+        parallel = get_parallel()
+        if (
+            not self.is_mla_backend
+            or parallel.attn_cp_size <= 1
+            or parallel.enable_cp_tp_group_sharing
+            or not self.scheduler.spec_algorithm.is_dspark()
+        ):
+            return
+
+        worker = self.scheduler.draft_worker
+        draft_tp = worker.draft_parallel_layout.attn_tp_size
+        if draft_tp <= parallel.attn_tp_size:
+            return
+        draft = worker.draft_model_runner.model_config
+        if draft.attention_arch != AttentionArch.MHA:
+            return
+        local_heads = draft.get_num_kv_heads(draft_tp)
+        total_heads = draft.get_total_num_kv_heads()
+        if local_heads < total_heads:
+            # MLA selects CP0 or partitions pages among CP senders. Neither
+            # route assembles different draft head shards for the same token.
+            raise ValueError(
+                "Unsupported DSPARK PD KV transfer: MLA prefill uses "
+                f"attention TP={parallel.attn_tp_size}/CP={parallel.attn_cp_size}, "
+                f"but draft TP={draft_tp} stores {local_heads} of {total_heads} "
+                "KV heads per rank across CP peers. Use colocation or disable "
+                "prefill CP and match prefill/decode draft TP layouts."
+            )
+
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
@@ -422,6 +453,8 @@ class PrefillBootstrapQueue:
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
                 draft_kv_pool.get_contiguous_buf_infos()
             )
+            if draft_kv_data_ptrs:
+                self._check_draft_kv_transfer()
             kv_data_ptrs += draft_kv_data_ptrs
             kv_data_lens += draft_kv_data_lens
             kv_item_lens += draft_kv_item_lens
