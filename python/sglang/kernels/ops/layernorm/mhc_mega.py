@@ -22,6 +22,21 @@ logger = logging.getLogger(__name__)
 _is_sail = is_sail()
 
 
+def _mega_mhc_non_shifted_supported(kernel):
+    # These pybind functions do not support inspect.signature; their docstrings
+    # carry the annotations needed to reject the older required-tensor API.
+    doc = getattr(kernel, "__doc__", None) or ""
+    for name in ("shifted_prev_mix", "new_prev_mix"):
+        marker = f"{name}:"
+        start = doc.find(marker)
+        if start < 0:
+            return False
+        annotation = doc[start + len(marker) :].split(",", 1)[0]
+        if "None" not in annotation:
+            return False
+    return True
+
+
 @functools.cache
 def _mega_mhc_kernel(non_shifted: bool = False):
     if not ENABLE_JIT_DEEPGEMM:
@@ -32,14 +47,15 @@ def _mega_mhc_kernel(non_shifted: bool = False):
         kernel = None
     else:
         kernel = getattr(deep_gemm, "mega_mhc", None)
-        if non_shifted and not getattr(
-            getattr(deep_gemm, "_C", None), "mega_mhc_h4096_fp32_variance", False
-        ):
-            return None
     if not callable(kernel):
         logger.warning(
             "MegaMHC prefill requested but DeepGEMM has no mega_mhc API; "
             "using the existing mHC path."
+        )
+        return None
+    if non_shifted and not _mega_mhc_non_shifted_supported(kernel):
+        logger.warning(
+            "DeepGEMM MegaMHC lacks the non-shifted API; using the existing mHC path."
         )
         return None
     return kernel
