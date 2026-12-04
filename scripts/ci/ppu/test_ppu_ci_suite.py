@@ -514,7 +514,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         self.assertEqual(
             steps["cluster"]["uses"],
-            "t-head/ci-infra/cluster-run@12efc34a3d8faacaf0da1039f76532aadd58d9fe",
+            "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
         )
         self.assertEqual(
             steps["cluster"]["with"]["log_dir"],
@@ -572,6 +572,15 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             "execution_timeout_minutes" in (step.get("with") or {}),
                             f"{wf_name}:{job_id}",
                         )
+                        if wf_name == "nightly-test-ppu.yml":
+                            self.assertTrue(opt_in, f"{wf_name}:{job_id}")
+                            self.assertEqual(
+                                (step.get("with") or {}).get(
+                                    "execution_timeout_minutes"
+                                ),
+                                "${{ steps.prepare.outputs.execution_timeout_minutes }}",
+                                f"{wf_name}:{job_id}",
+                            )
                     if "cleanup_recipe_cluster.sh" in str(step.get("run", "")):
                         self.assertTrue(
                             any(

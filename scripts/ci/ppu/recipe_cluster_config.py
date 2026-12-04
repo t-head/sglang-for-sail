@@ -14,7 +14,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-BACKEND_SHA = "12efc34a3d8faacaf0da1039f76532aadd58d9fe"
+BACKEND_SHA = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CONFIG_NAME = ".sglang-recipe-ci-v0523"
 PINNED_MODEL_REVISION_SPECS = {
     "glm-5.3": (

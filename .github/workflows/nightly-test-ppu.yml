@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 12efc34a3d8faacaf0da1039f76532aadd58d9fe
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - id: check
@@ -546,7 +546,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 12efc34a3d8faacaf0da1039f76532aadd58d9fe
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -562,6 +562,7 @@ jobs:
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
+          PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -576,7 +577,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@12efc34a3d8faacaf0da1039f76532aadd58d9fe
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -585,6 +586,7 @@ jobs:
           image: ${{ steps.prepare.outputs.image }}
           namespace: ${{ steps.prepare.outputs.namespace }}
           timeout_minutes: ${{ steps.prepare.outputs.timeout_minutes }}
+          execution_timeout_minutes: ${{ steps.prepare.outputs.execution_timeout_minutes }}
           host_volumes: ${{ steps.prepare.outputs.host_volumes }}
           extra_env: ${{ steps.prepare.outputs.extra_env }}
           source_dir: ${{ steps.prepare.outputs.source_dir }}
@@ -734,7 +736,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 12efc34a3d8faacaf0da1039f76532aadd58d9fe
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -750,6 +752,7 @@ jobs:
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
+          PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -764,7 +767,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@12efc34a3d8faacaf0da1039f76532aadd58d9fe
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -773,6 +776,7 @@ jobs:
           image: ${{ steps.prepare.outputs.image }}
           namespace: ${{ steps.prepare.outputs.namespace }}
           timeout_minutes: ${{ steps.prepare.outputs.timeout_minutes }}
+          execution_timeout_minutes: ${{ steps.prepare.outputs.execution_timeout_minutes }}
           host_volumes: ${{ steps.prepare.outputs.host_volumes }}
           extra_env: ${{ steps.prepare.outputs.extra_env }}
           source_dir: ${{ steps.prepare.outputs.source_dir }}
@@ -925,7 +929,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 12efc34a3d8faacaf0da1039f76532aadd58d9fe
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -941,6 +945,7 @@ jobs:
       - name: Prepare private multi-node Cluster Run inputs
         id: prepare
         env:
+          PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -955,7 +960,7 @@ jobs:
       - name: Run multi-node PPU Pods via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@12efc34a3d8faacaf0da1039f76532aadd58d9fe
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -964,6 +969,7 @@ jobs:
           image: ${{ steps.prepare.outputs.image }}
           namespace: ${{ steps.prepare.outputs.namespace }}
           timeout_minutes: ${{ steps.prepare.outputs.timeout_minutes }}
+          execution_timeout_minutes: ${{ steps.prepare.outputs.execution_timeout_minutes }}
           host_volumes: ${{ steps.prepare.outputs.host_volumes }}
           extra_env: ${{ steps.prepare.outputs.extra_env }}
           source_dir: ${{ steps.prepare.outputs.source_dir }}

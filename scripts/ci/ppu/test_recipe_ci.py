@@ -72,7 +72,7 @@ from recipe_runner import (
 )
 from recipe_select import cluster_width, select
 
-CI_INFRA_PIN = "12efc34a3d8faacaf0da1039f76532aadd58d9fe"
+CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
 
 
@@ -6982,7 +6982,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     self.assertEqual(outputs["container_options"], expected_opts)
 
     def test_cluster_keepalive_emits_safe_heartbeat_and_cleans_up_sleep(self):
-        # Keepalive moved from custom run_backend() in run_recipe_cluster.sh into ci-infra/cluster-run@12efc34a via log_dir.
+        # Keepalive moved from custom run_backend() in run_recipe_cluster.sh into ci-infra/cluster-run via log_dir.
         injected = "/" + "nas" + "_aisw/fixture " + ".".join(("10", "4", "5", "6"))
         cluster_sh = (REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh").read_text(
             encoding="utf-8"
@@ -12306,7 +12306,7 @@ exit 0
             self.assertEqual(out1["timeout_minutes"], "120")
             self.assertEqual(out1["execution_timeout_minutes"], "")
 
-            # Opting into execution_timeout_minutes against 12efc34a without support must fail closed.
+            # Opting into execution_timeout_minutes against a pin without support must fail closed.
             gh_out.write_text("", encoding="utf-8")
             p1_bad = subprocess.run(
                 ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
