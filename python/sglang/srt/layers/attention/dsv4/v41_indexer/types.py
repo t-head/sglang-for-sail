@@ -107,6 +107,7 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # Set when this rank scores only its share of the dense rows; backends
     # without a sharded path ignore it and score every row.
     row_shard: Optional[RowShard] = None
+    cp_active: bool = False
 
     def reset_outputs(self) -> None:
         self.out_raw_indices.fill_(-1)

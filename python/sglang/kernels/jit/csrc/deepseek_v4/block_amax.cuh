@@ -121,6 +121,92 @@ __global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxCo
   }
 }
 
+// Rank BF16 values without flushing subnormals. Equal numerical values
+// take the right operand; the caller follows torch's K=8 reduction tree.
+SGL_DEVICE uint32_t publisher_bf16_rank(uint16_t bits) {
+  const uint32_t magnitude = bits & 0x7fff;
+  if (magnitude > 0x7f80) return 0xffff;
+  if (magnitude == 0) return 0x8000;
+  return bits & 0x8000 ? (bits ^ 0xffff) : (bits | 0x8000);
+}
+
+// The SAIL Torch K=8 reduce combines warp offsets 4, 2, 1.
+// Traverse the identical tree leaves so NaN payloads and zero signs agree.
+SGL_DEVICE uint32_t publisher_amax_leaf(uint32_t i) {
+  return ((i & 1) << 2) | (i & 2) | (i >> 2);
+}
+
+struct PrefillPublisherBlockKeysParams {
+  const uint16_t* __restrict__ scores;
+  const int32_t* __restrict__ lens;
+  uint16_t* __restrict__ keys;
+  int64_t score_stride;
+  int64_t length_stride;
+  int32_t width;
+  int32_t num_keys;
+};
+
+using PrefillPublisherConfig = BlockAmaxConfig<uint16_t, uint16_t>;
+static constexpr int kPublisherThreads = 256;
+static_assert(PrefillPublisherConfig::kVecSize == PrefillPublisherConfig::kBlockTokens);
+
+// Use the same one-thread-per-key vector layout as amax8_varlen. Each thread
+// publishes all its keys, including masked keys consumed by the original top-k.
+template <bool kAligned>
+__global__ void prefill_publisher_block_keys_kernel(const PrefillPublisherBlockKeysParams params) {
+  using C = PrefillPublisherConfig;
+  const int64_t row = blockIdx.x;
+  const int32_t len = params.lens[row * params.length_stride];
+  constexpr int32_t kBlockTokens = C::kBlockTokens;
+  const int32_t last = len > 0 ? (len - 1) / kBlockTokens : -1;
+  const auto* __restrict__ scores = params.scores + row * params.score_stride;
+  auto* __restrict__ keys = params.keys + row * params.num_keys;
+  constexpr uint16_t kNegativeInf = 0xff80;
+  constexpr uint16_t kPositiveInf = 0x7f80;
+  const int32_t first = blockIdx.y * (kPublisherThreads * C::kNumItems) + threadIdx.x;
+#pragma unroll
+  for (int32_t item = 0; item < C::kNumItems; ++item) {
+    const int32_t block = first + item * kPublisherThreads;
+    if (block >= params.num_keys) continue;
+    if (block >= last) {
+      keys[block] = block == last ? kPositiveInf : kNegativeInf;
+      continue;
+    }
+    const int32_t column = block * C::kBlockTokens;
+    uint16_t best;
+    uint32_t rank;
+    bool first_is_nan;
+    auto consider = [&](uint16_t bits) {
+      const uint32_t next_rank = publisher_bf16_rank(bits);
+      if (rank != 0xffff && next_rank >= rank) {
+        best = bits;
+        rank = next_rank;
+      }
+    };
+    if constexpr (kAligned) {
+      C::vec_t values;
+      values.load(scores, block);
+      best = values[0];
+      rank = publisher_bf16_rank(best);
+      first_is_nan = rank == 0xffff;
+#pragma unroll
+      for (uint32_t i = 1; i < C::kBlockTokens; ++i) consider(values[publisher_amax_leaf(i)]);
+    } else {
+      best = scores[column];
+      rank = publisher_bf16_rank(best);
+      first_is_nan = rank == 0xffff;
+#pragma unroll
+      for (uint32_t i = 1; i < C::kBlockTokens; ++i) {
+        const int32_t idx = column + publisher_amax_leaf(i);
+        consider(idx < params.width ? scores[idx] : kNegativeInf);
+      }
+    }
+    // SAIL Torch preserves lane 0's input NaN. The other lanes' NaNs
+    // arrive through warp shuffle and are canonicalized to BF16 0x7fff.
+    keys[block] = rank == 0xffff && !first_is_nan ? 0x7fff : best;
+  }
+}
+
 /// Host entry: `amax_scores[b, i] = max(scores[b, 8 i : 8 i + 8])` for
 /// `i < ceil(seq_len[b] / 8)`, the last of them +inf; rows with at most `topk`
 /// blocks untouched. `scores` (`InT`) rows must keep every block of 8 aligned
@@ -129,6 +215,48 @@ __global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxCo
 /// row: `seq_len[b] <= 8 * amax_scores.shape[1]` for every row (not checked).
 template <bool kPDL, typename InT, typename OutT>
 struct BlockAmaxKernel {
+  static void prefill_publisher_block_keys(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::TensorView keys) {
+    using namespace host;
+    auto B = SymbolicSize{"rows"};
+    auto L = SymbolicSize{"width"};
+    auto K = SymbolicSize{"num_blocks"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    TensorMatcher({B, L})
+        .with_strides({-1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(scores);
+    TensorMatcher({B}).with_strides({-1}).with_dtype<int32_t>().with_device(device).verify(seq_lens);
+    TensorMatcher({B, K}).with_dtype<bf16_t>().with_device(device).verify(keys);
+    using C = PrefillPublisherConfig;
+    const auto width = L.unwrap();
+    const auto num_keys = K.unwrap();
+    const auto rows = B.unwrap();
+    RuntimeCheck(width <= 131072 && num_keys == div_ceil(width, int64_t{C::kBlockTokens}),
+                 "Invalid publisher key dimensions");
+    if (rows == 0 || num_keys == 0) return;
+    const auto params = PrefillPublisherBlockKeysParams{
+        .scores = static_cast<const uint16_t*>(scores.data_ptr()),
+        .lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+        .keys = static_cast<uint16_t*>(keys.data_ptr()),
+        .score_stride = scores.stride(0),
+        .length_stride = seq_lens.stride(0),
+        .width = static_cast<int32_t>(width),
+        .num_keys = static_cast<int32_t>(num_keys),
+    };
+    const auto blocks = div_ceil(num_keys, int64_t{kPublisherThreads * C::kNumItems});
+    const auto grid = dim3(rows, blocks);
+    const bool aligned = width % C::kBlockTokens == 0 && scores.stride(0) % C::kBlockTokens == 0 &&
+        reinterpret_cast<uintptr_t>(scores.data_ptr()) % C::kVecBytes == 0;
+    const auto kernel =
+        aligned ? prefill_publisher_block_keys_kernel<true> : prefill_publisher_block_keys_kernel<false>;
+    LaunchKernel(grid, kPublisherThreads, device.unwrap()).launch(kernel, params);
+  }
+
   static uint32_t max_grid_y(int device_id, uint32_t rows) {
     using C = BlockAmaxConfig<InT, OutT>;
     if (rows == 0) return 1;
