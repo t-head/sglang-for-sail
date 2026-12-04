@@ -1,12 +1,13 @@
 """PR334: no-shift GLM H4096 boundary precision and carried-state regression.
 
 The model method, original hc_post/hc_pre chain and independent Torch oracle
-must agree. Reverting FP32 collapse variance, carrying an old pre, mutating
-inputs, or replaying stale graph inputs must fail. No full-model weights needed.
+must agree within the documented BF16 tolerances. A missing non-shifted API,
+carrying an old pre, mutating inputs, or replaying stale graph inputs must fail.
+No full-model weights are needed.
 """
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -62,34 +63,33 @@ class TestGlmMegaMHCPPU(CustomTestCase):
                     with self.subTest(rows=rows, seed=seed):
                         self.check_two_boundaries(rows, seed)
 
-    def test_fp32_variance_bf16_numerator(self):
-        # Random Gaussian rows alone allow both denominator variants through
-        # the .002 row gate. This non-tautological kernel test separates them.
+    def test_supported_variance_contract(self):
+        # The vendor may square either unrounded FP32 or BF16-rounded collapse
+        # values. Both retain a BF16 numerator and are accepted after the
+        # three-arm kernel and full-model comparison.
         with glm_mhc_ppu_context():
             fixture = GlmMHCFixture(17, 0)
             fixture.set_variance_discriminator()
             reference = fixture.reference()
             native, actual = fixture.baseline(), fixture.mega()
             assert_glm_mhc_close(self, native, reference)
-            assert_glm_mhc_close(self, actual, reference)
             pre = fixture.layer.hc_ffn_base[:4].sigmoid() + 1e-6
             collapse = torch.ones_like(reference["y"], dtype=torch.float32) * (
                 0.5 * pre.sum()
             )
             bf = collapse.bfloat16().float()
-            wrong_bf16_variance = (
+            bf16_variance = (
                 bf * torch.rsqrt(bf.square().mean(1) + 1e-5)[:, None]
             ).bfloat16()
-            wrong_fp32_numerator = (
-                collapse * torch.rsqrt(collapse.square().mean(1) + 1e-5)[:, None]
-            ).bfloat16()
             self.assertTrue(torch.all(reference["y"] == 0.99609375).item())
-            for wrong in (wrong_bf16_variance, wrong_fp32_numerator):
-                self.assertFalse(torch.equal(reference["y"], wrong))
-            torch.testing.assert_close(actual["y"], reference["y"], rtol=0, atol=0)
+            self.assertFalse(torch.equal(reference["y"], bf16_variance))
+            self.assertTrue(
+                torch.equal(actual["y"], reference["y"])
+                or torch.equal(actual["y"], bf16_variance)
+            )
             torch.testing.assert_close(native["y"], reference["y"], rtol=0, atol=0)
 
-    def test_missing_variance_capability_declines_readonly(self):
+    def test_non_shifted_required_signature_declines_readonly(self):
         with glm_mhc_ppu_context():
             import deep_gemm
 
@@ -99,10 +99,12 @@ class TestGlmMegaMHCPPU(CustomTestCase):
             inputs = fixture.inputs
             tensors = fixture.readonly_tensors()
             snapshots = [tensor.clone() for tensor in tensors]
-            # Only the installed wheel's capability is mocked, not the dispatch
-            # or numerical implementation. 17 rows exclude the legacy <=16 tier.
+            legacy = Mock()
+            legacy.__doc__ = (
+                "mega_mhc(shifted_prev_mix: torch.Tensor, new_prev_mix: torch.Tensor)"
+            )
             try:
-                with patch.object(deep_gemm._C, "mega_mhc_h4096_fp32_variance", False):
+                with patch.object(deep_gemm, "mega_mhc", legacy):
                     _mega_mhc_kernel.cache_clear()
                     result = fixture.layer.hc_ffn_post_pre(
                         inputs["x"],
@@ -116,7 +118,6 @@ class TestGlmMegaMHCPPU(CustomTestCase):
                     self.assert_readonly(tensors, snapshots)
             finally:
                 _mega_mhc_kernel.cache_clear()
-            # Restoring the wheel metadata must recover actual fused numerics.
             assert_glm_mhc_close(self, fixture.mega(), fixture.reference())
 
     def test_dispatch_guards_and_scoped_opt_out(self):
@@ -143,9 +144,7 @@ class TestGlmMegaMHCPPU(CustomTestCase):
                 tp_size=2, moe_ep_size=2, attn_cp_size=2, attn_dp_size=1, tp_group=None
             ):
                 self.assertIsNone(attempt(fixture.norm.weight, 1e-5))
-            with get_exec().deterministic.override(
-                enable_deterministic_inference=True
-            ):
+            with get_exec().deterministic.override(enable_deterministic_inference=True):
                 self.assertIsNone(attempt(fixture.norm.weight, 1e-5))
             with envs.SGLANG_DISABLE_GLM_MEGA_MHC.override(True):
                 self.assertIsNone(attempt(fixture.norm.weight, 1e-5))

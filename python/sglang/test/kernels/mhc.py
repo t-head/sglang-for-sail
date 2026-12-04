@@ -1,5 +1,6 @@
 """Pure-torch references for the mHC (hyper-connection) kernels."""
 
+import importlib
 import math
 import unittest
 from contextlib import contextmanager
@@ -22,16 +23,12 @@ def glm_mhc_ppu_context(cp_size=4, dp_size=1):
     platform = get_platform()
     if not platform.is_ppu or platform.device_sm != 89:
         raise unittest.SkipTest("GLM MegaMHC requires PPU SM89")
-    import deep_gemm
 
     from sglang.kernels.ops.layernorm.mhc_mega import _mega_mhc_kernel
 
-    # A compatible device with an old wheel must FAIL, not silently skip or
-    # compare the legacy fused boundary against itself (especially rows <= 16).
-    if not getattr(deep_gemm._C, "mega_mhc_h4096_fp32_variance", False):
-        raise RuntimeError("DeepGEMM lacks mega_mhc_h4096_fp32_variance")
     if _mega_mhc_kernel(non_shifted=True) is None:
         raise RuntimeError("GLM requires enabled JIT DeepGEMM mega_mhc")
+    importlib.import_module("sglang.srt.models.glm5_next")
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:

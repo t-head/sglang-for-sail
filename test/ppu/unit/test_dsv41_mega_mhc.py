@@ -297,16 +297,19 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
     def test_non_shifted_contract_returns_no_next_pre(self):
         args = inputs(hidden=4096)
         args[2] = None
-        self.assertIsNone(
-            self.ns["try_mhc_mega_boundary"](*args, 1e-6, 2e-6, 3e-6, 10)
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(shifted_prev_mix: torch.Tensor, new_prev_mix: torch.Tensor)"
         )
+        self.ns["_mega_mhc_kernel"].cache_clear()
+        self.assertIsNone(self.ns["try_mhc_mega_boundary"](*args, 1e-6, 2e-6, 3e-6, 10))
         self.backend.mega_mhc.assert_not_called()
-        self.backend._C = SimpleNamespace(mega_mhc_h4096_fp32_variance=True)
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(shifted_prev_mix: torch.Tensor | None, "
+            "new_prev_mix: torch.Tensor | None)"
+        )
         self.ns["_mega_mhc_kernel"].cache_clear()
         self.ns["ENABLE_JIT_DEEPGEMM"] = False
-        self.assertIsNone(
-            self.ns["try_mhc_mega_boundary"](*args, 1e-6, 2e-6, 3e-6, 10)
-        )
+        self.assertIsNone(self.ns["try_mhc_mega_boundary"](*args, 1e-6, 2e-6, 3e-6, 10))
         self.ns["ENABLE_JIT_DEEPGEMM"] = True
         self.ns["_mega_mhc_kernel"].cache_clear()
 
@@ -329,36 +332,31 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
                 restricted[2] = None
                 self.ns["_is_sail"] = sail
                 self.assertIsNone(
-                    self.ns["try_mhc_mega_boundary"](
-                        *restricted, 1e-6, 2e-6, 3e-6, 10
-                    )
+                    self.ns["try_mhc_mega_boundary"](*restricted, 1e-6, 2e-6, 3e-6, 10)
                 )
         self.backend.mega_mhc.assert_not_called()
         self.ns["_is_sail"] = True
 
     def test_glm_opt_out_is_scoped_to_unshifted_boundaries(self):
-        self.backend._C = SimpleNamespace(mega_mhc_h4096_fp32_variance=True)
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(shifted_prev_mix: torch.Tensor | None, "
+            "new_prev_mix: torch.Tensor | None)"
+        )
         self.ns["_mega_mhc_kernel"].cache_clear()
         unshifted = inputs(hidden=4096)
         unshifted[2] = None
         disabled = self.ns["envs"].SGLANG_DISABLE_GLM_MEGA_MHC
         with disabled.override(True):
             self.assertIsNone(
-                self.ns["try_mhc_mega_boundary"](
-                    *unshifted, 1e-6, 2e-6, 3e-6, 10
-                )
+                self.ns["try_mhc_mega_boundary"](*unshifted, 1e-6, 2e-6, 3e-6, 10)
             )
             self.backend.mega_mhc.assert_not_called()
-            shifted = self.ns["try_mhc_mega_boundary"](
-                *inputs(), 1e-6, 2e-6, 3e-6, 10
-            )
+            shifted = self.ns["try_mhc_mega_boundary"](*inputs(), 1e-6, 2e-6, 3e-6, 10)
             self.assertIsNotNone(shifted)
             self.assertEqual(self.backend.mega_mhc.call_count, 1)
         with disabled.override(False):
             self.assertIsNotNone(
-                self.ns["try_mhc_mega_boundary"](
-                    *unshifted, 1e-6, 2e-6, 3e-6, 10
-                )
+                self.ns["try_mhc_mega_boundary"](*unshifted, 1e-6, 2e-6, 3e-6, 10)
             )
 
     def test_invalid_inputs_decline_before_launch(self):
