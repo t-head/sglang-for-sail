@@ -48,7 +48,6 @@ def main(*, private_hub=None):
     for model, key in MODEL_PATH_ENVS.items():
         if private_hub is not None and key == "PPU_CI_SMALL_MODEL_PATH":
             from huggingface_hub.errors import LocalEntryNotFoundError
-
             from recipe_runner import cached_model_path
 
             try:

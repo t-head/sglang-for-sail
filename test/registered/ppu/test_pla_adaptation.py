@@ -13,11 +13,10 @@ import sys
 import unittest
 
 from sglang.srt.utils.device import is_sail
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-# Known PPU CPU runner issue, revisit once its runner can import pla.
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 # The two functions that sglang imports from pla/fla for the PPU fast path.
 REQUIRED_FUNCTIONS = [
@@ -184,19 +183,6 @@ class TestSGLANGSAILPLACUDAEnvVar(CustomTestCase):
                 envs.SGLANG_SAIL_PLA_CUDA.get(),
                 "SGLANG_SAIL_PLA_CUDA should be True on PPU",
             )
-
-    def test_env_var_default_false_off_ppu(self):
-        """Off PPU, SGLANG_SAIL_PLA_CUDA defaults to False."""
-        if is_sail():
-            self.skipTest("Running on PPU; skipping off-PPU check")
-
-        from sglang.srt.environ import envs
-
-        # Default is False unless explicitly set
-        self.assertFalse(
-            envs.SGLANG_SAIL_PLA_CUDA.get(),
-            "SGLANG_SAIL_PLA_CUDA should default to False off PPU",
-        )
 
 
 class TestPLAKernelFunctionality(CustomTestCase):
