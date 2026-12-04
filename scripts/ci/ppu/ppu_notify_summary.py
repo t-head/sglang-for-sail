@@ -345,6 +345,40 @@ class JobExecution(NamedTuple):
     elapsed_s: int | None
 
 
+GH_API_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+_GH_HTTP_STATUS = re.compile(r"\bHTTP(?:/[0-9.]+)?\s+([1-5][0-9]{2})\b")
+
+
+def _decode_bounded_stream(raw, limit=4096):
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw[:limit]).decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        return raw[:limit]
+    return ""
+
+
+def _is_retryable_gh_api_error(error):
+    if isinstance(error, (subprocess.TimeoutExpired, json.JSONDecodeError)):
+        return True
+    if not isinstance(error, subprocess.CalledProcessError):
+        return False
+    stderr_text = _decode_bounded_stream(error.stderr)
+    detail = (
+        stderr_text if stderr_text.strip() else _decode_bounded_stream(error.output)
+    )
+    statuses = [int(code) for code in _GH_HTTP_STATUS.findall(detail)]
+    if statuses:
+        status = statuses[-1]
+        if status >= 500 or status in (408, 429):
+            return True
+        if status == 403 and (
+            "rate limit" in detail.lower() or "abuse detection" in detail.lower()
+        ):
+            return True
+        return False
+    return True
+
+
 def run_jobs(expected):
     """Resolve each expected job to the attempt that actually executed it."""
     repo, _, _, run_id = public_context()
@@ -354,21 +388,37 @@ def run_jobs(expected):
         if attempt < 1:
             raise ValueError
         route = f"repos/{repo}/actions/runs/{run_id}/attempts"
+        clean_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in (URL, SECRET, ROSTER, TARGETS)
+        }
 
         def api(endpoint, *options):
-            output = subprocess.check_output(
-                ["gh", "api", "--hostname", "github.com", endpoint, *options],
-                env={
-                    key: value
-                    for key, value in os.environ.items()
-                    if key not in (URL, SECRET, ROSTER, TARGETS)
-                },
-                stderr=subprocess.DEVNULL,
-                timeout=20,
-            )
-            return json.loads(output)
+            max_attempts = len(GH_API_BACKOFF_SECONDS) + 1
+            for try_index in range(max_attempts):
+                try:
+                    output = subprocess.check_output(
+                        ["gh", "api", "--hostname", "github.com", endpoint, *options],
+                        env=clean_env,
+                        stderr=subprocess.PIPE,
+                        timeout=20,
+                    )
+                    return json.loads(output)
+                except (
+                    subprocess.CalledProcessError,
+                    subprocess.TimeoutExpired,
+                    json.JSONDecodeError,
+                ) as error:
+                    if try_index + 1 >= max_attempts or not _is_retryable_gh_api_error(
+                        error
+                    ):
+                        raise
+                    time.sleep(GH_API_BACKOFF_SECONDS[try_index])
 
         info = api(f"{route}/{attempt}")
+        if not isinstance(info, dict):
+            raise TypeError("Expected run attempt object")
         started = datetime.fromisoformat(info["run_started_at"].replace("Z", "+00:00"))
         elapsed = max(0, int(time.time() - started.timestamp()))
         if not expected:
@@ -377,8 +427,12 @@ def run_jobs(expected):
         executions = {}
         for number in range(1, attempt + 1):
             pages = api(f"{route}/{number}/jobs?per_page=100", "--paginate", "--slurp")
+            if not isinstance(pages, list):
+                raise TypeError("Expected paginated job list")
             seen = set()
             for page in pages:
+                if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
+                    raise TypeError("Expected jobs page")
                 for job in page["jobs"]:
                     name = job["name"]
                     if name not in expected:
