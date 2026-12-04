@@ -21,6 +21,7 @@ jobs:
     if: >
       github.event.issue.pull_request &&
       (contains(github.event.comment.body, '/tag-run-ci-label') ||
+       contains(github.event.comment.body, '/approve-ci') ||
        contains(github.event.comment.body, '/rerun-failed-ci') ||
        contains(github.event.comment.body, '/tag-and-rerun-ci') ||
        contains(github.event.comment.body, '/run-ci') ||
@@ -45,7 +46,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          PR_DATA=$(gh pr view ${{ github.event.issue.number }} --repo ${{ github.repository }} --json headRefName,headRepositoryOwner) || {
+          PR_DATA=$(gh pr view ${{ github.event.issue.number }} --repo ${{ github.repository }} --json baseRefName,headRefName,headRepositoryOwner) || {
             echo "::error::Failed to fetch PR data"
             exit 1
           }
@@ -61,11 +62,36 @@ jobs:
           echo "is_fork=$IS_FORK" >> $GITHUB_OUTPUT
           echo "ref=$(echo "$PR_DATA" | jq -r '.headRefName')" >> $GITHUB_OUTPUT
           echo "pr_ref=refs/pull/${{ github.event.issue.number }}/head" >> $GITHUB_OUTPUT
+          echo "base=$(jq -r '.baseRefName' <<< "$PR_DATA")" >> "$GITHUB_OUTPUT"
           echo "PR owner: $HEAD_OWNER, Repo owner: $REPO_OWNER, Is fork: $IS_FORK"
+
+      - name: Route release PPU commands
+        id: ppu
+        if: github.repository == 't-head/sglang-for-sail' && steps.pr.outputs.base == 'release/v1.0.0'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const command = context.payload.comment.body.split('\n', 1)[0].trim();
+            const commands = ['/tag-and-rerun-ci ppu', '/approve-ci', '/rerun-failed-ci'];
+            core.setOutput('handled', commands.includes(command));
+
+      - name: Check out trusted PPU handler
+        if: steps.ppu.outputs.handled == 'true' && github.event.action == 'created'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Handle release PPU command
+        if: steps.ppu.outputs.handled == 'true' && github.event.action == 'created'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/ppu-slash-command.cjs')({github, context});
 
       - name: Check commenter permission for fork PRs
         id: perm
-        if: steps.pr.outputs.is_fork == 'true'
+        if: steps.ppu.outputs.handled != 'true' && steps.pr.outputs.is_fork == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -82,6 +108,7 @@ jobs:
           echo "Commenter ${{ github.event.comment.user.login }} permission: $PERM"
 
       - name: Checkout code
+        if: steps.ppu.outputs.handled != 'true'
         uses: actions/checkout@v4
         with:
           # For non-fork PRs: checkout PR branch by name
@@ -90,15 +117,18 @@ jobs:
           ref: ${{ steps.pr.outputs.is_fork == 'false' && steps.pr.outputs.ref || (steps.perm.outputs.safe_to_checkout_pr == 'true' && steps.pr.outputs.pr_ref || '') }}
 
       - name: Set up Python
+        if: steps.ppu.outputs.handled != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install dependencies
+        if: steps.ppu.outputs.handled != 'true'
         run: |
           pip install PyGithub PyYAML
 
       - name: Handle Slash Command
+        if: steps.ppu.outputs.handled != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_FULL_NAME: ${{ github.repository }}
