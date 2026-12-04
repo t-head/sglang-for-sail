@@ -75,6 +75,29 @@ class TestDSV4DequantKCachePaged(CustomTestCase):
     def test_int64_page_table(self):
         self._check(333, 256, table_dtype=torch.int64)
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and "M890P" in torch.cuda.get_device_name(),
+        "requires M890P FP8 gather",
+    )
+    def test_v41_unit_e4m3_gather_matches_rounded_bf16(self):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
+        for layout in (KVLayout.V41_NEW, KVLayout.V41_FP4_NEW):
+            with self.subTest(layout=layout):
+                page = 32
+                pool = torch.randint(
+                    256, (3, page * layout.bytes_per_token),
+                    device=self.device, dtype=torch.uint8,
+                )
+                ids = torch.tensor([32, 31, 32, 0, 65], device=self.device)
+                bf = dequantize_k_cache_paged_dsv4(pool, ids, page, layout=layout)
+                actual = dequantize_k_cache_paged_dsv4(
+                    pool, ids, page, layout=layout, unit_e4m3=True
+                )
+                ref = bf.float().clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+                ref.masked_fill_(bf.isnan(), 0x7F)
+                self.assertTrue(torch.equal(actual.view(torch.uint8), ref))
+
     def test_workspace_slice_output(self):
         # The sparse-prefill path hands the kernel a slice of a larger shared
         # workspace; the kernel must honor out.stride(0) instead of assuming a
