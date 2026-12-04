@@ -335,6 +335,42 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+MEGA_MOE_SHARED_FP8_TAG = "_mega_moe_shared_token_fp8"
+
+
+def accepts_ppu_mhc_shared_fp8_input(moe) -> bool:
+    if not (
+        _is_sail
+        and _device_sm == 89
+        and envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_TOKEN_FP8.get()
+        and get_moe_a2a_backend().is_megamoe()
+        and getattr(moe, "num_fused_shared_experts", None) == 0
+        and getattr(moe, "mega_shared_l1_weights", None) is None
+    ):
+        return False
+    experts = getattr(moe, "experts", None)
+    shared = getattr(moe, "shared_experts", None)
+    gate_up = getattr(shared, "gate_up_proj", None)
+    if (
+        gate_up is None
+        or not getattr(experts, "_mega_moe_weights_built", False)
+        or _mega_moe_mma_type(experts) != "mxf4xmxf4"
+    ):
+        return False
+    from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+    scale = getattr(gate_up, "weight_scale", None)
+    return (
+        isinstance(gate_up.quant_method, W8A8Fp8LinearMethod)
+        and gate_up.weight.dtype == torch.float8_e4m3fn
+        and gate_up.weight.ndim == 2
+        and gate_up.weight.shape[0] == 5120
+        and scale is not None
+        and scale.dtype == torch.float32
+        and scale.numel() == gate_up.weight.shape[1]
+    )
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -366,7 +402,15 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    shared_fp8 = getattr(hidden_states, MEGA_MOE_SHARED_FP8_TAG, None)
+    if fused_shared:
+        shared_output = None
+    elif shared_fp8 is not None and accepts_ppu_mhc_shared_fp8_input(moe):
+        shared_output = moe._forward_shared_experts(
+            hidden_states, pre_quant_input=shared_fp8
+        )
+    else:
+        shared_output = moe._forward_shared_experts(hidden_states)
 
     # MegaMoE counts the layer's EPLB load in-kernel; the router must not count it too.
     eplb_load_row = _local_eplb_load_row(moe)

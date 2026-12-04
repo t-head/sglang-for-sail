@@ -122,7 +122,10 @@ def adapter_namespace():
             Tensor=Tensor,
             bfloat16="bf16",
             float32="fp32",
-            empty_like=lambda t: Tensor(t.shape, t.dtype, t.device),
+            float8_e4m3fn="fp8",
+            empty_like=lambda t, dtype=None: Tensor(
+                t.shape, dtype or t.dtype, t.device
+            ),
             empty=lambda shape, **kw: Tensor(shape, kw["dtype"], kw["device"]),
         ),
         "functools": functools,
@@ -403,6 +406,7 @@ def mhc_namespace(namespace):
             "HcConfig",
             "HcSubLayer",
             "HcNormed",
+            "HcTokenFP8Input",
             "HcQuantized",
             "AttnOutput",
             "HcPending",
@@ -410,6 +414,7 @@ def mhc_namespace(namespace):
             "HcNextBoundary",
             "make_boundary",
             "combine",
+            "combine_attention",
             "_combine",
             "post",
             "mix_stats",
@@ -467,6 +472,32 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.next if next_boundary else None,
             self.batch,
         )
+
+    def test_token_fp8_verify_requires_opt_in_and_compatible_binding(self):
+        self.batch.forward_mode.is_extend_without_speculative = lambda: False
+        self.batch.forward_mode.is_target_verify = lambda: True
+        self.next = self.next._replace(extend=False, accepts_token_fp8=True)
+        envs = self.ns["envs"]
+        with envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True):
+            with envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_TOKEN_FP8.override(False):
+                self.assertIsNone(self.boundary(inputs(24)).input)
+            with envs.SGLANG_EXPERIMENT_PPU_DSV41_MHC_TOKEN_FP8.override(True):
+                self.assertIsNone(self.boundary(inputs(24)).input)
+                self.backend.mega_mhc.assert_not_called()
+                self.backend.mega_mhc.__doc__ = "token_fp8_sglang_compat: bool"
+                self.ns["_supports_token_fp8_compat_binding"].cache_clear()
+                self.assertIsNone(self.boundary(inputs(16)).input)
+                state = self.boundary(inputs(24))
+                kwargs = self.backend.mega_mhc.call_args.kwargs
+                self.assertTrue(kwargs["token_fp8_sglang_compat"])
+                self.assertIs(state.input.pair.scale, kwargs["y_token_sf"])
+                for accept in (True, False):
+                    attention = SimpleNamespace(
+                        accepts_ppu_mhc_token_fp8_input=lambda: accept
+                    )
+                    rows, pair = self.ns["combine_attention"](self.hc, state, attention)
+                    self.assertIs(rows, state.input.rows)
+                    self.assertIs(pair, state.input.pair if accept else None)
 
     def test_two_boundaries_use_hcstate_stats_once(self):
         namespace = self.ns

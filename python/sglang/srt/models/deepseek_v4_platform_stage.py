@@ -148,9 +148,8 @@ class NonCudaDecoderMixin:
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
             residual = state.residual
-            quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
-            x = mhc.combine(self.attn_hc, state, quantized)
+            x, quantized = mhc.combine_attention(self.attn_hc, state, self.self_attn)
             precomputed = state.stats
             state.release()
             del state
@@ -163,7 +162,7 @@ class NonCudaDecoderMixin:
                     x=x,
                     positions=positions,
                     forward_batch=forward_batch,
-                    x_quant=quantized[0] if quantized else None,
+                    x_quant=quantized,
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
@@ -220,6 +219,7 @@ class NonCudaDecoderMixin:
             self.post_attention_layernorm,
             accepts_mxfp8=False,
             hc=self.ffn_hc,
+            accepts_shared_token_fp8=mhc.accepts_shared_token_fp8(self),
         )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:
@@ -228,6 +228,8 @@ class NonCudaDecoderMixin:
                 accepts_mxfp8=self._next_layer.self_attn.accepts_mxfp8_swizzled_input(),
                 hc=self._next_layer.attn_hc,
                 accepts_mxfp8_deepgemm=self._next_layer.self_attn.accepts_deepgemm_mxfp8_input(),
+                accepts_token_fp8=self._next_layer.engram is None
+                and self._next_layer.self_attn.accepts_ppu_mhc_token_fp8_input(),
             )
 
     def forward(
