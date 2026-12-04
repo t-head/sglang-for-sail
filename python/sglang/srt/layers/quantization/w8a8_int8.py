@@ -19,7 +19,7 @@ from sglang.srt.layers.moe.mega_moe_sm80 import (
     build_sm80_mega_moe_experts_weights,
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -275,7 +275,13 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
     """
 
     def __init__(self, quant_config: W8A8Int8Config):
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        super().__init__()
         self.quant_config = quant_config
+        self.use_sm80_mega_moe = (
+            _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe()
+        )
 
     def create_weights(
         self,
@@ -287,6 +293,26 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+        if self.use_sm80_mega_moe:
+            if layer.moe_tp_size != 1:
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE requires MoE tensor parallel size 1."
+                )
+            if layer.num_fused_shared_experts:
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE requires separate shared experts."
+                )
+            if (
+                hidden_size < 2048
+                or hidden_size % 512
+                or intermediate_size_per_partition % 256
+            ):
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE needs hidden_size >= 2048 divisible by "
+                    "512 and moe_intermediate_size divisible by 256."
+                )
+            layer._mega_moe_mma_type = SM80_INT8_MMA_TYPE
 
         # WEIGHTS
         w13_weight = torch.nn.Parameter(
@@ -340,7 +366,7 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
+        if self.use_sm80_mega_moe:
             from sglang.srt.runtime_context import get_model
 
             if get_model().load_format != "dummy" and not getattr(
@@ -369,9 +395,8 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
-            # Packed SM80 experts execute directly through int8_int8_mega_moe.
-            # The ordinary DeepGEMM runner assumes a different activation layout.
+        if self.use_sm80_mega_moe:
+            # MegaMoE executes DeepGEMM directly without an ordinary MoE runner.
             return
         # Other platforms keep the existing Triton INT8 path; SAIL DeepEP must use
         # a compatible runner, and the SAIL package owns that choice.

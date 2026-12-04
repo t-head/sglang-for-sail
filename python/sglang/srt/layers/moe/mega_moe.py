@@ -147,6 +147,9 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
+mega_moe_mma_type = _mega_moe_mma_type
+
+
 @functools.lru_cache(maxsize=4)
 def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     if _is_sail and _device_sm == 80:
@@ -461,6 +464,7 @@ def forward_mega_moe(
         and moe.num_fused_shared_experts == 0
         and num_tokens > 0
         and get_is_capture_mode()
+        and mega_moe_mma_type(moe.experts) != SM80_INT8_MMA_TYPE
     )
 
     if fork_mega_moe:
