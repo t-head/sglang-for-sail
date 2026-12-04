@@ -6,7 +6,7 @@ ppu:
   hf_model_id: T-HEAD/GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: glm_5_3_mxfp4_tp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 4}
-  external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD, SGLANG_NSA_DUAL_STREAM]
+  external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
 model:
   model_id: zai-org/GLM-5.3
   base_args:
@@ -27,6 +27,5 @@ model:
   base_env:
     DG_USE_MOE_DYNAMIC_TILE: "1"
     HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-    SGLANG_NSA_DUAL_STREAM: "1"
 variants:
   default: {precision: mxfp4}
