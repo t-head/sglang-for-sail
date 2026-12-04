@@ -92,6 +92,8 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    out=None,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -107,11 +109,15 @@ def mhc_mega_boundary(
         raise RuntimeError("DeepGEMM mega_mhc API is unavailable")
     rows, hidden = x.shape
     hc = residual.shape[1]
-    updated = torch.empty_like(residual)
-    normalized = torch.empty_like(x)
-    next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
-    next_post = torch.empty_like(next_pre)
-    next_comb = torch.empty_like(comb)
+    if out is None:
+        updated = torch.empty_like(residual)
+        normalized = torch.empty_like(x)
+        next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
+        next_post = torch.empty_like(next_pre)
+        next_comb = torch.empty_like(comb)
+    else:
+        # Startup only: all five tensors are private, correctly sized prefix views.
+        updated, normalized, next_pre, next_post, next_comb = out
     y_routed_sf = y_shared_sf = None
     shared_sf_block_m = 0
     if moe_input is not None:
