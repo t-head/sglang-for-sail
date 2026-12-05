@@ -7,9 +7,10 @@ import pytest
 import torch
 
 from sglang.srt.runtime_context import get_context, get_disagg
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_ppu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=30, suite="extra-test-1-gpu-ppu")
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +96,180 @@ def test_mega_moe_model_forward_applies_shared_gate_once(mode, has_shared, rows)
             ) * block.shared_expert(hidden)
     torch.testing.assert_close(reference, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "ppu,role,enabled,expected",
+    [
+        (True, "decode", True, True),
+        (True, "null", True, True),
+        (True, "prefill", True, False),
+        (True, "decode", False, False),
+        (False, "decode", True, False),
+    ],
+)
+def test_qwen4_mega_hc_declares_startup_weight_update_guard(
+    monkeypatch, ppu, role, enabled, expected
+):
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _unsupported_derived_weight_cache_error,
+    )
+    from sglang.srt.models import qwen4_exp as qwen
+
+    def bare_model(model, *args):
+        torch.nn.Module.__init__(model)
+        model.layers = torch.nn.ModuleList([])
+        model._start_layer = model._end_layer = 0
+        model.pp_group = NS(is_last_rank=False)
+
+    monkeypatch.setattr(qwen.Qwen4ExpModel.__bases__[0], "__init__", bare_model)
+    monkeypatch.setattr(qwen, "_is_sail", ppu)
+    monkeypatch.setenv("SGLANG_PPU_GATED_HC_MEGA", str(int(enabled)))
+    config = NS(hc_count=4, hidden_size=2560, hc_lowrank=320, rms_norm_eps=1e-6)
+    with get_disagg().override(disaggregation_mode=role):
+        model = qwen.Qwen4ExpModel(config)
+    reason = _unsupported_derived_weight_cache_error(model)
+    assert model._use_hc_mega is expected
+    assert bool(reason and "SAIL Gated HC Mega" in reason) is expected
+
+
+def test_hc_mega_checks_device_before_preparing_gate(monkeypatch):
+    from sglang.kernels.ops.gemm import hc_gated_mega
+    from sglang.srt.layers import hyperconnection as hc
+
+    norm = NS(variance_epsilon=1e-6, group_size=2560)
+    next_mixer = NS(hc_norm=norm, config=NS(hc_lowrank=320), hc_count=4)
+    block = NS(
+        shape=(1, 2560),
+        is_cuda=True,
+        dtype=torch.bfloat16,
+        device=NS(index=0),
+    )
+    residual = torch.empty((1, 10240), dtype=torch.bfloat16)
+    combined = object()
+    mixer = NS(
+        hc_count=4,
+        hidden_size=2560,
+        block_inject_weight=NS(weight=torch.empty(4, 10240)),
+        _gate_stream=None,
+        combine=lambda *_: combined,
+    )
+
+    def unexpected_launch(*args, **kwargs):
+        raise AssertionError("unsupported device reached the fused HC path")
+
+    monkeypatch.setattr(hc, "_is_sail", True)
+    monkeypatch.setattr(hc.F, "linear", unexpected_launch)
+    monkeypatch.setattr(hc_gated_mega, "run_gated_hc", unexpected_launch)
+    with (
+        torch.inference_mode(),
+        patch.object(
+            hc_gated_mega, "gated_hc_device_supported", return_value=False
+        ) as supported,
+    ):
+        actual = hc.GatedResidual.combine_and_normalize(
+            mixer, block, (residual, residual, None), norm, next_mixer=next_mixer
+        )
+    supported.assert_called_once_with(0)
+    assert actual == (combined, None)
+
+
+def test_hc_prepared_mix_requires_owner_and_residual_identity(monkeypatch):
+    from sglang.srt.layers.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+        _HCPreparedMix,
+    )
+
+    config = HyperConnectionConfig(hidden_size=2)
+    mixer, other = (GatedResidual(config, use_combine=False) for _ in range(2))
+    residual = torch.zeros((1, 8), dtype=torch.bfloat16)
+    mixed = torch.ones((1, 2), dtype=torch.bfloat16)
+    gates = torch.ones((1, 4), dtype=torch.float32)
+    prepared = _HCPreparedMix(mixer, residual, residual, mixed, gates)
+    fallback = torch.zeros_like(mixed)
+    for owner in (mixer, other):
+        monkeypatch.setattr(owner, "_mix_compute", lambda *args: fallback)
+    actual, (_, normed, reused_gates) = mixer.mix(residual, prepared)
+    assert actual is mixed and normed is residual and reused_gates is gates
+    assert other.mix(residual, prepared)[0] is fallback
+    assert mixer.mix(residual.clone(), prepared)[0] is fallback
+
+
+@pytest.mark.parametrize("rows", [0, 16, 192, 193])
+@torch.inference_mode()
+def test_ppu_verify_shared_expert_stream_gate_and_replay(monkeypatch, rows):
+    from sglang.kernels.ops.moe import shared_gate_finalize
+    from sglang.srt.layers.moe import mega_moe
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models import qwen2_moe as qwen
+    from sglang.srt.utils.device import is_sail
+
+    if not is_sail():
+        pytest.skip("requires SAIL PPU streams")
+
+    torch.manual_seed(29)
+    block = qwen.Qwen2MoeSparseMoeBlock.__new__(qwen.Qwen2MoeSparseMoeBlock)
+    torch.nn.Module.__init__(block)
+    block.experts = NS()
+    block.shared_expert = torch.nn.Identity()
+    block.shared_expert_gate = torch.nn.Linear(
+        16, 1, bias=False, device="cuda", dtype=torch.bfloat16
+    )
+    block.alt_stream = torch.cuda.Stream()
+    block.enable_shared_expert_fusion = False
+    block._ppu_shared_expert_overlap = block._decode_shared_gate_fusion = True
+    block._mega_hidden_size = block._mega_intermediate_size = 16
+    block._mega_top_k = 1
+    block.gate = lambda x: (x, None)
+    block.topk = lambda x, logits: StandardTopKOutput(
+        x.new_ones((rows, 1)), x.new_zeros((rows, 1), dtype=torch.int32), logits
+    )
+    hidden = torch.randn(rows, 16, device="cuda", dtype=torch.bfloat16)
+    batch = NS(forward_mode=ForwardMode.TARGET_VERIFY)
+    shared_on_aux = []
+    gate_finalized_on_aux = []
+    finalize = shared_gate_finalize.sigmoid_gate_mul_add_bf16
+
+    def shared(x, *, apply_gate):
+        assert not apply_gate
+        shared_on_aux.append(torch.cuda.current_stream() == block.alt_stream)
+        return x + 0.25
+
+    def finalize_once(main, shared_out, gate):
+        gate_finalized_on_aux.append(torch.cuda.current_stream() == block.alt_stream)
+        return finalize(main, shared_out, gate)
+
+    block._forward_shared_experts = shared
+    monkeypatch.setattr(mega_moe, "is_mega_moe_experts_ready", lambda _: True)
+    monkeypatch.setattr(mega_moe, "_mega_moe_mma_type", lambda _: "fp4xfp4")
+    monkeypatch.setattr(
+        mega_moe, "run_mega_routed_experts", lambda _, x, *a, **kw: x * 0.5 + 1
+    )
+    monkeypatch.setattr(
+        shared_gate_finalize, "sigmoid_gate_mul_add_bf16", finalize_once
+    )
+
+    def forward(enable):
+        monkeypatch.setenv("SGLANG_PPU_QWEN_MEGAMOE_OVERLAP", str(int(enable)))
+        shared_on_aux.clear()
+        gate_finalized_on_aux.clear()
+        result = block._forward_mega_moe(hidden, batch)
+        assert shared_on_aux == ([enable and rows <= 192] if rows else [])
+        assert gate_finalized_on_aux == ([False] if rows else [])
+        return result
+
+    reference = forward(False)
+    torch.testing.assert_close(forward(True), reference, rtol=0, atol=0)
+    if rows == 16:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = forward(True)
+        for _ in range(3):
+            hidden.neg_()
+            graph.replay()
+            torch.testing.assert_close(actual, forward(False), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

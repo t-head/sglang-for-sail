@@ -51,6 +51,54 @@ def test_decode_state_and_gate_kernels_are_discoverable(op, target):
     assert attr in _module_level_names(module)
 
 
+
+@pytest.mark.parametrize(
+    "op,backend,target,available_with_40_sms",
+    [
+        (
+            "attention.sparse_qsa_flashattn",
+            KernelBackend.AOT,
+            "sglang.kernels.ops.attention.qsa_flashattn:sparse_qsa_flashattn",
+            True,
+        ),
+        (
+            "attention.qsa_fp8_grouped_mqa_decode",
+            KernelBackend.TILELANG,
+            (
+                "sglang.kernels.ops.attention.qsa_fp8_grouped_mqa:"
+                "qsa_fp8_grouped_mqa_decode"
+            ),
+            True,
+        ),
+        (
+            "gemm.run_gated_hc",
+            KernelBackend.TRITON,
+            "sglang.kernels.ops.gemm.hc_gated_mega:run_gated_hc",
+            False,
+        ),
+    ],
+)
+def test_sail_decode_kernel_inventory(op, backend, target, available_with_40_sms):
+    devices = [
+        PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=9,
+            cuda_device_name=name,
+            cuda_sm_count=sms,
+        )
+        for name, sms in (("ZW PPU", 39), ("ZW PPU", 40), ("NVIDIA", 39))
+    ]
+    spec = K.select_kernel(op, backend)
+    assert spec.target == target
+    assert spec.is_available(devices[0])
+    assert spec.is_available(devices[1]) is available_with_40_sms
+    assert not spec.is_available(devices[2])
+    assert not spec.is_available(_CPU)
+    module, attr = target.split(":")
+    assert attr in _module_level_names(module)
+
+
 def test_single_backend_resolves_without_backend():
     assert (
         K.select_kernel("kvcache.reshape_and_cache_flash").backend
