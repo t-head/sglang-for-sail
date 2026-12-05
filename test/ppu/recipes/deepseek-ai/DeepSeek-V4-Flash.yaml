@@ -125,3 +125,11 @@ presets:
       - "8"
     env:
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+  prefill_long:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]

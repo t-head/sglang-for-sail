@@ -56,3 +56,12 @@ variants:
       - --mem-fraction-static
       - "0.9"
       - --disable-prefill-cuda-graph
+presets:
+  prefill_long:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]

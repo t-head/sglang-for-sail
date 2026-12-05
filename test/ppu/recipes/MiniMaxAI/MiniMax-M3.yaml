@@ -65,3 +65,11 @@ presets:
       - "0.8"
       - --attn-dp-size
       - "16"
+  prefill_long:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]

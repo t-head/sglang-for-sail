@@ -143,3 +143,12 @@ variants:
       SGLANG_DSV4_FP4_EXPERTS: "0"
       SGLANG_OPT_USE_TOPK_V2: "0"
       SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD: "0"
+presets:
+  prefill_long:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]
