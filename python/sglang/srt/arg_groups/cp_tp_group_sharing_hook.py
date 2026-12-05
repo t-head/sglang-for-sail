@@ -160,6 +160,17 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             "SGLANG_DISAGG_STAGING_BUFFER is not supported with CP-TP group sharing."
         )
 
+    if (
+        qwen_interleave_moe
+        and cfg.speculative_algorithm is not None
+        and view.speculative_moe_a2a_backend in (None, "megamoe")
+    ):
+        raise ValueError(
+            "Native MTP with interleave CP and MegaMoE on PD prefill requires "
+            "a compatible draft MoE backend. "
+            "Set --speculative-moe-a2a-backend deepep."
+        )
+
     linear_config = mambaish_config(model)
     if arch in ("KimiK3LinearForCausalLM", "KimiK3ForConditionalGeneration"):
         prefill_backend, _ = attention_backends_of(view)
