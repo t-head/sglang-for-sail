@@ -237,6 +237,11 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
             ({"speculative_algorithm": "DFLASH"}, "native MTP only"),
             ({"speculative_eagle_topk": 2}, "top-k 1"),
             ({"speculative_draft_model_path": "other"}, "native MTP"),
+            ({}, "--speculative-moe-a2a-backend deepep"),
+            (
+                {"speculative_moe_a2a_backend": "megamoe"},
+                "--speculative-moe-a2a-backend deepep",
+            ),
         )
         for overrides, message in cases:
             args = {"speculative_algorithm": "NEXTN"} | overrides
