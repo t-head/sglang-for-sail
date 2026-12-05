@@ -135,6 +135,8 @@ Then your PR can be merged.
 
 ## How to Trigger CI Tests
 
+> **Note (`t-head/sglang-for-sail` PPU fork):** This section describes upstream `sgl-project/sglang` NVIDIA GPU CI (`run-ci` and `/tag-and-rerun-ci` do not trigger PPU runners here). For PPU PR CI (`run-ci-ppu`, removing and re-applying the label after each push, and why not to use `Re-run failed jobs`), see the [SAIL Contribution Guide](/docs/developer_guide/contribution_guide_for_sail#run-ppu-ci) and [`scripts/ci/ppu/README.md`](../../../scripts/ci/ppu/README.md).
+
 We have a lot of open PRs but limited CI machines, so only top and trusted contributors have permission to trigger CI tests.
 Users with permission are listed in the [CI_PERMISSIONS.json](https://github.com/sgl-project/sglang/blob/main/.github/CI_PERMISSIONS.json)
 

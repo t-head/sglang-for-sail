@@ -6,7 +6,7 @@ The release branch owns the SGLang serving recipes, test policies and chip-speci
 - **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. It runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
 - **Legacy single-device sanity** runs EAGLE3 and DFlash on both board types when explicitly requested. Each test reports its original result and the runner retains the raw output privately.
 
-For release PRs, a maintainer with write access must apply `run-ci-ppu` for Fast Sanity or `run-ci-ppu-nightly` for Model Sanity (do **not** add `run-ci` in `t-head/sglang-for-sail`, as `run-ci` targets upstream NVIDIA GPU runners). A rerun rechecks the PR timeline. After a new push, remove and reapply the workload label to approve the current head. Apply the same labels to fork PRs after reviewing the exact revision. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+For release PRs, a maintainer with write access must apply `run-ci-ppu` for Fast Sanity or `run-ci-ppu-nightly` for Model Sanity (do **not** add `run-ci` in `t-head/sglang-for-sail`, as `run-ci` targets upstream NVIDIA GPU runners). After a new push or force-push, remove and reapply the workload label (`run-ci-ppu` or `run-ci-ppu-nightly`) to approve the current head: do **not** click GitHub Actions **Re-run failed jobs** or run `/tag-and-rerun-ci` / `/rerun-failed-ci` (see [Troubleshooting Skipped Reruns & Stale-Label Failures](#troubleshooting-skipped-reruns--stale-label-failures)). Apply the same labels to fork PRs after reviewing the exact revision. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
 The PR workflow finish job requires Linux infrastructure selftests, the native build, runner preflight and Recipe Fast Sanity for changes in PPU scope. PR-triggered workflows use the protected base branch's workflow and the approved head SHA as the test source. To run the separate single-device workflow on the release branch after it lands, dispatch the same workflow in legacy-only mode.
 
@@ -16,6 +16,20 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 ```
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
+
+## Trigger Quick Reference
+
+| Scenario | How to trigger | What runs |
+| --- | --- | --- |
+| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies |
+| Re-run PR CI after push / force-push | Remove and re-apply `run-ci-ppu` (or `run-ci-ppu-nightly`); do not use `Re-run failed jobs` or `/tag-and-rerun-ci` | Approves the new head SHA (`label_time > push_time`) and dispatches a fresh PPU run |
+| Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
+
+### Troubleshooting Skipped Reruns & Stale-Label Failures
+
+- **Why `Re-run failed jobs` or `/tag-and-rerun-ci` / `/rerun-failed-ci` skips PPU jobs**: When `pr-test-ppu-finish` fails because `run-ci-ppu` is missing or predates the latest push (`stale_label`), `pr-gate / approval` itself finished with conclusion `success` and output `approved=false`. GitHub Actions **Re-run failed jobs** (and `/rerun-failed-ci` / `/tag-and-rerun-ci`) does not re-execute already-succeeded jobs, so it reuses `approved=false` verbatim and skips `release-v0523` / `release-v100`. Always remove and re-apply `run-ci-ppu` (or `run-ci-ppu-nightly`) instead.
+- **Why `skipped` runs on non-PPU labels stay `skipped` on rerun**: Label events for unrelated labels (including `run-ci`) are routed to `ignored-label-pr-gate` and skipped. Because a workflow run's event payload is frozen to that triggering label, rerunning a `skipped` run will always skip again.
+- **Multiple runs on the same head SHA**: Earlier `synchronize` or `unlabeled` runs on the same commit remain visible in the **Checks** tab alongside the later passing `run-ci-ppu` run. Check the latest **`PR Test (PPU)`** / `pr-test-ppu-finish` run for the current head commit; `release/v0.5.23` also requires 1 approving human review (bot comments do not satisfy review approval).
 
 ## Provision the cluster runner
 
