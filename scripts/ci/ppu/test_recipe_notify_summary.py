@@ -163,16 +163,18 @@ class NotifySummaryTest(unittest.TestCase):
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
         self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && inputs.model_filter == '' && "
-            "needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' && "
-            "needs.plan.result == 'success' &&",
+            "startsWith(github.workflow_ref, "
+            "'t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/') &&",
             condition,
         )
         self.assertIn(
-            "(github.event_name == 'schedule' && startsWith(github.workflow_ref, "
-            "'t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/')) ||",
+            "(github.event_name == 'schedule' || "
+            "(github.event_name == 'workflow_dispatch' && inputs.model_filter == '' && "
+            "needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' && "
+            "needs.plan.result == 'success'))",
             condition,
         )
+        self.assertNotIn("nightly-test-ppu.yml@refs/heads/", condition)
 
     def test_hmac_signature_encodes_query_and_replaces_stale_signature(self):
         url = "https://example.test/hooks?key=alpha%2Bbeta&timestamp=old&sign=old"
