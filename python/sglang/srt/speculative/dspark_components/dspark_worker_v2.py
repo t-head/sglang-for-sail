@@ -227,7 +227,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         _validate_dp_deepep_draft(draft_spec)
         self._draft_requires_dp_sync = _draft_requires_dp_sync(draft_spec)
-        self.draft_parallel_layout = resolve_draft_parallel_layout(draft_spec)
+        self.draft_parallel_layout = resolve_draft_parallel_layout(
+            draft_spec, collapse_cp=not self._draft_is_moe
+        )
         self._is_pd_prefill = get_disagg().disaggregation_mode == "prefill"
         self._decode_graph_allowed = (
             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -707,12 +709,13 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
-        self._draft_worker.alloc_memory_pool(
-            memory_pool_config=memory_pool_config,
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-            sampling_params_pool=sampling_params_pool,
-        )
+        with self._draft_context():
+            self._draft_worker.alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
+            )
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
