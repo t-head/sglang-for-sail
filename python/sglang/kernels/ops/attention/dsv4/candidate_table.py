@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.runtime_context import get_platform
 
 from .utils import make_name
 
@@ -25,9 +26,13 @@ CANDIDATE_BLOCK_SIZE = 8  # positions per block; DeepGEMM accepts 8 or 16
 @cache_once
 def _jit_candidate_block_table_module():
     args = make_cpp_args(is_arch_support_pdl())
+    # The ACU-tuned presorted mapping is validated on the SAIL PPU only; this
+    # flag keeps it out of every NVIDIA/other build (SM90/SM100 included).
+    flags = ["-DSGL_DSV4_INDEXER_TOPK_TAIL_SAIL"] if get_platform().is_sail else []
     return load_jit(
         make_name("candidate_block_table"),
         *args,
+        extra_cuda_cflags=flags,
         cuda_files=["deepseek_v4/candidate_block_table.cuh"],
         cuda_wrappers=[("transform", f"CandidateBlockTableKernel<{args}>::transform")],
     )
@@ -40,6 +45,7 @@ def sort_candidate_blocks(
     page_size: int,
     *,
     out_pages: Optional[torch.Tensor] = None,
+    pre_sorted: bool = False,
 ) -> torch.Tensor:
     """The block table of the two-level indexer from a row's selected blocks,
     in place: ``blocks`` ``[rows, k]`` int32 block ids in any order, ``-1``
@@ -48,11 +54,15 @@ def sort_candidate_blocks(
     bpp] * bpp + id % bpp``, ``bpp = page_size // 8``, same padding) go to
     ``out_pages``. A row with at most ``k`` blocks gets the identity table
     regardless of its input. Returns ``out_pages``.
+
+    ``pre_sorted`` marks ``blocks`` as already ascending with ``INT32_MAX`` past
+    each row's count (the DeepSelect sorted top-k of :func:`amax_topk_blocks`):
+    the counting sort is skipped and only the page mapping is written.
     """
     if out_pages is None:
         out_pages = torch.empty_like(blocks)
     _jit_candidate_block_table_module().transform(
-        blocks, seq_lens, page_table, out_pages, page_size
+        blocks, seq_lens, page_table, out_pages, page_size, pre_sorted
     )
     return out_pages
 

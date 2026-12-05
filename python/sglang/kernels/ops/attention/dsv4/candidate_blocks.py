@@ -16,6 +16,8 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import get_device_sm
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .topk import topk_transform_paged
@@ -119,28 +121,82 @@ def amax8_varlen(
     return out
 
 
+_DS_RUN_ELEMS = 512  # bf16 elements per DeepSelect 1024 B row run
+_INT32_MAX = 2**31 - 1
+
+
+@cache_once
+def _bf16_block_topk_backend() -> bool:
+    """Whether the SAIL PPU DeepSelect wheel provides a bf16 top-k with sorted,
+    ``INT32_MAX``-padded indices for the block selection. The wheel requires
+    SM89+, as its support hook does. Off SAIL (or without the wheel) the block
+    selection keeps the exact fp32 V1 top-k unchanged."""
+    from .. import deep_select
+
+    return (
+        get_platform().is_sail
+        and get_device_sm() >= 89
+        and deep_select._wheel_available()
+    )
+
+
+def candidate_blocks_presorted(logits: torch.Tensor) -> bool:
+    """Whether :func:`amax_topk_blocks` over these ``logits`` returns ascending,
+    ``INT32_MAX``-padded block ids (so :func:`sort_candidate_blocks` may skip its
+    sort). A bf16 max is exact, so the bf16 backend loses nothing for bf16 logits;
+    fp32 logits keep the fp32 path and its unordered ``-1`` output."""
+    return logits.dtype == torch.bfloat16 and _bf16_block_topk_backend()
+
+
 def amax_topk_blocks(
     logits: torch.Tensor,
     seq_lens: torch.Tensor,
     nblocks: torch.Tensor,
     topk_blocks: int,
     max_seq_len: Optional[int] = None,
+    *,
+    presorted: bool = False,
 ) -> torch.Tensor:
     """Per row the ``topk_blocks`` blocks of 8 positions with the largest block
     maximum among its first ``seq_lens[b]`` positions, the newest block always
-    included: block ids in no particular order, ``-1`` past the row's count.
-    ``nblocks`` is ``ceil(seq_lens / 8)`` as int32."""
+    included. With ``presorted`` (callers pass :func:`candidate_blocks_presorted`)
+    the ids come back ascending with ``INT32_MAX`` past the row's count, ready for
+    :func:`sort_candidate_blocks(..., pre_sorted=True)`; otherwise they are
+    unordered with ``-1`` padding. ``nblocks`` is ``ceil(seq_lens / 8)`` int32."""
     rows = logits.shape[0]
     block = CANDIDATE_BLOCK_SIZE
     if max_seq_len is None:
         max_seq_len = logits.shape[1]
+    if presorted:
+        from .. import deep_select
+
+        # bf16 block maxima (a bf16 max equals the fp32 max of bf16 scores), sorted
+        # top-k. Pad the key rows to the wheel's 1024 B stride so it reads the key
+        # tensor without copying; the top-k reads each row only up to nblocks.
+        key_width = -(-max_seq_len // block)
+        key_width = -(-key_width // _DS_RUN_ELEMS) * _DS_RUN_ELEMS
+        keys = logits.new_empty(rows, key_width, dtype=torch.bfloat16)
+        amax8_varlen(logits, seq_lens, out=keys)
+        # The wheel allocates the indices at its own aligned row stride; use that
+        # tensor directly rather than copying it into a caller buffer. A padded
+        # stride (k not a multiple of 8) keeps the contiguous downstream contract.
+        _, blocks = deep_select.topk(
+            keys,
+            topk_blocks,
+            end=nblocks,
+            indices_type=torch.int32,
+            sorted_index=True,
+            idx_oob_fill_value=_INT32_MAX,
+            return_value=False,
+        )
+        return blocks if blocks.is_contiguous() else blocks.contiguous()
+    blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
     # block maxima, the newest block +inf; the top-k reads each row up to nblocks
     # only, so nothing past a row's keys is initialised (pad for vectorized loads)
     keys = logits.new_empty(
         rows, -(-max_seq_len // (4 * block)) * 4, dtype=torch.float32
     )
     amax8_varlen(logits, seq_lens, out=keys)
-    blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
     topk_transform_paged(keys, nblocks, None, blocks, 1)
     return blocks
 
