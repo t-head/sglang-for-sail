@@ -12,6 +12,7 @@ from sglang.srt.utils.device import (
     is_gfx942_supported,
     is_hip,
     is_npu,
+    is_sail,
 )
 
 _is_npu = is_npu()
@@ -763,10 +764,10 @@ def tilelang_qsa_mqa_decode(
         or (gfx95_launch and not page_table.shape[1])
     ):
         return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+    # PPU actlize MMA and ROCm MFMA require n16; ordinary CUDA accepts n8.
+    # Zero heads preserve the weight-free ReLU head sum on all paths.
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
+    head_alignment = 16 if is_hip() or is_sail() else 8
     kernel_heads = max(
         head_alignment,
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
