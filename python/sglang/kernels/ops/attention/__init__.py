@@ -830,12 +830,29 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        # Shared by Prefill and native FP8 Decode/VERIFY.
         op="attention.sparse_qsa_flashattn",
         backend=KernelBackend.AOT,
         target="sglang.kernels.ops.attention.qsa_flashattn:sparse_qsa_flashattn",
         capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), name_contains="ZW"
+                )
+            }
         ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.qsa_fp8_grouped_mqa_decode",
+        backend=KernelBackend.TILELANG,
+        target=(
+            "sglang.kernels.ops.attention.qsa_fp8_grouped_mqa:"
+            "qsa_fp8_grouped_mqa_decode"
+        ),
+        capabilities=frozenset({CapabilityRequirement.cuda(name_contains="ZW")}),
     )
 )
 
