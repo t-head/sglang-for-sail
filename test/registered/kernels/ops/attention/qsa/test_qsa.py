@@ -502,6 +502,15 @@ def test_qsa_target_verify_rejects_branching_speculation():
         raise AssertionError("QSA target verification must reject tree branches")
     try:
         backend._require_chain_speculation(
+            ForwardMode.TARGET_VERIFY,
+            SimpleNamespace(topk=1, tree_topk=-1, draft_token_num=4),
+        )
+    except NotImplementedError as exc:
+        assert "topk=1" in str(exc)
+    else:
+        raise AssertionError("QSA target verification must reject NGRAM trees")
+    try:
+        backend._require_chain_speculation(
             ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=6)
         )
     except NotImplementedError as exc:

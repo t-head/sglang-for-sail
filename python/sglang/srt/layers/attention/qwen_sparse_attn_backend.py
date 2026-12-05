@@ -418,9 +418,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         if forward_mode is None:
             return
         if forward_mode.is_target_verify():
-            if int(getattr(spec_info, "topk", 1) or 1) != 1:
+            # NGRAM reports its irregular trees as tree_topk=-1, not via topk.
+            if (
+                int(getattr(spec_info, "topk", 1) or 1) != 1
+                or int(getattr(spec_info, "tree_topk", 1) or 1) != 1
+            ):
                 raise NotImplementedError(
-                    "Qwen QSA target verification supports only speculative_eagle_topk=1"
+                    "Qwen QSA target verification supports only chain drafts "
+                    "(speculative_eagle_topk=1)"
                 )
             rows = int(getattr(spec_info, "draft_token_num", 0) or 0)
         elif forward_mode.is_draft_extend_v2():
