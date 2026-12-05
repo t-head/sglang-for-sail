@@ -11,13 +11,19 @@ Covers:
    multi-stream) pre-quant reuse: bit-for-bit identical outputs with 1x quant call.
 5. CUDA Graph capture & replay with changing inputs for both MegaMHC dual-output FP8
    and DSpark pre-quant reuse.
+
+MegaMHC tests need the DeepGEMM mega_mhc native y_token_sf binding; DSpark reuse
+only needs its linear layers to qualify, so it is gated separately.
 """
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_ppu_ci(est_time=300, suite="extra-test-1-gpu-ppu")
 
 
 def _make_per_channel_fp8_linear(in_features: int, out_features: int, seed: int):
@@ -54,7 +60,7 @@ def _make_per_channel_fp8_linear(in_features: int, out_features: int, seed: int)
     return _Linear()
 
 
-class TestMegaMHCTokenFP8AndDSparkDedupPPU(CustomTestCase):
+class TestMegaMHCTokenFP8PPU(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         try:
@@ -326,6 +332,143 @@ class TestMegaMHCTokenFP8AndDSparkDedupPPU(CustomTestCase):
                 _ = DeepseekV2MoE._forward_shared_experts(moe, rows)
             self.assertIsNone(captured["gateup_pre_quant"])
 
+    def test_cuda_graph_capture_and_replay_megamhc_fp8(self):
+        torch = self.torch
+
+        linear = _make_per_channel_fp8_linear(5120, 2112, seed=401)
+
+        for rows in (32, 64, 256):
+            with self.subTest(rows=rows):
+                args = self._make_mhc_inputs(rows, seed=700 + rows)
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+
+                with torch.no_grad(), torch.cuda.stream(stream):
+                    for _ in range(3):
+                        st = self._run_boundary(
+                            args, accepts_token_fp8=True, token_fp8_enabled=True
+                        )
+                        _ = linear(st.input.pair)
+                torch.cuda.current_stream().wait_stream(stream)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+                    st_g = self._run_boundary(
+                        args, accepts_token_fp8=True, token_fp8_enabled=True
+                    )
+                    proj_g, _ = linear(st_g.input.pair)
+
+                for factor in (1.0, 0.5, -0.75):
+                    args[0].mul_(factor)
+                    graph.replay()
+                    torch.cuda.synchronize()
+
+                    with torch.no_grad():
+                        st_ref = self._run_boundary(
+                            args, accepts_token_fp8=True, token_fp8_enabled=True
+                        )
+                        proj_ref, _ = linear(st_ref.input.pair)
+                    torch.cuda.synchronize()
+
+                    self.assertTrue(torch.equal(st_g.input.rows, st_ref.input.rows))
+                    self.assertTrue(
+                        torch.equal(
+                            st_g.input.pair.values.view(torch.uint8),
+                            st_ref.input.pair.values.view(torch.uint8),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(st_g.input.pair.scale, st_ref.input.pair.scale)
+                    )
+                    self.assertTrue(torch.equal(proj_g, proj_ref))
+
+    def test_non_sail_platform_fallback(self):
+        torch = self.torch
+        from sglang.kernels.ops.layernorm.mhc_mega import can_use_mega_mhc_token_fp8
+        from sglang.kernels.ops.quantization import fp8_kernel
+        from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
+            CommitKvProj,
+        )
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+        from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+        from sglang.srt.runtime_context import override_platform
+
+        wkv_linears = [
+            _make_per_channel_fp8_linear(5120, 576, seed=500 + i) for i in range(3)
+        ]
+        wq_a = _make_per_channel_fp8_linear(5120, 1536, seed=510)
+        gate_up = _make_per_channel_fp8_linear(5120, 1024, seed=520)
+
+        moe = SimpleNamespace(
+            num_fused_shared_experts=0,
+            mega_shared_l1_weights=None,
+            config=SimpleNamespace(hidden_size=5120),
+            shared_experts=SimpleNamespace(gate_up_proj=gate_up),
+        )
+        attn = DSparkAttention.__new__(DSparkAttention)
+        torch.nn.Module.__init__(attn)
+        attn.fuse_wqa_wkv = False
+        attn.wkv = wkv_linears[0]
+        attn.wq_a = wq_a
+
+        args = self._make_mhc_inputs(64, seed=911)
+        main_x = torch.randn((64, 5120), device="cuda", dtype=torch.bfloat16)
+
+        with override_platform(is_sail=False):
+            with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(True):
+                self.assertFalse(can_use_mega_mhc_token_fp8(self.batch, 64))
+                state = self._run_boundary(
+                    args, accepts_token_fp8=True, token_fp8_enabled=True
+                )
+                self.assertIsInstance(state.input, self.mhc.HcNormed)
+                self.assertFalse(DeepseekV2MoE.accepts_ppu_mhc_shared_fp8_input(moe))
+                self.assertFalse(attn._can_share_q_kv_token_fp8())
+                with patch.object(
+                    fp8_kernel,
+                    "sglang_per_token_quant_fp8",
+                    side_effect=AssertionError(
+                        "non-SAIL CommitKvProj must not use shared pre-quant"
+                    ),
+                ):
+                    ref_outs = [linear(main_x)[0] for linear in wkv_linears]
+                    fallback_outs = CommitKvProj.execute(
+                        main_x=main_x, wkv_linears=wkv_linears
+                    )
+                for r, fb in zip(ref_outs, fallback_outs):
+                    self.assertTrue(torch.equal(r, fb))
+
+
+class TestDSparkTokenFP8DedupPPU(CustomTestCase):
+    """DSpark pre-quant reuse needs neither the MegaMHC SM89+ target nor its
+    native y_token_sf binding: it activates whenever the linear layers qualify."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import torch
+        except ImportError:
+            raise unittest.SkipTest("torch is not installed")
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("PPU is required")
+        from sglang.srt.utils.device import is_sail
+
+        if not is_sail():
+            raise unittest.SkipTest("SAIL is required for DSpark token-FP8 reuse")
+        cls.torch = torch
+
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.runtime_context import get_context
+
+        context = get_context().override_server_args(model_path="dummy")
+        context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        from sglang.srt.environ import envs
+
+        dense_ctx = envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True)
+        dense_ctx.__enter__()
+        self.addCleanup(dense_ctx.__exit__, None, None, None)
+
     def test_dspark_commit_kv_proj_prequant_reuse_exact(self):
         torch = self.torch
         from sglang.kernels.ops.quantization import fp8_kernel
@@ -480,123 +623,42 @@ class TestMegaMHCTokenFP8AndDSparkDedupPPU(CustomTestCase):
                         self.assertTrue(torch.equal(ref_kv, recorded["kv"]))
                         self.assertTrue(torch.equal(ref_q, recorded["q"]))
 
-    def test_cuda_graph_capture_and_replay_megamhc_fp8_and_dspark(self):
+    def test_cuda_graph_capture_and_replay_dspark(self):
         torch = self.torch
         from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
             CommitKvProj,
         )
 
-        linear = _make_per_channel_fp8_linear(5120, 2112, seed=401)
         wkv_linears = [
             _make_per_channel_fp8_linear(5120, 576, seed=410 + i) for i in range(3)
         ]
 
         for rows in (32, 64, 256):
             with self.subTest(rows=rows):
-                args = self._make_mhc_inputs(rows, seed=700 + rows)
                 main_x = torch.randn((rows, 5120), device="cuda", dtype=torch.bfloat16)
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
 
                 with torch.no_grad(), torch.cuda.stream(stream):
                     for _ in range(3):
-                        st = self._run_boundary(
-                            args, accepts_token_fp8=True, token_fp8_enabled=True
-                        )
-                        _ = linear(st.input.pair)
                         _ = CommitKvProj.execute(main_x=main_x, wkv_linears=wkv_linears)
                 torch.cuda.current_stream().wait_stream(stream)
 
                 graph = torch.cuda.CUDAGraph()
                 with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
-                    st_g = self._run_boundary(
-                        args, accepts_token_fp8=True, token_fp8_enabled=True
-                    )
-                    proj_g, _ = linear(st_g.input.pair)
                     kvs_g = CommitKvProj.execute(main_x=main_x, wkv_linears=wkv_linears)
 
                 for factor in (1.0, 0.5, -0.75):
-                    args[0].mul_(factor)
                     main_x.mul_(factor)
                     graph.replay()
                     torch.cuda.synchronize()
 
                     with torch.no_grad():
-                        st_ref = self._run_boundary(
-                            args, accepts_token_fp8=True, token_fp8_enabled=True
-                        )
-                        proj_ref, _ = linear(st_ref.input.pair)
-                        kvs_ref = [l(main_x)[0] for l in wkv_linears]
+                        kvs_ref = [line(main_x)[0] for line in wkv_linears]
                     torch.cuda.synchronize()
 
-                    self.assertTrue(torch.equal(st_g.input.rows, st_ref.input.rows))
-                    self.assertTrue(
-                        torch.equal(
-                            st_g.input.pair.values.view(torch.uint8),
-                            st_ref.input.pair.values.view(torch.uint8),
-                        )
-                    )
-                    self.assertTrue(
-                        torch.equal(st_g.input.pair.scale, st_ref.input.pair.scale)
-                    )
-                    self.assertTrue(torch.equal(proj_g, proj_ref))
                     for kg, kr in zip(kvs_g, kvs_ref):
                         self.assertTrue(torch.equal(kg, kr))
-
-    def test_non_sail_platform_fallback(self):
-        torch = self.torch
-        from sglang.kernels.ops.layernorm.mhc_mega import can_use_mega_mhc_token_fp8
-        from sglang.kernels.ops.quantization import fp8_kernel
-        from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
-            CommitKvProj,
-        )
-        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
-        from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
-        from sglang.srt.runtime_context import override_platform
-
-        wkv_linears = [
-            _make_per_channel_fp8_linear(5120, 576, seed=500 + i) for i in range(3)
-        ]
-        wq_a = _make_per_channel_fp8_linear(5120, 1536, seed=510)
-        gate_up = _make_per_channel_fp8_linear(5120, 1024, seed=520)
-
-        moe = SimpleNamespace(
-            num_fused_shared_experts=0,
-            mega_shared_l1_weights=None,
-            config=SimpleNamespace(hidden_size=5120),
-            shared_experts=SimpleNamespace(gate_up_proj=gate_up),
-        )
-        attn = DSparkAttention.__new__(DSparkAttention)
-        torch.nn.Module.__init__(attn)
-        attn.fuse_wqa_wkv = False
-        attn.wkv = wkv_linears[0]
-        attn.wq_a = wq_a
-
-        args = self._make_mhc_inputs(64, seed=911)
-        main_x = torch.randn((64, 5120), device="cuda", dtype=torch.bfloat16)
-
-        with override_platform(is_sail=False):
-            with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(True):
-                self.assertFalse(can_use_mega_mhc_token_fp8(self.batch, 64))
-                state = self._run_boundary(
-                    args, accepts_token_fp8=True, token_fp8_enabled=True
-                )
-                self.assertIsInstance(state.input, self.mhc.HcNormed)
-                self.assertFalse(DeepseekV2MoE.accepts_ppu_mhc_shared_fp8_input(moe))
-                self.assertFalse(attn._can_share_q_kv_token_fp8())
-                with patch.object(
-                    fp8_kernel,
-                    "sglang_per_token_quant_fp8",
-                    side_effect=AssertionError(
-                        "non-SAIL CommitKvProj must not use shared pre-quant"
-                    ),
-                ):
-                    ref_outs = [linear(main_x)[0] for linear in wkv_linears]
-                    fallback_outs = CommitKvProj.execute(
-                        main_x=main_x, wkv_linears=wkv_linears
-                    )
-                for r, fb in zip(ref_outs, fallback_outs):
-                    self.assertTrue(torch.equal(r, fb))
 
 
 if __name__ == "__main__":

@@ -526,6 +526,55 @@ class TestApplyFp8LinearPrequantOutputDtype(CustomTestCase):
                 self._run(dtype)
 
 
+class TestPerTokenFp8LinearEligibility(unittest.TestCase):
+    """`apply_fp8_linear` quantizes a dynamic CUDA/SAIL activation per token even
+    with `use_per_token_if_dynamic` off, so eligibility must not hinge on that flag
+    on CUDA; elsewhere the flag still decides."""
+
+    def _linear(self, **method_attrs):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        method = object.__new__(Fp8LinearMethod)
+        method.block_quant = False
+        method.use_mxfp8 = False
+        method.use_marlin = False
+        method.use_per_token_if_dynamic = False
+        method.cutlass_fp8_supported = True
+        for name, value in method_attrs.items():
+            setattr(method, name, value)
+        return SimpleNamespace(
+            quant_method=method,
+            weight=torch.empty((8, 4), dtype=torch.float8_e4m3fn),
+            weight_scale=torch.ones(4, dtype=torch.float32),
+            input_scale=None,
+        )
+
+    def test_cuda_exempts_per_token_flag_but_other_backends_do_not(self):
+        linear = self._linear()
+        with patch.object(fp8_utils, "_is_cuda", True):
+            self.assertTrue(fp8_utils.is_per_token_fp8_linear(linear))
+        with patch.object(fp8_utils, "_is_cuda", False):
+            self.assertFalse(fp8_utils.is_per_token_fp8_linear(linear))
+            flagged = self._linear(use_per_token_if_dynamic=True)
+            self.assertTrue(fp8_utils.is_per_token_fp8_linear(flagged))
+
+    def test_methods_that_do_not_quantize_activations_stay_ineligible(self):
+        for attrs in (
+            {"block_quant": True},
+            {"use_mxfp8": True},
+            {"use_marlin": True},
+        ):
+            with self.subTest(attrs=attrs):
+                with patch.object(fp8_utils, "_is_cuda", True):
+                    self.assertFalse(
+                        fp8_utils.is_per_token_fp8_linear(self._linear(**attrs))
+                    )
+        static = self._linear()
+        static.input_scale = torch.tensor([0.02])
+        with patch.object(fp8_utils, "_is_cuda", True):
+            self.assertFalse(fp8_utils.is_per_token_fp8_linear(static))
+
+
 class TestApplyFp8LinearBmmFlashinferBias(CustomTestCase):
     @classmethod
     def setUpClass(cls):

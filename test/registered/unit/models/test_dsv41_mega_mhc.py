@@ -438,6 +438,8 @@ def mhc_namespace(namespace):
         # seam, so decline the MXFP8 pair and keep the normed rows in BF16.
         fused_mxfp8_rows=lambda rows: False,
         empty_deepgemm_mxfp8_pair=lambda *args: (None, None),
+        # No TP-padded extend batch by default; tests narrow it explicitly.
+        padded_extend_real_tokens=lambda rows, batch: None,
     )
     load_definitions(MEGA_MOE, ["MhcExpertPair"], namespace)
     namespace["PPU_MHC_SHARED_FP8_TAG"] = "_ppu_mhc_shared_token_fp8"
@@ -718,6 +720,29 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             finally:
                 self.ns["get_platform"] = orig_get_platform
 
+    def test_token_fp8_declines_when_extend_rows_are_trimmed(self):
+        envs = self.ns["envs"]
+        token_env = envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(..., y_fp8: Tensor | None = None, "
+            "y_token_sf: Tensor | None = None) -> None"
+        )
+        self.ns["_supports_token_fp8_binding"].cache_clear()
+        self.next = self.next._replace(accepts_token_fp8=True)
+        with self.env.override(True), token_env.override(True):
+            # attention runs x[:real] only, so the full-row pair would be unused.
+            self.ns["padded_extend_real_tokens"] = lambda rows, batch: rows - 8
+            state = self.boundary(inputs(64))
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            self.assertNotIn("y_token_sf", self.backend.mega_mhc.call_args.kwargs)
+            self.assertIsNone(self.backend.mega_mhc.call_args.kwargs["y_fp8"])
+
+            # Without trimming the same boundary emits the pair again.
+            self.ns["padded_extend_real_tokens"] = lambda rows, batch: None
+            state = self.boundary(inputs(64))
+            self.assertIsInstance(state.input, self.ns["HcQuantized"])
+            self.assertIsInstance(state.input.pair, self.ns["HcTokenFP8Input"])
+
     def test_shared_token_fp8_tag_and_transport_policy(self):
         envs = self.ns["envs"]
         token_env = envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8
@@ -995,6 +1020,29 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
         narrowed = quantized.take_rows(take)
         self.assertIsNone(narrowed.input)
         self.assertEqual(narrowed.stats[0].shape[0], 3)
+
+        # A per-token FP8 pair narrows with the retained rows instead of dropping,
+        # while the swizzled MXFP8 pair above keeps its existing fallback.
+        rows = state.input.rows.shape[0]
+        values = Tensor((rows, 5120), "fp8")
+        scale = Tensor((rows, 1), "fp32")
+        token_pair = self.ns["HcTokenFP8Input"](values, scale, "bf16")
+        token_state = self.ns["HcState"](
+            state.residual,
+            state.pre,
+            self.ns["HcQuantized"](state.input.rows, token_pair),
+            state.stats,
+        )
+        narrowed_token = token_state.take_rows(take)
+        self.assertIsInstance(narrowed_token.input, self.ns["HcQuantized"])
+        pair = narrowed_token.input.pair
+        self.assertIsInstance(pair, self.ns["HcTokenFP8Input"])
+        self.assertIs(pair.values.source, values)
+        self.assertIs(pair.scale.source, scale)
+        self.assertEqual(pair.values.shape[0], 3)
+        self.assertEqual(pair.scale.shape, (3, 1))
+        self.assertEqual(pair.output_dtype, "bf16")
+        self.assertIs(narrowed_token.input.rows.source, state.input.rows)
 
     def test_actual_model_loop_preserves_tail_and_engram_state_lifecycle(self):
         for tail_start, engram_index in ((None, None), (2, None), (None, 1)):
