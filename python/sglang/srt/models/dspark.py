@@ -139,6 +139,12 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
             and weight.shape[0] % 128 == 0
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
+    if dtype is None and envs.SGLANG_OPT_PPU_DSV41_BF16_LM_HEAD.get():
+        from sglang.kernels.ops.gemm.ppu_bf16_lm_head import try_ppu_bf16_lm_head
+
+        result = try_ppu_bf16_lm_head(hidden, weight, weight.dtype)
+        if result is not None:
+            return result
     return torch.matmul(hidden.to(weight.dtype), weight.T)
 
 
