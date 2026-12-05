@@ -117,3 +117,11 @@ presets:
     env:
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "128"
+  prefill_long:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]

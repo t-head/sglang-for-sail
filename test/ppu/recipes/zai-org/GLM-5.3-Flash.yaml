@@ -155,3 +155,29 @@ presets:
       - "64"
     env:
       SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+  prefill_long:
+    hardware: zhenwu_m890
+    variants: [default]
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    tp: 8
+    args:
+      - --dsa-decode-backend
+      - flashmla_sparse
+      - --kv-cache-dtype
+      - bfloat16
+      - --mem-fraction-static
+      - "0.75"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --cuda-graph-max-bs-decode
+      - "32"
+      - --max-running-requests
+      - "64"
+      - --context-length
+      - "131072"
+    env:
+      SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    args: [--context-length, "131072"]

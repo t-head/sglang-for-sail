@@ -3400,7 +3400,32 @@ class PresetCatalogContractTest(unittest.TestCase):
                     only_when_changed=False,
                 )
 
-    def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
+    def test_long_context_presets_resolve_128k_for_m890_default_only(self):
+        for filename in (
+            "deepseek-ai/DeepSeek-V4-Flash.yaml",
+            "deepseek-ai/DeepSeek-V4-Pro.yaml",
+            "zai-org/GLM-5.3.yaml",
+            "zai-org/GLM-5.3-Flash.yaml",
+            "moonshotai/Kimi-K2.6.yaml",
+            "MiniMaxAI/MiniMax-M3.yaml",
+            "Qwen/Qwen3.8-Flash-Next.yaml",
+        ):
+            with self.subTest(recipe=filename):
+                path = REPO_ROOT / "test/ppu/recipes" / filename
+                entries = iter_recipe_catalog_entries(path)
+                for slot in ("prefill_long", "eval_longctx"):
+                    matches = [e for e in entries if e["preset"] == slot]
+                    self.assertEqual(
+                        [(e["variant"], e["hardware"]) for e in matches],
+                        [("default", "zhenwu_m890")],
+                    )
+                    flags = matches[0]["resolved"]["flags"]
+                    self.assertEqual(flags.count("--context-length"), 1)
+                    self.assertEqual(
+                        flags[flags.index("--context-length") + 1], "131072"
+                    )
+
+    def test_glm53_reference_exemplar_expands_all_variants_and_presets(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         entries = iter_recipe_catalog_entries(glm_path)
         self.assertEqual(
@@ -3412,6 +3437,8 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ("default", "decode_ep", "zhenwu_m890"),
                 ("default", "pd_prefill", "zhenwu_m890"),
                 ("default", "pd_decode", "zhenwu_m890"),
+                ("default", "prefill_long", "zhenwu_m890"),
+                ("default", "eval_longctx", "zhenwu_m890"),
                 ("fp8", None, "zhenwu_m890"),
                 ("fp8", "prefill", "zhenwu_m890"),
                 ("fp8", "decode", "zhenwu_m890"),
@@ -3428,7 +3455,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 14)
+        self.assertEqual(report["checked_combinations"], 16)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
