@@ -122,7 +122,10 @@ def acquire_rows(
         return None
     if state is not None:
         try:
-            state.acquire(table, reqs, rows)
+            if getattr(table, "mamba_slot_indirection", False):
+                state.acquire(table, reqs, rows, fresh_rows=fresh_rows)
+            else:
+                state.acquire(table, reqs, rows)
         except StateSlotsExhausted:
             for req, fresh in zip(reqs, fresh_rows):
                 if fresh:
@@ -223,9 +226,14 @@ class StaticKVStorage:
         allocator = self._allocator
         state = allocator.state
         if state is not None and sub_pool == state.sub_pool:
-            slots = self.requests.req_index_to_mamba_index_mapping[
-                req.kv.req_pool_idx
-            ].reshape(-1)
+            if getattr(self.requests, "mamba_slot_indirection", False):
+                slots = self.requests.materialize_mamba_state(
+                    req.kv.req_pool_idx, req.kv.mamba_pool_idx
+                )
+            else:
+                slots = self.requests.req_index_to_mamba_index_mapping[
+                    req.kv.req_pool_idx
+                ].reshape(-1)
             return ResumeUnits(
                 unit_ids=allocator.state_ids(sub_pool).ids(slots),
                 token_start=token_boundary,

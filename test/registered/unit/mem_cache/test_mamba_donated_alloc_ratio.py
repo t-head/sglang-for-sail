@@ -65,6 +65,7 @@ class _RatioCache:
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
 
     def __init__(self, pool_size: int):
+        self.req_to_token_pool = SimpleNamespace(mamba_slot_indirection=False)
         self.root_node = UnifiedTreeNode(self.tree_components)
         self.allocator = _BoundedMambaAllocator(pool_size)
         self.token_to_kv_pool_allocator = SimpleNamespace(

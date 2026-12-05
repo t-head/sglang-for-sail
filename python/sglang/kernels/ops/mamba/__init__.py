@@ -6,10 +6,24 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import (
+    CUDA_ONLY,
+    CapabilityRequirement,
+    KernelBackend,
+    KernelSpec,
+)
 
 if TYPE_CHECKING:
     import torch
+
+register_kernel(
+    KernelSpec(
+        op="mamba.commit_slots",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.mamba.mamba_slot_mapping:commit_slots",
+        capabilities=CUDA_ONLY | frozenset({CapabilityRequirement.HIP}),
+    )
+)
 
 
 # JIT is the only backend: the AOT kernel it replaced was built for CUDA alone,

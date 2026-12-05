@@ -543,7 +543,12 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
         unfinished = SimpleNamespace(kv=SimpleNamespace(mamba_last_track_seqlen=None))
         self.assertEqual(
             MambaComponent.prepare_for_caching_req(
-                SimpleNamespace(cache=SimpleNamespace(enable_mamba_extra_buffer=True)),
+                SimpleNamespace(
+                    cache=SimpleNamespace(
+                        enable_mamba_extra_buffer=True,
+                        req_to_token_pool=SimpleNamespace(mamba_slot_indirection=False),
+                    )
+                ),
                 req=unfinished,
                 insert_params=None,
                 token_ids_len=96,
