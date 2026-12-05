@@ -102,12 +102,21 @@ def make_manager(
 
 class TestDSparkPrefillCPTransfer(CustomTestCase):
     def test_reject_cross_cp_draft_heads_for_any_cp_width(self):
-        for cp, tp, heads in ((2, 2, 8), (4, 4, 8), (8, 8, 8), (4, 8, 8), (4, 8, 2)):
-            with self.subTest(cp=cp, tp=tp, heads=heads):
-                with self.assertRaisesRegex(
-                    ValueError, rf"attention TP={tp // cp}/CP={cp}, but draft TP={tp}"
-                ):
-                    make_manager(cp=cp, tp=tp, heads=heads)
+        """Reject draft head shards that PD cannot transfer with the target KV."""
+        for mla in (True, False):
+            for cp, tp, heads in (
+                (2, 2, 8),
+                (4, 4, 8),
+                (8, 8, 8),
+                (4, 8, 8),
+                (4, 8, 2),
+            ):
+                with self.subTest(mla=mla, cp=cp, tp=tp, heads=heads):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        rf"attention TP={tp // cp}/CP={cp}, but draft TP={tp}",
+                    ):
+                        make_manager(cp=cp, tp=tp, heads=heads, mla=mla)
 
     def test_mtp_and_dflash_still_register_draft_buffers(self):
         for algo in (Algo.EAGLE, Algo.FROZEN_KV_MTP, Algo.DFLASH):
@@ -123,12 +132,12 @@ class TestDSparkPrefillCPTransfer(CustomTestCase):
             dict(cp=4, tp=4, heads=1),
             dict(cp=4, tp=8, draft_tp=2),
             dict(cp=4, tp=4, draft_arch=AttentionArch.MLA),
-            dict(cp=4, tp=4, mla=False),
             dict(cp=4, tp=4, sharing=True),
         ):
-            with self.subTest(kwargs=kwargs):
-                mgr = make_manager(**kwargs)
-                self.assertEqual(mgr.kv_args.num_draft_entries, 2)
+            for mla in (True, False):
+                with self.subTest(mla=mla, kwargs=kwargs):
+                    mgr = make_manager(mla=mla, **kwargs)
+                    self.assertEqual(mgr.kv_args.num_draft_entries, 2)
 
     def test_stage_without_draft_buffers(self):
         for kwargs in (dict(hosts_draft=False), dict(draft_entries=0)):

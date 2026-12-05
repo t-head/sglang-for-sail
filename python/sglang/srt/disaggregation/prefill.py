@@ -362,8 +362,7 @@ class PrefillBootstrapQueue:
     def _check_draft_kv_transfer(self) -> None:
         parallel = get_parallel()
         if (
-            not self.is_mla_backend
-            or parallel.attn_cp_size <= 1
+            parallel.attn_cp_size <= 1
             or parallel.enable_cp_tp_group_sharing
             or not self.scheduler.spec_algorithm.is_dspark()
         ):
@@ -381,8 +380,10 @@ class PrefillBootstrapQueue:
         if local_heads < total_heads:
             # MLA selects CP0 or partitions pages among CP senders. Neither
             # route assembles different draft head shards for the same token.
+            # MHA head slicing uses the target's TP layout for every KV entry,
+            # so it cannot reslice a draft sharded across the CP peers either.
             raise ValueError(
-                "Unsupported DSPARK PD KV transfer: MLA prefill uses "
+                "Unsupported DSPARK PD KV transfer: prefill uses "
                 f"attention TP={parallel.attn_tp_size}/CP={parallel.attn_cp_size}, "
                 f"but draft TP={draft_tp} stores {local_heads} of {total_heads} "
                 "KV heads per rank across CP peers. Use colocation or disable "
