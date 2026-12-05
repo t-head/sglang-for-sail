@@ -3,10 +3,8 @@
 
 The JIT kernel owns the whole batch in one launch: each row walks its own
 selected regions, split-KV partials merge inside the call, and the natural LSE
-is reduced from the split states afterwards. SGLang stores the selection as
-packed int64 words while the kernel indexes two int32 planes, so one unpack
-launch per layer bridges the layouts. Scratch is caller-owned so graph capture
-keeps fixed addresses.
+is reduced from the split states afterwards. Selection can write the two int32
+address planes directly. Callers with packed int64 words use the unpack bridge.
 
 The native build of the same kernel keeps the packed words and merges its
 splits on device, so it needs a four-dimensional partial block instead of the
@@ -22,6 +20,7 @@ import msgspec
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.ops.attention.step5 import is_ppu_device
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -63,13 +62,12 @@ STEP5_PPU_NATIVE_CUDA_FLAGS = [
 class Step5PpuDecodeWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     """Per-layer decode scratch sized once by the query layout.
 
-    ``physical_regions`` and ``logical_starts`` receive the unpacked selection;
+    ``region_planes`` holds physical regions and logical token starts;
     the split buffers hold the (max, denominator, accumulator) states the kernel
     merges before this module reduces them to the natural LSE.
     """
 
-    physical_regions: torch.Tensor  # [rows, 1, regions] int32
-    logical_starts: torch.Tensor  # [rows, 1, regions] int32
+    region_planes: torch.Tensor  # [2, rows, regions] int32: physical, logical
     positions64: torch.Tensor  # [rows] int64, converted positions when needed
     split_max: torch.Tensor  # [rows, heads, splits] FP32
     split_denom: torch.Tensor  # [rows, heads, splits] FP32
@@ -92,12 +90,7 @@ def allocate_step5_ppu_decode_workspace(
     if splits <= 0:
         raise ValueError("Step5 PPU decode has no split schedule for this shape")
     return Step5PpuDecodeWorkspace(
-        physical_regions=torch.empty(
-            (rows, 1, regions), dtype=torch.int32, device=device
-        ),
-        logical_starts=torch.empty(
-            (rows, 1, regions), dtype=torch.int32, device=device
-        ),
+        region_planes=torch.empty((2, rows, regions), dtype=torch.int32, device=device),
         positions64=torch.empty(rows, dtype=torch.int64, device=device),
         split_max=torch.empty(
             (rows, heads, splits), dtype=torch.float32, device=device
@@ -132,20 +125,6 @@ def _decode_op_available() -> bool:
     except Exception:
         return False
     return True
-
-
-@functools.cache
-def _is_ppu_device(device) -> bool:
-    """Whether this PPU core carries the tc02 attention path.
-
-    The tc02 ldmatrix and the 2d.tile AIU bulk copy exist only on the ppu0015
-    core, which reports capability 8.9; the ZW810E (8.0) keeps the portable
-    schedule.
-    """
-    if "ZW" not in torch.cuda.get_device_name(device):
-        return False
-    major, minor = torch.cuda.get_device_capability(device)
-    return major * 10 + minor >= 89
 
 
 @cache_once
@@ -183,7 +162,11 @@ def allocate_step5_decode_native_partial(rows: int, heads: int, dim: int, device
     count at or above its direct threshold with an empty tensor of the same
     rank, so the leading extent follows the split capacity rather than ``rows``.
     """
-    if heads not in (8, 16) or dim != 192 or not _is_ppu_device(device):
+    if (
+        heads not in (8, 16)
+        or dim != 192
+        or not is_ppu_device(device, min_capability=(8, 9))
+    ):
         return None, None
     if not _decode_native_available():
         return None, None
@@ -209,12 +192,12 @@ def can_allocate_step5_ppu_decode(*, heads: int, kv_heads: int, device) -> bool:
     # four-head layout keeps the Triton path.
     if kv_heads <= 0 or heads not in (kv_heads * 8, kv_heads * 16):
         return False
-    if not _is_ppu_device(device):
+    if not is_ppu_device(device, min_capability=(8, 9)):
         return False
     return _decode_op_available()
 
 
-def can_use_step5_decode_ppu(q: torch.Tensor, k: torch.Tensor) -> bool:
+def can_use_step5_decode_ppu(q: torch.Tensor, k: torch.Tensor, *, native=False) -> bool:
     """Whether the JIT paged decode kernel can serve this query/KV pair."""
     if q.device.type != "cuda" or torch.version.hip is not None:
         return False
@@ -224,6 +207,12 @@ def can_use_step5_decode_ppu(q: torch.Tensor, k: torch.Tensor) -> bool:
         return False
     if q.shape[0] == 0 or k.shape[0] % STEP5_PPU_DECODE_PAGE_SIZE:
         return False
+    if native:
+        return (
+            q.shape[1] in (8, 16)
+            and is_ppu_device(q.device, min_capability=(8, 9))
+            and _decode_native_available()
+        )
     return can_allocate_step5_ppu_decode(
         heads=q.shape[1], kv_heads=k.shape[1], device=q.device
     )
@@ -256,7 +245,7 @@ def _can_use_decode_native(
         return False
     if valid_rows.numel() != 1:
         return False
-    return _is_ppu_device(q.device) and _decode_native_available()
+    return is_ppu_device(q.device, min_capability=(8, 9)) and _decode_native_available()
 
 
 def step5_sparse_decode_ppu(
@@ -278,8 +267,8 @@ def step5_sparse_decode_ppu(
 ) -> None:
     """Run one fused sparse decode launch for the whole batch.
 
-    ``packed`` keeps SGLang's int64 layout and is split into the kernel's int32
-    planes first; ``out`` receives the BF16 attention and ``lse`` the FP32
+    ``packed`` accepts int32 [2, rows, regions] address planes directly, or
+    int64 words for existing callers. ``out`` receives BF16 attention and ``lse`` the FP32
     natural log-sum-exp. Every buffer is caller-owned and reused across layers.
 
     When the split counts and a four-dimensional partial block are supplied and
@@ -288,10 +277,18 @@ def step5_sparse_decode_ppu(
     unpacked planes nor the query positions.
     """
     rows, heads, _ = q.shape
-    packed_rows, regions = packed.shape
+    planar = packed.ndim == 3
+    if planar and (
+        packed.shape[0] != 2
+        or packed.dtype != torch.int32
+        or not packed[0].is_contiguous()
+        or packed.stride(0) < packed[0].numel()
+    ):
+        raise ValueError("Step5 paged decode needs two contiguous int32 region planes")
+    packed_rows, regions = packed.shape[-2:]
     if packed_rows < rows:
         raise ValueError("Step5 PPU decode selection does not match the batch")
-    if _can_use_decode_native(
+    if not planar and _can_use_decode_native(
         q, packed, counts, causal_lengths, valid_rows, partial, partial_lse
     ):
         _jit_step5_decode_native_module().run(
@@ -311,16 +308,18 @@ def step5_sparse_decode_ppu(
         return
     if workspace is None or query_positions is None:
         raise ValueError("Step5 PPU decode needs its workspace and query positions")
-    if rows > workspace.physical_regions.shape[0]:
+    if rows > workspace.region_planes.shape[1]:
         raise ValueError("Step5 PPU decode workspace is smaller than the batch")
-    if regions != workspace.physical_regions.shape[2]:
+    if regions != workspace.region_planes.shape[2]:
         raise ValueError("Step5 PPU decode workspace does not match the selection")
     kv_heads = k.shape[1]
     page_size = STEP5_PPU_DECODE_PAGE_SIZE
-    physical = workspace.physical_regions[:rows]
-    starts = workspace.logical_starts[:rows]
+    planes = packed if planar else workspace.region_planes
+    physical = planes[0, :rows, None, :]
+    starts = planes[1, :rows, None, :]
     module = _jit_step5_decode_module()
-    module.unpack_regions(packed[:rows], physical, starts)
+    if not planar:
+        module.unpack_regions(packed[:rows], physical, starts)
     if query_positions.dtype == torch.int64:
         cast_positions = query_positions
     else:

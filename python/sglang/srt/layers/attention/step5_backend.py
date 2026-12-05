@@ -59,7 +59,15 @@ STEP5_SWA_GRAPH_REQUEST_SLOTS = 8
 
 
 def _allocate_attention_buffers(
-    *, rows, attention_shape, work, decode, groups, region_bins, device
+    *,
+    rows,
+    attention_shape,
+    work,
+    decode,
+    groups,
+    region_bins,
+    device,
+    ppu_bf16=True,
 ):
     """Allocate only this forward's capacities, before entering decoder layers.
 
@@ -70,19 +78,31 @@ def _allocate_attention_buffers(
     """
     heads, head_dim = attention_shape
     partial = partial_lse = prefill = None
+    ppu_decode = None
     if decode and work != rows:
         partial = torch.empty(
             (work, heads, head_dim), dtype=torch.float32, device=device
         )
         partial_lse = torch.empty((work, heads), dtype=torch.float32, device=device)
-    elif decode:
-        # The native build merges its splits on device, so its scratch is a
-        # four-dimensional block sized by the split capacity rather than by the
-        # scheduled work rows. A refused build leaves both entries None and the
-        # paged decode workspace below takes over.
-        partial, partial_lse = allocate_step5_decode_native_partial(
-            rows, heads, head_dim, device
-        )
+    elif (
+        decode
+        and rows > 0
+        and head_dim == 192
+        and ppu_bf16
+        and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+    ):
+        if can_allocate_step5_ppu_decode(heads=heads, kv_heads=1, device=device):
+            ppu_decode = allocate_step5_ppu_decode_workspace(
+                rows=rows,
+                heads=heads,
+                kv_heads=1,
+                regions=STEP5_PPU_DECODE_REGIONS,
+                device=device,
+            )
+        else:
+            partial, partial_lse = allocate_step5_decode_native_partial(
+                rows, heads, head_dim, device
+            )
     if not decode:
         capacity = min(16 * 513, region_bins)
         sm100_buffers = {}
@@ -124,22 +144,6 @@ def _allocate_attention_buffers(
             bitset=torch.empty(
                 (groups, (region_bins + 31) // 32), dtype=torch.int32, device=device
             ),
-        )
-    # Decode scratch for the SAIL paged kernel; absent on devices and head
-    # layouts that keep the portable schedule, and skipped when the native
-    # kernel already took the partial block above.
-    ppu_decode = None
-    if (
-        decode
-        and partial is None
-        and can_allocate_step5_ppu_decode(heads=heads, kv_heads=1, device=device)
-    ):
-        ppu_decode = allocate_step5_ppu_decode_workspace(
-            rows=rows,
-            heads=heads,
-            kv_heads=1,
-            regions=STEP5_PPU_DECODE_REGIONS,
-            device=device,
         )
     return dict(
         lse=(
@@ -193,6 +197,21 @@ def _build_attention_metadata(
             request_rows=query_start_loc.numel() - 1,
             device_index=positions.get_device(),
         )
+    buffers = _allocate_attention_buffers(
+        rows=rows,
+        attention_shape=attention_shape,
+        work=schedule["decode_work_rows"],
+        decode=decode,
+        groups=group_start.numel(),
+        region_bins=region_bins,
+        device=positions.device,
+        ppu_bf16=cp_local is None
+        and not getattr(token_to_kv_pool, "full_kv_fp8", False),
+    )
+    paged = buffers["ppu_decode"]
+    if paged is not None:
+        # This runs once per forward, including on graph replay.
+        paged.positions64.copy_(positions)
     return Step5AttentionMetadata(
         query_start_loc=query_start_loc,
         group_start=group_start,
@@ -214,6 +233,7 @@ def _build_attention_metadata(
                 score_group_rows=score_group_rows,
                 device=compression_inputs["request_slots"].device,
                 prefill=not decode,
+                region_planes=paged.region_planes if paged is not None else None,
                 max_score_width=req_to_token.shape[1] // 8,
                 prefill_spans=prefill_spans,
                 score_lengths=score_lengths,
@@ -232,15 +252,7 @@ def _build_attention_metadata(
         ),
         cp_local=cp_local,
         **schedule,
-        **_allocate_attention_buffers(
-            rows=rows,
-            attention_shape=attention_shape,
-            work=schedule["decode_work_rows"],
-            decode=decode,
-            groups=group_start.numel(),
-            region_bins=region_bins,
-            device=positions.device,
-        ),
+        **buffers,
     )
 
 
@@ -1167,6 +1179,8 @@ class Step5AttentionBackend(AttentionBackend):
             else metadata.indexer_metadata.query_positions
         )
         decode_ppu = None if cp_local is not None else metadata.ppu_decode
+        if decode_ppu is not None:
+            decode_positions = decode_ppu.positions64
         if metadata.decode:
             step5_sparse_decode_selected(
                 q,

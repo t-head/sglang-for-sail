@@ -265,6 +265,7 @@ def _score_regions_ppu_opt(
     SpanStart,
     SpanEnd,
     HEADS: tl.constexpr,
+    W_ROW: tl.constexpr,
     ROWS,
     MAP_STRIDE: tl.constexpr,
     REGIONS,
@@ -369,10 +370,8 @@ def _score_regions_ppu_opt(
         query = _decode_e4m3(q_bits, NATIVE_FP8)
     weights = (
         tl.load(
-            W + rows_safe[:, None] * HEADS + head_index_safe[None, :],
-            row_valid[:, None]
-            & (head_index[None, :] < HEADS)
-            & (request[:, None] > 0),
+            W + rows_safe[:, None] * W_ROW + head_index_safe[None, :],
+            row_valid[:, None] & (head_index[None, :] < HEADS) & (request[:, None] > 0),
             other=0.0,
         ).to(tl.float32)
         * WEIGHT_SCALE
@@ -467,12 +466,12 @@ def _score_regions_ppu_opt(
                         query_r = _decode_e4m3(q_bits_r, NATIVE_FP8)
                     weight_r = (
                         tl.load(
-                            W + row_safe * HEADS + head_index_safe,
+                            W + row_safe * W_ROW + head_index_safe,
                             row_ok & (head_index < HEADS),
                             other=0.0,
-                        )
+                        ).to(tl.float32)
                         * WEIGHT_SCALE
-                    ).to(tl.float32)
+                    )
                     packed_r = _load_keys_tile(
                         CompressedIndexKeys,
                         ReqToToken,
@@ -880,6 +879,7 @@ def _launch_spans(
         starts,
         ends,
         heads,
+        weights.stride(0),
         q.shape[0],
         req_to_token.stride(0),
         regions,
@@ -915,7 +915,7 @@ def launch(
     if not envs.SGLANG_STEP5_SCORING_REGION_OPT.get():
         _launch_reference(
             q,
-            weights,
+            weights.contiguous(),
             compressed_index_keys,
             req_to_token,
             row_to_req,
@@ -974,6 +974,7 @@ def launch(
         positions,
         positions,
         heads,
+        weights.stride(0),
         rows,
         req_to_token.stride(0),
         regions,

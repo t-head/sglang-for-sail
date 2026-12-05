@@ -47,7 +47,8 @@ def step5_select_regions(
     launch: the logical-to-physical fold that ``step5_pack_decode_regions`` used
     to perform reads the IDs this kernel has just written, so folding them here
     saves a whole launch per layer. Both must be supplied together with
-    ``req_to_token``.
+    ``req_to_token``. Paged PPU decode supplies int32 [2,T,513] in ``packed``
+    to receive physical region IDs and logical token starts in separate planes.
     """
     if scores.device.type != "cuda" or torch.version.hip is not None:
         raise ValueError("Step5 selection requires NVIDIA CUDA")
@@ -87,20 +88,29 @@ def step5_select_regions(
     if packed is not None:
         if req_to_token is None:
             raise ValueError("Step5 selection packed output needs req_to_token")
+        planar = (
+            packed.dtype == torch.int32
+            and tuple(packed.shape) == (2, rows, 513)
+            and packed[0].is_contiguous()
+            and packed.stride(0) >= rows * 513
+        )
+        words = (
+            packed.dtype == torch.int64
+            and packed.ndim == 2
+            and packed.shape[0] == rows
+            and packed.shape[1] in (513, 514, 516)
+            and packed.is_contiguous()
+        )
         if (
             packed.device != scores.device
-            or packed.dtype != torch.int64
-            or packed.ndim != 2
-            or packed.shape[0] != rows
-            or packed.shape[1] not in (513, 514, 516)
-            or not packed.is_contiguous()
+            or not (words or planar)
             or causal_lengths.device != scores.device
             or causal_lengths.dtype != torch.int32
             or tuple(causal_lengths.shape) != (rows,)
             or not causal_lengths.is_contiguous()
         ):
             raise ValueError(
-                "Step5 selection packed output requires int64 [T,513/514/516] "
+                "Step5 selection requires int64 [T,513/514/516] or int32 [2,T,513] "
                 "and contiguous int32 [T] causal lengths"
             )
         if (
@@ -125,6 +135,8 @@ def step5_select_regions(
                 )
     if use_cute is None:
         use_cute = can_use_step5_selection_cute(scores)
+    if use_cute and packed is not None and packed.ndim == 3:
+        raise ValueError("Step5 planar selection requires the paged Triton epilogue")
     if use_cute:
         from sglang.kernels.ops.attention.step5.selection_cute import (
             step5_select_regions_cute,

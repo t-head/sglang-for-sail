@@ -82,13 +82,14 @@ class Step5SelectionWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     policy. Selection writes each consumed range before attention reads it.
     """
 
-    packed: torch.Tensor
+    packed: torch.Tensor  # int64 [Q,513] words or paged PPU int32 [2,Q,513] planes
     counts: torch.Tensor
     lengths: torch.Tensor
     region_scores: torch.Tensor
     ids: torch.Tensor | None  # portable selector only; SM10x packs directly
     tiles: tuple[tuple[int, int], ...]
     use_cute: bool
+    ppu_decode_scoring: bool = False
     scoring_workspace: object | None = None
     scoring_metadata_ready: bool = False
     use_deepselect: bool = False

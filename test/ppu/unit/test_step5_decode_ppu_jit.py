@@ -115,7 +115,7 @@ def _run_ppu(q, k, v, packed, positions, scale):
         rows=rows,
         heads=heads,
         kv_heads=k.shape[1],
-        regions=packed.shape[1],
+        regions=packed.shape[-1],
         device=q.device,
     )
     out = torch.empty_like(q)
@@ -189,7 +189,8 @@ def case_repeatable(heads):
     scale = HEAD_DIM**-0.5
     positions = _positions(lengths)
     first, first_lse = _run_ppu(q, k, v, packed, positions, scale)
-    second, second_lse = _run_ppu(q, k, v, packed, positions, scale)
+    planes = torch.stack(((packed >> 32).int(), packed.int()))
+    second, second_lse = _run_ppu(q, k, v, planes, positions, scale)
     assert torch.equal(first, second), "decode output is not deterministic"
     assert torch.equal(first_lse, second_lse), "decode LSE is not deterministic"
 

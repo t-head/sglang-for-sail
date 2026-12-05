@@ -56,6 +56,7 @@ class Step5Indexer(nn.Module):
     fp8_saturate = False
     qkz_tokens = ()
     use_cutedsl_qkz = False
+    pack_ppu_w = False
 
     def __init__(
         self,
@@ -138,14 +139,13 @@ class Step5Indexer(nn.Module):
             and self.num_heads == 4
             and tp_size in (4, 8)
         )
-        # PPU packs Q/K/Z only; the other B300 fusions stay off.
         use_ppu_qkz = (
             weight.is_cuda
             and torch.version.hip is None
             and is_sail()
             and weight.dtype == torch.bfloat16
             and index_head_dim == 256
-            and self.num_heads == 4
+            and self.num_heads in (2, 4)
         )
         self.register_buffer("qkz_weight", None, persistent=False)
         # Inspect the requested backend: auto has already resolved to CuTe at
@@ -172,18 +172,22 @@ class Step5Indexer(nn.Module):
             else:
                 # PPU: one packed GEMM at every token count, prefill included.
                 self.qkz_tokens = None
+            self.pack_ppu_w = use_ppu_qkz
+            # Leave each projected Q/K/Z row aligned for vectorized ring loads.
+            width = (self.num_heads + 2) * index_head_dim
             self.qkz_weight = torch.empty(
-                1536, hidden_size, dtype=weight.dtype, device=weight.device
+                width + (16 if self.pack_ppu_w else 0),
+                hidden_size,
+                dtype=weight.dtype,
+                device=weight.device,
             )
+            if self.pack_ppu_w:
+                self.qkz_weight[width + self.num_heads :].zero_()
             # Preserve the parameter objects/loaders, including provider sharding.
             # Their disjoint views also receive dummy initialization and direct
             # in-place weight updates, without a stale packed copy in graphs.
             offset = 0
-            for projection in (
-                self.sparse_indexer_q,
-                self.sparse_indexer_k,
-                self.sparse_indexer_z,
-            ):
+            for projection in self._packed_projections():
                 rows = projection.weight.shape[0]
                 projection.weight.data = self.qkz_weight[offset : offset + rows]
                 offset += rows
@@ -213,15 +217,15 @@ class Step5Indexer(nn.Module):
             index_head_dim, eps=eps, dtype=torch.bfloat16
         )
 
+    def _packed_projections(self):
+        qkz = (self.sparse_indexer_q, self.sparse_indexer_k, self.sparse_indexer_z)
+        return (*qkz, self.sparse_indexer_w) if self.pack_ppu_w else qkz
+
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse=recurse)
         if self.qkz_weight is not None:
             offset = 0
-            for projection in (
-                self.sparse_indexer_q,
-                self.sparse_indexer_k,
-                self.sparse_indexer_z,
-            ):
+            for projection in self._packed_projections():
                 weight = projection.weight
                 if weight.data_ptr() != self.qkz_weight[offset].data_ptr():
                     # Module transforms can replace each parameter separately.
@@ -269,31 +273,42 @@ class Step5Indexer(nn.Module):
         # compression plan above stays full-batch. K/Z gather to the full
         # packed layout before compression; selection consumes local rows.
         cp_local = metadata.cp_local
-        index_weights = self._project_weights(hidden_states) if weights_first else None
-        projections = (
-            self.sparse_indexer_q,
-            self.sparse_indexer_k,
-            self.sparse_indexer_z,
-        )
-        if (
+        projections = self._packed_projections()
+        use_packed = (
             getattr(self, "qkz_weight", None) is not None
             and hidden_states.dtype == torch.bfloat16
             and (self.qkz_tokens is None or tokens in self.qkz_tokens)
             and get_exec().kernel.bf16_gemm_backend in ("auto", "torch")
             and not any(p._forward_hooks or p._forward_pre_hooks for p in projections)
-        ):
+        )
+        fused_w = (
+            use_packed
+            and self.pack_ppu_w
+            and metadata.selection_workspace.ppu_decode_scoring
+        )
+        index_weights = (
+            self._project_weights(hidden_states)
+            if weights_first and not fused_w
+            else None
+        )
+        if use_packed:
+            q_width = self.num_heads * self.index_head_dim
+            qkz_width = q_width + 2 * self.index_head_dim
+            weight = self.qkz_weight if fused_w else self.qkz_weight[:qkz_width]
             if (
                 self.use_cutedsl_qkz
                 and tokens == 4
                 and get_exec().kernel.bf16_gemm_backend == "auto"
             ):
-                projected = bf16_gemm_dispatch(hidden_states, self.qkz_weight, None)
+                projected = bf16_gemm_dispatch(hidden_states, weight, None)
             else:
-                projected = try_sail_bf16_linear(hidden_states, self.qkz_weight)
+                projected = try_sail_bf16_linear(hidden_states, weight)
                 if projected is None:
-                    projected = F.linear(hidden_states, self.qkz_weight)
-            index_q, index_key, compression_logits = projected.split(
-                (1024, 256, 256), dim=-1
+                    projected = F.linear(hidden_states, weight)
+            if fused_w:
+                index_weights = projected[:, qkz_width : qkz_width + self.num_heads]
+            index_q, index_key, compression_logits = projected[:, :qkz_width].split(
+                (q_width, self.index_head_dim, self.index_head_dim), dim=-1
             )
             # Both Q/K norm and compression consume padded row strides.
         else:
@@ -303,7 +318,9 @@ class Step5Indexer(nn.Module):
         if index_weights is None:
             index_weights = self._project_weights(hidden_states)
         scoring_weight_scale = None
-        if not self.fold_indexer_scale:
+        if metadata.selection_workspace.ppu_decode_scoring:
+            scoring_weight_scale = self.weight_scale
+        elif not self.fold_indexer_scale:
             if metadata.selection_workspace.scoring_workspace is not None:
                 scoring_weight_scale = self.weight_scale
             else:

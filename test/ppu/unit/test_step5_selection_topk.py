@@ -308,6 +308,34 @@ def run_write_extent_bound():
         print(f"PASS write extent bound ({tag}, width={width})")
 
 
+def run_strided_weight_scale():
+    # Compare the combined projection's W view with the old pre-scaled tensor.
+    # The first group shares keys; the second crosses a request boundary.
+    rows, width = 8, 600
+    owners = torch.tensor([1, 1, 1, 1, 1, 2, 2, 2], dtype=torch.int32, device=DEV)
+    keys = torch.full((1, 8, 1, 256), 0x38, dtype=torch.uint8, device=DEV)
+    kwargs = dict(
+        row_to_req=owners,
+        positions=torch.full_like(owners, width * 8),
+        req_to_token=torch.zeros((3, width * 8), dtype=torch.int32, device=DEV),
+        compressed_index_keys=keys,
+        group_rows=4,
+        clear_future=False,
+    )
+    for heads in (2, 4):
+        q = torch.ones((rows, heads, 256), dtype=torch.bfloat16, device=DEV)
+        offset = (heads + 2) * 256
+        projection = torch.zeros((rows, offset + 16), dtype=torch.bfloat16, device=DEV)
+        weights = projection[:, offset : offset + heads]
+        weights.copy_(torch.arange(1, rows * heads + 1, device=DEV).view(rows, heads))
+        scale = heads**-0.5
+        ref = torch.empty((rows, width), dtype=torch.float32, device=DEV)
+        got = torch.empty_like(ref)
+        step5_paged_scores(q, weights.float() * scale, out=ref, **kwargs)
+        step5_paged_scores(q, weights, weight_scale=scale, out=got, **kwargs)
+        assert torch.equal(ref, got), f"{heads} heads: fused W scaling differs"
+
+
 def _req_to_token(rows, context):
     """Aligned [rows+1, context] pool view; request slot 0 stays padding."""
     base = torch.arange(rows + 1, dtype=torch.int32, device=DEV).mul_(8 * context)
@@ -331,7 +359,8 @@ def run_fused_packing_equivalence():
         scores = _scores(rows, width, live, seed=3)
         positions, row_to_req, _, _ = _metadata(rows, live)
         row_to_req[0] = 0  # a padding row selects nothing
-        req_to_token = _req_to_token(rows, 8 * width)
+        # At the width boundary the appended current region starts at 8 * width.
+        req_to_token = _req_to_token(rows, 8 * (width + 1))
         for packed_width in (513, 514, 516):
             ids_split = torch.empty((rows, 513), dtype=torch.int32, device=DEV)
             counts_split = torch.empty(rows, dtype=torch.int32, device=DEV)
@@ -385,6 +414,25 @@ def run_fused_packing_equivalence():
                 f"{tag}/{packed_width}: causal lengths differ"
             )
             assert (packed_fused >= -1).all(), "tail slots must be -1, not uninitialised"
+            if packed_width == 513:
+                storage = torch.full(
+                    (2, rows + 2, 513), -5, dtype=torch.int32, device=DEV
+                )
+                planes = storage[:, 1:-1]
+                step5_select_regions(
+                    scores,
+                    positions=positions,
+                    row_to_req=row_to_req,
+                    region_ids=ids_fused,
+                    counts=counts_fused,
+                    use_cute=False,
+                    req_to_token=req_to_token,
+                    packed=planes,
+                    causal_lengths=lengths_fused,
+                )
+                assert torch.equal(planes[0], (packed_split >> 32).int())
+                assert torch.equal(planes[1], packed_split.int())
+                assert (storage[:, [0, -1]] == -5).all()
         print(f"PASS fused packing equivalence {tag} (width={width})")
 
 
@@ -507,6 +555,7 @@ def main():
     run_fused_packing_equivalence()
     run_producer_zero_contract()
     run_write_extent_bound()
+    run_strided_weight_scale()
     print("ALL PASS")
     if "--bench" in sys.argv:
         report_cost()
