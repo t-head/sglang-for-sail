@@ -1484,6 +1484,20 @@ class LogitsProcessor(nn.Module):
             if use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
+                if (
+                    envs.SGLANG_OPT_PPU_DSV41_LARGE_BF16_LM_HEAD.get()
+                    and embedding_bias is None
+                    and self.rl_on_policy_target is None
+                ):
+                    from sglang.kernels.ops.gemm.ppu_bf16_projection import (
+                        try_large_lm_head,
+                    )
+
+                    result = try_large_lm_head(
+                        hidden_states, lm_head.weight, torch.float32, out=out
+                    )
+                    if result is not None:
+                        return result
                 if out is None and _gfx1250_lmhead_applies(
                     hidden_states, lm_head.weight
                 ):
