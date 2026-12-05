@@ -31,7 +31,7 @@ __Note__: The permissions to trigger CI tests are defined separately according t
 ## Pull Request Merge Process
 
 > [!NOTE]
-> **T-Head PPU Fork (`t-head/sglang-for-sail`)**: Apply `run-ci-ppu` (or `run-ci-ppu-nightly`, plus `run-ci-ppu-multinode` on `release/v1.0.0`) directly — do **not** add `run-ci`. After every new push, remove and re-apply `run-ci-ppu` instead of using `/tag-and-rerun-ci` or GitHub Actions **Re-run failed jobs**. See the [SAIL Contribution Guide](../docs/docs/developer_guide/contribution_guide_for_sail.mdx#run-ppu-ci) and [PPU CI Guide](../scripts/ci/ppu/README.md).
+> **T-Head PPU Fork (`t-head/sglang-for-sail`)**: Apply `run-ci-ppu` (or `run-ci-ppu-nightly`, plus `run-ci-ppu-multinode` on `release/v1.0.0`) directly — do **not** add `run-ci`. After every new push, remove and re-apply all selected PPU labels (`run-ci-ppu`, or both `run-ci-ppu-nightly` and `run-ci-ppu-multinode` when multi-node is enabled) instead of using `/tag-and-rerun-ci` or GitHub Actions **Re-run failed jobs**. See the [SAIL Contribution Guide](../docs/docs/developer_guide/contribution_guide_for_sail.mdx#run-ppu-ci) and [PPU CI Guide](../scripts/ci/ppu/README.md).
 
 1. The author submits a pull request (PR) and fills out the PR checklist.
 2. A bot assigns this PR to a Merge Oncall and @-mentions them. At the same time, GitHub will automatically request reviews from Codeowners.
