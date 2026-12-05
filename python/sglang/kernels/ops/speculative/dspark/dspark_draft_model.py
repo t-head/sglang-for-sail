@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -249,6 +250,24 @@ def commit_kv_proj(
     main_x: torch.Tensor,
     wkv_linears: list[torch.nn.Module],
 ) -> list[torch.Tensor]:
+    if (
+        get_platform().is_sail
+        and main_x.is_cuda
+        and main_x.ndim == 2
+        and main_x.shape[0] > 0
+        and main_x.dtype in (torch.bfloat16, torch.float16)
+        and len(wkv_linears) > 1
+    ):
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+
+        if all(is_per_token_fp8_linear(linear) for linear in wkv_linears):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_quant_fp8,
+            )
+
+            qinput, x_scale = sglang_per_token_quant_fp8(main_x.contiguous())
+            pre_quant = (qinput, x_scale, main_x.dtype)
+            return [linear(pre_quant)[0] for linear in wkv_linears]
     return [linear(main_x)[0] for linear in wkv_linears]
 
 

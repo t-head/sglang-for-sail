@@ -1705,6 +1705,23 @@ class MQALayer(MqaAttentionBase):
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
+    def accepts_ppu_mhc_token_fp8_input(self) -> bool:
+        if not (
+            get_platform().is_sail
+            and _is_cuda
+            and self.is_dsv41
+            and self.fuse_wqa_wkv
+            and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()
+        ):
+            return False
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+
+        projection = self.wqkv_a
+        return is_per_token_fp8_linear(projection) and projection.weight.shape == (
+            self.hidden_size,
+            self.q_lora_rank + self.head_dim,
+        )
+
     def _wq_b_uses_flashinfer_mxfp8(self) -> bool:
         method = self.wq_b.quant_method
         backend = getattr(method, "mxfp8_dense_backend", None)
