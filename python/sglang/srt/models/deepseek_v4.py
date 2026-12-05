@@ -647,6 +647,20 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if (
+        fast_path
+        and _is_sail
+        and (is_prefill or is_target_verify)
+        and not (fuse_mxfp8_quant or fp8_grid or emit_fp8)
+        and o.shape[0] >= 40
+        and o.shape[1:] == (8, 4096)
+        and wo_a.shape == (8, 1024, 4096)
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and o.is_contiguous()
+        and wo_a.is_contiguous()
+        and get_device_sm() == 89
+    ):
+        return _wo_a_bf16_bmm_token_major(o, wo_a)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
