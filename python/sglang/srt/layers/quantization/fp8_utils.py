@@ -3075,12 +3075,15 @@ def is_per_token_fp8_linear(linear: Optional[torch.nn.Module]) -> bool:
         ):
             return False
     elif isinstance(method, Fp8LinearMethod):
+        # `use_per_token_if_dynamic` only picks the per-token kernel on the HIP
+        # static-scale path; a dynamic CUDA/SAIL activation with no input_scale
+        # (checked below) is always quantized per token, whatever this flag says.
         if (
             getattr(method, "block_quant", False)
             or getattr(method, "use_mxfp8", False)
             or getattr(method, "use_marlin", False)
             or getattr(linear, "input_scale", None) is not None
-            or not getattr(method, "use_per_token_if_dynamic", True)
+            or not (getattr(method, "use_per_token_if_dynamic", True) or _is_cuda)
             or not (
                 getattr(method, "cutlass_fp8_supported", False)
                 or get_platform().is_sail

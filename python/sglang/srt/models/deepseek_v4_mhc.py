@@ -47,6 +47,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
@@ -253,8 +254,9 @@ class HcState(msgspec.Struct):
     def take_rows(self, rows: Callable[[torch.Tensor], torch.Tensor]) -> HcState:
         """Keep only the rows ``rows`` selects -- the late-layer tail's narrowing.
         A normed ``input`` and the ``stats`` are per row, so they are narrowed with
-        the residual; a quantized input is dropped (its MXFP8 scales are swizzled
-        per 128-row tile) and the next combine rebuilds it."""
+        the residual. A per-token FP8 pair narrows its ``values`` and ``scale`` with
+        them; an MXFP8 input is dropped (its scales are swizzled per 128-row tile)
+        and the next combine rebuilds it."""
         pre = None if self.pre is None else rows(self.pre)
         assert self.streams is not None
         if isinstance(self.streams, HcPending):  # HIP-only path
@@ -262,6 +264,14 @@ class HcState(msgspec.Struct):
         input = None
         if isinstance(self.input, HcNormed):
             input = HcNormed(rows(self.input.rows))
+        elif isinstance(self.input, HcQuantized) and isinstance(
+            self.input.pair, HcTokenFP8Input
+        ):
+            pair = self.input.pair
+            input = HcQuantized(
+                rows(self.input.rows),
+                HcTokenFP8Input(rows(pair.values), rows(pair.scale), pair.output_dtype),
+            )
         stats = None if self.stats is None else tuple(rows(t) for t in self.stats)
         return HcState(rows(self.streams), pre, input, stats)
 
@@ -854,6 +864,9 @@ def _post_fusion(
             and moe_input is None
             and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
             and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
+            # A TP-padded extend batch runs attention on its real-row prefix and
+            # discards the rest, so a pair emitted for all rows is never read.
+            and padded_extend_real_tokens(y.shape[0], forward_batch) is None
         ):
             y_fp8 = torch.empty_like(y, dtype=torch.float8_e4m3fn)
             y_token_sf = torch.empty(
