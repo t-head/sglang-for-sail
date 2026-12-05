@@ -2460,8 +2460,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
+        self.last_aux_hidden_states = aux_hidden_states
         if not forward_batch.forward_mode.is_idle():
-            self.last_aux_hidden_states = aux_hidden_states
             return hidden_states, hc_hidden_states
 
         if len(aux_hidden_states) == 0:
@@ -2520,6 +2520,9 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         if isinstance(model_output, PPProxyTensors):
+            return model_output
+        # On IDLE the parent already returns (hidden_states, aux_hidden_states).
+        if forward_batch.forward_mode.is_idle():
             return model_output
         if isinstance(model_output, tuple):
             hidden_states, self.last_hc_hidden_states = model_output
