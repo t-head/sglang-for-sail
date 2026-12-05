@@ -1,12 +1,16 @@
 """CP-TP group sharing gates for integrated and PD prefill."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups import cp_tp_group_sharing_hook
 from sglang.srt.arg_groups.cp_tp_group_sharing_hook import resolve_cp_tp_group_sharing
+from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -110,7 +114,8 @@ class TestQwenExpCpTpGroupSharing(CustomTestCase):
 
 
 class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
-    def _resolve(self, **kwargs):
+    @staticmethod
+    def _pd_prefill_args(**kwargs):
         config = dict(
             tp_size=4,
             attn_cp_size=4,
@@ -119,7 +124,10 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
             disaggregation_mode="prefill",
             disaggregation_transfer_backend="mooncake",
         )
-        return _resolve(_args(**(config | kwargs)), _QWEN_EXP)
+        return _args(**(config | kwargs))
+
+    def _resolve(self, **kwargs):
+        return _resolve(self._pd_prefill_args(**kwargs), _QWEN_EXP)
 
     def test_pd_prefill_mooncake_direct(self):
         with envs.SGLANG_DISAGG_STAGING_BUFFER.override(False):
@@ -161,9 +169,88 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "pp-size > 1"):
             self._resolve(pp_size=2)
 
-    def test_interleave_moe_rejects_native_mtp(self):
+    def test_pd_prefill_with_native_mtp(self):
+        declare = self._resolve(
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=2,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=3,
+            speculative_moe_a2a_backend="deepep",
+        )
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_pd_prefill_with_native_mtp_resolves_server_args(self):
+        args = self._pd_prefill_args(
+            model_path="qwen4-exp-cp-mtp-fixture",
+            device="cuda",
+            attention_backend="triton",
+            disable_radix_cache=True,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=2,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=3,
+            speculative_moe_a2a_backend="deepep",
+        )
+        hf_config = Qwen4ExpConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            text_config={"num_hidden_layers": 4},
+        )
+        with (
+            override_platform(
+                is_cuda=False, is_sail=True, device_sm=89, is_sm90=False, is_sm100=False
+            ),
+            patch.dict(os.environ, {"SGLANG_SAIL_USE_ACEXT_CUDA": "0"}),
+            patch(
+                "sglang.srt.arg_groups.mega_moe_hook._require_ppu_mega_moe_deep_gemm_apis",
+                return_value=None,
+            ),
+            patch(
+                "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
+                return_value=hf_config,
+            ),
+            patch(
+                "sglang.srt.configs.model_config.get_generation_config",
+                return_value=None,
+            ),
+            patch("huggingface_hub.HfApi.file_exists", return_value=False),
+            envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
+        ):
+            args.resolve_once()
+
+        resolved = resolved_view(args)
+        self.assertTrue(resolved.enable_cp_tp_group_sharing)
+        self.assertEqual(resolved.moe_a2a_backend, "megamoe")
+        self.assertEqual(resolved.speculative_algorithm, "EAGLE")
+        self.assertEqual(resolved.speculative_draft_model_path, args.model_path)
+        self.assertEqual(resolved.speculative_moe_a2a_backend, "deepep")
+        self.assertEqual(
+            (
+                resolved.speculative_num_steps,
+                resolved.speculative_eagle_topk,
+                resolved.speculative_num_draft_tokens,
+            ),
+            (2, 1, 3),
+        )
+
+    def test_pd_prefill_rejects_unsupported_speculation(self):
+        cases = (
+            ({"speculative_algorithm": "DFLASH"}, "native MTP only"),
+            ({"speculative_eagle_topk": 2}, "top-k 1"),
+            ({"speculative_draft_model_path": "other"}, "native MTP"),
+            ({}, "--speculative-moe-a2a-backend deepep"),
+            (
+                {"speculative_moe_a2a_backend": "megamoe"},
+                "--speculative-moe-a2a-backend deepep",
+            ),
+        )
+        for overrides, message in cases:
+            args = {"speculative_algorithm": "NEXTN"} | overrides
+            with self.subTest(**args), self.assertRaisesRegex(ValueError, message):
+                self._resolve(**args)
+
+    def test_integrated_interleave_moe_rejects_native_mtp(self):
         with self.assertRaisesRegex(ValueError, "--speculative-algorithm"):
-            self._resolve(speculative_algorithm="NEXTN")
+            self._resolve(disaggregation_mode="null", speculative_algorithm="NEXTN")
 
 
 if __name__ == "__main__":
