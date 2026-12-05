@@ -1,5 +1,11 @@
 # SGLang: Fast inference for LLMs and multimodal models
 
+> [!NOTE]
+> **T-Head PPU Fork (`t-head/sglang-for-sail`, `release/v1.0.0`)**:
+>
+> - Guides: [SAIL Contribution Guide](docs/docs/developer_guide/contribution_guide_for_sail.mdx) · [PPU CI Guide](scripts/ci/ppu/README.md) · [Recipe CI Matrix](test/ppu/README.md)
+> - **PR PPU CI quick rule**: Apply `run-ci-ppu` only (do **not** add `run-ci` or run `/tag-and-rerun-ci`). After every new push or force-push, remove and re-apply `run-ci-ppu` — do **not** click GitHub Actions **Re-run failed jobs** (it reuses the stale approval result and skips PPU jobs).
+
 <p align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
 </p>
