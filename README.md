@@ -1,8 +1,10 @@
 # SGLang: Fast inference for LLMs and multimodal models
 
 > [!NOTE]
-> **T-Head PPU Fork (`t-head/sglang-for-sail`)**: Default branch `sail_ci_cd` tracks upstream sync and Nightly dispatch.
-> Active PPU release branches: [`yuhe/v1.0.0`](https://github.com/t-head/sglang-for-sail/tree/yuhe/v1.0.0) ([Recipe CI Matrix](https://github.com/t-head/sglang-for-sail/blob/yuhe/v1.0.0/test/ppu/README.md) · [PPU CI Guide](https://github.com/t-head/sglang-for-sail/blob/yuhe/v1.0.0/scripts/ci/ppu/README.md)) and [`release/v0.5.23`](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23) ([PPU Test Assets](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23/test/ppu) · [PPU CI Guide](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/scripts/ci/ppu/README.md)).
+> **T-Head PPU Fork (`t-head/sglang-for-sail`)**: Default branch `sail_ci_cd` tracks upstream sync and PPU CI/Nightly dispatch.
+>
+> - Active PPU release branches: [`release/v1.0.0`](https://github.com/t-head/sglang-for-sail/tree/release/v1.0.0) ([SAIL Contribution Guide](https://github.com/t-head/sglang-for-sail/blob/release/v1.0.0/docs/docs/developer_guide/contribution_guide_for_sail.mdx) · [PPU CI Guide](https://github.com/t-head/sglang-for-sail/blob/release/v1.0.0/scripts/ci/ppu/README.md) · [Recipe CI Matrix](https://github.com/t-head/sglang-for-sail/blob/release/v1.0.0/test/ppu/README.md)) and [`release/v0.5.23`](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23) ([SAIL Contribution Guide](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/docs/docs/developer_guide/contribution_guide_for_sail.mdx) · [PPU CI Guide](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/scripts/ci/ppu/README.md) · [PPU Test Assets](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23/test/ppu)).
+> - **PR PPU CI quick rule**: Apply `run-ci-ppu` only (do **not** add `run-ci` or run `/tag-and-rerun-ci`). After every new push or force-push, remove and re-apply `run-ci-ppu` — do **not** click GitHub Actions **Re-run failed jobs** (it reuses the stale approval result and skips PPU jobs).
 
 <p align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
