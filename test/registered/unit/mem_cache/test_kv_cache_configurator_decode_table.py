@@ -1,4 +1,4 @@
-"""Decode and role-switching prefill servers initialize stateless request tables."""
+"""CPU regressions for KV cache budgeting and stateless request table setup."""
 
 import unittest
 from types import SimpleNamespace
@@ -108,6 +108,73 @@ class TestDecodeTableInitPools(CustomTestCase):
             )
         )
         self._assert_decode_table_without_state(reached)
+
+
+class TestKVCacheBudgetMessage(CustomTestCase):
+    def test_reservations_exhaust_budget_above_weight_only_threshold(self):
+        """Issue #701: distinguish state exhaustion from other reservations
+        when the configured fraction already exceeds the weight-only minimum."""
+        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        cfg.device = "cpu"
+        cfg.gpu_id = 0
+        cfg.model_config = SimpleNamespace(is_multimodal=True)
+        cfg.post_capture_kv_active = False
+        execution = SimpleNamespace(
+            moe=SimpleNamespace(is_ep_offset_joiner=False),
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(full_prefill_max_req=None)
+                )
+            ),
+        )
+        # Original MTP cases, multimodal exhaustion, and a draft ring that
+        # exhausts a budget still positive after Mamba state reservations.
+        for state, mm, ring in (
+            (19.489288330078125, 100 / 1024, 0),
+            (27.884674072265625, 100 / 1024, 0),
+            (0, 20, 0),
+            (8, 0, 10 << 30),
+        ):
+            cfg.mambaish_config = object() if state else None
+            with (
+                self.subTest(state=state, mm=mm, ring=ring),
+                patch.multiple(
+                    kcc,
+                    get_available_gpu_memory=lambda *args, **kwargs: 25.72,
+                    get_parallel=lambda: SimpleNamespace(
+                        launch_world_size=1,
+                        world_group=SimpleNamespace(cpu_group=None),
+                    ),
+                    get_schedule=lambda: SimpleNamespace(
+                        mem_fraction_static=0.9, prefill_max_requests=None
+                    ),
+                    get_exec=lambda: execution,
+                    get_disagg=lambda: SimpleNamespace(disaggregation_mode="null"),
+                    get_mm=lambda: SimpleNamespace(mm_feature_transport="cpu"),
+                    get_memory=lambda: SimpleNamespace(enable_unified_memory=False),
+                    mm_runtime_reservation_gb=lambda **kwargs: mm,
+                ),
+                patch.object(
+                    cfg,
+                    "_handle_max_mamba_cache",
+                    side_effect=lambda budget: budget - state,
+                ),
+                patch.object(cfg, "_dflash_draft_kv_ring_bytes", return_value=ring),
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    cfg._profile_available_bytes(95.88)
+
+                message = str(raised.exception)
+                self.assertIn("--mem-fraction-static=0.9", message)
+                self.assertNotIn("Raise --mem-fraction-static above", message)
+                if state > 16:
+                    self.assertIn("Mamba/SSM state reservation", message)
+                    self.assertIn("16.03 GiB was available", message)
+                    self.assertIn(f"state reserves {state:.2f} GiB", message)
+                else:
+                    self.assertIn("after runtime and cache/state reservations", message)
+                    self.assertIn("remaining KV budget: -", message)
+                    self.assertNotIn("Mamba/SSM state reservation leaves", message)
 
 
 if __name__ == "__main__":
