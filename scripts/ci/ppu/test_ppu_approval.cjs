@@ -83,7 +83,7 @@ function fixture(label = "run-ci-ppu") {
 }
 
 test("the same approved SHA works for either label notification and bot reruns", async () => {
-  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-cpu-unit"]) {
     const f = fixture(label);
     for (const notification of ["run-ci", label]) {
       f.context.payload.action = "labeled";
@@ -94,6 +94,13 @@ test("the same approved SHA works for either label notification and bot reruns",
     delete f.context.payload.label;
     assert.equal(await approved(f), true);
   }
+});
+
+test("CPU unit approval still requires run-ci and run-ci-cpu-unit", async () => {
+  const f = fixture("run-ci-cpu-unit");
+  assert.equal(await approved(f), true);
+  f.pr.labels = [{name: "run-ci-cpu-unit"}];
+  assert.equal(await approved(f), false);
 });
 
 test("reject stale, missing and withdrawn approvals", async () => {
@@ -272,6 +279,40 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
     approved: false,
     sha: "",
   });
+});
+
+test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
+  const f = fixture();
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  f.context.eventName = "workflow_dispatch";
+  f.context.ref = "refs/heads/ci/ut_perf";
+  f.context.actor = "maintainer";
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+
+  const denied = {approved: false, sha: ""};
+  assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
+  for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
+    const request = {...f, label, allowReleaseTarget: true};
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
+    for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha});
+    }
+    for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), denied);
+    }
+  }
+  const request = {...f, ref: base, allowReleaseTarget: true};
+  assert.deepEqual(await approved.resolve({...request, label: "run-ci-ppu-nightly"}), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "contributor";
+  assert.deepEqual(await approved.resolve(request), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "trusted-app[bot]";
+  assert.deepEqual(await approved.resolve({
+    ...request, allowedDispatchBots: "trusted-app[bot]",
+  }), denied);
 });
 
 test("allowlisted GitHub App bots can dispatch trusted release targets without weakening PR or feature-branch gates", async t => {

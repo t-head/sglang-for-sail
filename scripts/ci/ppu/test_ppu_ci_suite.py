@@ -429,6 +429,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 "ppu-build",
                 "ppu-cluster-config",
                 "ppu-fast-sanity",
+                "ppu-unit-test",
+                "ppu-light-perf",
             ],
         )
         self.assertEqual(
@@ -650,6 +652,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                 NEEDS_JSON=json.dumps(needs),
                                 PREFLIGHT_ONLY="false",
                                 SANITY_RESULT="success",
+                                REQUIRE_PPU_UNIT="true",
+                                PPU_UNIT_RESULT="success",
+                                REQUIRE_LIGHT_PERF="true",
+                                LIGHT_PERF_RESULT="success",
                                 PPU_IN_SCOPE=str(in_scope).lower(),
                             ),
                             capture_output=True,
@@ -662,6 +668,50 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             status in allowed,
                             result.stdout + result.stderr,
                         )
+
+    def test_finish_requires_evidence_for_selected_workloads(self):
+        job = self.jobs["pr-test-ppu-finish"]
+        for dependency, requirement_key, evidence_key in (
+            ("ppu-unit-test", "REQUIRE_PPU_UNIT", "PPU_UNIT_RESULT"),
+            ("ppu-light-perf", "REQUIRE_LIGHT_PERF", "LIGHT_PERF_RESULT"),
+        ):
+            for required, status, evidence, expected in (
+                ("true", "success", "", False),
+                ("true", "success", "success", True),
+                ("true", "skipped", "", False),
+                ("false", "skipped", "", True),
+            ):
+                with self.subTest(
+                    dependency=dependency,
+                    required=required,
+                    status=status,
+                    evidence=evidence,
+                ):
+                    needs = {name: {"result": "success"} for name in job["needs"]}
+                    needs[dependency] = {"result": status}
+                    env = dict(
+                        os.environ,
+                        NEEDS_JSON=json.dumps(needs),
+                        PREFLIGHT_ONLY="false",
+                        SANITY_RESULT="success",
+                        REQUIRE_PPU_UNIT="true",
+                        PPU_UNIT_RESULT="success",
+                        REQUIRE_LIGHT_PERF="true",
+                        LIGHT_PERF_RESULT="success",
+                        PPU_IN_SCOPE="true",
+                    )
+                    env[requirement_key] = required
+                    env[evidence_key] = evidence
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", job["steps"][0]["run"]],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(
+                        result.returncode == 0, expected, result.stdout + result.stderr
+                    )
 
 
 @unittest.skipUnless(

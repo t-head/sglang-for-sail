@@ -17,13 +17,170 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
 
+## Registered Unit Tests
+
+In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
+select the workflow branch, and set `tier` to `cpu_unit_test` or
+`ppu_unit_test`. The CPU suite starts ten shards on hosted Linux runners.
+PPU CI starts two single-card shards on each board. Both boards use
+`extra-test-1-gpu-ppu` and the same file partitioning. Tests with chip
+requirements use their existing device checks to skip unsupported cases.
+Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
+on manual runs. Raw logs are kept in the private results archive under
+`unit_test`. Use `target_ref` to test
+another supported branch as described below.
+
+The single-card jobs include serving tests. They prepare the offline Hugging Face
+and MMLU caches using the configured target, EAGLE3, DFlash and evaluation
+paths. The SAIL attention serving test uses the target path for FA3. For
+FlashMLA, provision `deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct` in the
+worker's shared offline Hugging Face cache, with `refs/main` pointing to a
+complete snapshot. The worker resolves it using the same lookup as Recipe
+Sanity before switching to the unit suite's private cache.
+
+For the Radix Attention serving test, provision
+`meta-llama/Llama-3.2-1B-Instruct` in the same shared offline Hugging Face
+cache used by Recipe Sanity. Unit-suite setup resolves the snapshot by model
+ID and links it into the private offline cache used by the test.
+
+| PR labels | Unit tests |
+| --- | --- |
+| `run-ci` + `run-ci-cpu-unit` | CPU suite via PR CPU Unit Tests |
+| `run-ci-ppu` | PPU suite alongside Fast Sanity, reusing the candidate wheel |
+
+The same maintainer approval rules apply to both label combinations. For GitHub
+to dispatch the standalone CPU PR workflow, the default branch must contain
+`.github/workflows/pr-test-cpu-unit.yml` and its approval logic must accept
+`run-ci-cpu-unit`. PR Test (PPU) uses the workflow from the protected target
+branch.
+
+The Actions job summaries list failed tests. CPU summaries also include a short
+diagnostic, and PPU summaries list the test names while retaining the diagnostics
+in the private logs.
+
+From the repository root, use the standard suite runner in an environment with
+the test dependencies installed. It runs the shared CPU suite
+`base-a-test-cpu` and the shared single-device PPU suite
+`extra-test-1-gpu-ppu`. Both suites include their existing entries as well as the
+new unit tests. The PPU suite requires one device per shard and the matching SAIL
+runtime.
+
+```bash
+PYTHONPATH=python python3 test/run_suite.py --hw cpu --suite base-a-test-cpu \
+  --auto-partition-id 0 --auto-partition-size 10
+PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-ppu \
+  --auto-partition-id 0 --auto-partition-size 2
+```
+
+Run CPU partition IDs 0 through 9 and PPU partition IDs 0 and 1 for full suite
+coverage. For 890P hardware coverage in the indexer API tests, set
+`SGLANG_TEST_INDEXER_GPU=1`.
+For W4A8 coverage with a compatible DeepGEMM build, set
+`SGLANG_TEST_PPU_W4A8=1`. Tests with narrower device requirements have their
+own hardware checks.
+
+The eight GPU DCP push combine and DSA top-k merge tests use NVIDIA NVLink.
+The Mega MoE pre-dispatch test targets Blackwell. These tests retain their CUDA
+suites. The standalone DeepGEMM D32 reproducer remains available for manual
+validation of the legacy ABI.
+
+## Light Performance Pilot
+
+Light Perf runs prefill and decode with full-layer dummy weights. Each policy
+selects a serving recipe variant and optionally a serving preset. It also
+declares the benchmark engine, input shapes, and minimum throughput. The
+optional `benchmark` blocks apply only to Light Perf. The tier block can
+disable recipe features, set the benchmark topology, and add or remove flags.
+Each case can then add or remove flags for its own workload. Cases retain their original `one_batch` or
+`one_batch_server` engine. The server benchmark uses synthetic `random-ids`
+prompts. Each shape uses the lowest throughput measured for that shape in the
+three reference CI runs as its baseline
+([run 1](https://github.com/t-head/sglang-for-sail/actions/runs/45749088627),
+[run 2](https://github.com/t-head/sglang-for-sail/actions/runs/45781044140),
+[run 3](https://github.com/t-head/sglang-for-sail/actions/runs/45781086154)).
+Policies store the original measurements in token/s.
+`threshold.min_tokens_per_s` accepts a single baseline for the entire case
+or a mapping from every declared `input_len` to its own baseline.
+The effective floor is `baseline * (1 - allowed_drop_ratio)`. The current
+cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
+
+| `model_filter` | Board | Allocation |
+| --- | --- | --- |
+| `qwen3.8-27b` | 890P | 2 cards, TP2 |
+| `qwen3.8-27b-810e` | 810E | 1 card, TP1 |
+| `deepseek-v4-flash` | 890P | 4 cards, TP4 |
+| `minimax-m3-fp8` | 890P | 8 cards, TP8 |
+| `minimax-m3` (MXFP4/FP8) | 890P | 8 cards, TP8 |
+| `qwen3.8-flash-next-tp4` | 890P | 4 cards, TP4 |
+| `glm-5.3-flash` | 890P | 8 cards, TP8 |
+| `glm-5.3` | 890P | 8 cards, TP8 |
+
+On a PR, `run-ci-ppu` schedules all Light Perf policies
+alongside Fast Sanity and PPU Unit Tests after approval of the current head.
+Light Perf reuses the PR's candidate wheel and must pass the PR PPU check.
+
+To add Light Perf to a manual PR workflow run, open **PR Test (PPU)**,
+click **Run workflow**, select the branch, and enable `run_light_perf`.
+The job runs all eight Light Perf policies and shares the wheel with the
+selected sanity workload. `model_filter` on this workflow applies to sanity.
+`run_ppu_unit_tests` can be enabled in the same run.
+
+For standalone Light Perf runs, open **Nightly Test (PPU)** and click **Run workflow**.
+Select a branch with the Light Perf changes, set `tier` to `light_perf`,
+and optionally enter comma-separated `model_filter` values from the table.
+A blank filter runs all eight policies. CI builds the candidate wheel
+from the approved target revision and schedules the allocation for each policy. Each Pod
+uses the offline Hugging Face cache for the model configuration and tokenizer.
+The job summary shows case status and measured throughput for each input shape.
+Benchmark logs and JSONL measurements are retained in the private results
+directory under the `light_perf` tier.
+
+For manual Light Perf and Unit Tests in Nightly, **Use workflow from** selects the
+workflow revision. Leave `target_ref` blank to test that revision, or enter
+`yuhe/v1.0.0`, a protected `release/*` branch, or the current head SHA of
+one of those branches. Cross-branch dispatch requires repository write access.
+The target revision must already contain the selected tests and their CI
+scripts. CI pins the approved SHA for checkout, wheel build, and test execution.
+For Light Perf and PPU Unit Tests, build the wheel or supply a wheel artifact
+from that SHA.
+
+To dispatch the same workload from the CLI, use the branch containing the pilot:
+
+```bash
+gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
+  --ref ci/ut_perf -f tier=light_perf -f model_filter=qwen3.8-27b-810e
+```
+
+For a direct run, use the selected board with the allocation shown above and
+the candidate SGLang build installed. Create a local assets map pointing to the
+BF16 model configuration and tokenizer directory:
+
+```yaml
+qwen3.8-27b: /path/to/local/Qwen3.8-27B
+```
+
+Run from the repository root with that map:
+
+```bash
+PPU_CI_ARTIFACT_DIR="$PWD/light-perf-artifacts" \
+  python3 -B scripts/ci/ppu/recipe_runner.py \
+  test/ppu/policy/models/qwen3.8-27b-810e.yaml light_perf \
+  --assets-map /path/to/assets.yaml --queue-s 0
+```
+
+The runner writes each case's log and JSONL measurements under `results/`.
+It checks that every declared shape produced a result and that each result
+meets the policy threshold. See `results/summary.json` for the overall outcome.
+If the execution environment sets `RECIPE_PPU_COUNT`, the runner checks it
+against the device count resolved for each case.
+
 ## Trigger Quick Reference
 
 Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy slugs available in each tier. `model_filter` accepts comma-separated slugs that declare the requested tier; avoid leaving it blank during routine branch validation because an empty filter schedules every model in that tier and can saturate the shared 8-card PPU pool.
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies (PR Fast has no `model_filter` and stays single-node) |
+| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
 | Re-run PR CI after push / force-push | Remove and re-apply all selected PPU labels (`run-ci-ppu`, or both `run-ci-ppu-nightly` and `run-ci-ppu-multinode` when multi-node is enabled); do not use `Re-run failed jobs` or `/tag-and-rerun-ci` | Approves the new head SHA (`label_time > push_time`) for every enabled tier and dispatches fresh PPU runs |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
