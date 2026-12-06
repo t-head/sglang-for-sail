@@ -2827,6 +2827,9 @@ class Envs:
     # Vectorized paged k-cache dequant (bit-identical to the legacy Triton kernel,
     # ~6.5x faster); only used by the fp8 KV dequant path.
     SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
+    # Use native BF16 paged top-k directly over compact real_page_table on PPU
+    # when query rows match page-table rows 1:1 (decode / spec verify / draft extend).
+    SGLANG_PPU_DSA_PAGED_TOPK_BF16 = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 
