@@ -74,15 +74,54 @@ defaults:
     shell: bash
 
 jobs:
+  framework-scope:
+    if: >-
+      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+       github.event.label.name == 'run-ci-ppu')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - name: Checkout the trusted base revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          filter: blob:none
+          persist-credentials: false
+      - name: Check the PR diff for framework changes
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the revisions for this run, including removed and renamed paths.
+          git fetch --unshallow --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
+          git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ppu-changed-paths"
+          required=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.[mM][dD]|*.mdx|*.rst) ;;
+              */benchmark/*|*/benchmarks/*|*/bench/*|*/benches/*|rust/sglang-bench/*) ;;
+              */test/*|*/tests/*) ;;
+              python/*|sgl-kernel/*|rust/*|sgl-router/*|proto/*|3rdparty/*|scripts/build_*.sh)
+                required=true
+                break
+                ;;
+            esac
+          done < "$RUNNER_TEMP/ppu-changed-paths"
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
   pr-gate:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
            !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-pr-gate' || 'pr-gate' }}
-    if: >-
-      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
-      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
-       contains(fromJSON('["run-ci-ppu"]'), github.event.label.name))
+    needs: framework-scope
+    if: needs.framework-scope.outputs.required == 'true'
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
@@ -152,12 +191,20 @@ jobs:
 
   pr-test-ppu-finish:
     name: >-
-      ${{ needs.pr-gate.result == 'skipped' &&
+      ${{ needs.framework-scope.result == 'skipped' &&
           'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}
-    needs: [pr-gate, release-v0523, release-v100]
-    if: always() && needs.pr-gate.result != 'skipped'
+    needs: [framework-scope, pr-gate, release-v0523, release-v100]
+    if: >-
+      always() && (needs.framework-scope.result == 'failure' ||
+      needs.framework-scope.result == 'cancelled' ||
+      needs.framework-scope.outputs.required == 'true')
     runs-on: ubuntu-latest
     steps:
+      - name: Require a successful framework scope check
+        if: needs.framework-scope.result != 'success'
+        run: |
+          echo '::error::Could not determine whether the PR changes framework runtime code.'
+          exit 1
       - uses: actions/checkout@v4
         with:
           repository: ${{ job.workflow_repository }}
