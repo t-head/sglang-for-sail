@@ -60,6 +60,18 @@ def _make_per_channel_fp8_linear(in_features: int, out_features: int, seed: int)
     return _Linear()
 
 
+def _extend_batch(global_num_token_non_padded_cpu=None):
+    return SimpleNamespace(
+        forward_mode=SimpleNamespace(
+            is_extend=lambda: True,
+            is_extend_without_speculative=lambda: True,
+            is_decode=lambda: False,
+            is_target_verify=lambda: False,
+        ),
+        global_num_token_non_padded_cpu=global_num_token_non_padded_cpu,
+    )
+
+
 class TestMegaMHCTokenFP8PPU(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -80,13 +92,7 @@ class TestMegaMHCTokenFP8PPU(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
-        cls.batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(
-                is_extend_without_speculative=lambda: True,
-                is_decode=lambda: False,
-                is_target_verify=lambda: False,
-            )
-        )
+        cls.batch = _extend_batch()
         with (
             envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True),
             envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(True),
@@ -139,6 +145,7 @@ class TestMegaMHCTokenFP8PPU(CustomTestCase):
         accepts_token_fp8: bool = False,
         accepts_shared_token_fp8: bool = False,
         token_fp8_enabled: bool = True,
+        batch=None,
     ):
         mhc = self.mhc
         x, residual, pre, post, comb, fn, scale, base, weight = args
@@ -163,7 +170,12 @@ class TestMegaMHCTokenFP8PPU(CustomTestCase):
             self.envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(token_fp8_enabled),
         ):
             return mhc._post_fusion(
-                hc, x, residual, (pre, post, comb), next_boundary, self.batch
+                hc,
+                x,
+                residual,
+                (pre, post, comb),
+                next_boundary,
+                self.batch if batch is None else batch,
             )
 
     def test_mega_mhc_dual_output_fp8_all_rows_and_downstream_gemm(self):
@@ -234,6 +246,48 @@ class TestMegaMHCTokenFP8PPU(CustomTestCase):
                         dim=0,
                     ).item()
                     self.assertGreater(cos, 0.99999)
+
+    def test_padded_extend_rows_decline_token_fp8(self):
+        torch = self.torch
+        from sglang.srt.layers.attention import graph_utils
+
+        with torch.no_grad():
+            for rows in (64, 256):
+                with self.subTest(rows=rows):
+                    args = self._make_mhc_inputs(rows, seed=913 + rows)
+                    padded = _extend_batch(rows // 2)
+                    plans_padded_rows = SimpleNamespace(plans_padded_extend_rows=True)
+                    narrows_to_real_rows = SimpleNamespace(
+                        plans_padded_extend_rows=False
+                    )
+
+                    # A backend whose extend metadata covers the padded rows plans
+                    # them itself, so the full-row pair is still emitted.
+                    with patch.object(
+                        graph_utils, "get_attn_backend", lambda: plans_padded_rows
+                    ):
+                        state = self._run_boundary(
+                            args, accepts_token_fp8=True, batch=padded
+                        )
+                    torch.cuda.synchronize()
+                    self.assertIsInstance(state.input, self.mhc.HcQuantized)
+                    self.assertIsInstance(state.input.pair, self.mhc.HcTokenFP8Input)
+
+                    # Attention runs only the real prefix and discards the tail, so
+                    # the full-row pair would never be read: decline it.
+                    with patch.object(
+                        graph_utils, "get_attn_backend", lambda: narrows_to_real_rows
+                    ):
+                        state = self._run_boundary(
+                            args, accepts_token_fp8=True, batch=padded
+                        )
+                    torch.cuda.synchronize()
+                    self.assertIsInstance(state.input, self.mhc.HcNormed)
+
+                    # The same boundary still emits the pair for an unpadded batch.
+                    state = self._run_boundary(args, accepts_token_fp8=True)
+                    torch.cuda.synchronize()
+                    self.assertIsInstance(state.input, self.mhc.HcQuantized)
 
     def test_mega_mhc_dual_output_edge_cases(self):
         torch = self.torch
