@@ -95,7 +95,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
         self.assertEqual(
             self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
-            ["pr-gate", "release-v0523", "release-v100"],
+            ["framework-scope", "pr-gate", "release-v0523", "release-v100"],
         )
         for name, workflow in self.workflows.items():
             conc = workflow["concurrency"]["group"]
@@ -153,6 +153,21 @@ class TestWorkflowTriggers(unittest.TestCase):
                 "label": "run-ci-ppu-extra",
                 "workflows": [".github/workflows/pr-test-ppu-extra.yml"],
             },
+        )
+
+    def test_default_ppu_workflow_skips_only_out_of_scope_prs(self):
+        jobs = self.workflows["pr"]["jobs"]
+        gate = jobs["pr-gate"]
+        finish = jobs["pr-test-ppu-finish"]
+
+        self.assertEqual(gate["needs"], "framework-scope")
+        self.assertEqual(gate["if"], "needs.framework-scope.outputs.required == 'true'")
+        self.assertIn("needs.framework-scope.result == 'skipped'", finish["name"])
+        self.assertIn("needs.framework-scope.outputs.required == 'true'", finish["if"])
+        for result in ("failure", "cancelled"):
+            self.assertIn(f"needs.framework-scope.result == '{result}'", finish["if"])
+        self.assertEqual(
+            finish["steps"][0]["if"], "needs.framework-scope.result != 'success'"
         )
 
     def test_missing_value_is_detected_on_its_own_event(self):
