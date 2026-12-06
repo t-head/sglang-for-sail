@@ -80,6 +80,45 @@ env:
   GIT_CONFIG_NOSYSTEM: "1"
 
 jobs:
+  framework-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - name: Checkout the trusted base revision
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          filter: blob:none
+          persist-credentials: false
+      - name: Check the PR diff for framework changes
+        if: github.event_name == 'pull_request_target'
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Compare the revisions for this run, including removed and renamed paths.
+          git fetch --unshallow --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
+          git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ppu-changed-paths"
+          required=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.[mM][dD]|*.mdx|*.rst) ;;
+              */benchmark/*|*/benchmarks/*|*/bench/*|*/benches/*|rust/sglang-bench/*) ;;
+              */test/*|*/tests/*) ;;
+              python/*|sgl-kernel/*|rust/*|sgl-router/*|proto/*|3rdparty/*|scripts/build_*.sh)
+                required=true
+                break
+                ;;
+            esac
+          done < "$RUNNER_TEMP/ppu-changed-paths"
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
   check-changes:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
@@ -95,10 +134,7 @@ jobs:
       ppu: >-
         ${{ inputs.run_legacy_sanity || steps.filter.outputs.ppu == 'true' ||
           steps.run-mode.outputs.run_all_tests == 'true' ||
-          (github.event_name == 'pull_request_target' &&
-           (needs.pr-gate.outputs.approved == 'true' ||
-            ((startsWith(github.base_ref, 'release/') || github.base_ref == 'yuhe/v1.0.0') &&
-             steps.filter.outputs.release-code == 'true'))) }}
+          github.event_name == 'pull_request_target' }}
       source-sha: ${{ github.event.pull_request.head.sha || needs.pr-gate.outputs.sha || steps.source.outputs.sha }}
     steps:
       - name: Checkout the non-PR source
@@ -132,7 +168,7 @@ jobs:
       - name: Detect file changes
         id: filter
         uses: dorny/paths-filter@v3
-        if: steps.run-mode.outputs.run_all_tests != 'true'
+        if: github.event_name != 'pull_request_target' && steps.run-mode.outputs.run_all_tests != 'true'
         with:
           filters: |
             ppu:
@@ -146,19 +182,18 @@ jobs:
               - "python/sglang/kernels/aot/pyproject_sail.toml"
               - "python/sglang/kernels/aot/csrc/common_extension_sail.cc"
               - "python/sglang/kernels/jit/utils/compile/sailify.py"
-            release-code:
-              - "python/sglang/**"
-              - "sgl-kernel/**"
 
   pr-gate:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
            !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-pr-gate' || 'pr-gate' }}
-    if: |
+    needs: framework-scope
+    if: >-
       github.event_name != 'pull_request_target' ||
-      github.event.action != 'labeled' ||
-      contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)
+      (needs.framework-scope.outputs.required == 'true' &&
+       (github.event.action != 'labeled' ||
+        contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)))
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
@@ -481,9 +516,13 @@ jobs:
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
             !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity]
+    needs: [framework-scope, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity]
     if: >-
-      always() && inputs.run_legacy_sanity != true && (needs.pr-gate.result == 'failure' || needs.pr-gate.result == 'cancelled' ||
+      always() && inputs.run_legacy_sanity != true &&
+      (needs.framework-scope.result != 'success' ||
+       (github.event_name == 'pull_request_target' && needs.framework-scope.outputs.required == 'true' &&
+        (github.event.action != 'labeled' || github.event.label.name == 'run-ci-ppu')) ||
+       needs.pr-gate.result == 'failure' || needs.pr-gate.result == 'cancelled' ||
        needs.check-changes.result != 'skipped')
     runs-on: ubuntu-latest
     permissions: {}
@@ -493,7 +532,7 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
           SANITY_RESULT: ${{ needs.ppu-fast-sanity.outputs.sanity-result }}
-          PPU_IN_SCOPE: ${{ needs.check-changes.outputs.ppu }}
+          PPU_IN_SCOPE: ${{ needs.framework-scope.outputs.required == 'true' && 'true' || needs.check-changes.outputs.ppu }}
         run: |
           if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS_JSON" >/dev/null; then
             printf '%s\n' '::error::A PPU CI dependency failed or was cancelled.'

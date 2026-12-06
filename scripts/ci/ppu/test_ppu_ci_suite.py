@@ -342,24 +342,57 @@ class TestPPUCIWorkflow(unittest.TestCase):
                     expected,
                 )
 
-    def test_release_code_and_explicit_label_are_in_scope(self):
-        check = self.jobs["check-changes"]
-        step = next(step for step in check["steps"] if step.get("id") == "filter")
-        patterns = yaml.safe_load(step["with"]["filters"])["release-code"]
-        for path in (
-            "python/sglang/srt/managers/scheduler.py",
-            "python/sglang/kernels/aot/csrc/elementwise/topk.cu",
-            "sgl-kernel/csrc/elementwise/example.cu",
+    def test_pr_requires_ppu_only_for_framework_changes(self):
+        scope = self.jobs["framework-scope"]["steps"][-1]
+        classify = scope["run"].split("required=false", 1)[1]
+        for paths, expected in (
+            (["docs/index.mdx", "python/sglang/README.md"], "false"),
+            (
+                [
+                    ".github/workflows/pr-test-ppu.yml",
+                    "scripts/ci/ppu/run_test.sh",
+                    "python/sglang/test/ci/ci_utils.py",
+                    "python/sglang/kernels/aot/tests/test_int8_gemm.py",
+                    "python/sglang/test/kits/spec_server_kits.py",
+                    "test/ppu/policy/models/example.yaml",
+                ],
+                "false",
+            ),
+            (
+                ["docs/index.mdx", "python/sglang/srt/managers/scheduler.py"],
+                "true",
+            ),
+            (["sgl-kernel/csrc/elementwise/example.cu"], "true"),
+            (["python/pyproject.toml"], "true"),
+            (
+                [
+                    "python/sglang/benchmark/one_batch.py",
+                    "python/sglang/benchmark/one_batch_server.py",
+                    "python/sglang/kernels/jit/benchmark/bench_topk.py",
+                    "python/sglang/multimodal_gen/benchmarks/benchmark_serving.py",
+                    "rust/sglang-bench/src/main.rs",
+                    "rust/sglang-mm/bench/main.rs",
+                    "sgl-router/benches/router.rs",
+                ],
+                "false",
+            ),
+            (["rust/sglang-server/src/main.rs"], "true"),
         ):
-            with self.subTest(path=path):
-                self.assertTrue(
-                    any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+            with self.subTest(paths=paths), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "ppu-changed-paths").write_bytes(
+                    b"".join(path.encode() + b"\0" for path in paths)
                 )
-        output = check["outputs"]["ppu"]
-        self.assertIn("steps.filter.outputs.release-code == 'true'", output)
-        self.assertIn("startsWith(github.base_ref, 'release/')", output)
-        self.assertIn("github.base_ref == 'yuhe/v1.0.0'", output)
-        self.assertIn("needs.pr-gate.outputs.approved == 'true'", output)
+                output = Path(tmp) / "output"
+                subprocess.run(
+                    ["bash", "-e", "-c", "required=false" + classify],
+                    env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output)),
+                    check=True,
+                )
+                self.assertEqual(output.read_text(), f"required={expected}\n")
+
+        gate = self.jobs["pr-gate"]
+        self.assertEqual(gate["needs"], "framework-scope")
+        self.assertIn("needs.framework-scope.outputs.required == 'true'", gate["if"])
 
     def test_cluster_jobs_use_fresh_approval_and_thead_cpu_runner(self):
         for name, cluster_jobs in (
@@ -423,6 +456,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         self.assertCountEqual(
             self.jobs["pr-test-ppu-finish"]["needs"],
             [
+                "framework-scope",
                 "pr-gate",
                 "check-changes",
                 "ppu-ci-selftest",
