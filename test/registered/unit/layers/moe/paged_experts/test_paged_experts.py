@@ -582,6 +582,289 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
 
 
+class TestDecodeCaptureCap(CustomTestCase):
+    def _capped(self, bs, max_bs, full=True):
+        decode = SimpleNamespace(bs=list(bs), max_bs=max(bs))
+        exec_ctx = SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        )
+        with (
+            patch(_METHOD + "get_exec", return_value=exec_ctx),
+            patch(_METHOD + "check_cuda_graph_backend", return_value=full),
+        ):
+            _cap_decode_capture_batch_sizes(max_bs)
+        return decode.bs, decode.max_bs
+
+    def test_only_shrinks_the_configured_sizes(self):
+        self.assertEqual(self._capped([1, 2, 4], 16), ([1, 2, 4], 4))
+        self.assertEqual(self._capped([1, 2, 4, 8], 3), ([1, 2, 3], 3))
+        self.assertEqual(self._capped([1, 2, 4], 0), ([1], 1))  # at least one request
+
+    def test_only_full_decode_graphs_are_capped(self):
+        """Breakable or disabled decode graphs break out for host-planned waves: their sizes
+        stay. Control: the same call under a full decode graph caps them."""
+        self.assertEqual(self._capped([1, 2, 4, 8], 3, full=False), ([1, 2, 4, 8], 8))
+        self.assertEqual(self._capped([1, 2, 4, 8], 3, full=True), ([1, 2, 3], 3))
+
+    def test_an_explicit_k_caps_at_construction_and_auto_does_not(self):
+        """An explicit K caps the capture sizes when the layer is built; auto (None, or the
+        string a Python caller passes) waits for the sized K, building with K = top_k."""
+        layer = SimpleNamespace(num_local_experts=E, top_k=TOP_K)
+        for requested, caps_expected, k in (
+            (K, [K // TOP_K], K),
+            (None, [], TOP_K),
+            ("auto", [], TOP_K),
+        ):
+            with self.subTest(requested=requested):
+                caps = []
+                moe = SimpleNamespace(paged_experts_num_resident=requested)
+                with (
+                    patch(_METHOD + "get_exec", return_value=SimpleNamespace(moe=moe)),
+                    patch(_METHOD + "format_for", return_value=UnquantizedFormat()),
+                    patch(_METHOD + "check_paged_experts_compat"),
+                    patch(_METHOD + "check_cuda_graph_backend", return_value=True),
+                    patch(
+                        _METHOD + "get_spec",
+                        return_value=SimpleNamespace(speculative_algorithm=None),
+                    ),
+                    patch(_METHOD + "cuda_graph_fully_disabled", return_value=False),
+                    patch(
+                        _METHOD + "_cap_decode_capture_batch_sizes",
+                        side_effect=caps.append,
+                    ),
+                ):
+                    method = make_for_layer(layer, _LinearMoE())
+                self.assertEqual(caps, caps_expected)
+                self.assertEqual(method.num_resident, k)
+                self.assertEqual(method.auto_size, requested != K)
+
+
+class TestFormats(CustomTestCase):
+    def test_every_format_resolves_its_method(self):
+        """Each format imports the method it handles (a moved class fails here, not at a
+        user's startup) and claims no other."""
+        for fmt in formats.FORMATS:
+            with self.subTest(fmt.__name__):
+                self.assertFalse(fmt.supports(object(), None))
+
+    def test_contract_follows_the_runner(self):
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        def runner(backend):
+            return SimpleNamespace(runner_backend=backend)
+
+        self.assertIs(contract_for(runner(MoeRunnerBackend.TRITON)), TRITON)
+        self.assertIs(contract_for(runner(MoeRunnerBackend.MARLIN)), MARLIN)
+        # This sums the top-k outputs inside the kernel, so waves cannot be exact.
+        backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+        with self.assertRaisesRegex(RuntimeError, backend.value):
+            contract_for(runner(backend))
+        with self.assertRaisesRegex(RuntimeError, "triton or Marlin"):
+            contract_for(None)
+
+
+class TestCompat(CustomTestCase):
+    def _check(
+        self,
+        num_resident=K,
+        speculative_algorithm=None,
+        load_format="auto",
+        architecture="Qwen4ExpForConditionalGeneration",
+        full=True,
+        construct=False,
+        **flags,
+    ):
+        method = "sglang.srt.layers.moe.paged_experts.method."
+        moe = SimpleNamespace(
+            enable_eplb=False,
+            paged_experts_num_resident=num_resident,
+            enable_fused_moe_sum_all_reduce=False,
+        )
+        features = SimpleNamespace(
+            enable_memory_saver=flags.get("enable_memory_saver", False)
+        )
+        kernel = SimpleNamespace(
+            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
+        )
+        lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
+        layer = SimpleNamespace(
+            top_k=TOP_K, num_fused_shared_experts=0, num_local_experts=E
+        )
+        decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        with (
+            patch(
+                method + "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=1, ep_size=1, pp_size=1, dp_size=1
+                ),
+            ),
+            patch(
+                method + "get_exec",
+                return_value=SimpleNamespace(
+                    moe=moe, features=features, kernel=kernel, graph=graph
+                ),
+            ),
+            patch(method + "get_lora", return_value=lora),
+            patch(
+                method + "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_algorithm=speculative_algorithm,
+                    speculative_eagle_topk=flags.get("draft_topk", 1),
+                    speculative_adaptive=flags.get("adaptive", False),
+                    enable_multi_layer_eagle=flags.get("multi_layer", False),
+                    speculative_num_draft_tokens=flags.get("draft_width", 3),
+                    speculative_draft_model_path=flags.get("draft_path", "test-model"),
+                    speculative_draft_model_revision=flags.get(
+                        "draft_revision", "test-revision"
+                    ),
+                ),
+            ),
+            patch(
+                method + "get_model",
+                return_value=SimpleNamespace(
+                    load_format=load_format,
+                    model_path="test-model",
+                    revision=flags.get("target_revision", "test-revision"),
+                ),
+            ),
+            patch(
+                method + "process_model_config",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[architecture])
+                ),
+            ),
+            patch(
+                method + "check_cuda_graph_backend",
+                side_effect=lambda phase, backend: (
+                    backend == ("full" if phase == "decode" and full else "disabled")
+                ),
+            ),
+            patch(method + "cuda_graph_fully_disabled", return_value=not full),
+            patch(method + "format_for", return_value=UnquantizedFormat()),
+        ):
+            if construct:
+                make_for_layer(layer, _LinearMoE())
+                return decode.bs
+            check_paged_experts_compat(layer=layer, expert_format=object())
+
+    def test_accepts_a_supported_config(self):
+        self._check()
+
+    def test_only_loaders_that_fill_through_load_weights_are_accepted(self):
+        """The loaders that fill the experts through model.load_weights and then run the
+        post-load step (e.g. pt) are accepted; the others are refused by name with their
+        reason: dummy has no real weights, gguf GGUF-quantized experts, the rest (e.g.
+        sharded_state, and any new format) load without Paged Experts' loader, and the
+        message names the accepted ones."""
+        from sglang.srt.configs.load_config import LoadFormat
+
+        accepted = {
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+            LoadFormat.PT,
+            LoadFormat.NPCACHE,
+            LoadFormat.MISTRAL,
+            LoadFormat.FASTSAFETENSORS,
+            LoadFormat.INSTANTTENSOR,
+            LoadFormat.RUNAI_STREAMER,
+        }
+        reasons = {
+            LoadFormat.DUMMY: "needs the real weights",
+            LoadFormat.GGUF: "GGUF-quantized experts",
+        }
+        for load_format in LoadFormat:
+            with self.subTest(load_format=load_format.value):
+                if load_format in accepted:
+                    self._check(load_format=load_format)
+                    self._check(load_format=load_format.value)  # as a string
+                    continue
+                reason = reasons.get(
+                    load_format, r"without Paged Experts' loader .*supported: auto, "
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    f"--load-format {load_format.value} is not supported: .*{reason}",
+                ):
+                    self._check(load_format=load_format)
+
+    def test_nextn_bounds_verify_and_draft_extend_capture(self):
+        # Six routed entries per request, even when the request might hit
+        # duplicate experts. Never size the graph above the actual 16 slots.
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            with self.subTest(arch=arch):
+                bs = self._check(
+                    speculative_algorithm="EAGLE",
+                    architecture=arch,
+                    num_resident=100,
+                    construct=True,
+                )
+                self.assertEqual(bs, [1, 2])
+        with self.assertRaisesRegex(RuntimeError, "at least 6 expert slots"):
+            self._check(speculative_algorithm="EAGLE", num_resident=5, construct=True)
+        self.assertEqual(
+            self._check(
+                speculative_algorithm="EAGLE",
+                num_resident=5,
+                construct=True,
+                full=False,
+            ),
+            [1, 2, 4, 8],
+        )
+
+    def test_nextn_accepts_an_explicit_draft_at_the_default_target_revision(self):
+        # Passing the target path as the draft path resolves only the draft
+        # revision to "main". Both still load the same checkpoint.
+        self._check(
+            speculative_algorithm="EAGLE", target_revision=None, draft_revision="main"
+        )
+
+    def test_nextn_refuses_a_different_draft_checkpoint(self):
+        for overrides in ({"draft_path": "external"}, {"draft_revision": "other"}):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(
+                    RuntimeError, "same checkpoint path and revision"
+                ),
+            ):
+                self._check(speculative_algorithm="EAGLE", **overrides)
+
+    def test_refuses_unsupported_speculative_modes(self):
+        for overrides in (
+            {"speculative_algorithm": "EAGLE3"},
+            {"draft_topk": 2},
+            {"draft_width": 0},
+            {"adaptive": True},
+            {"multi_layer": True},
+            {"num_resident": "auto"},
+            {"architecture": "OtherForCausalLM"},
+        ):
+            args = {"speculative_algorithm": "EAGLE", **overrides}
+            with (
+                self.subTest(args=args),
+                self.assertRaisesRegex(RuntimeError, "speculative decoding"),
+            ):
+                self._check(**args)
+
+    def test_num_resident_auto_is_accepted(self):
+        self._check(num_resident=None)  # auto: sized when the KV cache is configured
+        self._check(num_resident="auto")  # as a Python caller passes it
+
+    def test_rejects_num_resident_below_top_k(self):
+        with self.assertRaisesRegex(RuntimeError, "at least the router's top-k"):
+            self._check(num_resident=TOP_K - 1)
+
+    def test_auto_refuses_what_binds_or_moves_the_slot_tables(self):
+        for flag in ("enable_memory_saver", "enable_lora", "enable_nvidia_megakernel"):
+            with self.subTest(flag=flag):
+                for auto in (None, "auto"):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "explicit --paged-experts"
+                    ):
+                        self._check(num_resident=auto, **{flag: True})
+                self._check(num_resident=K, **{flag: True})  # an explicit K is fine
+
+
 class TestSizing(CustomTestCase):
     _SIZING = "sglang.srt.layers.moe.paged_experts.sizing."
 
@@ -1068,6 +1351,587 @@ class TestDiskTier(CustomTestCase):
                         torch.allclose(out, expected, rtol=1.3e-6, atol=1e-5),
                         target == "row",
                     )
+
+    def test_a_first_build_writes_each_file_once(self):
+        """The repack (compacting contract) writes its output, the masking contract its
+        replayed loads, straight into the file being built: nothing goes through the background
+        writer, only the header is written by a call, and no other file is created. Control:
+        an entry kept from memory goes through that writer, which the check sees."""
+        for contract in CONTRACTS:
+            with (
+                self.subTest(contract=type(contract).__name__),
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(ExpertCache, "write") as write,
+                patch.object(expert_cache.os, "pwrite", wraps=os.pwrite) as pwrite,
+            ):
+                method, layer, full = _tiered_layer(folder, 6, contract)
+                write.assert_not_called()
+                written = sum(len(c.args[1]) for c in pwrite.call_args_list)
+                self.assertEqual(written, expert_cache._HEADER_BYTES)
+                self.assertEqual(os.listdir(folder), ["layer-0.experts"])
+                self._serve(method, layer, full)
+                ExpertCache(os.path.join(folder, "other"), {"key": "k"}).save(
+                    {"w": torch.zeros(E, 4)}
+                )
+                expert_cache.wait_for_writes()
+                write.assert_called_once()
+
+    def test_one_slot_table_at_a_time(self):
+        """When the step runs again, no rows an earlier run returned are alive: a first build
+        with checked groups as wide as K (chunk 0 copied, not run again) or narrower, and a
+        start that checks the file. Control: rows the test keeps are seen."""
+        for contract in CONTRACTS:
+            for top_k in (K, K // 2):
+                with (
+                    self.subTest(contract=type(contract).__name__, top_k=top_k),
+                    tempfile.TemporaryDirectory() as folder,
+                ):
+                    start = lambda: _tiered_layer(folder, 6, contract, top_k=top_k)
+                    self.assertFalse(_rows_alive_between_runs(start))  # builds the file
+                    self.assertFalse(_rows_alive_between_runs(start))  # checks it
+        with tempfile.TemporaryDirectory() as folder:
+            start = lambda: _tiered_layer(folder, 6)
+            self.assertTrue(_rows_alive_between_runs(start, hold=[]))
+
+    def test_the_reader_keeps_no_staging_for_every_row(self):
+        """Binding reads all R rows in one call; afterwards the reader's staging is at most
+        K experts (the reads that follow), not R. Control: a reader that read R experts holds
+        R experts of staging until it drops it."""
+        with tempfile.TemporaryDirectory() as folder:
+            method, layer, full = _tiered_layer(folder, 6)
+            reader = method.store.reader
+            limit = K * reader.layout.object_bytes
+            self.assertLessEqual(len(reader._staging or b""), limit)
+            reader.jobs([(e, {}) for e in range(6)])
+            self.assertGreater(len(reader._staging), limit)
+            reader.drop_staging()
+            self.assertIsNone(reader._staging)
+
+    def test_the_tier_needs_loads_that_can_wait(self):
+        """Without mapped checkpoint files, or with a load that cannot wait (a stacked
+        tensor), the tier cannot replay K experts at a time from the checkpoint: the start
+        fails, naming the budget flag. Control: mapped loads start."""
+        for contract in CONTRACTS:
+            with (
+                self.subTest(contract=type(contract).__name__),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "mapped safetensors"):
+                    _tiered_layer(folder, 6, contract, mapped=False)
+                with (
+                    patch(_METHOD + "_can_defer", return_value=False),
+                    self.assertRaisesRegex(RuntimeError, "cannot wait"),
+                ):
+                    _tiered_layer(folder, 6, contract)
+                _tiered_layer(folder, 6, contract)
+
+    def test_auto_size_binds_a_tiered_layer_once(self):
+        """With auto, a tiered layer is built once K is final (``materialize``): its rows are
+        read and its device state registered then, not also after loading. Control: without
+        auto, the post-load step builds it, and a later materialize binds it again (what auto
+        did before)."""
+        for auto in (True, False):
+            with (
+                self.subTest(auto=auto),
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(
+                    _CpuTiered,
+                    "bind",
+                    autospec=True,
+                    side_effect=TieredExpertStore.bind,
+                ) as bind,
+            ):
+                method, layer, full = _tiered_layer(folder, 6, auto_size=auto)
+                self.assertEqual(bind.call_count, 0 if auto else 1)
+                slab = torch.empty(_slot_table_bytes(method, K), dtype=torch.uint8)
+                with patch(
+                    _METHOD + "runner_config",
+                    side_effect=lambda config, num_slots: config,
+                ):
+                    method.materialize(layer, K, slab, 0)
+                self.assertEqual(bind.call_count, 1 if auto else 2)
+                self._serve(method, layer, full)
+
+
+class TestDiskTierGuards(CustomTestCase):
+    def _rows(
+        self,
+        budget_rows,
+        num_slots=K,
+        enabled=True,
+        cache=True,
+        exists=True,
+        replayssm=False,
+        recorder=None,
+        unified_memory=False,
+        online_compress=False,
+        free=1 << 50,
+    ):
+        from sglang.srt.environ import envs
+
+        exec_ctx = SimpleNamespace(
+            moe=SimpleNamespace(
+                expert_distribution_recorder_mode=recorder,
+                paged_experts_host_memory_gb=None,
+            ),
+            mamba=SimpleNamespace(
+                enable_linear_replayssm=replayssm, enable_linear_replayssm_spec=False
+            ),
+        )
+        model = disk_tier.ModelContext()
+        model.budget_measured = True
+        model.budget_bytes = budget_rows * H * H * 4
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(disk_tier, "_MODEL", model),
+            patch.object(
+                disk_tier.shutil, "disk_usage", return_value=SimpleNamespace(free=free)
+            ),
+            patch(
+                "sglang.srt.model_executor.cuda_graph_config.cuda_graph_fully_disabled",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_executor.cuda_graph_config.check_cuda_graph_backend",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.runtime_context.process_model_config",
+                return_value=SimpleNamespace(num_hidden_layers=1),
+            ),
+            patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
+            patch(
+                "sglang.srt.runtime_context.get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=unified_memory),
+            ),
+            envs.SGLANG_OPT_USE_ONLINE_COMPRESS.override(online_compress),
+        ):
+            entry = SimpleNamespace(
+                path=os.path.join(folder, "layer-0.experts"), exists=lambda n: exists
+            )
+            layout = {"w": ((H, H), torch.float32)}
+            rows = disk_tier.host_rows(layout, E, num_slots, enabled)
+            if rows < E:  # once the checkpoint is loaded
+                disk_tier.tier_cache(entry if cache else None, layout, E, rows)
+            return rows
+
+    def test_a_model_that_fits_needs_no_flag(self):
+        self.assertEqual(self._rows(E, enabled=False), E)
+
+    def test_nextn_uses_one_host_budget_for_target_and_draft_experts(self):
+        """A larger BF16 draft can use the budget left by smaller quantized target layers."""
+        from sglang.srt.layers.moe.paged_experts.method import _host_rows
+        from sglang.srt.runtime_context import get_context
+
+        target = {"weight": ((8,), torch.uint8)}
+        draft = {"weight": ((16,), torch.bfloat16)}
+        total = E * (2 * 8 + 16 * 2)
+        config = SimpleNamespace(
+            num_hidden_layers=2,
+            hf_config={"architectures": ["Qwen4ExpForConditionalGeneration"]},
+        )
+        for disk in (False, True):
+            for budget in (total, total - 1):
+                with (
+                    self.subTest(disk=disk, budget=budget),
+                    patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+                    get_context().override_server_args(
+                        _model_config=config,
+                        speculative_algorithm="EAGLE",
+                        paged_experts_enable_disk=disk,
+                        paged_experts_host_memory_gb=budget / (1 << 30),
+                    ),
+                ):
+                    # Even a layer with every expert in GPU slots owns a host copy.
+                    self.assertEqual(_host_rows(target, E, E, 0), E)
+                    self.assertEqual(_host_rows(target, E, K, 1), E)
+                    if budget == total:
+                        self.assertEqual(_host_rows(draft, E, K, 0), E)
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, f"{total:,} bytes of pinned host memory"
+                        ):
+                            _host_rows(draft, E, K, 0)
+
+    def test_a_model_that_does_not_fit_needs_the_flag(self):
+        with self.assertRaisesRegex(RuntimeError, "--paged-experts-enable-disk"):
+            self._rows(8, enabled=False)
+        self.assertEqual(self._rows(8), 8)  # the control
+
+    def test_the_tier_needs_the_layers_file(self):
+        with self.assertRaisesRegex(RuntimeError, "expert cache"):
+            self._rows(8, cache=False)
+
+    def test_rejects_fewer_host_rows_than_slots(self):
+        """A wave reads up to K experts from disk, each into a host row of its own."""
+        with self.assertRaisesRegex(RuntimeError, "fewer than the 4 GPU slots"):
+            self._rows(2)
+
+    def test_rejects_replayssm_when_steps_replay(self):
+        """Its ring is not restored before a replay."""
+        with self.assertRaisesRegex(RuntimeError, "replayssm"):
+            # The slots hold copies of rows, so 4 slots + 12 rows still read from disk.
+            self._rows(12, replayssm=True)
+        # 16 rows hold all 16 experts: no disk tier, nothing is replayed.
+        self.assertEqual(self._rows(E, replayssm=True), E)
+
+    def test_rejects_the_expert_distribution_recorder_when_steps_replay(self):
+        """A replayed step would be counted twice."""
+        with self.assertRaisesRegex(RuntimeError, "expert-distribution-recorder-mode"):
+            self._rows(4, recorder="stat")
+        self.assertEqual(self._rows(4), 4)
+
+    def test_rejects_the_unified_memory_pool_when_steps_replay(self):
+        """Its recurrent state is not in the request pool's mamba_pool, which a replay
+        restores: a replayed step would advance it twice."""
+        with self.assertRaisesRegex(RuntimeError, "--enable-unified-memory"):
+            self._rows(8, unified_memory=True)
+        self.assertEqual(self._rows(E, unified_memory=True), E)  # nothing replays
+        self.assertEqual(self._rows(8), 8)
+
+    def test_rejects_online_compression_when_steps_replay(self):
+        """DeepSeek-V4's online c128 compressor folds each token into running sums in
+        place: a replayed step would fold it twice."""
+        with self.assertRaisesRegex(RuntimeError, "SGLANG_OPT_USE_ONLINE_COMPRESS"):
+            self._rows(8, online_compress=True)
+        self.assertEqual(self._rows(E, online_compress=True), E)
+        self.assertEqual(self._rows(8), 8)
+
+    def test_too_little_disk_space_for_a_first_build_is_an_error(self):
+        """A build writes the files (once, at their size on disk) and keeps the cache's free
+        margin; a start whose files exist needs no space (the control)."""
+        need = (
+            expert_cache.ObjectLayout.of({"w": ((H, H), torch.float32)}).file_bytes(E)
+            + expert_cache._FREE_MARGIN_BYTES
+        )
+        with self.assertRaisesRegex(RuntimeError, "needs about .* keeps 8 GiB free"):
+            self._rows(8, exists=False, free=need - 1)
+        self.assertEqual(self._rows(8, exists=False, free=need), 8)
+        self.assertEqual(self._rows(8, exists=True, free=0), 8)
+
+    def test_the_tier_runs_on_x86_hosts_only(self):
+        """The host answers a waiting step with plain stores, which Arm may reorder: a model
+        that needs the tier fails there; one that fits does not (the control), nor the tier
+        on x86."""
+        with patch.object(disk_tier.platform, "machine", return_value="aarch64"):
+            with self.assertRaisesRegex(RuntimeError, "x86-64 hosts .* aarch64"):
+                self._rows(8)
+            self.assertEqual(self._rows(E), E)
+        with patch.object(disk_tier.platform, "machine", return_value="x86_64"):
+            self.assertEqual(self._rows(8), 8)
+
+    def test_a_larger_later_layer_does_not_pin_past_what_fits(self):
+        """Whether every expert fits is judged from the first layer: a later layer of another
+        format (bf16 experts a quantization leaves out) that would pin past what was measured
+        fails with the flag to set. Control: layers of one size that fit pin every expert."""
+        small, large = (
+            {"w": ((H, H), torch.float32)},
+            {"w": ((4 * H, H), torch.float32)},
+        )
+        layer_bytes = E * H * H * 4
+        for layouts, fails in (((small, small), False), ((small, large), True)):
+            model = disk_tier.ModelContext()
+            model.budget_measured, model.fits_bytes = True, 2 * layer_bytes
+            with (
+                self.subTest(fails=fails),
+                patch.object(disk_tier, "_MODEL", model),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(num_hidden_layers=2),
+                ),
+            ):
+                self.assertEqual(disk_tier.host_rows(layouts[0], E, K, True, 0), E)
+                if fails:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "--paged-experts-host-memory-gb"
+                    ):
+                        disk_tier.host_rows(layouts[1], E, K, True, 1)
+                else:
+                    self.assertEqual(disk_tier.host_rows(layouts[1], E, K, True, 1), E)
+
+    def test_a_full_disk_during_a_build_names_the_directory(self):
+        """A layer whose space runs out while its file is reserved fails with where and how
+        much, and leaves no staging file behind."""
+        with tempfile.TemporaryDirectory() as folder:
+            entry = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+            full = OSError(errno.ENOSPC, "No space left on device")
+            with (
+                patch.object(expert_cache, "_FREE_MARGIN_BYTES", 0),
+                patch.object(expert_cache.os, "posix_fallocate", side_effect=full),
+                self.assertRaisesRegex(RuntimeError, f"cannot build .* under {folder}"),
+            ):
+                entry.create({"w": ((H, H), torch.float32)}, E)
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_a_build_keeps_the_free_margin(self):
+        """Each file a build creates leaves the cache's free margin, before anything is
+        written. Control: with the margin free it is created."""
+        layout = {"w": ((H, H), torch.float32)}
+        nbytes = expert_cache.ObjectLayout.of(layout).file_bytes(E)
+        margin = expert_cache._FREE_MARGIN_BYTES
+        for free, fails in ((nbytes + margin - 1, True), (nbytes + margin, False)):
+            with (
+                self.subTest(fails=fails),
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(
+                    expert_cache.shutil,
+                    "disk_usage",
+                    return_value=SimpleNamespace(free=free),
+                ),
+            ):
+                entry = ExpertCache(
+                    os.path.join(folder, "layer-0.experts"), {"key": "k"}
+                )
+                if fails:
+                    with self.assertRaisesRegex(RuntimeError, "keeping 8 GiB free"):
+                        entry.create(layout, E)
+                    self.assertEqual(os.listdir(folder), [])
+                else:
+                    entry.create(layout, E)
+                    entry.abandon()
+
+    def test_a_failed_build_leaves_no_staging_file(self):
+        """A build that fails after its file was created drops it (``abandon``). Control:
+        until then the staging file is there."""
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(expert_cache, "_FREE_MARGIN_BYTES", 0),
+        ):
+            entry = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+            entry.create({"w": ((H, H), torch.float32)}, E)
+            self.assertEqual(len(os.listdir(folder)), 1)
+            entry.abandon()
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_a_running_build_keeps_its_key_directory(self):
+        """A start whose key differs prunes the model's other keys, but not one a running
+        start builds in (its staging file's writer is alive). Control: a staging file whose
+        writer is gone does not keep it."""
+        expert_cache._prune_other_keys.cache_clear()
+        for alive, kept in ((True, True), (False, False)):
+            with (
+                self.subTest(alive=alive),
+                tempfile.TemporaryDirectory() as parent,
+                patch.object(expert_cache, "_alive", return_value=alive),
+            ):
+                mine = os.path.join(parent, "model-" + "a" * 24)
+                other = os.path.join(parent, "model-" + "b" * 24)
+                os.makedirs(mine)
+                os.makedirs(other)
+                staging = expert_cache._staging_prefix(12345) + "x-layer-0.experts"
+                open(os.path.join(other, staging), "wb").close()
+                expert_cache._prune_other_keys(mine)
+                expert_cache._prune_other_keys.cache_clear()
+                self.assertEqual(os.path.isdir(other), kept)
+
+    def test_layers_routed_by_token_keep_every_expert_in_host_memory(self):
+        """DeepSeek-V4's leading hash-routed layers get all their experts when that takes at
+        most half the budget, and the others split the rest evenly; without such layers, or
+        when they would take more (the controls), every layer gets an even share."""
+        num_experts, layers = 16, 10
+        for hash_layers, budget, expected in (
+            (2, 2 * 16 + 8 * 5, {0: 16, 1: 16, 2: 5, 9: 5, None: 5}),  # 32 of 72
+            (2, 40, {0: 4, 1: 4, 2: 4, None: 4}),  # 32 of 40: more than half
+            (0, 72, {0: 7, 5: 7, None: 7}),
+        ):
+            with self.subTest(hash_layers=hash_layers, budget=budget):
+                config = SimpleNamespace(
+                    num_hidden_layers=layers,
+                    hf_text_config=SimpleNamespace(num_hash_layers=hash_layers),
+                )
+                with (
+                    patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+                    patch(
+                        "sglang.srt.runtime_context.process_model_config",
+                        return_value=config,
+                    ),
+                    patch.object(
+                        disk_tier,
+                        "host_memory_budget_bytes",
+                        side_effect=lambda need, budget=budget: budget,
+                    ),
+                    patch.object(disk_tier, "_check_replayable"),
+                ):
+                    got = {
+                        layer: disk_tier.host_rows(
+                            {"w": ((1,), torch.uint8)},
+                            num_experts,
+                            1,
+                            True,
+                            layer_id=layer,
+                        )
+                        for layer in expected
+                    }
+                self.assertEqual(got, expected)
+
+    def test_default_budget_stays_within_the_container_limit(self):
+        """Unset, the host budget (with --paged-experts-enable-disk) follows the container's
+        memory limit, not the host's RAM, and asks for the flag when the limit cannot be
+        read."""
+        from sglang.srt.mem_cache import host_memory
+        from sglang.srt.mem_cache.pool_host import base
+
+        exec_ctx = SimpleNamespace(
+            moe=SimpleNamespace(paged_experts_host_memory_gb=None)
+        )
+        memory = SimpleNamespace(available=512 << 30, total=1024 << 30)
+        with (
+            patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
+            patch.object(host_memory.psutil, "virtual_memory", return_value=memory),
+        ):
+            with patch.object(
+                host_memory, "_cgroup_memory_headroom", return_value=30 << 30
+            ):
+                self.assertEqual(
+                    disk_tier.host_memory_budget_bytes(40 << 30),
+                    (30 << 30) - base.HICACHE_HOST_MEMORY_RESERVE_BYTES,
+                )
+            for error in (OSError, ValueError("Cannot resolve cgroup memory path")):
+                with (
+                    self.subTest(error=error),
+                    patch.object(
+                        host_memory, "_cgroup_memory_headroom", side_effect=error
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError, "--paged-experts-host-memory-gb"
+                    ),
+                ):
+                    disk_tier.host_memory_budget_bytes(40 << 30)
+
+    def test_unset_budget_pins_every_expert_that_fits(self):
+        """Unset, every expert is pinned while they fit what is available (as without the
+        disk tier), and only experts that would not fit go to disk, with the reserve kept;
+        set, the flag is the budget even when more is available (the control)."""
+        from sglang.srt.mem_cache import host_memory
+        from sglang.srt.mem_cache.pool_host import base
+
+        reserve = base.HICACHE_HOST_MEMORY_RESERVE_BYTES
+        memory = SimpleNamespace(available=512 << 30, total=1024 << 30)
+        for gb, need, expected in (
+            (None, 30 << 30, None),  # fits the 30 GiB available: no budget
+            (None, (30 << 30) + 1, (30 << 30) - reserve),
+            (4, 1 << 30, 4 << 30),  # the flag, though everything fits
+        ):
+            exec_ctx = SimpleNamespace(
+                moe=SimpleNamespace(paged_experts_host_memory_gb=gb)
+            )
+            with (
+                self.subTest(gb=gb, need=need),
+                patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
+                patch.object(host_memory.psutil, "virtual_memory", return_value=memory),
+                patch.object(
+                    host_memory, "_cgroup_memory_headroom", return_value=30 << 30
+                ),
+            ):
+                self.assertEqual(disk_tier.host_memory_budget_bytes(need), expected)
+
+    def test_without_the_flags_no_budget_is_measured(self):
+        """Without --paged-experts-enable-disk and --paged-experts-host-memory-gb a layer
+        pins every expert, as before the disk tier: no budget is measured, so nothing new
+        is refused. Controls: either flag measures it."""
+        from sglang.srt.layers.moe.paged_experts import method as method_module
+
+        for enable_disk, gb, measured in (
+            (False, None, False),
+            (True, None, True),
+            (False, 64.0, True),
+        ):
+            exec_ctx = SimpleNamespace(
+                moe=SimpleNamespace(
+                    paged_experts_enable_disk=enable_disk,
+                    paged_experts_host_memory_gb=gb,
+                )
+            )
+            budget = Mock(return_value=None)  # measured: everything fits
+            with (
+                self.subTest(enable_disk=enable_disk, gb=gb),
+                patch.object(method_module, "get_exec", return_value=exec_ctx),
+                patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+                patch.object(disk_tier, "host_memory_budget_bytes", budget),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(num_hidden_layers=1),
+                ),
+            ):
+                rows = method_module._host_rows({"w": ((H, H), torch.float32)}, E, K, 0)
+            self.assertEqual(rows, E)
+            self.assertEqual(budget.called, measured)
+
+    def test_auto_size_caps_a_tiered_layer_at_max_tier_slots(self):
+        """Under ``auto``, a tiered layer's ``max_resident`` is bounded by both its host rows
+        and ``_MAX_TIER_SLOTS`` (the plan kernel's block thread limit); an untiered layer is
+        bounded only by ``num_experts``."""
+        method, _, _ = _paged_layer(num_resident=TOP_K, top_k=TOP_K, auto_size=True)
+        with patch.object(disk_tier, "_MAX_TIER_SLOTS", 6):
+            method.host_rows = (
+                10  # tiered (10 < E = 16), with more host rows than the kernel cap
+            )
+            self.assertTrue(method.tiered)
+            self.assertEqual(disk_tier.max_slots(10), 6)
+            self.assertEqual(disk_tier.max_slots(4), 4)
+            self.assertEqual(method.max_resident, 6)
+            self.assertEqual(
+                sizing.ExpertSlotSizing._grow(
+                    [TOP_K], [method.max_resident], [100], 10_000
+                ),
+                [6],
+            )
+            method.host_rows = E  # untiered: not capped by _MAX_TIER_SLOTS
+            self.assertFalse(method.tiered)
+            self.assertEqual(method.max_resident, E)
+
+
+class TestHostMemoryFlag(CustomTestCase):
+    def test_host_memory_needs_paged_experts_and_a_positive_size(self):
+        """--paged-experts-host-memory-gb alone, or at 0, is refused when the MoE arguments
+        resolve. Control: with --enable-paged-experts and a size the check passes (to the
+        next step, stubbed)."""
+        from sglang.srt.arg_groups import moe_hook
+        from sglang.srt.server_args import ServerArgs
+
+        class _Next(Exception):
+            pass
+
+        with (
+            patch("sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"),
+            patch.object(moe_hook, "run_post_process_pass", side_effect=_Next),
+        ):
+            for kwargs, error in (
+                ({}, "paged-experts-host-memory-gb requires --enable-paged-experts"),
+                (
+                    {"enable_paged_experts": True, "paged_experts_host_memory_gb": 0},
+                    "greater than 0",
+                ),
+                (
+                    {
+                        "enable_paged_experts": True,
+                        "paged_experts_host_memory_gb": float("nan"),
+                    },
+                    "finite number",
+                ),
+                (
+                    {
+                        "enable_paged_experts": True,
+                        "paged_experts_host_memory_gb": float("inf"),
+                    },
+                    "finite number",
+                ),
+            ):
+                kwargs = {"paged_experts_host_memory_gb": 8, **kwargs}
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    moe_hook.handle_moe_kernel_config(
+                        ServerArgs(model_path="dummy", **kwargs)
+                    )
+            args = ServerArgs(
+                model_path="dummy",
+                enable_paged_experts=True,
+                paged_experts_host_memory_gb=8,
+            )
+            with self.assertRaises(_Next):
+                moe_hook.handle_moe_kernel_config(args)
 
 
 class TestExpertReader(CustomTestCase):

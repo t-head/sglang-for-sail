@@ -3301,8 +3301,22 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        # Resolved in __init__, so paged-expert rebuilds keep the weight layout.
-        moe_runner_backend = self._moe_runner_backend
+        moe_runner_backend = get_moe_runner_backend()
+
+        if moe_runner_backend.is_auto():
+            # FlashInfer's TRT-LLM FP4 MoE kernels target SM10x only; SM12x
+            # (RTX PRO 6000, RTX 5090, GB10) fails at load, so it also gets Marlin.
+            if is_cuda() and (
+                (8, 0) <= get_device_capability() < (10, 0)
+                or get_device_capability()[0] == 12
+            ):
+                moe_runner_backend = MoeRunnerBackend.MARLIN
+            else:
+                # TRTLLM is currently the most performant and tested FP4 MoE
+                # backend, so use it as the default.
+                moe_runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
+
+        self._moe_runner_backend = moe_runner_backend
 
         if get_moe_a2a_backend().is_megamoe():
             # FusedMoE.forward is never reached under megamoe.
