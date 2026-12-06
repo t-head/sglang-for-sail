@@ -37,9 +37,12 @@ _SAIL_DIRECT_WI_COMPRESSED_MIN_ROWS_SHORT = 4
 
 @dataclass
 class _SailDirectWISwaPadBuffer:
-    """Static SWA/query scratch padded to M890P SM count so b < SM_count uses Direct WI."""
+    """Static SWA metadata padded to M890P SM count so b < SM_count uses Direct WI.
 
-    q: torch.Tensor
+    The padded query lives in one shared, SM-count-sized scratch (see
+    ``_sail_query_scratch``); only the small metadata below is held per shape.
+    """
+
     swa_page_indices: torch.Tensor
     positions: torch.Tensor
     swa_topk_lengths: torch.Tensor
@@ -181,6 +184,18 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             Tuple[int, int], _SailDirectWIExtraPadBuffer
         ] = {}
         self._sail_wi_col_pad_buffers: Dict[int, torch.Tensor] = {}
+        # One SM-count-sized query scratch per (min_rows, dtype); shared across
+        # every batch size so distinct row counts never hold their own buffer.
+        self._sail_wi_query_scratch: Dict[Tuple[int, torch.dtype], torch.Tensor] = {}
+        # multi_processor_count per device, read once instead of per layer.
+        self._sail_wi_sm_count_cache: Dict[torch.device, int] = {}
+
+    def _sail_wi_sm_count(self, device: torch.device) -> int:
+        sm_count = self._sail_wi_sm_count_cache.get(device)
+        if sm_count is None:
+            sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+            self._sail_wi_sm_count_cache[device] = sm_count
+        return sm_count
 
     def _invalidate_sail_wi_step_cache(self) -> None:
         self._sail_wi_step_epoch += 1
@@ -209,9 +224,38 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             forward_batch, *args, **kwargs
         )
 
+    def prepare_forward_metadata_for_breakable_cuda_graph_replay(
+        self,
+        capture_metadata,
+        forward_batch: ForwardBatch,
+        *,
+        static_forward_batch=None,
+    ) -> None:
+        # Rebuilt metadata can move the SWA window even at an unchanged padded
+        # row count, so drop the cached batch before the layers read it.
+        self._invalidate_sail_wi_step_cache()
+        return super().prepare_forward_metadata_for_breakable_cuda_graph_replay(
+            capture_metadata,
+            forward_batch,
+            static_forward_batch=static_forward_batch,
+        )
+
+    def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
+        # Switching onto the tail swaps the SWA window for the late layers.
+        self._invalidate_sail_wi_step_cache()
+        return super().enter_late_layer_tail(forward_batch)
+
+    def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
+        # Restoring the full-prefill window must not reuse the tail's cached rows.
+        self._invalidate_sail_wi_step_cache()
+        return super().exit_late_layer_tail(saved, forward_batch)
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         super().init_cuda_graph_state(max_bs, max_num_tokens)
-        if get_platform().is_sail and not torch.cuda.is_current_stream_capturing():
+        plat = get_platform()
+        if plat.is_sail and plat.device_sm >= 89:
+            if torch.cuda.is_current_stream_capturing():
+                return
             cap = max(
                 self.max_packed_query_rows,
                 max_num_tokens,
@@ -303,44 +347,49 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
                 self._sail_dummy_extra_indices[:min_capacity],
                 self._sail_dummy_extra_topk_lengths[:min_capacity],
             )
-        # Never replace graph-pinned static dummy buffers after warmup; return a
-        # transient slice only for oversized eager batches outside capture.
-        return (
-            self._sail_dummy_extra_kv,
-            torch.full(
-                (min_capacity, _SAIL_DIRECT_WI_EXTRA_TOPK),
-                -1,
-                dtype=torch.int32,
-                device=device,
-            ),
-            torch.zeros((min_capacity,), dtype=torch.int32, device=device),
+        # Never replace graph-pinned static dummy buffers after warmup. An eager
+        # batch above the persistent capacity falls back to the original path
+        # instead of re-filling a 512-column index tensor on every layer.
+        return None
+
+    def _sail_query_scratch(
+        self, min_rows: int, dtype: torch.dtype, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        # Always SM-count tall, independent of the batch, so one buffer serves
+        # every row count. Reused (never reallocated) so captured graphs keep
+        # its address.
+        key = (min_rows, dtype)
+        buf = self._sail_wi_query_scratch.get(key)
+        if buf is not None and buf.device == device:
+            return buf
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        buf = torch.zeros(
+            (min_rows, _SAIL_DIRECT_WI_NUM_HEADS, HEAD_DIM),
+            dtype=dtype,
+            device=device,
         )
+        self._sail_wi_query_scratch[key] = buf
+        return buf
 
     def _get_sail_swa_pad_buffer(
         self,
         rows: int,
         min_rows: int,
         swa_width: int,
-        dtype: torch.dtype,
         device: torch.device,
     ) -> Optional[_SailDirectWISwaPadBuffer]:
         key = (rows, swa_width)
         buf = self._sail_wi_swa_pad_buffers.get(key)
         if (
             buf is not None
-            and buf.q.device == device
-            and buf.q.shape[0] == min_rows
-            and buf.q.dtype == dtype
+            and buf.swa_page_indices.device == device
+            and buf.swa_page_indices.shape[0] == min_rows
         ):
             return buf
         if torch.cuda.is_current_stream_capturing():
             return None
         buf = _SailDirectWISwaPadBuffer(
-            q=torch.zeros(
-                (min_rows, _SAIL_DIRECT_WI_NUM_HEADS, HEAD_DIM),
-                dtype=dtype,
-                device=device,
-            ),
             swa_page_indices=torch.full(
                 (min_rows, swa_width), -1, dtype=torch.int32, device=device
             ),
@@ -432,7 +481,9 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
     ]:
         # Strictly isolate M890P Direct WI unlock to SAIL SM89+ so non-SAIL
         # platforms and SM<89 hardware always take the unmodified original path.
-        if not get_platform().is_sail or not q.is_cuda or q.ndim != 3:
+        # The platform probes are lru-cached, so no device query runs per layer.
+        plat = get_platform()
+        if not plat.is_sail or not q.is_cuda or q.ndim != 3:
             return None
         rows, num_heads, head_dim = q.shape
         if (
@@ -442,9 +493,9 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             or swa_k_cache.shape[-1] != _SAIL_DIRECT_WI_SWA_BYTES_PER_TOKEN
         ):
             return None
-        if torch.cuda.get_device_capability(q.device) < (8, 9):
+        if plat.device_sm < 89:
             return None
-        min_rows = torch.cuda.get_device_properties(q.device).multi_processor_count
+        min_rows = self._sail_wi_sm_count(q.device)
         if min_rows <= 0:
             return None
 
@@ -511,12 +562,13 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             )
 
         swa_buf = self._get_sail_swa_pad_buffer(
-            rows, min_rows, swa_page_indices.shape[-1], q.dtype, q.device
+            rows, min_rows, swa_page_indices.shape[-1], q.device
         )
-        if swa_buf is None:
+        q_scratch = self._sail_query_scratch(min_rows, q.dtype, q.device)
+        if swa_buf is None or q_scratch is None:
             return None
 
-        swa_buf.q[:rows].copy_(q)
+        q_scratch[:rows].copy_(q)
         epoch = self._sail_wi_step_epoch
         if epoch == 0 or swa_buf.step_epoch != epoch:
             swa_buf.swa_page_indices[:rows].copy_(swa_page_indices)
@@ -531,7 +583,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             d_ek, d_eidx, d_elen = dummy
             return (
                 rows,
-                swa_buf.q,
+                q_scratch,
                 swa_buf.swa_page_indices,
                 swa_buf.positions,
                 swa_buf.swa_topk_lengths,
@@ -557,7 +609,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
 
         return (
             rows,
-            swa_buf.q,
+            q_scratch,
             swa_buf.swa_page_indices,
             swa_buf.positions,
             swa_buf.swa_topk_lengths,

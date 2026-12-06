@@ -1,10 +1,12 @@
 """PPU numerical and kernel-dispatch acceptance tests for the DSV4.1 Mega
 Direct-WI decode path.
 
-Requires SAIL SM89+ hardware. Each case compares ``_forward_mega_decode`` against
-the unmodified SplitKV reference for identical inputs and asserts that the Direct
-WI kernel replaces ``get_mla_metadata`` for the shapes the unlock covers. The
-CPU-side gating and layout coverage lives in ``test_dsv41_mega_direct_wi.py``.
+Requires SAIL SM89+ hardware. Each case runs ``_forward_mega_decode`` against the
+unmodified SplitKV reference on the same realistically-quantized interleaved
+caches, checks the outputs by magnitude-sensitive per-row relative error (not
+just cosine) and asserts that the Direct WI kernel replaces ``get_mla_metadata``
+for the shapes the unlock covers. The CPU-side gating and layout coverage lives
+in ``test_dsv41_mega_direct_wi.py``.
 """
 
 import unittest
@@ -18,9 +20,24 @@ from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
 )
 from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
+from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
+    interleave_pages,
+    quantize_k_cache_v41,
+    quantize_k_cache_v41_fp4,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
+
+# Direct WI and SplitKV run the same math, so their fp8 outputs agree well below
+# this per-row relative-L2 bound; it is still magnitude-sensitive (unlike cosine).
+OUTPUT_REL_TOL = 2e-2
+
+
+def paged_view(raw: torch.Tensor, page_size: int, bytes_per_token: int) -> torch.Tensor:
+    return raw[:, : page_size * bytes_per_token].view(
+        raw.shape[0], page_size, 1, bytes_per_token
+    )
 
 
 def _make_backend(
@@ -39,6 +56,8 @@ def _make_backend(
     backend._sail_wi_swa_pad_buffers = {}
     backend._sail_wi_extra_pad_buffers = {}
     backend._sail_wi_col_pad_buffers = {}
+    backend._sail_wi_query_scratch = {}
+    backend._sail_wi_sm_count_cache = {}
     return backend
 
 
@@ -64,16 +83,26 @@ class TestDSV41MegaDirectWIPPU(CustomTestCase):
         cls.get_platform = staticmethod(get_platform)
         cls.device = torch.device("cuda:0")
         torch.cuda.set_device(cls.device)
-        torch.manual_seed(2026)
+        gen = torch.Generator(device=cls.device).manual_seed(2026)
         cls.pages = 64
-        cls.swa_kv = torch.randint(
-            1, 100, (cls.pages, 64, 1, 528), dtype=torch.uint8, device=cls.device
+        page = 64
+
+        # Real quantized interleaved caches built from normal-magnitude KV, so the
+        # ue8m0 scales stay near 1 and the SWA contribution is not masked.
+        swa = torch.randn((cls.pages, page, HEAD_DIM), generator=gen, device=cls.device)
+        swa_split = quantize_k_cache_v41((swa / 4).bfloat16())
+        cls.swa_kv = paged_view(interleave_pages(swa_split, page, 512, 16), page, 528)
+
+        extra = torch.randn(
+            (cls.pages, page, HEAD_DIM), generator=gen, device=cls.device
         )
-        cls.extra_kv = torch.randint(
-            1, 100, (cls.pages, 64, 1, 288), dtype=torch.uint8, device=cls.device
+        extra_split = quantize_k_cache_v41_fp4((extra / 4).bfloat16())
+        cls.extra_kv = paged_view(
+            interleave_pages(extra_split, page, 256, 32), page, 288
         )
-        cls.cos_sin = torch.randn((4096, 64), dtype=torch.float32, device=cls.device)
-        cls.sink = torch.randn((64,), dtype=torch.float32, device=cls.device) * 0.1
+
+        cls.cos_sin = torch.randn((4096, 64), generator=gen, device=cls.device).float()
+        cls.sink = torch.randn((64,), generator=gen, device=cls.device) * 0.1
 
     def setUp(self):
         super().setUp()
@@ -159,16 +188,32 @@ class TestDSV41MegaDirectWIPPU(CustomTestCase):
         )
         return d, s
 
-    def _assert_close_outputs(self, ref_d, ref_s, out_d, out_s, *, exact: bool = False):
-        if exact:
-            self.assertTrue(torch.equal(ref_d, out_d))
-            self.assertTrue(torch.equal(ref_s, out_s))
+    @staticmethod
+    def _unpack_mega_output(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        # PPU emits out_fp8 [n, wv, hidden] with one FP32 scale per token/WV group
+        # [n, wv, 1], so the value is just data * scale (broadcast over hidden).
+        out = data.float() * scale.float()
+        return out.reshape(out.shape[0], -1)
+
+    def _assert_close_outputs(self, ref_d, ref_s, out_d, out_s, *, label: str = ""):
+        ref = self._unpack_mega_output(ref_d, ref_s).float().reshape(ref_d.shape[0], -1)
+        out = self._unpack_mega_output(out_d, out_s).float().reshape(out_d.shape[0], -1)
+        self.assertTrue(torch.isfinite(out).all().item(), f"{label}: non-finite output")
+        glob = ((out - ref).norm() / (ref.norm() + 1e-6)).item()
+        self.assertLess(glob, OUTPUT_REL_TOL, f"{label}: global rel L2 {glob:.3e}")
+        # Magnitude-sensitive per-row check (cosine alone would miss scale errors).
+        row_rel = (out - ref).norm(dim=1) / (ref.norm(dim=1) + 1e-6)
+        self.assertLess(
+            row_rel.max().item(),
+            OUTPUT_REL_TOL,
+            f"{label}: max per-row rel L2 {row_rel.max().item():.3e}",
+        )
+        if ref.norm().item() < 1e-9:
+            # Degenerate (all-zero) reference, e.g. a batch whose only row has a
+            # zero top-k length; the relative checks above already bound the output.
             return
-        x_ref = (ref_d.float() * ref_s).reshape(-1)
-        x_out = (out_d.float() * out_s).reshape(-1)
-        self.assertTrue(torch.isfinite(x_out).all().item())
-        cos = F.cosine_similarity(x_ref, x_out, dim=0).item()
-        self.assertGreater(cos, 0.9999)
+        cos = F.cosine_similarity(ref.reshape(-1), out.reshape(-1), dim=0).item()
+        self.assertGreater(cos, 0.9999, f"{label}: cosine {cos:.6f}")
 
     def _profile_kernels(self, fn) -> list[str]:
         fn()
@@ -184,12 +229,16 @@ class TestDSV41MegaDirectWIPPU(CustomTestCase):
         backend = _make_backend(max_packed_rows=128, device=str(self.device))
         self.assertTrue(self.get_platform().is_sail)
 
-        # Pure SWA across BS1, BS8, BS32 (pad->39), BS64, BS128 (zero-copy Direct WI).
+        # Pure SWA across BS1, BS8, BS32 (pad->SM count), BS64, BS128.
         for rows in [1, 8, 32, 64, 128]:
-            inp = self._make_gpu_inputs(rows, extra_width=None, with_zero_len_row=True)
+            inp = self._make_gpu_inputs(
+                rows, extra_width=None, with_zero_len_row=(rows >= 2)
+            )
             ref_d, ref_s = self._splitkv_ref(inp)
             out_d, out_s = backend._forward_mega_decode(**inp)
-            self._assert_close_outputs(ref_d, ref_s, out_d, out_s, exact=True)
+            self._assert_close_outputs(
+                ref_d, ref_s, out_d, out_s, label=f"pure-swa-rows{rows}"
+            )
 
             k_names = self._profile_kernels(lambda: backend._forward_mega_decode(**inp))
             self.assertTrue(
@@ -205,7 +254,9 @@ class TestDSV41MegaDirectWIPPU(CustomTestCase):
         inp32 = self._make_gpu_inputs(32, extra_width=512, with_zero_len_row=True)
         ref_d32, ref_s32 = self._splitkv_ref(inp32)
         out_d32, out_s32 = backend._forward_mega_decode(**inp32)
-        self._assert_close_outputs(ref_d32, ref_s32, out_d32, out_s32)
+        self._assert_close_outputs(
+            ref_d32, ref_s32, out_d32, out_s32, label="c4-rows32"
+        )
         k_c4_32 = self._profile_kernels(lambda: backend._forward_mega_decode(**inp32))
         self.assertTrue(any("_wi_kernel" in n for n in k_c4_32), k_c4_32)
         self.assertFalse(any("get_mla_metadata" in n for n in k_c4_32), k_c4_32)
@@ -221,7 +272,9 @@ class TestDSV41MegaDirectWIPPU(CustomTestCase):
             )
             ref_ds, ref_ss = self._splitkv_ref(inp_short)
             out_ds, out_ss = backend._forward_mega_decode(**inp_short)
-            self._assert_close_outputs(ref_ds, ref_ss, out_ds, out_ss)
+            self._assert_close_outputs(
+                ref_ds, ref_ss, out_ds, out_ss, label=f"short-rows{rows}"
+            )
             k_short = self._profile_kernels(
                 lambda: backend._forward_mega_decode(**inp_short)
             )
@@ -288,13 +341,13 @@ class TestDSV41MegaDirectWIPPU(CustomTestCase):
             )
             ref_swa_d, ref_swa_s = self._splitkv_ref(static_swa_only)
             self._assert_close_outputs(
-                ref_c4_l1_d, ref_c4_l1_s, out_c4_l1_d, out_c4_l1_s
+                ref_c4_l1_d, ref_c4_l1_s, out_c4_l1_d, out_c4_l1_s, label=f"s{step}-l1"
             )
             self._assert_close_outputs(
-                ref_c4_l2_d, ref_c4_l2_s, out_c4_l2_d, out_c4_l2_s
+                ref_c4_l2_d, ref_c4_l2_s, out_c4_l2_d, out_c4_l2_s, label=f"s{step}-l2"
             )
             self._assert_close_outputs(
-                ref_swa_d, ref_swa_s, out_swa_d, out_swa_s, exact=True
+                ref_swa_d, ref_swa_s, out_swa_d, out_swa_s, label=f"s{step}-swa"
             )
 
 

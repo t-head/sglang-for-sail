@@ -3,23 +3,24 @@
 These exercise ``DeepseekV4MegaAttnBackend._prepare_sail_direct_wi_inputs`` and
 ``_forward_mega_decode`` with tensor/kernel stubs, so they run without an
 accelerator. They cover the platform/geometry bypass rules (non-SAIL and SM<89
-must stay byte-for-byte on the original path), the padding layouts, and the
-per-step metadata cache. Hardware numerics and kernel dispatch live in
-``test_dsv41_mega_direct_wi_ppu.py``.
+must stay byte-for-byte on the original path), the padding layouts, the
+per-step metadata cache, and the metadata-transition invalidation entry points.
+Hardware numerics and kernel dispatch live in ``test_dsv41_mega_direct_wi_ppu.py``.
 """
 
 import sys
 import types
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
     HEAD_DIM,
     DeepseekV4MegaAttnBackend,
 )
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -27,7 +28,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _make_backend(
-    max_packed_rows: int = 64, device: str = "cpu"
+    max_packed_rows: int = 64, device: str = "cpu", sm_count: int = 39
 ) -> DeepseekV4MegaAttnBackend:
     backend = DeepseekV4MegaAttnBackend.__new__(DeepseekV4MegaAttnBackend)
     backend.device = torch.device(device)
@@ -42,6 +43,9 @@ def _make_backend(
     backend._sail_wi_swa_pad_buffers = {}
     backend._sail_wi_extra_pad_buffers = {}
     backend._sail_wi_col_pad_buffers = {}
+    backend._sail_wi_query_scratch = {}
+    # Pre-seed the lazy SM-count cache so CPU tests never query the device.
+    backend._sail_wi_sm_count_cache = {torch.device(device): sm_count}
     return backend
 
 
@@ -135,7 +139,7 @@ def _patch_flash_mla_stub(calls_log: list):
         )
         rows = q.shape[0]
         data = torch.arange(rows * 8 * 4096, dtype=torch.uint8).reshape(rows, 8, 4096)
-        scale = torch.ones((rows, 8, 1), dtype=torch.float32)
+        scale = torch.ones((rows, 8, 128), dtype=torch.uint8)
         lse = torch.zeros((rows, 64), dtype=torch.float32)
         return data, scale, lse
 
@@ -159,20 +163,13 @@ class TestDSV41MegaDirectWICPU(CustomTestCase):
         inputs: dict,
         *,
         is_sail_platform: bool,
-        capability: tuple[int, int] = (8, 9),
-        sm_count: int = 39,
+        device_sm: int = 89,
         capturing: bool = False,
     ):
         calls = []
         p_attr, p_sys = _patch_flash_mla_stub(calls)
-        props = SimpleNamespace(multi_processor_count=sm_count)
         with (
-            patch(
-                "sglang.srt.layers.attention.deepseek_v4_mega_backend.get_platform",
-                return_value=SimpleNamespace(is_sail=is_sail_platform),
-            ),
-            patch.object(torch.cuda, "get_device_capability", return_value=capability),
-            patch.object(torch.cuda, "get_device_properties", return_value=props),
+            override_platform(is_sail=is_sail_platform, device_sm=device_sm),
             patch.object(
                 torch.cuda, "is_current_stream_capturing", return_value=capturing
             ),
@@ -186,19 +183,21 @@ class TestDSV41MegaDirectWICPU(CustomTestCase):
 
     def test_non_sail_and_sm80_bypass_completely(self):
         inputs = _make_cpu_inputs(8, extra_bytes=None, extra_width=None)
-        for plat, cc in [(False, (8, 9)), (False, (9, 0)), (True, (8, 0))]:
+        for plat, sm in [(False, 89), (False, 90), (True, 80)]:
             backend = _make_backend()
             data, scale, call = self._run_cpu_decode(
-                backend, inputs, is_sail_platform=plat, capability=cc
+                backend, inputs, is_sail_platform=plat, device_sm=sm
             )
             self.assertEqual(call["q_shape"], (8, 64, HEAD_DIM))
             self.assertIsNone(call["extra_kv"])
             self.assertIsNone(call["extra_indices"])
             self.assertIsNone(call["extra_topk_length"])
             self.assertEqual(tuple(data.shape), (8, 8, 4096))
-            self.assertEqual(tuple(scale.shape), (8, 8, 1))
+            self.assertEqual(tuple(scale.shape), (8, 8, 128))
+            # Nothing allocated on the bypass path.
             self.assertIsNone(backend._sail_dummy_extra_kv)
             self.assertEqual(backend._sail_wi_swa_pad_buffers, {})
+            self.assertEqual(backend._sail_wi_query_scratch, {})
 
     def test_geometry_and_threshold_guards_bypass(self):
         # 1. Compressed extra_k=512 at b=8 (below threshold 12) stays unmodified.
@@ -258,7 +257,7 @@ class TestDSV41MegaDirectWICPU(CustomTestCase):
         self.assertTrue((call8["extra_indices"] == -1).all())
         self.assertTrue((call8["extra_topk_length"] == 0).all())
         self.assertEqual(tuple(data8.shape), (8, 8, 4096))
-        self.assertEqual(tuple(scale8.shape), (8, 8, 1))
+        self.assertEqual(tuple(scale8.shape), (8, 8, 128))
 
         # Large pure SWA (b=64 >= 39) -> no row padding, reuses dummy extra slice.
         inputs64 = _make_cpu_inputs(64)
@@ -269,6 +268,41 @@ class TestDSV41MegaDirectWICPU(CustomTestCase):
         self.assertEqual(tuple(call64["extra_indices"].shape), (64, 512))
         self.assertTrue((call64["extra_indices"] == -1).all())
         self.assertEqual(tuple(data64.shape), (64, 8, 4096))
+
+    def test_shared_query_scratch_serves_multiple_row_counts(self):
+        backend = _make_backend(max_packed_rows=64)
+        _, _, call8 = self._run_cpu_decode(
+            backend, _make_cpu_inputs(8), is_sail_platform=True
+        )
+        _, _, call16 = self._run_cpu_decode(
+            backend, _make_cpu_inputs(16), is_sail_platform=True
+        )
+        # Both small batches pad to SM count 39 and share one full-height query.
+        self.assertEqual(call8["q_shape"], (39, 64, HEAD_DIM))
+        self.assertEqual(call16["q_shape"], (39, 64, HEAD_DIM))
+        self.assertEqual(len(backend._sail_wi_query_scratch), 1)
+        (scratch,) = backend._sail_wi_query_scratch.values()
+        self.assertEqual(tuple(scratch.shape), (39, 64, HEAD_DIM))
+        # Per-shape SWA metadata stays keyed by (rows, swa_width).
+        self.assertEqual(len(backend._sail_wi_swa_pad_buffers), 2)
+
+    def test_oversized_eager_pure_swa_falls_back(self):
+        # Capacity fixed at 39 by the first batch; a larger eager batch must not
+        # allocate/re-fill a fresh 512-column dummy on every layer.
+        backend = _make_backend(max_packed_rows=39)
+        _, _, call39 = self._run_cpu_decode(
+            backend, _make_cpu_inputs(39), is_sail_platform=True
+        )
+        self.assertEqual(tuple(call39["extra_indices"].shape), (39, 512))
+        self.assertEqual(backend._sail_dummy_extra_indices.shape[0], 39)
+
+        _, _, call64 = self._run_cpu_decode(
+            backend, _make_cpu_inputs(64), is_sail_platform=True
+        )
+        # Falls back to the original path; the persistent buffer is untouched.
+        self.assertEqual(call64["q_shape"], (64, 64, HEAD_DIM))
+        self.assertIsNone(call64["extra_kv"])
+        self.assertEqual(backend._sail_dummy_extra_indices.shape[0], 39)
 
     def test_compressed_row_and_col_pad_plus_step_epoch_cache(self):
         backend = _make_backend(max_packed_rows=64)
@@ -319,6 +353,67 @@ class TestDSV41MegaDirectWICPU(CustomTestCase):
             )
         )
         self.assertTrue((call_short["extra_indices"][:, 128:] == -1).all())
+
+    def test_metadata_transition_entrypoints_invalidate_step_cache(self):
+        backend = _make_backend()
+        sentinel = object()
+        seen = {}
+
+        def fake_enter(self, fb):
+            seen["enter"] = fb
+            return sentinel
+
+        def fake_exit(self, saved, fb):
+            seen["exit"] = (saved, fb)
+
+        def fake_replay(self, cap, fb, *, static_forward_batch=None):
+            seen["replay"] = (cap, fb, static_forward_batch)
+
+        with (
+            patch.object(DeepseekV4AttnBackend, "enter_late_layer_tail", fake_enter),
+            patch.object(DeepseekV4AttnBackend, "exit_late_layer_tail", fake_exit),
+            patch.object(
+                DeepseekV4AttnBackend,
+                "prepare_forward_metadata_for_breakable_cuda_graph_replay",
+                fake_replay,
+            ),
+        ):
+            epoch = backend._sail_wi_step_epoch
+            self.assertIs(backend.enter_late_layer_tail("fb"), sentinel)
+            self.assertEqual(backend._sail_wi_step_epoch, epoch + 1)
+            backend.exit_late_layer_tail(sentinel, "fb")
+            self.assertEqual(backend._sail_wi_step_epoch, epoch + 2)
+            backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+                "cap", "fb"
+            )
+            self.assertEqual(backend._sail_wi_step_epoch, epoch + 3)
+        self.assertEqual(seen["enter"], "fb")
+
+    def test_metadata_transition_recopies_fixed_rows(self):
+        # Same padded row count across a late-layer-tail switch must not reuse
+        # the previous batch's SWA window.
+        backend = _make_backend(max_packed_rows=64)
+        backend._invalidate_sail_wi_step_cache()
+        inp1 = _make_cpu_inputs(32, extra_bytes=288, extra_width=512)
+        self._run_cpu_decode(backend, inp1, is_sail_platform=True)
+
+        inp2 = _make_cpu_inputs(32, extra_bytes=288, extra_width=512)
+        inp2["swa_page_indices"] = inp1["swa_page_indices"] + 555
+        # Within the same step the cached rows are reused (by design).
+        _, _, call_cached = self._run_cpu_decode(backend, inp2, is_sail_platform=True)
+        self.assertTrue(
+            torch.equal(call_cached["indices"][:32], inp1["swa_page_indices"])
+        )
+
+        # A tail switch invalidates the cache, so the new window is copied.
+        with patch.object(
+            DeepseekV4AttnBackend, "enter_late_layer_tail", lambda self, fb: None
+        ):
+            backend.enter_late_layer_tail("fb")
+        _, _, call_recopy = self._run_cpu_decode(backend, inp2, is_sail_platform=True)
+        self.assertTrue(
+            torch.equal(call_recopy["indices"][:32], inp2["swa_page_indices"])
+        )
 
 
 if __name__ == "__main__":
