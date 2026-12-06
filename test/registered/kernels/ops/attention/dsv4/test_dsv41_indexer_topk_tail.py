@@ -192,7 +192,10 @@ class TestBlockSelection:
             assert (width // BLOCK) - 1 in blocks[r].tolist()
         self._check_row_set(logits, seq, blocks, TOP_K_BLOCKS)
 
-    def test_sort_presorted_equals_full_sort(self):
+    # page_size 8 keeps page_bits 0; 128 exercises the production shift/mask
+    # mapping of the sparse DeepGEMM index pool.
+    @pytest.mark.parametrize("page_size", (8, 128))
+    def test_sort_presorted_equals_full_sort(self, page_size):
         torch.manual_seed(1)
         rows, width, topk = 8, 131072, TOP_K_BLOCKS
         logits = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
@@ -203,34 +206,30 @@ class TestBlockSelection:
         )
         nblocks = (seq + BLOCK - 1) // BLOCK
         presorted = candidate_blocks_presorted(logits)
-        # page_size 8 keeps page_bits 0; 128 exercises the production shift/mask
-        # mapping of the sparse DeepGEMM index pool.
-        for page_size in (8, 128):
-            with self.subTest(page_size=page_size):
-                pages = torch.randint(
-                    0,
-                    1 << 18,
-                    (rows, 2 * 1024 * 1024 // page_size),
-                    dtype=torch.int32,
-                    device="cuda",
-                )
-                pre = amax_topk_blocks(logits, seq, nblocks, topk, presorted=presorted)
-                if not presorted:
-                    # Without the wheel the ids are unordered and -1 padded; give
-                    # the presorted mapper the contract it reads.
-                    pre = _normalize_presorted(pre, seq, topk)
-                full = pre.clone()
-                # pre_sorted path vs the general counting sort on the same block ids
-                pages_pre = torch.empty_like(pre)
-                pages_full = torch.empty_like(full)
-                sort_candidate_blocks(
-                    pre, seq, pages, page_size, out_pages=pages_pre, pre_sorted=True
-                )
-                sort_candidate_blocks(
-                    full, seq, pages, page_size, out_pages=pages_full, pre_sorted=False
-                )
-                torch.testing.assert_close(pre, full)
-                torch.testing.assert_close(pages_pre, pages_full)
+        pages = torch.randint(
+            0,
+            1 << 18,
+            (rows, 2 * 1024 * 1024 // page_size),
+            dtype=torch.int32,
+            device="cuda",
+        )
+        pre = amax_topk_blocks(logits, seq, nblocks, topk, presorted=presorted)
+        if not presorted:
+            # Without the wheel the ids are unordered and -1 padded; give
+            # the presorted mapper the contract it reads.
+            pre = _normalize_presorted(pre, seq, topk)
+        full = pre.clone()
+        # pre_sorted path vs the general counting sort on the same block ids
+        pages_pre = torch.empty_like(pre)
+        pages_full = torch.empty_like(full)
+        sort_candidate_blocks(
+            pre, seq, pages, page_size, out_pages=pages_pre, pre_sorted=True
+        )
+        sort_candidate_blocks(
+            full, seq, pages, page_size, out_pages=pages_full, pre_sorted=False
+        )
+        torch.testing.assert_close(pre, full)
+        torch.testing.assert_close(pages_pre, pages_full)
 
 
 def _consumer_oracle(scores, valid_lens, page_table, page_size, k):
