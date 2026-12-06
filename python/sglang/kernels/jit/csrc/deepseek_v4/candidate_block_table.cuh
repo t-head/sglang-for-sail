@@ -16,6 +16,14 @@
 
 namespace sglang {
 
+/// The ACU-tuned pre-sorted mapping path is validated only on the SAIL PPU
+/// (ZW-M890P, sm89). load_jit injects SGL_DSV4_INDEXER_TOPK_TAIL_SAIL only when
+/// get_platform().is_sail, so NVIDIA SM90/SM100 and every other target compile
+/// the original counting sort unchanged.
+#if defined(SGL_DSV4_INDEXER_TOPK_TAIL_SAIL) && SGL_CUDA_ARCH >= 890
+#define SGL_DSV4_INDEXER_SAIL_FAST_PATH 1
+#endif
+
 /// Finalises the sparse indexer's block table: the top-k block ids a row
 /// selected (any order, -1 padded) become, in place, the same ids ascending with
 /// INT32_MAX past the row's count, plus each block as a pool slot / 8
@@ -184,6 +192,57 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
   }
 }
 
+/// Zero-shared-memory mapping for DeepSelect's sorted top-k output: the ids are
+/// already ascending with INT32_MAX padding, so only `out_pages` is written.
+/// 256 threads / block, eight elements per thread with all eight index loads
+/// issued before the dependent page gathers (two-hop latency hidden by ILP);
+/// the small block plus no static smem keeps 8 CTAs per CU, so the 256-row
+/// launch is a single resident wave on 39 CUs.
+///
+/// SAIL PPU (sm89) only; every other target keeps the counting-sort path above
+/// (the host dispatch below compiles the presorted route out).
+#ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
+template <bool kUsePDL>
+__global__
+__launch_bounds__(256, 8) void sort_blocks_presorted(const __grid_constant__ CandidateBlockTableParams params) {
+  static_assert(SGL_CUDA_ARCH >= 890, "sort_blocks_presorted targets sm89+");
+  using namespace device;
+  const auto bx = blockIdx.x;
+  const auto tx = threadIdx.x;
+  constexpr uint32_t kBlock = 256;
+  constexpr uint32_t kItems = 8;  // kBlock * kItems == kMaxTopK
+  PDLWaitPrimary<kUsePDL>();
+  const auto seq_len = params.seq_len[bx];
+  const auto nblocks = (seq_len + 7) / 8;
+  const auto count = nblocks < params.topk ? nblocks : params.topk;
+  const int32_t* __restrict__ table = params.page_table + bx * params.page_table_stride;
+  const int32_t* __restrict__ ids = params.indices + bx * params.indices_stride;
+  auto* __restrict__ pages = params.out_pages + bx * params.out_pages_stride;
+  const auto bpp_mask = (1u << params.page_bits) - 1u;
+  const auto page_bits = params.page_bits;
+
+  int32_t id[kItems];
+#pragma unroll
+  for (uint32_t i = 0; i < kItems; ++i) {
+    const auto t = tx + i * kBlock;
+    id[i] = (t < params.topk && t < count) ? ids[t] : std::numeric_limits<int32_t>::max();
+  }
+  int32_t page[kItems];
+#pragma unroll
+  for (uint32_t i = 0; i < kItems; ++i) {
+    page[i] = id[i] == std::numeric_limits<int32_t>::max()
+                  ? std::numeric_limits<int32_t>::max()
+                  : (table[id[i] >> page_bits] << page_bits) | (id[i] & bpp_mask);
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < kItems; ++i) {
+    const auto t = tx + i * kBlock;
+    if (t < params.topk) pages[t] = page[i];
+  }
+  return PDLTriggerSecondary<kUsePDL>();
+}
+#endif  // SGL_DSV4_INDEXER_SAIL_FAST_PATH
+
 /// Host entry: `indices` is rewritten in place; `page_size` is the index pool's,
 /// a power of two >= 8, and the row's page table must cover its length.
 template <bool kPDL>
@@ -193,16 +252,17 @@ struct CandidateBlockTableKernel {
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::TensorView page_table,
       const tvm::ffi::TensorView out_pages,
-      const uint32_t page_size) {
+      const uint32_t page_size,
+      const bool pre_sorted) {
     // Speculative verification can extend past the model's 1M-token context.
     // Size the bitmap from the padded page table, not the model context limit.
     host::RuntimeCheck(page_table.ndim() == 2, "page_table must be two-dimensional");
     const auto capacity = static_cast<uint64_t>(page_table.size(1)) * page_size;
     host::RuntimeCheck(capacity <= 2 * 1024 * 1024, "candidate block table supports at most 2M tokens");
     if (capacity <= 1024 * 1024) {
-      launch<4>(indices, seq_lens, page_table, out_pages, page_size);
+      launch<4>(indices, seq_lens, page_table, out_pages, page_size, pre_sorted);
     } else {
-      launch<8>(indices, seq_lens, page_table, out_pages, page_size);
+      launch<8>(indices, seq_lens, page_table, out_pages, page_size, pre_sorted);
     }
   }
 
@@ -213,7 +273,8 @@ struct CandidateBlockTableKernel {
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::TensorView page_table,
       const tvm::ffi::TensorView out_pages,
-      const uint32_t page_size) {
+      const uint32_t page_size,
+      const bool pre_sorted) {
     using namespace host;
     using C = CandidateBlockTableConfig<kWords>;
     auto B = SymbolicSize{"batch_size"};
@@ -242,6 +303,17 @@ struct CandidateBlockTableKernel {
         .topk = topk,
         .page_bits = static_cast<uint32_t>(std::countr_zero(page_size / C::kBlockTokens)),
     };
+#ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
+    if (pre_sorted) {
+      // The ids are already final: only the page mapping, with no smem and 8x ILP.
+      // The counting sort below never sees a presorted input.
+      RuntimeCheck(topk <= 256 * 8, "presorted mapping covers at most 2048 top-k");
+      LaunchKernel(static_cast<uint32_t>(B.unwrap()), 256, device_.unwrap())
+          .config({.use_pdl = kPDL})
+          .launch(sort_blocks_presorted<kPDL>, params);
+      return;
+    }
+#endif  // SGL_DSV4_INDEXER_SAIL_FAST_PATH
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
         .launch(sort_blocks_transform<kPDL, kWords>, params);
