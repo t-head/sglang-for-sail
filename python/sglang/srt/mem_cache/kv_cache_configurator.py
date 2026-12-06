@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import gc
 import logging
-import math
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
@@ -3461,26 +3460,36 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        pre_mamba_budget_gib = rest_memory
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+        post_mamba_budget_gib = rest_memory
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
 
-        # Loaded weights (target + draft) can exceed the static budget
+        # Runtime and auxiliary cache reservations can exhaust the KV budget.
         if rest_memory <= 0:
-            minimum_mem_fraction_static = (
-                1 - available_gpu_memory / pre_model_load_memory
-            )
-            suggested_mem_fraction_static = (
-                math.ceil(minimum_mem_fraction_static * 1000) / 1000
-            )
+            if pre_mamba_budget_gib > 0 and post_mamba_budget_gib <= 0:
+                mamba_reservation_gib = pre_mamba_budget_gib - post_mamba_budget_gib
+                raise ValueError(
+                    f"Mamba/SSM state reservation leaves no GPU memory for the KV "
+                    f"cache under --mem-fraction-static="
+                    f"{get_schedule().mem_fraction_static}. "
+                    f"After runtime slack and multimodal reservations, "
+                    f"{pre_mamba_budget_gib:.2f} GiB was available; "
+                    f"Mamba/SSM state reserves {mamba_reservation_gib:.2f} GiB, "
+                    f"including speculative verification state when allocated. "
+                    f"Try lowering --max-running-requests, lowering "
+                    f"--max-mamba-cache-size if explicitly set, or reducing "
+                    f"--speculative-num-draft-tokens if speculative decoding is enabled."
+                )
             raise ValueError(
-                f"Loaded weights leave no GPU memory for the KV cache under "
-                f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
-                f"Raise --mem-fraction-static above "
-                f"{suggested_mem_fraction_static:.3f} "
-                f"(minimum viable = 1 - available/pre = "
-                f"{minimum_mem_fraction_static:.4f}). If using speculative "
-                f"decoding, draft weights are now counted."
+                "No GPU memory remains for the KV cache after runtime and "
+                "cache/state reservations under "
+                f"--mem-fraction-static={get_schedule().mem_fraction_static} "
+                f"(remaining KV budget: {rest_memory:.3f} GiB). "
+                "Reduce cache/state reservations (e.g. --max-running-requests "
+                "or --max-mamba-cache-size), or increase --mem-fraction-static "
+                "if runtime memory allows."
             )
 
         return int(rest_memory * (1 << 30))  # return in bytes
