@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
+const handlePpuCommand = require("../../../.github/scripts/ppu-slash-command.cjs");
 const requireFastSanity = require("./ppu_pr_result.cjs");
 const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
 
@@ -31,6 +32,7 @@ function fixture(label = "run-ci-ppu") {
     event: "labeled", label: {name: label}, actor: {login: "maintainer"},
     created_at: "2026-11-20T10:01:00Z",
   }];
+  const comments = [];
   const change = {after: head, ref: "refs/heads/feature/topic", timestamp: "2026-11-20T10:00:00Z"};
   const branchActivity = {
     "refs/heads/sail_ci_cd": {after: other, ref: "refs/heads/sail_ci_cd", actor: {login: "maintainer"}},
@@ -39,7 +41,7 @@ function fixture(label = "run-ci-ppu") {
   const github = {
     rest: {
       pulls: {get: async () => ({data: pr})},
-      issues: {listEventsForTimeline: Symbol("timeline")},
+      issues: {listEventsForTimeline: Symbol("timeline"), listComments: Symbol("comments")},
       repos: {
         get: async () => ({data: {default_branch: repo.defaultBranch}}),
         getCollaboratorPermissionLevel: async ({username}) => ({
@@ -56,6 +58,7 @@ function fixture(label = "run-ci-ppu") {
       },
     },
     paginate: async (route, args) => {
+      if (route === github.rest.issues.listComments) return [...comments];
       if (route === github.rest.repos.listBranches) {
         assert.deepEqual(args, {owner: repo.owner, repo: repo.repo, protected: true, per_page: 100});
         return [
@@ -80,8 +83,87 @@ function fixture(label = "run-ci-ppu") {
       return {data: [change]};
     },
   };
-  return {github, context, label, pr, timeline, change, repo, branchActivity};
+  return {github, context, label, pr, timeline, change, repo, branchActivity, comments};
 }
+
+test("incomplete or edited slash comments cannot trigger PPU CI", async () => {
+  const valid = {body: "/approve-ci", user: {login: "maintainer"}};
+  for (const payload of [
+    {action: "created"},
+    {action: "created", comment: {user: valid.user}},
+    {action: "created", comment: {body: valid.body}},
+    {action: "edited", comment: valid},
+  ]) {
+    // Any GitHub API access would fail this test.
+    await handlePpuCommand({github: {}, context: {issue: {number: 268}, payload}});
+  }
+});
+
+test("slash commands restart only the current PR run and retry requires approval", async () => {
+  const {github, context, pr} = fixture();
+  pr.base.ref = "release/v1.0.0";
+  pr.labels = [];
+  context.issue = {number: pr.number};
+  const comment = {
+    body: "/tag-and-rerun-ci ppu", user: {login: "maintainer"},
+    created_at: "2026-11-20T10:01:00Z",
+  };
+  context.payload = {action: "created", comment};
+  const replies = [];
+  const restarts = [];
+  github.rest.issues.createComment = ({body}) => replies.push(body);
+  github.rest.issues.addLabels = ({labels}) => pr.labels.push(...labels.map(name => ({name})));
+  github.rest.actions = {
+    listWorkflowRuns: Symbol("runs"),
+    listJobsForWorkflowRun: Symbol("jobs"),
+    reRunWorkflow: ({run_id}) => restarts.push(["all", run_id]),
+    reRunWorkflowFailedJobs: ({run_id}) => restarts.push(["failed", run_id]),
+  };
+  const run = {
+    id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
+    status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
+  };
+  const marker = {name: "PPU approval missing", conclusion: "success"};
+  github.paginate = async (route, args) => {
+    if (route === github.rest.actions.listWorkflowRuns) {
+      assert.equal(args.head_sha, head);
+      assert.equal(args.branch, pr.head.ref);
+      return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
+    }
+    assert.equal(route, github.rest.actions.listJobsForWorkflowRun);
+    assert.equal(args.run_id, run.id);
+    return [{name: "pr-gate / approval", status: "completed", conclusion: "success", steps: [marker]}];
+  };
+
+  await handlePpuCommand({github, context});
+  assert.deepEqual(pr.labels, [{name: "run-ci-ppu"}]);
+  assert.deepEqual(restarts, [["all", 12]]);
+  comment.body = "/rerun-failed-ci";
+  await handlePpuCommand({github, context});
+  assert.match(replies.at(-1), /approve-ci/);
+  assert.equal(restarts.length, 1);
+  comment.body = "/approve-ci";
+  await handlePpuCommand({github, context});
+  marker.conclusion = "skipped";
+  comment.body = "/rerun-failed-ci";
+  await handlePpuCommand({github, context});
+  assert.deepEqual(restarts, [["all", 12], ["all", 12], ["failed", 12]]);
+});
+
+test("the default dispatcher accepts a fresh maintainer approval on the v1 release", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  f.timeline[0].created_at = "2026-11-20T09:55:00Z";
+  f.comments.push({
+    body: "/approve-ci",
+    created_at: "2026-11-20T10:01:00Z",
+    updated_at: "2026-11-20T10:01:00Z",
+    user: {login: "maintainer"},
+  });
+  assert.equal(await approved(f), true);
+  f.change.timestamp = "2026-11-20T10:02:00Z";
+  assert.equal(await approved(f), false);
+});
 
 test("the same approved SHA works for either label notification and bot reruns", async () => {
   for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
