@@ -13,7 +13,7 @@ Unless noted, run all commands from the repository root.
 
 ### Fork and clone the repository
 
-Fork [t-head/sglang-for-sail](https://github.com/t-head/sglang-for-sail), clone it, and branch from your intended PR base. Confirm the base branch with maintainers; not every release uses `main`.
+Fork [t-head/sglang-for-sail](https://github.com/t-head/sglang-for-sail), clone it, and branch from your intended PR base. Confirm the base branch with maintainers. Throughout this guide, `release/x.x.x` stands for the PR base branch. Replace `x.x.x` with the full release version, including any `v` prefix.
 
 ```bash
 # Replace YOUR_USERNAME with your GitHub account.
@@ -21,7 +21,6 @@ git clone https://github.com/YOUR_USERNAME/sglang-for-sail.git
 cd sglang-for-sail
 git remote add upstream https://github.com/t-head/sglang-for-sail.git
 git fetch upstream
-# Replace x.x.x with the target release version.
 BASE_BRANCH=release/x.x.x
 git switch -c feature/my-change "upstream/$BASE_BRANCH"
 ```
@@ -110,12 +109,12 @@ Treat the committed `ppu-serving/v1` recipe as the source of serving parameters.
 - Leave cache switches and runner-injected options out of recipe arguments. The runner enables cache for accuracy validation and disables it for performance benchmarking. It supplies options such as `--host`, `--port`, `--load-format`, `--model-path`, and `--served-model-name`.
 - Coordinate with the test team before changing the recipe parser, PPU workflows, model gate eligibility, or accuracy tolerances. Confirm model weights and runner capacity before enabling a gate. Update `replaces_legacy_cases` in the model policy when a Model Sanity policy replaces existing cases.
 
-Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Substitute `upstream/release/x.x.x` if `origin` points to your fork. Replace `x.x.x` with the target release version.
+Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Use the `BASE_BRANCH` value you set above. If you cloned the main repository directly, replace `upstream` with `origin`.
 
 ```bash
 python3 -m pip install PyYAML
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
-python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref origin/release/x.x.x
+python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref "upstream/$BASE_BRANCH"
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
 python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
@@ -241,34 +240,41 @@ Find any of the following reviewers to review your pull request:
 
 ## Run PPU CI
 
-Use the PPU checks below for validation. Leave community CI at its default settings. Community checks may appear on the PR, and their results are outside PPU acceptance criteria.
+Mark your PR ready for review and ask someone with repository **Write**, **Maintain**, or **Admin** access to review the latest push and approve PPU CI. This also applies to fork PRs. Leave the upstream `run-ci` label alone. PPU checks use their own labels.
 
 ### Run checks on a pull request
 
-| Check in GitHub Actions | What it verifies | Labels |
+For PRs targeting `release/x.x.x`, one approval covers the routine PPU checks enabled on that branch. These can include **Fast Sanity, PPU unit tests, and Light Perf**.
+
+GitHub handles PR comments on the repository’s **default branch**. To check whether your target branch supports the commands below, see **Route release PPU commands** in `.github/workflows/slash-command-handler.yml` on the default branch. If your branch is outside that list, use the manual column.
+
+PPU approvals and retries require write access or higher. Put each command on the first line of a **new PR comment**. Editing an existing comment does not grant approval.
+
+| What you need | PR comment | Manual alternative |
 | --- | --- | --- |
-| **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci-ppu` only (do not add `run-ci`) |
-| **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci-ppu-nightly` (plus `run-ci-ppu-multinode` on `release/v1.0.0` if multi-node coverage is needed; do not add `run-ci`) |
+| Start PPU CI for the first time | `/tag-and-rerun-ci ppu` adds the label and approves the current push | Add `run-ci-ppu` under **Labels** |
+| Approve a new push or restart the full suite with the label present | `/approve-ci` | Remove `run-ci-ppu`, confirm it disappears, then add it again |
+| Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Open the PPU run and choose **Re-run failed jobs** |
 
-1. Target `release/v1.0.0` (or `release/v0.5.23`) and mark the PR ready for review. The `PR Test (PPU)` and `Nightly Test (PPU)` label triggers run on PRs targeting `release/v1.0.0` or `release/v0.5.23`.
-2. Ask a maintainer to review the latest commit and apply only the PPU check-specific label (`run-ci-ppu` or `run-ci-ppu-nightly`; also add `run-ci-ppu-multinode` on `release/v1.0.0` if needed). Do **not** add `run-ci`, which targets upstream NVIDIA GPU workflows without hosted runners in `t-head/sglang-for-sail`.
-3. After each push or force-push, ask a maintainer to remove and reapply **all** selected check-specific labels (for example, both `run-ci-ppu-nightly` and `run-ci-ppu-multinode` when multi-node coverage is enabled). The same process applies to fork PRs.
-4. Open the PR's **Checks** tab and verify that the latest **`PR Test (PPU)`** / `pr-test-ppu-finish` run passed for your current head commit. Because `pr-test-ppu-finish` covers Fast Sanity only, if you requested `run-ci-ppu-nightly` (or `run-ci-ppu-multinode`), separately verify that the latest **`Nightly Test (PPU)`** (Model Sanity) run passed for that head commit. For a Recipe change, confirm Fast Sanity covered the affected models.
+**Every push or force-push requires fresh approval**, even if the label remains. Ask the reviewer to check the new changes before approving again.
 
-### Re-running and troubleshooting PPU CI
+- **Full restart.** `/approve-ci` keeps the label. If PPU CI is running, it requests cancellation and starts a fresh attempt after checking approval again. Previously successful PPU jobs run again. Independent checks such as lint are unaffected.
+- **Failed jobs only.** A retry includes dependent jobs and requires a completed run. It cannot approve a new push or carry individual failed test cases across commits.
+- **Other CI failures.** PR authors can use `/rerun-failed-ci` to retry eligible jobs such as lint. The same command also retries eligible PPU jobs if the commenter has write access or higher and the current push is approved.
 
-- **Re-run after a new push or force-push**: Ask a maintainer with write access to **remove and re-apply all selected PPU labels** (`run-ci-ppu`, or `run-ci-ppu-nightly` — and **also** `run-ci-ppu-multinode` on `release/v1.0.0` when multi-node coverage is enabled). Each label's gate (`pr-gate` and `pr-gate-multinode`) checks `label_time > push_time` independently against GitHub's repository push activity; refreshing only `run-ci-ppu-nightly` leaves `run-ci-ppu-multinode` stale and causes multi-node Model Sanity jobs to be skipped.
-- **Why `Re-run failed jobs` and `/tag-and-rerun-ci` / `/rerun-failed-ci` skip PPU jobs**:
-  - When a run fails the stale-label or missing-label gate, the upstream `pr-gate / approval` job completes with conclusion `success` and output `approved=false`, causing downstream PPU jobs to be skipped and `pr-test-ppu-finish` to fail. Clicking GitHub Actions **Re-run failed jobs** does **not** re-run `pr-gate / approval` because it already succeeded; it reuses the cached `approved=false` output and immediately skips PPU jobs again.
-  - Upstream slash commands (`/tag-run-ci-label`, `/tag-and-rerun-ci`, `/rerun-failed-ci`) target `run-ci` and partial failed-job reruns; they do not refresh `run-ci-ppu`.
-- **Why `skipped` runs appear on label updates (and why rerunning them always skips)**: Adding or removing unrelated labels (such as `run-ci`) triggers `pull_request_target`, which `pr-test-ppu.yml` immediately skips as `ignored-label-pr-gate`. Because a workflow run's event payload is immutable (`label=run-ci`), clicking **Re-run all jobs** on such a `skipped` run will always skip again.
-- **Reading PR Checks and merge blockers**: Earlier `synchronize` (stale-label `failure`) or `unlabeled` (`cancelled`/`failure`) runs on the same commit remain visible in the PR **Checks** tab alongside the later passing `run-ci-ppu` run — inspect the latest **`PR Test (PPU)`** / `pr-test-ppu-finish` run for the current head SHA. Note that `pr-test-ppu-finish` certifies Fast Sanity (`PR Test (PPU)`) only; when `run-ci-ppu-nightly` / `run-ci-ppu-multinode` is applied, separately confirm **`Nightly Test (PPU)`** passed. Even after all required checks (`pr-test-ppu-finish`, `lint`, `Check PR title`, `PR Issue Link Check`, `license/cla`, `security-scan`, `sensitive-info-scan`) pass, `release/v1.0.0` still requires at least **1 approving human review** (automated review comments such as Copilot do not count as an approval).
+**Model Sanity** uses real weights and runs separately in **Nightly Test (PPU)**. Apply `run-ci-ppu-nightly`. If the target branch supports multi-node coverage and you need it, also apply `run-ci-ppu-multinode`. After each push, remove and reapply each requested label. These labels require separate approval even if routine PPU CI has passed.
+
+### Check PPU CI results
+
+In the PR's **Checks** tab, verify that `pr-test-ppu-finish` passed for the latest commit. For recipe changes, confirm that Fast Sanity covered the affected models. If you requested Model Sanity, also check **Nightly Test (PPU)**.
+
+Before merging, check the target branch’s required reviews and status checks. A CI approval comment does not count as a review.
 
 ### Run a check manually
 
 In **Actions**, select the check, choose **Run workflow**, and select the branch you want to validate. Manual runs require write access.
 
-- **PR Test (PPU)** runs Fast Sanity. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
+- **PR Test (PPU)** runs Fast Sanity by default. If the selected workflow offers them, select `run_ppu_unit_tests` or `run_light_perf` to include those suites in a manual run. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
 - **Nightly Test (PPU)** runs Model Sanity. Leave `target_ref` blank to test the selected branch. Use `model_filter` to enter comma-separated policy names for specific models.
 
 ## Code style guidance
