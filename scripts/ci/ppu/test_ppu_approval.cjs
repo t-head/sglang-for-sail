@@ -174,12 +174,15 @@ test("unrequested and revoked PRs stay required on both release branches; retire
   assert.deepEqual(await approved.resolve(retired), {approved: false, sha: ""});
 });
 
-function fastSanityFixture(branch = base) {
-  const f = fixture();
+function fastSanityFixture(branch = base, lane = "fast_sanity") {
+  const f = fixture(lane === "e2e-perf" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu");
   const target = branch === base ? "release-v0523" : "release-v100";
   f.pr.base.ref = f.context.payload.pull_request.base.ref = branch;
   f.context.runId = 821;
-  const jobs = ["pr-test-ppu-finish", "ppu-fast-sanity / plan", "ppu-fast-sanity / Fast Sanity (qwen)", "ppu-build"]
+  const child = lane === "e2e-perf" ? "ppu-e2e-perf" : "ppu-fast-sanity";
+  const model = lane === "e2e-perf" ? "E2E Performance" : "Fast Sanity";
+  const finish = lane === "e2e-perf" ? "pr-test-ppu-e2e-perf-finish" : "pr-test-ppu-finish";
+  const jobs = [finish, child + " / plan", child + " / " + model + " (qwen)", "ppu-build"]
     .map(name => ({
       name: target + " / " + name, run_attempt: 1, head_sha: other, status: "completed", conclusion: "success",
     }));
@@ -222,13 +225,109 @@ function fastSanityFixture(branch = base) {
     "pr-gate": {result: "success", outputs: {approved: "true", sha: head, target_branch: branch}},
     [target]: {result: "success"},
   };
-  return {...f, jobs, artifacts, target, calls};
+  return {...f, lane, jobs, artifacts, target, calls};
 }
 
 test("both target branches require successful PPU execution on the approved head", async () => {
   for (const branch of [base, "release/v1.0.0"]) {
     await requireFastSanity(fastSanityFixture(branch));
   }
+});
+
+test("performance approval remains current-head, label-specific and PR-only", async () => {
+  const f = fixture("run-ci-ppu-e2e-perf");
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: "release/v1.0.0"});
+  for (const change of [
+    f => { f.pr.draft = true; },
+    f => { f.pr.state = "closed"; },
+    f => { f.pr.labels = [{name: "run-ci-ppu"}]; },
+    f => { f.timeline[0].label.name = "run-ci-ppu"; },
+    f => { f.timeline[0].actor.login = "contributor"; },
+    f => { f.timeline.push({...f.timeline[0], event: "unlabeled"}); },
+    f => { f.pr.head.sha = other; },
+    f => { f.change.timestamp = f.timeline[0].created_at; },
+    f => { f.change.after = other; },
+    f => { f.pr.base.ref = "main"; },
+  ]) {
+    const denied = fixture("run-ci-ppu-e2e-perf");
+    denied.pr.base.ref = denied.context.payload.pull_request.base.ref = "release/v1.0.0";
+    change(denied);
+    assert.deepEqual(await approved.resolve(denied), {approved: false, sha: ""}, String(change));
+  }
+  for (const eventName of ["push", "schedule", "workflow_dispatch", "workflow_call"]) {
+    assert.deepEqual(await approved.resolve({...f, context: {...f.context, eventName}}), {approved: false, sha: ""});
+  }
+});
+
+test("each lane requires its own successful child, model, finish and approval evidence", async () => {
+  for (const lane of ["fast_sanity", "e2e-perf"]) {
+    await requireFastSanity(fastSanityFixture("release/v1.0.0", lane));
+    for (const change of [
+      f => { f.needs["pr-gate"].outputs.sha = other; },
+      f => { delete f.needs["pr-gate"]; },
+      f => { f.jobs.splice(2, 1); },
+      f => { f.jobs[0].name = f.jobs[0].name.replace(/pr-test-ppu[^ ]*-finish/, "wrong-lane-finish"); },
+      f => { f.jobs[2].name = f.jobs[2].name.replace(/Fast Sanity|E2E Performance/, "Model Sanity"); },
+      f => { f.jobs.push({...f.jobs[2], name: f.jobs[2].name.replace(/Fast Sanity|E2E Performance/, "Model Sanity")}); },
+      f => { f.jobs[2].steps[1].conclusion = "skipped"; },
+      f => { f.artifacts[0].name += "wrong-sha"; },
+      f => { f.pr.labels = [{name: f.label === "run-ci-ppu" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu"}]; },
+    ]) {
+      const f = fastSanityFixture("release/v1.0.0", lane);
+      change(f);
+      await assert.rejects(requireFastSanity(f), /PPU|Sanity|Performance|approval/, String(change));
+    }
+    for (const index of [0, 1, 2, 3]) {
+      for (const conclusion of ["failure", "cancelled", "skipped", null]) {
+        const f = fastSanityFixture("release/v1.0.0", lane);
+        f.jobs[index].conclusion = conclusion;
+        await assert.rejects(requireFastSanity(f), /PPU|Sanity|Performance/);
+      }
+    }
+    const f = fastSanityFixture("release/v1.0.0", lane);
+    const otherLane = fastSanityFixture("release/v1.0.0", lane === "fast_sanity" ? "e2e-perf" : "fast_sanity");
+    f.jobs.push(...otherLane.jobs.slice(0, 3).map(job => ({...job, conclusion: "failure"})));
+    await requireFastSanity(f);
+    const wrong = fastSanityFixture("release/v1.0.0", lane);
+    wrong.jobs.splice(0, wrong.jobs.length, ...otherLane.jobs);
+    await assert.rejects(requireFastSanity(wrong), /did not complete/);
+  }
+});
+
+test("unknown lanes and unsupported performance releases fail closed", async () => {
+  for (const lane of ["", null, "perf", "model_sanity", "FAST_SANITY", {}, []]) {
+    const f = fastSanityFixture("release/v1.0.0");
+    await assert.rejects(requireFastSanity({...f, lane}), /Unsupported PPU lane/);
+    assert.deepEqual(f.calls.attemptCalls, []);
+  }
+  const f = fastSanityFixture(base, "e2e-perf");
+  await assert.rejects(requireFastSanity(f), /not supported on release\/v0.5.23/);
+  assert.deepEqual(f.calls.attemptCalls, []);
+  const defaultLane = fastSanityFixture();
+  delete defaultLane.lane;
+  await requireFastSanity(defaultLane);
+});
+
+test("performance partial reruns preserve wheel identity but reject carried models after a new plan", async () => {
+  const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
+  for (const job of f.jobs) {
+    job.started_at = "2026-12-04T00:01:00Z";
+    job.completed_at = "2026-12-04T00:01:30Z";
+  }
+  f.jobs.push(...f.jobs.map(job => ({...job, run_attempt: 2})));
+  await requireFastSanity({...f, runAttempt: 2});
+  const fresh = f.jobs.filter(job => job.run_attempt === 2).map(job => ({...job, run_attempt: 3}));
+  for (const job of fresh.slice(0, 2)) {
+    job.started_at = "2026-12-04T00:03:00Z";
+    job.completed_at = "2026-12-04T00:03:30Z";
+  }
+  f.jobs.push(...fresh);
+  await assert.rejects(requireFastSanity({...f, runAttempt: 3}), /every E2E Performance model/);
+  fresh[2].started_at = "2026-12-04T00:03:00Z";
+  fresh[2].completed_at = "2026-12-04T00:03:30Z";
+  await requireFastSanity({...f, runAttempt: 3});
+  assert.equal(f.artifacts[0].name, "ppu-wheels-821-1-" + head);
 });
 
 test("retrying a failed model consumes the wheel from the build's original attempt", async () => {
@@ -813,8 +912,8 @@ test("two-event workflow routing ignores subsequent run-ci labeling and isolates
   const nightlyWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/nightly-test-ppu.yml"), "utf8");
 
   assert.doesNotMatch(prWorkflow, /\["run-ci","run-ci-ppu"\]/);
-  assert.match(prWorkflow, /!contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)\)/);
-  assert.match(prWorkflow, /contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)/);
+  assert.match(prWorkflow, /!contains\(fromJSON\('\["run-ci-ppu","run-ci-ppu-e2e-perf"\]'\), github\.event\.label\.name\)\)/);
+  assert.match(prWorkflow, /contains\(fromJSON\('\["run-ci-ppu","run-ci-ppu-e2e-perf"\]'\), github\.event\.label\.name\)/);
 
   assert.doesNotMatch(nightlyWorkflow, /\["run-ci","run-ci-ppu-nightly"/);
   assert.match(nightlyWorkflow, /contains\(fromJSON\('\["run-ci-ppu-nightly","run-ci-ppu-multinode"\]'\), github\.event\.label\.name\)/);
@@ -965,4 +1064,80 @@ test("requireFastSanity surfaces approval revocation reason when delegated workf
       `control failed for ${branch}`,
     );
   }
+});
+
+test("performance approval preserves structured denial reasons and default result shape", async () => {
+  const cases = [
+    ["missing_label", f => { f.pr.labels = [{name: "run-ci-ppu"}]; }],
+    ["missing_label", f => { f.pr.labels = [{name: "run-ci"}]; }],
+    ["draft_pr", f => { f.pr.draft = true; f.pr.labels = []; }],
+    ["stale_label", f => { f.change.timestamp = f.timeline[0].created_at; }],
+    ["label_actor_not_authorized", f => { f.timeline[0].actor.login = "contributor"; }],
+    ["head_moved", f => { f.pr.head.sha = other; }],
+    ["missing_label_event", f => { f.timeline[0].label.name = "run-ci-ppu"; }],
+  ];
+  for (const [reason, update] of cases) {
+    const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
+    update(f);
+    assert.deepEqual(await approved.resolve({...f, includeReason: true}), {approved: false, sha: "", reason});
+    assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
+  }
+  const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
+  assert.deepEqual(await approved.resolve({...f, includeReason: true}), {
+    approved: true, sha: head, targetBranch: "release/v1.0.0",
+  });
+});
+
+test("performance gate diagnostics retain the selected lane and label", async () => {
+  for (const [reason, pattern] of [
+    ["missing_label", /does not have the `run-ci-ppu-e2e-perf` label/],
+    ["stale_label", /predates the latest push.*remove and re-apply `run-ci-ppu-e2e-perf`/],
+    ["draft_pr", /is a draft.*Ready for review/],
+    ["label_actor_not_authorized", /without repository write permission/],
+    ["unknown_code", /^E2E Performance requires fresh run-ci-ppu-e2e-perf approval for the current PR head\.$/],
+  ]) {
+    const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
+    f.needs["pr-gate"] = {result: "success", outputs: {approved: "false", sha: "", reason}};
+    await assert.rejects(requireFastSanity(f), error => {
+      assert.match(error.message, /E2E Performance/);
+      assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message, /Fast Sanity/);
+      return true;
+    });
+    assert.deepEqual(f.calls.attemptCalls, []);
+  }
+  const cancelled = fastSanityFixture("release/v1.0.0", "e2e-perf");
+  cancelled.needs["pr-gate"] = {result: "cancelled"};
+  await assert.rejects(requireFastSanity(cancelled), /PPU E2E Performance approval gate was cancelled/);
+  const missing = fastSanityFixture("release/v1.0.0", "e2e-perf");
+  delete missing.needs["pr-gate"];
+  await assert.rejects(requireFastSanity(missing), /^Error: E2E Performance requires fresh run-ci-ppu-e2e-perf approval/);
+  for (const reason of ["pr_not_open", "unsupported_target_branch", "gate_cancelled"]) {
+    const message = approved.formatDenialMessage(reason, {label: "run-ci-ppu-e2e-perf", sha: head});
+    assert.match(message, /^PPU E2E Performance approval gate/);
+    assert.doesNotMatch(message, /Fast Sanity/);
+  }
+});
+
+test("performance completion explains live revocation even when delegated jobs are missing", async () => {
+  for (const missingJobs of [false, true]) {
+    for (const [update, pattern] of [
+      [f => { f.pr.labels = [{name: "run-ci-ppu"}]; }, /does not have the `run-ci-ppu-e2e-perf` label/],
+      [f => { f.change.timestamp = f.timeline[0].created_at; }, /predates the latest push/],
+      [f => { f.timeline[0].actor.login = "contributor"; }, /without repository write permission/],
+    ]) {
+      const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
+      if (missingJobs) f.jobs.length = 0;
+      update(f);
+      await assert.rejects(requireFastSanity(f), error => {
+        assert.match(error.message, /^PR approval or target branch changed while E2E Performance was running\. PPU E2E Performance approval gate/);
+        assert.match(error.message, pattern);
+        assert.doesNotMatch(error.message, /Fast Sanity/);
+        return true;
+      });
+    }
+  }
+  const valid = fastSanityFixture("release/v1.0.0", "e2e-perf");
+  valid.jobs.length = 0;
+  await assert.rejects(requireFastSanity(valid), /^Error: The delegated workflow did not complete E2E Performance for this PR head\.$/);
 });
