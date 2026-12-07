@@ -11,7 +11,7 @@ function routeCommand(body) {
   return "generic";
 }
 
-async function handlePpuCommand({github, context, completedRun}) {
+async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   const repo = context.repo;
   const issue = {...repo, issue_number: context.issue.number};
   const reply = body => github.rest.issues.createComment({...issue, body});
@@ -71,33 +71,14 @@ async function handlePpuCommand({github, context, completedRun}) {
       ...repo, workflow_id: "pr-test-ppu.yml", event: "pull_request_target",
       head_sha: sha, branch: ref, created: `>=${push.timestamp}`, per_page: 100,
     });
-    const run = runs.filter(item =>
+    const candidate = runs.filter(item =>
       item.display_title === `PPU CI for PR #${pr.number}` &&
       item.head_repository?.id === pr.head.repo.id
     ).sort((a, b) => b.id - a.id)[0];
-    if (completedRun && (run?.id !== completedRun.id || run.run_attempt !== completedRun.run_attempt)) return;
-    if (!run) {
+    if (completedRun && candidate?.id !== completedRun.id) return;
+    if (!candidate) {
       await delay(5_000);
       continue;
-    }
-
-    const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-      ...repo, run_id: run.id, per_page: 100,
-    });
-    const gate = jobs.find(job => job.name === "pr-gate / approval");
-    const delegated = jobs.find(job => job.name === "release-v100 / check-changes");
-    const releaseGate = jobs.find(job => job.name === "release-v100 / pr-gate / approval");
-    const gateBlocked = gate?.conclusion !== "success" ||
-      gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||
-      jobs.some(job => job.name === "release-v100" && job.conclusion === "skipped") ||
-      (releaseGate && releaseGate.conclusion !== "success") || delegated?.conclusion === "skipped";
-
-    if (completedRun && !gateBlocked) return;
-    if (!gateBlocked && run.status !== "completed" && delegated?.conclusion === "success") {
-      return reply(`PPU CI is already running. ${run.html_url}`);
-    }
-    if (!gateBlocked && run.conclusion === "success") {
-      return reply(`PPU CI has already succeeded. ${run.html_url}`);
     }
 
     // Failed-job retries inherit successful gates. Recheck the live PR against
@@ -109,18 +90,56 @@ async function handlePpuCommand({github, context, completedRun}) {
     if (!live.approved || live.sha !== sha || live.targetBranch !== "release/v1.0.0") {
       return reply("This commit still needs PPU CI approval. Post `/approve-ci`.");
     }
-    if (!completedRun && run.status !== "completed") {
-      // The completion listener shares the PR concurrency group. It reads this
-      // request after the comment handler finishes, even if completion races it.
-      return reply(`Waiting for the PPU gate on ${run.html_url}. I will recheck approval when this attempt finishes.\n\n` +
+    if (!await unedited(github, comment)) return;
+
+    // The list can lag behind cancellation or a new attempt.
+    const target = {...repo, run_id: candidate.id};
+    const {data: run} = await github.rest.actions.getWorkflowRun(target);
+    if (completedRun && (run.run_attempt !== completedRun.run_attempt || run.status !== "completed")) return;
+    if (retry && run.status !== "completed") {
+      return reply(`PPU CI is still running. ${run.html_url}`);
+    }
+    if (retry && run.conclusion === "success") {
+      return reply(`PPU CI has already succeeded. Use \`/approve-ci\` for a full run. ${run.html_url}`);
+    }
+
+    if (retry) {
+      const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...target, per_page: 100});
+      const gate = jobs.find(job => job.name === "pr-gate / approval");
+      if (gate?.conclusion !== "success" ||
+          gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||
+          jobs.some(job => ["release-v100", "release-v100 / check-changes"].includes(job.name) && job.conclusion === "skipped") ||
+          jobs.some(job => job.name === "release-v100 / pr-gate / approval" && job.conclusion !== "success")) {
+        return reply("The PPU gates did not pass. Post `/approve-ci` for a full run.");
+      }
+      await github.rest.actions.reRunWorkflowFailedJobs(target);
+      return reply(`Retrying failed PPU jobs. ${run.html_url}`);
+    }
+
+    if (run.status !== "completed") {
+      // GitHub only accepts a full rerun after cancellation finishes. A 409
+      // can mean the attempt finished while we were checking approval.
+      try {
+        await github.rest.actions.cancelWorkflowRun(target);
+      } catch (error) {
+        if (error.status !== 409) throw error;
+      }
+      for (let poll = 0; poll < 12; poll++) {
+        const {data: latest} = await github.rest.actions.getWorkflowRun(target);
+        if (latest.run_attempt !== run.run_attempt) return;
+        if (latest.status === "completed") {
+          // Revalidate the original comment, permissions, push and attempt.
+          return handlePpuCommand({github, context, completedRun: latest});
+        }
+        await wait(5_000);
+      }
+      // The completion listener shares this PR's concurrency group, so even
+      // a completion during polling cannot consume the request too early.
+      return reply(`Waiting for ${run.html_url} to stop. I will recheck approval and restart all PPU jobs.\n\n` +
         `<!-- ppu-retry ${run.id} ${run.run_attempt} ${comment.id} -->`);
     }
-    if (gateBlocked) {
-      await github.rest.actions.reRunWorkflow({...repo, run_id: run.id});
-    } else {
-      await github.rest.actions.reRunWorkflowFailedJobs({...repo, run_id: run.id});
-    }
-    return reply(`Restarted PPU CI for \`${sha.slice(0, 12)}\`. ${run.html_url}`);
+    await github.rest.actions.reRunWorkflow(target);
+    return reply(`Restarted all PPU jobs for \`${sha.slice(0, 12)}\`. ${run.html_url}`);
   }
   return reply("No matching PPU CI run was found. Check that the release workflow supports slash approvals, then post a new command.");
 }

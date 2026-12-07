@@ -117,9 +117,12 @@ function commandFixture() {
   timeline[0].actor.login = "github-actions[bot]";
   const replies = [];
   const restarts = [];
+  const cancellations = [];
   github.rest.issues.createComment = ({body}) => replies.push(body);
   github.rest.issues.addLabels = ({labels}) => pr.labels.push(...labels.map(name => ({name})));
   github.rest.actions = {
+    cancelWorkflowRun: ({run_id}) => cancellations.push(run_id),
+    getWorkflowRun: () => ({data: {...run}}),
     listWorkflowRuns: Symbol("runs"),
     listJobsForWorkflowRun: Symbol("jobs"),
     reRunWorkflow: ({run_id}) => restarts.push(["all", run_id]),
@@ -149,9 +152,9 @@ function commandFixture() {
     const id = comments.length + 1;
     context.payload.comment = {id, node_id: String(id), body, user: {login}, created_at: timestamp, updated_at: timestamp};
     comments.push(structuredClone(context.payload.comment));
-    await handlePpuCommand({github, context});
+    await handlePpuCommand({github, context, wait: async () => {}});
   }
-  return {post, github, pr, comments, replies, restarts, marker, jobs, run, context};
+  return {post, cancellations, github, pr, comments, replies, restarts, marker, jobs, run, context};
 }
 
 test("bare retries reach both handlers while explicit PPU commands stay isolated", () => {
@@ -191,11 +194,13 @@ test("fresh approval fully restarts failed, cancelled and timed-out gates", asyn
   }
 });
 
-test("deferred recovery checks the original command, gate and attempt", async () => {
+test("slow cancellation rechecks the original approval and attempt", async () => {
   for (const scenario of ["valid", "edited", "forged", "new attempt", "gate passed", "label removed"]) {
     const f = commandFixture();
     f.run.status = "in_progress";
-    await f.post("/tag-and-rerun-ci ppu");
+    f.pr.labels.push({name: "run-ci-ppu"});
+    await f.post("/approve-ci");
+    assert.deepEqual(f.cancellations, [12]);
     assert.deepEqual(f.restarts, []);
     assert.match(f.replies[0], /ppu-retry 12 1 1/);
     f.comments.push({
@@ -212,8 +217,47 @@ test("deferred recovery checks the original command, gate and attempt", async ()
     await handlePpuCommand.resumePending({github: f.github, context});
     f.run.run_attempt++;
     await handlePpuCommand.resumePending({github: f.github, context});
-    assert.deepEqual(f.restarts, scenario === "valid" ? [["all", 12]] : [], scenario);
+    assert.deepEqual(f.restarts, ["valid", "gate passed"].includes(scenario) ? [["all", 12]] : [], scenario);
     if (scenario === "label removed") assert.deepEqual(f.pr.labels, []);
+  }
+});
+
+test("approval restarts every job even on a green head without touching labels", async () => {
+  for (const conclusion of ["success", "failure"]) {
+    const f = commandFixture();
+    f.pr.labels.push({name: "run-ci-ppu"});
+    f.github.rest.issues.addLabels = () => assert.fail("unexpected label change");
+    f.marker.conclusion = "skipped";
+    f.run.conclusion = conclusion;
+    await f.post("/approve-ci");
+    assert.deepEqual(f.cancellations, []);
+    assert.deepEqual(f.restarts, [["all", 12]]);
+  }
+});
+
+test("approval replaces active attempts and rechecks the head after cancellation", async () => {
+  for (const scenario of ["running", "finished concurrently", "new push", "edited", "new attempt"]) {
+    const f = commandFixture();
+    f.pr.labels.push({name: "run-ci-ppu"});
+    f.marker.conclusion = "skipped";
+    f.jobs.push({name: "release-v100 / check-changes", conclusion: "success"});
+    f.run.status = "in_progress";
+    await f.post("/approve-ci", "contributor");
+    await f.post("/rerun-failed-ci ppu");
+    assert.deepEqual(f.cancellations, []);
+    assert.deepEqual(f.restarts, []);
+    f.github.rest.actions.cancelWorkflowRun = ({run_id}) => {
+      f.cancellations.push(run_id);
+      f.run.status = "completed";
+      f.run.conclusion = "cancelled";
+      if (scenario === "new push") f.pr.head.sha = "b".repeat(40);
+      if (scenario === "edited") f.comments.at(-1).lastEditedAt = f.comments.at(-1).created_at;
+      if (scenario === "new attempt") f.run.run_attempt++;
+      if (scenario === "finished concurrently") throw Object.assign(new Error("finished"), {status: 409});
+    };
+    await f.post("/approve-ci");
+    assert.deepEqual(f.cancellations, [12]);
+    assert.deepEqual(f.restarts, ["running", "finished concurrently"].includes(scenario) ? [["all", 12]] : [], scenario);
   }
 });
 
@@ -236,7 +280,7 @@ test("a fresh initial command can recover a failed run that passed both gates", 
   const f = commandFixture();
   f.marker.conclusion = "skipped";
   await f.post("/tag-and-rerun-ci ppu");
-  assert.deepEqual(f.restarts, [["failed", 12]]);
+  assert.deepEqual(f.restarts, [["all", 12]]);
 });
 
 test("a passed gate cannot authorize retries after approval is revoked", async () => {
@@ -257,7 +301,7 @@ test("a passed gate cannot authorize retries after approval is revoked", async (
     assert.deepEqual(f.restarts, [["all", 12]]);
     assert.match(f.replies.at(-1), /approve-ci/);
     await f.post("/approve-ci", "other-writer");
-    assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
+    assert.deepEqual(f.restarts, [["all", 12], ["all", 12]]);
   }
 });
 
@@ -268,6 +312,8 @@ test("a skipped release gate needs a full restart even if the dispatcher passed"
     f.marker.conclusion = "skipped";
     f.jobs.push({name, conclusion: "skipped"});
     await f.post("/approve-ci");
+    await f.post("/rerun-failed-ci ppu");
+    assert.match(f.replies.at(-1), /approve-ci/);
     assert.deepEqual(f.restarts, [["all", 12]]);
   }
 });
