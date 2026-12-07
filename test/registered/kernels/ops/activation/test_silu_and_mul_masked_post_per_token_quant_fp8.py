@@ -5,7 +5,7 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.utils import is_sail
+from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
@@ -329,6 +329,10 @@ def test_strided_buffers_preserve_zero_padding(act) -> None:
     ids=_ACT_IDS + ["zero_alpha"],
 )
 @pytest.mark.parametrize("scale_ue8m0", [False, True])
+@pytest.mark.skipif(
+    is_sail() and get_device_sm() == 80,
+    reason="Triton fp8e4nv is unavailable on 810E",
+)
 def test_moe_routes_match_triton_fallback(act, scale_ue8m0, monkeypatch) -> None:
     from sglang.srt.environ import envs
     from sglang.srt.layers import deep_gemm_wrapper

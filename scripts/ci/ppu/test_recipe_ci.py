@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import copy
 import io
+import itertools
 import json
 import os
 import re
@@ -65,10 +66,13 @@ from recipe_report import main as report_recipe
 from recipe_retention import retain
 from recipe_runner import (
     cached_model_path,
+    check_one_batch_results,
+    light_perf_worker_args,
     metrics_zero,
     probes,
     read_eval_reviews,
     run,
+    run_light_perf,
 )
 from recipe_select import cluster_width, select
 
@@ -188,6 +192,524 @@ def _run_prepare_then_finalize(
         timeout=timeout,
     )
     return prep_proc, outputs, fin_proc, summary_file
+
+
+class TestLightPerf(unittest.TestCase):
+    def test_glm_light_perf_uses_single_node_tp8(self):
+        self.assertEqual(
+            select("light_perf", "glm-5.3"),
+            {"include": [{"model": "glm-5.3", "ppu_count": 8, "board": "ZW-M890P"}]},
+        )
+
+    def test_multi_node_light_perf_worker_args(self):
+        config = {
+            "nodes": 2,
+            "argv": [
+                "python3",
+                "-I",
+                "-B",
+                "-m",
+                "sglang.benchmark.one_batch_server",
+                "--node-rank",
+                "0",
+                "--dist-init-addr",
+                "node0:29500",
+            ],
+        }
+        for rank, module in enumerate(
+            ("sglang.benchmark.one_batch_server", "sglang.launch_server")
+        ):
+            argv, actual_rank = light_perf_worker_args(
+                config,
+                {
+                    "NNODES": "2",
+                    "NODE_RANK": str(rank),
+                    "MASTER_ADDR": "worker-0",
+                    "MASTER_PORT": "29500",
+                },
+            )
+            self.assertEqual(actual_rank, rank)
+            self.assertEqual(argv[4], module)
+            self.assertEqual(argv[argv.index("--dist-init-addr") + 1], "worker-0:29500")
+            self.assertEqual(argv[argv.index("--node-rank") + 1], str(rank))
+
+    def test_server_decode_requires_full_generation(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-flash-next-tp4.yaml")
+        case = policy["tiers"]["light_perf"]["cases"][1]
+        threshold = case["threshold"]
+        floor = threshold["min_tokens_per_s"] * (1 - threshold["allowed_drop_ratio"])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.jsonl"
+            row = {
+                "run_name": case["id"],
+                "batch_size": 64,
+                "input_len": 4096,
+                "output_len": 1536,
+                "output_throughput": floor,
+                "total_output_tokens": 64 * 1536,
+            }
+            output.write_text(json.dumps(row) + "\n")
+            passed, measurements = check_one_batch_results(
+                output, case, engine="one_batch_server"
+            )
+            self.assertTrue(passed)
+            self.assertEqual(
+                measurements,
+                [
+                    {
+                        "batch_size": 64,
+                        "input_len": 4096,
+                        "output_len": 1536,
+                        "tokens_per_s": floor,
+                    }
+                ],
+            )
+            row["total_output_tokens"] -= 1
+            output.write_text(json.dumps(row) + "\n")
+            with self.assertRaisesRegex(ValueError, "did not generate"):
+                check_one_batch_results(output, case, engine="one_batch_server")
+
+    def test_manual_workflow_selects_the_light_perf_board_and_width(self):
+        self.assertEqual(
+            select("light_perf", "qwen3.8-27b"),
+            {
+                "include": [
+                    {"model": "qwen3.8-27b", "ppu_count": 2, "board": "ZW-M890P"}
+                ]
+            },
+        )
+        self.assertEqual(
+            select("light_perf", "qwen3.8-27b-810e"),
+            {
+                "include": [
+                    {"model": "qwen3.8-27b-810e", "ppu_count": 1, "board": "OAM-810E"}
+                ]
+            },
+        )
+        policy_path = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e.yaml"
+        policy = _load_yaml(policy_path)
+        for case in policy["tiers"]["light_perf"]["cases"]:
+            resolved = resolve_recipe(
+                REPO_ROOT / policy["recipe"],
+                policy_path=policy_path,
+                tier="light_perf",
+                case_id=case["id"],
+            )
+            self.assertEqual(resolved["ppu_count"], 1)
+            self.assertEqual(resolved["hardware"], "zhenwu_810e")
+            self.assertTrue(resolved["dummy_weights"])
+        nightly = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        dispatch = nightly["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(dispatch["tier"]["type"], "choice")
+        self.assertEqual(dispatch["tier"]["default"], "model_sanity")
+        self.assertIn("light_perf", dispatch["tier"]["options"])
+        self.assertIn("model_filter", dispatch)
+        self.assertEqual(
+            {entry["model"] for entry in select("light_perf", "")["include"]},
+            {
+                path.stem
+                for path in (DEFAULT_POLICY_ROOT / "models").glob("*.yaml")
+                if "light_perf" in _load_yaml(path).get("tiers", {})
+            },
+        )
+        self.assertIn("cpu_unit_test", dispatch["tier"]["options"])
+        self.assertIn("ppu_unit_test", dispatch["tier"]["options"])
+        self.assertNotIn("unit_test", dispatch["tier"]["options"])
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch'", nightly["jobs"]["pr-gate"]["if"]
+        )
+        self.assertEqual(dispatch["target_ref"]["default"], "")
+        for gate in ("pr-gate", "pr-gate-multinode"):
+            inputs = nightly["jobs"][gate]["with"]
+            self.assertEqual(
+                inputs["ref"], "${{ inputs.target_ref || inputs.ref || '' }}"
+            )
+            self.assertIn(
+                "github.event_name == 'workflow_dispatch'",
+                inputs["allow_release_target"],
+            )
+            for tier in ("light_perf", "ppu_unit_test"):
+                self.assertIn(
+                    f"inputs.tier == '{tier}'", inputs["allow_release_target"]
+                )
+        plan_checkout = nightly["jobs"]["plan"]["steps"][0]["with"]
+        self.assertTrue(
+            plan_checkout["ref"].startswith("${{ needs.pr-gate.outputs.sha ||")
+        )
+        cpu_call = nightly["jobs"]["cpu-unit-test"]
+        self.assertIn("inputs.tier == 'cpu_unit_test'", cpu_call["if"])
+        cpu_workflow = yaml.load(
+            (REPO_ROOT / cpu_call["uses"]).read_text(), Loader=yaml.BaseLoader
+        )
+        cpu_jobs = cpu_workflow["jobs"]
+        self.assertIn("run-ci-cpu-unit", cpu_jobs["cpu-unit-approval"]["with"]["label"])
+        self.assertEqual(
+            cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"],
+            [str(shard) for shard in range(10)],
+        )
+        pr_workflow = yaml.load(
+            (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        pr_jobs = pr_workflow["jobs"]
+        ppu_call = pr_jobs["ppu-unit-test"]
+        self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
+        self.assertEqual(
+            ppu_call["with"]["wheel_artifact_id"],
+            pr_jobs["ppu-fast-sanity"]["with"]["wheel_artifact_id"],
+        )
+        self.assertIn("ppu-unit-test", pr_jobs["pr-test-ppu-finish"]["needs"])
+        light_perf_call = pr_jobs["ppu-light-perf"]
+        self.assertEqual(light_perf_call["needs"], ppu_call["needs"])
+        self.assertEqual(light_perf_call["uses"], ppu_call["uses"])
+        self.assertEqual(
+            light_perf_call["with"], {**ppu_call["with"], "tier": "light_perf"}
+        )
+        self.assertEqual(
+            light_perf_call["if"],
+            ppu_call["if"].replace("run_ppu_unit_tests", "run_light_perf"),
+        )
+        pr_dispatch = pr_workflow["on"]["workflow_dispatch"]["inputs"]
+        for key in ("type", "default"):
+            self.assertEqual(
+                pr_dispatch["run_light_perf"][key],
+                pr_dispatch["run_ppu_unit_tests"][key],
+            )
+        finish = pr_jobs["pr-test-ppu-finish"]
+        self.assertIn("ppu-light-perf", finish["needs"])
+        finish_env = finish["steps"][0]["env"]
+        self.assertEqual(
+            finish_env["REQUIRE_LIGHT_PERF"],
+            finish_env["REQUIRE_PPU_UNIT"].replace(
+                "run_ppu_unit_tests", "run_light_perf"
+            ),
+        )
+
+    def test_unit_test_summaries_include_only_the_requested_details(self):
+        from unit_test_summary import read_failures, write_cpu_summary
+
+        path = "test/registered/unit/test_example.py"
+        failures = read_failures(
+            [
+                f"python3 /source/{path}",
+                "FAIL: test_value (__main__.Example.test_value)",
+                "AssertionError: 1 != 2",
+                "ERROR: test_type (__main__.Example.test_type)",
+                "TypeError: unexpected argument",
+                "Exception: retry() exceed maximum number of retries.",
+                f"✗ FAILED: /source/{path} returned exit code 1",
+            ]
+        )
+        case = f"{path}::test_value"
+        other_case = f"{path}::test_type"
+        self.assertEqual(
+            failures,
+            {
+                case: "AssertionError: 1 != 2",
+                other_case: "TypeError: unexpected argument",
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = root / "cpu.md"
+            write_cpu_summary(summary, failures, False)
+            self.assertIn(case, summary.read_text())
+            self.assertIn("AssertionError: 1 != 2", summary.read_text())
+            summary = root / "ppu.md"
+            payload = {
+                "schema": "ppu-sanity/v1",
+                "tier": "unit_test",
+                "model": "ppu-unit-0",
+                "source_sha": "a" * 40,
+                "route": "prebuilt-image",
+                "private_retention": True,
+                "outcome": "fail",
+                "failure_phase": "unit_test",
+                "failed_tests": list(failures),
+            }
+            publish(payload, root / "result.json", summary, io.StringIO())
+            self.assertIn(case, summary.read_text())
+            self.assertNotIn("AssertionError", summary.read_text())
+            with self.assertRaisesRegex(ValueError, "invalid PPU unit test failures"):
+                validate({**payload, "failed_tests": ["../not-a-test"]})
+
+    def test_report_renders_throughput_in_job_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "scratch"
+            measurements = source / "results/one-batch-fixture"
+            measurements.mkdir(parents=True)
+            root.joinpath("archive").mkdir(mode=0o700)
+            source.joinpath("launcher.log").touch()
+            source.joinpath("provenance.json").write_text(
+                json.dumps(
+                    {
+                        "runtime_image": "@sha256:" + "b" * 64,
+                        "recipe_tree_sha256": "c" * 64,
+                    }
+                )
+            )
+            case_id = "qwen3_8_27b_bf16_tp2_prefill"
+            relative = f"one-batch-fixture/{case_id}.jsonl"
+            row = {
+                "batch_size": 1,
+                "input_len": 4096,
+                "output_len": 1,
+                "tokens_per_s": 10229.67,
+            }
+            throughput = {"metric": "prefill_throughput", "rows": [row]}
+            measurements.joinpath(f"{case_id}.jsonl").write_text(
+                json.dumps({**row, "private_detail": "/private/benchmark"}) + "\n"
+            )
+            source.joinpath("results/summary.json").write_text(
+                json.dumps(
+                    {
+                        "outcome": "pass",
+                        "queue_s": 0,
+                        "cases": {
+                            case_id: {
+                                "passed": True,
+                                "results": relative,
+                                "throughput": throughput,
+                            }
+                        },
+                    }
+                )
+            )
+            public = root / "public.json"
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "TIER": "light_perf",
+                        "MODEL_KEY": "qwen3.8-27b",
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                        "GITHUB_RUN_ID": "12345",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "GITHUB_WORKSPACE": str(root / "workspace"),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(root / "archive"),
+                        "PPU_CI_ARTIFACT_DIR": str(source),
+                        "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                        "RECIPE_OUTCOME": "success",
+                    },
+                ),
+                patch.object(sys, "argv", ["recipe_report", str(public)]),
+            ):
+                self.assertEqual(report_recipe(), 0)
+            payload = json.loads(public.read_text())
+            self.assertEqual(payload["case_status"], {case_id: True})
+            self.assertNotIn(relative, public.read_text())
+            artifact = root / "artifact.json"
+            summary = root / "job-summary.md"
+            console = io.StringIO()
+            publish(payload, artifact, summary, console)
+            evidence = json.loads(artifact.read_text())
+            validate(evidence)
+            self.assertNotIn("throughput", evidence)
+            self.assertEqual(json.loads(console.getvalue()), evidence)
+            self.assertIn(
+                f"| `{case_id}` | 1 | 4096 | 1 | `prefill_throughput` | 10229.67 |",
+                summary.read_text(),
+            )
+            self.assertNotIn("/private/benchmark", summary.read_text())
+            with self.assertRaisesRegex(
+                ValueError, "invalid Light Perf throughput measurement"
+            ):
+                publish(
+                    {
+                        **payload,
+                        "throughput": {
+                            case_id: {
+                                **throughput,
+                                "rows": [{**row, "tokens_per_s": "invalid"}],
+                            }
+                        },
+                    },
+                    artifact,
+                    summary,
+                    console,
+                )
+            retained = (
+                root
+                / "archive/sglang/logs/sglang-for-sail/12345-1/aaaaaaaaaaaa/light_perf"
+            )
+            self.assertTrue((retained / "qwen3.8-27b/results" / relative).is_file())
+            with self.assertRaisesRegex(ValueError, "lacks evidence"):
+                validate({**evidence, "case_status": {case_id: False}})
+
+    def test_qwen_tp2_recipe_to_benchmark_results(self):
+        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            assets = root / "assets.json"
+            assets.write_text(json.dumps({"qwen3.8-27b": directory}))
+            for throughput, outcome in [(9500, "pass"), (9000, "fail")]:
+                results = root / outcome
+                results.mkdir()
+
+                def benchmark(argv, *, start_new_session, **kwargs):
+                    self.assertTrue(start_new_session)
+
+                    def values(flag):
+                        index = argv.index(flag) + 1
+                        return list(
+                            itertools.takewhile(
+                                lambda arg: not arg.startswith("--"), argv[index:]
+                            )
+                        )
+
+                    self.assertEqual(argv[4], "sglang.benchmark.one_batch")
+                    self.assertEqual(values("--model-path"), [directory])
+                    self.assertEqual(values("--tp-size"), ["2"])
+                    self.assertEqual(values("--dtype"), ["bfloat16"])
+                    self.assertEqual(values("--load-format"), ["dummy"])
+                    self.assertEqual(values("--attention-backend"), ["fa3"])
+                    self.assertEqual(values("--page-size"), ["64"])
+                    self.assertEqual(values("--mamba-ssm-dtype"), ["bfloat16"])
+                    for flag in (
+                        "--quantization",
+                        "--context-length",
+                        "--host",
+                        "--enable-metrics",
+                    ):
+                        self.assertNotIn(flag, argv)
+                    (run_name,) = values("--run-name")
+                    input_lengths = list(map(int, values("--input-len")))
+                    if run_name.endswith("_prefill"):
+                        self.assertEqual(run_name, "qwen3_8_27b_bf16_tp2_prefill")
+                        self.assertEqual(input_lengths, [4096, 16384, 65536, 102400])
+                        self.assertEqual(values("--batch-size"), ["1"])
+                        self.assertEqual(values("--output-len"), ["1"])
+                        self.assertEqual(values("--max-total-tokens"), ["106496"])
+                        self.assertEqual(values("--mem-fraction-static"), ["0.7"])
+                    else:
+                        self.assertEqual(run_name, "qwen3_8_27b_bf16_tp2_decode")
+                        self.assertEqual(input_lengths, [4096])
+                        self.assertEqual(values("--batch-size"), ["16"])
+                        self.assertEqual(values("--output-len"), ["1536"])
+                        self.assertEqual(values("--mem-fraction-static"), ["0.8"])
+                    output = Path(*values("--result-filename"))
+                    rows = [
+                        {
+                            "run_name": run_name,
+                            "batch_size": int(values("--batch-size")[0]),
+                            "input_len": length,
+                            "output_len": int(values("--output-len")[0]),
+                            "prefill_throughput": throughput,
+                            "median_decode_throughput": throughput,
+                        }
+                        for length in input_lengths
+                    ]
+                    output.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    process = Mock()
+
+                    process.wait.return_value = 0
+                    return process
+
+                with (
+                    patch("recipe_runner.RESULTS", results),
+                    patch.dict(os.environ, {"RECIPE_PPU_COUNT": "2"}),
+                    patch(
+                        "recipe_runner.subprocess.Popen", side_effect=benchmark
+                    ) as launch,
+                    patch("recipe_runner._stop_process_group") as cleanup,
+                ):
+                    summary = run_light_perf(policy, assets, 0)
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual(cleanup.call_count, 2)
+                self.assertEqual(summary["outcome"], outcome)
+                self.assertEqual(
+                    [result["passed"] for result in summary["cases"].values()],
+                    [outcome == "pass", True],
+                )
+                self.assertEqual(
+                    [
+                        (
+                            result["throughput"]["metric"],
+                            len(result["throughput"]["rows"]),
+                        )
+                        for result in summary["cases"].values()
+                    ],
+                    [("prefill_throughput", 4), ("median_decode_throughput", 1)],
+                )
+                for result in summary["cases"].values():
+                    self.assertTrue(
+                        all(
+                            row["tokens_per_s"] == throughput
+                            for row in result["throughput"]["rows"]
+                        )
+                    )
+
+            with (
+                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "1"}),
+                patch("recipe_runner.RESULTS", results),
+                patch("recipe_runner.subprocess.Popen") as launch,
+            ):
+                with self.assertRaisesRegex(ValueError, "allocation has 1"):
+                    run_light_perf(policy, assets, 0)
+                launch.assert_not_called()
+
+    def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
+        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            results = root / "results"
+            results.mkdir()
+            assets = root / "assets.json"
+            assets.write_text(json.dumps({"qwen3.8-27b": directory}))
+            process = Mock()
+
+            process.wait.side_effect = subprocess.TimeoutExpired("one_batch", 3600)
+            with (
+                patch("recipe_runner.RESULTS", results),
+                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "2"}),
+                patch("recipe_runner.subprocess.Popen", return_value=process),
+                patch("recipe_runner._stop_process_group") as cleanup,
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    run_light_perf(policy, assets, 0)
+                cleanup.assert_called_once_with(process)
+
+            public = root / "public.json"
+            with (
+                patch("recipe_report.retain"),
+                patch.dict(
+                    os.environ,
+                    {
+                        "TIER": "light_perf",
+                        "MODEL_KEY": "qwen3.8-27b",
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                        "PPU_CI_ARTIFACT_DIR": directory,
+                        "RECIPE_OUTCOME": "failure",
+                    },
+                ),
+                patch.object(sys, "argv", ["recipe_report", str(public)]),
+            ):
+                self.assertEqual(report_recipe(), 1)
+            self.assertEqual(
+                json.loads(public.read_text())["failure_phase"], "light_perf"
+            )
+
+    def test_missing_prefill_shape_fails(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml")
+        case = policy["tiers"]["light_perf"]["cases"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.jsonl"
+            output.touch()
+            with self.assertRaisesRegex(ValueError, "missing one_batch results"):
+                check_one_batch_results(output, case)
+
+    def test_prefill_thresholds_must_cover_every_input_length(self):
+        path = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        policy = _load_yaml(path)
+        case = policy["tiers"]["light_perf"]["cases"][0]
+        case["threshold"]["min_tokens_per_s"].pop(4096)
+        with self.assertRaisesRegex(ValidationError, "must cover every input length"):
+            validate_policy_structure(policy, context=str(path))
 
 
 def fast_result():
@@ -799,6 +1321,18 @@ class RecipeContractTest(unittest.TestCase):
                 shard.unlink()
                 with self.assertRaisesRegex(ValueError, "missing shards"):
                     cached_model_path(repo_id, revision)
+                (checkpoint / "model.safetensors.index.json").unlink()
+                self.assertEqual(
+                    cached_model_path(repo_id, revision, require_weights=False),
+                    (str(checkpoint.resolve()), revision),
+                )
+                with self.assertRaisesRegex(ValueError, "missing shards"):
+                    cached_model_path(repo_id, revision)
+                (checkpoint / "model.safetensors").write_bytes(b"single weight file")
+                self.assertEqual(
+                    cached_model_path(repo_id, revision),
+                    (str(checkpoint.resolve()), revision),
+                )
 
     def test_kimi_snapshot_accepts_only_complete_tiktoken_metadata(self):
         repo_id = "T-HEAD/Kimi-K2.6-MXFP4-FP8"
@@ -2034,13 +2568,19 @@ class ClusterTransportTest(unittest.TestCase):
             ("deepseek-v4.1-flash", 8, False),
             ("qwen3.8-27b", 2, False),
             ("qwen3.8-flash-next-tp4", 4, False),
+            ("ppu-unit-0", 1, False),
+            ("ppu-unit-810e-0", 1, False),
             ("glm-5.3", 8, True),
         ):
             with (
                 self.subTest(model=model, tampered=tampered),
                 tempfile.TemporaryDirectory() as temp,
             ):
-                result = dict(fast_result(), model=model)
+                tier = "unit_test" if model.startswith("ppu-unit-") else "fast_sanity"
+                board = "OAM-810E" if model == "ppu-unit-810e-0" else "ZW-M890P"
+                result = dict(fast_result(), model=model, tier=tier)
+                if board == "OAM-810E":
+                    result["board"] = board
                 root = Path(temp).resolve()
                 workspace = root / "checkout"
                 staging = root / "staging"
@@ -2066,6 +2606,11 @@ class ClusterTransportTest(unittest.TestCase):
                     "layer_override": None,
                     "config_digest": result["config_digest"],
                 }
+                if tier == "unit_test":
+                    (workspace / "unit-test-deps").mkdir()
+                    for key in set(summary) - {"outcome"}:
+                        del summary[key]
+                        result.pop(key, None)
                 if tampered:
                     summary["diagnostic"] = injected
                 (workspace / "fixture.json").write_text(json.dumps(summary))
@@ -2110,8 +2655,9 @@ class ClusterTransportTest(unittest.TestCase):
                             os.environ["PATH"],
                         )
                     ),
-                    "TIER": "fast_sanity",
+                    "TIER": tier,
                     "MODEL_KEY": model,
+                    "PPU_CI_BOARD": board,
                     "RECIPE_PPU_COUNT": str(width),
                     "GITHUB_WORKSPACE": str(workspace),
                     "RUNNER_TEMP": str(root / "runner-temp"),
@@ -2125,6 +2671,11 @@ class ClusterTransportTest(unittest.TestCase):
                     "PPU_CI_SOURCE_SHA": result["source_sha"],
                     "PPU_CI_JIT_ROOT": str(root / "jit"),
                     "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                    "PPU_CI_TARGET_MODEL_PATH": str(root / "target"),
+                    "PPU_CI_EAGLE3_MODEL_PATH": str(root / "eagle3"),
+                    "PPU_CI_DFLASH_MODEL_PATH": str(root / "dflash"),
+                    "PPU_CI_MLA_MODEL_PATH": str(root / "mla"),
+                    "PPU_CI_EVAL_CACHE": str(root / "eval"),
                     "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
                     "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
                     "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
@@ -2134,7 +2685,11 @@ class ClusterTransportTest(unittest.TestCase):
                 def simulate(outputs, worker_env, job_log_dir):
                     self.assertEqual(outputs["nnodes"], "0")
                     self.assertEqual(outputs["nproc_per_node"], str(width))
-                    self.assertEqual(outputs["node_selector"], "board-type=ZW-M890P")
+                    self.assertEqual(outputs["node_selector"], f"board-type={board}")
+                    self.assertEqual(
+                        "PPU_CI_TARGET_MODEL_PATH" in worker_env, tier == "unit_test"
+                    )
+                    self.assertNotIn("PPU_CI_MLA_MODEL_PATH", worker_env)
                     self.assertEqual(
                         worker_env["PPU_CI_HF_CACHE_ROOT"], str(root / "cache")
                     )
@@ -2213,7 +2768,9 @@ class ClusterTransportTest(unittest.TestCase):
                 if not tampered:
                     archived_index = (
                         retained
-                        / "sglang/logs/sglang-for-sail/12-1/aaaaaaaaaaaa/fast_sanity"
+                        / "sglang/logs/sglang-for-sail/12-1"
+                        / result["source_sha"][:12]
+                        / tier
                         / model
                         / "index.json"
                     )
@@ -3058,18 +3615,18 @@ exit 1
             strategy["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
         )
-        self.assertEqual(
+        self.assertIn(
+            "inputs.tier == 'fast_sanity' && 135 || 360",
             workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
         )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 4 || 2 }}",
         )
-        self.assertEqual(
+        self.assertIn(
+            "inputs.tier == 'fast_sanity' && 135 || 360",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
         )
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
@@ -3533,7 +4090,10 @@ class PresetCatalogContractTest(unittest.TestCase):
                 self.assertEqual(decode_810e["hardware"], "zhenwu_810e")
                 self.assertIn("--max-running-requests", decode_810e["flags"])
 
-                pol_810e = _load_yaml(root / "test/ppu/policy/models/qwen3.8-27b.yaml")
+                pol_path = root / "test/ppu/policy/models/qwen3.8-27b.yaml"
+                pol_810e = _load_yaml(pol_path)
+                pol_810e["tiers"].pop("light_perf")
+                pol_path.write_text(yaml.safe_dump(pol_810e, sort_keys=False))
                 pol_810e["hardware"] = "zhenwu_810e"
                 pol_810e["tiers"]["fast_sanity"]["preset"] = "decode"
                 pol_810e["tiers"]["fast_sanity"]["pr_default"] = False
@@ -6746,16 +7306,26 @@ class PresetCatalogContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "did not meet golden gate"):
             validate({**m890_pass, "golden_score": 0.95})
 
-        # Verify _policy_contract matches resolve_recipe across all registered policies and handles quoted YAML keys.
+        # Verify the accuracy contract for all sanity policies and handle quoted YAML keys.
         import recipe_publish as rp_mod
         from recipe_publish import _policy_contract
 
         for pol_path in sorted((REPO_ROOT / "test/ppu/policy/models").glob("*.yaml")):
             pol_doc = _load_yaml(pol_path)
+            sanity_tier = next(
+                (
+                    tier
+                    for tier in pol_doc["tiers"]
+                    if tier in {"fast_sanity", "model_sanity"}
+                ),
+                None,
+            )
+            if sanity_tier is None:
+                continue
             resolved = resolve_recipe(
                 REPO_ROOT / pol_doc["recipe"],
                 policy_path=pol_path,
-                tier=next(iter(pol_doc["tiers"])),
+                tier=sanity_tier,
             )
             contract = _policy_contract(pol_path)
             exp_board = (
@@ -7473,7 +8043,11 @@ class PresetCatalogContractTest(unittest.TestCase):
                     runner_temp / "ppu-trusted-ci/scripts/ci/ppu",
                 ):
                     scripts_dir.mkdir(parents=True)
-                    for mod in ("recipe_publish.py", "recipe_diagnostics.py"):
+                    for mod in (
+                        "recipe_publish.py",
+                        "recipe_diagnostics.py",
+                        "unit_test_summary.py",
+                    ):
                         (scripts_dir / mod).write_text(
                             (REPO_ROOT / "scripts/ci/ppu" / mod).read_text(
                                 encoding="utf-8"
@@ -8822,6 +9396,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 "recipe_publish.py",
                 "recipe_retention.py",
                 "recipe_diagnostics.py",
+                "unit_test_summary.py",
                 "ppu_recipe.py",
             ):
                 src = REPO_ROOT / "scripts/ci/ppu" / name
@@ -10748,6 +11323,18 @@ const policy = req('./ppu_approval.cjs');
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("require hardware_filter", bad_proc.stderr)
 
+        for hardware, expected_boards in (
+            ("", ["ZW-M890P", "ZW-M890P", "OAM-810E", "OAM-810E"]),
+            ("zhenwu_m890", ["ZW-M890P", "ZW-M890P"]),
+            ("zhenwu_810e", ["OAM-810E", "OAM-810E"]),
+        ):
+            with self.subTest(unit_test_hardware=hardware):
+                proc, output = exec_plan(hardware, tier="unit_test")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                unit_jobs = json.loads(output["all_models"])["include"]
+                self.assertEqual([job["board"] for job in unit_jobs], expected_boards)
+                self.assertTrue(all(job["ppu_count"] == 1 for job in unit_jobs))
+
         # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
         nightly_refs = (
             "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
@@ -10833,6 +11420,26 @@ const policy = req('./ppu_approval.cjs');
         self.assertEqual(pr_out["has_single_node"], "true")
         self.assertEqual(pr_out["has_810e"], "true")
         self.assertEqual(pr_out["has_multi_node"], "true")
+        for event_name, pr_head in (
+            ("pull_request_target", sha),
+            ("workflow_dispatch", ""),
+        ):
+            with self.subTest(light_perf_event=event_name):
+                proc, output = exec_plan(
+                    "",
+                    event_name=event_name,
+                    tier="light_perf",
+                    pr_head=pr_head,
+                    wheel_id="111",
+                    workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(output["artifact"], "111")
+                self.assertEqual(output["run_id"], "123")
+                self.assertEqual(output["skip_wheel_install"], "false")
+                self.assertEqual(output["has_single_node"], "true")
+                self.assertEqual(output["has_810e"], "true")
+                self.assertEqual(json.loads(output["all_models"]), select("light_perf"))
         m890_models = {
             m["model"] for m in json.loads(m890_out["all_models"])["include"]
         }

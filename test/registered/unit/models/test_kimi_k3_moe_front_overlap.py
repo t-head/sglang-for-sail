@@ -14,11 +14,12 @@ from sglang.srt.layers.quantization.w8a8_fp8 import (
     W8A8Fp8LinearMethod,
 )
 from sglang.srt.models.kimi_k3 import KimiK3MoE
-from sglang.srt.utils import is_sail
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-large")
+register_ppu_ci(est_time=30, suite="extra-test-1-gpu-ppu")
 
 
 @contextmanager
@@ -159,6 +160,10 @@ class TestKimiK3FrontOverlapPPU(CustomTestCase):
             raise unittest.SkipTest("requires PPU")
         cls.owner = _make_owner()
 
+    @unittest.skipIf(
+        is_sail() and get_device_sm() == 80,
+        "FP8 torch._scaled_mm is unavailable on 810E",
+    )
     def test_eager_matches_serial(self):
         for m in (1, 2, 4, 8, 16, 32):
             with self.subTest(m=m):
@@ -190,6 +195,10 @@ class TestKimiK3FrontOverlapPPU(CustomTestCase):
                     for got, ref in zip((*topk_output, latent), expected):
                         self.assertTrue(torch.equal(got, ref))
 
+    @unittest.skipIf(
+        is_sail() and get_device_sm() == 80,
+        "FP8 torch._scaled_mm is unavailable on 810E",
+    )
     def test_graph_replay_and_reusing_shared_stream(self):
         owner = self.owner
 
