@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_disaggregation
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
@@ -57,7 +58,10 @@ def _batch(tokens):
 
 class TestPdEagleDraftProposal(CustomTestCase):
     def build(self, spec, tokens=(3, 7)):
-        with patch.object(eagle_disaggregation, "get_spec", return_value=spec):
+        with (
+            get_context().override_server_args(),
+            patch.object(eagle_disaggregation, "get_spec", return_value=spec),
+        ):
             return build_eagle_disagg_draft_input(
                 _batch(tokens), torch.tensor([1, 2]), future_map=None
             )

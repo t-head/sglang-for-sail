@@ -261,6 +261,7 @@ class TestNvFp4MoeDispatch(CustomTestCase):
             gemm2_weights=common["w2_weight"],
             global_num_experts=4,
             local_expert_offset=0,
+            gemm1_clamp_limit=None,
         )
         with (
             get_parallel().override(tp_group=None),

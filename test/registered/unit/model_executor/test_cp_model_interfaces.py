@@ -91,6 +91,7 @@ class TestCPModelInterfaces(CustomTestCase):
     def _make_capture_runner(self, cp):
         runner = prefill.PrefillCudaGraphRunner.__new__(prefill.PrefillCudaGraphRunner)
         runner.enable_cp_bcg_capture = cp
+        runner._qwen_bcg_mtp_draft = False
         runner.prefill_cp_bcg_input = DSV4CPBCGInput(
             input_embeds=torch.empty(0), positions=torch.empty(0)
         )

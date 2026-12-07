@@ -7,6 +7,7 @@ from torch import nn
 
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.layers.attention.dsa import utils as dsa_utils
 from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.layers.moe.utils import (
     is_shared_experts_fusion_disabled,
@@ -47,7 +48,9 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
     def _install(self, model_class=DeepseekV4ForCausalLM, n_shared_experts=1):
         config = resolve_shared_experts_config(
             model_class,
-            SimpleNamespace(n_shared_experts=n_shared_experts),
+            SimpleNamespace(
+                model_type="deepseek_v4", n_shared_experts=n_shared_experts
+            ),
             None,
         )
 
@@ -74,7 +77,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         self._publish(enforce=False)
         self.assertEqual(
             DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=1), None
+                SimpleNamespace(model_type="deepseek_v4", n_shared_experts=1), None
             ),
             "Config does not support fused shared expert(s).",
         )
@@ -86,7 +89,8 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
     def test_v41_vision_admits_cuda_megamoe_with_dp_attention(self):
         """A vision-capable checkpoint must initialize for text or image serving
         with DP attention and prefill CP, using no A2A or CUDA MegaMoE.
-        PP and unsupported A2A paths must fail before constructing the tower.
+        DeepEP can also serve vision requests. PP and unsupported A2A paths
+        must fail before constructing the tower.
         """
         self._publish(enforce=False)
         config = DeepSeekV4Config(
@@ -111,8 +115,8 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
             (MoeA2ABackend.MEGAMOE, True, 1, 1, True),
             (MoeA2ABackend.NONE, True, 1, 1, True),
             (MoeA2ABackend.MEGAMOE, False, 1, 1, False),
-            (MoeA2ABackend.DEEPEP, True, 1, 1, False),
-            (MoeA2ABackend.DEEPEP, True, 2, 1, False),
+            (MoeA2ABackend.DEEPEP, True, 1, 1, True),
+            (MoeA2ABackend.DEEPEP, True, 2, 1, True),
             (MoeA2ABackend.MEGAMOE, True, 1, 2, False),
         )
         for backend, cuda, cp, pp, admitted in cases:
@@ -123,6 +127,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                         attn_dp_size=2,
                         attn_tp_size=2 // cp,
                         attn_cp_size=cp,
+                        attn_cp_rank=0,
                         moe_ep_size=4,
                         pp_size=pp,
                         pp_group=SimpleNamespace(world_size=pp, is_last_rank=True),
@@ -139,11 +144,17 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                         deepseek_v4, "LogitsProcessor", return_value=nn.Identity()
                     ),
                     patch.object(deepseek_v4, "get_attn_tp_context"),
+                    patch.object(
+                        dsa_utils,
+                        "process_model_config",
+                        return_value=SimpleNamespace(hf_config=config),
+                    ),
                 ):
                     if admitted:
                         model = DeepseekV4ForCausalLM(config)
                         self.assertIsInstance(model.vision, nn.Module)
                         self.assertEqual(model.image_start.shape, (4,))
+                        self.assertEqual(model.dsa_enable_prefill_cp, cp > 1)
                     else:
                         with self.assertRaisesRegex(ValueError, "V4.1 vision"):
                             DeepseekV4ForCausalLM(config)
@@ -152,7 +163,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         self._publish(enforce=True)
         self.assertIsNone(
             DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=1), None
+                SimpleNamespace(model_type="deepseek_v4", n_shared_experts=1), None
             )
         )
         self._install()
@@ -162,7 +173,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         self._publish(enforce=True)
         with self.assertRaisesRegex(ValueError, "exactly one shared"):
             DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=2), None
+                SimpleNamespace(model_type="deepseek_v4", n_shared_experts=2), None
             )
 
     def test_mixed_precision_quant_vetoes_even_when_enforced(self):
@@ -184,7 +195,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         )
         self.assertIsNone(
             DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=1), matched
+                SimpleNamespace(model_type="deepseek_v4", n_shared_experts=1), matched
             )
         )
 

@@ -280,6 +280,9 @@ class _MockChunkTokenizerManager:
         self.active_dispatches = 0
         self.max_active_dispatches = 0
 
+    async def run_in_request_preprocessor(self, func, *args, **kwargs):
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     def generate_request(self, adapted_request, raw_request):
         idx = len(self.requests)
         # Mimic the real generate_request assigning a rid (via

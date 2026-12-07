@@ -58,10 +58,26 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v5
+      - uses: ./.github/actions/download-rust-ext
+        id: rust-ext
+      - name: Check for the prebuilt CPU multimodal extension
+        id: multimodal
+        env:
+          RUST_CACHE_HIT: ${{ steps.rust-ext.outputs.hit }}
+        run: |
+          suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+          if [[ "$RUST_CACHE_HIT" == true && -f "python/sglang/srt/rust_extensions/_multimodal${suffix}" ]]; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the Rust build toolchain
+        if: steps.multimodal.outputs.prebuilt != 'true'
+        run: bash scripts/ci/utils/install_rust_protoc.sh
       - name: Install CPU test dependencies
         env:
           UV_SYSTEM_PYTHON: '1'
-          SGLANG_BUILD_RUST_EXTS: none
+          SGLANG_BUILD_RUST_EXTS: ${{ steps.multimodal.outputs.prebuilt == 'true' && 'none' || 'multimodal' }}
         run: uv pip install -e 'python[dev]' PyYAML --index-strategy unsafe-best-match --prerelease allow --torch-backend cpu
       - name: Run registered CPU tests
         env:

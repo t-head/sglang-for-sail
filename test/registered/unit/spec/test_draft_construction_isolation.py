@@ -13,6 +13,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner_utils.nvtx_profile import RunnerNvtxProfiler
 from sglang.srt.runtime_context import get_context, get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -113,6 +114,7 @@ class TestSharedExpertsModelScope(CustomTestCase):
         runner.decode_cuda_graph_runner = None
         runner.prefill_cuda_graph_runner = None
         runner.hisparse_coordinator = None
+        runner.nvtx_profiler = RunnerNvtxProfiler(is_draft_worker=True)
         runner._prepare_eager_forward_batch = lambda batch: None
         runner._maybe_execute_deferred_mamba_cow_and_clear = lambda batch: None
         runner.eager_runner = SimpleNamespace(

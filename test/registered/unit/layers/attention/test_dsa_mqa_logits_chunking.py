@@ -85,10 +85,12 @@ def _kpool_mqa_logits(num_q, num_k, cap_bytes):
     k_fp8 = torch.zeros(num_k, 8, dtype=torch.float32)
     with (
         mock.patch.dict(sys.modules, stub_modules),
+        mock.patch.object(dsa_indexer_kpool, "is_sail", lambda: False),
         mock.patch.object(dsa_indexer_kpool, "is_hip", lambda: True),
         mock.patch.object(dsa_indexer_kpool, "MQA_LOGITS_MAX_BYTES_ROCM", cap_bytes),
     ):
         logits = dsa_indexer_kpool.IndexerKPool._fp8_mqa_logits(
+            types.SimpleNamespace(use_int8=False),
             q_fp8,
             k_fp8,
             torch.ones(num_k),

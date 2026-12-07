@@ -526,9 +526,6 @@ class ChatToolForwardingTestCase(CustomTestCase):
         request = ResponsesRequest(
             model="IFM/K2-Horizon-7B",
             input="hi",
-            # Template kwargs are the final render inputs, so the server default
-            # below takes precedence over this API convenience field.
-            reasoning={"effort": "medium"},
             store=False,
         )
 

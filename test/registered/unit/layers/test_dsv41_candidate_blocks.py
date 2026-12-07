@@ -269,7 +269,8 @@ class TestCandidateBlockIds(CustomTestCase):
                 {"deep_gemm": SimpleNamespace(fp8_fp4_mqa_logits=produce)},
             ),
             patch.object(index_logits, "is_sail", return_value=False),
-            patch.object(scoring, "_deep_gemm_score_budget_bytes", return_value=4096),
+            patch.object(scoring, "is_sail", return_value=False),
+            patch.object(scoring, "_prefill_score_budget_bytes", return_value=4096),
             patch(
                 "sglang.kernels.ops.attention.dsv4.topk_transform_ragged_v2",
                 new=ragged_topk,

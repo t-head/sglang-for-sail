@@ -177,6 +177,7 @@ class TestMxfp4FlashinferSituGuard(CustomTestCase):
         runner = object()
         method = Mxfp4MoEMethod.__new__(Mxfp4MoEMethod)
         method._fi_kernel = fi_kernel
+        method.use_deep_gemm = False
         method.use_mega_moe = False
         with (
             patch(

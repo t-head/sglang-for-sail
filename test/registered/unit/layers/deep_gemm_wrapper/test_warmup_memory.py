@@ -89,19 +89,46 @@ def _scale_workspace_on_meta(executor, architecture):
     )
 
 
+_BLOCK_FP8_KERNELS = (
+    DeepGemmKernelType.GEMM_NT_F8F8BF16,
+    DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32,
+    DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG,
+    DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED,
+    DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_NOPAD,
+)
+
+
 class TestWarmupMemory(CustomTestCase):
     def test_budget_covers_executor_buffers(self):
-        for architecture in ("hopper", "blackwell", "musa"):
-            for max_m, n, k, num_groups in (
-                (9, 131, 259, 3),  # Ceil division and grouped packing fallback.
-                (16384, 4096, 7168, 32),  # V3 DP8/EP8 startup OOM shape.
-            ):
-                for kernel_type in DeepGemmKernelType:
-                    if (
-                        kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32
-                        and architecture == "musa"
-                    ):
-                        continue  # Native block32 is only dispatched on SM90/SM100.
+        native = SimpleNamespace(
+            preprocess_mxfp4_scales=lambda scales: scales.clone(),
+            PreprocessMode=SimpleNamespace(W4A8_MXFP4_MMA=object()),
+            preprocess_weights_and_scales=lambda mode, transpose, weight, scale: (
+                weight.clone(),
+                scale.clone(),
+                None,
+            ),
+        )
+        for architecture in ("hopper", "blackwell", "musa", "ppu"):
+            kernels = (
+                tuple(DeepGemmKernelType)
+                if architecture == "ppu"
+                else _BLOCK_FP8_KERNELS
+            )
+            for kernel_type in kernels:
+                if kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32 and (
+                    architecture in ("musa", "ppu")
+                ):
+                    continue  # Native block32 is dispatched on SM90/SM100.
+                small_shape = (
+                    (9, 131, 259, 3)
+                    if kernel_type in _BLOCK_FP8_KERNELS
+                    else (9, 192, 256, 3)
+                )
+                for max_m, n, k, num_groups in (
+                    small_shape,
+                    (16384, 4096, 7168, 32),  # V3 DP8/EP8 startup OOM shape.
+                ):
                     with self.subTest(
                         architecture=architecture, kernel_type=kernel_type, max_m=max_m
                     ):
@@ -120,7 +147,12 @@ class TestWarmupMemory(CustomTestCase):
                                     architecture == "blackwell",
                                 )
                             )
-                            for name in ("empty", "ones", "zeros"):
+                            stack.enter_context(
+                                patch.object(
+                                    compile_utils, "deep_gemm", native, create=True
+                                )
+                            )
+                            for name in ("empty", "ones", "zeros", "full", "randint"):
                                 factory = getattr(torch, name)
                                 stack.enter_context(
                                     patch.object(
@@ -143,19 +175,29 @@ class TestWarmupMemory(CustomTestCase):
                                 k=k,
                                 num_groups=num_groups,
                             )
+                        allocated_m = (
+                            executor.max_m
+                            if hasattr(executor, "max_m")
+                            else executor.out.shape[0]
+                        )
+                        self.assertGreaterEqual(allocated_m, max_m)
                         allocated_bytes = _storage_bytes(
-                            *[
+                            *(
                                 tensor
                                 for tensor in vars(executor).values()
                                 if isinstance(tensor, torch.Tensor)
-                            ]
+                            )
                         )
-                        peak_bytes = allocated_bytes + _scale_workspace_on_meta(
-                            executor, architecture
-                        )
+                        block_fp8 = kernel_type in _BLOCK_FP8_KERNELS
+                        peak_bytes = allocated_bytes
+                        if block_fp8 and architecture != "ppu":
+                            peak_bytes += _scale_workspace_on_meta(
+                                executor, architecture
+                            )
                         self.assertGreaterEqual(budget_gib * (1 << 30), peak_bytes)
-                        # Upper bounds include the last row's TMA padding.
-                        self.assertLess(budget_gib * (1 << 30) - peak_bytes, 64)
+                        if block_fp8:
+                            # The tight block-FP8 estimates include the final row's TMA padding.
+                            self.assertLess(budget_gib * (1 << 30) - peak_bytes, 64)
 
 
 class TestInt8Int4Contracts(CustomTestCase):

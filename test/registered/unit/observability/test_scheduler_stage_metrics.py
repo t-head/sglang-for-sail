@@ -153,9 +153,10 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
         )
         start.elapsed_time.return_value = 2.0
         next_start.elapsed_time.return_value = 3.0
+        device_module = Mock(Event=Mock(side_effect=[start, end, next_start, next_end]))
         with patch(
-            "sglang.srt.utils.device_timer.torch.cuda.Event",
-            side_effect=[start, end, next_start, next_end],
+            "sglang.srt.utils.device_timer.torch.get_device_module",
+            return_value=device_module,
         ):
             self.assertFalse(timer.is_active())
             with timer.wrap(metadata={"category": "extend"}):
