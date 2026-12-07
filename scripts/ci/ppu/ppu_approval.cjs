@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
+const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
@@ -103,11 +104,18 @@ async function approvedPullRequest(github, context, label, ref) {
     owner: pr.head.repo.owner.login, repo: pr.head.repo.name,
     ref: branchRef, direction: "desc", per_page: 1,
   });
-  if (change?.ref !== branchRef || change.after !== pr.head.sha ||
-      !(Date.parse(lastLabel.created_at) > Date.parse(change.timestamp))) return DENIED;
-  return await canWrite(github, context.repo, lastLabel.actor?.login)
-    ? {approved: true, sha: pr.head.sha}
-    : DENIED;
+  if (change?.ref !== branchRef || change.after !== pr.head.sha) return DENIED;
+  const pushedAt = Date.parse(change.timestamp);
+  if (!Number.isFinite(pushedAt)) return DENIED;
+  const manual = Date.parse(lastLabel.created_at) > pushedAt &&
+    await canWrite(github, context.repo, lastLabel.actor?.login);
+  if (!manual && !await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushedAt, canWrite)) {
+    return DENIED;
+  }
+  if (label === "run-ci-ppu" && !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
+    return DENIED;
+  }
+  return {approved: true, sha: pr.head.sha};
 }
 
 async function approvedTargetBranch(github, repo, branch) {
