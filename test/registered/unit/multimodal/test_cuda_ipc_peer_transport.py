@@ -8,6 +8,7 @@ allocation exercises the cross-device stream memop path.
 import gc
 import multiprocessing as mp
 import time
+import traceback
 import unittest
 
 import torch
@@ -48,8 +49,8 @@ def _produce_pooled_tensor(proxy_queue, consumer_done):
             time.sleep(0.05)
         if pool.active_lease_count:
             raise TimeoutError("peer acknowledgement did not recycle the pool lease")
-    except Exception as exc:  # pragma: no cover - returned to the parent
-        proxy_queue.put(repr(exc))
+    except Exception:  # pragma: no cover - returned to the parent
+        proxy_queue.put(traceback.format_exc())
         raise
     finally:
         del proxy, source
