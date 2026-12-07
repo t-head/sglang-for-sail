@@ -220,6 +220,7 @@ class NonCudaDecoderMixin:
             self.post_attention_layernorm,
             accepts_mxfp8=False,
             hc=self.ffn_hc,
+            ppu_routed_mxfp4_target=mhc.ppu_routed_mxfp4_target_of(self),
         )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:

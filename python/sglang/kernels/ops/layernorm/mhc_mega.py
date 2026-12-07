@@ -57,9 +57,21 @@ def can_use_mega_mhc_decode(forward_batch) -> bool:
 
 
 @functools.cache
+def _has_mega_mhc_shared_expert_any() -> bool:
+    if _mega_mhc_kernel() is None:
+        return False
+    import deep_gemm
+
+    extension = getattr(deep_gemm, "_C", None)
+    return bool(getattr(extension, "mega_mhc_supports_shared_expert", False))
+
+
+@functools.cache
 def _has_mega_mhc_shared_expert_256() -> bool:
     if _mega_mhc_kernel() is None:
         return False
+    if _has_mega_mhc_shared_expert_any():
+        return True
     import deep_gemm
 
     extension = getattr(deep_gemm, "_C", None)
@@ -67,18 +79,46 @@ def _has_mega_mhc_shared_expert_256() -> bool:
 
 
 def can_defer_mega_mhc_shared_add(forward_batch, x, sinkhorn_iters: int) -> bool:
-    return (
+    if not (
         envs.SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD.get()
         and _is_sail
         and get_device_sm() == 89
-        and x.shape == (256, 5120)
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and x.shape[1] == 5120
         and x.dtype == torch.bfloat16
         and sinkhorn_iters == 20
         and forward_batch is not None
+    ):
+        return False
+    if _has_mega_mhc_shared_expert_any():
+        return can_use_mega_mhc_decode(forward_batch) or can_use_mega_mhc_prefill(
+            forward_batch
+        )
+    return (
+        x.shape == (256, 5120)
         and forward_batch.forward_mode.is_target_verify()
         and can_use_mega_mhc_decode(forward_batch)
         and _has_mega_mhc_shared_expert_256()
     )
+
+
+@functools.cache
+def supports_routed_mxfp4_fusion() -> bool:
+    if not (
+        _is_sail
+        and get_device_sm() >= 89
+        and envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.get()
+    ):
+        return False
+    kernel = _mega_mhc_kernel()
+    signature = getattr(kernel, "__doc__", None) or ""
+    if "y_fp4:" not in signature or "y_fp4_sf:" not in signature:
+        return False
+    import deep_gemm
+
+    ext = getattr(deep_gemm, "_C", None)
+    return bool(getattr(ext, "mega_moe_supports_prequant_fp4", False))
 
 
 def _mega_mhc_supported() -> bool:
@@ -119,6 +159,8 @@ def mhc_mega_boundary(
     moe_input=None,
     *,
     shared_expert=None,
+    y_fp4=None,
+    y_fp4_sf=None,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -175,6 +217,7 @@ def mhc_mega_boundary(
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
         **({"shared_expert": shared_expert} if shared_expert is not None else {}),
+        **({"y_fp4": y_fp4, "y_fp4_sf": y_fp4_sf} if y_fp4 is not None else {}),
     )
     return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
 
@@ -198,6 +241,8 @@ def try_mhc_mega_boundary(
     moe_input=None,
     *,
     shared_expert=None,
+    y_fp4=None,
+    y_fp4_sf=None,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -229,14 +274,41 @@ def try_mhc_mega_boundary(
         return None
     if not _mega_mhc_supported():
         return None
-    if shared_expert is not None and (
-        not _has_mega_mhc_shared_expert_256()
-        or (rows, hidden, sinkhorn_iters) != (256, 5120, 20)
-        or shared_expert.shape != x.shape
-        or shared_expert.device != x.device
-        or shared_expert.dtype != x.dtype
-        or not shared_expert.is_contiguous()
-        or shared_expert.data_ptr() % 16 != 0
+    if shared_expert is not None:
+        supports_shape = (
+            _has_mega_mhc_shared_expert_any()
+            and hidden == 5120
+            and sinkhorn_iters == 20
+        ) or (
+            _has_mega_mhc_shared_expert_256()
+            and (rows, hidden, sinkhorn_iters) == (256, 5120, 20)
+        )
+        if (
+            not supports_shape
+            or shared_expert.shape != x.shape
+            or shared_expert.device != x.device
+            or shared_expert.dtype != x.dtype
+            or not shared_expert.is_contiguous()
+            or shared_expert.data_ptr() % 16 != 0
+        ):
+            return None
+    if (y_fp4 is None) != (y_fp4_sf is None):
+        return None
+    if y_fp4 is not None and (
+        not supports_routed_mxfp4_fusion()
+        or y_fp8 is not None
+        or moe_input is not None
+        or (rows, hidden, sinkhorn_iters) != (rows, 5120, 20)
+        or y_fp4.shape != (rows, hidden // 2)
+        or y_fp4.dtype != torch.uint8
+        or y_fp4.device != x.device
+        or not y_fp4.is_contiguous()
+        or y_fp4.data_ptr() % 16 != 0
+        or y_fp4_sf.shape != (rows, hidden // 32)
+        or y_fp4_sf.dtype != torch.uint8
+        or y_fp4_sf.device != x.device
+        or not y_fp4_sf.is_contiguous()
+        or y_fp4_sf.data_ptr() % 16 != 0
     ):
         return None
     return mhc_mega_boundary(
@@ -257,4 +329,6 @@ def try_mhc_mega_boundary(
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
         shared_expert=shared_expert,
+        y_fp4=y_fp4,
+        y_fp4_sf=y_fp4_sf,
     )
