@@ -6,9 +6,19 @@ The release branch owns the SGLang serving recipes, test policies and chip-speci
 - **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. It runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
 - **Legacy single-device sanity** runs EAGLE3 and DFlash on both board types when explicitly requested. Each test reports its original result and the runner retains the raw output privately.
 
-For release PRs, a maintainer with write access must apply `run-ci-ppu` for Fast Sanity or `run-ci-ppu-nightly` for single-node Model Sanity (do **not** apply `run-ci`, which targets upstream NVIDIA GPU workflows with no hosted runners in `t-head/sglang-for-sail`). Multi-node flagships (`nnodes >= 2`, which require privileged host-network Pods) are excluded from default PR Fast Sanity and require the additional `run-ci-ppu-multinode` label on PRs (unfiltered PR Model Sanity skips multi-node models unless `run-ci-ppu-multinode` is also present, while explicit multi-node `model_filter` fails fast in `plan` without it). The labels may arrive in either order. After a new push or force-push, remove and reapply **all** selected workload labels (`run-ci-ppu` or `run-ci-ppu-nightly`, plus `run-ci-ppu-multinode` when multi-node coverage is enabled; refreshing only `run-ci-ppu-nightly` leaves `run-ci-ppu-multinode` stale and skips multi-node Model Sanity): do **not** click GitHub Actions **Re-run failed jobs** or run `/tag-and-rerun-ci` / `/rerun-failed-ci` (see [Troubleshooting Skipped Reruns & Stale-Label Failures](#troubleshooting-skipped-reruns--stale-label-failures)). Apply the same labels to fork PRs after reviewing the exact revision. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+For PRs targeting `release/v1.0.0`, review the latest push before approving PPU CI. Maintainers with write access can post one command on the first line of a new PR comment. Editing a comment does not grant approval.
 
-The PR workflow finish job requires Linux infrastructure selftests, the native build, runner preflight and Recipe Fast Sanity for changes in PPU scope. PR-triggered workflows use the protected base branch's workflow and the approved head SHA as the test source. To run the separate single-device workflow on the release branch after it lands, dispatch the same workflow in legacy-only mode.
+| Action | PR comment | Manual alternative |
+| --- | --- | --- |
+| Start Fast Sanity, unit tests and Light Perf | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
+| Approve a new push or restart the full suite | `/approve-ci` | Remove and reapply `run-ci-ppu` |
+| Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Select **Re-run failed jobs** on the PPU run |
+
+Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. Omit the `ppu` suffix from the retry command to include eligible non-PPU workflows such as lint. Do not add `run-ci` for PPU tests.
+
+Model Sanity still requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+
+For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests and Light Perf. PR-triggered workflows use the protected base branch's workflow and the approved head SHA as the test source. To run the separate single-device workflow on the release branch after it lands, dispatch the same workflow in legacy-only mode.
 
 ```bash
 gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
@@ -180,8 +190,8 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Apply `run-ci-ppu` only on the PR (do not add `run-ci`) | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
-| Re-run PR CI after push / force-push | Remove and re-apply all selected PPU labels (`run-ci-ppu`, or both `run-ci-ppu-nightly` and `run-ci-ppu-multinode` when multi-node is enabled); do not use `Re-run failed jobs` or `/tag-and-rerun-ci` | Approves the new head SHA (`label_time > push_time`) for every enabled tier and dispatches fresh PPU runs |
+| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
+| Re-run PR CI after push / force-push | Post `/approve-ci` with `run-ci-ppu` present or reapply the label. Refresh nightly and multi-node labels separately. | Approve the new revision for each selected workload |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
 | Multi-node flagship dummy smoke (Fast Sanity) | Dispatch `pr-test-ppu.yml` or `nightly-test-ppu.yml` (`tier=fast_sanity`) with `model_filter=qwen3.8-2.4t-mxfp4` | Dummy-weight 2x8 Fast Sanity on the explicitly requested multi-node flagship |
@@ -212,9 +222,9 @@ gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
 
 ### Troubleshooting Skipped Reruns & Stale-Label Failures
 
-- **Why `Re-run failed jobs` or `/tag-and-rerun-ci` / `/rerun-failed-ci` skips PPU jobs**: When `pr-test-ppu-finish` fails because `run-ci-ppu` is missing or predates the latest push (`stale_label`), `pr-gate / approval` itself finished with conclusion `success` and output `approved=false`. GitHub Actions **Re-run failed jobs** (and `/rerun-failed-ci` / `/tag-and-rerun-ci`) does not re-execute already-succeeded jobs, so it reuses `approved=false` verbatim and skips `release-v100` / `release-v0523`. Always remove and re-apply all selected PPU labels (`run-ci-ppu`, or both `run-ci-ppu-nightly` and `run-ci-ppu-multinode` when multi-node is enabled; `pr-gate-multinode` checks `run-ci-ppu-multinode` independently).
+- **Skipped approval gate.** A failed-job retry can reuse a successful gate with `approved=false`. For routine PPU CI, post `/tag-and-rerun-ci ppu` if the label is missing or `/approve-ci` if it is already present. For nightly or multi-node tests, refresh the corresponding labels.
 - **Why `skipped` runs on non-PPU labels stay `skipped` on rerun**: Label events for unrelated labels (including `run-ci`) are routed to `ignored-label-pr-gate` and skipped. Because a workflow run's event payload is frozen to that triggering label, rerunning a `skipped` run will always skip again.
-- **Multiple runs on the same head SHA**: Earlier `synchronize` or `unlabeled` runs on the same commit remain visible in the **Checks** tab alongside the later passing `run-ci-ppu` run. Check the latest **`PR Test (PPU)`** / `pr-test-ppu-finish` run for Fast Sanity on the current head commit; if `run-ci-ppu-nightly` (or `run-ci-ppu-multinode`) is enabled, separately verify **`Nightly Test (PPU)`** (Model Sanity), because `pr-test-ppu-finish` covers Fast Sanity only. `release/v1.0.0` also requires 1 approving human review (bot comments do not satisfy review approval).
+- **Multiple runs on the same head SHA.** In **Checks**, look for the latest attempt of `PPU CI for PR #<number>` and its `pr-test-ppu-finish` result. Check **Nightly Test (PPU)** separately for Model Sanity. CI approval does not replace the required human review on `release/v1.0.0`.
 
 ## Provision the cluster runner
 
