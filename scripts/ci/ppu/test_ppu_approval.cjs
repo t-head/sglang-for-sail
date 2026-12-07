@@ -99,16 +99,16 @@ test("incomplete or edited slash comments cannot trigger PPU CI", async () => {
   }
 });
 
-test("slash commands restart only the current PR run and retry requires approval", async () => {
-  const {github, context, pr} = fixture();
+function commandFixture() {
+  const {github, context, pr, comments, timeline} = fixture();
+  github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => ({
+    data: {permission: ["maintainer", "other-writer"].includes(username) ? "write" : "read"},
+  });
   pr.base.ref = "release/v1.0.0";
   pr.labels = [];
   context.issue = {number: pr.number};
-  const comment = {
-    body: "/tag-and-rerun-ci ppu", user: {login: "maintainer"},
-    created_at: "2026-11-20T10:01:00Z",
-  };
-  context.payload = {action: "created", comment};
+  context.payload = {action: "created"};
+  timeline[0].actor.login = "github-actions[bot]";
   const replies = [];
   const restarts = [];
   github.rest.issues.createComment = ({body}) => replies.push(body);
@@ -124,30 +124,104 @@ test("slash commands restart only the current PR run and retry requires approval
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
   const marker = {name: "PPU approval missing", conclusion: "success"};
+  const jobs = [{name: "pr-gate / approval", status: "completed", conclusion: "success", steps: [marker]}];
+  const paginate = github.paginate;
   github.paginate = async (route, args) => {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
       assert.equal(args.branch, pr.head.ref);
       return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
     }
-    assert.equal(route, github.rest.actions.listJobsForWorkflowRun);
+    if (route !== github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
     assert.equal(args.run_id, run.id);
-    return [{name: "pr-gate / approval", status: "completed", conclusion: "success", steps: [marker]}];
+    return jobs;
   };
 
-  await handlePpuCommand({github, context});
-  assert.deepEqual(pr.labels, [{name: "run-ci-ppu"}]);
-  assert.deepEqual(restarts, [["all", 12]]);
-  comment.body = "/rerun-failed-ci";
-  await handlePpuCommand({github, context});
-  assert.match(replies.at(-1), /approve-ci/);
-  assert.equal(restarts.length, 1);
-  comment.body = "/approve-ci";
-  await handlePpuCommand({github, context});
-  marker.conclusion = "skipped";
-  comment.body = "/rerun-failed-ci";
-  await handlePpuCommand({github, context});
-  assert.deepEqual(restarts, [["all", 12], ["all", 12], ["failed", 12]]);
+  async function post(body, login = "maintainer") {
+    const timestamp = "2026-11-20T10:02:00Z";
+    context.payload.comment = {body, user: {login}, created_at: timestamp, updated_at: timestamp};
+    comments.push(structuredClone(context.payload.comment));
+    await handlePpuCommand({github, context});
+  }
+  return {post, github, pr, comments, replies, restarts, marker, jobs};
+}
+
+test("bare retries reach both handlers while explicit PPU commands stay isolated", () => {
+  const {routeCommand} = handlePpuCommand;
+  assert.equal(routeCommand("\n\u200e/rerun-failed-ci\u200f\n"), "both");
+  assert.equal(routeCommand("/rerun-failed-ci ppu"), "ppu");
+  assert.equal(routeCommand("/approve-ci"), "ppu");
+  assert.equal(routeCommand("/tag-and-rerun-ci ppu"), "ppu");
+  assert.equal(routeCommand("/run-cpu-ci"), "generic");
+});
+
+test("initial opt-in restarts the current run and approved retries target failed jobs", async () => {
+  const f = commandFixture();
+  await f.post("/tag-and-rerun-ci ppu");
+  assert.deepEqual(f.pr.labels, [{name: "run-ci-ppu"}]);
+  assert.deepEqual(f.restarts, [["all", 12]]);
+  f.marker.conclusion = "skipped";
+  await f.post("/rerun-failed-ci");
+  assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
+});
+
+test("bare retry leaves an unlabeled PR to generic CI", async () => {
+  const f = commandFixture();
+  await f.post("/rerun-failed-ci", "contributor");
+  assert.deepEqual(f.restarts, []);
+  assert.deepEqual(f.replies, []);
+});
+
+test("a fresh initial command can recover a failed run that passed both gates", async () => {
+  const f = commandFixture();
+  f.marker.conclusion = "skipped";
+  await f.post("/tag-and-rerun-ci ppu");
+  assert.deepEqual(f.restarts, [["failed", 12]]);
+});
+
+test("a passed gate cannot authorize retries after approval is revoked", async () => {
+  for (const revoke of [
+    f => { f.comments.length = 0; },
+    f => { f.comments[0].updated_at = "2026-11-20T10:03:00Z"; },
+    f => {
+      f.github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => ({
+        data: {permission: username === "other-writer" ? "write" : "read"},
+      });
+    },
+  ]) {
+    const f = commandFixture();
+    await f.post("/tag-and-rerun-ci ppu");
+    f.marker.conclusion = "skipped";
+    revoke(f);
+    await f.post("/rerun-failed-ci", "other-writer");
+    assert.deepEqual(f.restarts, [["all", 12]]);
+    assert.match(f.replies.at(-1), /approve-ci/);
+    await f.post("/approve-ci", "other-writer");
+    assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
+  }
+});
+
+test("a skipped release gate needs a full restart even if the dispatcher passed", async () => {
+  for (const name of ["release-v100", "release-v100 / check-changes"]) {
+    const f = commandFixture();
+    f.pr.labels.push({name: "run-ci-ppu"});
+    f.marker.conclusion = "skipped";
+    f.jobs.push({name, conclusion: "skipped"});
+    await f.post("/approve-ci");
+    assert.deepEqual(f.restarts, [["all", 12]]);
+  }
+});
+
+test("retry cannot approve a new head and requires a writer even with a valid approval", async () => {
+  const f = commandFixture();
+  f.pr.labels.push({name: "run-ci-ppu"});
+  await f.post("/rerun-failed-ci");
+  assert.match(f.replies.at(-1), /approve-ci/);
+  await f.post("/approve-ci");
+  f.marker.conclusion = "skipped";
+  await f.post("\n\u200e/rerun-failed-ci ppu", "contributor");
+  assert.match(f.replies.at(-1), /write access/);
+  assert.deepEqual(f.restarts, [["all", 12]]);
 });
 
 test("the default dispatcher accepts a fresh maintainer approval on the v1 release", async () => {
