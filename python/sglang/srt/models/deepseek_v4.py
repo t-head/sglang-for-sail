@@ -4989,8 +4989,22 @@ class DeepseekV4Model(nn.Module):
             )
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
+        qkv_positions_scope = nullcontext()
+        if (
+            _is_sail
+            and forward_batch.forward_mode.is_target_verify()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_POSITIONS_REUSE.get()
+            and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.layers.ppu_dsv41_qkv import verify_qkv_positions_scope
+
+            qkv_positions_scope = verify_qkv_positions_scope(forward_batch, positions)
+
         try:
-            with mega_gate_forward_scope(forward_batch):
+            with mega_gate_forward_scope(forward_batch), qkv_positions_scope:
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )

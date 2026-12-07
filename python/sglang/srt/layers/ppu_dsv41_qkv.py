@@ -1,5 +1,9 @@
 """PPU QKV LoRA projection with a direct uniform-FP8 SWA store."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
@@ -9,6 +13,55 @@ from sglang.srt.models import deepseek_v4_mhc as mhc
 _MAIN_Q = 32768
 _INDEX_Q = 4096
 _LORA = 1280
+
+
+@dataclass
+class _VerifyPositions:
+    batch: object
+    source: torch.Tensor
+    stream: int
+    i32: torch.Tensor | None = None
+
+
+_VERIFY_POSITIONS: ContextVar[_VerifyPositions | None] = ContextVar(
+    "ppu_dsv41_verify_positions", default=None
+)
+
+
+@contextmanager
+def verify_qkv_positions_scope(batch, positions):
+    """Share the position conversion inside one captured Verify forward."""
+    if (
+        positions.dtype != torch.int64
+        or not positions.is_cuda
+        or torch.compiler.is_compiling()
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        yield
+        return
+    scope = _VerifyPositions(
+        batch, positions, torch.cuda.current_stream(positions.device).cuda_stream
+    )
+    token = _VERIFY_POSITIONS.set(scope)
+    try:
+        yield
+    finally:
+        _VERIFY_POSITIONS.reset(token)
+
+
+def _qkv_positions_i32(batch, positions):
+    scope = _VERIFY_POSITIONS.get()
+    if (
+        scope is None
+        or scope.batch is not batch
+        or scope.source is not positions
+        or torch.cuda.current_stream(positions.device).cuda_stream != scope.stream
+    ):
+        return positions.to(torch.int32)
+    if scope.i32 is None:
+        # Capture the cast once so replay still reads the current graph input.
+        scope.i32 = positions.to(torch.int32)
+    return scope.i32
 
 
 def _is_channelwise_fp8(layer):
@@ -244,7 +297,7 @@ def try_project(attn, x, x_quant, positions, batch, attn_backend, pool):
         b,
         q_norm,
         kv_norm,
-        positions.to(torch.int32),
+        _qkv_positions_i32(batch, positions),
         cos_sin,
         slots.to(torch.int32),
         q,

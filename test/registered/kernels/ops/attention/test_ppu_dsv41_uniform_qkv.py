@@ -18,6 +18,23 @@ register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
 
 
 class TestPPUDSV41UniformQKV(unittest.TestCase):
+    @torch.inference_mode()
+    def test_verify_position_cast_is_shared_and_refreshed_on_replay(self):
+        if not is_sail() or torch.cuda.get_device_capability() != (8, 9):
+            self.skipTest("requires PPU1.5")
+        batch = object()
+        positions = torch.arange(32, dtype=torch.int64, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph), qkv.verify_qkv_positions_scope(batch, positions):
+            first = qkv._qkv_positions_i32(batch, positions)
+            second = qkv._qkv_positions_i32(batch, positions)
+            self.assertIs(first, second)
+
+        for offset in (1, 7, 11):
+            positions.add_(offset)
+            graph.replay()
+            torch.testing.assert_close(first, positions.to(torch.int32), rtol=0, atol=0)
+
     def test_uniform_cache_bytes_and_packet_order_after_graph_replay(self):
         self._check_replay(256, with_indexer=False)
 
@@ -149,7 +166,7 @@ class TestPPUDSV41UniformQKV(unittest.TestCase):
             with patch.object(pool, "uniform_fp8", False):
                 self.assertIsNone(run(), "preserve non-uniform caches")
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph), qkv.verify_qkv_positions_scope(batch, positions):
                 replayed = run()
 
             for changed in (False, True):
