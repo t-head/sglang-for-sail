@@ -4093,6 +4093,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 skip_shared_experts=transport.do_shared_local,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
+                defer_mhc_add=transport.defer_mhc_add,
             )
             return output.finish(hidden_states)
 
