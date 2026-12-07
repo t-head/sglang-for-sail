@@ -73,7 +73,9 @@ class GroupedGemmaRMSNorm(nn.Module):
         assert param.size() == loaded_weight.size()
         param.data.copy_(loaded_weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         if _is_npu:
             from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
 
@@ -90,7 +92,7 @@ class GroupedGemmaRMSNorm(nn.Module):
             )
 
             return grouped_gemma_rmsnorm(
-                x, self.weight, self._jit_group_size, self.variance_epsilon
+                x, self.weight, self._jit_group_size, self.variance_epsilon, out=out
             )
         input_dtype = x.dtype
         x_float = x.float()
@@ -191,6 +193,7 @@ class GatedResidual(nn.Module):
         self._fused_hc_weight_key = None
 
         self._gate_stream = None
+        self._scattered_comm = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -265,6 +268,13 @@ class GatedResidual(nn.Module):
         # on NPU with compatible dependencies.
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+
+    @property
+    def scattered_comm(self):
+        return self._scattered_comm
+
+    def set_scattered_comm(self, comm) -> None:
+        self._scattered_comm = comm
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -349,7 +359,14 @@ class GatedResidual(nn.Module):
             assert prepared_norm.shape == hyper_input.shape
             hyper_input_normed = prepared_norm
         elif self.config.hc_per_branch_norm:
-            hyper_input_normed = self.hc_norm(hyper_input)
+            hyper_input_normed = self.hc_norm(
+                hyper_input,
+                out=(
+                    self._scattered_comm.norm_output_buffer(hyper_input)
+                    if self._scattered_comm is not None
+                    else None
+                ),
+            )
         else:
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
@@ -398,6 +415,18 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif (
+            self._scattered_comm is not None
+            and (
+                mixed := self._scattered_comm.try_mix(
+                    hyper_input_normed,
+                    self.input_mix_weight_down.weight,
+                    self.input_mix_weight_up.weight,
+                )
+            )
+            is not None
+        ):
+            mixed_input = mixed.to(self.params_dtype)
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -467,7 +496,17 @@ class GatedResidual(nn.Module):
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
-        hyper_input, _, partials = residuals
+        hyper_input, hyper_input_normed, partials = residuals
+        if self._scattered_comm is not None and next_norm is not None:
+            fused_res = self._scattered_comm.try_combine_and_normalize(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm,
+            )
+            if fused_res is not None:
+                return fused_res
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
