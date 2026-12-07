@@ -40,6 +40,17 @@ class ForwardStateSlots(NamedTuple):
 
 
 @dataclass(kw_only=True)
+class GdnMegaFusionBuffers:
+    batch: int
+    steps: int
+    heads: int
+    value_heads: int
+    query_start_loc: torch.Tensor
+    graph: bool
+    clear_readers: bool = False
+
+
+@dataclass(kw_only=True)
 class ForwardMetadata:
     query_start_loc: torch.Tensor
     # int64 copy of query_start_loc for extend kernels that need it; None otherwise.
@@ -106,6 +117,8 @@ class ForwardMetadata:
     prefill_state_staging: Optional["PoolStaging"] = None
 
     has_mamba_track_mask: bool = False
+    # Views into the backend's shared scratch. None on unsupported paths.
+    gdn_mega_fusion_buffers: Optional[GdnMegaFusionBuffers] = None
     mamba_track_mask_indices: Optional[torch.Tensor] = None
     conv_states_mask_indices: Optional[torch.Tensor] = None
 
