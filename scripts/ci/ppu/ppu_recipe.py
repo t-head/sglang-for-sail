@@ -69,7 +69,7 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
     }
 )
 POLICY_TIERS = frozenset(
-    {"fast_sanity", "model_sanity", "nightly", "release", "light_perf"}
+    {"fast_sanity", "model_sanity", "nightly", "release", "e2e_perf", "light_perf"}
 )
 MAX_DEFAULT_810E_FAST_SANITY = 3
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
@@ -3098,15 +3098,77 @@ def resolve_recipe(
     served_model_name: str | None = None,
 ) -> dict[str, Any]:
     """Resolve recipe + optional policy tier into effective SGLang argv, env, and digest."""
+    if case_id is not None and tier != "light_perf":
+        raise ValidationError("--case-id is only supported for light_perf")
+    if tier == "e2e_perf":
+        if policy_path is None:
+            raise ValidationError(
+                "e2e_perf requires a policy with a configured performance Golden"
+            )
+        policy = _load_yaml(policy_path)
+        perf = validate_policy_structure(
+            policy, context=str(policy_path), base_dir=REPO_ROOT, tier=tier
+        )
+        if recipe_path.resolve() != (REPO_ROOT / policy["recipe"]).resolve():
+            raise ValidationError(
+                "e2e_perf recipe must match the validated policy reference"
+            )
+        if (
+            preset is not None
+            or cache not in (None, "enabled")
+            or dummy_weights
+            or (layer_override is not _UNSET and layer_override is not None)
+        ):
+            raise ValidationError(
+                "e2e_perf requires full weights, enabled cache, and policy role presets"
+            )
+        if hardware is not None and hardware != policy["hardware"]:
+            raise ValidationError("e2e_perf hardware conflicts with policy")
+        if variant is not None and variant != policy.get("variant", "default"):
+            raise ValidationError("e2e_perf variant conflicts with policy")
+        assert perf is not None
+        for role in perf["pd_config"]["roles"].values():
+            role["resolved"] = resolve_recipe(
+                recipe_path,
+                preset=role["preset"],
+                variant=policy.get("variant", "default"),
+                hardware=policy["hardware"],
+                cache="enabled",
+                assets_map_path=assets_map_path,
+                cache_revision=cache_revision,
+                host="0.0.0.0",
+                port=role["port"],
+                served_model_name=served_model_name,
+            )
+        resolved = copy.deepcopy(
+            next(iter(perf["pd_config"]["roles"].values()))["resolved"]
+        )
+        nodes = len(perf["pd_config"]["nodes"])
+        resolved.update(
+            perf,
+            tier=tier,
+            preset=None,
+            nodes=nodes,
+            devices_per_node=8,
+            ppu_count=nodes * 8,
+            topology={"kind": "pd_disagg", "nodes": nodes, "devices_per_node": 8},
+        )
+        resolved.pop("config_digest")
+        resolved["config_digest"] = hashlib.sha256(
+            json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return resolved
+
     recipe = _load_yaml(recipe_path)
     validate_serving_recipe_structure(
         recipe, context=str(recipe_path), validate_expansions=False
     )
-
     policy: dict[str, Any] | None = None
     if policy_path is not None:
         policy = _load_yaml(policy_path)
-        validate_policy_structure(policy, context=str(policy_path), base_dir=REPO_ROOT)
+        validate_policy_structure(
+            policy, context=str(policy_path), base_dir=REPO_ROOT, tier=tier
+        )
 
     resolved = _resolve_recipe_from_doc(
         recipe,
@@ -3950,6 +4012,351 @@ def _validate_stage_cache_rules(
                 )
 
 
+PERFORMANCE_WORKLOAD_FIELDS = {
+    "engine",
+    "input",
+    "concurrencies",
+    "request_count",
+    "warmup_count",
+    "seed",
+    "ignore_eos",
+    "cache",
+}
+
+
+def _validate_performance_workload(workload: Any, *, context: str) -> None:
+    _check_keys(
+        workload,
+        allowed=PERFORMANCE_WORKLOAD_FIELDS,
+        required=PERFORMANCE_WORKLOAD_FIELDS,
+        context=context,
+    )
+    input_fields = {"input_length", "output_length", "range_ratio", "prefix_length"}
+    inp = _check_keys(
+        workload["input"], allowed=input_fields, required=input_fields, context=context
+    )
+    for key in input_fields - {"range_ratio"}:
+        if type(inp[key]) is not int or not 1 <= inp[key] <= 1048576:
+            raise ValidationError(
+                f"{context}: {key} must be an integer in [1, 1048576]"
+            )
+    if inp["prefix_length"] > inp["input_length"]:
+        raise ValidationError(f"{context}: prefix_length must not exceed input_length")
+    if (
+        workload["engine"] != "sglang_bench"
+        or workload["cache"] != "enabled"
+        or workload["ignore_eos"] is not True
+        or type(inp["range_ratio"]) not in {int, float}
+        or inp["range_ratio"] != 1.0
+    ):
+        raise ValidationError(
+            f"{context}: runner requires sglang_bench, enabled cache, ignore_eos=true "
+            "and fixed lengths (range_ratio=1.0)"
+        )
+    concurrencies = workload["concurrencies"]
+    if (
+        type(concurrencies) is not list
+        or not concurrencies
+        or any(type(c) is not int or not 1 <= c <= 4096 for c in concurrencies)
+        or len(set(concurrencies)) != len(concurrencies)
+    ):
+        raise ValidationError(
+            f"{context}: concurrencies must be unique integers in [1, 4096]"
+        )
+    for key, lower, upper in (
+        ("request_count", 1, 100000),
+        ("warmup_count", 1, 100000),
+        ("seed", 0, 4294967295),
+    ):
+        if type(workload[key]) is not int or not lower <= workload[key] <= upper:
+            raise ValidationError(
+                f"{context}: {key} must be an integer in [{lower}, {upper}]"
+            )
+    if workload["request_count"] < max(concurrencies):
+        raise ValidationError(
+            f"{context}: request_count must be at least every concurrency"
+        )
+
+
+def _validate_e2e_perf(
+    cfg: Any,
+    *,
+    recipe_path: Path,
+    variant: str,
+    hardware: str,
+    context: str,
+    base_dir: Path,
+) -> dict[str, Any]:
+    """Validate the standard PD allocation, benchmark, and required Golden once."""
+    cfg = _check_keys(
+        cfg, allowed={"pd", "stages"}, required={"pd", "stages"}, context=context
+    )
+    pd_keys = {
+        "nodes",
+        "roles",
+        "router",
+        "network",
+        "ready_timeout_s",
+        "request_timeout_s",
+    }
+    pd = copy.deepcopy(
+        _check_keys(
+            cfg["pd"], allowed=pd_keys, required=pd_keys, context=f"{context}.pd"
+        )
+    )
+    nodes = pd["nodes"]
+    if (
+        not isinstance(nodes, dict)
+        or not nodes
+        or any(
+            not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+            for name in nodes
+        )
+    ):
+        raise ValidationError(f"{context}: invalid PD node names")
+    ranks = []
+    for node in pd["nodes"].values():
+        _check_keys(
+            node,
+            allowed={"rank", "devices"},
+            required={"rank", "devices"},
+            context=context,
+        )
+        if (
+            type(node["rank"]) is not int
+            or type(node["devices"]) is not int
+            or node["devices"] != 8
+        ):
+            raise ValidationError(
+                f"{context}: PD nodes require integer ranks and eight devices"
+            )
+        ranks.append(node["rank"])
+    if sorted(ranks) != list(range(len(nodes))):
+        raise ValidationError(
+            f"{context}: PD global ranks must be unique and contiguous from zero"
+        )
+    if not isinstance(pd["roles"], dict) or not pd["roles"]:
+        raise ValidationError(f"{context}: PD roles must be a nonempty mapping")
+    covered: set[str] = set()
+    occupied: set[tuple[str, int]] = set()
+    for name, role in pd["roles"].items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+            raise ValidationError(f"{context}: invalid PD role name")
+        required = {"preset", "placements", "port", "nccl_port", "bootstrap_port"}
+        _check_keys(
+            role,
+            allowed=required | {"dist_port"},
+            required=required,
+            context=f"{context}.{name}",
+        )
+        if not isinstance(role["preset"], str) or role["preset"] not in {
+            "pd_prefill",
+            "pd_decode",
+        }:
+            raise ValidationError(
+                f"{context}: roles require standard paired PD presets"
+            )
+        role["kind"] = "prefill" if role["preset"] == "pd_prefill" else "decode"
+        if not isinstance(role["placements"], list) or not role["placements"]:
+            raise ValidationError(f"{context}: role placements must be a nonempty list")
+        for placement in role["placements"]:
+            _check_keys(
+                placement,
+                allowed={"node", "devices"},
+                required={"node", "devices"},
+                context=context,
+            )
+            node, devices = placement["node"], placement["devices"]
+            if not isinstance(node, str) or node not in nodes or node in covered:
+                raise ValidationError(
+                    f"{context}: placements must cover distinct declared nodes"
+                )
+            if (
+                not isinstance(devices, list)
+                or any(type(d) is not int for d in devices)
+                or sorted(devices) != list(range(8))
+            ):
+                raise ValidationError(
+                    f"{context}: each placement must use all eight local devices exactly once"
+                )
+            covered.add(node)
+            for key in ("port", "nccl_port", "bootstrap_port", "dist_port"):
+                if key not in role:
+                    continue
+                value = role[key]
+                if type(value) is not int:
+                    raise ValidationError(f"{context}: role ports must be integers")
+                _validate_port_value(str(value), context=context)
+                if (node, value) in occupied:
+                    raise ValidationError(f"{context}: port collision on a PD node")
+                occupied.add((node, value))
+        res = resolve_recipe(
+            recipe_path,
+            preset=role["preset"],
+            variant=variant,
+            hardware=hardware,
+            cache="enabled",
+            port=role["port"],
+        )
+        topo = res["topology"]
+        if (
+            topo["kind"] != "pd_disagg"
+            or topo.get("role") != role["kind"]
+            or topo["nodes"] != len(role["placements"])
+            or topo["devices_per_node"] != 8
+            or res["ppu_count"] != len(role["placements"]) * 8
+            or resolve_launched_gpu_ids(res, context=context) != list(range(8))
+        ):
+            raise ValidationError(
+                f"{context}: role placement topology must match its standard preset"
+            )
+        if (len(role["placements"]) > 1) != ("dist_port" in role):
+            raise ValidationError(f"{context}: only multi-node roles require dist_port")
+        role["resolved"] = res
+    kinds = [role["kind"] for role in pd["roles"].values()]
+    if (
+        covered != set(nodes)
+        or len(nodes) != 4
+        or kinds.count("prefill") != 2
+        or kinds.count("decode") != 1
+    ):
+        raise ValidationError(
+            f"{context}: 2P1D must cover four nodes with two prefill roles and one decode role"
+        )
+    router = _check_keys(
+        pd["router"],
+        allowed={"node", "port", "policy"},
+        required={"node", "port", "policy"},
+        context=f"{context}.router",
+    )
+    if (
+        not isinstance(router["node"], str)
+        or router["node"] not in nodes
+        or pd["nodes"][router["node"]]["rank"] != 0
+        or router["policy"] != "round_robin"
+        or type(router["port"]) is not int
+    ):
+        raise ValidationError(
+            f"{context}: round_robin router must run on global rank zero"
+        )
+    _validate_port_value(str(router["port"]), context=context)
+    if (router["node"], router["port"]) in occupied:
+        raise ValidationError(f"{context}: router port collides with a role")
+    network = _check_keys(
+        pd["network"],
+        allowed={"host_network", "rdma"},
+        required={"host_network", "rdma"},
+        context=context,
+    )
+    if any(value is not True for value in network.values()):
+        raise ValidationError(
+            f"{context}: PD requires declarative host networking and RDMA"
+        )
+    for key in ("ready_timeout_s", "request_timeout_s"):
+        if type(pd[key]) is not int or pd[key] <= 0:
+            raise ValidationError(f"{context}: {key} must be a positive integer")
+    stages = cfg["stages"]
+    if type(stages) is not list or not stages:
+        raise ValidationError(f"{context}: e2e_perf requires benchmark stages")
+    stage_keys = PERFORMANCE_WORKLOAD_FIELDS | {"id", "kind", "timeout_s", "repeats"}
+    workloads = {}
+    sample_count = 0
+    for stage in stages:
+        _check_keys(stage, allowed=stage_keys, required=stage_keys, context=context)
+        if (
+            type(stage["id"]) is not str
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", stage["id"])
+            or stage["id"] in workloads
+            or stage["kind"] != "bench"
+        ):
+            raise ValidationError(
+                f"{context}: benchmark stages require unique IDs and kind=bench"
+            )
+        workload = {key: stage[key] for key in PERFORMANCE_WORKLOAD_FIELDS}
+        _validate_performance_workload(workload, context=context)
+        if type(stage["timeout_s"]) is not int or stage["timeout_s"] <= 0:
+            raise ValidationError(f"{context}: timeout_s must be a positive integer")
+        if type(stage["repeats"]) is not int or not 1 <= stage["repeats"] <= 10:
+            raise ValidationError(f"{context}: repeats must be an integer in [1, 10]")
+        sample_count += len(stage["concurrencies"]) * stage["repeats"]
+        workloads[stage["id"]] = workload
+    if sample_count > 32:
+        raise ValidationError(
+            f"{context}: configured performance samples must not exceed 32"
+        )
+    ids = set(workloads)
+    identity = next(iter(pd["roles"].values()))["resolved"]
+    golden_rel, chip = golden_path_for({**identity, "tier": "e2e_perf"})
+    golden_path = base_dir / golden_rel
+    if not golden_path.resolve().is_relative_to(
+        (base_dir / "test/ppu/golden").resolve()
+    ):
+        raise ValidationError(f"{context}: unsafe performance Golden path")
+    try:
+        golden = json.loads(golden_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValidationError(
+            f"{context}: configured performance Golden is missing or invalid"
+        ) from exc
+    gkeys = {"schema_version", "model", "chip", "performance"}
+    _check_keys(golden, allowed=gkeys, required=gkeys, context=context)
+    if (
+        type(golden["schema_version"]) is not int
+        or golden["schema_version"] != 2
+        or golden["model"] != identity["golden_model_key"]
+        or golden["chip"] != chip
+    ):
+        raise ValidationError(f"{context}: performance Golden identity mismatch")
+    _check_keys(golden["performance"], allowed=ids, required=ids, context=context)
+    metrics = {
+        "output_throughput": ("higher", "tok/s"),
+        "output_throughput_per_ppu": ("higher", "tok/s/PPU"),
+        "ttft_mean_ms": ("lower", "ms"),
+        "tpot_mean_ms": ("lower", "ms"),
+    }
+    for stage_id, baseline in golden["performance"].items():
+        _check_keys(
+            baseline,
+            allowed={"workload", "metrics"},
+            required={"workload", "metrics"},
+            context=context,
+        )
+        _validate_performance_workload(baseline["workload"], context=context)
+        if baseline["workload"] != workloads[stage_id]:
+            raise ValidationError(
+                f"{context}: performance Golden workload mismatch for {stage_id}"
+            )
+        _check_keys(
+            baseline["metrics"],
+            allowed=set(metrics),
+            required=set(metrics),
+            context=context,
+        )
+        for key, (direction, unit) in metrics.items():
+            metric = baseline["metrics"][key]
+            mkeys = {"value", "direction", "unit", "tolerance_pct"}
+            _check_keys(metric, allowed=mkeys, required=mkeys, context=context)
+            for field in ("value", "tolerance_pct"):
+                if (
+                    type(metric[field]) not in {int, float}
+                    or not math.isfinite(metric[field])
+                    or metric[field] < 0
+                ):
+                    raise ValidationError(
+                        f"{context}: Golden metrics must be finite nonnegative numbers"
+                    )
+            if (
+                metric["value"] <= 0
+                or metric["tolerance_pct"] >= 100
+                or metric["direction"] != direction
+                or metric["unit"] != unit
+            ):
+                raise ValidationError(
+                    f"{context}: invalid performance Golden metric contract"
+                )
+    return {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
+
+
 def _validate_benchmark_overrides(overrides, *, context: str, recipe=None) -> None:
     keys = {"args", "remove_args"}
     if recipe is not None:
@@ -4085,7 +4492,8 @@ def validate_policy_structure(
     *,
     context: str,
     base_dir: Path = REPO_ROOT,
-) -> None:
+    tier: str | None = None,
+) -> dict[str, Any] | None:
     """Validate structure, cache guardrails, and redaction for ``ppu-test-policy/v1``."""
     _check_keys(
         policy,
@@ -4108,7 +4516,10 @@ def validate_policy_structure(
     )
     if policy["schema_version"] != POLICY_SCHEMA:
         raise ValidationError(f"{context}: schema_version must be {POLICY_SCHEMA!r}")
-    if policy["hardware"] not in SUPPORTED_HARDWARE:
+    if (
+        not isinstance(policy["hardware"], str)
+        or policy["hardware"] not in SUPPORTED_HARDWARE
+    ):
         raise ValidationError(
             f"{context}.hardware invalid: {policy['hardware']!r}; "
             f"expected one of {sorted(SUPPORTED_HARDWARE)}"
@@ -4126,6 +4537,8 @@ def validate_policy_structure(
     recipe_path: Path | None = None
     recipes_root = (base_dir / "test" / "ppu" / "recipes").resolve()
     if "recipe" in policy:
+        if not isinstance(policy["recipe"], str) or not policy["recipe"].strip():
+            raise ValidationError(f"{context}.recipe must be a nonempty path string")
         rel = Path(policy["recipe"])
         recipe_path = rel if rel.is_absolute() else (base_dir / rel)
         if (
@@ -4157,6 +4570,10 @@ def validate_policy_structure(
                 f"{context}: unknown variant {policy_variant!r} in {policy['recipe']}"
             )
         var_cfg = variants_blk[policy_variant]
+        if not isinstance(var_cfg, Mapping):
+            raise ValidationError(
+                f"{context}: selected recipe variant must be a mapping"
+            )
         _validate_hardware_precision(
             hardware=policy["hardware"],
             precision=var_cfg.get("precision"),
@@ -4170,13 +4587,29 @@ def validate_policy_structure(
             )
 
     tiers = policy.get("tiers", {})
+    if tier is not None:
+        if not isinstance(tiers, dict) or tier not in tiers:
+            raise ValidationError(f"{context}: selected tier not found")
+        tiers = {tier: tiers[tier]}
     if tiers:
         _check_keys(
             tiers,
             allowed=POLICY_TIERS,
             context=f"{context}.tiers",
         )
-    if "replaces_legacy_cases" in policy:
+    perf = None
+    if "e2e_perf" in tiers:
+        if recipe_path is None:
+            raise ValidationError(f"{context}: e2e_perf requires a standard recipe")
+        perf = _validate_e2e_perf(
+            tiers["e2e_perf"],
+            recipe_path=recipe_path,
+            variant=policy_variant,
+            hardware=policy["hardware"],
+            context=f"{context}.tiers.e2e_perf",
+            base_dir=base_dir,
+        )
+    if "replaces_legacy_cases" in policy and tier is None:
         cases = policy["replaces_legacy_cases"]
         if (
             not isinstance(cases, list)
@@ -4349,15 +4782,17 @@ def validate_policy_structure(
                     f"got {sorted(str(p) for p in stage_presets)}"
                 )
 
-    for idx, stage in enumerate(policy.get("stages", [])):
+    for idx, stage in enumerate(policy.get("stages", []) if tier is None else []):
         _validate_stage_cache_rules(
             stage, resolved_flags=[], context=f"{context}.stages[{idx}]"
         )
 
-    for loc, s in _walk_strings(policy, context):
+    public_policy = policy if tier is None else {**policy, "tiers": tiers, "stages": []}
+    for loc, s in _walk_strings(public_policy, context):
         findings = _scan_text(s, context=loc, allow_loopback=False)
         if findings:
             raise ValidationError("; ".join(findings))
+    return perf
 
 
 def _build_sglang_serve_parser() -> argparse.ArgumentParser:
@@ -4694,6 +5129,7 @@ def validate_paths(
     parser: argparse.ArgumentParser | None = None,
     allow_internal_visibility: bool = False,
     check_repo_stray_recipes: bool = False,
+    policy_tier: str | None = None,
 ) -> dict[str, Any]:
     """Validate recipe, dataset, and policy YAML files."""
     if sglang_parser_mode not in {"auto", "required", "skip"}:
@@ -4730,8 +5166,14 @@ def validate_paths(
         elif schema == DATASET_SCHEMA:
             validate_dataset_structure(doc, context=str(path))
         elif schema == POLICY_SCHEMA:
-            validate_policy_structure(doc, context=str(path), base_dir=REPO_ROOT)
-            if "light_perf" in doc.get("tiers", {}):
+            if policy_tier is not None and policy_tier not in doc.get("tiers", {}):
+                continue
+            validate_policy_structure(
+                doc, context=str(path), base_dir=REPO_ROOT, tier=policy_tier
+            )
+            if policy_tier in (None, "light_perf") and "light_perf" in doc.get(
+                "tiers", {}
+            ):
                 recipe_path = REPO_ROOT / doc["recipe"]
                 recipe = _load_yaml(recipe_path)
                 for case in doc["tiers"]["light_perf"]["cases"]:
@@ -4745,7 +5187,8 @@ def validate_paths(
                     )
                     expanded_flag_sets.append((f"{path}:{case['id']}", config["flags"]))
             if (
-                doc.get("hardware") == "zhenwu_810e"
+                policy_tier in (None, "fast_sanity")
+                and doc.get("hardware") == "zhenwu_810e"
                 and "fast_sanity" in doc.get("tiers", {})
                 and doc["tiers"]["fast_sanity"].get("pr_default", True)
                 and "recipe" in doc
@@ -4929,7 +5372,12 @@ def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
     if not isinstance(golden_key, str) or not golden_key.strip():
         raise ValueError("missing golden_model_key")
     chip = {"zhenwu_810e": "810e", "zhenwu_m890": "890p"}[resolved["hardware"]]
-    return f"test/ppu/golden/accuracy_{golden_key}_{chip}.json", chip
+    prefix = "performance" if resolved.get("tier") == "e2e_perf" else "accuracy"
+    if prefix == "performance" and not re.fullmatch(
+        r"[a-z0-9][a-z0-9_.-]*", golden_key
+    ):
+        raise ValidationError("unsafe performance golden_model_key")
+    return f"test/ppu/golden/{prefix}_{golden_key}_{chip}.json", chip
 
 
 def _format_golden(resolved: dict[str, Any], *, base_dir: Path) -> tuple[str, bool]:
@@ -4980,7 +5428,10 @@ def _format_topology_summary(resolved: Mapping[str, Any]) -> str:
 def _format_catalog_gate_tiers(tiers: Sequence[str]) -> str:
     if not tiers:
         return f"{_md_code('static')} (catalog only)"
-    ordered = ["static", *[t for t in ("fast_sanity", "model_sanity") if t in tiers]]
+    ordered = [
+        "static",
+        *[t for t in ("fast_sanity", "model_sanity", "e2e_perf") if t in tiers],
+    ]
     return ", ".join(_md_code(t) for t in ordered)
 
 
@@ -5140,6 +5591,18 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_flags_and_env(resolved["flags"], resolved["server_env"]),
             ]
         )
+
+    for policy_path in sorted((REPO_ROOT / _POLICY_REL / "models").glob("*.yaml")):
+        pol_doc = _load_yaml(policy_path)
+        if "e2e_perf" not in pol_doc.get("tiers", {}):
+            continue
+        recipe_rel = Path(pol_doc["recipe"]).as_posix()
+        perf = resolve_recipe(
+            REPO_ROOT / recipe_rel, policy_path=policy_path, tier="e2e_perf"
+        )
+        for role in perf["pd_config"]["roles"].values():
+            gate_key = (recipe_rel, perf["variant"], perf["hardware"], role["preset"])
+            gate_tiers_by_key.setdefault(gate_key, set()).add("e2e_perf")
 
     catalog_rows: list[list[str]] = []
     catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}

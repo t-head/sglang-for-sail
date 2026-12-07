@@ -7,6 +7,7 @@ ppu:
   golden_model_key: deepseek_v41_flash_1017_mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
   external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
+  default_features: [embedded_copy]
 model:
   model_id: deepseek-ai/DeepSeek-V4.1-Flash
   base_args:
@@ -32,6 +33,117 @@ model:
     - '{"lookup":"all_reduce"}'
   base_env:
     DG_USE_MOE_DYNAMIC_TILE: "1"
-    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+features:
+  embedded_copy:
+    env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+  pd_serving:
+    args:
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-attention-mode
+      - decode
+      - --speculative-dspark-block-size
+      - "5"
+      - --enable-deepseek-v4-fp4-indexer
+      - --reasoning-parser
+      - deepseek-v41
+      - --tool-call-parser
+      - deepseekv41
+      - --json-model-override-args
+      - '{"vision_n_layers":0}'
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+    env:
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "1"
+      SGLANG_ENABLE_JIT_DEEPGEMM: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "1"
+      SGLANG_JIT_DEEPGEMM_FAST_WARMUP: "0"
+      NCCL_CUMEM_ENABLE: "1"
+      MC_FORCE_HCA: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
 variants:
   default: {precision: mxfp4}
+presets:
+  # Validated 2P1D: two independent prefill nodes and one two-node decode role.
+  pd_prefill:
+    hardware: zhenwu_m890
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: prefill}
+    tp: 8
+    select:
+      features: {embedded_copy: false, pd_serving: true}
+    remove_args:
+      - --chunked-prefill-size
+      - --cuda-graph-max-bs-decode
+      - --disable-prefill-cuda-graph
+    args:
+      - --attn-cp-size
+      - "8"
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --moe-a2a-backend
+      - megamoe
+      - --enable-w4a4-mxfp4-megamoe
+      - --mem-fraction-static
+      - "0.85"
+      - --disable-overlap-schedule
+      - --engram-config
+      - '{"placement":"cpu","replication":"per_node"}'
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      SGLANG_OPT_DSV4_INDEXER_TP_SHARD: "1"
+      SGLANG_OPT_DSV41_MEGA_MHC_PREFILL: "1"
+      SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION: "false"
+  pd_decode:
+    hardware: zhenwu_m890
+    topology: {kind: pd_disagg, nodes: 2, devices_per_node: 8, role: decode}
+    tp: 16
+    select:
+      features: {embedded_copy: false, pd_serving: true}
+    remove_args:
+      - --disable-prefill-cuda-graph
+    args:
+      # Native attention DP, not independent model replicas (--dp-size).
+      - --attn-dp-size
+      - "16"
+      - --enable-dp-lm-head
+      - --moe-dense-tp-size
+      - "1"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - low_latency
+      - --mem-fraction-static
+      - "0.7"
+      - --chunked-prefill-size
+      - "8192"
+      - --max-running-requests
+      - "1024"
+      - --stream-interval
+      - "128"
+      - --engram-config
+      - '{"placement":"cpu"}'
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --disaggregation-mode
+      - decode
+    env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
