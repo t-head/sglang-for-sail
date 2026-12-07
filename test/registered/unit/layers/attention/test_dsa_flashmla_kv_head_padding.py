@@ -20,9 +20,7 @@ class TestDSAFlashMLAKVHeadPadding(CustomTestCase):
         with patch("sglang.srt.layers.attention.dsa_backend._is_sail", True):
             for num_heads in head_counts:
                 with self.subTest(num_heads=num_heads):
-                    self.assertEqual(
-                        _flashmla_kv_padded_heads(num_heads), num_heads
-                    )
+                    self.assertEqual(_flashmla_kv_padded_heads(num_heads), num_heads)
 
     def test_other_platforms_keep_flashmla_padding(self):
         cases = ((1, 64), (64, 64), (65, 128), (128, 128), (129, 129))
