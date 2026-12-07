@@ -735,11 +735,16 @@ def forward_mega_moe_local_experts(
             buf.topk_idx,
             buf.topk_weights,
             num_tokens=num_tokens,
-            group_size=32,
+            group_size=0 if experts.mega_moe_mma_type == "int8xint8" else 32,
             mma_type=experts.mega_moe_mma_type,
         )
         output = hidden_states.new_empty((num_tokens, hidden_size), dtype=torch.bfloat16)
-        deep_gemm.fp4_fp4_mega_moe(
+        compute = (
+            deep_gemm.int8_int8_mega_moe
+            if experts.mega_moe_mma_type == "int8xint8"
+            else deep_gemm.fp4_fp4_mega_moe
+        )
+        compute(
             output,
             experts.mega_l1_weights,
             experts.mega_l2_weights,

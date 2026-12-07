@@ -17,7 +17,7 @@ from sglang.srt.layers.amx_utils import (
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -371,6 +371,35 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if _is_sail and get_moe_a2a_backend().is_megamoe():
+            import deep_gemm
+
+            if not hasattr(deep_gemm, "int8_int8_mega_moe"):
+                raise RuntimeError(
+                    "PPU INT8 MegaMoE requires DeepGEMM with int8_int8_mega_moe"
+                )
+            # The checkpoint stores [gate; up] rows and [E, N, 1] scales.
+            # MegaMoE interleaves gate/up weights and scales together once.
+            l1, l2 = deep_gemm.transform_weights_for_mega_moe(
+                (
+                    layer.w13_weight.data.contiguous(),
+                    layer.w13_weight_scale.data.squeeze(-1).contiguous(),
+                ),
+                (
+                    layer.w2_weight.data.contiguous(),
+                    layer.w2_weight_scale.data.squeeze(-1).contiguous(),
+                ),
+                activation="swiglu_step",
+            )
+            layer.w13_weight = Parameter(l1[0], requires_grad=False)
+            layer.w13_weight_scale = Parameter(l1[1], requires_grad=False)
+            layer.w2_weight = Parameter(l2[0], requires_grad=False)
+            layer.w2_weight_scale = Parameter(l2[1], requires_grad=False)
+            layer.mega_l1_weights = (layer.w13_weight.data, layer.w13_weight_scale.data)
+            layer.mega_l2_weights = (layer.w2_weight.data, layer.w2_weight_scale.data)
+            layer.mega_moe_mma_type = "int8xint8"
+            layer._mega_moe_weights_built = True
+            return
         if _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
         else:
