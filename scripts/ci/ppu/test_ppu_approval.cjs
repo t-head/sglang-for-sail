@@ -82,6 +82,34 @@ function fixture(label = "run-ci-ppu") {
   return {github, context, label, pr, timeline, change, repo, branchActivity};
 }
 
+test("approval fails closed when a push or label change races the comment lookup", async () => {
+  for (const mutate of [
+    f => { f.pr.head.sha = other; },
+    f => { f.pr.labels = []; },
+    f => { f.timeline.push({...f.timeline[0], id: 2}); },
+    f => { f.change.id = 2; }, // Same SHA and timestamp, different push.
+    f => { f.change.timestamp = "2026-11-20T10:04:00Z"; },
+  ]) {
+    const f = fixture();
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.timeline[0].id = f.change.id = 1;
+    f.timeline[0].actor.login = "github-actions[bot]";
+    const comment = {
+      node_id: "approval", body: "/approve-ci", user: {login: "maintainer"},
+      created_at: "2026-11-20T10:02:00Z", updated_at: "2026-11-20T10:02:00Z",
+    };
+    f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+    f.github.request = async () => ({data: [structuredClone(f.change)]});
+    f.github.paginate = async route => route === f.github.rest.issues.listEventsForTimeline
+      ? structuredClone(f.timeline) : [comment];
+    f.github.graphql = async () => {
+      mutate(f);
+      return {node: {lastEditedAt: null, body: comment.body, author: comment.user}};
+    };
+    assert.equal(await approved(f), false, String(mutate));
+  }
+});
+
 test("the same approved SHA works for either label notification and bot reruns", async () => {
   for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-cpu-unit"]) {
     const f = fixture(label);
@@ -108,12 +136,14 @@ test("release Fast Sanity authorizes only a fresh, unedited maintainer comment",
   f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
   f.timeline[0].created_at = "2026-11-20T09:55:00Z";
   const comment = {
+    node_id: "approval",
     body: "/approve-ci",
     created_at: "2026-11-20T10:01:00Z",
     updated_at: "2026-11-20T10:01:00Z",
     user: {login: "maintainer"},
   };
   const paginate = f.github.paginate;
+  f.github.graphql = async () => ({node: {lastEditedAt: comment.lastEditedAt ?? null, body: comment.body}});
   const comments = Symbol("comments");
   f.github.rest.issues.listComments = comments;
   f.github.paginate = async (route, args) => route === comments ? [comment] : paginate(route, args);
@@ -121,9 +151,9 @@ test("release Fast Sanity authorizes only a fresh, unedited maintainer comment",
   f.change.timestamp = "2026-11-20T10:02:00Z";
   assert.equal(await approved(f), false, "a force-push back to the same SHA still requires approval");
   f.change.timestamp = "2026-11-20T10:00:00Z";
-  comment.updated_at = "2026-11-20T10:03:00Z";
+  comment.lastEditedAt = "2026-11-20T10:03:00Z";
   assert.equal(await approved(f), false, "an edited comment does not approve");
-  comment.updated_at = comment.created_at;
+  comment.lastEditedAt = null;
   comment.user.login = "contributor";
   assert.equal(await approved(f), false, "an unprivileged commenter does not approve");
   comment.user.login = "maintainer";
@@ -137,6 +167,12 @@ test("release Fast Sanity authorizes only a fresh, unedited maintainer comment",
   assert.equal(await approved(f), false, "approval requires an existing label");
   comment.body = "/tag-and-rerun-ci ppu";
   assert.equal(await approved(f), true, "the maintainer's initial command approves the head");
+  f.github.graphql = async () => ({node: {
+    lastEditedAt: comment.created_at, body: comment.body, author: comment.user,
+  }});
+  assert.equal(await approved(f), false, "same-second edit invalidates approval");
+  f.github.graphql = async () => ({node: null});
+  assert.equal(await approved(f), false, "missing edit history cannot approve");
 });
 
 test("reject stale, missing and withdrawn approvals", async () => {
