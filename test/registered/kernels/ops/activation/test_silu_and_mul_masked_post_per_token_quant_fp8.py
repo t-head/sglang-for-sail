@@ -334,6 +334,10 @@ def test_strided_buffers_preserve_zero_padding(act) -> None:
 
 @pytest.mark.parametrize("act", _ACT_CASES, ids=_ACT_IDS)
 @pytest.mark.parametrize("scale_ue8m0", [False, True])
+@pytest.mark.skipif(
+    is_sail() and get_device_sm() == 80,
+    reason="Triton fp8e4nv is unavailable on 810E",
+)
 def test_moe_routes_match_triton_fallback(act, scale_ue8m0) -> None:
     from sglang.kernels.ops.moe.ep_moe_kernels import (
         silu_and_mul_masked_post_quant_fwd_sail,

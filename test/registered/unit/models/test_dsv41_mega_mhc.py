@@ -2,7 +2,7 @@
 
 Execute the actual HcState and pre/post orchestration, with tensor/kernel and
 msgspec dependencies stubbed. Hardware acceptance tests live in
-test/ppu/unit/test_dsv41_mega_mhc_ppu.py.
+test/registered/ppu/test_dsv41_mega_mhc_ppu.py.
 """
 
 import ast

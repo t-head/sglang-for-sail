@@ -33,10 +33,12 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
 from sglang.kernels.ops.quantization.fp8_bytes import e4m3_from_byte as _e4m3fn_to_float
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import RMSNorm, rope_tail
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# backend-specific: cover this path with the SAIL runtime and device kernels.
+register_ppu_ci(est_time=30, suite="extra-test-1-gpu-ppu")
 
 PAGE_SIZE = 64
 

@@ -68,7 +68,9 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
         "venv",
     }
 )
-POLICY_TIERS = frozenset({"fast_sanity", "model_sanity", "nightly", "release"})
+POLICY_TIERS = frozenset(
+    {"fast_sanity", "model_sanity", "nightly", "release", "light_perf"}
+)
 MAX_DEFAULT_810E_FAST_SANITY = 3
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 _M890_PRECISION_RE = re.compile(
@@ -285,6 +287,10 @@ _ADJACENT_NUMERIC_PLACEHOLDER_RE = re.compile(
     r"\d\{(?:node_rank|master_port|kv_port)\}|\{(?:node_rank|master_port|kv_port)\}\d"
 )
 ALLOWED_CACHE_MODES = frozenset({"sanity_throughput_guard", "prefix_reuse_bench"})
+LIGHT_PERF_METRICS = {
+    "one_batch": {"prefill_throughput", "median_decode_throughput"},
+    "one_batch_server": {"input_throughput", "output_throughput"},
+}
 
 _PROHIBITED_TOKEN_A = "".join(chr(c) for c in (98, 116, 118))
 _PROHIBITED_TOKEN_B = "".join(chr(c) for c in (102, 108, 121, 116, 105, 103, 101, 114))
@@ -2415,6 +2421,7 @@ def _resolve_recipe_from_doc(
     variant: str | None = None,
     hardware: str | None = None,
     preset: str | None = None,
+    case_id: str | None = None,
     cache: str | None = None,
     dummy_weights: bool = False,
     layer_override: Any = _UNSET,
@@ -2432,6 +2439,12 @@ def _resolve_recipe_from_doc(
             f"{recipe_label}: executor only resolves framework='sglang', got {ppu_blk['framework']!r}"
         )
 
+    if policy is None and tier == "light_perf":
+        raise ValidationError("light_perf requires a policy")
+
+    if case_id is not None and tier != "light_perf":
+        raise ValidationError("--case-id is only supported for light_perf")
+
     eff_cache = cache
     eff_dummy = dummy_weights
     eff_layers: int | str | None = None if layer_override is _UNSET else layer_override
@@ -2441,6 +2454,9 @@ def _resolve_recipe_from_doc(
         if variant is not None
         else (policy.get("variant") if policy is not None else None) or "default"
     )
+    benchmark_engine = None
+    benchmark = {}
+    case_benchmark = {}
 
     if policy is not None:
         if tier is None:
@@ -2473,6 +2489,25 @@ def _resolve_recipe_from_doc(
                 if eff_preset is None and st.get("preset"):
                     eff_preset = st["preset"]
                     break
+        elif tier == "light_perf":
+            hardware = tier_cfg["hardware"]
+            eff_variant = tier_cfg["variant"]
+            eff_dummy = tier_cfg["dummy_weights"]
+            case = next(
+                (case for case in tier_cfg["cases"] if case["id"] == case_id), None
+            )
+            if case is None:
+                raise ValidationError("light_perf requires a case ID from the policy")
+            if preset is not None:
+                raise ValidationError(
+                    "light_perf selects the serving preset from the case"
+                )
+            eff_preset = case.get("preset")
+            benchmark_engine = case.get("engine", tier_cfg["engine"])
+            benchmark = tier_cfg.get("benchmark", {})
+            case_benchmark = case.get("benchmark", {})
+            if eff_cache is None:
+                eff_cache = case.get("cache")
 
     variants_blk = recipe.get("variants", {})
     if eff_variant not in variants_blk:
@@ -2548,6 +2583,9 @@ def _resolve_recipe_from_doc(
     for feat_name, flag_on in select_features.items():
         enabled_features[feat_name] = bool(flag_on)
 
+    for name in benchmark.get("disable_features", []):
+        enabled_features[name] = False
+
     features_blk = recipe.get("features", {})
     active_features: list[str] = []
     for feat_name, is_enabled in enabled_features.items():
@@ -2577,8 +2615,15 @@ def _resolve_recipe_from_doc(
         ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
         server_env.update(preset_blk.get("env", {}))
 
+    for overrides in (benchmark, case_benchmark):
+        ordered = _remove_flag_entries(ordered, overrides.get("remove_args", []))
+        ordered = _apply_flag_entries(ordered, overrides.get("args", []))
+
     eff_topology = copy.deepcopy(
-        preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
+        benchmark.get("topology")
+        or preset_blk.get("topology")
+        or var_blk.get("topology")
+        or ppu_blk["topology"]
     )
     if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
         if eff_preset == "pd_prefill":
@@ -2594,7 +2639,9 @@ def _resolve_recipe_from_doc(
     elif eff_cache is not None:
         raise ValidationError(f"unsupported cache value: {eff_cache!r}")
 
-    if include_runner_flags:
+    if tier == "light_perf" and eff_layers is not None:
+        raise ValidationError("light_perf requires the full model")
+    if include_runner_flags and tier != "light_perf":
         ordered = _apply_flag_entries(ordered, ["--enable-metrics"])
     if eff_dummy:
         ordered = _apply_flag_entries(ordered, ["--load-format", "dummy"])
@@ -2631,6 +2678,14 @@ def _resolve_recipe_from_doc(
     )
     eff_identity = _effective_variant_identity(ppu_blk, model_blk, var_blk)
     eff_assets = eff_identity["assets"]
+    if (
+        tier == "light_perf"
+        and assets_map_path is not None
+        and not set(eff_assets.values()) <= assets_map.keys()
+    ):
+        raise ValidationError(
+            f"{recipe_label}: light_perf requires model and tokenizer asset mappings"
+        )
     asset_name = eff_assets["model"]
     bound_hf_model_id = var_blk.get("hf_model_id") or ppu_blk.get("hf_model_id")
     hf_model_id = eff_identity["hf_model_id"]
@@ -2645,19 +2700,26 @@ def _resolve_recipe_from_doc(
         "-I",
         "-B",
         "-m",
-        "sglang.launch_server",
+        f"sglang.benchmark.{benchmark_engine}"
+        if benchmark_engine
+        else "sglang.launch_server",
         "--model-path",
         resolved_model,
         "--tokenizer-path",
         resolved_tokenizer,
-        "--served-model-name",
-        effective_served_name,
-        "--host",
-        host,
-        "--port",
-        str(port),
-        *flags_only,
     ]
+    if tier != "light_perf":
+        argv.extend(
+            [
+                "--served-model-name",
+                effective_served_name,
+                "--host",
+                host,
+                "--port",
+                str(port),
+            ]
+        )
+    argv.extend(flags_only)
 
     ppu_count, dp_val, tp_val, pp_val, attn_dp_val, _ = _compute_sglang_parallelism(
         ordered,
@@ -2694,6 +2756,9 @@ def _resolve_recipe_from_doc(
         digest_payload["distinct_tokenizer"] = resolved_tokenizer
     if cache_revision is not None:
         digest_payload["cache_revision"] = cache_revision
+    if benchmark_engine is not None:
+        digest_payload["benchmark_engine"] = benchmark_engine
+        digest_payload["case_id"] = case_id
     config_digest = hashlib.sha256(
         json.dumps(digest_payload, separators=(",", ":"), sort_keys=True).encode(
             "utf-8"
@@ -2732,6 +2797,14 @@ def _resolve_recipe_from_doc(
         "enabled_features": active_features,
         "layer_override": eff_layers,
         "dummy_weights": eff_dummy,
+        **(
+            {
+                "benchmark_engine": benchmark_engine,
+                "case_id": case_id,
+            }
+            if benchmark_engine
+            else {}
+        ),
     }
     _validate_resolved_topology_and_placeholders(
         result, context=f"{recipe_label}:{eff_variant}:{eff_preset or 'baseline'}"
@@ -3014,6 +3087,7 @@ def resolve_recipe(
     variant: str | None = None,
     hardware: str | None = None,
     preset: str | None = None,
+    case_id: str | None = None,
     cache: str | None = None,
     dummy_weights: bool = False,
     layer_override: Any = _UNSET,
@@ -3043,6 +3117,7 @@ def resolve_recipe(
         variant=variant,
         hardware=hardware,
         preset=preset,
+        case_id=case_id,
         cache=cache,
         dummy_weights=dummy_weights,
         layer_override=layer_override,
@@ -3052,7 +3127,7 @@ def resolve_recipe(
         port=port,
         served_model_name=served_model_name,
     )
-    if resolved["preset"] in {"pd_prefill", "pd_decode"}:
+    if tier != "light_perf" and resolved["preset"] in {"pd_prefill", "pd_decode"}:
         peer_preset = (
             "pd_decode" if resolved["preset"] == "pd_prefill" else "pd_prefill"
         )
@@ -3875,6 +3950,136 @@ def _validate_stage_cache_rules(
                 )
 
 
+def _validate_benchmark_overrides(overrides, *, context: str, recipe=None) -> None:
+    keys = {"args", "remove_args"}
+    if recipe is not None:
+        keys |= {"disable_features", "topology"}
+    _check_keys(overrides, allowed=keys, required=set(), context=context)
+    _validate_flag_list(overrides.get("args", []), context=f"{context}.args")
+    for flag in _check_str_list(overrides.get("remove_args", []), context=context):
+        if not re.fullmatch(r"--[a-z0-9][a-z0-9-]*", flag):
+            raise ValidationError(f"{context}: remove_args must contain flag names")
+    if "disable_features" in overrides:
+        disabled = _check_str_list(overrides["disable_features"], context=context)
+        if set(disabled) - recipe.get("features", {}).keys():
+            raise ValidationError(f"{context}: unknown feature in disable_features")
+    if "topology" in overrides:
+        _validate_topology_block(overrides["topology"], context=f"{context}.topology")
+
+
+def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> None:
+    keys = {"engine", "hardware", "variant", "dummy_weights", "cases"}
+    _check_keys(
+        tier,
+        allowed=keys | {"benchmark"},
+        required=keys,
+        context=context,
+    )
+    if tier["engine"] not in tuple(LIGHT_PERF_METRICS) or tier["hardware"] not in (
+        "zhenwu_810e",
+        "zhenwu_m890",
+    ):
+        raise ValidationError(f"{context}: invalid engine or hardware")
+    if type(tier["dummy_weights"]) is not bool:
+        raise ValidationError(f"{context}: dummy_weights must be a boolean")
+    if recipe_path is None:
+        raise ValidationError(f"{context}: requires a recipe")
+    recipe = _load_yaml(recipe_path)
+    _validate_benchmark_overrides(
+        tier.get("benchmark", {}), context=f"{context}.benchmark", recipe=recipe
+    )
+    if not isinstance(tier["variant"], str) or tier["variant"] not in recipe.get(
+        "variants", {}
+    ):
+        raise ValidationError(f"{context}: unknown recipe variant")
+    cases = tier["cases"]
+    if not isinstance(cases, list) or not cases:
+        raise ValidationError(f"{context}: cases must be a nonempty list")
+    seen = set()
+    for index, case in enumerate(cases):
+        location = f"{context}.cases[{index}]"
+        keys = {"id", "input", "threshold"}
+        _check_keys(
+            case,
+            allowed=keys | {"engine", "cache", "preset", "benchmark"},
+            required=keys,
+            context=location,
+        )
+        engine = case.get("engine", tier["engine"])
+        if engine not in tuple(LIGHT_PERF_METRICS) or case.get("cache") not in (
+            None,
+            "enabled",
+            "disabled",
+        ):
+            raise ValidationError(f"{location}: invalid benchmark engine or cache")
+        case_id = case["id"]
+        if (
+            not isinstance(case_id, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", case_id)
+            or case_id in seen
+        ):
+            raise ValidationError(f"{location}: expected a unique case ID")
+        seen.add(case_id)
+        if "preset" in case:
+            preset = case["preset"]
+            if not isinstance(preset, str) or preset not in recipe.get("presets", {}):
+                raise ValidationError(f"{location}: unknown recipe preset")
+        _validate_benchmark_overrides(
+            case.get("benchmark", {}), context=f"{location}.benchmark"
+        )
+        keys = {"batch_size", "input_len", "output_len"}
+        shape = _check_keys(
+            case["input"], allowed=keys, required=keys, context=location
+        )
+        lengths = shape["input_len"]
+        if (
+            not isinstance(lengths, list)
+            or not lengths
+            or any(type(n) is not int or n <= 0 for n in lengths)
+            or len(set(lengths)) != len(lengths)
+            or any(
+                type(shape[key]) is not int or shape[key] <= 0
+                for key in ("batch_size", "output_len")
+            )
+        ):
+            raise ValidationError(f"{location}: expected positive, distinct shapes")
+        keys = {"metric", "min_tokens_per_s"}
+        threshold = _check_keys(
+            case["threshold"],
+            allowed=keys | {"allowed_drop_ratio"},
+            required=keys,
+            context=location,
+        )
+        metric = threshold["metric"]
+        floor = threshold["min_tokens_per_s"]
+        allowed_drop = threshold.get("allowed_drop_ratio", 0)
+        if isinstance(floor, dict):
+            if any(type(length) is not int for length in floor) or set(floor) != set(
+                lengths
+            ):
+                raise ValidationError(
+                    f"{location}: throughput thresholds must cover every input length"
+                )
+            floors = floor.values()
+        else:
+            floors = (floor,)
+        if (
+            not isinstance(metric, str)
+            or metric not in LIGHT_PERF_METRICS[engine]
+            or (
+                metric in ("median_decode_throughput", "output_throughput")
+                and shape["output_len"] <= 1
+            )
+            or type(allowed_drop) not in (int, float)
+            or not 0 <= allowed_drop < 1
+            or any(
+                type(value) not in (int, float) or not 0 < value < math.inf
+                for value in floors
+            )
+        ):
+            raise ValidationError(f"{location}: invalid throughput threshold")
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -3987,6 +4192,10 @@ def validate_policy_structure(
                 f"{context}.replaces_legacy_cases requires tiers.model_sanity"
             )
     if tiers:
+        if "light_perf" in tiers:
+            _validate_light_perf(
+                tiers["light_perf"], recipe_path, context=f"{context}.tiers.light_perf"
+            )
         if "fast_sanity" in tiers:
             fs = _check_keys(
                 tiers["fast_sanity"],
@@ -4495,6 +4704,7 @@ def validate_paths(
 
     repo_root_res = REPO_ROOT.resolve()
     recipe_items: list[tuple[Path, dict[str, Any]]] = []
+    expanded_flag_sets: list[tuple[str, list[str]]] = []
     default_810e_fast_policies: list[str] = []
     validated: list[str] = []
 
@@ -4521,6 +4731,19 @@ def validate_paths(
             validate_dataset_structure(doc, context=str(path))
         elif schema == POLICY_SCHEMA:
             validate_policy_structure(doc, context=str(path), base_dir=REPO_ROOT)
+            if "light_perf" in doc.get("tiers", {}):
+                recipe_path = REPO_ROOT / doc["recipe"]
+                recipe = _load_yaml(recipe_path)
+                for case in doc["tiers"]["light_perf"]["cases"]:
+                    config = _resolve_recipe_from_doc(
+                        recipe,
+                        recipe_label=str(recipe_path),
+                        policy=doc,
+                        policy_label=str(path),
+                        tier="light_perf",
+                        case_id=case["id"],
+                    )
+                    expanded_flag_sets.append((f"{path}:{case['id']}", config["flags"]))
             if (
                 doc.get("hardware") == "zhenwu_810e"
                 and "fast_sanity" in doc.get("tiers", {})
@@ -4552,7 +4775,6 @@ def validate_paths(
             "for on-change-only 810E policies"
         )
 
-    expanded_flag_sets: list[tuple[str, list[str]]] = []
     checked_combinations = 0
     for rpath, rdoc in recipe_items:
         if rdoc["ppu"]["framework"] != "sglang":
@@ -4567,7 +4789,7 @@ def validate_paths(
 
     parser_checked = False
     checked_flag_sets = 0
-    if recipe_items and sglang_parser_mode != "skip":
+    if expanded_flag_sets and sglang_parser_mode != "skip":
         active_parser = parser
         if active_parser is None:
             try:
@@ -5569,6 +5791,7 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("--variant", default=None)
     res.add_argument("--hardware", default=None)
     res.add_argument("--preset", default=None)
+    res.add_argument("--case-id", help="Case ID for the light_perf policy tier")
     res.add_argument("--cache", choices=["enabled", "disabled"], default=None)
     res.add_argument("--dummy-weights", action="store_true")
     res.add_argument("--layer-override", type=_parse_layer_override_cli, default=_UNSET)
@@ -5629,6 +5852,7 @@ def main(argv: list[str] | None = None) -> int:
                 variant=args.variant,
                 hardware=args.hardware,
                 preset=args.preset,
+                case_id=args.case_id,
                 cache=args.cache,
                 dummy_weights=args.dummy_weights,
                 layer_override=args.layer_override,

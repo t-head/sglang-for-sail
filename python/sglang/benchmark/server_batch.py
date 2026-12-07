@@ -1444,6 +1444,9 @@ def run_benchmark(server_args: ServerArgs, bench_args: ServerBatchArgs):
 
 
 def cli_main():
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     ServerBatchArgs.add_cli_args(parser)

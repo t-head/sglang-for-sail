@@ -14,6 +14,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from recipe_diagnostics import PHASES
+from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE
 
 MODEL_POLICY_ROOT = Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
 
@@ -60,6 +61,12 @@ BASE = {
     "config_digest",
     "parser_checked",
     "sse_verified",
+}
+LIGHT_PERF_THROUGHPUT_METRICS = {
+    "prefill_throughput",
+    "median_decode_throughput",
+    "input_throughput",
+    "output_throughput",
 }
 
 
@@ -356,14 +363,23 @@ def validate(payload):
         if payload["board"] != "OAM-810E":
             raise ValueError("unexpected Recipe board")
         meta.add("board")
-    tier_fields = {"fast_sanity": FAST, "model_sanity": NIGHTLY}.get(tier)
+    tier_fields = {
+        "fast_sanity": FAST,
+        "model_sanity": NIGHTLY,
+        "light_perf": {"case_status"},
+        "unit_test": {"failed_tests"},
+    }.get(tier)
     if tier_fields is None or set(payload) - (meta | BASE | tier_fields):
         raise ValueError("unexpected result field")
     policy_path = _model_policy_root() / f"{payload['model']}.yaml"
     if (
         payload["schema"] != "ppu-sanity/v1"
         or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", payload["model"])
-        or not policy_path.is_file()
+        or not (
+            re.fullmatch(r"ppu-unit-(?:810e-)?[01]", payload["model"])
+            if tier == "unit_test"
+            else policy_path.is_file()
+        )
         or payload["route"] not in ALLOWED_ROUTES
         or not re.fullmatch(r"[0-9a-f]{40}", payload["source_sha"])
         or payload["outcome"] not in {"pass", "fail"}
@@ -374,6 +390,24 @@ def validate(payload):
         contract = _policy_contract(policy_path)
         expected_board = contract["expected_board"]
         expected_golden_score = contract["expected_golden_score"]
+    elif tier == "unit_test":
+        expected_board = (
+            "OAM-810E" if payload["model"].startswith("ppu-unit-810e-") else "ZW-M890P"
+        )
+        expected_golden_score = None
+        failures = payload.get("failed_tests", [])
+        if (
+            not isinstance(failures, list)
+            or any(
+                not isinstance(case, str)
+                or len(case) > 256
+                or not TEST_CASE.fullmatch(case)
+                for case in failures
+            )
+            or len(failures) != len(set(failures))
+            or (failures and payload["outcome"] == "pass")
+        ):
+            raise ValueError("invalid PPU unit test failures")
     else:
         expected_board = _policy_header(policy_path)["expected_board"]
         expected_golden_score = None
@@ -443,6 +477,36 @@ def validate(payload):
         or not 0 <= payload["gsm8k_correct"] <= 1319
     ):
         raise ValueError("invalid correct count")
+    if tier == "light_perf" and "case_status" in payload:
+        cases = payload["case_status"]
+        if (
+            not isinstance(cases, dict)
+            or not cases
+            or any(
+                not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", name)
+                or type(passed) is not bool
+                for name, passed in cases.items()
+            )
+        ):
+            raise ValueError("invalid light performance evidence")
+    if payload["outcome"] == "pass" and tier in {"light_perf", "unit_test"}:
+        required = (meta - {"failure_phase", "runtime_versions"}) | {
+            "queue_s",
+            "outcome",
+        }
+        if tier == "light_perf":
+            required.add("case_status")
+        if (
+            not required <= payload.keys()
+            or "failure_phase" in payload
+            or not payload["private_retention"]
+            or (tier == "light_perf" and not all(payload["case_status"].values()))
+            or (
+                payload["route"] == "prebuilt-image"
+                and "sglang" not in payload.get("runtime_versions", {})
+            )
+        ):
+            raise ValueError(f"passing {tier} result lacks evidence")
     if tier == "model_sanity" and expected_golden_score is None:
         if (
             payload.get("baseline_established") is True
@@ -452,7 +516,7 @@ def validate(payload):
             raise ValueError(
                 "missing checked-in golden cannot claim a golden comparison"
             )
-    if payload["outcome"] == "pass":
+    if payload["outcome"] == "pass" and tier in {"fast_sanity", "model_sanity"}:
         collecting_baseline = (
             tier == "model_sanity"
             and expected_golden_score is None
@@ -526,8 +590,58 @@ def validate(payload):
             raise ValueError("passing nightly result did not meet golden gate")
 
 
+def write_light_perf_throughput(output, throughput):
+    output.write(
+        "| Case | Batch size | Input tokens | Output tokens | Metric | Throughput (token/s) |\n"
+        "| --- | ---: | ---: | ---: | --- | ---: |\n"
+    )
+    for name, result in sorted(throughput.items()):
+        for row in result["rows"]:
+            output.write(
+                f"| `{name}` | {row['batch_size']} | {row['input_len']} | "
+                f"{row['output_len']} | `{result['metric']}` | {row['tokens_per_s']:.2f} |\n"
+            )
+    output.write("\n")
+
+
+def validate_light_perf_throughput(throughput, case_status):
+    if (
+        type(throughput) is not dict
+        or not throughput
+        or throughput.keys() - case_status.keys()
+    ):
+        raise ValueError("invalid Light Perf throughput cases")
+    shape_fields = ("batch_size", "input_len", "output_len")
+    for result in throughput.values():
+        if (
+            type(result) is not dict
+            or set(result) != {"metric", "rows"}
+            or result["metric"] not in LIGHT_PERF_THROUGHPUT_METRICS
+            or type(result["rows"]) is not list
+            or not result["rows"]
+        ):
+            raise ValueError("invalid Light Perf throughput metric")
+        for row in result["rows"]:
+            if (
+                type(row) is not dict
+                or set(row) != {*shape_fields, "tokens_per_s"}
+                or any(
+                    type(row[key]) is not int or row[key] <= 0 for key in shape_fields
+                )
+                or type(row["tokens_per_s"]) not in (int, float)
+                or not 0 <= row["tokens_per_s"] < math.inf
+            ):
+                raise ValueError("invalid Light Perf throughput measurement")
+
+
 def publish(payload, artifact, summary, console):
+    payload = payload.copy()
+    throughput = (
+        payload.pop("throughput", None) if payload.get("tier") == "light_perf" else None
+    )
     validate(payload)
+    if throughput is not None:
+        validate_light_perf_throughput(throughput, payload.get("case_status", {}))
     canonical = json.dumps(payload, sort_keys=True, allow_nan=False)
     artifact.parent.mkdir(parents=True, exist_ok=True)
     with artifact.open("x", encoding="utf-8") as output:
@@ -538,7 +652,19 @@ def publish(payload, artifact, summary, console):
             if payload["schema"] == LEGACY_SCHEMA
             else "PPU Recipe Sanity"
         )
-        output.write(f"## {title}\n\n```json\n" + canonical + "\n```\n")
+        if payload.get("tier") == "light_perf":
+            title = "PPU Light Performance"
+        elif payload.get("tier") == "unit_test":
+            title = "PPU Unit Tests"
+        output.write(f"## {title}\n\n")
+        if throughput is not None:
+            write_light_perf_throughput(output, throughput)
+        if payload.get("failed_tests"):
+            output.write("### Failed tests\n\n")
+            for case in payload["failed_tests"]:
+                output.write(f"- `{case}`\n")
+            output.write("\n")
+        output.write("```json\n" + canonical + "\n```\n")
     print(canonical, file=console)
 
 
@@ -571,9 +697,14 @@ def main():
     if not args.verify_only and (args.artifact is None or args.summary is None):
         parser.error("publishing requires the artifact and summary paths")
     try:
-        if args.source.stat().st_size > 8192 or args.source.is_symlink():
+        size = args.source.stat().st_size
+        if size > MAX_UNIT_TEST_SUMMARY_BYTES or args.source.is_symlink():
             raise ValueError("invalid result file")
         record = json.loads(args.source.read_text())
+        if size > 8192 and (
+            not isinstance(record, dict) or record.get("tier") != "unit_test"
+        ):
+            raise ValueError("invalid result file")
         if args.verify_only:
             validate(record)
             if record["source_sha"] != os.environ["PPU_CI_SOURCE_SHA"]:
