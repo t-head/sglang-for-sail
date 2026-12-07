@@ -79,6 +79,12 @@ class Step5Indexer(nn.Module):
         self.layer_id = layer_id
         self.hidden_size = hidden_size
         self.index_head_dim = index_head_dim
+        if index_tp_size <= 0 or tp_size < index_tp_size or tp_size % index_tp_size:
+            raise ValueError(
+                "Step5 indexer requires attention TP to be a positive multiple "
+                f"of its {index_tp_size} provider groups; got attention TP={tp_size}. "
+                "Multiple index providers per rank are not implemented."
+            )
         self.provider_rank = tp_rank // (tp_size // index_tp_size)
         self.num_heads = num_index_heads // index_tp_size
         self.weight_scale = self.num_heads**-0.5
