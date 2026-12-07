@@ -207,6 +207,11 @@ class HcReadCall(HcRead):
                 if self.attention
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
+            ppu_routed_mxfp4_target=(
+                None
+                if self.attention
+                else mhc.ppu_routed_mxfp4_target_of(self.layer)
+            ),
             extend=mhc.is_local_extend(self.batch),
         )
 

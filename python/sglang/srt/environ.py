@@ -2231,6 +2231,8 @@ class Envs:
     SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD = EnvBool(False)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
+    # Emit pre-quantized MXFP4 activations + E8M0 scales from MegaMHC into the MegaMoE workspace on SAIL SM89+.
+    SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4 = EnvBool(_default_sail)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)

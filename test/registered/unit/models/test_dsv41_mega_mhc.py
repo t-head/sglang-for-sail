@@ -140,6 +140,7 @@ def adapter_namespace():
             empty_like=lambda t, dtype=None: Tensor(
                 t.shape, dtype or t.dtype, t.device
             ),
+            uint8="u8",
             empty=lambda shape, **kw: Tensor(shape, kw["dtype"], kw["device"]),
         ),
         "functools": functools,
@@ -220,6 +221,50 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
                 self.ns["_is_sail"] = False
                 self.batch.forward_mode.is_target_verify = lambda: True
                 self.assertFalse(gate(self.batch, x, 20))
+
+    def test_full_m_shared_add_and_routed_mxfp4_capability_gates(self):
+        gate = self.ns["can_defer_mega_mhc_shared_add"]
+        envs = self.ns["envs"]
+        self.backend._C.mega_mhc_supports_shared_expert = True
+        self.ns["_has_mega_mhc_shared_expert_any"].cache_clear()
+        self.ns["_has_mega_mhc_shared_expert_256"].cache_clear()
+        with (
+            envs.SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True),
+        ):
+            # Decode / Draft M=192
+            self.batch.forward_mode.is_extend_without_speculative = lambda: False
+            self.batch.forward_mode.is_decode = lambda: True
+            self.assertTrue(gate(self.batch, Tensor((192, 5120)), 20))
+            # Prefill M=4096 and M=32768
+            self.batch.forward_mode.is_decode = lambda: False
+            self.batch.forward_mode.is_extend_without_speculative = lambda: True
+            self.assertTrue(gate(self.batch, Tensor((4096, 5120)), 20))
+            self.assertTrue(gate(self.batch, Tensor((32768, 5120)), 20))
+            self.assertFalse(gate(self.batch, Tensor((192, 4096)), 20))
+
+        # Routed MXFP4 fusion requires y_fp4/y_fp4_sf binding + prequant_fp4 capability
+        with envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True):
+            self.ns["supports_routed_mxfp4_fusion"].cache_clear()
+            self.assertFalse(self.ns["supports_routed_mxfp4_fusion"]())
+            self.backend.mega_mhc.__doc__ = "mega_mhc(..., y_fp4: Tensor, y_fp4_sf: Tensor)"
+            self.backend._C.mega_moe_supports_prequant_fp4 = True
+            self.ns["supports_routed_mxfp4_fusion"].cache_clear()
+            self.assertTrue(self.ns["supports_routed_mxfp4_fusion"]())
+            args = inputs(192)
+            y_fp4 = Tensor((192, 2560), "u8")
+            y_fp4_sf = Tensor((192, 160), "u8")
+            res = self.ns["try_mhc_mega_boundary"](
+                *args, 1e-6, 1e-6, 1e-6, 20,
+                shared_expert=Tensor((192, 5120)),
+                y_fp4=y_fp4,
+                y_fp4_sf=y_fp4_sf,
+            )
+        self.assertIsNotNone(res)
+        kw = self.backend.mega_mhc.call_args.kwargs
+        self.assertIs(kw["y_fp4"], y_fp4)
+        self.assertIs(kw["y_fp4_sf"], y_fp4_sf)
 
     def test_sail_sm80_and_newer_and_nvidia_sm10x(self):
         with self.env.override(True):
@@ -536,6 +581,40 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.boundary(args, next_boundary=False)
             self.assertEqual(x.added, [shared])
             self.backend.mega_mhc.assert_not_called()
+
+    def test_routed_mxfp4_boundary_tags_normalized_rows_only_when_unpadded(self):
+        self.backend.mega_mhc.__doc__ = "mega_mhc(..., y_fp4: Tensor, y_fp4_sf: Tensor)"
+        self.backend._C.mega_moe_supports_prequant_fp4 = True
+        self.ns["supports_routed_mxfp4_fusion"].cache_clear()
+        self.cfg = self.cfg._replace(sinkhorn_iters=20)
+        self.hc = self.hc._replace(cfg=self.cfg)
+        buf = object()
+        y_fp4 = Tensor((192, 2560), "u8")
+        y_fp4_sf = Tensor((192, 160), "u8")
+        self.next = self.next._replace(
+            hc=self.hc,
+            ppu_routed_mxfp4_target=lambda rows, dev: (buf, y_fp4, y_fp4_sf),
+        )
+        graph_utils = ModuleType("sglang.srt.layers.attention.graph_utils")
+        graph_utils.padded_extend_real_tokens = lambda rows, batch: None
+        with (
+            self.env.override(True),
+            self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True),
+            patch.dict(sys.modules, {graph_utils.__name__: graph_utils}),
+        ):
+            state = self.boundary(inputs(192))
+            self.assertEqual(
+                getattr(state.input.rows, "_ppu_mhc_routed_mxfp4", None),
+                (buf, 192, y_fp4_sf),
+            )
+            # Padded extend declines routed MXFP4 emission cleanly
+            self.backend.mega_mhc.reset_mock()
+            graph_utils.padded_extend_real_tokens = lambda rows, batch: 128
+            state_padded = self.boundary(inputs(192))
+            self.assertIsNone(
+                getattr(state_padded.input.rows, "_ppu_mhc_routed_mxfp4", None)
+            )
+            self.assertNotIn("y_fp4", self.backend.mega_mhc.call_args.kwargs)
 
     def test_transport_preserves_split_only_with_unchanged_local_rows(self):
         def init(transport, layer, hidden_states, batch, *args, **kwargs):
