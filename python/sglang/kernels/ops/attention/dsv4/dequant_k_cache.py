@@ -78,15 +78,34 @@ def dequantize_k_cache_paged_dsv4(
         quant_k_cache: (num_pages, bytes_per_page_padded) uint8.
         page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
         page_size: number of tokens per page.
-        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
-            May be a slice of a larger workspace; the kernel uses out.stride(0)
-            so contiguous-along-dim-0 slices work.
+        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) destination.
+            A uniform FP8 cache also accepts E4M3 output. The kernel uses
+            out.stride(0), so slices of a larger workspace are supported.
         layout: the cache's :class:`KVLayout`.
 
     Returns:
-        (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
+        (num_tokens, 1, DIM_NOPE + DIM_ROPE) with the destination dtype.
     """
     layout = KVLayout.parse(layout)
+    if (
+        layout is KVLayout.UNIFORM_FP8
+        and out is not None
+        and out.dtype == torch.float8_e4m3fn
+    ):
+        assert quant_k_cache.is_contiguous()
+        assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
+        assert quant_k_cache.shape[1] == page_size * 512
+        num_tokens = page_table_1_flattened.shape[0]
+        assert out.shape == (num_tokens, 1, 512)
+        if num_tokens:
+            _gather_uniform_fp8_to_e4m3[(num_tokens,)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                page_table_1_flattened,
+                out,
+                out.stride(0),
+                num_warps=4,
+            )
+        return out
     if layout is not KVLayout.V4:
         return dequantize_k_cache_paged_v41(
             quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
@@ -378,6 +397,17 @@ def _dequantize_k_cache_paged_kernel(
         rope_data,
         mask=tmask[:, None],
     )
+
+
+@triton.jit
+def _gather_uniform_fp8_to_e4m3(CACHE, IDS, OUT, STRIDE: tl.constexpr):
+    row = tl.program_id(0)
+    index = tl.load(IDS + row).to(tl.int64)
+    columns = tl.arange(0, 512)
+    value = tl.load(CACHE + index * 512 + columns)
+    # Preserve the old BF16 round-trip without materializing a BF16 workspace.
+    rounded = value.to(tl.bfloat16).to(OUT.dtype.element_ty)
+    tl.store(OUT + row * STRIDE + columns, rounded)
 
 
 @triton.jit
