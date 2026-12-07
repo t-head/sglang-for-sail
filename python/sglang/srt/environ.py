@@ -1722,6 +1722,7 @@ class Envs:
     SGLANG_SAIL_DEEPEP_RECV_HOOK = EnvBool(True)
     # Override MNNVL FABRIC support detection for DeepEP on PPU.
     SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED = EnvBool(True)
+    SGLANG_ENABLE_SAIL_P2P_HC_FUSION = EnvBool(False)
 
     # NIXL-EP
     SGLANG_NIXL_EP_BF16_DISPATCH = EnvBool(False)
