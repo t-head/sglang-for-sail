@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.communication import sail_hc_fusion
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_hidden_states,
@@ -1891,18 +1892,20 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+        )
+        state.ffn_input_fusions = sail_hc_fusion.ffn_input_fusions(self, state)
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-            ).residual_ops(),
+            state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -1916,9 +1919,14 @@ class Qwen4ExpLayerExtensionMixin:
             norms
             if get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
-            and get_parallel().moe_ep_size == 1
-            and not get_attn_tp_context().input_scattered
-            and get_moe_a2a_backend().is_none()
+            and (
+                sail_hc_fusion.enabled()
+                or (
+                    get_parallel().moe_ep_size == 1
+                    and not get_attn_tp_context().input_scattered
+                    and get_moe_a2a_backend().is_none()
+                )
+            )
             else None
         )
         try:
@@ -2299,6 +2307,8 @@ class Qwen4ExpAttentionDecoderLayer(
             else:
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)
+        if (rs_out := sail_hc_fusion.try_o_proj(attn_output, self.o_proj)) is not None:
+            return rs_out
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -2405,6 +2415,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )
+        sail_hc_fusion.attach_model(self, config, is_nextn=is_nextn)
 
     def prewarm_fused_hc(self) -> None:
         # Every layer's HC sites share one kernel specialization; the mixer has no inject.
@@ -2493,7 +2504,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_layer = self.layers[i + 1]
                     if next_layer.ple is None:
                         next_norm = next_layer.attn_hyper_connection.hc_norm
-                elif self.pp_group.is_last_rank:
+                elif (
+                    self.pp_group.is_last_rank
+                    and get_parallel().moe_ep_size == 1
+                    and not get_attn_tp_context().input_scattered
+                ):
                     next_norm = self.hyper_connection_mixer.hc_norm
                 with (
                     get_global_expert_distribution_recorder().with_current_layer(i),
