@@ -8,6 +8,9 @@ on:
       ref:
         type: string
         default: ''
+      allow_release_target:
+        type: boolean
+        default: false
     outputs:
       approved:
         value: ${{ jobs.approval.outputs.approved }}
@@ -34,6 +37,7 @@ jobs:
         env:
           WORKLOAD_LABEL: ${{ inputs.label }}
           CANDIDATE_REF: ${{ inputs.ref }}
+          ALLOW_RELEASE_TARGET: ${{ inputs.allow_release_target }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
           PPU_CI_ALLOWED_DISPATCH_BOTS: ${{ vars.PPU_CI_ALLOWED_DISPATCH_BOTS }}
         with:
@@ -44,6 +48,7 @@ jobs:
               context,
               label: process.env.WORKLOAD_LABEL,
               ref: process.env.CANDIDATE_REF,
+              allowReleaseTarget: process.env.ALLOW_RELEASE_TARGET === "true",
               workflowSha: process.env.WORKFLOW_SHA,
               allowedDispatchBots: process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || '',
             });

@@ -5,18 +5,16 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.utils import get_device_sm, is_sail
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
-pytestmark = [
-    pytest.mark.skipif(not is_sail(), reason="SAIL-only kernel"),
-    pytest.mark.skipif(
-        get_device_sm() < 89,
-        reason="The e2m1 conversion PTX instructions require SM89+ devices",
-    ),
-]
+pytestmark = pytest.mark.skipif(not is_sail(), reason="PPU-only kernel")
+_REQUIRES_MXFP4_CONVERSION = pytest.mark.skipif(
+    is_sail() and get_device_sm() == 80,
+    reason="MXFP4 conversion instructions are unavailable on 810E",
+)
 
 
 _TP_SHAPES = [
@@ -48,6 +46,7 @@ _TP_SHAPES = [
 
 @pytest.mark.parametrize("N,H", _TP_SHAPES)
 @pytest.mark.parametrize("swiglu_limit", [None, 4.0, 8.0, 12.0])
+@_REQUIRES_MXFP4_CONVERSION
 def test_shapes(N: int, H: int, swiglu_limit: float | None) -> None:
     from sglang.kernels.ops.activation.silu_mul_quant import (
         silu_and_mul_post_quant_mxfp4,
@@ -71,10 +70,12 @@ def test_shapes(N: int, H: int, swiglu_limit: float | None) -> None:
     "valid_rows", [2, 1, 0], ids=["all-valid", "mixed", "all-invalid"]
 )
 @pytest.mark.parametrize("H,block_n,limit", [(256, 256, None), (96, 128, 8.0)])
+@_REQUIRES_MXFP4_CONVERSION
 def test_valid_prefix(valid_rows, H, block_n, limit) -> None:
     _check_valid_prefix(2, valid_rows, H, block_n, limit)
 
 
+@_REQUIRES_MXFP4_CONVERSION
 def test_valid_prefix_across_token_stride() -> None:
     # With a row stride of 4, block 0 processes rows 0 and 4; rows 5–7 are padding.
     _check_valid_prefix(8, 5, H=512, block_n=512, limit=None)
@@ -91,6 +92,7 @@ def test_valid_prefix_across_token_stride() -> None:
     ],
     ids=["too-short", "too-long", "wrong-dtype", "noncontiguous", "wrong-device"],
 )
+@_REQUIRES_MXFP4_CONVERSION
 def test_jit_rejects_invalid_row_experts(
     expert_rows, dtype, device, stride, error
 ) -> None:
@@ -154,6 +156,7 @@ def test_empty() -> None:
     assert out_scale_view.shape == (0, S_valid)
 
 
+@_REQUIRES_MXFP4_CONVERSION
 def test_determinism() -> None:
     from sglang.kernels.ops.activation.silu_mul_quant import (
         silu_and_mul_post_quant_mxfp4,
@@ -170,6 +173,7 @@ def test_determinism() -> None:
         )
 
 
+@_REQUIRES_MXFP4_CONVERSION
 def test_clamp_no_op() -> None:
     from sglang.kernels.ops.activation.silu_mul_quant import (
         silu_and_mul_post_quant_mxfp4,
@@ -187,6 +191,7 @@ def test_clamp_no_op() -> None:
     assert match_s > 0.98, f"scale match {match_s:.4f} < 0.98"
 
 
+@_REQUIRES_MXFP4_CONVERSION
 def test_scale_layout_for_deepgemm() -> None:
     """Verify scale output layout matches DeepGemm grouped GEMM expectations.
 
@@ -215,6 +220,7 @@ def test_scale_layout_for_deepgemm() -> None:
     ), f"Expected stride (1, {N}), got {out_scale.stride()}"
 
 
+@_REQUIRES_MXFP4_CONVERSION
 def test_scale_layout_nonaligned() -> None:
     """Verify scale layout for non-aligned H (Minimax TP=16: H=96)."""
     from sglang.kernels.ops.activation.silu_mul_quant import (
@@ -234,6 +240,7 @@ def test_scale_layout_nonaligned() -> None:
     assert out_quant.shape == (N, H // 2)  # = (32, 48)
 
 
+@_REQUIRES_MXFP4_CONVERSION
 def test_large_scale() -> None:
     """Large-scale stress test with many tokens."""
     from sglang.kernels.ops.activation.silu_mul_quant import (
