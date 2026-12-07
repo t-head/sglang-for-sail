@@ -1449,7 +1449,7 @@ class DeepseekSparseAttnBackend(
             begin_page_broadcast is not None
             and forward_batch.forward_mode.is_extend()
             and can_dsa_prefill_cp_interleave(forward_batch)
-            and self.real_page_size == 64
+            and self.real_page_span == 64
             and self.dsa_index_kpool == 1
         ):
             begin_page_broadcast(page_table, cache_seqlens_int32)

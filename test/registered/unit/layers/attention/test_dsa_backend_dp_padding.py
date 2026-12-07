@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.dsa_backend import (
 )
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.mem_cache.layer_split_batch_pages import build_batch_page_ids
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -21,6 +22,56 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestDSABackendDPPadding(CustomTestCase):
+    def test_cp_batch_page_plan_uses_current_page_span(self):
+        """CP prefill must build its page plan without reading a removed attribute."""
+
+        class DispatchReached(Exception):
+            pass
+
+        def stop_at_dispatch(_batch):
+            raise DispatchReached
+
+        table = torch.stack((torch.arange(128, 192), torch.arange(320, 384)))
+        lengths = torch.tensor([64, 64])
+        batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=lengths,
+            seq_lens_cpu=lengths,
+            req_pool_indices=torch.tensor([0, 1]),
+            forward_mode=ForwardMode.EXTEND,
+        )
+        for span in (64, 128):
+            with self.subTest(span=span):
+                plans = []
+
+                def begin_page_broadcast(page_table, seq_lens):
+                    plans.append(build_batch_page_ids(page_table, seq_lens, 64, 6))
+
+                backend = SimpleNamespace(
+                    token_to_kv_pool=SimpleNamespace(
+                        begin_batch_page_broadcast=begin_page_broadcast,
+                    ),
+                    req_to_token_pool=SimpleNamespace(req_to_token=table),
+                    _kv_shard_pool=None,
+                    physical_page_size=64,
+                    real_page_span=span,
+                    dsa_index_kpool=1,
+                    set_dsa_prefill_impl=stop_at_dispatch,
+                )
+                with (
+                    patch(
+                        "sglang.srt.layers.attention.dsa_backend.can_dsa_prefill_cp_interleave",
+                        return_value=True,
+                    ),
+                    self.assertRaises(DispatchReached),
+                ):
+                    DeepseekSparseAttnBackend.init_forward_metadata(backend, batch)
+                if span == 64:
+                    self.assertEqual(len(plans), 1)
+                    torch.testing.assert_close(plans[0], torch.tensor([0, 2, 5]))
+                else:
+                    self.assertEqual(plans, [])
+
     def test_dcp_gather_preserves_complete_token_rows(self):
         """BF16 DCP rows must not be split in half by the byte transport."""
         for sail, dtype in (
