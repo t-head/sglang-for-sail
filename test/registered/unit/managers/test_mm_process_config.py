@@ -647,6 +647,21 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
             self.assertLessEqual(pool.data_start, memory_size // 2)
             self.assertGreater(pool.usable_size, 0)
 
+    def test_wide_layout_keeps_half_the_budget_above_metadata_size(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        # One alignment step above the 288 KiB metadata must not collapse the data region.
+        memory_size = 288 * 1024 + memory_pool.DATA_ALIGNMENT
+        pool = self._build_pool(
+            memory_pool,
+            control_word_bytes=8,
+            memory_size=memory_size,
+            consumer_count=8,
+        )
+        self.assertLess(pool.max_inflight_slices, 4096)
+        self.assertLessEqual(pool.data_start, memory_size // 2)
+        self.assertGreaterEqual(pool.usable_size, memory_size // 2)
+
     def test_narrow_layout_still_rejects_undersized_budget(self):
         from sglang.srt.multimodal.transport import memory_pool
 

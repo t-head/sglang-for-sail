@@ -265,14 +265,11 @@ class StreamOrderedMmFeaturePool:
         self.transport_name = transport_name
         slot_bytes = self.control_words_per_slot * self.control_word_bytes
         self.data_start = align_up(max_inflight_slices * slot_bytes, DATA_ALIGNMENT)
-        if (
-            memory_size <= self.data_start
-            and self.control_word_bytes > CONTROL_WORD_BYTES
-        ):
-            # Wide words double the metadata; trade inflight slots for data space
-            # so a budget that fit the 32-bit layout still starts.
-            fitted = (memory_size // 2) // slot_bytes
-            if fitted > 0:
+        if self.control_word_bytes > CONTROL_WORD_BYTES:
+            # Wide words double the metadata; always keep half the budget for data.
+            half = (memory_size // 2) // DATA_ALIGNMENT * DATA_ALIGNMENT
+            fitted = min(max_inflight_slices, half // slot_bytes)
+            if 0 < fitted < max_inflight_slices:
                 logger.warning(
                     "%s pool caps inflight slices at %d (requested %d) to fit a "
                     "%d-byte budget with %d-byte control words",
