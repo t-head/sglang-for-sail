@@ -12,6 +12,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
+    candidate_blocks_presorted,
     candidate_row_lens,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import (
@@ -322,13 +323,17 @@ class SparseTableBackend:
         # per row: block count for the block top-k, sparse-row length for the consumers
         with torch.cuda.stream(self.alt_stream):
             nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
-            blocks = amax_topk_blocks(logits, seq_lens, nblocks, self.topk_blocks)
+            presorted = candidate_blocks_presorted(logits)
+            blocks = amax_topk_blocks(
+                logits, seq_lens, nblocks, self.topk_blocks, presorted=presorted
+            )
             # in place: ascending, INT32_MAX padded, plus the blocks as pool slots / 8
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 seq_lens,
                 metadata.page_table,
                 metadata.compressed_page_size,
+                pre_sorted=presorted,
             )
             schedule = build_sparse_indexer_schedule(
                 blocks,
@@ -394,13 +399,21 @@ class SparseTableBackend:
             nblocks, row_valid_lens = candidate_row_lens(
                 chunk_seq_lens, self.topk_blocks
             )
-            blocks = amax_topk_blocks(logits, chunk_seq_lens, nblocks, self.topk_blocks)
+            presorted = candidate_blocks_presorted(logits)
+            blocks = amax_topk_blocks(
+                logits,
+                chunk_seq_lens,
+                nblocks,
+                self.topk_blocks,
+                presorted=presorted,
+            )
             del logits  # last use; release it before scoring the next chunk
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 chunk_seq_lens,
                 metadata.page_table[rows],
                 metadata.compressed_page_size,
+                pre_sorted=presorted,
             )
             block_chunks.append(blocks)
             phys_block_chunks.append(phys_blocks)

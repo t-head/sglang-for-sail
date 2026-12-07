@@ -13,7 +13,9 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_sail, is_xpu
+from sglang.srt.utils.device import get_device_sm
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
@@ -93,11 +95,50 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
 @cache_once
 def _jit_topk_bf16_small_module():
     args = make_cpp_args(is_arch_support_pdl())
+    # The Pass-2 sink-bin removal is validated on the SAIL PPU only; this flag
+    # keeps the original formulation on every NVIDIA/other build (SM90/SM100
+    # included, where the sink bin is the tuned path).
+    flags = ["-DSGL_DSV4_INDEXER_TOPK_TAIL_SAIL"] if get_platform().is_sail else []
     return load_jit(
         make_name("topk_bf16_small"),
         *args,
+        extra_cuda_cflags=flags,
         cuda_files=["deepseek_v4/topk_bf16_small.cuh"],
         cuda_wrappers=[("topk_transform", f"TopKBF16Kernel<{args}>::transform")],
+    )
+
+
+@cache_once
+def _bf16_sparse_page_topk_backend() -> bool:
+    """Whether the SAIL PPU DeepSelect wheel provides the page-transformed bf16
+    top-k the sparse consumer uses (``page_size == CANDIDATE_BLOCK_SIZE``).
+
+    The wheel backend requires SM89+ (as its support hook does) and the separate
+    fused ``topk_page_transform`` export; an older wheel that only ships ``topk``
+    must keep the JIT kernel. Off SAIL (or without those) the dedicated JIT kernel
+    below runs unchanged."""
+    from .. import deep_select
+
+    return (
+        get_platform().is_sail
+        and get_device_sm() >= 89
+        and deep_select._wheel_page_transform_available()
+    )
+
+
+# The wheel writes into 32 B aligned rows, i.e. 8 int32 columns: a caller buffer
+# with another width or row stride must take the JIT kernel instead.
+_WHEEL_OUTPUT_ALIGN = 8
+
+
+def _wheel_output_compatible(out: torch.Tensor) -> bool:
+    return (
+        out.dim() == 2
+        and out.dtype == torch.int32
+        and out.stride(1) == 1
+        and out.stride(0) % _WHEEL_OUTPUT_ALIGN == 0
+        and out.shape[1] % _WHEEL_OUTPUT_ALIGN == 0
+        and out.data_ptr() % (out.element_size() * _WHEEL_OUTPUT_ALIGN) == 0
     )
 
 
@@ -118,7 +159,40 @@ def topk_transform_bf16_small(
     ``min(k, seq_lens[b])``. Selection is exact (two radix passes over the raw
     bf16 bytes locate the k-th largest value); which of the elements equal to
     it fill the last slots is arbitrary. NaN scores are not supported.
+
+    On PPU the DeepSelect wheel performs the same page-transformed bf16 top-k;
+    it is value-equivalent to the JIT kernel (ties broken arbitrarily either way)
+    and several times faster, so it takes the sparse consumer's 16384-wide path.
+    The wheel requires 32 B aligned output rows, so a caller buffer with another
+    width or stride keeps the JIT kernel instead of failing.
     """
+    if (
+        page_size == CANDIDATE_BLOCK_SIZE
+        and scores.dtype == torch.bfloat16
+        and _wheel_output_compatible(out_page_indices)
+        and _bf16_sparse_page_topk_backend()
+    ):
+        # The wheel's own fused page transform; the high-level wrapper emulates the
+        # page-table gather in torch, which costs far more than the kernel here.
+        from deep_select.interface import topk_page_transform as wheel_page_topk
+
+        from .. import deep_select
+
+        end = seq_lens.reshape(-1)
+        if end.stride(0) != 1:
+            end = end.contiguous()
+        wheel_page_topk(
+            deep_select._wheel_scores(scores),
+            out_page_indices.shape[1],
+            page_table=page_table,
+            page_size=page_size,
+            end=end,
+            sorted_index=False,
+            output_idx=out_page_indices,
+            idx_oob_fill_value=-1,
+            abort_when_nan_found=False,
+        )
+        return
     _jit_topk_bf16_small_module().topk_transform(
         scores, seq_lens, page_table, out_page_indices, page_size
     )

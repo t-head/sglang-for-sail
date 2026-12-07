@@ -20,6 +20,14 @@
 
 namespace sglang {
 
+/// Pass-2 without the sink bin is validated only on the SAIL PPU (ZW-M890P,
+/// sm89). load_jit injects SGL_DSV4_INDEXER_TOPK_TAIL_SAIL only when
+/// get_platform().is_sail, so NVIDIA SM90/SM100 (where the original sink-bin
+/// formulation was tuned) and every other target keep the original code.
+#if defined(SGL_DSV4_INDEXER_TOPK_TAIL_SAIL) && SGL_CUDA_ARCH >= 890
+#define SGL_DSV4_INDEXER_SAIL_FAST_PATH 1
+#endif
+
 /**
  * \brief bf16 top-k of one row that fits in registers (rows of at most 16384 scores: the
  *        DeepSeek-V4.1 sparse indexer's consumer rows), fused with a page-table transform.
@@ -269,10 +277,28 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
   const bool negative = msb.bin < 0x80;
   const auto pivot_hi = negative ? 0xFF - msb.bin : msb.bin - 0x80;  // raw high byte
 
-  // Pass 2: among elements sharing the pivot's high byte, histogram the raw low byte. The high
-  // bytes are compared as tiny positive bf16 values (exact), the others land in the sink bin.
+  // Pass 2: among elements sharing the pivot's high byte, histogram the raw low byte.
+  // Tuned for PPU-class sm89+: dropping the non-pivot elements (instead of piling
+  // 75-95% of the row into one sink bin) removes a shared atomicAdd that serialized
+  // the whole CTA on PPU; the lsb pivot search only ever reads the pivot-hi bins.
+  // Older targets keep the original sink-bin formulation below.
   const auto hist_lsb = smem.histogram[1];
   const auto pivot_hi_x2 = bitcast<bf16x2_t>(pivot_hi << 16 | pivot_hi);
+#ifdef SGL_DSV4_INDEXER_SAIL_FAST_PATH
+  static_assert(SGL_CUDA_ARCH >= 890, "Pass-2 sink-bin removal targets sm89+");
+#pragma unroll
+  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+    if (i >= num_my) break;
+#pragma unroll
+    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+      const auto raw = bitcast<uint32_t>(vecs[i][j]);
+      const auto hi = __byte_perm(raw, 0, 0x5341);  // {byte1, 0, byte3, 0}
+      const auto sel = __heq2_mask(bitcast<bf16x2_t>(hi), pivot_hi_x2);
+      if (sel & 0x00000001u) atomicAdd(hist_lsb + (raw & 0xFFu), 1);          // .x low byte
+      if (sel & 0x00010000u) atomicAdd(hist_lsb + ((raw >> 16) & 0xFFu), 1);  // .y low byte
+    }
+  }
+#else
   constexpr uint32_t kSinkBinX2 = C::kSinkBin << 16 | C::kSinkBin;
 #pragma unroll
   for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
@@ -288,6 +314,7 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
       atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4432), 1);  // bins >> 16
     }
   }
+#endif  // SGL_DSV4_INDEXER_SAIL_FAST_PATH
   __syncthreads();
 
   const auto lsb = pivot_of(hist_lsb, msb.remain, false, negative);
