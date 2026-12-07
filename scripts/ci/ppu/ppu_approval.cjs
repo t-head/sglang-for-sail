@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
-const hasSlashApproval = require("./ppu_slash_approval.cjs");
+const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
@@ -163,6 +163,9 @@ async function approvedPullRequest(github, context, label, ref) {
   }
   if ((labelTime > pushTime && await canWrite(github, context.repo, lastLabel.actor?.login)) ||
       await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushTime, canWrite)) {
+    if (label === "run-ci-ppu" && !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
+      return deny("pr_metadata_mismatch");
+    }
     return {approved: true, sha: pr.head.sha, targetBranch};
   }
   return deny(labelTime > pushTime ? "label_actor_not_authorized" : "stale_label");
@@ -269,6 +272,7 @@ async function ppuApproved(args) {
   return (await resolve(args)).approved;
 }
 
+ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;

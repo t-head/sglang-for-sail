@@ -39,6 +39,12 @@ function fixture(label = "run-ci-ppu") {
     "refs/heads/yuhe/v1.0.0": {after: v100Sha, ref: "refs/heads/yuhe/v1.0.0", actor: {login: "maintainer"}},
   };
   const github = {
+    graphql: async (_, {id}) => {
+      const comment = comments.find(item => item.node_id === id);
+      return {node: comment && {
+        lastEditedAt: comment.lastEditedAt ?? null, body: comment.body, author: comment.user,
+      }};
+    },
     rest: {
       pulls: {get: async () => ({data: pr})},
       issues: {listEventsForTimeline: Symbol("timeline"), listComments: Symbol("comments")},
@@ -120,6 +126,7 @@ function commandFixture() {
     reRunWorkflowFailedJobs: ({run_id}) => restarts.push(["failed", run_id]),
   };
   const run = {
+    event: "pull_request_target", path: ".github/workflows/pr-test-ppu.yml", head_sha: head, run_attempt: 1,
     id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
@@ -139,11 +146,12 @@ function commandFixture() {
 
   async function post(body, login = "maintainer") {
     const timestamp = "2026-11-20T10:02:00Z";
-    context.payload.comment = {body, user: {login}, created_at: timestamp, updated_at: timestamp};
+    const id = comments.length + 1;
+    context.payload.comment = {id, node_id: String(id), body, user: {login}, created_at: timestamp, updated_at: timestamp};
     comments.push(structuredClone(context.payload.comment));
     await handlePpuCommand({github, context});
   }
-  return {post, github, pr, comments, replies, restarts, marker, jobs};
+  return {post, github, pr, comments, replies, restarts, marker, jobs, run, context};
 }
 
 test("bare retries reach both handlers while explicit PPU commands stay isolated", () => {
@@ -165,6 +173,58 @@ test("initial opt-in restarts the current run and approved retries target failed
   assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
 });
 
+test("same-second edits cannot authorize the dispatcher", async () => {
+  const f = commandFixture();
+  await f.post("/tag-and-rerun-ci ppu");
+  f.comments[0].lastEditedAt = f.comments[0].created_at;
+  await f.post("/rerun-failed-ci");
+  assert.deepEqual(f.restarts, [["all", 12]]);
+  assert.match(f.replies.at(-1), /approve-ci/);
+});
+
+test("fresh approval fully restarts failed, cancelled and timed-out gates", async () => {
+  for (const conclusion of ["failure", "cancelled", "timed_out"]) {
+    const f = commandFixture();
+    f.jobs[0].conclusion = conclusion;
+    await f.post("/tag-and-rerun-ci ppu");
+    assert.deepEqual(f.restarts, [["all", 12]]);
+  }
+});
+
+test("deferred recovery checks the original command, gate and attempt", async () => {
+  for (const scenario of ["valid", "edited", "forged", "new attempt", "gate passed", "label removed"]) {
+    const f = commandFixture();
+    f.run.status = "in_progress";
+    await f.post("/tag-and-rerun-ci ppu");
+    assert.deepEqual(f.restarts, []);
+    assert.match(f.replies[0], /ppu-retry 12 1 1/);
+    f.comments.push({
+      id: 2, node_id: "2", body: f.replies[0],
+      user: {login: scenario === "forged" ? "contributor" : "github-actions[bot]"},
+      created_at: "2026-11-20T10:03:00Z", updated_at: "2026-11-20T10:03:00Z",
+    });
+    f.run.status = "completed";
+    const context = {repo: f.context.repo, payload: {workflow_run: structuredClone(f.run)}};
+    if (scenario === "edited") f.comments[0].lastEditedAt = f.comments[0].created_at;
+    if (scenario === "new attempt") f.run.run_attempt++;
+    if (scenario === "label removed") f.pr.labels = [];
+    if (scenario === "gate passed") f.marker.conclusion = "skipped";
+    await handlePpuCommand.resumePending({github: f.github, context});
+    f.run.run_attempt++;
+    await handlePpuCommand.resumePending({github: f.github, context});
+    assert.deepEqual(f.restarts, scenario === "valid" ? [["all", 12]] : [], scenario);
+    if (scenario === "label removed") assert.deepEqual(f.pr.labels, []);
+  }
+});
+
+test("stacked PRs use the release root and normalize approval commands", async () => {
+  const f = commandFixture();
+  f.pr.stack = {base: {ref: "release/v1.0.0"}};
+  f.pr.base.ref = "feature/parent";
+  await f.post("\n\u200e/tag-and-rerun-ci ppu");
+  assert.deepEqual(f.restarts, [["all", 12]]);
+});
+
 test("bare retry leaves an unlabeled PR to generic CI", async () => {
   const f = commandFixture();
   await f.post("/rerun-failed-ci", "contributor");
@@ -182,7 +242,7 @@ test("a fresh initial command can recover a failed run that passed both gates", 
 test("a passed gate cannot authorize retries after approval is revoked", async () => {
   for (const revoke of [
     f => { f.comments.length = 0; },
-    f => { f.comments[0].updated_at = "2026-11-20T10:03:00Z"; },
+    f => { f.comments[0].lastEditedAt = "2026-11-20T10:03:00Z"; },
     f => {
       f.github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => ({
         data: {permission: username === "other-writer" ? "write" : "read"},
@@ -229,6 +289,7 @@ test("the default dispatcher accepts a fresh maintainer approval on the v1 relea
   f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
   f.timeline[0].created_at = "2026-11-20T09:55:00Z";
   f.comments.push({
+    node_id: "approval",
     body: "/approve-ci",
     created_at: "2026-11-20T10:01:00Z",
     updated_at: "2026-11-20T10:01:00Z",
@@ -237,6 +298,34 @@ test("the default dispatcher accepts a fresh maintainer approval on the v1 relea
   assert.equal(await approved(f), true);
   f.change.timestamp = "2026-11-20T10:02:00Z";
   assert.equal(await approved(f), false);
+});
+
+test("approval fails closed when a push or label change races the comment lookup", async () => {
+  for (const mutate of [
+    f => { f.pr.head.sha = other; },
+    f => { f.pr.labels = []; },
+    f => { f.timeline.push({...f.timeline[0], id: 2}); },
+    f => { f.change.id = 2; }, // Same SHA and timestamp, different push.
+    f => { f.change.timestamp = "2026-11-20T10:04:00Z"; },
+  ]) {
+    const f = fixture();
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.timeline[0].id = f.change.id = 1;
+    f.timeline[0].actor.login = "github-actions[bot]";
+    const comment = {
+      node_id: "approval", body: "/approve-ci", user: {login: "maintainer"},
+      created_at: "2026-11-20T10:02:00Z", updated_at: "2026-11-20T10:02:00Z",
+    };
+    f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+    f.github.request = async () => ({data: [structuredClone(f.change)]});
+    f.github.paginate = async route => route === f.github.rest.issues.listEventsForTimeline
+      ? structuredClone(f.timeline) : [comment];
+    f.github.graphql = async () => {
+      mutate(f);
+      return {node: {lastEditedAt: null, body: comment.body, author: comment.user}};
+    };
+    assert.equal(await approved(f), false, String(mutate));
+  }
 });
 
 test("the same approved SHA works for either label notification and bot reruns", async () => {
@@ -271,9 +360,8 @@ test("maintainer-approved fork PRs work for both label workflows and stay SHA-pi
     };
 
     assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: base});
-    assert.deepEqual(activityCalls, [
-      {owner: "contributor", repo: "sglang-fork", ref: "refs/heads/feature/topic"},
-    ]);
+    const expected = {owner: "contributor", repo: "sglang-fork", ref: "refs/heads/feature/topic"};
+    assert.deepEqual(activityCalls, label === "run-ci-ppu" ? [expected, expected] : [expected]);
     assert.deepEqual(writeCalls, [
       {owner: "t-head", repo: "sglang-for-sail", username: "maintainer"},
     ]);

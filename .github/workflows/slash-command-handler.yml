@@ -3,6 +3,9 @@ name: Slash Command Handler
 on:
   issue_comment:
     types: [created, edited]
+  workflow_run:
+    workflows: ["PR Test (PPU)"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -11,7 +14,30 @@ permissions:
   issues: write        # Required for comment reactions in some contexts
 
 jobs:
+  resume_ppu:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event.workflow_run.event == 'pull_request_target' &&
+      startsWith(github.event.workflow_run.display_title, 'PPU CI for PR #')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ppu-command-${{ github.event.workflow_run.display_title }}
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/ppu-slash-command.cjs').resumePending({github, context});
+
   slash_command:
+    concurrency:
+      group: 'ppu-command-PPU CI for PR #${{ github.event.issue.number }}'
+      queue: max
     # Only run if it is a PR and the comment contains a recognized command
     # Use contains() since startsWith() can't handle leading whitespace/newlines
     #
@@ -54,7 +80,8 @@ jobs:
               const {data: pr} = await github.rest.pulls.get({
                 ...context.repo, pull_number: context.issue.number,
               });
-              if (pr.base.ref === 'release/v1.0.0') {
+              const approval = require('./scripts/ci/ppu/ppu_approval.cjs');
+              if (approval.resolveTargetBranch(pr) === 'release/v1.0.0') {
                 route = routeCommand(context.payload.comment?.body);
               }
             }
