@@ -168,6 +168,7 @@ class DeepseekMLAForwardMixin:
     # materialized: disables deferred BMM fusion and born-FP8 query packing.
     # Applies only to this mixin's absorbed path, not MLA_ROCM.
     needs_unfused_mla_qkv = False
+    mla_fp8_bmm_supported = True
     # DSA decode capture: run q_b_proj, the absorbed q and the KV write on
     # alt_stream under the indexer instead of only q_b_proj before it.
     dsa_decode_absorb_under_indexer = False
@@ -233,6 +234,10 @@ class DeepseekMLAForwardMixin:
         self.flashinfer_mla_disable_ragged = (
             get_exec().kernel.flashinfer_mla_disable_ragged
         )
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.attention import configure_mla_forward
+
+            configure_mla_forward(self)
 
     def should_run_indexer(
         self: DeepseekV2AttentionMLA,
@@ -504,8 +509,7 @@ class DeepseekMLAForwardMixin:
         if q_replicate_active:
             # force standard absorb so the full-head w_kc bmm runs
             fuse_bmm_attention = False
-        # SAIL overlaps only Q projection; do not absorb or write KV early on the indexer side stream.
-        absorb_under_indexer = self.dsa_decode_absorb_under_indexer and not _is_sail
+        absorb_under_indexer = self.dsa_decode_absorb_under_indexer
         q_lora = None
         topk_indices = None
         q_nope = None
@@ -582,7 +586,23 @@ class DeepseekMLAForwardMixin:
                         if self._decode_absorb_on_alt_stream():
                             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
                             w_kc = self.w_kc_qrep if q_replicate_active else self.w_kc
-                            if uses_raw_fp8_dsa_kv_layout(
+                            prepared_q = None
+                            if _is_sail:
+                                from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+                                    prepare_mla_q_on_alt_stream,
+                                )
+
+                                prepared_q = prepare_mla_q_on_alt_stream(
+                                    self,
+                                    forward_batch,
+                                    q_nope,
+                                    q_pe,
+                                    w_kc,
+                                    q_replicate_active,
+                                )
+                            if prepared_q is not None:
+                                q_nope_out_alt, q_pe = prepared_q
+                            elif uses_raw_fp8_dsa_kv_layout(
                                 get_exec().kernel.dsa_decode_backend
                             ):
                                 # The raw-FP8 DSA route concats and casts q itself;
@@ -783,7 +803,7 @@ class DeepseekMLAForwardMixin:
                     expected_m,
                 )
                 q_nope_out = q_nope_out[:, :expected_m, :]
-            elif self.w_kc.dtype == torch.float8_e4m3fn and not _is_sail:
+            elif self.w_kc.dtype == torch.float8_e4m3fn and self.mla_fp8_bmm_supported:
                 if _is_cpu:
                     q_nope_out = torch.bmm(
                         q_nope.to(torch.bfloat16).transpose(0, 1),
@@ -1057,9 +1077,19 @@ class DeepseekMLAForwardMixin:
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A head's linear V projection commutes with its LSE-weighted
                     # reduction. Exchange the narrower projected partials.
+                    preproject_attention = self.use_dsa
+                    preproject_small_batch = False
+                    if self.dcp_v_preproject and _is_sail:
+                        from sglang.srt.hardware_backend.sail.attention import (
+                            mla_dcp_preproject_policy,
+                        )
+
+                        preproject_attention, preproject_small_batch = (
+                            mla_dcp_preproject_policy(attn_output, dcp_comm_backend)
+                        )
                     if (
                         self.dcp_v_preproject
-                        and self.use_dsa
+                        and preproject_attention
                         and (
                             # gfx950: the unprojected xGMI exchange bottlenecks decode
                             attn_output.shape[0] >= (32 if _is_gfx95_supported else 512)
@@ -1067,6 +1097,7 @@ class DeepseekMLAForwardMixin:
                             or dcp_push_combine_fits(
                                 attn_output.shape[0] * self.num_local_heads
                             )
+                            or preproject_small_batch
                         )
                         and self.w_vc is not None
                         and self.w_vc.dtype == torch.bfloat16
@@ -1209,7 +1240,7 @@ class DeepseekMLAForwardMixin:
             attn_bmm_output = (
                 attn_bmm_output[:, :expected_m, :].transpose(0, 1).flatten(1, 2)
             )
-        elif self.w_vc.dtype == torch.float8_e4m3fn and not _is_sail:
+        elif self.w_vc.dtype == torch.float8_e4m3fn and self.mla_fp8_bmm_supported:
             if _is_cpu:
                 attn_bmm_output = torch.bmm(
                     attn_output.to(torch.bfloat16).transpose(0, 1),
