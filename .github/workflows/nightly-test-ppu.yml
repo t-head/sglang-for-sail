@@ -7,8 +7,13 @@ on:
     types: [labeled, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      collection:
+        description: Recipe collection (performance uses tier e2e_perf)
+        type: choice
+        default: ptg
+        options: [ptg, e2e_perf]
       tier:
-        description: CI workload to run
+        description: CI workload to run for the ptg collection
         type: choice
         default: model_sanity
         options:
@@ -103,29 +108,29 @@ permissions:
 concurrency:
   # Serialize Nightly runs per hardware pool; omitted hardware_filter on Nightly
   # defaults to zhenwu_m890 so legacy callers share sglang-ppu-nightly-m890.
-  group: ${{ (inputs.tier || 'model_sanity') == 'model_sanity' &&
+  group: ${{ inputs.collection != 'e2e_perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
     (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
     (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
     ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
      ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890') ||
      format('sglang-ppu-nightly-invalid-{0}', github.run_id)) ||
-    format('ppu-{0}-{1}-{2}', inputs.tier || 'model_sanity', github.ref, github.run_id) }}
+    format('ppu-{0}-{1}-{2}', inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier || 'model_sanity', github.ref, github.run_id) }}
   queue: max
 
 env:
   PPU_CI_K8S_CONFIG_SHA256: '08609857c83319190c9f01861e0714231bd787adf001bbe288760f22e25f0f14'
   GIT_CONFIG_NOSYSTEM: '1'
-  TIER: ${{ inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
+  TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
 
 jobs:
   pr-gate:
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
-      inputs.tier != 'cpu_unit_test' &&
+      (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
        github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request_target') &&
-      (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' ||
+      (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' || inputs.tier == 'e2e_perf' ||
        github.event.action != 'labeled' ||
        ((inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') &&
         contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) ||
@@ -133,19 +138,19 @@ jobs:
         contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name)))
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
+      label: ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
+      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   pr-gate-multinode:
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
-      inputs.tier != 'cluster_preflight' && inputs.tier != 'cpu_unit_test'
+      inputs.tier != 'cluster_preflight' && (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test')
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu-multinode
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
+      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   cluster-preflight:
     outputs:
@@ -186,6 +191,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
@@ -239,7 +245,9 @@ jobs:
         run: |
           set -euo pipefail
           source=$(git rev-parse HEAD)
-          [[ -z "${APPROVED_SHA:-}" || "$source" == "$APPROVED_SHA" ]]
+          [[ -z "${APPROVED_SHA:-}" || "$source" == "$APPROVED_SHA" ]] || exit 1
+          case "$TIER" in fast_sanity|model_sanity|e2e_perf|light_perf|unit_test) ;; *) exit 2 ;; esac
+          printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
           if [[ -n "$INPUT_REF" && -n "$INPUT_TARGET_REF" && "$INPUT_REF" != "$INPUT_TARGET_REF" ]]; then
             echo "::error::Conflicting ref and target_ref inputs" >&2
             exit 1
@@ -301,7 +309,8 @@ jobs:
           deduped_noop=false
           if [[ "$has_multi_node" == true ]]; then
             multinode_ok=false
-            if [[ "${MULTINODE_APPROVED:-}" == true && "${MULTINODE_APPROVED_SHA:-}" == "$source" ]]; then
+            if [[ "$TIER" == e2e_perf && "${APPROVED_SHA:-}" == "$source" ]] ||
+               [[ "$TIER" != e2e_perf && "${MULTINODE_APPROVED:-}" == true && "${MULTINODE_APPROVED_SHA:-}" == "$source" ]]; then
               multinode_ok=true
             fi
             if [[ "$multinode_ok" != true ]]; then
@@ -436,11 +445,11 @@ jobs:
           printf 'source=%s\nall_models=%s\nmodels=%s\nhas_single_node=%s\nmodels_810e=%s\nhas_810e=%s\nhardware=%s\nmultinode_models=%s\nhas_multi_node=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\ndeduped_noop=%s\n' \
             "$source" "$all_models" "$models" "$has_single_node" "$models_810e" "$has_810e" "$EFFECTIVE_HARDWARE" "$multinode_models" "$has_multi_node" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" "$deduped_noop" >> "$GITHUB_OUTPUT"
       - name: Prepare offline test dependencies for PPU workers
-        if: inputs.tier == 'ppu_unit_test'
+        if: env.TIER == 'unit_test'
         run: |
           python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps pytest tabulate
       - name: Upload offline test dependencies
-        if: inputs.tier == 'ppu_unit_test'
+        if: env.TIER == 'unit_test'
         id: unit-test-deps
         uses: actions/upload-artifact@v4
         with:
@@ -449,7 +458,7 @@ jobs:
           if-no-files-found: error
 
   cpu-unit-test:
-    if: github.event_name == 'workflow_dispatch' && inputs.tier == 'cpu_unit_test'
+    if: inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && inputs.tier == 'cpu_unit_test'
     uses: ./.github/workflows/pr-test-cpu-unit.yml
     with:
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
@@ -509,7 +518,7 @@ jobs:
 
   evalscope-wheels:
     needs: plan
-    if: needs.plan.outputs.deduped-noop != 'true' && (inputs.tier || 'model_sanity') == 'model_sanity'
+    if: needs.plan.outputs.deduped-noop != 'true' && needs.plan.outputs.tier == 'model_sanity'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -551,7 +560,8 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-single-node == 'true' &&
-      (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
+      (needs.plan.outputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e_perf' ||
+       needs.plan.outputs.tier == 'light_perf' || needs.plan.outputs.tier == 'unit_test' ||
        needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
@@ -566,6 +576,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
@@ -596,7 +607,7 @@ jobs:
           merge-multiple: true
           path: evalscope-wheels
       - name: Fetch the offline unit test wheelhouse
-        if: inputs.tier == 'ppu_unit_test'
+        if: env.TIER == 'unit_test'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.plan.outputs.unit-test-deps }}
@@ -630,6 +641,10 @@ jobs:
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         shell: bash
         run: |
+          if [[ "$RECIPE_VALIDATION_ERROR" == true ]]; then
+            echo "::error::Selected recipe validation failed before allocation"
+            exit 2
+          fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
@@ -749,7 +764,8 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-810e == 'true' &&
-      (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
+      (needs.plan.outputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e_perf' ||
+       needs.plan.outputs.tier == 'light_perf' || needs.plan.outputs.tier == 'unit_test' ||
        needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
@@ -764,6 +780,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
@@ -794,7 +811,7 @@ jobs:
           merge-multiple: true
           path: evalscope-wheels
       - name: Fetch the offline unit test wheelhouse
-        if: inputs.tier == 'ppu_unit_test'
+        if: env.TIER == 'unit_test'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.plan.outputs.unit-test-deps }}
@@ -828,6 +845,10 @@ jobs:
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         shell: bash
         run: |
+          if [[ "$RECIPE_VALIDATION_ERROR" == true ]]; then
+            echo "::error::Selected recipe validation failed before allocation"
+            exit 2
+          fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
@@ -942,15 +963,17 @@ jobs:
   recipe-sanity-multinode:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
-    name: ${{ inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
+    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || needs.plan.outputs.tier == 'light_perf' && 'Light Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
     needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels, recipe-sanity]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-multi-node == 'true' &&
-      needs.pr-gate-multinode.outputs.approved == 'true' &&
-      needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha &&
+      (needs.plan.outputs.tier == 'e2e_perf' ||
+       (needs.pr-gate-multinode.outputs.approved == 'true' &&
+        needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha)) &&
       needs.recipe-sanity.result != 'cancelled' &&
-      (inputs.tier == 'fast_sanity' || needs.evalscope-wheels.result == 'success') &&
+      (needs.plan.outputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e_perf' ||
+       needs.plan.outputs.tier == 'light_perf' || needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
@@ -964,6 +987,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.multinode-models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: ${{ matrix.nnodes || 2 }}
@@ -987,7 +1011,7 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
-        if: inputs.tier != 'fast_sanity'
+        if: env.TIER == 'model_sanity'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -1021,6 +1045,10 @@ jobs:
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         shell: bash
         run: |
+          if [[ "$RECIPE_VALIDATION_ERROR" == true ]]; then
+            echo "::error::Selected recipe validation failed before allocation"
+            exit 2
+          fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
@@ -1171,7 +1199,7 @@ jobs:
     needs: [pr-gate, plan, ppu-build, evalscope-wheels, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode, recipe-sanity-finish]
     if: >-
       always() && !cancelled() && github.repository == 't-head/sglang-for-sail' &&
-      (inputs.tier || 'model_sanity') == 'model_sanity' &&
+      inputs.collection != 'e2e_perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
       startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/') &&
       (github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && inputs.model_filter == '' &&

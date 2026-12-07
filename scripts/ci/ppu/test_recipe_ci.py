@@ -60,6 +60,7 @@ from recipe_cluster_diagnostics import (
     diagnostic_codes,
     recent_failures,
 )
+from recipe_publish import main as publish_recipe
 from recipe_publish import publish, validate, validate_legacy
 from recipe_report import legacy_result
 from recipe_report import main as report_recipe
@@ -75,6 +76,7 @@ from recipe_runner import (
     run_light_perf,
 )
 from recipe_select import cluster_width, select
+from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
@@ -733,6 +735,114 @@ def fast_result():
 
 
 class RecipeContractTest(unittest.TestCase):
+    def test_e2e_perf_rejects_case_id_before_policy_resolution(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
+        for policy_path in (policy, None):
+            with (
+                self.subTest(policy=policy_path),
+                patch("ppu_recipe._load_yaml") as load,
+                self.assertRaisesRegex(
+                    ValidationError, "only supported for light_perf"
+                ),
+            ):
+                resolve_recipe(
+                    recipe, policy_path=policy_path, tier="e2e_perf", case_id="bench"
+                )
+            load.assert_not_called()
+
+    def test_selected_sanity_and_e2e_tiers_ignore_light_perf(self):
+        for model, tier in (
+            ("glm-5.3", "fast_sanity"),
+            ("deepseek-v4.1-flash-1017", "e2e_perf"),
+        ):
+            path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
+            policy = _load_yaml(path)
+            policy["tiers"]["light_perf"] = {"invalid": True}
+            load = _load_yaml
+            with (
+                self.subTest(tier=tier),
+                patch(
+                    "ppu_recipe._load_yaml",
+                    side_effect=lambda candidate: (
+                        policy if candidate == path else load(candidate)
+                    ),
+                ),
+                patch("ppu_recipe._validate_light_perf") as light_validator,
+                patch("ppu_recipe.validate_flags_with_parser") as parser_check,
+            ):
+                validate_policy_structure(policy, context=str(path), tier=tier)
+                result = validate_paths(
+                    [path],
+                    policy_tier=tier,
+                    sglang_parser_mode="required",
+                    parser=argparse.ArgumentParser(),
+                )
+                self.assertEqual(result["validated_files"], [str(path)])
+                self.assertEqual(result["checked_flag_sets"], 0)
+                light_validator.assert_not_called()
+                parser_check.assert_not_called()
+            with self.assertRaises(ValidationError):
+                validate_policy_structure(policy, context=str(path))
+
+    def test_selected_light_perf_ignores_other_tiers_and_checks_expanded_flags(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        policy = _load_yaml(path)
+        policy["tiers"]["fast_sanity"] = {"invalid": True}
+        policy["tiers"]["model_sanity"] = {"invalid": True}
+        policy["tiers"]["e2e_perf"] = {"invalid": True}
+        load = _load_yaml
+        with (
+            patch(
+                "ppu_recipe._load_yaml",
+                side_effect=lambda candidate: (
+                    policy if candidate == path else load(candidate)
+                ),
+            ),
+            patch("ppu_recipe._validate_e2e_perf") as e2e_validator,
+            patch("ppu_recipe.validate_flags_with_parser") as parser_check,
+        ):
+            validate_policy_structure(policy, context=str(path), tier="light_perf")
+            result = validate_paths(
+                [path],
+                policy_tier="light_perf",
+                sglang_parser_mode="required",
+                parser=argparse.ArgumentParser(),
+            )
+            self.assertEqual(
+                result["checked_flag_sets"], len(policy["tiers"]["light_perf"]["cases"])
+            )
+            self.assertTrue(result["parser_checked"])
+            self.assertEqual(parser_check.call_count, result["checked_flag_sets"])
+            e2e_validator.assert_not_called()
+        with self.assertRaises(ValidationError):
+            validate_policy_structure(policy, context=str(path))
+
+    def test_e2e_selector_preserves_four_node_allocation_and_failure_entries(self):
+        model = "deepseek-v4.1-flash-1017"
+        self.assertEqual(
+            select("e2e_perf", model, hardware="zhenwu_m890"),
+            {"include": [{"model": model, "ppu_count": 8, "nnodes": 4}]},
+        )
+        policy_path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
+        policy = _load_yaml(policy_path)
+        policy["tiers"]["e2e_perf"] = {"invalid": True}
+        load = _load_yaml
+        with (
+            patch(
+                "recipe_select._load_yaml",
+                side_effect=lambda path: policy if path == policy_path else load(path),
+            ),
+            patch(
+                "ppu_recipe._load_yaml",
+                side_effect=lambda path: policy if path == policy_path else load(path),
+            ),
+        ):
+            self.assertEqual(
+                select("e2e_perf", model),
+                {"include": [{"model": model, "validation_error": True}]},
+            )
+
     def test_fast_probe_accepts_reasoning_only_completion_with_complete_sse(self):
         sampling = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
         settings = {"prompt": "Compute 6 * 7.", "max_tokens": 16, **sampling}
@@ -1659,6 +1769,606 @@ class RecipeContractTest(unittest.TestCase):
 
 
 class RunEvidenceTest(unittest.TestCase):
+    def performance_result(self):
+        result = fast_result()
+        result.pop("layer_override")
+        result.pop("sse_verified")
+        golden = json.loads(
+            (
+                REPO_ROOT
+                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
+            ).read_text()
+        )
+        stage_id, reference = next(iter(golden["performance"].items()))
+        result.update(
+            model="deepseek-v4.1-flash-1017",
+            tier="e2e_perf",
+            collection="e2e_perf",
+            ppu_count=32,
+            bench_s=15,
+            performance=[
+                {
+                    "id": stage_id,
+                    "concurrency": 128,
+                    "requests": 1280,
+                    "repeat": 1,
+                    "workload": copy.deepcopy(reference["workload"]),
+                    "metrics": {
+                        key: rule["value"] for key, rule in reference["metrics"].items()
+                    },
+                    "golden_passed": True,
+                }
+            ],
+        )
+        return result
+
+    def validate_performance_policy(self, result, policy_text, golden=None):
+        policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        golden_path = (
+            REPO_ROOT
+            / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
+        )
+        read = Path.read_text
+
+        def patched(path, *args, **kwargs):
+            if path == policy_path:
+                return policy_text
+            if path == golden_path and golden is not None:
+                return json.dumps(golden)
+            return read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", patched):
+            validate(result)
+
+    def test_publication_cli_preserves_tier_specific_size_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "result.json"
+            for record, limit in (
+                (self.performance_result(), 65536),
+                (fast_result(), 8192),
+                (
+                    {
+                        "schema": "ppu-sanity/v1",
+                        "model": "ppu-unit-0",
+                        "tier": "unit_test",
+                        "source_sha": "a" * 40,
+                        "route": "native-build + sglang-release-runtime",
+                        "outcome": "fail",
+                        "private_retention": False,
+                    },
+                    MAX_UNIT_TEST_SUMMARY_BYTES,
+                ),
+            ):
+                encoded = json.dumps(record)
+                for size in (limit, limit + 1):
+                    for verify_only in (True, False):
+                        with self.subTest(
+                            tier=record["tier"], size=size, verify=verify_only
+                        ):
+                            source.write_text(encoded + " " * (size - len(encoded)))
+                            argv = ["recipe_publish.py", str(source)]
+                            if verify_only:
+                                argv.append("--verify-only")
+                            else:
+                                artifact = (
+                                    Path(directory) / f"{record['tier']}-{size}.json"
+                                )
+                                argv.extend(
+                                    [str(artifact), str(Path(directory) / "summary")]
+                                )
+                            stderr = io.StringIO()
+                            with (
+                                patch.object(sys, "argv", argv),
+                                patch.dict(
+                                    os.environ,
+                                    PPU_CI_SOURCE_SHA=record["source_sha"],
+                                    MODEL_KEY=record["model"],
+                                    TIER=record["tier"],
+                                    PPU_CI_BOARD="ZW-M890P",
+                                ),
+                                contextlib.redirect_stdout(io.StringIO()),
+                                contextlib.redirect_stderr(stderr),
+                            ):
+                                status = publish_recipe()
+                            self.assertEqual(
+                                status, 0 if size == limit else 1, stderr.getvalue()
+                            )
+
+    def test_report_preserves_union_size_limits_and_rejects_non_objects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = root / "results/summary.json"
+            summary.parent.mkdir()
+            public = root / "public.json"
+            env = {
+                "PPU_CI_ARTIFACT_DIR": directory,
+                "RECIPE_OUTCOME": "success",
+                "MODEL_KEY": "glm-5.3",
+                "PPU_CI_SOURCE_SHA": "a" * 40,
+            }
+            for tier, limit in (
+                ("e2e_perf", 65536),
+                ("unit_test", MAX_UNIT_TEST_SUMMARY_BYTES),
+                ("light_perf", 8192),
+                ("fast_sanity", 8192),
+            ):
+                for size in (limit, limit + 1):
+                    encoded = json.dumps({"outcome": "pass"})
+                    summary.write_text(encoded + " " * (size - len(encoded)))
+                    with (
+                        self.subTest(tier=tier, size=size),
+                        patch.dict(os.environ, {**env, "TIER": tier}),
+                        patch.object(sys, "argv", ["recipe_report", str(public)]),
+                        patch("recipe_report.retain"),
+                    ):
+                        if size == limit:
+                            self.assertEqual(report_recipe(), 0)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "result size"):
+                                report_recipe()
+            for record in ([], None, 42, "invalid"):
+                summary.write_text(json.dumps(record))
+                with (
+                    self.subTest(record=record),
+                    patch.dict(os.environ, {**env, "TIER": "e2e_perf"}),
+                    patch.object(sys, "argv", ["recipe_report", str(public)]),
+                    patch("recipe_report.retain"),
+                    self.assertRaisesRegex(ValueError, "result object"),
+                ):
+                    report_recipe()
+
+    def test_publication_cli_rejects_non_object_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "result.json"
+            for record in ([], None, 42, "invalid"):
+                with self.subTest(record=record):
+                    source.write_text(json.dumps(record))
+                    stderr = io.StringIO()
+                    with (
+                        patch.object(
+                            sys,
+                            "argv",
+                            ["recipe_publish.py", str(source), "--verify-only"],
+                        ),
+                        contextlib.redirect_stderr(stderr),
+                    ):
+                        self.assertEqual(publish_recipe(), 1)
+                    self.assertEqual(
+                        stderr.getvalue(),
+                        "PPU result rejected by the public evidence gate\n",
+                    )
+
+    def test_performance_publication_rechecks_workload_and_golden(self):
+        result = self.performance_result()
+        validate(result)
+        for field, value in (
+            ("requests", 128),
+            ("concurrency", 1),
+            ("repeat", 2),
+            ("golden_passed", False),
+            ("id", "unconfigured"),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(result)
+                changed["performance"][0][field] = value
+                with self.assertRaises(ValueError):
+                    validate(changed)
+        for metric in result["performance"][0]["metrics"]:
+            for value in (float("nan"), 0, -1):
+                with self.subTest(metric=metric, value=value):
+                    changed = copy.deepcopy(result)
+                    changed["performance"][0]["metrics"][metric] = value
+                    with self.assertRaises(ValueError):
+                        validate(changed)
+        for field, value in (
+            ("ppu_count", 16),
+            ("performance", []),
+            ("collection", "model_sanity"),
+            ("sse_verified", True),
+            ("private_retention", False),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate({**result, field: value})
+        changed = copy.deepcopy(result)
+        changed["performance"][0]["metrics"]["ttft_mean_ms"] *= 1.2
+        with self.assertRaisesRegex(ValueError, "golden gate failed"):
+            validate(changed)
+        with (
+            patch(
+                "recipe_publish._performance_contract",
+                side_effect=ValueError("missing golden"),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            validate(result)
+        validate(
+            {
+                **result,
+                "outcome": "fail",
+                "performance": [],
+                "failure_phase": "readiness_timeout",
+            }
+        )
+
+    def test_performance_sample_workload_tampering(self):
+        result = self.performance_result()
+        for path, value in (
+            (("input", "input_length"), 102401),
+            (("input", "output_length"), 1025),
+            (("input", "prefix_length"), 99327),
+            (("input", "range_ratio"), 0.5),
+            (("input", "range_ratio"), True),
+            (("input", "range_ratio"), float("nan")),
+            (("input", "prefix_length"), 0),
+            (("input", "prefix_length"), 102401),
+            (("input", "input_length"), True),
+            (("concurrencies",), [128, 128]),
+            (("request_count",), 1281),
+            (("warmup_count",), 33),
+            (("seed",), 43),
+            (("seed",), True),
+            (("ignore_eos",), "true"),
+            (("cache",), "disabled"),
+            (("timeout_s",), 1800),
+        ):
+            changed = copy.deepcopy(result)
+            workload = changed["performance"][0]["workload"]
+            for key in path[:-1]:
+                workload = workload[key]
+            workload[path[-1]] = value
+            for outcome in ("pass", "fail"):
+                changed["outcome"] = outcome
+                if outcome == "fail":
+                    changed["performance"][0]["golden_passed"] = False
+                with (
+                    self.subTest(path=path, value=value, outcome=outcome),
+                    self.assertRaises(ValueError),
+                ):
+                    validate(changed)
+        changed = copy.deepcopy(result)
+        changed["performance"][0].pop("workload")
+        with self.assertRaises(ValueError):
+            validate(changed)
+
+    def test_performance_budget_and_repeat_coverage(self):
+        original = (
+            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        ).read_text()
+        result = self.performance_result()
+        self.validate_performance_policy(
+            result, original.replace("timeout_s: 1800", "timeout_s: 1801")
+        )
+        self.validate_performance_policy(
+            result,
+            original.replace("concurrencies: [128]", "concurrencies:\n          - 128"),
+        )
+        policy = original.replace("repeats: 1", "repeats: 2")
+        with self.assertRaisesRegex(ValueError, "lacks configured samples"):
+            self.validate_performance_policy(result, policy)
+        result["performance"].append(
+            {**copy.deepcopy(result["performance"][0]), "repeat": 2}
+        )
+        self.validate_performance_policy(result, policy)
+        result["performance"][1]["repeat"] = 1
+        with self.assertRaisesRegex(ValueError, "duplicate or unconfigured"):
+            self.validate_performance_policy(result, policy)
+
+    def test_performance_policy_changes_require_matching_golden_and_samples(self):
+        original = (
+            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        ).read_text()
+        golden_path = (
+            REPO_ROOT
+            / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
+        )
+        for path, before, after, value in (
+            (("request_count",), "request_count: 1280", "request_count: 1281", 1281),
+            (("seed",), "seed: 42", "seed: 43", 43),
+            (
+                ("input", "input_length"),
+                "input_length: 102400",
+                "input_length: 102401",
+                102401,
+            ),
+            (
+                ("input", "prefix_length"),
+                "prefix_length: 99328",
+                "prefix_length: 99327",
+                99327,
+            ),
+        ):
+            result = self.performance_result()
+            policy = original.replace(before, after)
+            golden = json.loads(golden_path.read_text())
+            sample = result["performance"][0]
+            for workload in (
+                sample["workload"],
+                golden["performance"][sample["id"]]["workload"],
+            ):
+                for key in path[:-1]:
+                    workload = workload[key]
+                workload[path[-1]] = value
+            if path == ("request_count",):
+                sample["requests"] = value
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(
+                    ValueError, "Golden workload does not match policy"
+                ):
+                    self.validate_performance_policy(result, policy)
+                self.validate_performance_policy(result, policy, golden)
+                with self.assertRaises(ValueError):
+                    self.validate_performance_policy(
+                        self.performance_result(), policy, golden
+                    )
+
+    def test_performance_total_sample_limit_and_concurrency_coverage(self):
+        original = (
+            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        ).read_text()
+        golden = json.loads(
+            (
+                REPO_ROOT
+                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
+            ).read_text()
+        )
+        result = self.performance_result()
+        sample = result["performance"][0]
+        concurrencies = [1, 2, 4, 128]
+        sample["workload"]["concurrencies"] = concurrencies
+        golden["performance"][sample["id"]]["workload"]["concurrencies"] = concurrencies
+        policy = original.replace(
+            "concurrencies: [128]", "concurrencies: [1, 2, 4, 128]"
+        ).replace("repeats: 1", "repeats: 8")
+        result["performance"] = [
+            {**copy.deepcopy(sample), "concurrency": concurrency, "repeat": repeat}
+            for concurrency in concurrencies
+            for repeat in range(1, 9)
+        ]
+        self.validate_performance_policy(result, policy, golden)
+        with self.assertRaisesRegex(ValueError, "invalid performance sample count"):
+            self.validate_performance_policy(
+                result, policy.replace("repeats: 8", "repeats: 9"), golden
+            )
+        result["performance"].pop()
+        with self.assertRaisesRegex(ValueError, "lacks configured samples"):
+            self.validate_performance_policy(result, policy, golden)
+
+    def test_performance_publication_absolute_latency_and_throughput_gates(self):
+        result = self.performance_result()
+        metrics = result["performance"][0]["metrics"]
+        metrics.update(ttft_mean_ms=3000.0, tpot_mean_ms=30.0)
+        validate(result)
+        for metric in ("ttft_mean_ms", "tpot_mean_ms"):
+            changed = copy.deepcopy(result)
+            changed["performance"][0]["metrics"][metric] += 0.01
+            with (
+                self.subTest(metric=metric),
+                self.assertRaisesRegex(ValueError, "golden gate failed"),
+            ):
+                validate(changed)
+        changed = copy.deepcopy(result)
+        metrics = changed["performance"][0]["metrics"]
+        metrics["output_throughput"] *= 0.86
+        metrics["output_throughput_per_ppu"] = (
+            metrics["output_throughput"] / changed["ppu_count"]
+        )
+        validate(changed)
+        metrics["output_throughput"] = (
+            result["performance"][0]["metrics"]["output_throughput"] * 0.84
+        )
+        metrics["output_throughput_per_ppu"] = (
+            metrics["output_throughput"] / changed["ppu_count"]
+        )
+        with self.assertRaisesRegex(ValueError, "golden gate failed"):
+            validate(changed)
+
+    def test_performance_policy_rejects_ambiguous_allocation_and_stages(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        original = policy.read_text()
+        read_text = Path.read_text
+        for before, after in (
+            ("prefill-0: {rank: 0, devices: 8}", 'prefill-0: {rank: 0, devices: "8"}'),
+            ("prefill-0: {rank: 0, devices: 8}", "prefill-0: {rank: 0, devices: 8.5}"),
+            ("prefill-1: {rank: 1, devices: 8}", "prefill-0: {rank: 1, devices: 8}"),
+            ("prefill-1: {rank: 1, devices: 8}", "prefill-1: {rank: 0, devices: 8}"),
+            ("decode-1: {rank: 3, devices: 8}", "decode-1: {rank: 4, devices: 8}"),
+            (
+                "- id: bench-100k-1k-c128-prefix97",
+                "- kind: bench\n        id: bench-100k-1k-c128-prefix97",
+            ),
+            (
+                "concurrencies: [128]",
+                "concurrencies:\n          - 128\n          - invalid",
+            ),
+            ("request_count: 1280", "request_count: 1280\n        request_count: 1"),
+            ("input_length: 102400", "input_length: 102400\n          input_length: 1"),
+            (
+                "input_length: 102400",
+                'input_length: 102400\n          "input_length": 1',
+            ),
+            ("        input:\n", "        input: {}\n        input:\n"),
+            ("  e2e_perf:\n", "  e2e_perf: {}\n  e2e_perf:\n"),
+            ("request_count: 1280", "request_count: 1280\n          seed: 43"),
+            ("ignore_eos: true", "ignore_eos: true\n        cache_mode: extra"),
+            ("engine: sglang_bench", 'engine: "sglang_bench"garbage'),
+            (
+                "- id: bench-100k-1k-c128-prefix97",
+                '- id: "bench-100k-1k-c128-prefix97"garbage',
+            ),
+        ):
+            changed = original.replace(before, after)
+            self.assertNotEqual(changed, original)
+            with (
+                self.subTest(after=after),
+                patch.object(
+                    Path,
+                    "read_text",
+                    autospec=True,
+                    side_effect=lambda path, *args, **kwargs: (
+                        changed if path == policy else read_text(path, *args, **kwargs)
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                validate(self.performance_result())
+
+    def test_performance_policy_rejects_malformed_workload_values(self):
+        original = (
+            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        ).read_text()
+        result = self.performance_result()
+        for key, current, values in (
+            ("input_length", "102400", ("0", "1048577", "true", '"102400"')),
+            ("output_length", "1024", ("0", "1024.0", "NaN")),
+            ("prefix_length", "99328", ("0", "102401", "true")),
+            ("range_ratio", "1.0", ("0.5", "NaN", "true", '"1.0"')),
+            (
+                "concurrencies",
+                "[128]",
+                ("[]", "[128, 128]", "[true]", "[128.0]", "[0]", "[4097]"),
+            ),
+            ("request_count", "1280", ("127", "100001", "true", '"1280"', "1280.0")),
+            ("warmup_count", "32", ("0", "100001", "true")),
+            ("seed", "42", ("-1", "4294967296", "true", "42.0")),
+            ("ignore_eos", "true", ("false", '"true"', "yes", "1")),
+            ("timeout_s", "1800", ("0", "true", "1800.0", '"1800"')),
+            ("repeats", "1", ("0", "11", "true", "1.0")),
+        ):
+            for value in values:
+                policy = original.replace(f"{key}: {current}", f"{key}: {value}")
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.validate_performance_policy(result, policy)
+
+    def test_performance_golden_requires_exact_workload_structure(self):
+        original = (
+            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
+        ).read_text()
+        baseline = json.loads(
+            (
+                REPO_ROOT
+                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
+            ).read_text()
+        )
+        result = self.performance_result()
+        stage_id = result["performance"][0]["id"]
+        for field in ("workload", "metrics"):
+            golden = copy.deepcopy(baseline)
+            golden["performance"][stage_id].pop(field)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.validate_performance_policy(result, original, golden)
+        for field in ("id", "kind", "timeout_s", "repeats", "cache_mode"):
+            golden = copy.deepcopy(baseline)
+            golden["performance"][stage_id]["workload"][field] = 1
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.validate_performance_policy(result, original, golden)
+        golden = copy.deepcopy(baseline)
+        golden["performance"][stage_id]["workload"]["input"]["range_ratio"] = True
+        with self.assertRaises(ValueError):
+            self.validate_performance_policy(result, original, golden)
+
+    def test_failed_performance_report_cannot_claim_unverified_samples(self):
+        result = {**self.performance_result(), "outcome": "fail"}
+        validate(result)
+        for field, value in (
+            ("id", "unconfigured"),
+            ("requests", 128),
+            ("concurrency", 1),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(result)
+                changed["performance"][0][field] = value
+                with self.assertRaises(ValueError):
+                    validate(changed)
+        with self.assertRaises(ValueError):
+            validate({**result, "ppu_count": 24})
+        result["performance"][0]["metrics"]["ttft_mean_ms"] *= 1.2
+        with self.assertRaisesRegex(ValueError, "golden gate failed"):
+            validate(result)
+        result["performance"][0]["golden_passed"] = False
+        validate(result)
+
+    def test_performance_report_preserves_failure_without_runner_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "public.json"
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "PPU_CI_ARTIFACT_DIR": temp,
+                        "RECIPE_OUTCOME": "failure",
+                        "TIER": "e2e_perf",
+                        "MODEL_KEY": "deepseek-v4.1-flash-1017",
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                    },
+                ),
+                patch.object(sys, "argv", ["recipe_report", str(destination)]),
+                patch("recipe_report.retain", side_effect=PermissionError),
+            ):
+                self.assertEqual(report_recipe(), 1)
+            result = json.loads(destination.read_text())
+            self.assertEqual(result["collection"], "e2e_perf")
+            self.assertFalse(result["private_retention"])
+            validate(result)
+
+    def test_performance_retains_private_bench_and_rank_logs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            archive, source = root / "archive", root / "source"
+            archive.mkdir(mode=0o700)
+            files = (
+                "launcher.log",
+                "provenance.json",
+                "results/summary.json",
+                "results/bench-stage-c128-r1.jsonl",
+                "results/bench-stage-c128-r1.log",
+                "results/sglang_serve_router.log",
+                "results/sglang_serve_prefill-0.log",
+                "results/router-validation.log",
+                "results/pd-launched.json",
+                "ranks/rank-2/results/sglang_serve_decode.log",
+                "ranks/barrier/exit-rank-2.json",
+            )
+            for name in files:
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}\n")
+            (source / "results/bench-symlink.log").symlink_to(source / "launcher.log")
+            retain(
+                {
+                    "TIER": "e2e_perf",
+                    "MODEL_KEY": "deepseek-v4.1-flash-1017",
+                    "PPU_CI_SOURCE_SHA": "a" * 40,
+                    "GITHUB_RUN_ID": "1",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+                    "RUNNER_TEMP": str(root / "runner"),
+                    "GITHUB_WORKSPACE": str(root / "workspace"),
+                    "PPU_CI_ARTIFACT_DIR": str(source),
+                    "RECIPE_OUTCOME": "success",
+                }
+            )
+            destination = (
+                archive
+                / "sglang/logs/sglang-for-sail/1-1"
+                / ("a" * 12)
+                / "e2e_perf/deepseek-v4.1-flash-1017"
+            )
+            index = json.loads((destination / "index.json").read_text())
+            self.assertEqual(
+                set(index["files"]),
+                {
+                    name if name.startswith("ranks/") else Path(name).name
+                    for name in files
+                },
+            )
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o700)
+            self.assertTrue(
+                all(
+                    stat.S_IMODE((destination / name).stat().st_mode) == 0o600
+                    for name in index["files"]
+                )
+            )
+
     def test_metrics_require_present_and_zero_for_all_series(self):
         names = ("sglang:num_running_reqs", "sglang:num_queue_reqs")
         first, second = names

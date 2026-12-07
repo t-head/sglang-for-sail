@@ -5,6 +5,9 @@ artifact_dir=${PPU_CI_ARTIFACT_DIR:-/artifacts}
 wheel_dir=${PPU_CI_WHEEL_DIR:-/wheels}
 source_dir=${PPU_CI_RECIPE_SOURCE_DIR:-/source}
 jit_dir=${PPU_CI_RECIPE_JIT_DIR:-/jit}
+if [[ "${1:-}" != validate ]]; then
+    case "${2:?}" in fast_sanity|model_sanity|e2e_perf|light_perf|unit_test) ;; *) exit 2 ;; esac
+fi
 
 phase() { printf '%s\n' "$1" > "$artifact_dir/worker-phase.txt"; }
 phase runtime_dependencies
