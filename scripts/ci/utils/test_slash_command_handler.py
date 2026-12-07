@@ -13,7 +13,11 @@ class TestGenericRetry(unittest.TestCase):
         pr.get_labels.return_value = []
         runs = []
         for index, path in enumerate(
-            ("lint.yml", "pr-test-ppu.yml@refs/heads/sail_ci_cd", "nightly-test-ppu.yml")
+            (
+                "lint.yml",
+                "pr-test-ppu.yml@refs/heads/sail_ci_cd",
+                "nightly-test-ppu.yml",
+            )
         ):
             run = Mock(
                 id=index,
