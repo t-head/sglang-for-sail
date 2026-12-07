@@ -636,6 +636,24 @@ class DSAIndexerPoolHost(HostKVCache):
     def get_page_buffer_meta(self, indices):
         """Meta data for zero-copy storage I/O."""
         assert len(indices) % self.page_size == 0
+        if self.layout == "layer_first":
+            # Shape: [layer_num, indexer_page_num, indexer_page_elements].
+            # Emit a flat list ordered by pages as they appear in indices,
+            # then by ascending host layer index within each page. Mooncake
+            # groups each page's consecutive layer buffers under one key,
+            # so do not sort the pointers by page number or memory address.
+            # Each matching size is indexer_page_stride_size bytes.
+            ptr_list = []
+            base_ptr = self.index_k_with_scale_buffer.data_ptr()
+            for offset in range(0, len(indices), self.page_size):
+                page_index = int(indices[offset]) // self.page_size
+                for layer_index in range(self.layer_num):
+                    ptr_list.append(
+                        base_ptr
+                        + (layer_index * self.indexer_page_num + page_index)
+                        * self.indexer_page_stride_size
+                    )
+            return ptr_list, [self.indexer_page_stride_size] * len(ptr_list)
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(f"Unsupported layout: {self.layout}")
         ptr_list = []
