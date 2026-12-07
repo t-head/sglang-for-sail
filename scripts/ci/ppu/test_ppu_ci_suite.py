@@ -408,7 +408,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
     def test_device_jobs_require_build_and_cpu_checks(self):
         selftests = self.jobs["ppu-ci-selftest"]
         self.assertEqual(selftests["runs-on"], "ubuntu-latest")
-        self.assertCountEqual(selftests["needs"], ["check-changes", "pr-gate"])
+        self.assertCountEqual(selftests["needs"], ["check-changes"])
+        self.assertCountEqual(
+            self.jobs["check-changes"]["needs"], ["pr-gate", "pr-gate-perf"]
+        )
         self.assertIn(
             "bash scripts/ci/ppu/run_selftests.sh", selftests["steps"][-1]["run"]
         )
@@ -420,25 +423,27 @@ class TestPPUCIWorkflow(unittest.TestCase):
             self.jobs["ppu-legacy-sanity"]["needs"],
             ["check-changes", "pr-gate", "ppu-build", "ppu-cluster-config"],
         )
+        common = [
+            "lane-validation",
+            "check-changes",
+            "ppu-ci-selftest",
+            "ppu-build",
+            "ppu-cluster-config",
+        ]
         self.assertCountEqual(
             self.jobs["pr-test-ppu-finish"]["needs"],
-            [
-                "pr-gate",
-                "check-changes",
-                "ppu-ci-selftest",
-                "ppu-build",
-                "ppu-cluster-config",
-                "ppu-fast-sanity",
-                "ppu-unit-test",
-                "ppu-light-perf",
-            ],
+            common + ["pr-gate", "ppu-fast-sanity", "ppu-unit-test", "ppu-light-perf"],
+        )
+        self.assertCountEqual(
+            self.jobs["pr-test-ppu-e2e-perf-finish"]["needs"],
+            common + ["pr-gate-perf", "ppu-e2e-perf"],
         )
         self.assertEqual(
             self.jobs["ppu-legacy-sanity"]["if"],
-            "inputs.run_legacy_sanity == true && needs.check-changes.outputs.ppu == 'true'",
+            "!cancelled() && inputs.run_legacy_sanity == true && needs.check-changes.outputs.ppu == 'true' && needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success'",
         )
         self.assertIn(
-            "needs.pr-gate.result == 'failure'",
+            "needs.pr-gate.result != 'success'",
             self.jobs["pr-test-ppu-finish"]["if"],
         )
         runtime = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"
@@ -583,6 +588,16 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                 "${{ steps.prepare.outputs.execution_timeout_minutes }}",
                                 f"{wf_name}:{job_id}",
                             )
+                            if job_id in (
+                                "recipe-sanity",
+                                "recipe-sanity-810e",
+                                "recipe-sanity-multinode",
+                            ):
+                                self.assertIn(
+                                    "steps.evidence.outputs.passed == 'true'",
+                                    job["outputs"]["result"],
+                                    f"{wf_name}:{job_id}",
+                                )
                     if "cleanup_recipe_cluster.sh" in str(step.get("run", "")):
                         self.assertTrue(
                             any(
@@ -635,39 +650,68 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
 
     def test_finish_requires_each_recipe_dependency_when_in_scope(self):
-        job = self.jobs["pr-test-ppu-finish"]
-        finish = job["steps"][0]
-        for dependency in job["needs"]:
-            for status in ("success", "failure", "cancelled", "skipped"):
-                for in_scope in (True, False):
-                    with self.subTest(
-                        dependency=dependency, status=status, in_scope=in_scope
-                    ):
-                        needs = {name: {"result": "success"} for name in job["needs"]}
-                        needs[dependency] = {"result": status}
-                        result = subprocess.run(
-                            ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
-                            env=dict(
-                                os.environ,
-                                NEEDS_JSON=json.dumps(needs),
-                                PREFLIGHT_ONLY="false",
-                                SANITY_RESULT="success",
-                                REQUIRE_PPU_UNIT="true",
-                                PPU_UNIT_RESULT="success",
-                                REQUIRE_LIGHT_PERF="true",
-                                LIGHT_PERF_RESULT="success",
-                                PPU_IN_SCOPE=str(in_scope).lower(),
-                            ),
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
-                        )
-                        allowed = {"success"} if in_scope else {"success", "skipped"}
-                        self.assertEqual(
-                            result.returncode == 0,
-                            status in allowed,
-                            result.stdout + result.stderr,
-                        )
+        for finish_name, gate, execution in (
+            ("pr-test-ppu-finish", "pr-gate", "ppu-fast-sanity"),
+            ("pr-test-ppu-e2e-perf-finish", "pr-gate-perf", "ppu-e2e-perf"),
+        ):
+            job = self.jobs[finish_name]
+            finish = job["steps"][0]
+            core = {"lane-validation", gate, "check-changes"}
+            for dependency in job["needs"]:
+                for status in ("success", "failure", "cancelled", "skipped"):
+                    for in_scope in (True, False):
+                        with self.subTest(
+                            finish=finish_name,
+                            dependency=dependency,
+                            status=status,
+                            in_scope=in_scope,
+                        ):
+                            needs = {
+                                name: {
+                                    "result": "success"
+                                    if in_scope or name in core
+                                    else "skipped"
+                                }
+                                for name in job["needs"]
+                            }
+                            needs[dependency] = {"result": status}
+                            result = subprocess.run(
+                                ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
+                                env=dict(
+                                    os.environ,
+                                    NEEDS_JSON=json.dumps(needs),
+                                    PREFLIGHT_ONLY="false",
+                                    FAST_APPROVED=str(gate == "pr-gate").lower(),
+                                    PERF_APPROVED=str(gate == "pr-gate-perf").lower(),
+                                    SANITY_RESULT=needs[execution]["result"],
+                                    PERF_RESULT=needs[execution]["result"],
+                                    REQUIRE_PPU_UNIT="true",
+                                    PPU_UNIT_RESULT=needs.get("ppu-unit-test", {}).get(
+                                        "result", ""
+                                    ),
+                                    REQUIRE_LIGHT_PERF="true",
+                                    LIGHT_PERF_RESULT=needs.get(
+                                        "ppu-light-perf", {}
+                                    ).get("result", ""),
+                                    PPU_IN_SCOPE=str(in_scope).lower(),
+                                ),
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            allowed = (
+                                {"success"}
+                                if in_scope or dependency in core
+                                else {"success", "skipped"}
+                            )
+                            expected = status in allowed and (
+                                in_scope or gate == "pr-gate"
+                            )
+                            self.assertEqual(
+                                result.returncode == 0,
+                                expected,
+                                result.stdout + result.stderr,
+                            )
 
     def test_finish_requires_evidence_for_selected_workloads(self):
         job = self.jobs["pr-test-ppu-finish"]
@@ -693,6 +737,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
                         os.environ,
                         NEEDS_JSON=json.dumps(needs),
                         PREFLIGHT_ONLY="false",
+                        FAST_APPROVED="true",
                         SANITY_RESULT="success",
                         REQUIRE_PPU_UNIT="true",
                         PPU_UNIT_RESULT="success",

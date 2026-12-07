@@ -3,6 +3,7 @@ on:
   workflow_call:
     inputs:
       label:
+        description: Workload approval label (run-ci-ppu, run-ci-ppu-nightly, run-ci-ppu-multinode, or run-ci-ppu-e2e-perf)
         required: true
         type: string
       ref:

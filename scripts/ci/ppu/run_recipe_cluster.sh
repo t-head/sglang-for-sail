@@ -549,8 +549,13 @@ PY
     [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
     INPUT_HOST_VOLUMES=""
     case "$mode" in
-        fast_sanity|model_sanity|light_perf|unit_test)
+        fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
+            if [[ "$mode" == e2e_perf ]]; then
+                [[ "$RECIPE_NNODES" == 4 && "$PPU_CI_BOARD" == ZW-M890P &&
+                   "${RECIPE_PPU_COUNT:?}" == 8 &&
+                   "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true ]] || exit 2
+            fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
                     ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
@@ -621,6 +626,17 @@ PY
                         INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
                         OUTPUT_EXEC_TIMEOUT_MINUTES=""
                     fi
+                fi
+            fi
+            if [[ "$mode" == e2e_perf ]]; then
+                EXEC_TIMEOUT_MINUTES=330
+                if [[ "$forward_exec_timeout" == true ]]; then
+                    if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
+                        phase runner_preflight
+                        echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
+                        exit 2
+                    fi
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
                 fi
             fi
             if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then

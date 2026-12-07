@@ -68,12 +68,22 @@ def main():
         runner_summary = source / "results/summary.json"
         try:
             if runner_summary.is_file() and not runner_summary.is_symlink():
-                summary_limit = (
-                    MAX_UNIT_TEST_SUMMARY_BYTES if env["TIER"] == "unit_test" else 8192
-                )
-                if runner_summary.stat().st_size > summary_limit:
+                size = runner_summary.stat().st_size
+                if size > max(65536, MAX_UNIT_TEST_SUMMARY_BYTES):
                     raise ValueError("unexpected result size")
-                result = json.loads(runner_summary.read_text())
+                record = json.loads(runner_summary.read_text())
+                if type(record) is not dict:
+                    raise ValueError("unexpected result object")
+                summary_limit = (
+                    65536
+                    if env["TIER"] == "e2e_perf"
+                    else MAX_UNIT_TEST_SUMMARY_BYTES
+                    if env["TIER"] == "unit_test"
+                    else 8192
+                )
+                if size > summary_limit:
+                    raise ValueError("unexpected result size")
+                result = record
         except (PermissionError, json.JSONDecodeError):
             if not partial:
                 retained = False
@@ -137,6 +147,8 @@ def main():
         else "native-build + sglang-release-runtime",
         outcome="pass" if outcome == "success" and retained else "fail",
     )
+    if env["TIER"] == "e2e_perf":
+        result["collection"] = "e2e_perf"
     if env.get("PPU_CI_BOARD") == "OAM-810E":
         result["board"] = "OAM-810E"
     if retained:
