@@ -48,6 +48,9 @@ if [[ "$skip_wheel_install" == false ]]; then
     python3 -I -B "$checker" snapshot "$artifact_dir/dependencies-after.json"
     python3 -I -B "$checker" check "$artifact_dir/dependencies-before.json" "$artifact_dir/dependencies-after.json"
 fi
+if [[ "${2:-}" == unit_test ]]; then
+    python3 -I -B -m pip install --no-index --find-links unit-test-deps pytest tabulate
+fi
 if [[ "${2:-}" == model_sanity && -n "${PPU_CI_EVAL_WHEEL_DIR:-}" ]]; then
     phase eval_environment
     (cd "$PPU_CI_EVAL_WHEEL_DIR" && sha256sum -- *.whl | cmp -s SHA256SUMS -)
@@ -59,7 +62,9 @@ if [[ "${2:-}" == model_sanity && -n "${PPU_CI_EVAL_WHEEL_DIR:-}" ]]; then
     python3 -I -S -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from evalscope import TaskConfig, run_task' "$eval_dir"
 fi
 phase recipe_validation
-python3 -I -B scripts/ci/ppu/ppu_recipe.py validate --all --require-sglang-parser
+if [[ "${2:-}" != unit_test ]]; then
+    python3 -I -B scripts/ci/ppu/ppu_recipe.py validate --all --require-sglang-parser
+fi
 if [[ "${1:-}" == validate ]]; then
     exit 0
 fi
@@ -148,6 +153,49 @@ if torch.cuda.get_device_capability() == (8, 0) and torch.cuda.device_count() >=
     if "Test Summary: 1/1 passed" not in result.stdout.splitlines():
         raise SystemExit("SM80 INT8 MegaMoE suite did not execute its registered test")
 PY
+if [[ "${2:-}" == unit_test ]]; then
+    case "${PPU_CI_BOARD:?}:$MODEL_KEY" in
+        ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
+        *) exit 2 ;;
+    esac
+    phase model_cache_check
+    # Resolve MLA in the shared cache before switching to the suite's private HF cache.
+    if ! SGLANG_TEST_MLA_MODEL=$(python3 -I -B - <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / "scripts/ci/ppu"))
+from recipe_runner import cached_model_path
+
+snapshot, _ = cached_model_path("deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct", None)
+print(snapshot)
+PY
+    ); then
+        printf '%s\n' 'FlashMLA checkpoint is missing or incomplete in the shared offline HF cache.' >&2
+        SGLANG_TEST_MLA_MODEL=
+    fi
+    export SGLANG_TEST_MLA_MODEL
+    HOME=$(mktemp -d)
+    cleanup_dirs+=("$HOME")
+    export HOME XDG_CACHE_HOME="$HOME/.cache"
+    export HF_HOME="$HOME/hf-cache"
+    export SGLANG_TEST_FA3_MODEL="${PPU_CI_TARGET_MODEL_PATH:?}"
+    # Keep HF_HUB_CACHE on the shared cache until the private links are ready.
+    python3 -I -B - "$HF_HOME/hub" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / "scripts/ci/ppu"))
+from prepare_runtime import main
+
+main(private_hub=Path(sys.argv[1]))
+PY
+    export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"
+    phase unit_test
+    mkdir -p "$artifact_dir/results"
+    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
+    exit 0
+fi
 # The wrapper adds only the checked-in executor directory to the isolated path.
 python3 -I -B - "$@" <<'PY'
 import runpy

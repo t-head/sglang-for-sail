@@ -13,11 +13,17 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_ppu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-large-amd")
+# backend-specific: cover this path with the SAIL runtime and device kernels.
+register_ppu_ci(est_time=12, suite="extra-test-1-gpu-ppu")
 
 
 class TestLSECombineTritonVsCPU(CustomTestCase):

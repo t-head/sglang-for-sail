@@ -35,8 +35,8 @@ from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_sm90_supported
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import get_device_sm, is_sail, is_sm90_supported
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.kernels.deepseek_v4.k_cache_reference import (
     dequantize_k_cache_paged_ref,
     quant_to_nope_fp8_rope_bf16_pack_triton,
@@ -45,6 +45,7 @@ from sglang.test.kernels.deepseek_v4.k_cache_reference import (
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 
 def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value(monkeypatch):
@@ -470,6 +471,10 @@ def _patched_sparse_kernels(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize("compress_ratio", [0, 4, 128])
+@pytest.mark.skipif(
+    is_sail() and get_device_sm() == 80,
+    reason="Triton fp8e4nv is unavailable on 810E",
+)
 def test_q8kv8_sparse_prefill_helper_builds_fp8_workspace_matching_bf16_path(
     compress_ratio: int,
 ):
@@ -1011,6 +1016,10 @@ def runtime_context():
 @pytest.mark.skipif(
     not _ppu_quantized_available(),
     reason="PPU flash_mla without sparse quantized and BF16 APIs",
+)
+@pytest.mark.skipif(
+    is_sail() and get_device_sm() == 80,
+    reason="Triton fp8e4nv is unavailable on 810E",
 )
 def test_q8kv8_sparse_prefill_ppu_dispatch_matches_bf16_path(
     runtime_context, monkeypatch

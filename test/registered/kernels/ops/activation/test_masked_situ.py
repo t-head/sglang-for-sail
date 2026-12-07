@@ -7,10 +7,12 @@ from sglang.kernels.ops.activation import (
     situ_and_mul_masked_post_quant_mxfp4,
     situ_and_mul_post_quant_mxfp4,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 _BETA = 4.0
 _LINEAR_BETA = 25.0
@@ -81,6 +83,10 @@ class TestKimiK3MaskedSituKernel(CustomTestCase):
             )
             self.assertTrue(bool((output[expert, valid_tokens:] == sentinel).all()))
 
+    @unittest.skipIf(
+        is_sail() and get_device_sm() == 80,
+        "MXFP4 SITU conversion is unavailable on 810E",
+    )
     def test_situ_and_mul_masked_post_quant_mxfp4(self):
         generator = torch.Generator(device="cuda").manual_seed(4)
         num_experts, num_tokens, hidden_size, topk = 8, 128, 3072, 16
