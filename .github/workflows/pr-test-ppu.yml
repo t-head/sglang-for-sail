@@ -1,4 +1,9 @@
 name: PR Test (PPU)
+run-name: >-
+  ${{ github.event_name == 'pull_request_target' &&
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
+       github.event.label.name == 'run-ci-ppu') &&
+      format('PPU CI for PR #{0}', github.event.pull_request.number) || 'PR Test (PPU)' }}
 
 # GitHub Actions loads pull_request_target workflows from the default branch
 # (sail_ci_cd). Verify PR label approval against the candidate head SHA here,

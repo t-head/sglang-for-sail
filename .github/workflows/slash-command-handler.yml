@@ -3,6 +3,9 @@ name: Slash Command Handler
 on:
   issue_comment:
     types: [created, edited]
+  workflow_run:
+    workflows: ["PR Test (PPU)"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -11,7 +14,30 @@ permissions:
   issues: write        # Required for comment reactions in some contexts
 
 jobs:
+  resume_ppu:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event.workflow_run.event == 'pull_request_target' &&
+      startsWith(github.event.workflow_run.display_title, 'PPU CI for PR #')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ppu-command-${{ github.event.workflow_run.display_title }}
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/ppu-slash-command.cjs').resumePending({github, context});
+
   slash_command:
+    concurrency:
+      group: 'ppu-command-PPU CI for PR #${{ github.event.issue.number }}'
+      queue: max
     # Only run if it is a PR and the comment contains a recognized command
     # Use contains() since startsWith() can't handle leading whitespace/newlines
     #
@@ -21,6 +47,7 @@ jobs:
     if: >
       github.event.issue.pull_request &&
       (contains(github.event.comment.body, '/tag-run-ci-label') ||
+       contains(github.event.comment.body, '/approve-ci') ||
        contains(github.event.comment.body, '/rerun-failed-ci') ||
        contains(github.event.comment.body, '/tag-and-rerun-ci') ||
        contains(github.event.comment.body, '/run-ci') ||
@@ -35,70 +62,44 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # SECURITY: This workflow runs on issue_comment trigger with elevated permissions
-      # (pull-requests: write, actions: write). For non-fork PRs, we can safely checkout
-      # the PR branch to allow testing changes to this handler. For fork PRs, we MUST
-      # stay on main to prevent untrusted code execution with these elevated permissions.
-      - name: Get PR details
-        id: pr
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PR_DATA=$(gh pr view ${{ github.event.issue.number }} --repo ${{ github.repository }} --json headRefName,headRepositoryOwner) || {
-            echo "::error::Failed to fetch PR data"
-            exit 1
-          }
-          # Use 'empty' filter to handle null/missing values (e.g., deleted forks)
-          HEAD_OWNER=$(echo "$PR_DATA" | jq -r '.headRepositoryOwner.login // empty')
-          REPO_OWNER="${{ github.repository_owner }}"
-          # Treat missing/null owner as fork for security (fail-safe)
-          if [[ -z "$HEAD_OWNER" || "$HEAD_OWNER" != "$REPO_OWNER" ]]; then
-            IS_FORK="true"
-          else
-            IS_FORK="false"
-          fi
-          echo "is_fork=$IS_FORK" >> $GITHUB_OUTPUT
-          echo "ref=$(echo "$PR_DATA" | jq -r '.headRefName')" >> $GITHUB_OUTPUT
-          echo "pr_ref=refs/pull/${{ github.event.issue.number }}/head" >> $GITHUB_OUTPUT
-          echo "PR owner: $HEAD_OWNER, Repo owner: $REPO_OWNER, Is fork: $IS_FORK"
-
-      - name: Check commenter permission for fork PRs
-        id: perm
-        if: steps.pr.outputs.is_fork == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          PERM=$(gh api repos/${{ github.repository }}/collaborators/${{ github.event.comment.user.login }}/permission --jq '.permission') || {
-            PERM="none"
-            echo "::warning::Failed to check commenter permission, defaulting to none"
-          }
-          if [[ "$PERM" == "admin" || "$PERM" == "maintain" || "$PERM" == "write" ]]; then
-            echo "safe_to_checkout_pr=true" >> $GITHUB_OUTPUT
-          else
-            echo "safe_to_checkout_pr=false" >> $GITHUB_OUTPUT
-          fi
-          echo "Commenter ${{ github.event.comment.user.login }} permission: $PERM"
-
-      - name: Checkout code
-        uses: actions/checkout@v4
+      # Both handlers can restart workflows. Always load the filters and
+      # permission checks from the trusted revision that received the comment.
+      - uses: actions/checkout@v4
         with:
-          # For non-fork PRs: checkout PR branch by name
-          # For fork PRs with trusted commenter: checkout via refs/pull/N/head
-          # For fork PRs with untrusted commenter: stay on main for security
-          ref: ${{ steps.pr.outputs.is_fork == 'false' && steps.pr.outputs.ref || (steps.perm.outputs.safe_to_checkout_pr == 'true' && steps.pr.outputs.pr_ref || '') }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Route release PPU commands
+        id: route
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const {routeCommand} = require('./.github/scripts/ppu-slash-command.cjs');
+            let route = 'generic';
+            if (context.payload.repository.full_name === 't-head/sglang-for-sail') {
+              const {data: pr} = await github.rest.pulls.get({
+                ...context.repo, pull_number: context.issue.number,
+              });
+              const approval = require('./scripts/ci/ppu/ppu_approval.cjs');
+              if (approval.resolveTargetBranch(pr) === 'release/v1.0.0') {
+                route = routeCommand(context.payload.comment?.body);
+              }
+            }
+            core.setOutput('route', route);
 
       - name: Set up Python
+        if: steps.route.outputs.route != 'ppu'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install dependencies
+        if: steps.route.outputs.route != 'ppu'
         run: |
           pip install PyGithub PyYAML
 
       - name: Handle Slash Command
+        if: steps.route.outputs.route != 'ppu'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_FULL_NAME: ${{ github.repository }}
@@ -108,3 +109,12 @@ jobs:
           USER_LOGIN: ${{ github.event.comment.user.login }}
         run: |
           python scripts/ci/utils/slash_command_handler.py
+
+      - name: Handle release PPU command
+        if: >-
+          !cancelled() && github.event.action == 'created' &&
+          contains(fromJSON('["ppu", "both"]'), steps.route.outputs.route)
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/ppu-slash-command.cjs')({github, context});

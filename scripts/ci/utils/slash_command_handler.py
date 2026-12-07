@@ -448,9 +448,19 @@ def _latest_run_per_workflow(runs):
     return list(latest.values())
 
 
+PPU_APPROVAL_WORKFLOWS = {
+    ".github/workflows/pr-test-ppu.yml",
+    ".github/workflows/nightly-test-ppu.yml",
+}
+
+
 def _pr_workflow_runs(gh_repo, pr):
     """Keep target-event runs scoped to this PR's source repository and branch."""
+    separate_ppu_gate = gh_repo.full_name.lower() == "t-head/sglang-for-sail"
     for run in gh_repo.get_workflow_runs(head_sha=pr.head.sha):
+        # Every generic rerun path must defer these workflows to the PPU gate.
+        if separate_ppu_gate and _workflow_file(run) in PPU_APPROVAL_WORKFLOWS:
+            continue
         if run.event == "pull_request_target" and (
             run.head_branch != pr.head.ref
             or run.head_repository is None
