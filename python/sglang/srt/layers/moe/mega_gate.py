@@ -70,6 +70,8 @@ def _sail_mega_gate_available() -> bool:
         "logical_count",
         "out",
     }
+    if envs.SGLANG_SIMULATE_MEGAGATE_RANDOM_EXPERTS.get():
+        required.add("force_random")
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -129,8 +131,29 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
+def _use_benchmark_random_routing(moe, forward_batch) -> bool:
+    if (
+        not envs.SGLANG_SIMULATE_MEGAGATE_RANDOM_EXPERTS.get()
+        or forward_batch is None
+        or moe.is_hash
+        or moe.topk.is_draft
+    ):
+        return False
+    mode = forward_batch.forward_mode
+    return mode.is_decode() or mode.is_target_verify()
+
+
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
+    random_routing = hidden_states.shape[0] > 0 and _use_benchmark_random_routing(
+        moe, forward_batch
+    )
+    if random_routing and routing_simulation_enabled():
+        raise ValueError(
+            "PPU MegaGate random routing cannot be combined with other routing simulations"
+        )
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
+        if random_routing:
+            raise ValueError("PPU MegaGate random routing requires MegaGate")
         return False
     if forward_batch is None:
         print_info_once(_FALLBACK_MSG)
@@ -157,6 +180,10 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     )
     if not use_mega_gate:
         print_info_once(_FALLBACK_MSG)
+    if random_routing and (not _is_sail or not use_mega_gate):
+        raise ValueError(
+            "PPU MegaGate random routing requires a supported PPU MegaGate path"
+        )
     return use_mega_gate
 
 
@@ -206,13 +233,18 @@ def mega_gate_forward_scope(forward_batch):
             pass
 
 
-def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
+def _gate_row_masks(
+    moe, num_tokens, bound, image_input_ids, device, forward_batch, require_valid=False
+):
     """(valid-row mask, image-token mask) for the gate, built once per forward."""
     cache = getattr(forward_batch, _ROW_MASKS_ATTR, None)
     key = (
         num_tokens,
         id(bound) if bound is not None else None,
         id(image_input_ids) if image_input_ids is not None else None,
+        require_valid,
+        # A mask prepared during eager warmup must be rebuilt inside the graph.
+        require_valid and torch.cuda.is_current_stream_capturing(),
     )
     if isinstance(cache, dict):
         hit = cache.get(key)
@@ -225,6 +257,8 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
             torch.arange(num_tokens, device=device, dtype=torch.int32)
             < bound.reshape(-1)[:1]
         )
+    elif require_valid:
+        valid = torch.ones(num_tokens, dtype=torch.bool, device=device)
     image = None
     if image_input_ids is not None:
         image = (image_input_ids[:num_tokens] == moe.config.image_token_id).contiguous()
@@ -237,10 +271,15 @@ def run_mega_gate(
     moe, hidden_states, input_ids, buf=None, forward_batch=None
 ) -> Optional[MegaGateRouting]:
     bound, dispatch_info = moe.topk.routing_inputs()
+    random_routing = _use_benchmark_random_routing(moe, forward_batch)
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
         "lp",
         "fake",
     ):
+        if random_routing:
+            raise ValueError(
+                "PPU MegaGate random routing does not support LP or fake dispatch"
+            )
         print_info_once(_FALLBACK_MSG)
         return None
     if moe.is_hash and input_ids is None:
@@ -259,6 +298,7 @@ def run_mega_gate(
         input_ids if use_image else None,
         hidden_states.device,
         forward_batch,
+        require_valid=random_routing,
     )
     hash_ids = None
     if moe.is_hash:
@@ -271,7 +311,33 @@ def run_mega_gate(
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
     in_buffer = buf is not None and not _captures_routed_experts(moe)
     to_physical_map = logical_count = None
-    if in_buffer and dispatch_info is not None:
+    if random_routing:
+        if _captures_routed_experts(moe):
+            raise ValueError(
+                "PPU MegaGate random routing does not capture logical experts"
+            )
+        if moe.experts.num_experts != moe.gate.weight.shape[0]:
+            if (
+                dispatch_info is None
+                or dispatch_info.num_physical_experts != moe.experts.num_experts
+            ):
+                raise ValueError(
+                    "PPU MegaGate random routing requires the full replica map"
+                )
+            # The random epilogue samples contiguous physical IDs. A rank-local
+            # static map counts only one copy per logical expert.
+            to_physical_map, logical_count = (
+                dispatch_info.mega_gate_maps
+                if dispatch_info.ep_dispatch_algorithm == "dynamic"
+                and dispatch_info.mega_gate_maps is not None
+                else (
+                    dispatch_info.partial_logical_to_all_physical_map.to(torch.int32),
+                    dispatch_info.partial_logical_to_all_physical_map_num_valid.to(
+                        torch.int32
+                    ),
+                )
+            )
+    elif in_buffer and dispatch_info is not None:
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
@@ -280,7 +346,9 @@ def run_mega_gate(
         moe.gate.weight,
         moe.config.num_experts_per_tok,
         routed_scaling_factor=(
-            routed_scaling_factor if in_buffer or fused_in_topk else 1.0
+            routed_scaling_factor
+            if not random_routing and (in_buffer or fused_in_topk)
+            else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
         bias=moe.gate.e_score_correction_bias,
@@ -290,13 +358,16 @@ def run_mega_gate(
         hash_topk_ids=hash_ids,
         to_physical_map=to_physical_map,
         logical_count=logical_count,
+        force_random=valid if random_routing else None,
         out=(
             (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
             if in_buffer
             else None
         ),
     )
-    if not moe.is_hash and routing_simulation_enabled():
+    if random_routing:
+        dispatch_info = None  # The epilogue already wrote physical IDs.
+    elif not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
         apply_routing_simulation(
             ids,
@@ -342,5 +413,8 @@ def run_mega_gate(
             topk_ids=recorder_ids
         )
     return MegaGateRouting(
-        weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
+        weights,
+        ids,
+        1.0 if random_routing or fused_in_topk else routed_scaling_factor,
+        False,
     )
