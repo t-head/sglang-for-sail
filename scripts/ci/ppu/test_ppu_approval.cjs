@@ -8,6 +8,10 @@ const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
 
 const ROOT = path.resolve(__dirname, "../../..");
 
+test("temporary failure for the PPU slash retry smoke test", () => {
+  assert.fail("Intentional failure on the smoke PR only. Remove after verifying failed-job retries.");
+});
+
 const head = "a".repeat(40);
 const other = "b".repeat(40);
 const yuheSha = "c".repeat(40);
