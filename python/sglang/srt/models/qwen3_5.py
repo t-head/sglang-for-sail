@@ -1082,7 +1082,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         z_shape_og = z.shape
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        if use_strided_prefill_z:
+        use_strided_decode_z = (
+            use_fused_proj_conv
+            and forward_batch.forward_mode.is_decode()
+            and z.ndim == 3
+            and not z.is_contiguous()
+        )
+        if use_strided_prefill_z or use_strided_decode_z:
             z_flat_shape = (z.numel() // z.shape[-1], z.shape[-1])
         else:
             z = z.reshape(-1, z.shape[-1])
@@ -1095,7 +1101,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
+        if not use_strided_prefill_z and _fp8_tuple_input(
+            self.out_proj, z_flat_shape[0] // nv
+        ):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
                 self.norm.weight,

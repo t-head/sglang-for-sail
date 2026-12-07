@@ -734,16 +734,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
         verify_rows=None,
         ssm_snapshots=None,
         conv_windows=None,
+        projected_ba=None,
     ):
         api = self.kernel_dispatcher.pla_mega_fusion
         if api is None or buffers is None or not isinstance(mixed_qkv, torch.Tensor):
             return None
+        projected = projected_ba is not None
+        layouts = api.GdnMegaFusionProjectionLayout
+        projection_layout = layouts.PackedQkv
+        if projected:
+            projection_layout = getattr(layouts, "ProjectedQkvzBa", None)
+            if buffers.steps != 1 or projection_layout is None:
+                return None
+        projection_inputs = (
+            (mixed_qkv, projected_ba) if projected else (mixed_qkv, a, b)
+        )
         if (
             layer.bias is not None
             or layer.activation != "silu"
             or any(
                 not isinstance(t, torch.Tensor) or t.dtype != torch.bfloat16
-                for t in (mixed_qkv, a, b, layer.dt_bias, layer.conv_weights)
+                for t in (*projection_inputs, layer.dt_bias, layer.conv_weights)
             )
             or mixed_qkv.device != conv_state.device
             or mixed_qkv.device != ssm_state.device
@@ -753,7 +764,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             or mixed_qkv.shape
             != (
                 buffers.batch * buffers.steps,
-                (2 * buffers.heads + buffers.value_heads) * 128,
+                (2 * buffers.heads + buffers.value_heads * (2 if projected else 1))
+                * 128,
             )
         ):
             return None
@@ -814,11 +826,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if buffers.steps == 1
             else api.GdnMegaFusionMode.Verify,
             steps=buffers.steps,
-            projection_layout=api.GdnMegaFusionProjectionLayout.PackedQkv,
+            projection_layout=projection_layout,
             token_layout=api.GdnMegaFusionTokenLayout.FixedPhysicalRows,
-            qkv=mixed_qkv,
+            qkv=None if projected else mixed_qkv,
             a=a,
             b=b,
+            projected_qkvz=mixed_qkv if projected else None,
+            projected_ba=projected_ba,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             conv_weight=layer.conv_weights,
@@ -998,6 +1012,28 @@ class GDNAttnBackend(MambaAttnBackendBase):
             projected_qkvz, projected_ba = mixed_qkv
             buffers = self.forward_metadata.gdn_mega_fusion_buffers
             qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            if (
+                buffers is not None
+                and buffers.batch > 1
+                and isinstance(projected_qkvz, torch.Tensor)
+                and isinstance(projected_ba, torch.Tensor)
+            ):
+                fused_out = self._try_gdn_mega_fusion(
+                    buffers=buffers,
+                    layer=layer,
+                    mixed_qkv=projected_qkvz,
+                    a=None,
+                    b=None,
+                    conv_state=conv_states,
+                    ssm_state=ssm_states,
+                    slots=cache_indices,
+                    projected_ba=projected_ba,
+                )
+                if fused_out is not None:
+                    z_view = projected_qkvz[:, qkv_dim:].view(
+                        buffers.batch, layer.num_v_heads, layer.head_v_dim
+                    )
+                    return fused_out, z_view
             if (
                 buffers is not None
                 and buffers.batch == 1

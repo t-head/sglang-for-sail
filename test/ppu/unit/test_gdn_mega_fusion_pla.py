@@ -458,14 +458,44 @@ def test_single_row_tuple_uses_zero_copy_views(h, hv):
     context["fused_qkvzba_causal_conv1d_update_contiguous"].assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["batch", "bias", "unsupported", "padding", "strided"])
+def test_multirow_tuple_passes_strided_projections_and_z_view():
+    context, backend, fb, native, args, qkvz, ba, forward = tuple_request(
+        batch=2, h=2, hv=6
+    )
+    layouts = native.GdnMegaFusionProjectionLayout
+    layouts.ProjectedQkvzBa = 1
+    for tensor, padding in ((qkvz, 8), (ba, 4)):
+        rows, width = tensor.shape
+        backing = torch.randn(rows, width + padding, dtype=tensor.dtype)
+        tensor.set_(backing.untyped_storage(), 0, tensor.shape, backing.stride())
+        assert not tensor.is_contiguous()
+
+    prepare(context, backend, fb)
+    out, z = forward()
+    sent = native.gdn_mega_fusion_forward_out.call_args.kwargs
+    assert sent["projection_layout"] == layouts.ProjectedQkvzBa
+    assert sent["qkv"] is sent["a"] is sent["b"] is None
+    assert sent["projected_qkvz"] is qkvz and sent["projected_ba"] is ba
+    assert out is sent["out"]
+    assert z.data_ptr() == qkvz[:, (2 * 2 + 6) * 128 :].data_ptr()
+    assert z.stride() == (qkvz.stride(0), 128, 1)
+    assert torch.all(args["conv_state"] == 1)
+    context["fused_qkvzba_causal_conv1d_update_contiguous"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["old_wheel", "bias", "unsupported", "projected_unsupported", "padding", "strided"],
+)
 def test_tuple_decline_preserves_original_path_and_discards_clear(kind):
     context, backend, fb, native, args, qkvz, ba, forward = tuple_request(
-        batch=2 if kind == "batch" else 1
+        batch=2 if kind in ("old_wheel", "projected_unsupported") else 1
     )
     if kind == "bias":
         args["layer"].bias = torch.zeros(qkvz.shape[1])
-    elif kind == "unsupported":
+    elif kind in ("unsupported", "projected_unsupported"):
+        if kind == "projected_unsupported":
+            native.GdnMegaFusionProjectionLayout.ProjectedQkvzBa = 1
         native.gdn_mega_fusion_forward_out.side_effect = None
         native.gdn_mega_fusion_forward_out.return_value = 0
     elif kind == "padding":
@@ -478,7 +508,9 @@ def test_tuple_decline_preserves_original_path_and_discards_clear(kind):
     _, z = forward()
     assert torch.all(args["conv_state"] == 1)
     assert z.shape == (fb.batch_size, 16, 128)
-    assert native.gdn_mega_fusion_forward_out.call_count == int(kind == "unsupported")
+    assert native.gdn_mega_fusion_forward_out.call_count == int(
+        kind in ("unsupported", "projected_unsupported")
+    )
     context["fused_qkvzba_causal_conv1d_update_contiguous"].assert_called_once()
     assert backend.forward_metadata.gdn_mega_fusion_buffers is None
     with patch.object(
@@ -487,15 +519,17 @@ def test_tuple_decline_preserves_original_path_and_discards_clear(kind):
         context["init_forward_metadata_in_graph"](backend, fb)
 
 
-def test_single_row_tuple_warmup_capture_and_error_propagation():
-    context, backend, fb, native, args, _, _, forward = tuple_request()
+@pytest.mark.parametrize("batch", [1, 2])
+def test_tuple_warmup_capture_and_error_propagation(batch):
+    context, backend, fb, native, args, _, _, forward = tuple_request(batch=batch)
+    native.GdnMegaFusionProjectionLayout.ProjectedQkvzBa = 1
     prepare(context, backend, fb, graph=True)
     forward()
     assert torch.all(native.gdn_mega_fusion_forward_out.call_args.kwargs["slots"] == -1)
     readers, output = backend._gdn_mega_readers, backend._gdn_mega_output
     readers.fill_(11)
     context["init_forward_metadata_in_graph"](backend, fb)
-    assert torch.count_nonzero(readers[:256]) == 0
+    assert torch.count_nonzero(readers[: batch * 4 * 64]) == 0
     with patch.object(torch, "empty", side_effect=AssertionError("capture allocation")):
         forward(capturing=True)
     assert native.gdn_mega_fusion_forward_out.call_args.kwargs["slots"] is args["slots"]
