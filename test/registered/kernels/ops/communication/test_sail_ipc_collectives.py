@@ -14,7 +14,6 @@ from sglang.test.test_utils import CustomTestCase
 register_ppu_ci(
     est_time=180,
     suite="extra-test-4-gpu-ppu",
-    disabled="Requires >= 4 PPU devices; multi-GPU PPU CI runner not yet enabled in pr-test-ppu-extra.yml",
 )
 
 
@@ -271,6 +270,12 @@ def _worker_verify(rank: int, world_size: int, port: int):
                 ws_rs.reduce_scatter(rs_out, rs_in)
                 ws_ar.all_reduce(ar_out, ar_in)
 
+            # Replay on a separate forward stream (matching SGLang's
+            # full_cuda_graph_backend.replay()) interleaved with eager
+            # collectives on the same forward stream.
+            fwd_stream = torch.cuda.Stream()
+            eager_ar_in = torch.empty_like(ar_in)
+            eager_ar_out = torch.empty_like(ar_out)
             for step in range(5):
                 torch.manual_seed(5100 + rank * 23 + step * 11 + local_rows)
                 ag_in.copy_(
@@ -284,28 +289,45 @@ def _worker_verify(rank: int, world_size: int, port: int):
                     torch.randn(ar_in.shape, dtype=ar_in.dtype, device=ar_in.device)
                     * 0.25
                 )
+                eager_ar_in.copy_(
+                    torch.randn(ar_in.shape, dtype=ar_in.dtype, device=ar_in.device)
+                    * 0.25
+                )
                 dist.all_gather_into_tensor(ag_ref, ag_in)
                 rs_ref = _rank_order_reduce_scatter_ref(rs_in, rank, world_size)
                 ar_ref = _rank_order_sum_ref(ar_in, world_size)
+                eager_ar_ref = _rank_order_sum_ref(eager_ar_in, world_size)
                 ag_out.zero_()
                 rs_out.zero_()
                 ar_out.zero_()
+                eager_ar_out.zero_()
                 torch.cuda.synchronize()
                 dist.barrier(group=cpu_group)
-                with torch.cuda.stream(cap_stream):
+                with torch.cuda.stream(fwd_stream):
+                    ws_ar.all_reduce(eager_ar_out, eager_ar_in)
                     g.replay()
-                cap_stream.synchronize()
+                fwd_stream.synchronize()
+                torch.testing.assert_close(eager_ar_out, eager_ar_ref, rtol=0, atol=0)
                 assert torch.equal(ag_ref.view(torch.uint8), ag_out.view(torch.uint8))
                 torch.testing.assert_close(rs_out, rs_ref, rtol=0, atol=0)
                 torch.testing.assert_close(ar_out, ar_ref, rtol=0, atol=0)
 
-        # 6. SailIpcCollectiveManager dispatch (all 3 ops, dtypes, byte cutoff, alignment, capture safety)
+        # 6. SailIpcCollectiveManager dispatch (all 3 ops, dtypes, byte cutoff,
+        #    alignment, capture safety)
+        from sglang.srt.environ import envs
+
         torch.manual_seed(6000 + rank * 13)
         m_ar_in = torch.randn((8, 4096), dtype=torch.bfloat16, device="cuda") * 0.25
         m_ar_ref = _rank_order_sum_ref(m_ar_in, world_size)
         torch.cuda.synchronize()
         dist.barrier(group=cpu_group)
 
+        # Feature-flag override(False) must bypass cleanly
+        with envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(False):
+            assert manager.try_all_reduce(group_stub, m_ar_in) is None
+
+        # Default-on path (SGLANG_OPT_SAIL_IPC_COLLECTIVES defaults to True)
+        assert envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
         m_ar_oop = manager.try_all_reduce(group_stub, m_ar_in)
         assert m_ar_oop is not None
         m_ar_ip = m_ar_in.clone()
@@ -371,10 +393,17 @@ def _worker_verify(rank: int, world_size: int, port: int):
         bad_cpu = torch.zeros((1, 128), dtype=torch.bfloat16, device="cpu")
         bad_peers = torch.zeros((world_size - 1,), dtype=torch.int64, device="cuda")
         for args in (
-            (bad_strided, good_t, ws_ar.peers, rank, ws_ar.slot_stride_bytes),
-            (bad_cpu, good_t, ws_ar.peers, rank, ws_ar.slot_stride_bytes),
-            (good_t, good_t, bad_peers, rank, ws_ar.slot_stride_bytes),
-            (good_t, good_t, ws_ar.peers, world_size, ws_ar.slot_stride_bytes),
+            (bad_strided, good_t, ws_ar.peers, rank, ws_ar.slot_stride_bytes, 30000),
+            (bad_cpu, good_t, ws_ar.peers, rank, ws_ar.slot_stride_bytes, 30000),
+            (good_t, good_t, bad_peers, rank, ws_ar.slot_stride_bytes, 30000),
+            (
+                good_t,
+                good_t,
+                ws_ar.peers,
+                world_size,
+                ws_ar.slot_stride_bytes,
+                30000,
+            ),
         ):
             try:
                 ar_mod.run(*args)
@@ -433,6 +462,9 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
     try:
         # 0. Feature-flag and deterministic-mode bypass must fall back cleanly
         #    before any Sail IPC workspaces are initialized.
+        assert envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get(), (
+            "SGLANG_OPT_SAIL_IPC_COLLECTIVES should default to True"
+        )
         with envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(False):
             torch.manual_seed(50 + rank)
             x_off = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
@@ -549,10 +581,12 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
         torch.cuda.synchronize()
         torch.testing.assert_close(out_exp, ref_exp, rtol=0, atol=0)
 
-        # 6. Warmed-stream CUDA Graph capture & multi-replay through GroupCoordinator
-        #    with changed inputs per replay and an asymmetric unaligned view on rank 0
-        #    (verifying preallocated workspace staging requires zero allocations).
+        # 6. Warmed-stream CUDA Graph capture on cap_stream (W_cap) and
+        #    cross-stream replay on fwd_stream interleaved with eager
+        #    collectives (W_fwd), matching SGLang's full/breakable CUDA
+        #    graph replay path. Includes asymmetric unaligned views on rank 0.
         cap_stream = torch.cuda.Stream()
+        fwd_stream = torch.cuda.Stream()
         if rank == 0:
             g_ar_raw = torch.empty(4 * 2048 + 4, dtype=torch.bfloat16, device="cuda")
             g_ar_buf = g_ar_raw[1 : 1 + 4 * 2048].view(4, 2048)
@@ -584,6 +618,8 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
         dist.barrier(group=tp.cpu_group)
 
         cap_stream_id = int(cap_stream.cuda_stream)
+        fwd_stream_id = int(fwd_stream.cuda_stream)
+        assert cap_stream_id != fwd_stream_id
         for kind in ("all_reduce", "all_gather", "reduce_scatter"):
             assert any(
                 k[0] == kind and k[3] == cap_stream_id for k in mgr._workspaces
@@ -595,7 +631,30 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
             tp.all_gather_into_tensor(g_ag_out, g_ag_in)
             tp.reduce_scatter_tensor(g_rs_out, g_rs_in)
 
-        for step in range(3):
+        # Warm eager workspaces (W_fwd) on fwd_stream before interleaved steps
+        e_ar_buf = torch.zeros((4, 2048), dtype=torch.bfloat16, device="cuda")
+        e_ag_in = torch.zeros((2, 2048), dtype=torch.bfloat16, device="cuda")
+        e_ag_out = torch.empty(
+            (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+        )
+        e_rs_in = torch.zeros(
+            (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+        )
+        e_rs_out = torch.empty((2, 2048), dtype=torch.bfloat16, device="cuda")
+        with torch.cuda.stream(fwd_stream):
+            tp.all_reduce(e_ar_buf)
+            tp.all_gather_into_tensor(e_ag_out, e_ag_in)
+            tp.reduce_scatter_tensor(e_rs_out, e_rs_in)
+        fwd_stream.synchronize()
+        dist.barrier(group=tp.cpu_group)
+        for kind in ("all_reduce", "all_gather", "reduce_scatter"):
+            assert any(
+                k[0] == kind and k[3] == fwd_stream_id for k in mgr._workspaces
+            ), f"Expected separate Sail IPC {kind} workspace on forward stream"
+
+        # Interleave eager (W_fwd) -> graph.replay() (W_cap) -> eager (W_fwd)
+        # on fwd_stream without intermediate host syncs or CPU barriers.
+        for step in range(4):
             torch.manual_seed(700 + rank * 31 + step * 7)
             step_ar = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
             step_ar_ref = _rank_order_sum_ref(
@@ -616,23 +675,60 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
                 step_rs, rank, world_size, group=tp.device_group
             )
 
+            eager_ar_1 = (
+                torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda") * 0.25
+            )
+            eager_ar_1_ref = _rank_order_sum_ref(
+                eager_ar_1, world_size, group=tp.device_group
+            )
+            eager_ag = torch.randn((2, 2048), dtype=torch.bfloat16, device="cuda")
+            eager_ag_ref = torch.empty(
+                (2 * world_size, 2048), dtype=torch.bfloat16, device="cuda"
+            )
+            dist.all_gather_into_tensor(eager_ag_ref, eager_ag, group=tp.device_group)
+            eager_rs = (
+                torch.randn((2 * world_size, 2048), dtype=torch.bfloat16, device="cuda")
+                * 0.25
+            )
+            eager_rs_ref = _rank_order_reduce_scatter_ref(
+                eager_rs, rank, world_size, group=tp.device_group
+            )
+
             g_ar_buf.copy_(step_ar)
             g_ag_in.copy_(step_ag)
             g_ag_out.zero_()
             g_rs_in.copy_(step_rs)
             g_rs_out.zero_()
+            e_ar_buf.copy_(eager_ar_1)
+            e_ag_in.copy_(eager_ag)
+            e_ag_out.zero_()
+            e_rs_in.copy_(eager_rs)
+            e_rs_out.zero_()
             torch.cuda.synchronize()
             dist.barrier(group=tp.cpu_group)
 
-            with torch.cuda.stream(cap_stream):
+            with torch.cuda.stream(fwd_stream):
+                e_ar_out = tp.all_reduce(e_ar_buf)
                 graph.replay()
-            cap_stream.synchronize()
+                tp.all_gather_into_tensor(e_ag_out, e_ag_in)
+                tp.reduce_scatter_tensor(e_rs_out, e_rs_in)
+                # Reset in-place graph input asynchronously on fwd_stream
+                # and replay again (mirrors breakable CUDA graph replay:
+                # W_fwd -> W_cap -> W_fwd -> W_cap on fwd_stream).
+                g_ar_buf.copy_(step_ar)
+                graph.replay()
+            fwd_stream.synchronize()
 
+            torch.testing.assert_close(e_ar_out, eager_ar_1_ref, rtol=0, atol=0)
             torch.testing.assert_close(g_ar_out, step_ar_ref, rtol=0, atol=0)
             assert torch.equal(
                 step_ag_ref.view(torch.uint8), g_ag_out.view(torch.uint8)
-            ), f"Graph replay step={step} all_gather mismatch"
+            ), f"Cross-stream graph replay step={step} all_gather mismatch"
             torch.testing.assert_close(g_rs_out, step_rs_ref, rtol=0, atol=0)
+            assert torch.equal(
+                eager_ag_ref.view(torch.uint8), e_ag_out.view(torch.uint8)
+            ), f"Interleaved eager step={step} all_gather mismatch"
+            torch.testing.assert_close(e_rs_out, eager_rs_ref, rtol=0, atol=0)
 
         # 7. reset_context() must reject reset while Sail IPC workspaces remain open
         try:
@@ -654,6 +750,67 @@ def _worker_group_coordinator_e2e(rank: int, world_size: int, port: int):
         destroy_distributed_environment()
 
 
+def _worker_sync_timeout_trap(rank: int, world_size: int, port: int):
+    import time
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    cpu_group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+
+    from sglang.kernels.ops.communication.sail_ipc_collectives import (
+        DEFAULT_TILES,
+        MAX_ALLREDUCE_BYTES,
+        PRELOAD_THREADS,
+        load_sail_ipc_allreduce,
+    )
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.sail.sail_ipc_collectives import SailIpcWorkspace
+
+    load_sail_ipc_allreduce(world_size, 0, DEFAULT_TILES, PRELOAD_THREADS[0])
+    ws = SailIpcWorkspace(
+        cpu_group=cpu_group,
+        max_shard_bytes=MAX_ALLREDUCE_BYTES,
+    )
+
+    x = torch.ones((1, 128), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty_like(x)
+    with envs.SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS.override(100):
+        # Warm one symmetric step so kernel/workspace are known healthy.
+        ws.all_reduce(out, x)
+        torch.cuda.synchronize()
+        dist.barrier(group=cpu_group)
+
+        # Simulate rank divergence: only rank 0 launches while peers stay idle.
+        if rank == 0:
+            t0 = time.monotonic()
+            trapped = False
+            try:
+                ws.all_reduce(out, x)
+                torch.cuda.synchronize()
+            except RuntimeError:
+                trapped = True
+            elapsed = time.monotonic() - t0
+            assert trapped, (
+                "Expected sync_tile_peers timeout to trap on rank divergence"
+            )
+            assert elapsed < 10.0, f"Timeout trap took too long: {elapsed:.2f}s"
+
+    # Wait on CPU barrier before tearing down so peer IPC memory remains mapped
+    # while rank 0 spins to timeout.
+    dist.barrier(group=cpu_group)
+    # Mark closed without collective CUDA teardown since rank 0's CUDA context
+    # is intentionally poisoned by __trap().
+    ws.closed = True
+    dist.destroy_process_group()
+    if rank == 0:
+        os._exit(0)
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and is_sail() and torch.cuda.device_count() >= 2,
     "Requires >= 2 Sail/PPU devices",
@@ -663,6 +820,14 @@ class TestSailIpcCollectives(CustomTestCase):
         mp.spawn(
             _worker_verify,
             args=(2, 29541),
+            nprocs=2,
+            join=True,
+        )
+
+    def test_tp2_sync_timeout_traps_on_rank_divergence(self):
+        mp.spawn(
+            _worker_sync_timeout_trap,
+            args=(2, 29548),
             nprocs=2,
             join=True,
         )

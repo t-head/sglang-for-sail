@@ -67,6 +67,7 @@ class SailIpcWorkspace:
         tiles: int = DEFAULT_TILES,
         device: Optional[torch.device] = None,
         preload_fn: Optional[Callable[[], None]] = None,
+        sync_timeout_ms: Optional[int] = None,
     ):
         # Initialize teardown state first so __del__ never sees missing attributes
         # if validation below raises.
@@ -76,6 +77,7 @@ class SailIpcWorkspace:
         self.raw_ptrs: List[int] = []
         self._stage_in: Optional[torch.Tensor] = None
         self._stage_out: Optional[torch.Tensor] = None
+        self.sync_timeout_ms = sync_timeout_ms
 
         self.group = cpu_group
         self.world_size = dist.get_world_size(cpu_group)
@@ -244,10 +246,22 @@ class SailIpcWorkspace:
             return t, False
         return self._stage_out[: t.nbytes].view(t.dtype).view(t.shape), True
 
+    def _sync_timeout_ms(self) -> int:
+        if self.sync_timeout_ms is not None:
+            return int(self.sync_timeout_ms)
+        return int(envs.SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS.get())
+
     def all_gather(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         threads = select_threads(input_.nbytes)
         mod = load_sail_ipc_allgather(self.world_size, self.tiles, threads)
-        mod.run(input_, output, self.peers, self.rank, self.slot_stride_bytes)
+        mod.run(
+            input_,
+            output,
+            self.peers,
+            self.rank,
+            self.slot_stride_bytes,
+            self._sync_timeout_ms(),
+        )
 
     def reduce_scatter(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         dtype_tag = REDUCE_DTYPE_TO_TAG[output.dtype]
@@ -255,13 +269,27 @@ class SailIpcWorkspace:
         mod = load_sail_ipc_reduce_scatter(
             self.world_size, dtype_tag, self.tiles, threads
         )
-        mod.run(input_, output, self.peers, self.rank, self.slot_stride_bytes)
+        mod.run(
+            input_,
+            output,
+            self.peers,
+            self.rank,
+            self.slot_stride_bytes,
+            self._sync_timeout_ms(),
+        )
 
     def all_reduce(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         dtype_tag = REDUCE_DTYPE_TO_TAG[input_.dtype]
         threads = select_threads(input_.nbytes)
         mod = load_sail_ipc_allreduce(self.world_size, dtype_tag, self.tiles, threads)
-        mod.run(input_, output, self.peers, self.rank, self.slot_stride_bytes)
+        mod.run(
+            input_,
+            output,
+            self.peers,
+            self.rank,
+            self.slot_stride_bytes,
+            self._sync_timeout_ms(),
+        )
 
     def close(self) -> None:
         if self.closed:
@@ -315,14 +343,25 @@ class SailIpcCollectiveManager:
     Safe with CUDA graph capture: never allocates, exchanges IPC handles, or
     triggers JIT compilation while a stream is capturing.
 
-    SPMD invariant (matching CustomAllreduce / pcie_ipc_comm / aiter): ranks in
-    a collective group invoke collectives symmetrically with matching shapes,
-    stream schedules, and single-stream serialization per workspace (the same
-    stream used to warm up and capture a graph also replays it, never executing
-    concurrently against eager calls on that workspace). Local eligibility
-    checks therefore avoid costly hot-path CPU barriers, while asymmetric
-    non-16-byte-aligned views are staged locally into preallocated workspace
-    buffers without allocating inside CUDA graph capture.
+    SPMD & stream invariants (matching CustomAllreduce / pcie_ipc_comm / aiter):
+    Workspaces are keyed by ``(kind, group, device, stream)``. During SGLang's
+    execution, a CUDA graph captured on a dedicated capture stream binds to that
+    capture stream's workspace (``W_cap``), while eager collectives use the
+    forward stream's workspace (``W_fwd``); ``full_cuda_graph_backend.replay()``
+    then replays the captured graph on the current forward stream, interleaved
+    with eager collectives (including breakable CUDA graph replay). Correctness
+    therefore relies on:
+
+    1. All ranks in the collective group invoking collectives symmetrically with
+       matching shapes, dtypes, and identical graph-vs-eager (and graph-variant)
+       decisions on every step; and
+    2. Kernels bound to ``W_cap`` and ``W_fwd`` never executing concurrently on
+       the same rank (ensured by issuing both graph replays and eager calls on
+       the same forward stream).
+
+    Local eligibility checks therefore avoid costly hot-path CPU barriers, while
+    asymmetric non-16-byte-aligned views are staged locally into preallocated
+    workspace buffers without allocating inside CUDA graph capture.
     """
 
     def __init__(

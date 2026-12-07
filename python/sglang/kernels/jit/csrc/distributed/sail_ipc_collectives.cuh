@@ -5,9 +5,12 @@
 
 #include <sgl_kernel/utils.cuh>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <limits>
 
 namespace sglang::sail_ipc {
 
@@ -104,8 +107,8 @@ struct ReduceTraits<2> {  // FP32
 };
 
 template <int World, int Tiles, int Stride>
-__device__ __forceinline__ void
-sync_tile_peers(char* own, const uint64_t* __restrict__ peers, int rank, int tile, unsigned epoch) {
+__device__ __forceinline__ void sync_tile_peers(
+    char* own, const uint64_t* __restrict__ peers, int rank, int tile, unsigned epoch, int64_t max_spin_cycles) {
   if (threadIdx.x < World) {
     const int peer = threadIdx.x;
     auto* flag =
@@ -114,10 +117,75 @@ sync_tile_peers(char* own, const uint64_t* __restrict__ peers, int rank, int til
 
     auto* local_flag = reinterpret_cast<unsigned*>(own + tile * (World * Stride) + peer * Stride);
     unsigned observed;
-    do {
-      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(observed) : "l"(local_flag) : "memory");
-    } while (static_cast<int>(observed - epoch) < 0);
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(observed) : "l"(local_flag) : "memory");
+    if (static_cast<int>(observed - epoch) < 0) {
+      const long long start_clock = max_spin_cycles > 0 ? clock64() : 0LL;
+      unsigned spin = 0;
+      bool timed_out = false;
+      do {
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(observed) : "l"(local_flag) : "memory");
+        if (static_cast<int>(observed - epoch) >= 0) {
+          break;
+        }
+        if (max_spin_cycles > 0 && (++spin & 0x3FFu) == 0u) {
+          if (static_cast<int64_t>(clock64() - start_clock) >= max_spin_cycles) {
+            timed_out = true;
+            break;
+          }
+        }
+      } while (true);
+      // Keep __trap() outside the spin loop so the PPU LLVM CFG annotator sees
+      // a structured loop exit.
+      if (timed_out) {
+        printf(
+            "[SailIPC] sync_tile_peers timeout: rank=%d tile=%d epoch=%u peer=%d observed=%u\n",
+            rank,
+            tile,
+            epoch,
+            peer,
+            observed);
+        __trap();
+      }
+    }
   }
+}
+
+inline int64_t resolve_timeout_cycles(int dev_id, int64_t timeout_ms) {
+  if (timeout_ms <= 0) {
+    return 0;
+  }
+  constexpr int kMaxCachedDevices = 64;
+  constexpr int kFallbackClockKHz = 1300000;
+  static std::atomic<int> kCachedClockKHz[kMaxCachedDevices] = {};
+
+  int clock_khz = 0;
+  if (dev_id >= 0 && dev_id < kMaxCachedDevices) {
+    clock_khz = kCachedClockKHz[dev_id].load(std::memory_order_relaxed);
+    if (clock_khz <= 0) {
+      int queried = 0;
+      const cudaError_t attr_err = cudaDeviceGetAttribute(&queried, cudaDevAttrClockRate, dev_id);
+      if (attr_err != cudaSuccess || queried <= 0) {
+        if (attr_err != cudaSuccess) {
+          (void)cudaGetLastError();
+        }
+        queried = kFallbackClockKHz;
+      }
+      kCachedClockKHz[dev_id].store(queried, std::memory_order_relaxed);
+      clock_khz = queried;
+    }
+  } else {
+    const cudaError_t attr_err = cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, dev_id);
+    if (attr_err != cudaSuccess || clock_khz <= 0) {
+      if (attr_err != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+      clock_khz = kFallbackClockKHz;
+    }
+  }
+
+  const int64_t khz = static_cast<int64_t>(clock_khz);
+  const int64_t max_ms = std::numeric_limits<int64_t>::max() / khz;
+  return timeout_ms >= max_ms ? std::numeric_limits<int64_t>::max() : timeout_ms * khz;
 }
 
 template <int World, int Tiles, int Threads, int Stride>
@@ -127,7 +195,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
     const uint64_t* __restrict__ peers,
     int rank,
     int shard_u4,
-    int64_t slot_stride_bytes) {
+    int64_t slot_stride_bytes,
+    int64_t max_spin_cycles) {
   static_assert(World >= 2 && World <= 16, "Supported world sizes are 2..16");
   static_assert(
       Tiles == 1 || Tiles == 4 || Tiles == 8 || Tiles == 16 || Tiles == 32 || Tiles == 64,
@@ -164,7 +233,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
   }
   __syncthreads();
 
-  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch);
+  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch, max_spin_cycles);
   __syncthreads();
 
   if (threadIdx.x < ActiveThreads) {
@@ -187,7 +256,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
     const uint64_t* __restrict__ peers,
     int rank,
     int shard_u4,
-    int64_t slot_stride_bytes) {
+    int64_t slot_stride_bytes,
+    int64_t max_spin_cycles) {
   using Traits = ReduceTraits<DType>;
   using VecT = typename Traits::VecT;
   static_assert(sizeof(VecT) == 4, "Reduced vector unit must be 4 bytes (4 per uint4)");
@@ -228,7 +298,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
   }
   __syncthreads();
 
-  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch);
+  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch, max_spin_cycles);
   __syncthreads();
 
   const auto* base = reinterpret_cast<const VecT*>(own + slot_offset);
@@ -258,7 +328,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
     const uint64_t* __restrict__ peers,
     int rank,
     int total_u4,
-    int64_t slot_stride_bytes) {
+    int64_t slot_stride_bytes,
+    int64_t max_spin_cycles) {
   using Traits = ReduceTraits<DType>;
   using VecT = typename Traits::VecT;
   static_assert(sizeof(VecT) == 4, "Reduced vector unit must be 4 bytes (4 per uint4)");
@@ -299,7 +370,7 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allreduce_kernel(
   }
   __syncthreads();
 
-  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch);
+  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch, max_spin_cycles);
   __syncthreads();
 
   const auto* base = reinterpret_cast<const VecT*>(own + slot_offset);
@@ -354,7 +425,8 @@ struct SailIpcAllGather {
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView peers,
       int64_t rank,
-      int64_t slot_stride_bytes) {
+      int64_t slot_stride_bytes,
+      int64_t sync_timeout_ms) {
     using namespace host;
     validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
     CHECK_HOST(
@@ -373,6 +445,7 @@ struct SailIpcAllGather {
         << "SailIpcAllGather payload (" << (World * shard_bytes) << " B) exceeds workspace slot (" << slot_stride_bytes
         << " B)";
     const int64_t shard_u4 = shard_bytes / 16;
+    const int64_t max_spin_cycles = resolve_timeout_cycles(input.device().device_id, sync_timeout_ms);
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
         sail_ipc_allgather_kernel<World, Tiles, Threads, 128>,
@@ -381,7 +454,8 @@ struct SailIpcAllGather {
         static_cast<const uint64_t*>(peers.data_ptr()),
         int(rank),
         int(shard_u4),
-        slot_stride_bytes);
+        slot_stride_bytes,
+        max_spin_cycles);
   }
 };
 
@@ -392,7 +466,8 @@ struct SailIpcReduceScatter {
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView peers,
       int64_t rank,
-      int64_t slot_stride_bytes) {
+      int64_t slot_stride_bytes,
+      int64_t sync_timeout_ms) {
     using namespace host;
     using Traits = ReduceTraits<DType>;
     validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
@@ -412,6 +487,7 @@ struct SailIpcReduceScatter {
         << "SailIpcReduceScatter payload (" << (World * shard_bytes) << " B) exceeds workspace slot ("
         << slot_stride_bytes << " B)";
     const int64_t shard_u4 = shard_bytes / 16;
+    const int64_t max_spin_cycles = resolve_timeout_cycles(input.device().device_id, sync_timeout_ms);
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
         sail_ipc_reduce_scatter_kernel<World, DType, Tiles, Threads, Stride>,
@@ -420,7 +496,8 @@ struct SailIpcReduceScatter {
         static_cast<const uint64_t*>(peers.data_ptr()),
         int(rank),
         int(shard_u4),
-        slot_stride_bytes);
+        slot_stride_bytes,
+        max_spin_cycles);
   }
 };
 
@@ -431,7 +508,8 @@ struct SailIpcAllReduce {
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView peers,
       int64_t rank,
-      int64_t slot_stride_bytes) {
+      int64_t slot_stride_bytes,
+      int64_t sync_timeout_ms) {
     using namespace host;
     using Traits = ReduceTraits<DType>;
     validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
@@ -451,6 +529,7 @@ struct SailIpcAllReduce {
         << "SailIpcAllReduce payload (" << (World * total_bytes) << " B) exceeds workspace slot (" << slot_stride_bytes
         << " B)";
     const int64_t total_u4 = total_bytes / 16;
+    const int64_t max_spin_cycles = resolve_timeout_cycles(input.device().device_id, sync_timeout_ms);
 
     LaunchKernel(dim3(Tiles), Threads, input.device())(
         sail_ipc_allreduce_kernel<World, DType, Tiles, Threads, Stride>,
@@ -459,7 +538,8 @@ struct SailIpcAllReduce {
         static_cast<const uint64_t*>(peers.data_ptr()),
         int(rank),
         int(total_u4),
-        slot_stride_bytes);
+        slot_stride_bytes,
+        max_spin_cycles);
   }
 };
 

@@ -127,6 +127,7 @@ Path(sys.argv[1]).write_text(json.dumps(versions, sort_keys=True) + "\n", encodi
 PY
 # Reuse the Recipe allocation before loading model weights; keep logs private.
 python3 -I -B - "$source_dir" "$artifact_dir" <<'PY'
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -152,6 +153,26 @@ if torch.cuda.get_device_capability() == (8, 0) and torch.cuda.device_count() >=
         raise SystemExit(result.returncode)
     if "Test Summary: 1/1 passed" not in result.stdout.splitlines():
         raise SystemExit("SM80 INT8 MegaMoE suite did not execute its registered test")
+
+if torch.cuda.is_available() and torch.cuda.device_count() >= 4:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I", "-B", str(Path(sys.argv[1]) / "test/run_suite.py"),
+            "--hw", "ppu",
+            "--suite", "extra-test-4-gpu-ppu",
+            "--timeout-per-file", "1200",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    Path(sys.argv[2], "extra-test-4-gpu-ppu.log").write_text(result.stdout, encoding="utf-8")
+    print(result.stdout, end="", flush=True)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    if not re.search(r"^Test Summary: ([1-9][0-9]*)/\1 passed$", result.stdout, re.MULTILINE):
+        raise SystemExit("4-GPU PPU suite did not execute its registered tests")
 PY
 if [[ "${2:-}" == unit_test ]]; then
     case "${PPU_CI_BOARD:?}:$MODEL_KEY" in
