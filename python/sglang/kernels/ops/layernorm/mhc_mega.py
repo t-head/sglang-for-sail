@@ -56,6 +56,31 @@ def can_use_mega_mhc_decode(forward_batch) -> bool:
     )
 
 
+@functools.cache
+def _has_mega_mhc_shared_expert_256() -> bool:
+    if _mega_mhc_kernel() is None:
+        return False
+    import deep_gemm
+
+    extension = getattr(deep_gemm, "_C", None)
+    return bool(getattr(extension, "mega_mhc_supports_shared_expert_256", False))
+
+
+def can_defer_mega_mhc_shared_add(forward_batch, x, sinkhorn_iters: int) -> bool:
+    return (
+        envs.SGLANG_EXPERIMENT_PPU_MHC_SHARED_ADD.get()
+        and _is_sail
+        and get_device_sm() == 89
+        and x.shape == (256, 5120)
+        and x.dtype == torch.bfloat16
+        and sinkhorn_iters == 20
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and can_use_mega_mhc_decode(forward_batch)
+        and _has_mega_mhc_shared_expert_256()
+    )
+
+
 def _mega_mhc_supported() -> bool:
     if not ENABLE_JIT_DEEPGEMM:
         return False
@@ -92,6 +117,8 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    shared_expert=None,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -147,6 +174,7 @@ def mhc_mega_boundary(
         y_routed_sf=y_routed_sf,
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
+        **({"shared_expert": shared_expert} if shared_expert is not None else {}),
     )
     return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
 
@@ -168,6 +196,8 @@ def try_mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    shared_expert=None,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -199,6 +229,16 @@ def try_mhc_mega_boundary(
         return None
     if not _mega_mhc_supported():
         return None
+    if shared_expert is not None and (
+        not _has_mega_mhc_shared_expert_256()
+        or (rows, hidden, sinkhorn_iters) != (256, 5120, 20)
+        or shared_expert.shape != x.shape
+        or shared_expert.device != x.device
+        or shared_expert.dtype != x.dtype
+        or not shared_expert.is_contiguous()
+        or shared_expert.data_ptr() % 16 != 0
+    ):
+        return None
     return mhc_mega_boundary(
         x,
         residual,
@@ -216,4 +256,5 @@ def try_mhc_mega_boundary(
         y_fp8=y_fp8,
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
+        shared_expert=shared_expert,
     )

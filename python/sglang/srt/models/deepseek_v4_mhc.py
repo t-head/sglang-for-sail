@@ -47,6 +47,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.moe.mega_moe import MhcExpertPair
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     deepgemm_mxfp8_linear_input,
@@ -755,7 +756,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
 
 def _post_fusion(
     hc: HcSubLayer,
-    y: torch.Tensor,
+    y: Union[torch.Tensor, MhcExpertPair],
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
@@ -766,6 +767,9 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    shared = None
+    if isinstance(y, MhcExpertPair):
+        y, shared = y
     if (
         next is not None
         and next.norm_fusable
@@ -809,6 +813,7 @@ def _post_fusion(
             y_fp8=y_fp8,
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
+            shared_expert=shared,
         )
         if result is not None:
             updated, normalized, stats = result
@@ -824,6 +829,8 @@ def _post_fusion(
             if moe_input is not None:
                 moe_input.mark(normalized)
             return HcState(updated, pre, HcNormed(normalized), stats)
+    if shared is not None:
+        y.add_(shared)
     if (
         next is not None
         and next.norm_fusable
@@ -921,7 +928,7 @@ def run_attn_post(
 
 def run_moe_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, MoEOutput],
+    out: Union[torch.Tensor, MoEOutput, MhcExpertPair],
     residual: torch.Tensor,
     *,
     stats_stream: Optional[torch.cuda.Stream],

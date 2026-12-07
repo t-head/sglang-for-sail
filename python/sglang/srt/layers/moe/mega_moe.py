@@ -338,12 +338,19 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+class MhcExpertPair(NamedTuple):
+    routed: torch.Tensor
+    shared: torch.Tensor
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    *,
+    defer_mhc_add: bool = False,
+) -> torch.Tensor | MhcExpertPair:
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
@@ -395,6 +402,15 @@ def forward_mega_moe(
         current_stream.wait_stream(moe.alt_stream)
 
     if shared_output is not None:
+        if (
+            defer_mhc_add
+            and shared_output.shape == y.shape
+            and shared_output.dtype == y.dtype
+            and shared_output.device == y.device
+            and shared_output.is_contiguous()
+            and shared_output.data_ptr() % 16 == 0
+        ):
+            return MhcExpertPair(y, shared_output)
         y.add_(shared_output)
     return y
 
