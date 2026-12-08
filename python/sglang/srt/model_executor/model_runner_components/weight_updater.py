@@ -40,6 +40,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _is_hc_parameter_alias(cache: Any, param: Any) -> bool:
+    """Whether a single-call TF32 cache is the raw parameter's own storage.
+
+    The SM89 single-call path caches ``param.data`` rather than a derived split,
+    so in-place loader writes refresh it (CUDA-graph replays read the same
+    memory). Only a full alias -- same storage, data pointer, shape, stride and
+    dtype -- qualifies; hi/lo tuples and BF16 derived splits never do.
+    """
+    return (
+        isinstance(cache, torch.Tensor)
+        and isinstance(param, torch.nn.Parameter)
+        and cache.numel() > 0
+        and cache.untyped_storage().data_ptr() == param.untyped_storage().data_ptr()
+        and cache.data_ptr() == param.data_ptr()
+        and cache.shape == param.shape
+        and cache.stride() == param.stride()
+        and cache.dtype == param.dtype
+    )
+
+
 def _unsupported_derived_weight_cache_error(
     model: Optional[torch.nn.Module] = None,
     *,
@@ -48,25 +68,36 @@ def _unsupported_derived_weight_cache_error(
     """Reject online weight updates that derived-weight caches cannot survive.
 
     Compensated mHC projections and HPC-Ops bf16xfp32 GEMM retain derived
-    weight splits that in-place loader writes do not refresh. Model-owned
-    caches can also declare this constraint via ``_derived_weight_cache_error``.
-    Reject before writing weights to avoid serving stale cached values,
-    including references retained by captured CUDA graphs. These constraints
-    must be startup-determined and rank-uniform so all workers reject together.
+    weight splits that in-place loader writes do not refresh. A TF32 cache
+    verified to alias the raw parameter is exempt: in-place writes update it
+    too. Model-owned caches can also declare this constraint via
+    ``_derived_weight_cache_error``. Reject before writing weights to avoid
+    serving stale cached values, including references retained by captured
+    CUDA graphs. These constraints must be startup-determined and rank-uniform
+    so all workers reject together.
     """
-    if model is not None and any(
-        getattr(module, "_hc_attn_tf32_parts", None) is not None
-        or getattr(module, "_hc_ffn_tf32_parts", None) is not None
-        or getattr(module, "_hc_attn_bf16_parts", None) is not None
-        or getattr(module, "_hc_ffn_bf16_parts", None) is not None
-        for module in model.modules()
-    ):
-        return (
-            "Online weight updates are not supported while compensated mHC "
-            "weight splits are active: captured CUDA graphs retain these derived "
-            "weights. Restart with SGLANG_OPT_DEEPGEMM_HC_PRENORM=0 to use "
-            "online weight updates."
-        )
+    if model is not None:
+        for module in model.modules():
+            compensated = (
+                getattr(module, "_hc_attn_bf16_parts", None) is not None
+                or getattr(module, "_hc_ffn_bf16_parts", None) is not None
+            )
+            for cache_attr, param_attr in (
+                ("_hc_attn_tf32_parts", "hc_attn_fn"),
+                ("_hc_ffn_tf32_parts", "hc_ffn_fn"),
+            ):
+                cache = getattr(module, cache_attr, None)
+                if cache is not None and not _is_hc_parameter_alias(
+                    cache, getattr(module, param_attr, None)
+                ):
+                    compensated = True
+            if compensated:
+                return (
+                    "Online weight updates are not supported while compensated mHC "
+                    "weight splits are active: captured CUDA graphs retain these derived "
+                    "weights. Restart with SGLANG_OPT_DEEPGEMM_HC_PRENORM=0 to use "
+                    "online weight updates."
+                )
 
     if model is not None:
         # Model-owned caches can publish the same rank-uniform constraint
