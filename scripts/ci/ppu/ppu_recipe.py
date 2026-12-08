@@ -2612,9 +2612,7 @@ def _resolve_recipe_from_doc(
         server_env.update(preset_blk.get("env", {}))
 
     eff_topology = copy.deepcopy(
-        preset_blk.get("topology")
-        or var_blk.get("topology")
-        or ppu_blk["topology"]
+        preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
     )
     if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
         if eff_preset == "pd_prefill":
