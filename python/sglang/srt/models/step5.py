@@ -21,6 +21,7 @@ import torch
 from packaging.version import Version
 from torch import nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.activation import SiluClampAndMulOp
 from sglang.kernels.ops.attention.step5 import options as step5_options
 from sglang.kernels.ops.attention.step5.qknorm_rope import (
@@ -31,6 +32,7 @@ from sglang.kernels.ops.attention.step5.qknorm_rope import (
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.moe.step5_router_topk import Step5RouterTopKOp
 from sglang.kernels.spec import KernelBackend
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.step5 import (
     Step5Config,
     get_step5_position_padding,
@@ -97,7 +99,11 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptNvFp4FusedMoEMethod,
 )
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -134,6 +140,15 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils import add_prefix, is_sail, make_pp_layers, set_weight_attrs
+
+
+# M890P BF16 NT GEMM tactics. Other geometries keep the configured linear op.
+# Each measured (rows, output columns) issues a single FP32 partial GEMM.
+_STEP5_SWIGLU_SPLITS = {
+    (4, 384): 8, (8, 384): 8, (16, 384): 8, (32, 384): 4,
+    (64, 384): 8, (128, 384): 4, (32, 3456): 2,
+    (2048, 384): 2, (4096, 384): 2, (8135, 384): 2, (8192, 384): 2,
+}
 
 
 class Step5MLP(nn.Module):
@@ -181,8 +196,41 @@ class Step5MLP(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Return BF16 partials for stage boundaries, or summed DP-local output."""
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        activation = self.act_fn(gate_up)
+        proj = self.gate_up_proj
+        splits = (
+            _STEP5_SWIGLU_SPLITS.get((hidden_states.shape[0], proj.weight.shape[0]))
+            if is_sail() and hidden_states.ndim == 2
+            else None
+        )
+        if (
+            splits is not None
+            and hidden_states.is_cuda
+            and torch.cuda.get_device_capability(hidden_states.device) == (8, 9)
+            and not torch.compiler.is_compiling()
+            and not get_forward().sp_active
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and get_bf16_gemm_backend().is_auto()
+            and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+            and get_fused_op_backend() is None
+            and type(proj.quant_method) is UnquantizedLinearMethod
+            and hidden_states.dtype == proj.weight.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and proj.weight.is_contiguous()
+            and proj.weight.shape[1] == hidden_states.shape[1] == 4096
+            and not (proj._forward_hooks or proj._forward_pre_hooks
+                     or self.act_fn._forward_hooks or self.act_fn._forward_pre_hooks)
+        ):
+            from sglang.kernels.ops.activation.silu_clamp_and_mul_triton import (
+                step5_split_swiglu,
+            )
+
+            activation = step5_split_swiglu(
+                hidden_states, proj.weight, self.act_fn._limit, splits
+            )
+        else:
+            gate_up, _ = proj(hidden_states)
+            activation = self.act_fn(gate_up)
         output, _ = self.down_proj(activation)
         return output
 
