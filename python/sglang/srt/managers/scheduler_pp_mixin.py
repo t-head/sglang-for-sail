@@ -179,6 +179,12 @@ class SchedulerPPMixin:
                         self.last_rank_comm_queue,
                     )
                 if not exchange_outputs_before_forward:
+                    if (
+                        cur_batch is not None
+                        and result.can_run_cuda_graph
+                        and self.pp_comm_stream is not None
+                    ):
+                        self.pp_comm_stream.wait_event(self.launch_event)
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
