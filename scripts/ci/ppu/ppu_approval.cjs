@@ -164,7 +164,7 @@ async function resolve({
 }) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
-      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-cpu-unit"].includes(label)) return DENIED;
+      !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-ppu-e2e-perf", "run-ci-cpu-unit"].includes(label)) return DENIED;
 
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);

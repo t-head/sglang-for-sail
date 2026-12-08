@@ -40,6 +40,10 @@ on:
         default: false
   workflow_call:
     inputs:
+      ppu_lane:
+        description: "PPU approval lane: fast_sanity or e2e-perf"
+        type: string
+        default: 'fast_sanity'
       ref:
         description: "Git ref to test; defaults to the triggering event SHA"
         required: false
@@ -68,12 +72,16 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Keep legacy-only runs and unrelated label events separate from Recipe CI.
+  # Isolate approval lanes, legacy/model sanity and unrelated label events.
   group: >-
     pr-test-ppu-${{ inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' || 'recipe') }}-${{
+      (inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
+      'e2e-perf' || 'fast_sanity'
+    }}-${{
       (github.event_name == 'pull_request_target' &&
        github.event.action == 'labeled' &&
-       !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
+       !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
       format('ignored-label-{0}', github.run_id) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
@@ -88,13 +96,39 @@ env:
   GIT_CONFIG_NOSYSTEM: "1"
 
 jobs:
+  lane-validation:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Validate the requested approval lane
+        env:
+          PPU_LANE: ${{ inputs.ppu_lane }}
+          INPUTS_JSON: ${{ toJson(inputs) }}
+          TRIGGER_LABEL: ${{ github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name || '' }}
+        run: |
+          case "$(jq -r 'if has("ppu_lane") then .ppu_lane else "fast_sanity" end' <<< "$INPUTS_JSON")" in
+            fast_sanity|e2e-perf) ;;
+            *) printf '%s\n' '::error::Invalid ppu_lane; expected fast_sanity or e2e-perf.'; exit 1 ;;
+          esac
+          case "$TRIGGER_LABEL" in
+            run-ci-ppu) label_lane=fast_sanity ;;
+            run-ci-ppu-e2e-perf) label_lane=e2e-perf ;;
+            *) exit 0 ;;
+          esac
+          if [[ -n "$PPU_LANE" && "$PPU_LANE" != "$label_lane" ]]; then
+            printf '%s\n' '::error::Explicit ppu_lane contradicts the triggering approval label.'
+            exit 1
+          fi
+
   check-changes:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
           'ignored-label-check-changes' || 'check-changes' }}
-    needs: pr-gate
-    if: needs.pr-gate.outputs.approved == 'true'
+    needs: [pr-gate, pr-gate-perf]
+    if: >-
+      !cancelled() &&
+      (needs.pr-gate.outputs.approved == 'true' || needs.pr-gate-perf.outputs.approved == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,6 +136,7 @@ jobs:
     outputs:
       ppu: >-
         ${{ inputs.run_legacy_sanity || steps.filter.outputs.ppu == 'true' ||
+          needs.pr-gate-perf.outputs.approved == 'true' ||
           steps.run-mode.outputs.run_all_tests == 'true' ||
           (github.event_name == 'pull_request_target' &&
            (needs.pr-gate.outputs.approved == 'true' ||
@@ -164,20 +199,38 @@ jobs:
   pr-gate:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
           'ignored-label-pr-gate' || 'pr-gate' }}
-    if: |
-      github.event_name != 'pull_request_target' ||
-      github.event.action != 'labeled' ||
-      contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)
+    needs: [lane-validation]
+    if: >-
+      needs.lane-validation.result == 'success' &&
+      !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
+        github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
+      (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||
+       github.event.label.name == 'run-ci-ppu')
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
       ref: ${{ inputs.ref || '' }}
 
+  # Performance approval is independent of fast PR and Nightly approvals. Only
+  # this caller routes the performance label, so Nightly keeps its sanity tier.
+  pr-gate-perf:
+    needs: [lane-validation]
+    if: >-
+      needs.lane-validation.result == 'success' &&
+      (inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
+      github.event_name == 'pull_request_target' && inputs.run_legacy_sanity != true &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci-ppu-e2e-perf')
+    uses: ./.github/workflows/ppu-approval.yml
+    with:
+      label: run-ci-ppu-e2e-perf
+      ref: ${{ inputs.ref || '' }}
+
   ppu-ci-selftest:
-    needs: [check-changes, pr-gate]
-    if: needs.pr-gate.outputs.approved == 'true' && needs.check-changes.outputs.ppu == 'true'
+    needs: [check-changes]
+    if: "!cancelled() && needs.check-changes.result == 'success' && needs.check-changes.outputs.ppu == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -217,7 +270,9 @@ jobs:
   ppu-cluster-config:
     name: ppu-cluster-config
     needs: [check-changes, ppu-ci-selftest]
-    if: github.repository == 't-head/sglang-for-sail' && needs.check-changes.outputs.ppu == 'true'
+    if: >-
+      !cancelled() && github.repository == 't-head/sglang-for-sail' &&
+      needs.ppu-ci-selftest.result == 'success' && needs.check-changes.outputs.ppu == 'true'
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -243,10 +298,12 @@ jobs:
   ppu-build:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
           'ignored-label-ppu-build' || 'ppu-build' }}
     needs: [check-changes, ppu-ci-selftest]
-    if: inputs.preflight_only != true && needs.check-changes.outputs.ppu == 'true'
+    if: >-
+      !cancelled() && inputs.preflight_only != true &&
+      needs.ppu-ci-selftest.result == 'success' && needs.check-changes.outputs.ppu == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -304,7 +361,9 @@ jobs:
   ppu-legacy-sanity:
     name: ppu-legacy-sanity (${{ matrix.board }})
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
-    if: inputs.run_legacy_sanity == true && needs.check-changes.outputs.ppu == 'true'
+    if: >-
+      !cancelled() && inputs.run_legacy_sanity == true && needs.check-changes.outputs.ppu == 'true' &&
+      needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -466,7 +525,8 @@ jobs:
   ppu-fast-sanity:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
-      !cancelled() && inputs.run_legacy_sanity != true &&
+      !cancelled() && inputs.run_legacy_sanity != true && needs.pr-gate.outputs.approved == 'true' &&
+      needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
       (needs.ppu-build.result == 'success' || (inputs.preflight_only && needs.ppu-build.result == 'skipped')) &&
       needs.ppu-cluster-config.result == 'success' &&
       needs.check-changes.outputs.ppu == 'true'
@@ -486,9 +546,33 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  ppu-e2e-perf:
+    needs: [check-changes, pr-gate-perf, ppu-build, ppu-cluster-config]
+    if: >-
+      !cancelled() && inputs.run_legacy_sanity != true && inputs.preflight_only != true &&
+      needs.pr-gate-perf.outputs.approved == 'true' &&
+      needs.pr-gate-perf.outputs.sha == needs.check-changes.outputs.source-sha &&
+      needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+      tier: e2e_perf
+      skip_wheel_build: true
+      wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   ppu-unit-test:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
+      !cancelled() && needs.pr-gate.result == 'success' &&
+      needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
        (github.event_name == 'workflow_dispatch' && inputs.run_ppu_unit_tests == true)) &&
       inputs.preflight_only != true &&
@@ -509,6 +593,8 @@ jobs:
   ppu-light-perf:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
+      !cancelled() && needs.pr-gate.result == 'success' &&
+      needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
        (github.event_name == 'workflow_dispatch' && inputs.run_light_perf == true)) &&
       inputs.preflight_only != true &&
@@ -530,12 +616,17 @@ jobs:
     name: >-
       ${{ inputs.run_legacy_sanity && 'legacy-only-pr-test-ppu-finish' ||
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-            !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
+            !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, ppu-unit-test, ppu-light-perf]
+    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, ppu-unit-test, ppu-light-perf]
     if: >-
-      always() && inputs.run_legacy_sanity != true && (needs.pr-gate.result == 'failure' || needs.pr-gate.result == 'cancelled' ||
-       needs.check-changes.result != 'skipped')
+      always() && inputs.run_legacy_sanity != true &&
+      !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
+        github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
+      (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||
+       github.event.label.name == 'run-ci-ppu') &&
+      (needs.lane-validation.result != 'success' || needs.pr-gate.result != 'success' ||
+       needs.pr-gate.outputs.approved == 'true' || needs.check-changes.result != 'skipped')
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -544,6 +635,7 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
           SANITY_RESULT: ${{ needs.ppu-fast-sanity.outputs.sanity-result }}
+          FAST_APPROVED: ${{ needs.pr-gate.outputs.approved }}
           REQUIRE_PPU_UNIT: >-
             ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
                 (github.event_name == 'workflow_dispatch' && inputs.run_ppu_unit_tests == true)) }}
@@ -555,9 +647,12 @@ jobs:
           PPU_IN_SCOPE: ${{ needs.check-changes.outputs.ppu }}
         run: |
           if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS_JSON" >/dev/null; then
-            printf '%s\n' '::error::A PPU CI dependency failed or was cancelled.'
+            printf '%s\n' '::error::A Fast PPU CI dependency failed or was cancelled.'
             exit 1
           fi
+          [[ "$FAST_APPROVED" == true ]] || exit 1
+          jq -e '[.["lane-validation"], .["pr-gate"], .["check-changes"]] |
+            all(.[]; .result == "success")' <<< "$NEEDS_JSON" >/dev/null
           if [[ "$PPU_IN_SCOPE" == "true" ]]; then
             if [[ "$REQUIRE_PPU_UNIT" == true ]]; then
               if [[ "$PPU_UNIT_RESULT" != success ]]; then
@@ -575,18 +670,45 @@ jobs:
             else
               NEEDS_JSON=$(jq 'del(.["ppu-light-perf"])' <<< "$NEEDS_JSON")
             fi
+            [[ "$SANITY_RESULT" == success ]] || exit 1
             if [[ "$PREFLIGHT_ONLY" == true ]]; then
               jq -e '.["ppu-build"].result == "skipped" and (del(.["ppu-build"]) | all(.[]; .result == "success"))' <<< "$NEEDS_JSON" >/dev/null
-              [[ "$SANITY_RESULT" == success ]]
               echo 'Linux selftests and cluster preflights passed.'
               exit 0
             fi
-            [[ "$SANITY_RESULT" == success ]]
             if ! jq -e 'all(.[]; .result == "success")' <<< "$NEEDS_JSON" >/dev/null; then
               printf '%s\n' '::error::PPU scope requires successful Linux selftests, native build, runner preflight and Recipe Fast Sanity.'
               exit 1
             fi
-            printf '%s\n' 'Linux selftests, native build, runner preflight and Recipe Fast Sanity passed.'
+            printf '%s\n' 'Linux selftests, native build, runner preflight, Recipe Fast Sanity and requested PPU suites passed.'
           else
+            [[ "$PPU_IN_SCOPE" == "false" ]] || exit 1
             printf '%s\n' 'PPU is outside this run scope; no PPU tests were requested.'
           fi
+
+  pr-test-ppu-e2e-perf-finish:
+    name: pr-test-ppu-e2e-perf-finish
+    needs: [lane-validation, pr-gate-perf, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-e2e-perf]
+    if: >-
+      always() && inputs.run_legacy_sanity != true && github.event_name == 'pull_request_target' &&
+      (inputs.ppu_lane == 'e2e-perf' || (github.event.action == 'labeled' &&
+       github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
+      (needs.lane-validation.result != 'success' || needs.pr-gate-perf.result != 'success' ||
+       needs.pr-gate-perf.outputs.approved == 'true' || needs.check-changes.result != 'skipped')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful Linux selftests, native build, runner preflight and Recipe E2E Performance
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+          PERF_RESULT: ${{ needs.ppu-e2e-perf.outputs.sanity-result }}
+          PERF_APPROVED: ${{ needs.pr-gate-perf.outputs.approved }}
+          PPU_IN_SCOPE: ${{ needs.check-changes.outputs.ppu }}
+        run: |
+          [[ "$PERF_APPROVED" == true && "$PPU_IN_SCOPE" == true && "$PERF_RESULT" == success ]] || exit 1
+          jq -e '[.["lane-validation"], .["pr-gate-perf"], .["check-changes"],
+            .["ppu-ci-selftest"], .["ppu-build"], .["ppu-cluster-config"], .["ppu-e2e-perf"]] |
+            all(.[]; .result == "success")' <<< "$NEEDS_JSON" >/dev/null
+          printf '%s\n' 'Linux selftests, native build, runner preflight and Recipe E2E Performance passed.'

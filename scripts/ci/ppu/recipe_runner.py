@@ -8,11 +8,14 @@ import concurrent.futures
 import contextlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import math
 import os
 import re
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,10 +28,13 @@ from urllib.request import Request, urlopen
 from ppu_recipe import (
     GSM8K_GOLDEN_BAND_ABS,
     REPO_ROOT,
+    _build_sglang_serve_parser,
     _load_yaml,
     golden_path_for,
     resolve_launched_gpu_ids,
     resolve_recipe,
+    substitute_validation_placeholders,
+    validate_flags_with_parser,
     validate_policy_structure,
 )
 
@@ -436,18 +442,30 @@ def _multinode_argv(
 
 
 def _wait_workers_exit(
-    barrier_dir: Path, nnodes: int, *, timeout: float = 60.0, poll_s: float = 1.0
+    barrier_dir: Path,
+    nnodes: int,
+    *,
+    timeout: float = 60.0,
+    poll_s: float = 1.0,
+    check=None,
+    read_record=None,
 ) -> None:
     expected = {f"exit-rank-{rank}.json" for rank in range(1, nnodes)}
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if check is not None:
+            check()
         names = _barrier_names(barrier_dir)
         if _peer_failures(barrier_dir, own_rank=0):
             phase("worker_exit")
             raise RuntimeError("a multi-node worker exited with failure")
         if expected.issubset(names):
             for name in sorted(expected):
-                record = json.loads((barrier_dir / name).read_text(encoding="utf-8"))
+                record = (
+                    read_record(name)
+                    if read_record is not None
+                    else json.loads((barrier_dir / name).read_text(encoding="utf-8"))
+                )
                 if record.get("exit_code") != 0:
                     phase("worker_exit")
                     raise RuntimeError(f"worker {name} exited non-zero")
@@ -676,6 +694,10 @@ def server(
     dist_init_addr="",
     barrier_dir=None,
     signal_done_on_exit=False,
+    readiness_check=None,
+    yield_process=False,
+    manage_signals=True,
+    cleanup_authorized=None,
 ):
     argv = _multinode_argv(
         config["argv"],
@@ -684,7 +706,7 @@ def server(
         dist_init_addr=dist_init_addr,
     )
     status = {"ok": False}
-    is_main = threading.current_thread() is threading.main_thread()
+    is_main = manage_signals and threading.current_thread() is threading.main_thread()
     sig_state = {"defer": True, "received": None}
 
     def _on_signal(signum, _frame):
@@ -730,6 +752,11 @@ def server(
                     if process.poll() is not None:
                         phase("server_exit")
                         raise StartupError("server_exit")
+                    if readiness_check is not None:
+                        if readiness_check(process):
+                            break
+                        time.sleep(1)
+                        continue
                     try:
                         with request("/health", timeout=3) as health:
                             if health.status != 200:
@@ -743,7 +770,7 @@ def server(
                     phase("readiness_timeout")
                     raise StartupError("readiness_timeout")
                 timings["cold_start_s"] = round(time.monotonic() - start, 3)
-                yield
+                yield process if yield_process else None
                 sig_state["defer"] = True
                 status["ok"] = True
             finally:
@@ -801,7 +828,21 @@ def server(
                             and exc.code > 128
                         ):
                             sig_state["received"] = exc.code - 128
-                    _stop_process_group(process)
+                    stopped = _stop_process_group(process)
+                    if cleanup_authorized is not None and status["ok"]:
+                        sent, rc = stopped
+                        expected = {
+                            0,
+                            -signal.SIGTERM,
+                            -signal.SIGKILL,
+                            128 + signal.SIGTERM,
+                            128 + signal.SIGKILL,
+                        }
+                        if rc not in expected or (
+                            not sent and not (rc == 0 and cleanup_authorized())
+                        ):
+                            phase("server_exit")
+                            raise StartupError("server_exit_during_cleanup")
     finally:
         if is_main:
             signal.signal(signal.SIGTERM, prev_term)
@@ -1051,7 +1092,19 @@ def bench_module_name():
     )
 
 
-def bench(stage, config, concurrency, requests, label):
+def bench(
+    stage,
+    config,
+    concurrency,
+    requests,
+    label,
+    *,
+    base_url=None,
+    served_name=MODEL,
+    timeout=900,
+    check=None,
+    gsp=False,
+):
     phase("micro_e2e")
     output = RESULTS / f"bench-{label}-{concurrency}.jsonl"
     spec = stage["input"]
@@ -1070,7 +1123,7 @@ def bench(stage, config, concurrency, requests, label):
         "--model",
         config["resolved_model"],
         "--served-model-name",
-        MODEL,
+        served_name,
         "--tokenizer",
         config["resolved_tokenizer"],
         "--dataset-name",
@@ -1088,20 +1141,72 @@ def bench(stage, config, concurrency, requests, label):
         "--warmup-requests",
         "0",
         "--seed",
-        "42",
+        str(stage["seed"]) if gsp else "42",
         "--ready-check-timeout-sec",
         "0",
         "--output-file",
         str(output),
     ]
+    if base_url is not None:
+        args[args.index("--host") : args.index("--model")] = ["--base-url", base_url]
+    if gsp:
+        args[args.index("--dataset-name") + 1] = "generated-shared-prefix"
+        args += [
+            "--tokenize-prompt",
+            "--output-details",
+            "--cache-report",
+            "--gsp-num-groups",
+            "1",
+            "--gsp-prompts-per-group",
+            str(requests),
+            "--gsp-system-prompt-len",
+            str(spec["prefix_length"]),
+            "--gsp-question-len",
+            str(spec["input_length"] - spec["prefix_length"]),
+            "--gsp-output-len",
+            str(spec["output_length"]),
+            "--gsp-range-ratio",
+            "1",
+            "--gsp-num-turns",
+            "1",
+            "--gsp-ordered",
+        ]
     with (RESULTS / f"bench-{label}-{concurrency}.log").open("wb") as log:
-        subprocess.run(
-            args, stdout=log, stderr=subprocess.STDOUT, timeout=900, check=True
-        )
+        if check is None:
+            subprocess.run(
+                args, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=True
+            )
+        else:
+            check()
+            process = subprocess.Popen(
+                args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env={**os.environ, **({"SGLANG_IS_IN_CI": "0"} if gsp else {})},
+            )
+            try:
+                deadline = time.monotonic() + timeout
+                while True:
+                    check()
+                    rc = process.poll()
+                    if rc is not None:
+                        if rc != 0:
+                            raise subprocess.CalledProcessError(rc, args)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    time.sleep(0.2)
+                check()
+            finally:
+                _stop_process_group(process)
     (row,) = output.read_text().splitlines()
     parsed = json.loads(row)
     if parsed["completed"] != requests or parsed["max_concurrency"] != concurrency:
         raise ValueError("native benchmark did not complete every request")
+    if gsp:
+        _pd_bench_metrics(parsed, spec, concurrency, requests, config["ppu_count"])
+    return parsed
 
 
 def run_evaluation(stage, config):
@@ -1207,6 +1312,7 @@ def _resolve_gang_snapshot(
     barrier_dir: Path | None,
     timeout_s: float = 1800.0,
     poll_s: float = 0.5,
+    read_record=None,
 ) -> tuple[str, str]:
     """Ensure every node in a multi-node gang resolves the exact same snapshot."""
     if nnodes <= 1 or revision is not None or barrier_dir is None:
@@ -1245,7 +1351,11 @@ def _resolve_gang_snapshot(
             )
             raise RuntimeError("rank 0 failed before publishing model snapshot")
         if manifest in names:
-            payload = json.loads((barrier_dir / manifest).read_text(encoding="utf-8"))
+            payload = (
+                read_record(manifest)
+                if read_record is not None
+                else json.loads((barrier_dir / manifest).read_text(encoding="utf-8"))
+            )
             locked_revision = payload.get("revision")
             if payload.get("hf_model_id") != hf_model_id or not isinstance(
                 locked_revision, str
@@ -1254,6 +1364,603 @@ def _resolve_gang_snapshot(
             return cached_model_path(hf_model_id, locked_revision)
         time.sleep(poll_s)
     raise TimeoutError("timed out waiting for rank 0 snapshot revision")
+
+
+@contextlib.contextmanager
+def _pd_no_proxy(addresses):
+    """Bypass proxies only for the gang; preserve external download proxies."""
+    original = {key: os.environ.get(key) for key in ("NO_PROXY", "no_proxy")}
+    entries = [
+        entry.strip()
+        for value in original.values()
+        for entry in (value or "").split(",")
+        if entry.strip()
+    ]
+    merged = ",".join(
+        dict.fromkeys([*entries, *addresses, "127.0.0.1", "localhost", "::1"])
+    )
+    try:
+        os.environ.update(NO_PROXY=merged, no_proxy=merged)
+        yield
+    finally:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _pd_ipv4(host):
+    address = ipaddress.IPv4Address(host)
+    if (
+        address.is_loopback
+        or address.is_unspecified
+        or address.is_multicast
+        or address.is_link_local
+        or address.is_reserved
+    ):
+        raise ValueError("PD requires a peer-facing IPv4 address")
+    return str(address)
+
+
+def _pd_host_address(rendezvous):
+    for key in ("SGLANG_HOST_IP", "POD_IP"):
+        if os.environ.get(key):
+            return _pd_ipv4(os.environ[key])
+    host, port = rendezvous.rsplit(":", 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((_pd_ipv4(host), int(port)))
+        return _pd_ipv4(sock.getsockname()[0])
+
+
+def _pd_read(root, name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        raise ValueError("invalid PD barrier record name")
+    if name not in _barrier_names(root):
+        return None
+    fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_mode & 0o077
+            or info.st_size > 65536
+        ):
+            raise ValueError("invalid private PD barrier record")
+        payload = stream.read(65537)
+    if len(payload) > 65536:
+        raise ValueError("oversized PD barrier record")
+
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate PD record key")
+            result[key] = value
+        return result
+
+    record = json.loads(payload, object_pairs_hook=unique)
+    if not isinstance(record, dict):
+        raise ValueError("invalid PD barrier payload")
+    return record
+
+
+def _pd_role_config(config, role, index, addresses):
+    pd = config["pd_config"]
+    placements = role["placements"]
+    placement = placements[index]
+    rank = pd["nodes"][placement["node"]]["rank"]
+    leader = pd["nodes"][placements[0]["node"]]["rank"]
+    env = {**os.environ, **role["resolved"]["server_env"]}
+    root = Path(os.environ.get("RECIPE_GID_SYSFS_ROOT", "/sys/class/infiniband"))
+    nics = sorted(p.name for p in root.iterdir() if p.is_dir())
+    for key in ("NCCL_IB_HCA", "PCCL_IB_HCA"):
+        selected = env.get(key, "")
+        if selected:
+            excluded = selected.startswith("^")
+            body = selected[1:] if excluded else selected
+            exact = body.startswith("=")
+            patterns = (body[1:] if exact else body).split(",")
+            nics = [
+                nic
+                for nic in nics
+                if any(
+                    nic == pattern.split(":")[0]
+                    if exact
+                    else nic.startswith(pattern.split(":")[0])
+                    for pattern in patterns
+                )
+                != excluded
+            ]
+    if not nics:
+        raise ValueError("PD requires assigned RDMA devices")
+    flags, role_env = substitute_validation_placeholders(
+        role["resolved"]["argv"][5:],
+        role["resolved"]["server_env"],
+        values={
+            "kv_ip": addresses[rank],
+            "kv_port": role["bootstrap_port"],
+            "ib_devices": ",".join(nics),
+            "node_rank": index,
+            "master_addr": addresses[leader],
+            "master_port": role.get("dist_port", role["nccl_port"]),
+        },
+    )
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
+    if (
+        len(visible) != 8
+        or len(set(visible)) != 8
+        or any(not d.strip() for d in visible)
+    ):
+        raise ValueError("PD requires eight assigned devices")
+    role_env.update(
+        CUDA_VISIBLE_DEVICES=",".join(visible[i] for i in placement["devices"]),
+        NNODES=str(len(placements)),
+        RANK=str(index),
+        NODE_RANK=str(index),
+        MASTER_ADDR=addresses[leader],
+        MASTER_PORT=str(role.get("dist_port", role["nccl_port"])),
+        SGLANG_HOST_IP=addresses[rank],
+    )
+    # Apply the scoped bypass AFTER role overrides, not before the final merge.
+    role_env.update({key: os.environ[key] for key in ("NO_PROXY", "no_proxy")})
+    return {
+        "argv": [
+            *role["resolved"]["argv"][:5],
+            *flags,
+            "--nccl-port",
+            str(role["nccl_port"]),
+        ],
+        "server_env": role_env,
+    }
+
+
+def _pd_health(url, workers=None):
+    try:
+        with urlopen(
+            url + ("/health" if workers is None else "/readiness"), timeout=3
+        ) as response:
+            if response.status != 200:
+                return False
+            if (
+                workers is not None
+                and json.load(response).get("healthy_workers") != workers
+            ):
+                return False
+        with urlopen(url + "/health_generate", timeout=10) as response:
+            return response.status == 200
+    except (URLError, TimeoutError, OSError, http.client.HTTPException, ValueError):
+        return False
+
+
+def _pd_bench_metrics(row, spec, concurrency, count, ppu_count):
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    if (
+        row.get("backend") != "sglang"
+        or row.get("dataset_name") != "generated-shared-prefix"
+        or type(row.get("completed")) is not int
+        or row["completed"] != count
+        or type(row.get("max_concurrency")) is not int
+        or row["max_concurrency"] != concurrency
+    ):
+        raise ValueError("incomplete native PD benchmark")
+    for key, expected in (
+        ("random_input_len", spec["input_length"]),
+        ("random_output_len", spec["output_length"]),
+        ("random_range_ratio", 1),
+    ):
+        if not number(row.get(key)) or row[key] != expected:
+            raise ValueError("PD benchmark fixed IO mismatch")
+    for key, expected in (
+        ("input_lens", spec["input_length"]),
+        ("output_lens", spec["output_length"]),
+        ("errors", None),
+    ):
+        values = row.get(key)
+        if (
+            not isinstance(values, list)
+            or len(values) != count
+            or any(
+                (
+                    value not in (None, "")
+                    if key == "errors"
+                    else type(value) is not int or value != expected
+                )
+                for value in values
+            )
+        ):
+            raise ValueError("PD benchmark request details mismatch")
+    duration = row.get("duration")
+    if not number(duration) or duration <= 0:
+        raise ValueError("invalid PD benchmark duration")
+    input_total, output_total = (
+        count * spec["input_length"],
+        count * spec["output_length"],
+    )
+    if (
+        row.get("total_input_tokens") != input_total
+        or row.get("total_output_tokens") != output_total
+    ):
+        raise ValueError("PD benchmark token totals mismatch")
+    for key, total in (
+        ("request_throughput", count),
+        ("input_throughput", input_total),
+        ("output_throughput", output_total),
+        ("total_throughput", input_total + output_total),
+    ):
+        if not number(row.get(key)) or not math.isclose(
+            row[key] * duration, total, rel_tol=1e-5
+        ):
+            raise ValueError("invalid PD benchmark throughput")
+    for family in ("ttft", "tpot", "itl", "e2e_latency"):
+        for stat_name in ("mean", "median", "p95", "p99"):
+            if not number(row.get(f"{stat_name}_{family}_ms")):
+                raise ValueError("invalid PD benchmark latency")
+    if "cache_report" not in row or "cached_tokens" not in row:
+        raise ValueError("missing PD cache report")
+    cached, report = row["cached_tokens"], row["cache_report"]
+    if (
+        not isinstance(cached, list)
+        or len(cached) != count
+        or any(type(v) is not int or not 0 <= v <= spec["input_length"] for v in cached)
+        or not isinstance(report, dict)
+    ):
+        raise ValueError("invalid PD cache report")
+    if (
+        report.get("total_prompt_tokens") != input_total
+        or report.get("total_cached_tokens") != sum(cached)
+        or report.get("cache_hit_rate_pct") != round(sum(cached) / input_total * 100, 2)
+        or (spec["output_length"] > 1 and sum(cached) < count * spec["prefix_length"])
+    ):
+        raise ValueError("inconsistent PD cache report")
+    return {
+        "output_throughput": row["output_throughput"],
+        "output_throughput_per_ppu": row["output_throughput"] / ppu_count,
+        "ttft_mean_ms": row["mean_ttft_ms"],
+        "tpot_mean_ms": row["mean_tpot_ms"],
+    }
+
+
+def _pd_performance(config, urls, base_url, check):
+    phase("micro_e2e")
+    urls = tuple(urls)
+    stages = config["stages"]
+    golden = config["golden"]
+    if (
+        not isinstance(golden, dict)
+        or golden.get("model") != config["golden_model_key"]
+    ):
+        raise ValueError("invalid performance Golden identity")
+    samples = []
+    for stage in stages:
+        spec = stage["input"]
+        workload = {
+            key: stage[key]
+            for key in (
+                "engine",
+                "input",
+                "concurrencies",
+                "request_count",
+                "warmup_count",
+                "seed",
+                "ignore_eos",
+                "cache",
+            )
+        }
+        baseline = golden.get("performance", {}).get(stage["id"], {})
+        if baseline.get("workload") != workload:
+            raise ValueError("performance Golden workload mismatch")
+        rules = baseline.get("metrics")
+        units = {
+            "output_throughput": "tok/s",
+            "output_throughput_per_ppu": "tok/s/PPU",
+            "ttft_mean_ms": "ms",
+            "tpot_mean_ms": "ms",
+        }
+        if not isinstance(rules, dict) or set(rules) != set(units):
+            raise ValueError("missing performance Golden rules")
+        kwargs = dict(
+            base_url=base_url, timeout=stage["timeout_s"], check=check, gsp=True
+        )
+        warm = {
+            **stage,
+            "input": {
+                **spec,
+                "input_length": spec["prefix_length"],
+                "output_length": 1,
+            },
+        }
+        for concurrency in stage["concurrencies"]:
+            for repeat in range(1, stage["repeats"] + 1):
+                for url in urls:
+                    check()
+                    with urlopen(
+                        Request(url + "/flush_cache", method="POST"), timeout=30
+                    ) as response:
+                        if response.status != 200 or not response.read(
+                            65536
+                        ).startswith(b"Cache flushed."):
+                            raise ValueError("PD cache flush rejected")
+                    check()
+                label = f"{stage['id']}-c{concurrency}-r{repeat}"
+                bench(warm, config, 1, stage["warmup_count"], label + "-warm", **kwargs)
+                requests = stage["request_count"]
+                row = bench(
+                    stage, config, concurrency, requests, label + "-measure", **kwargs
+                )
+                metrics = _pd_bench_metrics(
+                    row, spec, concurrency, requests, config["ppu_count"]
+                )
+                for name, rule in rules.items():
+                    higher = rule["direction"] == "higher"
+                    boundary = rule["value"] * (
+                        1 + (-1 if higher else 1) * rule["tolerance_pct"] / 100
+                    )
+                    if metrics[name] < boundary if higher else metrics[name] > boundary:
+                        raise ValueError("performance Golden gate failed")
+                check()
+                samples.append(
+                    dict(
+                        id=stage["id"],
+                        concurrency=concurrency,
+                        requests=requests,
+                        repeat=repeat,
+                        workload=workload,
+                        metrics=metrics,
+                        golden_passed=True,
+                    )
+                )
+    return samples
+
+
+def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
+    pd, digest = config["pd_config"], config["config_digest"]
+    if (
+        any(p.is_symlink() for p in (barrier, *barrier.parents))
+        or not stat.S_ISDIR(barrier.lstat().st_mode)
+        or stat.S_IMODE(barrier.lstat().st_mode) != 0o700
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError("PD requires a private 0700 barrier and config digest")
+    nodes, roles = pd["nodes"], pd["roles"]
+    processes, interrupted, handlers = [], [], {}
+    authorized = cleanup_ready = False
+    start = time.monotonic()
+    ready_deadline = start + pd["ready_timeout_s"]
+    deadline = start + config.get(
+        "execution_timeout_s",
+        pd["ready_timeout_s"]
+        + sum(
+            s["timeout_s"] * 2 * len(s["concurrencies"]) * s["repeats"]
+            for s in config["stages"]
+        )
+        + 180,
+    )
+    result = dict(
+        queue_s=queue_s,
+        config_digest=digest,
+        parser_checked=True,
+        collection="e2e_perf",
+        ppu_count=config["ppu_count"],
+    )
+
+    def write(name, **payload):
+        _barrier_write(barrier, name, dict(rank=rank, config_digest=digest, **payload))
+
+    def read(name, peer):
+        record = _pd_read(barrier, name)
+        if record is not None and (
+            type(record.get("rank")) is not int
+            or record["rank"] != peer
+            or record.get("config_digest") != digest
+        ):
+            raise ValueError("PD peer rank or config digest mismatch")
+        return record
+
+    def check():
+        nonlocal authorized
+        if interrupted:
+            raise InterruptedError(f"PD interrupted by signal {interrupted[0]}")
+        if cleanup_ready:
+            cleanup = read("pd-cleanup.json", 0)
+            authorized = cleanup is not None and cleanup.get("status") == "ok"
+        for process in processes:
+            rc = process.poll()
+            if rc is not None and not (authorized and rc == 0):
+                phase("server_exit")
+                raise StartupError("server_exit")
+        if _peer_failures(barrier, own_rank=rank):
+            phase("worker_exit")
+            raise StartupError("worker_exit")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("PD execution timeout")
+
+    def wait(predicate, until):
+        while time.monotonic() < until:
+            check()
+            value = predicate()
+            check()
+            if value:
+                return value
+            time.sleep(poll_s)
+        phase("readiness_timeout")
+        raise TimeoutError("PD barrier or readiness timeout")
+
+    def records(prefix, peers):
+        docs = [read(f"{prefix}-{r}.json", r) for r in peers]
+        return docs if all(doc is not None for doc in docs) else None
+
+    def launch(stack, name, cfg):
+        check()
+        process = stack.enter_context(
+            server(
+                cfg,
+                name,
+                {},
+                pd["ready_timeout_s"],
+                readiness_check=lambda p: True,
+                yield_process=True,
+                manage_signals=False,
+                cleanup_authorized=lambda: authorized,
+            )
+        )
+        processes.append(process)
+        check()
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                handlers[sig] = signal.signal(
+                    sig, lambda signum, frame: interrupted.append(signum)
+                )
+        phase("server_startup")
+        write(f"pd-node-{rank}.json", host=_pd_host_address(rendezvous))
+        docs = wait(lambda: records("pd-node", range(4)), ready_deadline)
+        addresses = {r: _pd_ipv4(doc["host"]) for r, doc in enumerate(docs)}
+        if len(set(addresses.values())) != 4:
+            raise ValueError("PD requires four distinct node addresses")
+        with _pd_no_proxy(addresses.values()), contextlib.ExitStack() as stack:
+            endpoints = {
+                name: f"http://{addresses[nodes[role['placements'][0]['node']]['rank']]}:{role['port']}"
+                for name, role in roles.items()
+            }
+            router_args = [
+                "--pd-disaggregation",
+                "--policy",
+                pd["router"]["policy"],
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(pd["router"]["port"]),
+                "--prometheus-host",
+                "127.0.0.1",
+                "--prometheus-port",
+                "8010",
+                "--shutdown-grace-period-secs",
+                "0",
+                "--request-timeout-secs",
+                str(pd["request_timeout_s"]),
+            ]
+            for name, role in roles.items():
+                router_args += (
+                    ["--prefill", endpoints[name], str(role["bootstrap_port"])]
+                    if role["kind"] == "prefill"
+                    else ["--decode", endpoints[name]]
+                )
+            phase("recipe_validation")
+            parser = _build_sglang_serve_parser()
+            for name, role in roles.items():
+                for index, placement in enumerate(role["placements"]):
+                    if nodes[placement["node"]]["rank"] == rank:
+                        cfg = _pd_role_config(config, role, index, addresses)
+                        validate_flags_with_parser(
+                            parser, cfg["argv"][5:], context=f"PD {name}"
+                        )
+                        launch(stack, name, cfg)
+            if rank == 0:
+                preflight = (
+                    "import sys; from sglang_router.router import Router; "
+                    "from sglang_router.launch_router import parse_router_args; parse_router_args(sys.argv[1:])"
+                )
+                with (RESULTS / "router-validation.log").open("wb") as log:
+                    subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", preflight, *router_args],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        timeout=15,
+                        check=True,
+                    )
+            write(f"pd-launched-{rank}.json", parser_checked=True)
+            if rank == 0:
+                launched = wait(
+                    lambda: records("pd-launched", range(4)), ready_deadline
+                )
+                if any(doc.get("parser_checked") is not True for doc in launched):
+                    raise ValueError("PD native parser validation missing")
+                for url in endpoints.values():
+                    wait(lambda url=url: _pd_health(url), ready_deadline)
+                launch(
+                    stack,
+                    "router",
+                    {
+                        "argv": [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-m",
+                            "sglang_router.launch_router",
+                            *router_args,
+                        ],
+                        "server_env": {},
+                    },
+                )
+                base_url = f"http://{addresses[0]}:{pd['router']['port']}"
+                wait(lambda: _pd_health(base_url, 3), ready_deadline)
+                for url in endpoints.values():
+                    wait(lambda url=url: _pd_health(url), ready_deadline)
+                result["cold_start_s"] = round(time.monotonic() - start, 3)
+                measure_start = time.monotonic()
+                result["performance"] = _pd_performance(
+                    config, endpoints.values(), base_url, check
+                )
+                result["bench_s"] = round(time.monotonic() - measure_start, 3)
+                check()
+                write("pd-measured.json", status="ok")
+                ready = wait(
+                    lambda: records("pd-cleanup-ready", range(1, 4)),
+                    time.monotonic() + 60,
+                )
+                if any(doc.get("live") is not True for doc in ready):
+                    raise ValueError("PD worker cleanup readiness missing")
+                check()
+                authorized = True
+                write("pd-cleanup.json", status="ok")
+                _wait_workers_exit(
+                    barrier,
+                    4,
+                    check=check,
+                    read_record=lambda name: read(name, int(name[10:-5])),
+                )
+            else:
+                measured = wait(lambda: read("pd-measured.json", 0), deadline)
+                if measured.get("status") != "ok":
+                    raise ValueError("PD measurement failed")
+                check()
+                write(f"pd-cleanup-ready-{rank}.json", live=True)
+                cleanup_ready = True
+                cleanup = wait(
+                    lambda: read("pd-cleanup.json", 0), time.monotonic() + 90
+                )
+                if cleanup.get("status") != "ok":
+                    raise ValueError("PD cleanup not authorized")
+                authorized = True
+            check()
+        # A success marker is written only AFTER every process context cleaned up.
+        processes.clear()
+        check()
+        if rank == 0:
+            write("rank0.done", status="ok")
+        else:
+            write(f"exit-rank-{rank}.json", exit_code=0, reason="authorized_cleanup")
+        check()
+        result["outcome"] = "pass"
+        return result
+    except BaseException as exc:
+        write(
+            f"fail-rank-{rank}.json",
+            exit_code=128 + interrupted[0] if interrupted else 1,
+            reason=str(exc) if isinstance(exc, StartupError) else type(exc).__name__,
+        )
+        if rank == 0:
+            write("rank0.done", status="error")
+        else:
+            write(f"exit-rank-{rank}.json", exit_code=1, reason="pd_runtime")
+        raise
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
 
 
 def check_one_batch_results(output, case, *, engine="one_batch"):
@@ -1478,6 +2185,7 @@ def run(policy_path, tier, queue_s):
     assets = RESULTS.parent / "assets.json"
     effective = resolve_recipe(recipe, policy_path=policy_path, tier=tier)
     eff_topo = effective["topology"]
+    pd_perf = tier == "e2e_perf"
     expected_nnodes = int(
         os.environ.get("PPU_CI_NNODES", os.environ.get("RECIPE_NNODES", "1"))
     )
@@ -1498,7 +2206,9 @@ def run(policy_path, tier, queue_s):
     barrier_dir = None
     if expected_nnodes > 1:
         if (
-            eff_topo["kind"] not in {"multi_node", "multi_node_ep"}
+            eff_topo["kind"]
+            not in ({"pd_disagg"} if pd_perf else {"multi_node", "multi_node_ep"})
+            or (pd_perf and expected_nnodes != 4)
             or eff_topo["nodes"] != expected_nnodes
             or eff_topo["devices_per_node"] != expected_width
             or expected_width != 8
@@ -1512,7 +2222,14 @@ def run(policy_path, tier, queue_s):
                 "multi-node execution requires ranks dir and rendezvous address"
             )
         barrier_dir = Path(ranks_dir) / "barrier"
+        if pd_perf and (
+            any(p.is_symlink() for p in (barrier_dir, *barrier_dir.parents))
+            or stat.S_IMODE(barrier_dir.lstat().st_mode) != 0o700
+        ):
+            raise ValueError("PD requires a private 0700 barrier")
     else:
+        if pd_perf:
+            raise ValueError("PD performance requires four nodes")
         if eff_topo["kind"] != "single_node" or eff_topo["nodes"] != 1:
             raise ValueError(
                 f"unsupported single-node worker topology for policy {policy_path.stem}"
@@ -1542,7 +2259,7 @@ def run(policy_path, tier, queue_s):
         if tier == "model_sanity"
         else 1800
     )
-    if revision is None and not uses_cache_ref:
+    if revision is None and not uses_cache_ref and not pd_perf:
         recipe_doc = _load_yaml(recipe)
         default_hf_id = recipe_doc.get("ppu", {}).get("hf_model_id") or recipe_doc.get(
             "model", {}
@@ -1564,6 +2281,11 @@ def run(policy_path, tier, queue_s):
             node_rank=node_rank,
             barrier_dir=barrier_dir,
             timeout_s=float(snapshot_wait_timeout),
+            **(
+                {"read_record": lambda name: _pd_read(barrier_dir, name)}
+                if pd_perf
+                else {}
+            ),
         )
     assets.write_text(json.dumps({effective["assets"]["model"]: model_path}))
 
@@ -1573,21 +2295,27 @@ def run(policy_path, tier, queue_s):
         assets_map_path=assets,
         served_model_name=MODEL,
     )
-    if uses_cache_ref:
+    if uses_cache_ref or pd_perf:
         resolve["cache_revision"] = snapshot_revision
     config = resolve_recipe(recipe, **resolve)
     if (
         config["nodes"] != expected_nnodes
         or config["devices_per_node"] != expected_width
         or config["ppu_count"] != expected_nnodes * expected_width
-        or resolve_launched_gpu_ids(config, context=policy_path.stem)
-        != list(range(expected_width))
+        or (
+            not pd_perf
+            and resolve_launched_gpu_ids(config, context=policy_path.stem)
+            != list(range(expected_width))
+        )
         or policy["model_id"] != config["model_id"]
         or config["hf_model_id"] != effective["hf_model_id"]
         or config["resolved_model"] != model_path
         or config["resolved_tokenizer"] != model_path
     ):
         raise ValueError("incorrect recipe identity or device width")
+
+    if pd_perf:
+        return _run_pd(config, queue_s, node_rank, barrier_dir, dist_init_addr)
 
     warm_s = 0.0
     if tier == "model_sanity" and expected_nnodes > 1:
@@ -1725,7 +2453,9 @@ def main():
         return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("policy", type=Path)
-    parser.add_argument("tier", choices=("fast_sanity", "model_sanity", "light_perf"))
+    parser.add_argument(
+        "tier", choices=("fast_sanity", "model_sanity", "e2e_perf", "light_perf")
+    )
     parser.add_argument("--queue-s", type=float, required=True)
     parser.add_argument(
         "--assets-map",
