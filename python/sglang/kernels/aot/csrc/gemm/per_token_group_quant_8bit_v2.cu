@@ -461,8 +461,8 @@ void sgl_per_token_group_quant_8bit_v2(
     cudaLaunchAttribute attrs[1];                                                                                    \
     attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;                                                \
     attrs[0].val.programmaticStreamSerializationAllowed = getEnvEnablePDL();                                         \
-    config.numAttrs = 1;                                                                                             \
-    config.attrs = attrs;                                                                                            \
+    config.numAttrs = attrs[0].val.programmaticStreamSerializationAllowed ? 1 : 0;                                   \
+    config.attrs = config.numAttrs ? attrs : nullptr;                                                                \
     cudaLaunchKernelEx(                                                                                              \
         &config,                                                                                                     \
         per_token_group_quant_8bit_kernel<SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, __VA_ARGS__>,    \

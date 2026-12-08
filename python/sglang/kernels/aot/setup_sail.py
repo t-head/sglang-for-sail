@@ -247,7 +247,7 @@ def _make_common_ops():
         include_dirs=include_dirs,
         extra_compile_args={
             "nvcc": nvcc_flags,
-            "cxx": ["-O3", "-std=c++17", abi_flag],
+            "cxx": ["-O3", "-std=c++17", abi_flag, "-DSGL_KERNEL_SAIL"],
         },
         libraries=libraries,
         extra_link_args=extra_link_args,
