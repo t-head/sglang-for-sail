@@ -259,6 +259,71 @@ def run_replay_history_lengths():
     print("PASS replay updates history counts and padding")
 
 
+def run_bounded_pack_replay():
+    """The two-stage cutoff must preserve DeepSelect's tied IDs across splits."""
+    from sglang.kernels.ops.attention.step5.selection_ppu import (
+        step5_select_regions_ppu,
+        try_select_and_pack,
+    )
+    from sglang.kernels.ops.attention.step5.selection_triton import launch
+    from sglang.srt.environ import envs
+
+    rows, width = 8, 65536
+    scores = torch.zeros((rows, width), device=DEV)
+    with envs.SGLANG_SAIL_USE_DEEPSELECT.override(True):
+        ws = allocate_step5_ppu_selector_workspace(rows=rows, width=width, device=DEV)
+    if not ws.deepselect:
+        return
+    pos, req, mapping = _metadata(rows, width - 1, int64_positions=True)
+    history = torch.empty_like(req)
+
+    def outputs():
+        ids = torch.empty((rows, 513), dtype=torch.int32, device=DEV)
+        planes = ids.new_empty((2, rows + 1, 513))[:, :rows]
+        return ids, torch.empty_like(req), planes, torch.empty_like(req)
+
+    actual, expected = outputs(), outputs()
+
+    def fused():
+        prepare_history_lengths(pos, req, history, skip_short=True)
+        ids, counts, packed, lengths = actual
+        return try_select_and_pack(
+            scores, history, pos, req, ids, counts, mapping, packed, lengths, ws
+        )
+
+    if not fused():
+        return
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused()
+    for live in (512, 1023, width - 1):
+        pos.fill_(live * 8)
+        req[0] = 0
+        scores.random_(0, 4)
+        scores[1, 0] = float("nan")
+        graph.replay()
+        history_ids = step5_select_regions_ppu(
+            scores, history_lengths=history, workspace=ws
+        )
+        ids, counts, packed, lengths = expected
+        launch(
+            history_ids,
+            pos,
+            req,
+            ids,
+            counts,
+            selected_k=512,
+            req_to_token=mapping,
+            packed=packed,
+            causal_lengths=lengths,
+            sort_history=True,
+            deepselect=True,
+        )
+        for x, y in zip(actual, expected):
+            torch.testing.assert_close(x, y, rtol=0, atol=0)
+    print("PASS fused bounded selection and packing match DeepSelect on replay")
+
+
 def _bench(fn, iters=20, reps=5):
     """Per-call device time via CUDA graph replay, host enqueue excluded."""
     for _ in range(5):
@@ -327,6 +392,7 @@ def main():
     run_packed_mapping()
     run_repeatable()
     run_replay_history_lengths()
+    run_bounded_pack_replay()
     print("ALL PASS")
     if "--bench" in sys.argv:
         report_cost()

@@ -212,3 +212,91 @@ def step5_select_regions_ppu(
         False,
     )
     return out
+
+
+@cache_once
+def _jit_step5_select_pack_module():
+    return load_jit(
+        "step5_select_pack",
+        cuda_files=["step5_dsa/selection_pack.cuh"],
+        cuda_wrappers=[("select_pack", "step5_dsa::select_and_pack")],
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _bounded_pack_plan(rows, width, cus):
+    # Match the fixed-radix CTA geometry: changing it changes which equal
+    # scores survive a cutoff. Non-bounded and streaming routes keep DeepSelect.
+    if width % 256 or width > 131072:
+        return None
+    if width in (1024, 2048, 4096):
+        min_waves = 2 if width == 4096 else 8
+        return (1, width) if rows >= min_waves * cus else None
+    split_grid = (
+        rows < cus
+        or (rows * 4 < cus * 5 and width <= 98304)
+        or (rows < 2 * cus and width <= 32768)
+    )
+    if not split_grid or width <= 16384:
+        return None
+    parts = 2
+    while parts < 16 and parts * rows < 2 * cus and parts * 8192 <= width:
+        parts *= 2
+    while width > parts * 16384:
+        parts *= 2
+    segment = ((width + parts * 512 - 1) // (parts * 512)) * 512
+    # The 12K register kernel has a distinct 384-thread tie order.
+    return None if 8192 < segment <= 12288 else (parts, segment)
+
+
+def try_select_and_pack(
+    scores,
+    history,
+    positions,
+    requests,
+    region_ids,
+    counts,
+    mapping,
+    packed,
+    lengths,
+    workspace,
+):
+    """Use the bounded PPU selector when its tie order and layout match."""
+    if not isinstance(workspace, _Step5PpuDeepSelectWorkspace) or history is None:
+        return False
+    rows, width = scores.shape
+    if (
+        rows > workspace.history.shape[0]
+        or scores.data_ptr() % 16
+        or (packed is not None and mapping.dtype not in (torch.int32, torch.int64))
+    ):
+        return False
+    plan = _bounded_pack_plan(
+        rows,
+        width,
+        torch.cuda.get_device_properties(scores.device).multi_processor_count,
+    )
+    if plan is None or _ppu_deepselect_max_width() != 262144:
+        return False
+    parts, segment = plan
+    candidates = (
+        torch.empty((rows, parts, 512), device=scores.device, dtype=torch.int64)
+        if parts > 1
+        else workspace.history
+    )
+    _jit_step5_select_pack_module().select_pack(
+        scores,
+        history,
+        positions,
+        requests,
+        region_ids,
+        counts,
+        mapping if packed is not None else counts,
+        packed if packed is not None else counts,
+        lengths if packed is not None else counts,
+        candidates,
+        parts,
+        segment,
+        packed.shape[-1] if packed is not None else 0,
+    )
+    return True

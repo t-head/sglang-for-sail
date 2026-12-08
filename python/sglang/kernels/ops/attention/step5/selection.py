@@ -163,6 +163,7 @@ def step5_select_regions(
     if ppu_selected:
         from sglang.kernels.ops.attention.step5.selection_ppu import (
             step5_select_regions_ppu,
+            try_select_and_pack,
         )
 
         if history_lengths is None:
@@ -177,6 +178,19 @@ def step5_select_regions(
                 history_lengths,
                 skip_short=ppu_workspace.deepselect,
             )
+        if try_select_and_pack(
+            scores,
+            history_lengths,
+            positions,
+            row_to_req,
+            region_ids,
+            counts,
+            req_to_token,
+            packed,
+            causal_lengths,
+            ppu_workspace,
+        ):
+            return region_ids, counts
         indices = step5_select_regions_ppu(
             scores, history_lengths=history_lengths, workspace=ppu_workspace
         )
