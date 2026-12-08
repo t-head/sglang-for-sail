@@ -164,7 +164,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         branch="release/v1.0.0",
         event="pull_request_target",
         approved="true",
-        gate="success",
+        gate=None,
         cancellation="skipped",
         **inputs,
     ):
@@ -238,6 +238,9 @@ function resolve(text) {
     (_, expression) => evaluate(expression));
   return evaluate(text);
 }
+if (scope.needs['pr-gate'].result === null) {
+  scope.needs['pr-gate'].result = resolve(expressions.gate) ? 'success' : 'skipped';
+}
 process.stdout.write(JSON.stringify(Object.fromEntries(
   Object.entries(expressions).map(([name, text]) => [name, resolve(text)]))));
 """
@@ -251,10 +254,10 @@ process.stdout.write(JSON.stringify(Object.fromEntries(
         )
         return json.loads(result.stdout)
 
-    def cancel_runs(self, runs, groups, errors=None, completed=None):
+    def cancel_runs(self, runs, groups, errors=None, completed=None, arrivals=None):
         script = r"""
 const fs = require('node:fs');
-const {script, runs, groups, errors, completed} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {script, runs, groups, errors, completed, arrivals} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const calls = {groups: [], cancelled: [], reads: []};
 const context = {repo: {owner: 't-head', repo: 'sglang-for-sail'}, runId: 100,
   payload: {pull_request: {number: 589}}};
@@ -267,6 +270,7 @@ const github = {
     }
     const name = params.concurrency_group_name;
     calls.groups.push(name);
+    if (arrivals[name]) groups[name] = [...(groups[name] || []), ...arrivals[name]];
     if (errors[name]) throw Object.assign(new Error('Group request failed'), {status: errors[name]});
     if (!(name in groups)) throw Object.assign(new Error('Inactive group'), {status: 404});
     return {data: {group_name: name, group_members: groups[name]}};
@@ -314,6 +318,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     "groups": groups,
                     "errors": errors or {},
                     "completed": completed or [],
+                    "arrivals": arrivals or {},
                 }
             ),
             text=True,
@@ -384,13 +389,74 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         for action in ("synchronize", "converted_to_draft"):
             route = self.routing(action=action, cancellation="success")
             self.assertTrue(route["cancel"])
-            self.assertTrue(route["gate"])
+            self.assertFalse(route["gate"])
+            self.assertFalse(route["v100"])
+            self.assertFalse(route["v0523"])
+            self.assertFalse(route["finish_if"])
+            self.assertEqual(route["finish"], "ignored-ppu-dispatch-finish")
             self.assertEqual(route["group"], "pr-test-ppu-dispatch-lifecycle-10-589")
             for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
                 self.assertNotEqual(route["group"], self.routing(label)["group"])
             result = self.cancel_runs(runs, groups)
             self.assertTrue(result["ok"], result)
             self.assertEqual(result["calls"]["cancelled"], [1, 2])
+
+    def test_lifecycle_events_skip_approval_with_live_labels(self):
+        for action in ("synchronize", "converted_to_draft"):
+            for branch in BRANCHES.values():
+                for approved in ("true", "false"):
+                    with self.subTest(action=action, branch=branch, approved=approved):
+                        route = self.routing(
+                            action=action,
+                            branch=branch,
+                            approved=approved,
+                            cancellation="success",
+                        )
+                        self.assertTrue(route["cancel"])
+                        for job in ("gate", "v100", "v0523", "finish_if"):
+                            self.assertFalse(route[job], job)
+                        self.assertEqual(route["finish"], "ignored-ppu-dispatch-finish")
+
+    def test_label_arriving_during_cleanup_keeps_its_delegation(self):
+        runs = {
+            i: {
+                "id": i,
+                "run_number": i,
+                "workflow_id": 7,
+                "event": "pull_request_target",
+                "status": "in_progress",
+            }
+            for i in (1, 2, 101)
+        }
+        groups = {
+            f"pr-test-ppu-dispatch-{lane}-589": [{"run_id": i}]
+            for i, lane in enumerate(("fast_sanity", "e2e-perf"), start=1)
+        }
+        for action in ("synchronize", "converted_to_draft"):
+            for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
+                with self.subTest(action=action, label=label):
+                    labeled = self.routing(label)
+                    self.assertTrue(labeled["gate"])
+                    self.assertTrue(labeled["v100"])
+                    self.assertTrue(labeled["finish_if"])
+                    self.assertEqual(labeled["label"], label)
+                    result = self.cancel_runs(
+                        runs,
+                        groups,
+                        arrivals={labeled["group"]: [{"run_id": 101}]},
+                    )
+                    self.assertTrue(result["ok"], result)
+                    self.assertIn(101, result["calls"]["reads"])
+                    self.assertEqual(result["calls"]["cancelled"], [1, 2])
+                    cleanup = self.routing(action=action, cancellation="success")
+                    for job in ("gate", "v100", "v0523", "finish_if"):
+                        self.assertFalse(cleanup[job], job)
+                    self.assertNotEqual(cleanup["group"], labeled["group"])
+                    unlabeled = self.routing(
+                        label, action="unlabeled", approved="false"
+                    )
+                    self.assertEqual(unlabeled["group"], labeled["group"])
+                    self.assertFalse(unlabeled["v100"])
 
     def test_cancellation_preserves_newer_and_unrelated_runs(self):
         runs = {
@@ -526,7 +592,16 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 result = self.routing("run-ci-ppu-e2e-perf", action=action)
                 self.assertEqual(result["lane"], "fast_sanity")
                 self.assertEqual(result["label"], "run-ci-ppu")
-                self.assertEqual(result["finish"], "pr-test-ppu-finish")
+                lifecycle = action in ("synchronize", "converted_to_draft")
+                self.assertEqual(result["gate"], not lifecycle)
+                self.assertEqual(result["v100"], not lifecycle)
+                self.assertEqual(result["finish_if"], not lifecycle)
+                self.assertEqual(
+                    result["finish"],
+                    "ignored-ppu-dispatch-finish"
+                    if lifecycle
+                    else "pr-test-ppu-finish",
+                )
         for action in ("labeled", "unlabeled"):
             for label in (
                 "run-ci",
