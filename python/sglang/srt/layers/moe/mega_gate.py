@@ -136,10 +136,17 @@ def _use_benchmark_random_routing(moe, forward_batch) -> bool:
         not envs.SGLANG_SIMULATE_MEGAGATE_RANDOM_EXPERTS.get()
         or forward_batch is None
         or moe.is_hash
-        or moe.topk.is_draft
     ):
         return False
     mode = forward_batch.forward_mode
+    if moe.topk.is_draft:
+        # DSpark Draft uses TARGET_VERIFY for its block-shaped forward,
+        # including CUDA Graph capture. Do not opt other drafts into simulation.
+        return (
+            mode.is_target_verify()
+            and forward_batch.spec_algorithm is not None
+            and forward_batch.spec_algorithm.is_dspark()
+        )
     return mode.is_decode() or mode.is_target_verify()
 
 
