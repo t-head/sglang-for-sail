@@ -4060,20 +4060,38 @@ def calculate_mla_kv_cache_dim(
     # inactive role may legitimately have a different default backend.
     from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 
-    disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode == "decode":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_decode_backend
-        )
-    elif disaggregation_mode == "prefill":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        )
+    kernel = get_exec().kernel
+    disagg = get_disagg()
+    disaggregation_mode = disagg.disaggregation_mode
+    # A flip-capable instance serves both roles from this same pool. Its wire
+    # layout must therefore satisfy both configurations, not just startup role.
+    scope_both_roles = disagg.enable_pd_role_switch and disaggregation_mode in (
+        "prefill",
+        "decode",
+    )
+    if disaggregation_mode == "decode" and not scope_both_roles:
+        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(kernel.dsa_decode_backend)
+        local_backends = (kernel.dsa_decode_backend,)
+    elif disaggregation_mode == "prefill" and not scope_both_roles:
+        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(kernel.dsa_prefill_backend)
+        local_backends = (kernel.dsa_prefill_backend,)
     else:
         uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
-
+            kernel.dsa_prefill_backend
+        ) or uses_raw_fp8_dsa_kv_layout(kernel.dsa_decode_backend)
+        local_backends = (kernel.dsa_prefill_backend, kernel.dsa_decode_backend)
+    # PPU raw Q8 rows have no packed scales. Every backend that can consume this
+    # pool locally must understand that layout; "any Q8" lets the other phase or
+    # a post-flip role interpret the same bytes as packed FP8 and breaks PD wire
+    # compatibility.
+    uses_raw_fp8_kv_layout = uses_raw_fp8_kv_layout or (
+        current_platform.is_sail()
+        and get_platform().device_sm == 89
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_lora_rank == 512
+        and qk_rope_head_dim in (0, 64)
+        and all(backend == "flashmla_sparse_q8" for backend in local_backends)
+    )
     if uses_raw_fp8_kv_layout:
         return kv_cache_dim
 

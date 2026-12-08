@@ -5217,6 +5217,182 @@ class TestKimiK31DsaBackends(CustomTestCase):
                                     {"kv_cache_dtype": "auto"} if fallback else {},
                                 )
 
+    def test_ppu_q8_fp8_kv_cache_uses_only_active_pd_roles(self):
+        from sglang.srt.arg_groups import platform_hook
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        for mode, prefill, decode, expected in (
+            ("prefill", "flashmla_sparse_q8", "flashmla_kv", {}),
+            (
+                "prefill",
+                "flashmla_sparse",
+                "flashmla_sparse_q8",
+                {"kv_cache_dtype": "auto"},
+            ),
+            ("decode", "flashmla_sparse", "flashmla_sparse_q8", {}),
+            (
+                "decode",
+                "flashmla_sparse_q8",
+                "flashmla_sparse",
+                {"kv_cache_dtype": "auto"},
+            ),
+            ("null", "flashmla_sparse_q8", "flashmla_sparse_q8", {}),
+            ("null", "flashmla_sparse_q8", "flashmla_kv", {"kv_cache_dtype": "auto"}),
+        ):
+            view = ResolvedView(
+                SimpleNamespace(
+                    kv_cache_dtype="fp8_e4m3",
+                    attention_backend="dsa",
+                    prefill_attention_backend=None,
+                    decode_attention_backend=None,
+                    dsa_prefill_backend=prefill,
+                    dsa_decode_backend=decode,
+                    disaggregation_mode=mode,
+                    speculative_draft_attention_backend=None,
+                )
+            )
+            with (
+                self.subTest(mode=mode, prefill=prefill, decode=decode),
+                patch.object(
+                    platform_hook,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sail=True, device_sm=89),
+                ),
+                patch.object(
+                    platform_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(
+                        hf_config=SimpleNamespace(qk_rope_head_dim=0)
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    platform_hook._sail_flashmla_fp8_kv_cache_fallback(view), expected
+                )
+
+    def test_ppu_role_switch_fp8_guard_considers_both_roles(self):
+        from sglang.srt.arg_groups import platform_hook
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        view = ResolvedView(
+            SimpleNamespace(
+                kv_cache_dtype="fp8_e4m3",
+                attention_backend="dsa",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                dsa_prefill_backend="flashmla_sparse_q8",
+                dsa_decode_backend="flashmla_kv",
+                disaggregation_mode="prefill",
+                enable_pd_role_switch=True,
+                speculative_draft_attention_backend=None,
+            )
+        )
+        with (
+            patch.object(
+                platform_hook,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True, device_sm=89),
+            ),
+            patch.object(
+                platform_hook,
+                "model_config_of",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(qk_rope_head_dim=64)
+                ),
+            ),
+        ):
+            # The inactive decode role becomes local after a flip, so the Q8
+            # startup role alone cannot keep an incompatible raw FP8 pool.
+            self.assertEqual(
+                platform_hook._sail_flashmla_fp8_kv_cache_fallback(view),
+                {"kv_cache_dtype": "auto"},
+            )
+
+    def test_ppu_q8_fp8_kv_cache_requires_dsa_for_each_active_role(self):
+        from sglang.srt.arg_groups import platform_hook
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        fallback = {"kv_cache_dtype": "auto"}
+        for mode, prefill_attention, decode_attention, expected in (
+            ("null", None, "flashmla", fallback),
+            ("prefill", None, "flashmla", {}),
+            ("decode", "flashmla", None, {}),
+        ):
+            view = ResolvedView(
+                SimpleNamespace(
+                    kv_cache_dtype="fp8_e4m3",
+                    attention_backend="dsa",
+                    prefill_attention_backend=prefill_attention,
+                    decode_attention_backend=decode_attention,
+                    dsa_prefill_backend="flashmla_sparse_q8",
+                    dsa_decode_backend="flashmla_sparse_q8",
+                    disaggregation_mode=mode,
+                    speculative_draft_attention_backend=None,
+                )
+            )
+            with (
+                self.subTest(mode=mode),
+                patch.object(
+                    platform_hook,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sail=True, device_sm=89),
+                ),
+                patch.object(
+                    platform_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(
+                        hf_config=SimpleNamespace(qk_rope_head_dim=0)
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    platform_hook._sail_flashmla_fp8_kv_cache_fallback(view), expected
+                )
+
+    def test_ppu_q8_fp8_kv_cache_is_independent_of_dflash_draft_pool(self):
+        from sglang.srt.arg_groups import platform_hook
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        # DFLASH/DSPARK give a FlashMLA draft its own compute-dtype pool in
+        # configure_kv_cache_dtype. Other algorithms retain the old fallback.
+        for algorithm, expected in (
+            ("DFLASH", {}),
+            ("DSPARK", {}),
+            ("EAGLE", {"kv_cache_dtype": "auto"}),
+        ):
+            view = ResolvedView(
+                SimpleNamespace(
+                    kv_cache_dtype="fp8_e4m3",
+                    attention_backend="dsa",
+                    prefill_attention_backend=None,
+                    decode_attention_backend=None,
+                    dsa_prefill_backend="flashmla_sparse_q8",
+                    dsa_decode_backend="flashmla_sparse_q8",
+                    disaggregation_mode="null",
+                    speculative_algorithm=algorithm,
+                    speculative_draft_attention_backend="flashmla",
+                )
+            )
+            with (
+                self.subTest(algorithm=algorithm),
+                patch.object(
+                    platform_hook,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sail=True, device_sm=89),
+                ),
+                patch.object(
+                    platform_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(
+                        hf_config=SimpleNamespace(qk_rope_head_dim=0)
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    platform_hook._sail_flashmla_fp8_kv_cache_fallback(view),
+                    expected,
+                )
+
     def test_sparse_prefill_rejected_off_ppu(self):
         with patch(
             "sglang.srt.arg_groups.overrides._KIMI_K31_DSA_BACKENDS",

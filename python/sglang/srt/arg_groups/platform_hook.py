@@ -391,15 +391,41 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         "fp8_e5m2",
     ):
         return {}
+    mode = getattr(view, "disaggregation_mode", "null")
+    scope_both_roles = getattr(view, "enable_pd_role_switch", False) and mode in (
+        "prefill",
+        "decode",
+    )
+    prefill_backend, decode_backend = attention_backends_of(view)
+    local_attention_backends = {
+        "prefill": (prefill_backend,),
+        "decode": (decode_backend,),
+        "null": (prefill_backend, decode_backend),
+    }.get(mode, ())
+    local_q8_backends = {
+        "prefill": (view.dsa_prefill_backend,),
+        "decode": (view.dsa_decode_backend,),
+        "null": (view.dsa_prefill_backend, view.dsa_decode_backend),
+    }.get(mode, ())
+    if scope_both_roles:
+        local_attention_backends = (prefill_backend, decode_backend)
+        local_q8_backends = (view.dsa_prefill_backend, view.dsa_decode_backend)
+    algorithm = getattr(view, "speculative_algorithm", None)
+    draft_flashmla_needs_target_fallback = getattr(
+        view, "speculative_draft_attention_backend", None
+    ) == "flashmla" and str(algorithm).upper() not in ("DFLASH", "DSPARK")
     if (
         get_platform().device_sm == 89
         and view.kv_cache_dtype == "fp8_e4m3"
-        and attention_backends_of(view) == ("dsa", "dsa")
-        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+        and local_q8_backends
+        and all(backend == "flashmla_sparse_q8" for backend in local_q8_backends)
+        and all(backend == "dsa" for backend in local_attention_backends)
+        # DFLASH/DSPARK FlashMLA drafts get their own compute-dtype pool in
+        # configure_kv_cache_dtype; other algorithms retain the old fallback.
+        and not draft_flashmla_needs_target_fallback
     ):
         return {}
 
-    prefill_backend, decode_backend = attention_backends_of(view)
     # Sparse FlashMLA prefill + FlashMLA KV decode: the sparse kernel only
     # consumes bf16, and the framework dequantizes the fp8 prefix KV
     # (dequantize_k_cache_paged_dsa) in front of it while the pool itself is
@@ -442,6 +468,7 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         view.kv_cache_dtype == "fp8_e4m3"
         and get_platform().device_sm == 89
         and (prefill_backend, decode_backend) == ("dsa", "dsa")
+        and not scope_both_roles
         and not getattr(view, "enable_mixed_chunk", False)
         and not getattr(view, "enable_hisparse", False)
         and not getattr(view, "enable_pdmux", False)

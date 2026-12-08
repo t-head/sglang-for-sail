@@ -21,6 +21,10 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.ppu_flash_mla import (
+    flash_mla_sparse_quantized_decode_fwd,
+    flash_mla_sparse_quantized_fwd,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx, in_sparse_range
 
@@ -319,59 +323,6 @@ def flash_mla_mega_decode(
     )
 
 
-def flash_mla_sparse_quantized_fwd(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    indices: torch.Tensor,
-    sm_scale: float,
-    d_v: int = 512,
-    attn_sink: Optional[torch.Tensor] = None,
-    topk_length: Optional[torch.Tensor] = None,
-    *,
-    compute_aux: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Native PPU quantized sparse attention (E4M3 Q/KV/P, base-2 LSE)."""
-    if _import_error is not None:
-        raise _IMPORT_ERROR from _import_error
-    return _flashmla.flash_mla_sparse_quantized_fwd(
-        q,
-        kv,
-        indices,
-        sm_scale,
-        quantization=_flashmla.QuantizedAttentionConfig(q_scale=1.0, kv_scale=1.0),
-        d_v=d_v,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-        out=None,
-        compute_aux=compute_aux,
-    )
-
-
-def flash_mla_sparse_quantized_decode_fwd(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    indices: torch.Tensor,
-    sm_scale: float,
-    d_v: int = 512,
-    attn_sink: Optional[torch.Tensor] = None,
-    topk_length: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Native PPU split-KV quantized sparse decode (width <= 2048, base-2 LSE)."""
-    if _import_error is not None:
-        raise _IMPORT_ERROR from _import_error
-    return _flashmla.flash_mla_sparse_quantized_decode_fwd(
-        q,
-        kv,
-        indices,
-        sm_scale,
-        quantization=_flashmla.QuantizedAttentionConfig(q_scale=1.0, kv_scale=1.0),
-        d_v=d_v,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-        out=None,
-    )
-
-
 def validate_sail_flashmla_sparse_q8(
     *,
     prefill_impl: str,
@@ -411,7 +362,7 @@ def validate_sail_flashmla_sparse_q8(
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
     required = ["flash_mla_sparse_quantized_fwd", "QuantizedAttentionConfig"]
-    if decode_impl == "flashmla_sparse_q8":
+    if decode_impl == "flashmla_sparse_q8" and qk_rope_head_dim == 64:
         required.append("flash_mla_sparse_quantized_decode_fwd")
     missing = [n for n in required if not callable(getattr(_flashmla, n, None))]
     if missing:
@@ -494,6 +445,21 @@ def forward_sail_flashmla_sparse_q8_decode(
         q_fp8.copy_(q_all)
     else:
         q_fp8 = q_all.to(torch.float8_e4m3fn).contiguous()
+
+    if kv_dim == 512:
+        # NoPE decode uses the sparse forward export, so wheels without the
+        # RoPE-only split-KV decode entry remain fully supported.
+        o, _, lse = flash_mla_sparse_quantized_fwd(
+            q=q_fp8,
+            kv=kv_cache.view(-1, 1, kv_dim),
+            indices=page_table_1.contiguous().unsqueeze(1),
+            sm_scale=sm_scale,
+            d_v=v_head_dim,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            compute_aux=dcp_partial,
+        )
+        return (o, lse) if dcp_partial else o
 
     o, lse = flash_mla_sparse_quantized_decode_fwd(
         q=q_fp8,

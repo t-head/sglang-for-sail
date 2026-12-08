@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -149,6 +149,34 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
                         dsa_index_topk=bad_topk,
                     )
 
+    def test_nope_legacy_decode_does_not_require_split_kv_export(self):
+        fake_fm = SimpleNamespace(
+            flash_mla_sparse_quantized_fwd=lambda *a, **kw: None,
+            QuantizedAttentionConfig=lambda *a, **kw: None,
+        )
+        kwargs = dict(
+            prefill_impl="flashmla_sparse_q8",
+            decode_impl="flashmla_sparse_q8",
+            kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_store_fp8=False,
+            kv_lora_rank=512,
+            device_capability=(8, 9),
+            dsa_index_topk=256,
+        )
+        with (
+            patch(
+                "sglang.srt.hardware_backend.sail.attention.flash_mla._import_error",
+                None,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.sail.attention.flash_mla._flashmla",
+                fake_fm,
+            ),
+        ):
+            validate_sail_flashmla_sparse_q8(qk_rope_head_dim=0, **kwargs)
+            with self.assertRaisesRegex(RuntimeError, "decode_fwd"):
+                validate_sail_flashmla_sparse_q8(qk_rope_head_dim=64, **kwargs)
+
     @unittest.skipUnless(is_sail(), "Requires SAIL import-time Kimi-K3.1 allow-list")
     def test_kimi_k31_dsa_backends_allows_q8_on_sail(self):
         from sglang.srt.arg_groups import overrides
@@ -246,9 +274,14 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
                     attention_backend="dsa",
                     prefill_attention_backend=None,
                     decode_attention_backend=None,
+                    speculative_algorithm="DFLASH",
                     speculative_draft_attention_backend="flashmla",
+                    disaggregation_mode="null",
                     dsa_prefill_backend=prefill,
                     dsa_decode_backend=decode,
+                    _model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(qk_rope_head_dim=64)
+                    ),
                 )
             )
             with override_platform(is_sail=True, device_sm=89):
@@ -280,6 +313,30 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
                     model_config=model_cfg, kv_cache_dtype=torch.float8_e4m3fn
                 )
                 self.assertEqual(dim, 512 + rope_dim)
+
+    def test_legacy_nope_decode_uses_sparse_forward_without_decode_export(self):
+        from sglang.srt.hardware_backend.sail.attention import flash_mla as sail_fm
+
+        expected = torch.ones((2, 12, 512), dtype=torch.bfloat16)
+        sparse = Mock(return_value=(expected, None, None))
+        decode = Mock(side_effect=AssertionError("NoPE must not use RoPE decode"))
+        q = torch.randn((2, 12, 512), dtype=torch.bfloat16)
+        kv = torch.zeros((64, 1, 512), dtype=torch.float8_e4m3fn)
+        indices = torch.zeros((2, 256), dtype=torch.int32)
+        with (
+            patch.object(sail_fm, "flash_mla_sparse_quantized_fwd", sparse),
+            patch.object(sail_fm, "flash_mla_sparse_quantized_decode_fwd", decode),
+        ):
+            actual = sail_fm.forward_sail_flashmla_sparse_q8_decode(
+                q_all=q,
+                kv_cache=kv,
+                page_table_1=indices,
+                kv_dim=512,
+                sm_scale=0.1,
+                v_head_dim=512,
+            )
+        self.assertIs(actual, expected)
+        decode.assert_not_called()
 
     def test_decode_graph_buf_shape_guard_and_short_seqlens(self):
         from sglang.srt.hardware_backend.sail.attention.flash_mla import (
@@ -597,7 +654,9 @@ class TestSAILFlashMLASparseQ8Execution(CustomTestCase):
         partials_o = []
         partials_lse = []
         for rank in range(world):
-            with get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank):
+            with get_parallel().override(
+                attn_dcp_size=world, attn_dcp_rank=rank, dcp_enabled=True
+            ):
                 pool = DSATokenToKVPool(
                     size=256,
                     page_size=64,
