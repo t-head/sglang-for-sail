@@ -347,7 +347,8 @@ class TestLightPerf(unittest.TestCase):
             (REPO_ROOT / cpu_call["uses"]).read_text(), Loader=yaml.BaseLoader
         )
         cpu_jobs = cpu_workflow["jobs"]
-        self.assertIn("run-ci-cpu-unit", cpu_jobs["cpu-unit-approval"]["with"]["label"])
+        self.assertEqual(set(cpu_workflow["on"]), {"workflow_call"})
+        self.assertEqual(cpu_jobs["cpu-unit-approval"]["with"]["label"], "run-ci-ppu")
         self.assertEqual(
             cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"],
             [str(shard) for shard in range(10)],
@@ -358,6 +359,18 @@ class TestLightPerf(unittest.TestCase):
         )
         pr_jobs = pr_workflow["jobs"]
         ppu_call = pr_jobs["ppu-unit-test"]
+        pr_cpu_call = pr_jobs["cpu-unit-test"]
+        self.assertEqual(
+            pr_cpu_call["if"],
+            ppu_call["if"].replace(
+                "needs.ppu-build.result == 'success' && "
+                "needs.ppu-cluster-config.result == 'success' && ",
+                "",
+            ),
+        )
+        self.assertEqual(pr_cpu_call["needs"], ["check-changes", "pr-gate"])
+        self.assertEqual(pr_cpu_call["uses"], cpu_call["uses"])
+        self.assertEqual(pr_cpu_call["with"]["ref"], ppu_call["with"]["ref"])
         self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
         self.assertEqual(
             ppu_call["with"]["wheel_artifact_id"],
@@ -372,13 +385,13 @@ class TestLightPerf(unittest.TestCase):
         )
         self.assertEqual(
             light_perf_call["if"],
-            ppu_call["if"].replace("run_ppu_unit_tests", "run_light_perf"),
+            ppu_call["if"].replace("run_unit_tests", "run_light_perf"),
         )
         pr_dispatch = pr_workflow["on"]["workflow_dispatch"]["inputs"]
         for key in ("type", "default"):
             self.assertEqual(
                 pr_dispatch["run_light_perf"][key],
-                pr_dispatch["run_ppu_unit_tests"][key],
+                pr_dispatch["run_unit_tests"][key],
             )
         finish = pr_jobs["pr-test-ppu-finish"]
         self.assertIn("ppu-light-perf", finish["needs"])
@@ -386,7 +399,7 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(
             finish_env["REQUIRE_LIGHT_PERF"],
             finish_env["REQUIRE_PPU_UNIT"].replace(
-                "run_ppu_unit_tests", "run_light_perf"
+                "run_unit_tests", "run_light_perf"
             ),
         )
 

@@ -1,9 +1,6 @@
 name: PR CPU Unit Tests
 
 on:
-  pull_request_target:
-    branches: [main, sail_ci_cd, 'yuhe/v1.0.0', 'release/**']
-    types: [opened, labeled, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
       ref:
@@ -14,26 +11,12 @@ permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  group: >-
-    cpu-unit-${{
-      github.event_name == 'pull_request_target' &&
-      (github.event.action != 'labeled' ||
-       contains(fromJSON('["run-ci","run-ci-cpu-unit"]'), github.event.label.name)) &&
-      github.event.pull_request.number || github.run_id
-    }}
-  cancel-in-progress: true
-
 jobs:
   cpu-unit-approval:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request_target' &&
-       (github.event.action != 'labeled' ||
-        contains(fromJSON('["run-ci","run-ci-cpu-unit"]'), github.event.label.name)))
+    if: github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: ${{ github.event_name == 'pull_request_target' && 'run-ci-cpu-unit' || 'run-ci-ppu' }}
+      label: run-ci-ppu
       ref: ${{ inputs.ref || '' }}
       allow_release_target: ${{ github.event_name == 'workflow_dispatch' }}
 
