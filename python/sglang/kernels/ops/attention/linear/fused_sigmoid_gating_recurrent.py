@@ -760,15 +760,22 @@ def fused_sigmoid_gating_delta_rule_update(
         initial_state_source is None or initial_state_source.dtype == torch.bfloat16
     )
 
-    # Keep the full target layout/ReplaySSM guards. Older PLA builds require
-    # FP32 state; unsupported state dtypes continue through the Triton path.
+    # GDN supports native FP32/BF16 state and matching MTP snapshots. KDA
+    # retains its FP32 contract; unsupported layouts still use Triton.
     if (
         is_sail()
         and envs.SGLANG_SAIL_PLA_CUDA.get()
         and (is_kda or lower_bound is None)
         and all(
-            t is None or t.dtype == torch.float32
+            t is None
+            or t.dtype
+            in ((torch.float32,) if is_kda else (torch.float32, torch.bfloat16))
             for t in (initial_state_source, intermediate_states_buffer)
+        )
+        and (
+            initial_state_source is None
+            or intermediate_states_buffer is None
+            or initial_state_source.dtype == intermediate_states_buffer.dtype
         )
         and not cache_ring
         and ring_indices is None

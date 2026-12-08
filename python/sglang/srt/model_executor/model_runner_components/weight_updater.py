@@ -346,11 +346,18 @@ class WeightUpdater:
         )
 
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> None:
-        if run_post_load:
-            post_load_weights(self.get_model())
-        DefaultModelLoader.postprocess_weights(
-            self.get_model(), torch.device(self.device)
+        from sglang.kernels.ops.attention.fla.pla_gate_weights import (
+            refresh_pla_gate_weights,
         )
+
+        model = self.get_model()
+        if run_post_load:
+            post_load_weights(model)
+        DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
+        # P2P/RDMA writers bypass weight loaders. Refresh existing buffers in
+        # place so captured graphs keep seeing the updated gate parameters.
+        for param in model.parameters():
+            refresh_pla_gate_weights(param)
 
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
