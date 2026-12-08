@@ -22,6 +22,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported
+from sglang.srt.utils.device import is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -468,7 +469,13 @@ class MultimemAllGatherer:
         self._skip_entry_sync = skip_entry_sync
         # None => always NCCL; _UNINIT => build on first eager call.
         # gfx950 has no multicast; the build's symm-mem rendezvous hung MI355X start.
-        self._state = self._UNINIT if enabled and not is_gfx95_supported() else None
+        # SAIL/PPU has no multimem multicast; the symm-mem rendezvous hangs
+        # the TP>1 warmup on the PPU runtime. Always use the NCCL gather.
+        self._state = (
+            self._UNINIT
+            if enabled and not is_gfx95_supported() and not is_sail()
+            else None
+        )
         if self._state is self._UNINIT:
             # Lazy import avoids a module-load dependency on the distributed facade.
             from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
