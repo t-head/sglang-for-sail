@@ -23,7 +23,7 @@ class TestStep5DecodeFusions(CustomTestCase):
         logits = torch.zeros(8, 128815, device="cuda")
         starts = torch.arange(8, device="cuda", dtype=torch.int32) * 6
         lengths = torch.zeros_like(starts)
-        selected = starts.clone()
+        selected = starts.to(torch.int64)
         initial = torch.arange(48, device="cuda")
         tokens = initial.clone()
         reference = initial.clone()
@@ -43,6 +43,10 @@ class TestStep5DecodeFusions(CustomTestCase):
         for step in range(7):
             logits.normal_()
             logits[0, 1] = logits[0, 8193] = 30
+            # Distinct logits may round to the same FP32 probability.
+            logits[4].uniform_(-20.0, -1.0)
+            logits[4, 3] = -(step + 1) * 1e-8
+            logits[4, -1] = 0.0
             logits[1, -1] = 40
             logits[2, 11] = float("nan")
             logits[3].fill_(-float("inf"))
