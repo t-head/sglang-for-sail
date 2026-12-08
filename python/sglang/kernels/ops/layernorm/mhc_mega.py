@@ -165,6 +165,27 @@ def can_use_mega_mhc_token_fp8(forward_batch, rows: int) -> bool:
     )
 
 
+@functools.cache
+def _supports_shared_fp8_compat_binding() -> bool:
+    signature = getattr(_mega_mhc_kernel(), "__doc__", None) or ""
+    return "shared_fp8_sglang_compat:" in signature
+
+
+def can_use_mega_mhc_shared_fp8(forward_batch, rows: int, sinkhorn_iters: int) -> bool:
+    # The DeepGEMM compatibility epilogue is specific to shifted TileM=64.
+    # Do not reuse the legacy FP8 epilogue for the triple-output contract.
+    return (
+        envs.SGLANG_OPT_DSV41_MEGA_MHC_SHARED_FP8.get()
+        and sinkhorn_iters == 20
+        and (97 <= rows <= 128 or 161 <= rows <= 256)
+        and forward_batch is not None
+        and get_device_sm() == 89
+        and can_use_mega_mhc_decode(forward_batch)
+        and can_use_mega_mhc_token_fp8(forward_batch, rows)
+        and _supports_shared_fp8_compat_binding()
+    )
+
+
 def mhc_mega_boundary(
     x,
     residual,
@@ -187,6 +208,7 @@ def mhc_mega_boundary(
     shared_expert=None,
     y_fp4=None,
     y_fp4_sf=None,
+    shared_fp8_sglang_compat=False,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -213,6 +235,8 @@ def mhc_mega_boundary(
     if y_token_sf is not None:
         assert y_fp8 is not None and y_gemm_sf is None and moe_input is None
         token_fp8_kwargs = {"y_token_sf": y_token_sf}
+    if shared_fp8_sglang_compat:
+        token_fp8_kwargs["shared_fp8_sglang_compat"] = True
     if moe_input is not None:
         assert y_fp8 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
@@ -275,6 +299,7 @@ def try_mhc_mega_boundary(
     shared_expert=None,
     y_fp4=None,
     y_fp4_sf=None,
+    shared_fp8_sglang_compat=False,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -326,9 +351,13 @@ def try_mhc_mega_boundary(
             return None
     if (y_fp4 is None) != (y_fp4_sf is None):
         return None
+    if shared_fp8_sglang_compat and (
+        y_fp4 is None or y_token_sf is None or not _supports_shared_fp8_compat_binding()
+    ):
+        return None
     if y_fp4 is not None and (
         not supports_routed_mxfp4_fusion()
-        or y_fp8 is not None
+        or (y_fp8 is not None and not shared_fp8_sglang_compat)
         or moe_input is not None
         or (rows, hidden, sinkhorn_iters) != (rows, 5120, 20)
         or y_fp4.shape != (rows, hidden // 2)
@@ -380,4 +409,5 @@ def try_mhc_mega_boundary(
         y_token_sf=y_token_sf,
         y_fp4=y_fp4,
         y_fp4_sf=y_fp4_sf,
+        shared_fp8_sglang_compat=shared_fp8_sglang_compat,
     )

@@ -595,12 +595,9 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             hc=self.hc,
             ppu_routed_mxfp4_target=lambda rows, dev: (buf, y_fp4, y_fp4_sf),
         )
-        graph_utils = ModuleType("sglang.srt.layers.attention.graph_utils")
-        graph_utils.padded_extend_real_tokens = lambda rows, batch: None
         with (
             self.env.override(True),
             self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True),
-            patch.dict(sys.modules, {graph_utils.__name__: graph_utils}),
         ):
             state = self.boundary(inputs(192))
             self.assertEqual(
@@ -609,12 +606,58 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             )
             # Padded extend declines routed MXFP4 emission cleanly
             self.backend.mega_mhc.reset_mock()
-            graph_utils.padded_extend_real_tokens = lambda rows, batch: 128
+            self.ns["padded_extend_real_tokens"] = lambda rows, batch: 128
             state_padded = self.boundary(inputs(192))
             self.assertIsNone(
                 getattr(state_padded.input.rows, "_ppu_mhc_routed_mxfp4", None)
             )
             self.assertNotIn("y_fp4", self.backend.mega_mhc.call_args.kwargs)
+
+    def test_shared_fp8_and_routed_mxfp4_reuse_only_on_compatible_verify(self):
+        envs = self.ns["envs"]
+        self.backend.mega_mhc.__doc__ = (
+            "mega_mhc(y_token_sf: Tensor, y_fp4: Tensor, y_fp4_sf: Tensor)"
+        )
+        self.backend._C.mega_moe_supports_prequant_fp4 = True
+        self.hc = self.hc._replace(cfg=self.cfg._replace(sinkhorn_iters=20))
+        buf = object()
+        fp4 = Tensor((192, 2560), "u8")
+        fp4_scale = Tensor((192, 160), "u8")
+        self.next = self.next._replace(
+            hc=self.hc,
+            accepts_shared_token_fp8=True,
+            ppu_routed_mxfp4_target=lambda *_: (buf, fp4, fp4_scale),
+        )
+        self.batch.forward_mode.is_target_verify = lambda: True
+        self.batch.forward_mode.is_extend_without_speculative = lambda: False
+
+        with (
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True),
+        ):
+            for enabled, binding in ((False, True), (True, False), (True, True)):
+                signature = "shared_fp8_sglang_compat: bool" if binding else ""
+                self.backend.mega_mhc.__doc__ = (
+                    f"mega_mhc(y_token_sf: Tensor, y_fp4: Tensor, y_fp4_sf: Tensor, {signature})"
+                )
+                self.ns["_supports_shared_fp8_compat_binding"].cache_clear()
+                with envs.SGLANG_OPT_DSV41_MEGA_MHC_SHARED_FP8.override(enabled):
+                    state = self.boundary(inputs(192))
+                    kwargs = self.backend.mega_mhc.call_args.kwargs
+                    tag = getattr(state.input.rows, self.ns["PPU_MHC_SHARED_FP8_TAG"], None)
+                    self.assertEqual(state.input.rows._ppu_mhc_routed_mxfp4, (buf, 192, fp4_scale))
+                    self.assertIs(kwargs["y_fp4"], fp4)
+                    if enabled and binding:
+                        self.assertTrue(kwargs["shared_fp8_sglang_compat"])
+                        self.assertIs(tag.values, kwargs["y_fp8"])
+                        self.assertIs(tag.scale, kwargs["y_token_sf"])
+                        self.assertFalse(self.ns["can_use_mega_mhc_shared_fp8"](self.batch, 160, 20))
+                        self.batch.forward_mode.is_target_verify = lambda: False
+                        self.assertFalse(self.ns["can_use_mega_mhc_shared_fp8"](self.batch, 192, 20))
+                    else:
+                        self.assertNotIn("shared_fp8_sglang_compat", kwargs)
+                        self.assertIsNone(tag)
 
     def test_transport_preserves_split_only_with_unchanged_local_rows(self):
         def init(transport, layer, hidden_states, batch, *args, **kwargs):

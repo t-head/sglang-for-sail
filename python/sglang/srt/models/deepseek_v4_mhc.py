@@ -32,6 +32,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
+    can_use_mega_mhc_shared_fp8,
     can_use_mega_mhc_token_fp8,
     try_mhc_mega_boundary,
 )
@@ -892,13 +893,24 @@ def _post_fusion(
             routed_mxfp4 = next.ppu_routed_mxfp4_target(y.shape[0], y.device)
             if routed_mxfp4 is not None:
                 _, y_fp4, y_fp4_sf = routed_mxfp4
-        # Current shifted plans accept either the MXFP4 or FP8 output contract.
+        shared_fp8_sglang_compat = (
+            y_fp4 is not None
+            and next.accepts_shared_token_fp8
+            and can_use_mega_mhc_shared_fp8(
+                forward_batch, y.shape[0], next_hc.cfg.sinkhorn_iters
+            )
+        )
         if (
             y_fp8 is None
-            and y_fp4 is None
             and moe_input is None
-            and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
-            and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
+            and (
+                shared_fp8_sglang_compat
+                or (
+                    y_fp4 is None
+                    and (next.accepts_token_fp8 or next.accepts_shared_token_fp8)
+                    and can_use_mega_mhc_token_fp8(forward_batch, y.shape[0])
+                )
+            )
             # A TP-padded extend batch runs attention on its real-row prefix and
             # discards the rest, so a pair emitted for all rows is never read.
             and padded_extend_real_tokens(y.shape[0], forward_batch) is None
@@ -928,6 +940,7 @@ def _post_fusion(
             y_token_sf=y_token_sf,
             y_fp4=y_fp4,
             y_fp4_sf=y_fp4_sf,
+            shared_fp8_sglang_compat=shared_fp8_sglang_compat,
         )
         if result is not None:
             updated, normalized, stats = result
