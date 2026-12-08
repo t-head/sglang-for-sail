@@ -94,6 +94,47 @@ variants:
       SGLANG_DSV4_FP4_EXPERTS: "0"
       SGLANG_OPT_USE_TOPK_V2: "0"
 presets:
+  light_perf_prefill:
+    hardware: zhenwu_m890
+    variants: [default]
+    select:
+      features:
+        deepep: false
+    remove_args:
+      - --disable-prefill-cuda-graph
+      - --reasoning-parser
+    args:
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.85"
+      - --enable-deepseek-v4-fp4-indexer
+      - --page-size
+      - "64"
+      - --chunked-prefill-size
+      - "8192"
+      - --cuda-graph-max-bs-decode
+      - "1"
+
+  light_perf_decode:
+    hardware: zhenwu_m890
+    variants: [default]
+    select:
+      features:
+        deepep: false
+    remove_args:
+      - --disable-prefill-cuda-graph
+      - --reasoning-parser
+    args:
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.85"
+      - --enable-deepseek-v4-fp4-indexer
+      - --page-size
+      - "64"
+      - --chunked-prefill-size
+      - "8192"
   tp8:
     hardware: zhenwu_m890
     variants: [default]

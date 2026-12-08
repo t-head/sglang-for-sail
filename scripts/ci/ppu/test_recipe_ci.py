@@ -197,6 +197,21 @@ def _run_prepare_then_finalize(
 
 
 class TestLightPerf(unittest.TestCase):
+    def test_policy_cannot_override_recipe_server_args(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        policy = _load_yaml(path)
+        tier = policy["tiers"]["light_perf"]
+        for settings in (tier, tier["cases"][0]):
+            with self.subTest(settings=settings):
+                settings["benchmark"] = {"args": ["--mem-fraction-static", "0.5"]}
+                with self.assertRaisesRegex(
+                    ValidationError, r"unknown key\(s\): benchmark"
+                ):
+                    validate_policy_structure(
+                        policy, context=str(path), tier="light_perf"
+                    )
+                del settings["benchmark"]
+
     def test_glm_light_perf_uses_single_node_tp8(self):
         self.assertEqual(
             select("light_perf", "glm-5.3"),
