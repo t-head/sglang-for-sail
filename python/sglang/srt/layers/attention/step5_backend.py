@@ -906,6 +906,9 @@ class Step5AttentionBackend(AttentionBackend):
 
     def supports_dsa_head_gate(self) -> bool:
         metadata = self.forward_metadata
+        if metadata is not None and metadata.ppu_decode is not None:
+            rows, heads, splits = metadata.ppu_decode.split_max.shape
+            return heads == 8 and rows * heads < 512 and splits in (2, 4, 8, 16)
         return (
             metadata is not None
             and metadata.decode
@@ -1167,7 +1170,7 @@ class Step5AttentionBackend(AttentionBackend):
             and self.supports_dsa_head_gate()
             and head_gate.dtype == out.dtype == torch.bfloat16
             and head_gate.device == out.device
-            and head_gate.shape == (4, 16)
+            and head_gate.shape == out.shape[:2]
             and head_gate.is_contiguous()
         )
         # Interleave-CP decode keeps the portable schedule: its local shard owns

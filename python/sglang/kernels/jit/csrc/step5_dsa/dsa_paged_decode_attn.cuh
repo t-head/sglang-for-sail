@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include <hggc_bf16.h>
 #include <mma.h>
@@ -1619,12 +1620,14 @@ __global__ __launch_bounds__(64, 2) void step4_dsa_paged_decode_kernel(
       logical_starts, split_max, split_denom, split_acc);
 }
 
-template <int SPLITS>
+template <int SPLITS, bool GATED = false>
 __global__ void step4_dsa_paged_decode_merge(const float* split_max,
                                              const float* split_denom,
                                              const float* split_acc,
                                              __ppu_bfloat16* output,
-                                             int total_heads) {
+                                             int total_heads,
+                                             const __ppu_bfloat16* gate = nullptr,
+                                             float* lse = nullptr) {
   const int head = blockIdx.x;
   if (head >= total_heads || threadIdx.x >= kHeadDim) return;
   float max_logit = -INFINITY;
@@ -1647,8 +1650,14 @@ __global__ void step4_dsa_paged_decode_merge(const float* split_max,
       max_logit = new_max;
     }
   }
-  output[static_cast<int64_t>(head) * kHeadDim + threadIdx.x] =
-      __float2bfloat16(denom > 0.0f ? acc / denom : 0.0f);
+  auto result = __float2bfloat16(denom > 0.0f ? acc / denom : 0.0f);
+  if constexpr (GATED) {
+    const auto sigmoid = __float2bfloat16(1.0f / (1.0f + __expf(-static_cast<float>(gate[head]))));
+    result = __float2bfloat16(static_cast<float>(result) * static_cast<float>(sigmoid));
+    if (threadIdx.x == 0)
+      lse[head] = denom > 0.0f ? max_logit + __logf(denom) : -INFINITY;
+  }
+  output[static_cast<int64_t>(head) * kHeadDim + threadIdx.x] = result;
 }
 
 template <int SPLITS>
@@ -1796,7 +1805,8 @@ void paged_decode(const tvm::ffi::TensorView query,
                   const tvm::ffi::TensorView lse,
                   const tvm::ffi::TensorView split_max,
                   const tvm::ffi::TensorView split_denom,
-                  const tvm::ffi::TensorView split_acc, double scaling) {
+                  const tvm::ffi::TensorView split_acc, double scaling,
+                  const tvm::ffi::TensorView gate, bool gated) {
   // The tc02 kernels exist only on the ppu0015 core, and the ppu0010 build of
   // this file is inert, so refuse that core instead of returning zeros.
   CHECK_HOST(host::runtime::get_cc(query.device().device_id) >= 89)
@@ -1867,6 +1877,11 @@ void paged_decode(const tvm::ffi::TensorView query,
   const bool compact = config.compact;
   const bool warp_specialized = config.warp_specialized;
   const bool shared_pairs = compact && region_k == 513;
+  if (gated) {
+    TensorMatcher({S_query, S_qheads}).with_dtype<__ppu_bfloat16>()
+        .with_device<kDLCUDA>(device).verify(gate);
+    CHECK_HOST(!shared_pairs && !warp_specialized && splits > 1 && splits <= 16 && q_len * q_heads < 512);
+  }
   TensorMatcher({S_query, S_qheads, splits})
       .with_dtype<float>()
       .with_device<kDLCUDA>(device)
@@ -1979,6 +1994,23 @@ void paged_decode(const tvm::ffi::TensorView query,
     }
   }
 #undef LAUNCH_DECODE
+  if (gated) {
+    const int heads = q_len * q_heads;
+    auto launch_gated = [&](auto split_count) {
+      step4_dsa_paged_decode_merge<decltype(split_count)::value, true>
+          <<<heads, 256, 0, stream>>>(split_max_ptr, split_denom_ptr, split_acc_ptr,
+              out, heads, static_cast<const __ppu_bfloat16*>(gate.data_ptr()),
+              static_cast<float*>(lse.data_ptr()));
+    };
+    switch (splits) {
+      case 2: launch_gated(std::integral_constant<int, 2>{}); break;
+      case 4: launch_gated(std::integral_constant<int, 4>{}); break;
+      case 8: launch_gated(std::integral_constant<int, 8>{}); break;
+      case 16: launch_gated(std::integral_constant<int, 16>{}); break;
+    }
+    CHECK_CUDA(hggcGetLastError()) << "Step5 gated decode merge launch failed";
+    return;
+  }
   if (shared_pairs) {
     step4_dsa_paged_decode_merge_native<8><<<q_len * 12, 64, 0, stream>>>(
         split_max_ptr, split_denom_ptr, split_acc_ptr, out);

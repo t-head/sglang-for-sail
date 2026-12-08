@@ -1360,8 +1360,7 @@ class Step5Attention(nn.Module):
             and not get_exec().deterministic.enable_deterministic_inference
             # TODO(yhyang201): frozen SGLANG_OPT_STEP5_HEAD_GATE; prune dead paths.
             and step5_options.HEAD_GATE
-            and forward_batch.forward_mode.is_target_verify()
-            and hidden_states.shape[0] == 4
+            and (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify())
             and hidden_states.dtype == torch.bfloat16
             and backend.supports_dsa_head_gate()
         )
