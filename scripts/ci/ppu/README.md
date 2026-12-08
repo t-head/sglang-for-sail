@@ -22,7 +22,15 @@ Every push invalidates approval, even if the label remains. A fresh approval rep
 
 Model Sanity still requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
-For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests and Light Perf. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
+The required `lint` job runs the Recipe, approval, and Linux infrastructure selftests once per PR lint run. Approved PPU builds can run in parallel with lint. A failed selftest blocks merging through lint even if the hardware checks pass or are skipped.
+
+Changing the PR base branch reruns lint against the new merge commit. Editing only the title or description creates a skipped run and leaves the required `lint` result intact. GitHub may display the skipped job's name as an expression containing `ignored-lint-edit`.
+
+If `/rerun-failed-ci` misses a lint failure after such an edit, open the failed `lint` check and rerun that workflow in Actions. The command selects the most recent run, which may be the skipped edit.
+
+For non-PR runs of `pr-test-ppu.yml`, `check-changes` runs the selftests before an in-scope build or cluster preflight. The reusable Recipe planner skips repeated selftests when the caller covers them. Standalone non-PR nightly runs still run their Recipe tests.
+
+For changes in PPU scope, the PR finish check covers the native build, runner preflight, Fast Sanity, unit tests and Light Perf. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
 
 The CLI examples use `release/x.x.x` as the workflow branch. Substitute the branch you want to test.
 

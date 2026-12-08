@@ -4370,15 +4370,24 @@ exit 1
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 3, "nightly-test-ppu.yml": 5}
-        for filename, expected_candidate_count in expected_counts.items():
+        expected_checkouts = {
+            "pr-test-ppu.yml": ["ppu-build", "ppu-legacy-sanity"],
+            "nightly-test-ppu.yml": [
+                "plan",
+                "ppu-build",
+                "recipe-sanity",
+                "recipe-sanity-810e",
+                "recipe-sanity-multinode",
+            ],
+        }
+        for filename, expected_jobs in expected_checkouts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
                     encoding="utf-8"
                 ),
                 Loader=yaml.BaseLoader,
             )
-            candidate_count = 0
+            candidate_jobs = []
             for job_id, job in wf["jobs"].items():
                 for step in job.get("steps", []):
                     if not str(step.get("uses", "")).startswith("actions/checkout"):
@@ -4386,7 +4395,7 @@ exit 1
                     with_cfg = step.get("with") or {}
                     repo_expr = str(with_cfg.get("repository", ""))
                     if "github.event.pull_request.head.repo.full_name" in repo_expr:
-                        candidate_count += 1
+                        candidate_jobs.append(job_id)
                         self.assertEqual(
                             str(with_cfg.get("persist-credentials", "")).lower(),
                             "false",
@@ -4403,7 +4412,7 @@ exit 1
                             with_cfg,
                             f"{filename}:{job_id}",
                         )
-            self.assertEqual(candidate_count, expected_candidate_count, filename)
+            self.assertCountEqual(candidate_jobs, expected_jobs, filename)
 
 
 def _sample_sglang_parser() -> argparse.ArgumentParser:

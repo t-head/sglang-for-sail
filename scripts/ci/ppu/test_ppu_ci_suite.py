@@ -355,7 +355,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 self.assertTrue(
                     any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
                 )
-        output = check["outputs"]["ppu"]
+        self.assertEqual(check["outputs"]["ppu"], "${{ steps.scope.outputs.ppu }}")
+        scope = next(step for step in check["steps"] if step.get("id") == "scope")
+        output = scope["env"]["PPU_IN_SCOPE"]
+        self.assertIn("inputs.run_legacy_sanity", output)
         self.assertIn("steps.filter.outputs.release-code == 'true'", output)
         self.assertIn("startsWith(github.base_ref, 'release/')", output)
         self.assertIn("github.base_ref == 'yuhe/v1.0.0'", output)
@@ -405,19 +408,14 @@ class TestPPUCIWorkflow(unittest.TestCase):
         job = workflow["jobs"]["recipe-sanity"]
         self.assertEqual(job["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count || 8 }}")
 
-    def test_device_jobs_require_build_and_cpu_checks(self):
-        selftests = self.jobs["ppu-ci-selftest"]
-        self.assertEqual(selftests["runs-on"], "ubuntu-latest")
-        self.assertCountEqual(selftests["needs"], ["check-changes"])
+    def test_build_and_cluster_preflight_require_approved_scope(self):
         self.assertCountEqual(
             self.jobs["check-changes"]["needs"], ["pr-gate", "pr-gate-perf"]
         )
-        self.assertIn(
-            "bash scripts/ci/ppu/run_selftests.sh", selftests["steps"][-1]["run"]
-        )
         for job in ("ppu-build", "ppu-cluster-config"):
-            self.assertCountEqual(
-                self.jobs[job]["needs"], ["check-changes", "ppu-ci-selftest"]
+            self.assertEqual(self.jobs[job]["needs"], "check-changes")
+            self.assertIn(
+                "needs.check-changes.outputs.ppu == 'true'", self.jobs[job]["if"]
             )
         self.assertCountEqual(
             self.jobs["ppu-legacy-sanity"]["needs"],
@@ -426,7 +424,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
         common = [
             "lane-validation",
             "check-changes",
-            "ppu-ci-selftest",
             "ppu-build",
             "ppu-cluster-config",
         ]
@@ -449,29 +446,88 @@ class TestPPUCIWorkflow(unittest.TestCase):
         runtime = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"
         self.assertNotIn("--hw cpu", runtime.read_text())
 
-    def test_lint_and_pr_workflows_wire_recipe_validation_and_command_diff(self):
-        lint_wf = yaml.load(
-            (RUNNER.parent.parent / ".github/workflows/lint.yml").read_text(),
-            Loader=yaml.BaseLoader,
+    def test_lint_rechecks_base_changes_and_preserves_the_required_check_name(self):
+        path = RUNNER.parent.parent / ".github/workflows/lint.yml"
+        lint = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        self.assertCountEqual(
+            lint["on"]["pull_request"]["types"],
+            ["opened", "synchronize", "reopened", "edited"],
         )
-        lint_runs = "\n".join(
-            step.get("run", "") for step in lint_wf["jobs"]["lint"]["steps"]
+        self.assertEqual(lint["on"]["push"]["branches"], ["main"])
+        job = lint["jobs"]["lint"]
+        self.assertEqual(
+            job["if"], "github.event.action != 'edited' || github.event.changes.base"
         )
-        recipe_step = next(
-            step
-            for step in lint_wf["jobs"]["lint"]["steps"]
-            if step.get("name") == "Validate PPU recipes and render PR command diff"
+        self.assertEqual(
+            job["name"],
+            "${{ github.event.action == 'edited' && !github.event.changes.base && 'ignored-lint-edit' || 'lint' }}",
         )
-        self.assertEqual(recipe_step.get("if"), "${{ !cancelled() }}")
-        self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", lint_runs)
-        self.assertIn("ppu_recipe.py render-matrix --check", lint_runs)
-        self.assertIn("ppu_recipe.py diff", lint_runs)
+        checkout = next(
+            s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")
+        )
+        # The default pull_request checkout is the merge commit for the current base.
+        self.assertNotIn("ref", checkout.get("with", {}))
 
-        selftests = self.jobs["ppu-ci-selftest"]
-        selftest_run = selftests["steps"][-1]["run"]
-        self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", selftest_run)
-        self.assertIn("ppu_recipe.py render-matrix --check", selftest_run)
-        self.assertIn("ppu_recipe.py diff", selftest_run)
+    def test_pr_lint_owns_selftests_and_non_pr_runs_keep_preflight(self):
+        workflows = RUNNER.parent.parent / ".github/workflows"
+        lint = yaml.load((workflows / "lint.yml").read_text(), Loader=yaml.BaseLoader)
+        lint_steps = lint["jobs"]["lint"]["steps"]
+        ppu_steps = [
+            step for job in self.jobs.values() for step in job.get("steps", [])
+        ]
+        check_steps = self.jobs["check-changes"]["steps"]
+        non_pr = "github.event_name != 'pull_request_target' && steps.scope.outputs.ppu == 'true'"
+        self.assertNotIn("ppu-ci-selftest", self.jobs)
+        for command in (
+            "ppu_recipe.py validate --all --sglang-parser skip",
+            "ppu_recipe.py render-matrix --check",
+            "unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'",
+            "node --test scripts/ci/ppu/test_ppu_approval.cjs",
+            "bash scripts/ci/ppu/run_selftests.sh",
+        ):
+            with self.subTest(command=command):
+                (lint_step,) = [s for s in lint_steps if command in s.get("run", "")]
+                self.assertIn(lint_step.get("if"), (None, "${{ !cancelled() }}"))
+                self.assertNotIn("continue-on-error", lint_step)
+                (preflight,) = [s for s in ppu_steps if command in s.get("run", "")]
+                self.assertIn(preflight, check_steps)
+                self.assertEqual(preflight["if"], non_pr)
+                self.assertNotIn("continue-on-error", preflight)
+
+        diff = next(s for s in lint_steps if "ppu_recipe.py diff" in s.get("run", ""))
+        self.assertEqual(diff["if"], "${{ !cancelled() }}")
+        self.assertFalse(
+            any("ppu_recipe.py diff" in s.get("run", "") for s in ppu_steps)
+        )
+
+    def test_recipe_plan_only_runs_selftests_for_standalone_non_pr_runs(self):
+        path = RUNNER.parent.parent / ".github/workflows/nightly-test-ppu.yml"
+        nightly = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        flag = "recipe_selftests_covered"
+        self.assertEqual(
+            nightly["on"]["workflow_call"]["inputs"][flag]["default"], "false"
+        )
+        self.assertNotIn(flag, nightly["on"]["workflow_dispatch"]["inputs"])
+        callers = [
+            job
+            for job in self.jobs.values()
+            if job.get("uses") == "./.github/workflows/nightly-test-ppu.yml"
+        ]
+        self.assertTrue(callers)
+        for job in callers:
+            self.assertIs(job["with"][flag], True)
+
+        steps = nightly["jobs"]["plan"]["steps"]
+        install = next(
+            s for s in steps if "pip install --quiet PyYAML" in s.get("run", "")
+        )
+        self.assertNotIn("if", install)
+        (tests,) = [s for s in steps if "test_recipe*.py" in s.get("run", "")]
+        self.assertLess(steps.index(install), steps.index(tests))
+        self.assertEqual(
+            tests["if"],
+            "github.event_name != 'pull_request_target' && !inputs.recipe_selftests_covered",
+        )
 
     def test_jobs_check_out_the_triggering_ref_and_verify_the_pinned_sha(self):
         check = self.jobs["check-changes"]
@@ -615,9 +671,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 workflow["on"][event]["inputs"]["run_legacy_sanity"]["default"], "false"
             )
         self.assertIn("inputs.run_legacy_sanity", workflow["concurrency"]["group"])
-        self.assertIn(
-            "inputs.run_legacy_sanity", self.jobs["check-changes"]["outputs"]["ppu"]
-        )
         self.assertIn(
             "inputs.run_legacy_sanity != true", self.jobs["ppu-fast-sanity"]["if"]
         )

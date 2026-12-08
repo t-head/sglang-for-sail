@@ -216,7 +216,17 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 }
         if job_enabled(jobs["check-changes"], context, needs):
             check_context = job_context(jobs["check-changes"], context, needs)
-            check_context["steps"] = {"filter": {"outputs": {"ppu": "true"}}}
+            # On PRs either approval must work even when no PPU path matched.
+            matched = context["github"]["event_name"] != "pull_request_target"
+            check_context["steps"] = {
+                "filter": {"outputs": {"ppu": str(matched).lower()}}
+            }
+            scope = step(jobs["check-changes"], "scope")
+            check_context["steps"]["scope"] = {
+                "outputs": {
+                    "ppu": rendered(scope["env"]["PPU_IN_SCOPE"], check_context)
+                }
+            }
             needs["check-changes"] = {
                 "result": "success",
                 "outputs": {
@@ -226,10 +236,9 @@ class PerformanceWorkflowTest(unittest.TestCase):
                     "source-sha": SHA,
                 },
             }
-            for key in ("ppu-ci-selftest", "ppu-build", "ppu-cluster-config"):
-                needs[key]["result"] = "success"
-            if context["inputs"].get("preflight_only"):
-                needs["ppu-build"]["result"] = "skipped"
+            for key in ("ppu-build", "ppu-cluster-config"):
+                if job_enabled(jobs[key], context, needs):
+                    needs[key]["result"] = "success"
             executions = [item[1] for item in LANES.values()]
             executions += ["ppu-unit-test", "ppu-light-perf"]
             for execution in executions:
@@ -381,10 +390,30 @@ class PerformanceWorkflowTest(unittest.TestCase):
             "needs.pr-gate-perf.outputs.sha == needs.check-changes.outputs.source-sha",
             perf["if"],
         )
-        for name in ("ppu-ci-selftest", "ppu-build", "ppu-cluster-config"):
+        for name in ("ppu-build", "ppu-cluster-config"):
             self.assertIn("!cancelled()", jobs[name]["if"])
         for event in ("labeled", "synchronize", "reopened"):
             self.assertIn(event, self.pr["on"]["pull_request_target"]["types"])
+
+    def test_build_and_preflight_require_successful_scope_in_both_lanes(self):
+        jobs = self.pr["jobs"]
+        for lane, (gate, _, _) in LANES.items():
+            context = caller_context(jobs[gate]["with"]["label"], ppu_lane=lane)
+            needs = self.caller_needs(context)
+            self.assertEqual(needs["check-changes"]["outputs"]["ppu"], "true")
+            for name in ("ppu-build", "ppu-cluster-config"):
+                with self.subTest(lane=lane, job=name):
+                    self.assertEqual(needs[name]["result"], "success")
+                    self.assertFalse(
+                        job_enabled(jobs[name], {**context, "cancelled": True}, needs)
+                    )
+                    for status in ("failure", "cancelled", "skipped"):
+                        failed = {**needs["check-changes"], "result": status}
+                        self.assertFalse(
+                            job_enabled(
+                                jobs[name], context, {**needs, "check-changes": failed}
+                            )
+                        )
 
     def test_both_label_orders_keep_active_lane_and_check_independent(self):
         jobs = self.pr["jobs"]
@@ -882,7 +911,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
         common = {
             "lane-validation",
             "check-changes",
-            "ppu-ci-selftest",
             "ppu-build",
             "ppu-cluster-config",
         }
@@ -1000,7 +1028,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
             needs = self.caller_needs(context)
             needs["check-changes"]["outputs"]["ppu"] = "false"
             for key in (
-                "ppu-ci-selftest",
                 "ppu-build",
                 "ppu-cluster-config",
                 execution,
