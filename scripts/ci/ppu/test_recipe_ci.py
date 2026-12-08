@@ -199,18 +199,21 @@ def _run_prepare_then_finalize(
 class TestLightPerf(unittest.TestCase):
     def test_policy_cannot_override_recipe_server_args(self):
         path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
-        policy = _load_yaml(path)
-        tier = policy["tiers"]["light_perf"]
-        for settings in (tier, tier["cases"][0]):
-            with self.subTest(settings=settings):
+        for level in ("tier", "case"):
+            with self.subTest(level=level):
+                policy = _load_yaml(path)
+                tier = policy["tiers"]["light_perf"]
+                settings = tier if level == "tier" else tier["cases"][0]
                 settings["benchmark"] = {"args": ["--mem-fraction-static", "0.5"]}
                 with self.assertRaisesRegex(
-                    ValidationError, r"unknown key\(s\): benchmark"
+                    ValidationError,
+                    r"tiers\.light_perf"
+                    + (r"\.cases\[0\]" if level == "case" else "")
+                    + r": unknown key\(s\): benchmark",
                 ):
                     validate_policy_structure(
                         policy, context=str(path), tier="light_perf"
                     )
-                del settings["benchmark"]
 
     def test_glm_light_perf_uses_single_node_tp8(self):
         self.assertEqual(
