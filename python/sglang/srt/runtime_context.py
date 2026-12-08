@@ -672,6 +672,9 @@ class ForwardFlags:
     _DEFAULTS = {
         "multi_stream": False,
         "moe_output_buffer": None,
+        # Shared only within one Step5 target forward. The recorded comparison
+        # reads the live device bound on every graph replay.
+        "step5_mega_gate_masks": None,
         # Attention-TP input-scattering (set per forward by
         # AttnTpContext.maybe_input_scattered / set_attn_inputs).
         "attn_input_scattered": False,
@@ -706,6 +709,7 @@ class ForwardFlags:
         {
             "attn_input_scattered",
             "attn_inputs",
+            "step5_mega_gate_masks",
             "is_extend_in_batch",
             "mlp_reduce_scatter",
             "flashinfer_trtllm_bypass",

@@ -10,6 +10,7 @@ import logging
 import re
 import weakref
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from functools import cache, partial
 from importlib.metadata import version
 from pathlib import Path
@@ -109,7 +110,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -367,9 +372,16 @@ class Step5Router(nn.Module):
         mask = None
         if num_token_non_padded is not None:
             num_tokens = hidden_states.shape[0]
-            if num_tokens > rows.numel():
-                rows = torch.arange(num_tokens, device=device, dtype=torch.int32)
-            mask = rows[:num_tokens] < num_token_non_padded
+            masks = get_forward().step5_mega_gate_masks
+            entry = masks.get(num_tokens) if masks is not None else None
+            if entry is not None and entry[0] is num_token_non_padded:
+                mask = entry[1]
+            else:
+                if num_tokens > rows.numel():
+                    rows = torch.arange(num_tokens, device=device, dtype=torch.int32)
+                mask = rows[:num_tokens] < num_token_non_padded
+                if masks is not None:
+                    masks[num_tokens] = (num_token_non_padded, mask)
         self._wait_for_expert_weights()
         return gate(
             hidden_states,
@@ -942,6 +954,32 @@ class Step5MoE(nn.Module):
         else:
             shared_output = self.share_expert(hidden_states)
         if self.use_mega_moe:
+            # In eager replicated forwards the host already knows when all rows
+            # are real. Graph replay needs the device bound, even if capture
+            # happened on an unpadded batch.
+            if (
+                num_token_non_padded is not None
+                and forward_batch is not None
+                and forward_batch.forward_mode in (
+                    ForwardMode.EXTEND,
+                    ForwardMode.DECODE,
+                    ForwardMode.TARGET_VERIFY,
+                )
+                and not forward_batch.attn_tp_sequence_sharded
+                and get_parallel().attn_cp_size == 1
+                and forward_batch.global_num_token_non_padded_cpu
+                == hidden_states.shape[0]
+                and forward_batch.num_token_non_padded is num_token_non_padded
+                and forward_batch._forward_num_tokens() == hidden_states.shape[0]
+                and (
+                    forward_batch.global_num_tokens_cpu is None
+                    or min(forward_batch.global_num_tokens_cpu)
+                    >= hidden_states.shape[0]
+                )
+                and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                num_token_non_padded = None
             routed_output = self._forward_mega_moe(hidden_states, num_token_non_padded)
         else:
             topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
@@ -1793,12 +1831,23 @@ class Step5Model(nn.Module):
             hidden_states = self.layers[
                 self.start_layer
             ].attn_boundary.from_pp(pp_proxy_tensors, forward_batch).bfloat16()
-        for layer_id in range(self.start_layer, self.end_layer):
-            hidden_states = self.layers[layer_id](
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
+        share_gate_mask = is_sail() and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+        )
+        mask_scope = (
+            get_forward().scoped(step5_mega_gate_masks={})
+            if share_gate_mask
+            else nullcontext()
+        )
+        with mask_scope:
+            for layer_id in range(self.start_layer, self.end_layer):
+                hidden_states = self.layers[layer_id](
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         # Final norm and MTP capture consume the materialized BF16 residual sum.

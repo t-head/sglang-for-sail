@@ -374,11 +374,10 @@ def compute_local_num_token_non_padded(
     tokens_per_rank, rank_offset = _attn_tp_local_shard_bounds(
         num_tokens_per_dp, sharded=sharded
     )
-    return torch.clamp(
-        global_num_token_non_padded - rank_offset,
-        0,
-        tokens_per_rank,
-    )
+    count = global_num_token_non_padded
+    if rank_offset:
+        count = count - rank_offset
+    return count.clamp(0, tokens_per_rank)
 
 
 def compute_local_num_token_non_padded_cpu(
