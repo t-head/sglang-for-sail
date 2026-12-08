@@ -399,7 +399,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def free_group_end(self):
         super().free_group_end()
         if self.free_page_ids_group:
-            self._release_page_ids(torch.cat(self.free_page_ids_group))
+            self._release_page_ids(*self.free_page_ids_group)
             self.free_page_ids_group = []
         if self.debug_mode:
             # the no-double-free contract can only break across a group's calls

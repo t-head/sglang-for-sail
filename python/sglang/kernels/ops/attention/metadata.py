@@ -9,6 +9,59 @@ if TYPE_CHECKING:
 
 
 @triton.jit
+def _extend_lengths(K, Q, Cache, CuK, CuQ, BATCH, KS, QS, HAS_Q: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.arange(0, BLOCK)
+    k = tl.load(K + row * KS, row < BATCH, other=0).to(tl.int32)
+    tl.store(Cache + row, k, row < BATCH)
+    tl.store(CuK, 0)
+    tl.store(CuK + row + 1, tl.cumsum(k, 0), row < BATCH)
+    if HAS_Q:
+        q = tl.load(Q + row * QS, row < BATCH, other=0).to(tl.int32)
+        tl.store(CuQ, 0)
+        tl.store(CuQ + row + 1, tl.cumsum(q, 0), row < BATCH)
+
+
+def build_extend_lengths(k, q):
+    """Build FA's int32 cache lengths and exclusive request boundaries."""
+    batch = k.numel()
+    cache = torch.empty(batch, dtype=torch.int32, device=k.device)
+    cu_k = cache.new_empty(batch + 1)
+    cu_q = cu_k if q is None else torch.empty_like(cu_k)
+    _extend_lengths[(1,)](
+        k, q, cache, cu_k, cu_q, batch, k.stride(0), q.stride(0) if q is not None else 0,
+        q is not None, triton.next_power_of_2(max(1, batch)),
+    )
+    return cache, cu_k, cu_q
+
+
+@triton.jit
+def _compact_page_pair(
+    Full, Swa, FullPages, SwaPages, N, FR, FC, SR, SC,
+    PAGE_SHIFT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    token = col << PAGE_SHIFT
+    full = tl.load(Full + row * FR + token * FC, col < N, other=0)
+    swa = tl.load(Swa + row * SR + token * SC, col < N, other=0)
+    tl.store(FullPages + row * N + col, full >> PAGE_SHIFT, col < N)
+    tl.store(SwaPages + row * N + col, swa >> PAGE_SHIFT, col < N)
+
+
+def compact_page_pair(full, swa, page_size):
+    rows, tokens = full.shape
+    pages = triton.cdiv(tokens, page_size)
+    full_pages = full.new_empty((rows, pages))
+    swa_pages = swa.new_empty((rows, pages))
+    if rows and pages:
+        _compact_page_pair[(triton.cdiv(pages, 128), rows)](
+            full, swa, full_pages, swa_pages, pages, *full.stride(), *swa.stride(),
+            page_size.bit_length() - 1, 128,
+        )
+    return full_pages, swa_pages
+
+
+@triton.jit
 def get_num_kv_splits_triton(
     num_kv_splits_ptr,
     seq_lens_ptr,

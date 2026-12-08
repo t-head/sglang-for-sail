@@ -656,7 +656,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             swa_page_ids_group = self.swa_page_ids_group
             self.swa_page_ids_group = []
             if not self._swa_req_ring:
-                self.swa_attn_allocator.free_page_ids(torch.cat(swa_page_ids_group))
+                page_ids = (
+                    swa_page_ids_group[0]
+                    if len(swa_page_ids_group) == 1
+                    else torch.cat(swa_page_ids_group)
+                )
+                self.swa_attn_allocator.free_page_ids(page_ids)
         if self.swa_free_group:
             swa_free_group = self.swa_free_group
             self.swa_free_group = []

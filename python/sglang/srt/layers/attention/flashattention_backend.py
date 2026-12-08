@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.attention.metadata import (
+    build_extend_lengths,
+    compact_page_pair,
     draft_extend_set_metadata,
     normal_decode_set_metadata,
     prepare_swa_spec_page_table_triton,
@@ -1391,41 +1393,43 @@ class FlashAttentionBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
             include_draft_extend_v2=True
         ):
-            metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
-            metadata.max_seq_len_k = eager_max_k
-            metadata.cu_seqlens_k = torch.nn.functional.pad(
-                torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+            draft_extend = forward_batch.forward_mode.is_draft_extend_v2()
+            q_lens = (
+                forward_batch.extend_seq_lens
+                if draft_extend or any(forward_batch.extend_prefix_lens_cpu)
+                else None
             )
+            from sglang.kernels.ops.attention.step5 import is_ppu_device
 
+            if (
+                is_ppu_device(device) and seqlens_in_batch.ndim == 1
+                and seqlens_in_batch.numel() <= 128
+                and (q_lens is None or q_lens.shape == seqlens_in_batch.shape)
+            ):
+                (
+                    metadata.cache_seqlens_int32,
+                    metadata.cu_seqlens_k,
+                    metadata.cu_seqlens_q,
+                ) = build_extend_lengths(seqlens_in_batch, q_lens)
+            else:
+                metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
+                metadata.cu_seqlens_k = torch.nn.functional.pad(
+                    torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+                )
+                metadata.cu_seqlens_q = (
+                    metadata.cu_seqlens_k if q_lens is None else torch.nn.functional.pad(
+                        torch.cumsum(q_lens, dim=0, dtype=torch.int32), (1, 0)
+                    )
+                )
+            metadata.max_seq_len_k = eager_max_k
             metadata.page_table = self.req_to_token_pool.req_to_token[
                 forward_batch.req_pool_indices, : metadata.max_seq_len_k
             ]
-
-            if forward_batch.forward_mode.is_draft_extend_v2():
-                # Fixed-q window (num_draft_tokens, widened by num_front_tokens
-                # when the CPU mirror is published); extend_seq_lens_cpu may be
-                # None on the GPU-only spec path, where the config constant is
-                # the exact width.
-                extend_seq_lens = forward_batch.extend_seq_lens
-                metadata.max_seq_len_q = (
-                    max(forward_batch.extend_seq_lens_cpu)
-                    if forward_batch.extend_seq_lens_cpu is not None
-                    else self.speculative_num_draft_tokens
-                )
-                metadata.cu_seqlens_q = torch.nn.functional.pad(
-                    torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
-                )
-            elif any(forward_batch.extend_prefix_lens_cpu):
-                extend_seq_lens = forward_batch.extend_seq_lens
-                metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
-                metadata.cu_seqlens_q = torch.nn.functional.pad(
-                    torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
-                )
-            else:
-                # max_seq_len_q reaches the kernel -- needs the real host max,
-                # not the static max_seq_len_k bound.
-                metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu)
-                metadata.cu_seqlens_q = metadata.cu_seqlens_k
+            metadata.max_seq_len_q = (
+                self.speculative_num_draft_tokens
+                if draft_extend and forward_batch.extend_seq_lens_cpu is None
+                else max(forward_batch.extend_seq_lens_cpu)
+            )
 
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
@@ -1527,18 +1531,26 @@ class FlashAttentionBackend(AttentionBackend):
 
         # Convert the page table to a strided format which is needed by FA3 API
         if self.page_size > 1 and not _unified_read:
-            self.strided_indices = torch.arange(
-                0, metadata.page_table.shape[1], self.page_size, device=self.device
-            )
+            from sglang.kernels.ops.attention.step5 import is_ppu_device
 
-            if self.use_sliding_window_kv_pool:
-                metadata.swa_page_table = (
-                    metadata.swa_page_table[:, self.strided_indices] // self.page_size
+            if (
+                self.use_sliding_window_kv_pool
+                and is_ppu_device(metadata.page_table.device)
+                and self.page_size.bit_count() == 1
+                and metadata.page_table.shape == metadata.swa_page_table.shape
+                and metadata.page_table.dtype in (torch.int32, torch.int64)
+            ):
+                metadata.page_table, metadata.swa_page_table = compact_page_pair(
+                    metadata.page_table, metadata.swa_page_table, self.page_size
                 )
-
-            metadata.page_table = (
-                metadata.page_table[:, self.strided_indices] // self.page_size
-            )
+            else:
+                if self.use_sliding_window_kv_pool:
+                    metadata.swa_page_table = (
+                        metadata.swa_page_table[:, :: self.page_size] // self.page_size
+                    )
+                metadata.page_table = (
+                    metadata.page_table[:, :: self.page_size] // self.page_size
+                )
 
             if (
                 self.topk > 1
