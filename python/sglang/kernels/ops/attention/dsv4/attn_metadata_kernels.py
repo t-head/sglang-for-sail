@@ -305,6 +305,7 @@ class PageTablePositionsResult(msgspec.Struct):
     positions_casual: torch.Tensor
     page_table: torch.Tensor
     swa_topk_lengths: torch.Tensor
+    indexer_page_table: Optional[torch.Tensor] = None
 
 
 class BuildPageTablePositions:
@@ -743,11 +744,13 @@ def _small_page_table_four_rows(
     POS,
     PAGES,
     SWA,
+    INDEX_PAGES,
     STRIDE: tl.constexpr,
     NUM_PAGES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
+    WRITE_INDEX_PAGES: tl.constexpr,
 ):
     group, tile = tl.program_id(0) * 4, tl.program_id(1)
     p = tile * BLOCK + tl.arange(0, BLOCK)
@@ -778,7 +781,16 @@ def _small_page_table_four_rows(
                     REQ_TO_TOKEN + owner * STRIDE + offset, mask=valid, other=0
                 ).to(tl.int32)
                 page = slot // PAGE_SIZE
-        tl.store(PAGES + row * NUM_PAGES + p, page, mask=valid)
+        offset_out = row * NUM_PAGES + p
+        tl.store(PAGES + offset_out, page, mask=valid)
+        if WRITE_INDEX_PAGES:
+            # Each full 256-slot page covers two C1 Indexer pages of 128 slots.
+            sub = tl.arange(0, 2)
+            tl.store(
+                INDEX_PAGES + 2 * offset_out[:, None] + sub[None, :],
+                2 * page[:, None] + sub[None, :],
+                mask=valid[:, None],
+            )
 
 
 def build_page_table_positions_small(
@@ -790,6 +802,7 @@ def build_page_table_positions_small(
     page_size,
     swa_window,
     reuse_request_pages=False,
+    write_c1_indexer_pages=False,
 ):
     assert page_size > 0 and page_size & (page_size - 1) == 0
     rows = seq_lens_casual.numel()
@@ -798,10 +811,12 @@ def build_page_table_positions_small(
     lengths, positions, swa = [torch.empty(rows, **kw) for _ in range(3)]
     table = torch.empty((rows, pages), **kw)
     grouped = reuse_request_pages and rows >= 32 and rows % 4 == 0 and pages >= 2048
-    kernel = _small_page_table_four_rows if grouped else _small_page_table
-    block = 128 if grouped else 256
-    grid = (rows // 4 if grouped else rows, triton.cdiv(pages, block))
-    kernel[grid](
+    indexer_table = None
+    if write_c1_indexer_pages and grouped:
+        assert page_size == 256
+        indexer_table = torch.empty((rows, pages * 2), **kw)
+    block = 128 if grouped and (indexer_table is None or rows < 128) else 256
+    tensors = (
         req_to_token,
         req_pool_indices_repeated,
         seq_lens_casual,
@@ -809,15 +824,28 @@ def build_page_table_positions_small(
         positions,
         table,
         swa,
+    )
+    layout = (
         req_to_token.stride(0),
         pages,
         page_size,
         swa_window,
         block,
     )
+    tiles = triton.cdiv(pages, block)
+    if grouped:
+        _small_page_table_four_rows[(rows // 4, tiles)](
+            *tensors,
+            table if indexer_table is None else indexer_table,
+            *layout,
+            indexer_table is not None,
+        )
+    else:
+        _small_page_table[(rows, tiles)](*tensors, *layout)
     return PageTablePositionsResult(
         seq_lens_casual=lengths,
         positions_casual=positions,
         page_table=table,
         swa_topk_lengths=swa,
+        indexer_page_table=indexer_table,
     )
