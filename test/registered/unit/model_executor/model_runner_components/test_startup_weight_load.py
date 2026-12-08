@@ -708,6 +708,7 @@ class _SchedulerWorker:
         self._trace = trace
         self.model_runner = SimpleNamespace(
             device="cuda",
+            model=object(),
             forward_stream=object(),
             prewarm_sampling=lambda: trace.append("prewarm"),
             token_to_kv_pool=SimpleNamespace(post_capture_active=post_capture_active),
@@ -798,6 +799,11 @@ class TestStartupWeightLoadSchedulerRouting(CustomTestCase):
         def stop_after_startup():
             raise RuntimeError("stop after startup")
 
+        def allocate_mega_moe_buffers(model, *, compute_stream):
+            self.assertIs(model, worker.model_runner.model)
+            self.assertIs(compute_stream, expected_stream)
+            trace.append("mega_moe")
+
         scheduler.spec_algorithm = SimpleNamespace(is_none=stop_after_startup)
 
         with (
@@ -821,6 +827,10 @@ class TestStartupWeightLoadSchedulerRouting(CustomTestCase):
                 "sglang.srt.managers.scheduler.prewarm_graph_pool_borrow",
                 side_effect=lambda: trace.append("borrow_prewarm"),
             ),
+            patch(
+                "sglang.srt.managers.scheduler.allocate_mega_moe_buffers",
+                side_effect=allocate_mega_moe_buffers,
+            ),
             self.assertRaisesRegex(RuntimeError, "stop after startup"),
         ):
             scheduler.init_model_worker()
@@ -835,6 +845,7 @@ class TestStartupWeightLoadSchedulerRouting(CustomTestCase):
         self.assertEqual(
             self._run_startup("serial"),
             [
+                "mega_moe",
                 "memory_pool",
                 "attention",
                 "capture",
@@ -863,6 +874,7 @@ class TestStartupWeightLoadSchedulerRouting(CustomTestCase):
             self._run_startup("overlap"),
             [
                 "start",
+                "mega_moe",
                 "memory_pool",
                 "attention",
                 "capture",
@@ -879,6 +891,8 @@ class TestStartupWeightLoadSchedulerRouting(CustomTestCase):
         self.assertEqual(
             self._run_startup("serial", use_draft_worker=True),
             [
+                "mega_moe",
+                "mega_moe",
                 "memory_pool",
                 "attention",
                 "capture",

@@ -788,13 +788,15 @@ class TestPrepareServerArgs(CustomTestCase):
                 else:
                     hook.validate_mega_moe_token_budget_for_model(None)
 
-    def test_minimax_megamoe_eager_and_prefill_graph_capacity(self):
+    def test_ppu_fp8_megamoe_graph_and_prefill_capacity(self):
         from sglang.srt.arg_groups import mega_moe_hook as hook
         from sglang.srt.environ import envs
 
-        for architecture in (
-            "MiniMaxM3SparseForCausalLM",
-            "MiniMaxM3SparseForConditionalGeneration",
+        for architecture, channelwise_fp8 in (
+            ("MiniMaxM3SparseForCausalLM", False),
+            ("MiniMaxM3SparseForConditionalGeneration", False),
+            ("GlmMoeDsaForCausalLM", True),
+            ("Glm5NextForConditionalGeneration", True),
         ):
             cfg = SimpleNamespace(
                 moe_a2a_backend="megamoe",
@@ -822,21 +824,101 @@ class TestPrepareServerArgs(CustomTestCase):
                 envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
             ):
                 with self.assertRaisesRegex(ValueError, "max-running-requests"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
                 cfg.max_running_requests = 65
                 with self.assertRaisesRegex(ValueError, "largest decode"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
                 cfg.max_running_requests = 64
-                hook.validate_mega_moe_token_budget(None, architecture)
+                hook.validate_mega_moe_token_budget(
+                    None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                )
                 cfg.max_prefill_tokens = 65
                 with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
                 cfg.max_prefill_tokens = 64
                 cfg.cuda_graph_config.prefill = SimpleNamespace(
                     backend="full", max_bs=32, bs=[32, 65]
                 )
                 with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
+
+    def test_ppu_channelwise_fp8_probe_resolves_real_sparse_layers(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+
+        def quant(targets):
+            return {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": list(targets),
+                        "weights": {
+                            "num_bits": 8,
+                            "type": "float",
+                            "strategy": "channel",
+                            "symmetric": True,
+                            "dynamic": False,
+                        },
+                        "input_activations": {
+                            "num_bits": 8,
+                            "type": "float",
+                            "strategy": "token",
+                            "symmetric": True,
+                            "dynamic": True,
+                        },
+                    }
+                },
+                "ignore": [],
+            }
+
+        glm = SimpleNamespace(
+            num_hidden_layers=6, first_k_dense_replace=3, moe_layer_freq=1
+        )
+        # GLM's first MoE layer is 3: layer-specific targets there must be
+        # detected (the legacy layer-0 probe missed them).
+        self.assertTrue(
+            hook._ppu_channelwise_fp8_routed_experts(
+                quant([r"re:model\.layers\.3\.mlp\.experts\..*"]), glm
+            )
+        )
+        # A later sparse layer is targeted while the first one is not.
+        self.assertTrue(
+            hook._ppu_channelwise_fp8_routed_experts(
+                quant([r"re:model\.layers\.5\.mlp\.experts\..*"]), glm
+            )
+        )
+        # Dense-only FP8 (layer 0 is dense for GLM) must not arm the guards.
+        self.assertFalse(
+            hook._ppu_channelwise_fp8_routed_experts(
+                quant([r"re:model\.layers\.0\.mlp\..*"]), glm
+            )
+        )
+        # MiniMax per-layer moe_layer_freq list: layer 0 dense, layer 1 sparse.
+        minimax = SimpleNamespace(num_hidden_layers=3, moe_layer_freq=[0, 1, 1])
+        self.assertTrue(
+            hook._ppu_channelwise_fp8_routed_experts(
+                quant([r"re:model\.layers\.1\.mlp\.experts\..*"]), minimax
+            )
+        )
+        # Nested text_config (VL variants) is resolved too.
+        vl = SimpleNamespace(text_config=glm)
+        self.assertTrue(
+            hook._ppu_channelwise_fp8_routed_experts(
+                quant([r"re:model\.language_model\.layers\.3\.mlp\.experts\..*"]), vl
+            )
+        )
+        # Without MoE metadata the legacy layer-0 probe is kept.
+        self.assertTrue(
+            hook._ppu_channelwise_fp8_routed_experts(quant(["Linear"]), None)
+        )
 
     def test_megamoe_token_budget_uses_resolved_dp_chunked_prefill(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget

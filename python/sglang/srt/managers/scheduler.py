@@ -136,6 +136,7 @@ from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.moe import initialize_moe_config
+from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
@@ -1205,6 +1206,26 @@ class Scheduler(
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
 
+        # Create the serving streams and charge every channelwise FP8 MegaMoE
+        # execution variant before the target and draft KV pools are sized.
+        model_runner = self.tp_worker.model_runner
+        device_module = torch.get_device_module(model_runner.device)
+        self.schedule_stream = (
+            None
+            if use_mlx()
+            else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
+        )
+        forward_stream = (
+            model_runner.forward_stream
+            if self.enable_overlap or get_parallel().pp_size > 1 or use_mlx()
+            else self.schedule_stream
+        )
+        runners = (model_runner,)
+        if self.draft_worker is not None:
+            runners += self.draft_worker._draft_model_runners()
+        for runner in runners:
+            allocate_mega_moe_buffers(runner.model, compute_stream=forward_stream)
+
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
         self.init_memory_pools()
@@ -1228,18 +1249,6 @@ class Scheduler(
                     else None
                 ),
             )
-        device_module = torch.get_device_module(model_runner.device)
-        self.schedule_stream = (
-            None
-            if use_mlx()
-            else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
-        )
-        # Match run_batch / _pp_launch_batch so warmup allocations stay reusable.
-        forward_stream = (
-            model_runner.forward_stream
-            if self.enable_overlap or get_parallel().pp_size > 1 or use_mlx()
-            else self.schedule_stream
-        )
         with device_module.stream(forward_stream):
             prewarm_graph_pool_borrow()
             if self.draft_worker is None:
