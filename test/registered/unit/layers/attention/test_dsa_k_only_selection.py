@@ -32,13 +32,17 @@ def _load(nodes, source, namespace):
 
 
 class _Lengths:
-    def __init__(self, *values):
+    def __init__(self, *values, device_type="cpu", forbid_max=False):
         self.values = values
+        self.device = SimpleNamespace(type=device_type)
+        self._forbid_max = forbid_max
 
     def numel(self):
         return len(self.values)
 
     def max(self):
+        if self._forbid_max:
+            raise AssertionError("device seq_lens.max() must not be called")
         return SimpleNamespace(item=lambda: max(self.values))
 
 
@@ -99,7 +103,7 @@ class TestDsaKOnlySelection(CustomTestCase):
         with patch.dict("sys.modules", {capture_module.__name__: capture_module}):
             return namespace[method.name](indexer, batch)
 
-    def _variants(self, *, sail=True, hip=False, dsa=True, kpool=1):
+    def _variants(self, *, sail=True, hip=False, dsa=True, kpool=1, capture_mode=None):
         source = LAYERS / "attention/graph_variants.py"
         names = {"DsaGraphVariants", "create_attention_graph_variants"}
         nodes = [
@@ -126,10 +130,19 @@ class TestDsaKOnlySelection(CustomTestCase):
         utils = ModuleType("sglang.srt.utils")
         utils.is_hip = lambda: hip
         utils.is_sail = lambda: sail
+        mode_obj = (
+            None
+            if capture_mode is None
+            else SimpleNamespace(
+                is_decode_or_idle=lambda: capture_mode in ("decode", "idle")
+            )
+        )
         with patch.dict(
             "sys.modules", {config.__name__: config, utils.__name__: utils}
         ):
-            return namespace["create_attention_graph_variants"](object())
+            if mode_obj is None:
+                return namespace["create_attention_graph_variants"](object())
+            return namespace["create_attention_graph_variants"](object(), mode_obj)
 
     def test_bf16_indexer_keeps_the_full_path(self):
         for mode in ("prefill", "decode", "idle"):
@@ -190,22 +203,41 @@ class TestDsaKOnlySelection(CustomTestCase):
     def test_graph_factory_platform_boundary(self):
         for sail, hip in ((True, False), (False, True), (False, False)):
             with self.subTest(sail=sail, hip=hip):
-                variants = self._variants(sail=sail, hip=hip)
+                variants = self._variants(sail=sail, hip=hip, capture_mode="decode")
                 self.assertEqual(variants is not None, sail or hip)
                 if variants is not None:
                     self.assertEqual(variants.capture_labels, ("dense", "sparse"))
+
+    def test_graph_factory_skips_non_decode_capture_modes(self):
+        for sail, hip in ((True, False), (False, True)):
+            for mode in ("target_verify", "dllm_extend"):
+                with self.subTest(sail=sail, hip=hip, mode=mode):
+                    self.assertIsNone(
+                        self._variants(sail=sail, hip=hip, capture_mode=mode)
+                    )
 
     def test_graph_factory_preserves_kpool_and_non_dsa_exclusions(self):
         for sail, hip in ((True, False), (False, True)):
             self.assertIsNone(self._variants(sail=sail, hip=hip, kpool=2))
             self.assertIsNone(self._variants(sail=sail, hip=hip, dsa=False))
 
-    def test_graph_selector_uses_maximum_length_and_sparse_fallback(self):
-        variants = self._variants()
+    def test_graph_selector_uses_host_mirror_and_never_reads_device_lengths(self):
+        variants = self._variants(sail=True, hip=False, capture_mode="decode")
         self.assertEqual(variants.select(_batch(cpu=(1, 2048))), "dense")
         self.assertEqual(variants.select(_batch(cpu=(1, 2049))), "sparse")
-        self.assertEqual(variants.select(_batch(cpu=None, device=(2048,))), "dense")
-        self.assertEqual(variants.select(_batch(cpu=None)), "sparse")
+        self.assertEqual(variants.select(_batch(cpu=())), "sparse")
+        # Missing host mirror must fall back to sparse without touching device seq_lens.
+        no_sync_batch = SimpleNamespace(
+            seq_lens_cpu=None,
+            seq_lens=_Lengths(1024, device_type="cuda", forbid_max=True),
+        )
+        self.assertEqual(variants.select(no_sync_batch), "sparse")
+        # A non-CPU tensor in seq_lens_cpu must also fall back without D2H sync.
+        non_cpu_mirror = SimpleNamespace(
+            seq_lens_cpu=_Lengths(1024, device_type="cuda", forbid_max=True),
+            seq_lens=None,
+        )
+        self.assertEqual(variants.select(non_cpu_mirror), "sparse")
 
 
 if __name__ == "__main__":
