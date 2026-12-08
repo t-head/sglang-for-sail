@@ -409,6 +409,38 @@ class TestNixlTransferWorker(CustomTestCase):
         with self.assertRaises(SystemExit):
             mgr.transfer_worker(queue)
 
+    def test_qsa_mode_rejection_posts_no_writes_and_keeps_worker_alive(self):
+        for decode_mode in (None, "sparse"):
+            with self.subTest(decode_mode=decode_mode):
+                mgr, healthy = self._make_manager(31), self._make_manager(32)
+                mgr.qsa_attention_mode = "dense"
+                mgr.decode_kv_args_table["agent"].qsa_attention_mode = decode_mode
+                peer = healthy.decode_kv_args_table["agent"]
+                peer.qsa_attention_mode = "dense"
+                mgr.decode_kv_args_table["healthy"] = peer
+                transfer = healthy.transfer_infos[32].pop("agent")
+                transfer.agent_name = "healthy"
+                mgr.transfer_infos[32] = {"healthy": transfer}
+                mgr.request_status.update(healthy.request_status)
+                mgr.req_to_decode_prefix_len.update(healthy.req_to_decode_prefix_len)
+                mgr.send_kvcache = MagicMock(return_value="kv")
+                mgr.maybe_send_extra = MagicMock()
+                mgr.send_aux = MagicMock(return_value="aux")
+                mgr._reload_invalidated_peers = MagicMock()
+                mgr.agent.check_xfer_state = lambda handle: "DONE"
+                chunks = [self._make_chunk(room, [1], True) for room in (31, 32)]
+                queue = SimpleNamespace(
+                    get=MagicMock(side_effect=[*chunks, SystemExit()])
+                )
+                with self.assertRaises(SystemExit):
+                    mgr.transfer_worker(queue)
+                self.assertEqual(mgr.request_status[31], KVPoll.Failed)
+                self.assertIn("QSA attention mode mismatch", mgr.failure_records[31])
+                self.assertEqual(mgr.request_status[32], KVPoll.Success)
+                mgr.send_kvcache.assert_called_once()
+                mgr.send_aux.assert_called_once()
+                mgr.maybe_send_extra.assert_not_called()
+
     @staticmethod
     def _record_device_bind(order):
         """Patch the worker's device lookup so set_device records into `order`."""

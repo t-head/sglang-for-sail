@@ -94,8 +94,21 @@ def is_qwen_qsa(config) -> bool:
     return parse_qsa_profile(config) is not None
 
 
+def use_dense_fa3(prefill_backend: str, decode_backend: str) -> bool:
+    """Explicit SAIL dense override; mixed backend pairs retain QSA."""
+    from sglang.srt.environ import envs
+    from sglang.srt.utils.device import is_sail
+
+    return (
+        envs.SGLANG_SAIL_QSA_FA3_DENSE_ATTN.get()
+        and prefill_backend == decode_backend == "fa3"
+        and is_sail()
+    )
+
+
 __all__ = [
     "QSAProfile",
     "is_qwen_qsa",
     "parse_qsa_profile",
+    "use_dense_fa3",
 ]

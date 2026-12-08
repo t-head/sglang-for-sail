@@ -26,6 +26,8 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    QSAAttentionModeMismatch,
+    qsa_attention_mode_mismatch,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_WATERMARK_WAIT_S,
@@ -380,6 +382,7 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
     dst_aux_item_lens: Optional[List[int]] = None
+    qsa_attention_mode: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -442,6 +445,7 @@ class KVArgsRegisterInfo:
             dst_kv_layer_ids=dst_kv_layer_ids,
             # msg[20:22] are the layer-id frames above; DCP trails them.
             step5_layout=msg[26] if len(msg) > 26 else b"",
+            qsa_attention_mode=msg[27].decode("ascii") if len(msg) > 27 else None,
             dst_dcp_size=(
                 int(msg[22].decode("ascii")) if len(msg) > 22 and msg[22] != b"" else 1
             ),
@@ -1750,6 +1754,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                     assert req.agent_name in self.decode_kv_args_table
                     dst_info = self.decode_kv_args_table[req.agent_name]
+                    mismatch = qsa_attention_mode_mismatch(
+                        getattr(self, "qsa_attention_mode", None),
+                        getattr(dst_info, "qsa_attention_mode", None),
+                    )
+                    if mismatch is not None:
+                        raise QSAAttentionModeMismatch(mismatch)
                     self.validate_aux_buffers(
                         dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
                     )
@@ -2150,6 +2160,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         agent_name = decode_kv_args.agent_name
         if agent_name in self.decode_kv_args_table:
             logger.info(f"Peer {agent_name} was already registered, ignoring.")
+            return
+        mismatch = qsa_attention_mode_mismatch(
+            getattr(self, "qsa_attention_mode", None),
+            getattr(decode_kv_args, "qsa_attention_mode", None),
+        )
+        if mismatch is not None:
+            # Retain the verdict and peer address so the transfer worker can
+            # fail its requests before posting any KV/state/aux writes.
+            self._state_layout_rejections[agent_name] = mismatch
+            self.decode_kv_args_table[agent_name] = decode_kv_args
+            logger.error("Rejecting decode peer %s: %s", agent_name, mismatch)
             return
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
@@ -3732,7 +3753,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             str(self.dcp_rank).encode("ascii"),
             packed_state_data_lens,
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
-            *([layout] if (layout := encode_step5_pd_layout(self.kv_args)) else []),
+            *self._receiver_registration_tail(encode_step5_pd_layout(self.kv_args)),
         ]
 
     def build_receiver_metadata_message(
