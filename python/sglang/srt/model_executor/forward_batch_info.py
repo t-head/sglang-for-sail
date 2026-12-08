@@ -588,6 +588,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
     residual_stream: Optional[ResidualStream] = None
+    model_output_pruned_to_last: bool = False
 
     # For two-batch overlap
     tbo_split_seq_index: Optional[int] = None
