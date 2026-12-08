@@ -26,6 +26,65 @@ class ExpandPrefillCausallyResult(msgspec.Struct):
     req_pool_indices_repeated: torch.Tensor
 
 
+@triton.jit(
+    do_not_specialize=["num_rows"],
+    do_not_specialize_on_alignment=["num_rows"],
+)
+def _expand_uniform_causal_rows(
+    seq_lens,
+    req_pool_indices,
+    out_lens,
+    out_reqs,
+    num_rows,
+    LENS_STRIDE: tl.constexpr,
+    REQS_STRIDE: tl.constexpr,
+    ROWS_PER_REQ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < num_rows
+    request = row // ROWS_PER_REQ
+    offset = row % ROWS_PER_REQ - (ROWS_PER_REQ - 1)
+    length = tl.load(seq_lens + request * LENS_STRIDE, mask=valid, other=0)
+    owner = tl.load(req_pool_indices + request * REQS_STRIDE, mask=valid, other=0)
+    tl.store(out_lens + row, length + offset, mask=valid)
+    tl.store(out_reqs + row, owner, mask=valid)
+
+
+def try_expand_uniform_causal_rows(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    bs: int,
+    rows_per_request: int,
+) -> Optional[ExpandPrefillCausallyResult]:
+    if not (
+        bs > 0
+        and rows_per_request > 0
+        and seq_lens.is_cuda
+        and seq_lens.device == req_pool_indices.device
+        and seq_lens.shape == req_pool_indices.shape == (bs,)
+        and seq_lens.dtype in (torch.int32, torch.int64)
+        and req_pool_indices.dtype in (torch.int32, torch.int64)
+    ):
+        return None
+    num_rows = bs * rows_per_request
+    out_lens = seq_lens.new_empty((num_rows,))
+    out_reqs = req_pool_indices.new_empty((num_rows,))
+    block = 128
+    _expand_uniform_causal_rows[(triton.cdiv(num_rows, block),)](
+        seq_lens,
+        req_pool_indices,
+        out_lens,
+        out_reqs,
+        num_rows,
+        seq_lens.stride(0),
+        req_pool_indices.stride(0),
+        rows_per_request,
+        block,
+    )
+    return ExpandPrefillCausallyResult(out_lens, out_reqs)
+
+
 class ExpandPrefillCausally:
     @classmethod
     def execute(cls, *args, **kwargs) -> ExpandPrefillCausallyResult:

@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     ExpandPrefillCausally,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    try_expand_uniform_causal_rows,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -5298,6 +5299,13 @@ class DeepseekV4AttnBackend(
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
     ):
+        if is_sail():
+            expanded = try_expand_uniform_causal_rows(
+                seq_lens, req_pool_indices, bs, qo_len
+            )
+            if expanded is not None:
+                return expanded.seq_lens_casual, expanded.req_pool_indices_repeated
+
         seq_lens_casual = seq_lens[:, None] + torch.arange(
             -qo_len + 1, 1, **self.cuda_int32_kwargs
         )
