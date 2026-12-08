@@ -3536,6 +3536,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         *,
         boundary_pre_from_prev: Optional[bool] = None,
         boundary_mhc_fusions: bool = True,
+        draft_redundant_experts: int = 0,
     ) -> None:
         super().__init__()
         self.hc_stats_stream = hc_stats_stream
@@ -3577,6 +3578,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
             is_deepseek_v4=True,
+            draft_redundant_experts=draft_redundant_experts,
             vl_correction_bias=config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False),
