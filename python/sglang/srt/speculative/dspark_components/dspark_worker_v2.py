@@ -374,6 +374,22 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
+        self._draft_force_topk = envs.SGLANG_DSPARK_DRAFT_FORCE_TOPK.get()
+        if self._draft_force_topk < 0:
+            raise ValueError("SGLANG_DSPARK_DRAFT_FORCE_TOPK must be nonnegative.")
+        if self._draft_force_topk and (
+            markov_head is None
+            or markov_head.vocab_shard is not None
+            or self._greedy_draft
+            or envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get()
+            or self._acceptance_estimator is not None
+            or (self._simulate_acc_len > 0 and envs.SGLANG_SIMULATE_ACC_GREEDY.get())
+        ):
+            raise ValueError(
+                "SGLANG_DSPARK_DRAFT_FORCE_TOPK requires an unsharded Markov sampler "
+                "without greedy-only draft, INT8 walk, an online acceptance estimator, "
+                "or simulated greedy acceptance."
+            )
         self._sharded_accept = (
             is_hip()
             and not self._greedy_draft
@@ -401,6 +417,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             sharded_accept=self._sharded_accept,
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
             acceptance_estimator=self._acceptance_estimator,
+            force_topk=self._draft_force_topk,
         )
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
@@ -707,6 +724,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
+            force_topk=self._draft_force_topk,
         )
 
     def clear_cache_pool(self):
