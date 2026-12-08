@@ -2571,6 +2571,11 @@ class DeepseekV4AttnBackend(
             out_loc=out_cache_loc,
             need_compress=True,
             num_groups=bs,
+            reuse_uniform_verify_pages=(
+                not is_ragged
+                and num_draft_tokens == 4
+                and out_cache_loc.shape[0] == num_q_tokens
+            ),
         )
         indexer_request_indices = req_pool_indices_repeated
         if is_sail():
@@ -5331,6 +5336,7 @@ class DeepseekV4AttnBackend(
         num_groups: Optional[int] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
+        reuse_uniform_verify_pages: bool = False,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -5352,6 +5358,12 @@ class DeepseekV4AttnBackend(
             )
 
             build_pages = build_page_table_positions_small
+            if (
+                reuse_uniform_verify_pages
+                and is_sail()
+                and torch.cuda.get_device_capability(seq_lens_casual.device) == (8, 9)
+            ):
+                build_pages = functools.partial(build_pages, reuse_request_pages=True)
         prep = build_pages(
             req_to_token=req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,

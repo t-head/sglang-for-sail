@@ -734,6 +734,53 @@ def _small_page_table(
     tl.store(PAGES + row * NUM_PAGES + p, slot // PAGE_SIZE, mask=p < NUM_PAGES)
 
 
+@triton.jit
+def _small_page_table_four_rows(
+    REQ_TO_TOKEN,
+    REQS,
+    LENS,
+    OUT_LENS,
+    POS,
+    PAGES,
+    SWA,
+    STRIDE: tl.constexpr,
+    NUM_PAGES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    group, tile = tl.program_id(0) * 4, tl.program_id(1)
+    p = tile * BLOCK + tl.arange(0, BLOCK)
+    valid = p < NUM_PAGES
+    offset = p.to(tl.int64) * PAGE_SIZE
+    owner0 = tl.load(REQS + group).to(tl.int64)
+    slot0 = tl.load(REQ_TO_TOKEN + owner0 * STRIDE + offset, mask=valid, other=0).to(
+        tl.int32
+    )
+    page0 = slot0 // PAGE_SIZE
+
+    for i in tl.static_range(4):
+        row = group + i
+        if tile == 0:
+            length = tl.load(LENS + row).to(tl.int32)
+            tl.store(OUT_LENS + row, length)
+            tl.store(POS + row, length - 1)
+            tl.store(SWA + row, tl.minimum(length, WINDOW))
+        if i == 0:
+            page = page0
+        else:
+            owner = tl.load(REQS + row).to(tl.int64)
+            # Check the current owners on every replay, including padded rows.
+            if owner == owner0:
+                page = page0
+            else:
+                slot = tl.load(
+                    REQ_TO_TOKEN + owner * STRIDE + offset, mask=valid, other=0
+                ).to(tl.int32)
+                page = slot // PAGE_SIZE
+        tl.store(PAGES + row * NUM_PAGES + p, page, mask=valid)
+
+
 def build_page_table_positions_small(
     *,
     req_to_token,
@@ -742,6 +789,7 @@ def build_page_table_positions_small(
     max_seq_len,
     page_size,
     swa_window,
+    reuse_request_pages=False,
 ):
     assert page_size > 0 and page_size & (page_size - 1) == 0
     rows = seq_lens_casual.numel()
@@ -749,7 +797,11 @@ def build_page_table_positions_small(
     kw = dict(device=seq_lens_casual.device, dtype=torch.int32)
     lengths, positions, swa = [torch.empty(rows, **kw) for _ in range(3)]
     table = torch.empty((rows, pages), **kw)
-    _small_page_table[(rows, triton.cdiv(pages, 256))](
+    grouped = reuse_request_pages and rows >= 32 and rows % 4 == 0 and pages >= 2048
+    kernel = _small_page_table_four_rows if grouped else _small_page_table
+    block = 128 if grouped else 256
+    grid = (rows // 4 if grouped else rows, triton.cdiv(pages, block))
+    kernel[grid](
         req_to_token,
         req_pool_indices_repeated,
         seq_lens_casual,
@@ -761,7 +813,7 @@ def build_page_table_positions_small(
         pages,
         page_size,
         swa_window,
-        256,
+        block,
     )
     return PageTablePositionsResult(
         seq_lens_casual=lengths,
