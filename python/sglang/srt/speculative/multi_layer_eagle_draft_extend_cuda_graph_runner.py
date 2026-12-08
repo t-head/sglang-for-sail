@@ -407,7 +407,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         )
         ret.topk_p, ret.topk_index = fast_sample(probs, num_samples=1)
 
-    def _run_step_body(self, forward_batch: ForwardBatch, num_tokens: int, bs: int):
+    def _run_step_body(self, forward_batch: ForwardBatch, num_tokens: int, bs: int, *, defer_topk: bool = False):
         """One draft step's body: model forward + chain-hidden write + top-k.
         Shared by the per-step capture and the single-CG multi-step capture."""
         buffers = self.buffers
@@ -435,7 +435,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         if buffers.draft_probs is not None:
             self._sample_draft_proposal(ret, bs)
-        else:
+        elif not defer_topk:
             self._compute_topk(ret, bs)
 
         forward_batch.out_cache_loc = output_cache_loc_backup
@@ -1050,14 +1050,48 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
                 r.deepep_adapter.capture(is_extend_in_batch=True)
             items.append((r, forward_batch, num_tokens, attn_backend))
 
+        from sglang.srt.utils.common import is_sail
+
+        # Measured small-batch Step5 greedy-chain buckets on M890P.
+        ppu_top1 = (
+            is_sail()
+            and torch.cuda.get_device_capability(self.device) == (8, 9)
+            and bs in (1, 2, 4, 8)
+            and 0 < self.captured_req_width <= 8
+            and buffers.draft_probs is None
+            and buffers.next_token_logits_buffer.dtype == torch.float32
+            and buffers.next_token_logits_buffer.shape[-1] == 128815
+            and all(type(r) is MultiLayerEagleDraftExtendCudaGraphRunner for r in runners)
+            and runners[0].model_runner.model_config.hf_config.architectures[0] == "Step5MTP"
+            and runners[0].topk == 1
+            and not self.eagle_worker.use_rejection_sampling
+            and runners[0].speculative_num_draft_tokens == self.speculative_num_steps + 1
+        )
+        if ppu_top1:
+            from sglang.kernels.ops.speculative.topk1 import step5_draft_top1_ppu
+
         def multi_step_fn():
             outs = []
             for i, (r, forward_batch, num_tokens, attn_backend) in enumerate(items):
                 attn_backend.init_forward_metadata_in_graph(forward_batch)
                 with forward_context(ForwardContext(attn_backend=attn_backend)):
-                    ret = r._run_step_body(forward_batch, num_tokens, bs)
+                    if ppu_top1:
+                        ret = r._run_step_body(forward_batch, num_tokens, bs, defer_topk=True)
+                        rotation = None
+                        if i < n - 1:
+                            rotation = (
+                                buffers.input_ids[: bs * self.captured_req_width],
+                                buffers.extend_start_loc[:bs],
+                                buffers.extend_seq_lens[:bs],
+                                buffers.select_index[:bs],
+                            )
+                        ret.topk_p, ret.topk_index = step5_draft_top1_ppu(
+                            r._select_step_logits(ret, bs), rotation=rotation
+                        )
+                    else:
+                        ret = r._run_step_body(forward_batch, num_tokens, bs)
                 outs.append(ret)
-                if i < n - 1:
+                if i < n - 1 and not ppu_top1:
                     rotate_input_ids(
                         buffers.input_ids[: bs * self.captured_req_width],
                         buffers.extend_start_loc[:bs],

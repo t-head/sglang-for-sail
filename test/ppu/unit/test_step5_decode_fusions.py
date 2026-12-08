@@ -16,6 +16,52 @@ from sglang.test.test_utils import CustomTestCase
     "requires an SM89 device",
 )
 class TestStep5DecodeFusions(CustomTestCase):
+    def test_draft_top1_rotates_short_rows_on_replay(self):
+        from sglang.kernels.ops.speculative.multi_layer_eagle import rotate_input_ids
+        from sglang.kernels.ops.speculative.topk1 import step5_draft_top1_ppu
+
+        logits = torch.zeros(8, 128815, device="cuda")
+        starts = torch.arange(8, device="cuda", dtype=torch.int32) * 6
+        lengths = torch.zeros_like(starts)
+        selected = starts.clone()
+        initial = torch.arange(48, device="cuda")
+        tokens = initial.clone()
+        reference = initial.clone()
+
+        def run():
+            expected = logits.softmax(-1).max(-1, keepdim=True)
+            rotate_input_ids(reference, starts, lengths, expected.indices, selected)
+            result = step5_draft_top1_ppu(
+                logits, rotation=(tokens, starts, lengths, selected)
+            )
+            return expected, result
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            expected, result = run()
+        for step in range(7):
+            logits.normal_()
+            logits[0, 1] = logits[0, 8193] = 30
+            logits[1, -1] = 40
+            logits[2, 11] = float("nan")
+            logits[3].fill_(-float("inf"))
+            lengths.copy_((torch.arange(8, device="cuda") + step) % 7)
+            selected.copy_(starts + (lengths - 1).clamp_min(0) // 2)
+            tokens.copy_(initial)
+            reference.copy_(initial)
+            graph.replay()
+            torch.testing.assert_close(
+                result[0], expected.values, rtol=0, atol=0, equal_nan=True
+            )
+            self.assertTrue(torch.equal(result[1], expected.indices))
+            self.assertTrue(torch.equal(tokens, reference))
+            last_p, last_i = step5_draft_top1_ppu(logits)
+            torch.testing.assert_close(
+                last_p, expected.values, rtol=0, atol=0, equal_nan=True
+            )
+            self.assertTrue(torch.equal(last_i, expected.indices))
+
     def test_router_preserves_ties_padding_and_nan_rows(self):
         torch.manual_seed(123)
         weight = torch.randn(352, 4096, device="cuda", dtype=torch.bfloat16) / 64
