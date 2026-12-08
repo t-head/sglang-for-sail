@@ -11,7 +11,10 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
-from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+from sglang.kernels.ops.speculative.dspark.markov_sample import (
+    MarkovSampleStep,
+    markov_sample_topk,
+)
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.environ import envs
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -137,6 +140,8 @@ class DraftParams(NamedTuple):
     greedy_mask: torch.Tensor
     # The temperature each step samples at: 0 on argmax rows.
     step_temperatures: torch.Tensor
+    top_ks: Optional[torch.Tensor] = None
+    top_ps: Optional[torch.Tensor] = None
 
 
 @functools.cache
@@ -150,6 +155,7 @@ def resolve_draft_params(
     bs: int,
     device: Optional[torch.device] = None,
     out: Optional[DraftParams] = None,
+    force_topk: int = 0,
 ) -> DraftParams:
     """Written into the ``[:bs]`` rows of ``out`` when given (the graph's
     static buffers), else into fresh tensors on ``device``."""
@@ -160,21 +166,44 @@ def resolve_draft_params(
             temperatures=torch.empty(bs, dtype=torch.float32, device=device),
             greedy_mask=torch.empty(bs, dtype=torch.bool, device=device),
             step_temperatures=torch.empty(bs, dtype=torch.float32, device=device),
+            top_ks=(
+                torch.empty(bs, dtype=torch.int32, device=device)
+                if force_topk
+                else None
+            ),
+            top_ps=(
+                torch.empty(bs, dtype=torch.float32, device=device)
+                if force_topk
+                else None
+            ),
         )
-    temperatures, greedy_mask, step_temperatures = (buf[:bs] for buf in out)
+    temperatures = out.temperatures[:bs]
+    greedy_mask = out.greedy_mask[:bs]
+    step_temperatures = out.step_temperatures[:bs]
+    top_ks = None if out.top_ks is None else out.top_ks[:bs]
+    top_ps = None if out.top_ps is None else out.top_ps[:bs]
     if sampling_info is None:
         temperatures.fill_(1.0)
         greedy_mask.fill_(True)
         step_temperatures.zero_()
+        if top_ks is not None:
+            top_ks.fill_(1)
+        if top_ps is not None:
+            top_ps.fill_(1)
     else:
         torch.clamp(
             sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
             min=1e-5,
             out=temperatures,
         )
-        torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
+        request_top_ks = sampling_info.top_ks.view(-1)[:bs]
+        torch.le(request_top_ks, 1, out=greedy_mask)
         torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
-    return DraftParams(temperatures, greedy_mask, step_temperatures)
+        if top_ks is not None:
+            top_ks.copy_(request_top_ks)
+        if top_ps is not None:
+            top_ps.copy_(sampling_info.top_ps.view(-1)[:bs])
+    return DraftParams(temperatures, greedy_mask, step_temperatures, top_ks, top_ps)
 
 
 # Arbitrary; how often the proposer logs its restage-skip count, in graph steps.
@@ -217,6 +246,9 @@ def _draft_step(
     step: int,
     logits_out: Optional[torch.Tensor],
     sharded_accept: bool,
+    force_topk: int = 0,
+    top_ks: Optional[torch.Tensor] = None,
+    top_ps: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     if logits_out is None and len(prev_tokens) == 1:
         # One greedy row, no logits kept: one kernel does the GEMV, add and argmax.
@@ -233,6 +265,24 @@ def _draft_step(
         prev_tokens, hidden_states=hidden_states, state=state
     )
     shard = markov_head.vocab_shard
+    if force_topk:
+        assert shard is None and logits_out is not None
+        assert top_ks is not None and top_ps is not None
+        return (
+            markov_sample_topk(
+                base_logits=base_logits,
+                bias=bias,
+                temperatures=temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                force_topk=force_topk,
+                key=noise.key,
+                offset=noise.offset,
+                step=step,
+                logits_out=logits_out,
+            ),
+            state,
+        )
     sharded = (
         {}
         if shard is None
@@ -270,6 +320,9 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    force_topk: int = 0,
+    top_ks: Optional[torch.Tensor] = None,
+    top_ps: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
@@ -297,6 +350,9 @@ def draft_markov_block(
             step=step,
             logits_out=None if greedy_draft else logits_out[:, step],
             sharded_accept=sharded_accept,
+            force_topk=force_topk,
+            top_ks=top_ks,
+            top_ps=top_ps,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -318,9 +374,13 @@ def sample_draft_block(
     tp_sync: SpecTpSync,
     greedy_draft: bool,
     sharded_accept: bool = False,
+    force_topk: int = 0,
 ) -> DraftBlockResult:
     params = resolve_draft_params(
-        sampling_info=sampling_info, bs=base_logits.shape[0], device=device
+        sampling_info=sampling_info,
+        bs=base_logits.shape[0],
+        device=device,
+        force_topk=force_topk,
     )
     draft_tokens, step_logits = draft_markov_block(
         markov_head=markov_head,
@@ -332,6 +392,9 @@ def sample_draft_block(
         tp_sync=tp_sync,
         greedy_draft=greedy_draft,
         sharded_accept=sharded_accept,
+        force_topk=force_topk,
+        top_ks=params.top_ks,
+        top_ps=params.top_ps,
     )
     return DraftBlockResult(
         draft_tokens=draft_tokens,
@@ -347,6 +410,7 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
+    _force_topk: int = 0
     _staged_params_key = None
     num_staged_params_skips = 0
     num_staged_params_calls = 0
@@ -366,6 +430,7 @@ class DraftBlockProposer:
         sharded_accept: bool = False,
         dp_moe_sync: bool = False,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+        force_topk: int = 0,
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
@@ -378,6 +443,7 @@ class DraftBlockProposer:
         self._tp_sync = tp_sync
         self._greedy_draft = greedy_draft
         self._sharded_accept = sharded_accept
+        self._force_topk = force_topk
         self._noise = DraftNoise(
             key=draft_noise_key(random_seed),
             offset=torch.zeros(
@@ -401,8 +467,7 @@ class DraftBlockProposer:
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
-        # (sampler, bs, temperatures, top_ks) last staged: SamplingBatchInfo rebinds
-        # these tensors when the batch changes, never edits them in place
+        # Track tensor identities; SamplingBatchInfo rebinds tensors on batch changes.
         self._staged_params_key: Optional[tuple] = None
         self.num_staged_params_skips = 0
         self.num_staged_params_calls = 0
@@ -421,19 +486,22 @@ class DraftBlockProposer:
 
     def _stage_sampling_params(self, draft_sampler, *, bs: int, sampling_info) -> None:
         """The draft graph's sampling params, restaged only when the sampler, bs or
-        the batch's temperature / top-k tensors changed since the last stage."""
+        the batch's sampling tensors changed since the last stage."""
         key = (
             draft_sampler,
             bs,
             None if sampling_info is None else sampling_info.temperatures,
             None if sampling_info is None else sampling_info.top_ks,
+            sampling_info.top_ps
+            if sampling_info is not None and self._force_topk
+            else None,
         )
         staged = self._staged_params_key
         self.num_staged_params_calls += 1
         skip = (
             staged is not None
             and staged[1] == bs
-            and all(staged[i] is key[i] for i in (0, 2, 3))
+            and all(staged[i] is key[i] for i in (0, 2, 3, 4))
         )
         self.num_staged_params_skips += skip
         if self.num_staged_params_calls % STAGED_PARAMS_LOG_EVERY == 0:
@@ -529,6 +597,7 @@ class DraftBlockProposer:
                 tp_sync=self._tp_sync,
                 greedy_draft=self._greedy_draft,
                 sharded_accept=self._sharded_accept,
+                force_topk=self._force_topk,
             )
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(

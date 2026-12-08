@@ -23,6 +23,73 @@ _PHILOX_ROUNDS = 10
 _ROUND_CODE = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 
 
+def markov_sample_topk(
+    *,
+    base_logits: torch.Tensor,
+    bias: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    force_topk: int,
+    key: int,
+    offset: torch.Tensor,
+    step: int,
+    logits_out: torch.Tensor,
+) -> torch.Tensor:
+    """Sample from a vocab-wide TopK, then truncate the temperature-scaled mass.
+
+    Keep the unscaled surviving logits so Verify's draft softmax sees exactly
+    this support. All intermediates have fixed shapes for graph replay.
+    """
+    width = bias.shape[1]
+    assert 0 < width <= base_logits.shape[1] and force_topk > 0
+    assert logits_out.shape == base_logits.shape
+    # Match MarkovSampleStep's rounding before selecting candidates.
+    corrected = (base_logits[:, :width].float() + bias.float()).to(logits_out.dtype)
+    values, indices = torch.topk(corrected, min(force_topk, width), dim=-1, sorted=True)
+    greedy = (temperatures == 0).unsqueeze(1)
+    scaled = values.float() / torch.where(greedy, 1.0, temperatures.unsqueeze(1))
+    probs = torch.softmax(scaled, dim=-1)
+    # Keep the first candidate that brings the cumulative mass up to top-p.
+    preceding_mass = probs.cumsum(dim=-1)[:, :-1]
+    drop = (top_ps < 1).unsqueeze(1) & (preceding_mass >= top_ps.unsqueeze(1))
+    # Request top-k intersects top-p; it does not change the mass used to
+    # find the nucleus within the forced shortlist.
+    ranks = torch.arange(1, values.shape[1], device=values.device)
+    drop |= (top_ks > 0).unsqueeze(1) & (ranks >= top_ks.unsqueeze(1))
+    values = torch.cat(
+        (values[:, :1], values[:, 1:].masked_fill(drop, -torch.inf)), dim=1
+    )
+
+    # Preserve the lowest-token-ID tie rule and a one-hot proposal for greedy
+    # rows, even if topk chose a different tied token at the cutoff.
+    greedy_ids = corrected.argmax(dim=-1, keepdim=True)
+
+    logits_out.fill_(-torch.inf)
+    logits_out.scatter_(1, indices, values.masked_fill(greedy, -torch.inf))
+    logits_out.scatter_(
+        1,
+        greedy_ids,
+        torch.where(
+            greedy, corrected.gather(1, greedy_ids), logits_out.gather(1, greedy_ids)
+        ),
+    )
+
+    picked = MarkovSampleStep.execute(
+        base_logits=values,
+        bias=torch.zeros_like(values),
+        temperatures=temperatures,
+        key=key,
+        offset=offset,
+        step=step,
+        step_dtype=logits_out.dtype,
+        has_sampled_rows=True,
+    )
+    return torch.where(
+        greedy, greedy_ids, indices.gather(1, picked.unsqueeze(1))
+    ).squeeze(1)
+
+
 @triton.jit
 def _round_to_step_dtype(value, ROUND: tl.constexpr):
     if ROUND == 1:
