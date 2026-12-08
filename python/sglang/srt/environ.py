@@ -2822,6 +2822,8 @@ class Envs:
     )
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
+    # Experimental M890P FP4 source scoring with fused candidate block maxima.
+    SGLANG_OPT_DSV41_TIRX_INDEXER_BLOCKMAX = EnvBool(False)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
     SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)
     # Vectorized paged k-cache dequant (bit-identical to the legacy Triton kernel,

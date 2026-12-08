@@ -140,7 +140,18 @@ def amax_topk_blocks(
         rows, -(-max_seq_len // (4 * block)) * 4, dtype=torch.float32
     )
     amax8_varlen(logits, seq_lens, out=keys)
-    blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
+    return topk_blocks_from_maxima(keys, nblocks, topk_blocks)
+
+
+def topk_blocks_from_maxima(
+    keys: torch.Tensor, nblocks: torch.Tensor, topk_blocks: int
+) -> torch.Tensor:
+    """Select from precomputed maxima, with the newest block already pinned."""
+    blocks = torch.empty(
+        keys.shape[0], topk_blocks, dtype=torch.int32, device=keys.device
+    )
+    # Keep the same selector and tie handling as the unfused source path.
+    keys = keys.float()
     topk_transform_paged(keys, nblocks, None, blocks, 1)
     return blocks
 

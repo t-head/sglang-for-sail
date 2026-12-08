@@ -13,6 +13,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
     candidate_row_lens,
+    topk_blocks_from_maxima,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import (
     CANDIDATE_BLOCK_SIZE,
@@ -23,6 +24,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.kernels.ops.attention.dsv4.tirx_blockmax_sail import TirxBlockMaxScorer
 from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_candidates,
     topk_transform_paged,
@@ -130,6 +132,7 @@ class SparseTableBackend:
         self.page_size = page_size
         self.topk_blocks = candidate_topk_blocks
         self.alt_stream = torch.cuda.Stream()
+        self._tirx_blockmax = TirxBlockMaxScorer()
         self._cached_row_ids: Optional[torch.Tensor] = None
         # captured graphs keep reading the buffers they saw
         self._retired_cached_row_ids: list = []
@@ -288,16 +291,30 @@ class SparseTableBackend:
         if isinstance(metadata.deep_gemm_metadata, list):
             return self._publish_decode_chunked(inputs, data, seq_lens)
         q, lens, table, indices = data.paged_logits_args(metadata)
-        logits = deep_gemm_fp4_paged_mqa_logits(
-            q,
-            data.k_cache,
-            data.weights,
-            lens,
-            table,
-            metadata.deep_gemm_metadata,
-            metadata.max_compressed_seq_len,
-            indices=indices,
-        )
+        fused = None
+        if inputs.is_verify and metadata.rows_per_request == 4:
+            fused = self._tirx_blockmax(
+                q,
+                data.k_cache,
+                data.weights,
+                lens,
+                table,
+                indices,
+                metadata.max_compressed_seq_len,
+            )
+        if fused is None:
+            logits = deep_gemm_fp4_paged_mqa_logits(
+                q,
+                data.k_cache,
+                data.weights,
+                lens,
+                table,
+                metadata.deep_gemm_metadata,
+                metadata.max_compressed_seq_len,
+                indices=indices,
+            )
+        else:
+            logits, maxima, fused_counts = fused
         main_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(main_stream)
         # The block-selection chain reads logits after the main stream moves on.
@@ -322,7 +339,14 @@ class SparseTableBackend:
         # per row: block count for the block top-k, sparse-row length for the consumers
         with torch.cuda.stream(self.alt_stream):
             nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
-            blocks = amax_topk_blocks(logits, seq_lens, nblocks, self.topk_blocks)
+            if fused is None:
+                blocks = amax_topk_blocks(logits, seq_lens, nblocks, self.topk_blocks)
+            else:
+                # Padded request owners already have zero lengths in PPU
+                # metadata; both the scorer and schedule see the same rows.
+                maxima.record_stream(self.alt_stream)
+                fused_counts.record_stream(self.alt_stream)
+                blocks = topk_blocks_from_maxima(maxima, fused_counts, self.topk_blocks)
             # in place: ascending, INT32_MAX padded, plus the blocks as pool slots / 8
             phys_blocks = sort_candidate_blocks(
                 blocks,
