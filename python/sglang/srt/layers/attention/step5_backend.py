@@ -514,20 +514,6 @@ class Step5AttentionBackend(AttentionBackend):
             starts, ends, boundaries = query_group_spans(
                 lengths=lengths, query_group=query_group
             )
-            batch = len(lengths)
-            totals = [p + n for p, n in zip(prefixes, lengths)][: fb.batch_size]
-            staged64 = async_h2d(
-                np.concatenate(
-                    (
-                        np.asarray(prefixes, dtype=np.int64),
-                        np.asarray(lengths, dtype=np.int64),
-                        boundaries[:-1],
-                        np.asarray(totals, dtype=np.int64),
-                    )
-                ),
-                dtype=torch.int64,
-                device=device,
-            )
             staged32 = async_h2d(
                 np.concatenate(
                     (
@@ -540,8 +526,6 @@ class Step5AttentionBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=device,
             )
-            spans = staged64[: 3 * batch].view(3, batch)
-            totals_t = staged64[3 * batch :]
             query_start_loc = staged32[: len(boundaries)]
             group_start = staged32[len(boundaries) : len(boundaries) + len(starts)]
             group_end = staged32[
@@ -550,40 +534,53 @@ class Step5AttentionBackend(AttentionBackend):
                 + len(ends)
             ]
             valid_rows = staged32[-1:]
-            token_requests = torch.repeat_interleave(
-                torch.arange(len(lengths), device=device),
-                spans[1],
-                output_size=int(boundaries[-1]),
-            )
-            requests = compression_inputs["request_slots"][token_requests].to(
-                torch.int32
-            )
-            positions = (
-                spans[0, token_requests]
-                + torch.arange(int(boundaries[-1]), device=device)
-                - spans[2, token_requests]
-            ).to(torch.int32)
-            positions = torch.where(requests != 0, positions, 0)
-            torch._assert_async(
-                ((requests == 0) | (fb.positions == positions)).all(),
-                "Step5 positions differ from native packed spans",
-            )
-            if not (
+            check_loc = not (
                 is_cp_active(forward_batch)
-                and isinstance(
-                    forward_batch.attn_cp_metadata,
-                    InterleaveContextParallelMetadata,
-                )
+                and isinstance(forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata)
+            )
+            if (
+                is_sail() and fb.positions.is_contiguous()
+                and fb.positions.numel() == int(boundaries[-1])
+                and (not check_loc or (
+                    fb.out_cache_loc.is_contiguous()
+                    and fb.out_cache_loc.numel() == int(boundaries[-1])
+                ))
             ):
-                # Interleave CP truncates out_cache_loc to the extend rows and
-                # writes gathered full-batch K/V instead of local rows.
-                torch._assert_async(
-                    (
-                        fb.out_cache_loc
-                        == req_to_token[requests.long(), positions.long()]
-                    ).all(),
-                    "Step5 write locations differ from FULL mapping",
+                from sglang.kernels.ops.attention.step5.csa_metadata import prefill_query_rows
+
+                requests, positions = prefill_query_rows(
+                    compression_inputs, req_to_token, fb.positions,
+                    fb.out_cache_loc if check_loc else None, max(lengths, default=0),
                 )
+            else:
+                token_requests = torch.repeat_interleave(
+                    torch.arange(len(lengths), device=device),
+                    compression_inputs["input_lengths"],
+                    output_size=int(boundaries[-1]),
+                )
+                requests = compression_inputs["request_slots"][token_requests].to(
+                    torch.int32
+                )
+                positions = (
+                    compression_inputs["input_start_positions"][token_requests]
+                    + torch.arange(int(boundaries[-1]), device=device)
+                    - compression_inputs["input_start_rows"][token_requests]
+                ).to(torch.int32)
+                positions = torch.where(requests != 0, positions, 0)
+                torch._assert_async(
+                    ((requests == 0) | (fb.positions == positions)).all(),
+                    "Step5 positions differ from native packed spans",
+                )
+                if check_loc:
+                    # Interleave CP truncates out_cache_loc to the extend rows and
+                    # writes gathered full-batch K/V instead of local rows.
+                    torch._assert_async(
+                        (
+                            fb.out_cache_loc
+                            == req_to_token[requests.long(), positions.long()]
+                        ).all(),
+                        "Step5 write locations differ from FULL mapping",
+                    )
             width = max(
                 1,
                 (max((p + n for p, n in zip(prefixes, lengths)), default=0) + 7) // 8,
@@ -615,6 +612,8 @@ class Step5AttentionBackend(AttentionBackend):
                     ),
                 )
             if self.fp8_full_kv:
+                totals = [p + n for p, n in zip(prefixes, lengths)][: fb.batch_size]
+                totals_t = async_h2d(totals, dtype=torch.int64, device=device)
                 pages, page_map = step5_fp8_prefill_pages(
                     req_to_token,
                     fb.req_pool_indices,

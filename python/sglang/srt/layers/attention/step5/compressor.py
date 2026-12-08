@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from sglang.kernels.ops.attention.step5 import is_ppu_device
 from sglang.kernels.ops.attention.step5.csa_ring import AppendRingPlan, append_ring
 from sglang.srt.layers.attention.step5.metadata import Step5IndexerMetadata
 from sglang.srt.utils.common import async_h2d
@@ -45,6 +46,23 @@ def build_prefill_compression_inputs(
     if source > 2**31 - 1:
         raise ValueError("CSA append packed input exceeds int32")
     device = req_to_token.device
+    max_regions = max(((base % 8 + length) // 8 for base, _, length in rows), default=0)
+    if 0 < len(rows) <= 128 and is_ppu_device(device):
+        from sglang.kernels.ops.attention.step5.csa_metadata import prefill_region_plan
+
+        raw = torch.as_tensor(request_slots, device=device).contiguous()
+        bases, sources, lengths = async_h2d(
+            list(zip(*rows)), dtype=torch.int64, device=device
+        ).unbind(0)
+        slots, active, admitted, count, writes = prefill_region_plan(
+            raw, bases, lengths, req_to_token, compressed_index_key_pages, max_regions
+        )
+        return dict(
+            request_slots=slots, input_start_positions=bases, input_start_rows=sources,
+            input_lengths=lengths, request_active=active, request_mapping_valid=admitted,
+            request_count_valid=count, compressed_key_write_indices=writes,
+            num_input_tokens=source, region_aligned_prefill=all(base % 8 == 0 for base in prefix_lengths),
+        )
     raw_slots = torch.as_tensor(request_slots, dtype=torch.int64, device=device)
     slots = raw_slots.clamp(0, req_to_token.shape[0] - 1)
     packed = async_h2d(rows, dtype=torch.int64, device=device).reshape(-1, 3)
@@ -53,7 +71,6 @@ def build_prefill_compression_inputs(
     uses = torch.zeros(req_to_token.shape[0], dtype=torch.int32, device=device)
     uses.scatter_add_(0, slots, active.to(torch.int32))
     admitted = (raw_slots == slots) & (uses[slots] == 1)
-    max_regions = max(((row[0] % 8 + row[2]) // 8 for row in rows), default=0)
     region = torch.arange(max_regions, device=device)[:, None]
     offsets = torch.arange(8, device=device)
     logical = (bases // 8 + region) * 8
@@ -79,6 +96,7 @@ def build_prefill_compression_inputs(
         request_count_valid=torch.ones(1, dtype=torch.bool, device=device),
         compressed_key_write_indices=(first // 8).contiguous(),
         num_input_tokens=source,
+        region_aligned_prefill=all(base % 8 == 0 for base in prefix_lengths),
     )
 
 
@@ -130,6 +148,7 @@ def compress_index_keys(
         count_valid=batch.request_count_valid,
         physical_regions=batch.compressed_key_write_indices,
         max_regions=batch.compressed_key_write_indices.shape[0],
+        region_aligned_prefill=batch.region_aligned_prefill,
         enabled=enabled,
         success=success,
     )

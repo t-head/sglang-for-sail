@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.step5 import is_ppu_device
+
 
 def native_fp8_encoding(device: torch.device) -> bool:
     """Whether the backend can assemble E4M3 converts natively (sm89 and newer)."""
@@ -252,17 +254,30 @@ def _compress(
     ASSERT_SUCCESS: tl.constexpr,
     CAPACITY: tl.constexpr,
     ROWS: tl.constexpr,
+    RING_BLOCK: tl.constexpr,
     FUSE_WRITE: tl.constexpr,
     Z_ROW: tl.constexpr,
     USE_NATIVE_FP8: tl.constexpr,
+    ALIGNED_PREFILL: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     region_offset, row = tl.program_id(0), tl.program_id(1)
-    if ADMIT:
+    if ALIGNED_PREFILL:
+        # All regions use current K/Z. Each CTA reads immutable admission
+        # inputs; only region zero publishes per-request state.
+        live = tl.load(active + row) != 0
+        valid = tl.load(count_valid) != 0
+        ok = live & valid & (tl.load(admitted + row) != 0)
+        if region_offset == 0:
+            row_ok = valid & (~live | ok)
+            tl.store(enabled + row, ok)
+            tl.store(success + row, row_ok)
+            if ASSERT_SUCCESS:
+                tl.device_assert(row_ok, "Step5 CSA ring history failed")
+    elif ADMIT:
         # Exactly one CTA per request: admission and compression share its
         # register result. The fused path finishes all old-ring reads before
-        # writing in this same CTA. Multi-region prefill admits and writes in
-        # separate launches instead of racing/repeating them per region.
+        # writing in this same CTA.
         ok = _admit_row(
             row,
             slots,
@@ -288,7 +303,7 @@ def _compress(
             source = tl.load(sources + row).to(tl.int64)
             pos = region + tl.arange(0, 8)
             ch = tl.arange(0, 256)
-            history = pos < base
+            history = tl.full((8,), False, tl.int1) if ALIGNED_PREFILL else pos < base
             ring_offset = (slot * CAPACITY + pos % CAPACITY)[:, None] * 256 + ch[
                 None, :
             ]
@@ -340,13 +355,12 @@ def _compress(
                 + ch % 16
             )
             tl.store(paged + dest // 8 * 2048 + sw128, packed)
-    if FUSE_WRITE:
-        tl.static_assert(ADMIT)
+    if FUSE_WRITE and (ADMIT or region_offset == 0):
         if USE_PDL:
             # A forward without a completed region still writes current K.
             tl.extra.cuda.gdc_wait()
-        # A single CTA owns this request. Finish every old-ring read before
-        # publishing pending tokens, including rejected speculative positions.
+        # Only region zero can include positions before base. Once it finishes
+        # those reads, the other CTAs consume current inputs independently.
         tl.debug_barrier()
         _write_row(
             row,
@@ -361,7 +375,7 @@ def _compress(
             compression_logits_ring,
             tags,
             CAPACITY,
-            CAPACITY,
+            RING_BLOCK,
             Z_ROW,
         )
 
@@ -468,6 +482,7 @@ class AppendRingPlan:
     max_regions: int
     enabled: torch.Tensor
     success: torch.Tensor
+    region_aligned_prefill: bool = False
 
 
 def append_ring(
@@ -508,13 +523,32 @@ def append_ring(
     # constexpr branch is resolved (and the unused side DCE'd) at compile time.
     use_native_fp8 = native_fp8_encoding(index_key.device) if rows else False
     if rows:
+        aligned_prefill = (
+            plan.region_aligned_prefill
+            and max_regions > 1
+            and capacity in (8, 16)
+            and supports_fused_ring_append(index_key.device)
+            # A captured prefill bucket may replay with different prefixes.
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+        )
         fuse_write = (
             max_regions == 1
             and capacity == 16
             and rows <= 64
             and supports_fused_ring_append(index_key.device)
         )
-        if max_regions != 1:
+        # Keep verify regions parallel. Admission checks old tags once before
+        # region zero can overwrite them; a single-region CTA can do both.
+        fuse_short_append = (
+            0 < max_regions <= 4
+            and capacity <= 40
+            and not aligned_prefill
+            and is_ppu_device(index_key.device)
+            and supports_fused_ring_append(index_key.device)
+        )
+        fuse_write = fuse_write or fuse_short_append
+        if max_regions != 1 and not aligned_prefill:
             _admit[(rows,)](
                 slots,
                 bases,
@@ -550,16 +584,18 @@ def append_ring(
                 assert_success,
                 capacity,
                 rows,
-                fuse_write,
+                triton.next_power_of_2(capacity),
+                fuse_write or aligned_prefill,
                 compression_logits.stride(0),
                 use_native_fp8,
+                ALIGNED_PREFILL=aligned_prefill,
                 USE_PDL=use_pdl and fuse_write,
                 launch_pdl=use_pdl and fuse_write,
                 num_warps=8,
                 enable_fp_fusion=True,
                 debug=True,
             )
-        if not fuse_write:
+        if not (fuse_write or aligned_prefill):
             _write[(rows,)](
                 index_key,
                 compression_logits,

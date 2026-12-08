@@ -150,6 +150,8 @@ class Step5IndexerMetadata(msgspec.Struct, frozen=True, kw_only=True):
     compression_enabled: torch.Tensor  # bool [R], input AND layer-ring admission
     compression_success: torch.Tensor  # bool [R], success (including inert padding)
     selection_workspace: Step5SelectionWorkspace
+    # True only for host-planned prefill spans starting on R8 boundaries.
+    region_aligned_prefill: bool = False
     # Interleave-CP local layout: the fields above keep the full-batch packed
     # layout for compression, while select consumes the local q rows described
     # by this local Step5AttentionMetadata (its indexer_metadata query side).

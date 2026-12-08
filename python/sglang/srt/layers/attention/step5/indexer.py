@@ -327,7 +327,11 @@ class Step5Indexer(nn.Module):
         if metadata.selection_workspace.ppu_decode_scoring:
             scoring_weight_scale = self.weight_scale
         elif not self.fold_indexer_scale:
-            if metadata.selection_workspace.scoring_workspace is not None:
+            workspace = metadata.selection_workspace
+            if (
+                workspace.scoring_workspace is not None
+                or workspace.compact_scoring is not None
+            ):
                 scoring_weight_scale = self.weight_scale
             else:
                 index_weights = index_weights.float() * self.weight_scale
