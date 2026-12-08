@@ -136,6 +136,7 @@ class PrefillServerInfo:
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
+    qsa_attention_mode: Optional[str] = None
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
     # None when pipeline stages register different ones or ranks do not report them.
     state_wire: Optional[List[List[Optional[str]]]] = None
@@ -363,6 +364,7 @@ class CommonKVManager(BaseKVManager):
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.kv_layout = args.kv_layout
+        self.qsa_attention_mode = self._get_qsa_attention_mode(args, server_args)
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
@@ -1471,6 +1473,34 @@ class CommonKVManager(BaseKVManager):
                 f"PD retract rebootstrap /generate request errored for rid={rid}.",
             )
 
+    @staticmethod
+    def _get_qsa_attention_mode(args: KVArgs, server_args: ServerArgs) -> Optional[str]:
+        if StateType.QSA_COMPRESSED not in getattr(args, "state_types", ()):
+            return None
+        # Do not read runtime config on the default sparse path.
+        if envs.SGLANG_SAIL_QSA_FA3_DENSE_ATTN.get():
+            from sglang.srt.arg_groups.model_override_base import attention_backends_of
+            from sglang.srt.layers.attention.qsa.config import use_dense_fa3
+
+            if use_dense_fa3(*attention_backends_of(server_args)):
+                return "dense"
+        return "sparse"
+
+    def _check_qsa_attention_mode(self, info: PrefillServerInfo) -> None:
+        local = getattr(self, "qsa_attention_mode", None)
+        remote = info.qsa_attention_mode
+        if local is None and remote is None:
+            return
+        # Released peers without this field implement sparse QSA only.
+        remote = remote or "sparse"
+        if local != remote:
+            raise RuntimeError(
+                "QSA attention mode mismatch: "
+                f"prefill={remote}, decode={local}. Configure "
+                "SGLANG_SAIL_QSA_FA3_DENSE_ATTN consistently on both peers; "
+                "dense mode also requires --attention-backend fa3 on both."
+            )
+
     def _check_prefill_state_entries(self, info: PrefillServerInfo) -> None:
         """Refuse a prefill whose state entries cannot pair with this server's:
         its own stage when the stage counts match, else every prefill stage."""
@@ -1522,6 +1552,7 @@ class CommonKVManager(BaseKVManager):
             return False
 
         # Sanity checks
+        self._check_qsa_attention_mode(info)
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
@@ -1836,6 +1867,8 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
+        if getattr(self, "qsa_attention_mode", None) is not None:
+            payload["qsa_attention_mode"] = self.qsa_attention_mode
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
@@ -3279,6 +3312,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
         self.kv_layout: Optional[str] = None
+        self.qsa_attention_mode: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
@@ -3374,9 +3408,17 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_layout = data.get("kv_layout")
+        qsa_attention_mode = data.get("qsa_attention_mode")
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
+
+        if qsa_attention_mode not in (None, "dense", "sparse"):
+            return web.Response(text="Invalid QSA attention mode", status=400)
+        if self._registered_count and self.qsa_attention_mode != qsa_attention_mode:
+            return web.Response(
+                text="QSA attention mode differs across prefill ranks", status=400
+            )
 
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(
@@ -3397,6 +3439,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="Inconsistent prefill allocation policies", status=400
             )
         self.dsv41_spec_layout = dsv41_spec_layout
+        self.qsa_attention_mode = qsa_attention_mode
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
         self.decode_allocation_policy = policy
@@ -3513,6 +3556,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
                 kv_layout=self.kv_layout,
+                qsa_attention_mode=self.qsa_attention_mode,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
                 state_wire=self._state_wire(),
@@ -3529,6 +3573,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            if info.qsa_attention_mode is None:
+                payload.pop("qsa_attention_mode")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:

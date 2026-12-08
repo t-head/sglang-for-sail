@@ -1536,7 +1536,9 @@ class Qwen4ExpPLELayer(nn.Module):
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
     ) -> torch.Tensor:
-        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+        sp_active = layernorm_sp.runs_sp(
+            _get_ple_forward_mode(forward_batch), num_tokens=batch.physical_tokens
+        )
         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
         hidden_states = hidden_states[:hidden_rows]
         if self._prefetch_state is not None:
@@ -2072,10 +2074,12 @@ class Qwen4ExpAttentionDecoderLayer(
             is_nextn,
             build_stages=False,
         )
-        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, use_dense_fa3
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
+        from sglang.srt.runtime_context import attention_backends
 
         self.is_qsa = is_qwen_qsa(config)
+        self.use_dense_fa3 = self.is_qsa and use_dense_fa3(*attention_backends())
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2175,8 +2179,9 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        use_qsa = self.is_qsa and not self.use_dense_fa3
         overlap_indexer = (
-            self.is_qsa
+            use_qsa
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2206,7 +2211,7 @@ class Qwen4ExpAttentionDecoderLayer(
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
-        elif self.is_qsa:
+        elif use_qsa:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
                 from sglang.srt.layers.attention.qsa.glue import (
                     resolve_qsa_sparse_backend,
@@ -2476,7 +2481,9 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Optional[torch.Tensor]:
-        if not layernorm_sp.runs_sp(forward_batch.forward_mode):
+        if not layernorm_sp.runs_sp(
+            forward_batch.forward_mode, num_tokens=input_ids.shape[0]
+        ):
             return hidden_states
         capture = forward_batch.capture_hidden_mode
         if capture is None or not capture.need_capture():
