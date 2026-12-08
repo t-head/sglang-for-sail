@@ -206,7 +206,9 @@ class DSparkAttention(MqaAttentionBase):
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
-                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                fused_q_norm_rope(
+                    q, q_out, None, self.freqs_cis, positions, allow_direct_fp8=True
+                )
                 return q_out
             if not _is_npu:
                 fused_rope_inplace(
