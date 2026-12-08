@@ -16,6 +16,7 @@
 import atexit
 import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -114,11 +115,6 @@ if compile_threads < 1:
     compile_threads = 1
 
 # ======================= hgcc (device compiler) Flags ======================= #
-# No `-gencode`: hgcc takes `--gpu-architecture=ppu_XX` instead, and SAIL torch
-# emits that itself from the PYTORCH_SAIL_ARCH environment variable (see
-# torch.utils.cpp_extension._get_cuda_arch_flags). Passing a CUDA `-gencode` here
-# makes hgcc fail outright, so the arch selection is left entirely to
-# PYTORCH_SAIL_ARCH (`ppu_10`, `ppu_15`, `ppu_17`, or a semicolon-separated list).
 sgl_kernel_cuda_flags = [
     "-DNDEBUG",
     f"-DOPERATOR_NAMESPACE={operator_namespace}",
@@ -153,6 +149,13 @@ sgl_kernel_cuda_flags = [
     f"-Xcompiler={abi_flag}",
     abi_flag,
 ]
+
+# Older native Torch releases reject ppu_17 in their architecture parser.
+# HGCC accepts the full list in one flag and Torch honors an explicit target.
+sail_arches = re.split(r"[;,\s]+", os.environ.get("PYTORCH_SAIL_ARCH", "").strip())
+if "ppu_17" in sail_arches:
+    targets = ",".join(dict.fromkeys(arch for arch in sail_arches if arch))
+    sgl_kernel_cuda_flags.append(f"--gpu-architecture={targets}")
 
 if enable_bf16:
     sgl_kernel_cuda_flags.append("-DFLASHINFER_ENABLE_BF16")
