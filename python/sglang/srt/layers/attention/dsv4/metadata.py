@@ -427,6 +427,9 @@ class PagedIndexerMetadata:
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
         ]
+        assert (self.request_indices is None) == (other.request_indices is None)
+        if self.request_indices is not None:
+            copy_fields.append("request_indices")
         copy_metadata(
             src=other,
             dst=self,

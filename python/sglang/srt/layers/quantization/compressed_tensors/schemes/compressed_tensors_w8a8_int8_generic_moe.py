@@ -35,7 +35,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
-from sglang.srt.utils import is_sail, set_weight_attrs
+from sglang.srt.utils import is_acext_supported, is_sail, set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -181,13 +181,11 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
                 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             ):
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
-            elif envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
+            elif envs.SGLANG_SAIL_USE_ACEXT_CUDA.get() and is_acext_supported():
                 moe_runner_backend = MoeRunnerBackend.ACEXT
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
-        if moe_runner_backend.is_acext():
-            import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401
         if moe_runner_backend.is_deep_gemm():
             import sglang.srt.layers.moe.moe_runner.ppu_deepgemm_moe  # noqa: F401
 

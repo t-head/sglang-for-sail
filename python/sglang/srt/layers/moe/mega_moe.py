@@ -60,10 +60,13 @@ def _use_amd_flydsl_mega_moe() -> bool:
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
-    if _is_sail and experts is not None:
+    if _is_sail:
+        # The PPU quant layer records the kernel family it packed the weights
+        # for: fp4xfp4 (W4A4, the default) or fp8xfp4 when
+        # SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 is set. The forward must match the
+        # layout the weights were transformed into.
         mma_type = getattr(experts, "_mega_moe_mma_type", None)
-        if mma_type is not None:
-            return mma_type
+        return mma_type if mma_type is not None else "fp8xfp4"
     # Per layer: a draft may differ from the target (draft_model_build_scope).
     return "mxf4xmxf4" if experts._mega_moe_w4a4 else "fp8xfp4"
 
@@ -113,8 +116,14 @@ def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None
     # PPU channelwise FP8 uses one FP32 SF per token, not grouped SF rows;
     # its GEMMs require H % 256 == 0 and I % 128 == 0.
     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
-    align = 128 if mma_type in ("fp8xfp4", "fp8xfp8") else 16 * scale_group
-    hidden_align = 256 if mma_type == "fp8xfp8" else 16 * scale_group
+    if mma_type == "fp4xfp4":
+        # PPU native MXFP4 x MXFP4 needs H and I multiples of 256.
+        align = hidden_align = 256
+    elif mma_type in ("fp8xfp4", "fp8xfp8"):
+        align = 128
+        hidden_align = 256 if mma_type == "fp8xfp8" else 16 * scale_group
+    else:
+        align = hidden_align = 16 * scale_group
     if hidden % hidden_align != 0 or intermediate % align != 0:
         raise ValueError(
             f"DeepGEMM MegaMoE ({mma_type}) needs hidden_size to be a multiple "
@@ -182,6 +191,10 @@ def _get_mega_moe_symm_buffer(
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
+    if _is_sail and _device_sm == 90:
+        from sglang.srt.layers.moe.mega_moe_ppu import is_ppu_mega_moe_available
+
+        return is_ppu_mega_moe_available(experts)
     if _is_sail:
         return _device_sm >= 89
     if _device_sm == 90:
@@ -530,6 +543,26 @@ def run_mega_routed_experts(
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
 
+    if _is_sail and _device_sm == 90 and not routing_in_buffer:
+        if num_shared_experts:
+            raise ValueError(
+                "PPU MegaMoE does not fuse shared experts (num_shared_experts=0 "
+                "required); keep shared-expert fusion disabled."
+            )
+        from sglang.srt.layers.moe.mega_moe_ppu import run_ppu_mega_routed
+
+        return run_ppu_mega_routed(
+            experts,
+            hidden_states,
+            topk_ids_in,
+            topk_weights_in,
+            buf,
+            num_tokens,
+            hidden_size=hidden_size,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+
     if not _is_sail and _device_sm == 90:
         return run_sm90_mega_routed(
             experts,
@@ -725,6 +758,14 @@ def build_mega_moe_experts_weights(experts) -> None:
         build_flydsl_mega_moe_weights(experts)
         return
 
+    if _is_sail and _device_sm == 90:
+        from sglang.srt.layers.moe.mega_moe_ppu import (
+            build_ppu_mega_moe_experts_weights,
+        )
+
+        build_ppu_mega_moe_experts_weights(experts)
+        return
+
     from deep_gemm import (
         transform_sf_into_required_layout,
     )
@@ -837,3 +878,131 @@ def _transform_mega_moe_shared_sf(linear) -> torch.Tensor:
         num_groups=1,
         disable_ue8m0_cast=False,
     ).squeeze(0)
+
+
+def build_mega_moe_fp8_block_experts_weights(experts, chunk: int = 16) -> None:
+    from deep_gemm import transform_sf_into_required_layout
+    from deep_gemm.utils import per_token_cast_to_fp8
+
+    if getattr(experts, "_mega_moe_weights_built", False):
+        return
+
+    def to_mxfp8(weight, scale_inv, block):
+        num_groups, n, k = weight.shape
+        out = torch.empty_like(weight)
+        sf = torch.empty(
+            (num_groups, n, k // 32), dtype=torch.float32, device=weight.device
+        )
+        for start in range(0, num_groups, chunk):
+            end = min(start + chunk, num_groups)
+            scale = scale_inv[start:end].repeat_interleave(block[0], dim=1)[:, :n]
+            scale = scale.repeat_interleave(block[1], dim=2)[:, :, :k]
+            dequant = weight[start:end].float() * scale
+            for g in range(end - start):
+                out[start + g], sf[start + g] = per_token_cast_to_fp8(
+                    dequant[g], use_ue8m0=True, gran_k=32
+                )
+            del dequant, scale
+        packed = transform_sf_into_required_layout(
+            sf,
+            mn=n,
+            k=k,
+            recipe=(1, 32),
+            num_groups=num_groups,
+            disable_ue8m0_cast=False,
+        )
+        return out, packed
+
+    block = experts.quant_method.quant_config.weight_block_size
+    w13, w13_sf = to_mxfp8(
+        experts.w13_weight.data, experts.w13_weight_scale_inv.data, block
+    )
+    w2, w2_sf = to_mxfp8(
+        experts.w2_weight.data, experts.w2_weight_scale_inv.data, block
+    )
+    w13_interleaved, w13_sf_interleaved = _interleave_mega_moe_l1_weights(
+        (w13, w13_sf), "fp8xfp8"
+    )
+    experts.w13_weight.data = w13_interleaved
+    experts.w2_weight.data = w2
+    experts.w13_weight_scale_inv.data = _transpose_mega_moe_sf_for_utccp(
+        w13_sf_interleaved
+    )
+    experts.w2_weight_scale_inv.data = _transpose_mega_moe_sf_for_utccp(w2_sf)
+    experts.w13_weight_scale_inv.format_ue8m0 = True
+    experts.w2_weight_scale_inv.format_ue8m0 = True
+    experts.mega_l1_weights = (
+        experts.w13_weight.data,
+        experts.w13_weight_scale_inv.data,
+    )
+    experts.mega_l2_weights = (experts.w2_weight.data, experts.w2_weight_scale_inv.data)
+    experts.mega_moe_mma_type = "fp8xfp8"
+    experts._mega_moe_weights_built = True
+
+
+def forward_mega_moe_local_experts(
+    experts,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    group,
+    activation_clamp: Optional[float],
+) -> torch.Tensor:
+    import deep_gemm
+
+    num_tokens, hidden_size = hidden_states.shape
+    num_local = experts.num_local_experts
+    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if num_tokens > cap:
+        return torch.cat(
+            [
+                forward_mega_moe_local_experts(
+                    experts,
+                    hidden_states[start : start + cap],
+                    topk_ids[start : start + cap],
+                    topk_weights[start : start + cap],
+                    group=group,
+                    activation_clamp=activation_clamp,
+                )
+                for start in range(0, num_tokens, cap)
+            ]
+        )
+    buf = _get_mega_moe_symm_buffer(
+        group,
+        num_experts=num_local,
+        num_max_tokens_per_rank=cap,
+        num_topk=topk_ids.shape[1],
+        hidden=hidden_size,
+        intermediate_hidden=experts.intermediate_size_per_partition,
+        mma_type=experts.mega_moe_mma_type,
+    )
+    mega_moe_pre_dispatch(
+        hidden_states,
+        topk_ids.to(torch.int32),
+        topk_weights.to(torch.float32),
+        buf.x,
+        buf.x_sf,
+        buf.topk_idx,
+        buf.topk_weights,
+        quant_group_size=32,
+        expert_offset=experts.moe_ep_rank * num_local,
+        num_local_experts=num_local,
+    )
+    y = torch.empty(
+        (max(num_tokens, 1), hidden_size),
+        dtype=torch.bfloat16,
+        device=hidden_states.device,
+    )
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+        deep_gemm.fp8_fp4_mega_moe(
+            y,
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            buf,
+            recipe=(1, 1, 32),
+            activation="swiglu",
+            activation_clamp=activation_clamp,
+            fast_math=True,
+        )
+    return y[:num_tokens]

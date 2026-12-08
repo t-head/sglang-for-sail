@@ -186,6 +186,172 @@ def test_standard_deepgemm_preprocess_quantizes_with_ue8m0_scale():
             )
 
 
+@pytest.mark.parametrize("num_tokens,hidden", [(64, 576), (256, 2048), (320, 5120)])
+def test_ppu_a8w4_preprocess_emits_packed_sfa(num_tokens, hidden):
+    """A8W4 scatter must produce deep_gemm's packed UE8M0 SFA bit-exactly.
+
+    That is what keeps `ppu_reshape_permute_and_pack_ue8m0` off the decode path:
+    the int32 buffer takes the `check_ppu_fp4_packed_sf_layout` passthrough.
+    """
+    from sglang.srt.utils import get_device_sm, is_sail
+
+    if not is_sail() or get_device_sm() != 90:
+        pytest.skip("PPU SM90 A8W4 only")
+
+    import deep_gemm
+
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    group, topk, num_experts = 32, 8, 8
+    torch.manual_seed(num_tokens + hidden)
+    x = torch.randn(num_tokens, hidden, device=dev, dtype=torch.bfloat16)
+    topk_ids = torch.stack(
+        [
+            torch.randperm(num_experts, device=dev)[:topk].to(torch.int32)
+            for _ in range(num_tokens)
+        ]
+    )
+    m_max = (num_tokens // 256 + 1) * 256
+
+    _, _, src2dst, _, packed = moe_ep_deepgemm_preprocess(
+        topk_ids=topk_ids,
+        num_local_experts=num_experts,
+        hidden_states=x,
+        top_k=topk,
+        block_shape=[128, 128],
+        output_dtype=torch.float8_e4m3fn,
+        use_mxfp8=False,
+        act_gran_k=group,
+    )
+
+    sf_k = hidden // group
+    x_q, x_sf = sglang_per_token_group_quant_fp8(
+        x, group, scale_ue8m0=True, column_major_scales=False
+    )
+    gateup = torch.empty(
+        (num_experts, m_max, hidden), device=dev, dtype=torch.float8_e4m3fn
+    )
+    grouped_sf = torch.zeros(
+        (num_experts, m_max, sf_k), device=dev, dtype=torch.float32
+    )
+    fill_gateup_input_triton_kernel[(num_tokens,)](
+        x_q,
+        x_sf,
+        gateup,
+        grouped_sf,
+        src2dst,
+        topk_ids,
+        topk,
+        hidden,
+        sf_k,
+        m_max,
+        x_sf.stride(0),
+        x_sf.stride(1),
+        BLOCK_SIZE=1024,
+    )
+    ref = deep_gemm.transform_sf_into_required_layout(
+        grouped_sf, m_max, hidden, (1, group), num_groups=num_experts
+    )
+
+    assert packed.dtype == torch.int32
+    assert packed.shape == (num_experts, m_max, (sf_k + 3) // 4)
+    assert packed.is_contiguous()
+    assert torch.equal(ref, packed)
+    # The GEMM side must take the passthrough, not repack.
+    assert (
+        deep_gemm.transform_sf_into_required_layout(
+            packed, m_max, hidden, (1, group), num_groups=num_experts
+        )
+        is packed
+    )
+
+
+@pytest.mark.parametrize("num_tokens,hidden", [(64, 576), (256, 2048), (320, 5120)])
+def test_ppu_a4w4_preprocess_emits_packed_sfa(num_tokens, hidden):
+    """A4W4 scatter must emit deep_gemm's packed UE8M0 SFA bit-exactly.
+
+    Keeps the GEMM-side pack (and the E8M0->fp32 unpack feeding it) off the
+    decode path: the int32 buffer takes the
+    `check_ppu_fp4_packed_sf_layout` passthrough.
+    """
+    from sglang.srt.utils import get_device_sm, is_sail
+
+    if not is_sail() or get_device_sm() != 90:
+        pytest.skip("PPU SM90 A4W4 only")
+
+    import deep_gemm
+    from triton_kernels.numerics_details.mxfp import downcast_to_mxfp
+
+    topk, num_experts = 8, 8
+    torch.manual_seed(num_tokens + hidden)
+    x = torch.randn(num_tokens, hidden, device=dev, dtype=torch.bfloat16)
+    topk_ids = torch.stack(
+        [
+            torch.randperm(num_experts, device=dev)[:topk].to(torch.int32)
+            for _ in range(num_tokens)
+        ]
+    )
+    m_max = (num_tokens // 256 + 1) * 256
+
+    _, _, src2dst, grouped_x, packed = moe_ep_deepgemm_preprocess(
+        topk_ids=topk_ids,
+        num_local_experts=num_experts,
+        hidden_states=x,
+        top_k=topk,
+        block_shape=[128, 128],
+        output_dtype=torch.uint8,
+        use_mxfp8=False,
+    )
+
+    sf_k = hidden // 32
+    x_q, x_sf = downcast_to_mxfp(x, torch.uint8, axis=1)
+    gateup = torch.zeros(
+        (num_experts, m_max, hidden // 2), device=dev, dtype=torch.uint8
+    )
+    grouped_sf = torch.zeros((num_experts, m_max, sf_k), device=dev, dtype=torch.uint8)
+    fill_gateup_input_triton_kernel[(num_tokens,)](
+        x_q,
+        x_sf,
+        gateup,
+        grouped_sf,
+        src2dst,
+        topk_ids,
+        topk,
+        hidden // 2,
+        sf_k,
+        m_max,
+        x_sf.stride(0),
+        x_sf.stride(1),
+        BLOCK_SIZE=1024,
+    )
+    ref = deep_gemm.transform_sf_into_required_layout(
+        (grouped_sf.to(torch.int32) << 23).view(torch.float32),
+        m_max,
+        hidden,
+        (1, 32),
+        num_groups=num_experts,
+    )
+
+    assert packed.dtype == torch.int32
+    assert packed.shape == (num_experts, m_max, (sf_k + 3) // 4)
+    assert packed.is_contiguous()
+    assert torch.equal(ref, packed)
+    # The GEMM side must take the passthrough, not repack.
+    assert (
+        deep_gemm.transform_sf_into_required_layout(
+            packed, m_max, hidden, (1, 32), num_groups=num_experts
+        )
+        is packed
+    )
+    dst = src2dst[src2dst >= 0].to(torch.int64).cpu()
+    assert torch.equal(
+        grouped_x.view(-1, hidden // 2)[dst],
+        gateup.view(-1, hidden // 2)[dst],
+    )
+
+
 @pytest.mark.parametrize(
     "num_assignments,num_experts,expected",
     [

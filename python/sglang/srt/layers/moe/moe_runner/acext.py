@@ -15,7 +15,7 @@ from sglang.srt.layers.moe.moe_runner.triton import (
     TritonMoeQuantInfo,
     fused_experts_none_to_triton,
 )
-from sglang.srt.utils import is_sail
+from sglang.srt.utils import is_acext_supported
 from sglang.utils import info_once
 
 if TYPE_CHECKING:
@@ -53,9 +53,8 @@ def fused_experts_none_to_acext(
     quant_info: TritonMoeQuantInfo,
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
-    assert is_sail(), (
-        f"Only PPU support acext MoE backend, use other MoE backend on current platform please!"
-    )
+    if not is_acext_supported():
+        raise RuntimeError("The acext MoE backend requires SAIL SM80")
 
     if runner_config.activation == "situ":
         info_once(

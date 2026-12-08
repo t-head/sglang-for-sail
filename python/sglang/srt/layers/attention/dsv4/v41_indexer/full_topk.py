@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_from_metadata
+from sglang.srt.utils import is_sail
 
 from .scoring import (
     decode_score_chunks,
@@ -106,13 +107,13 @@ class FullTopKIndexer:
                     table,
                     plan,
                     metadata.max_compressed_seq_len,
+                    bf16=is_sail(),
                     indices=(
                         metadata.request_indices[rows]
                         if metadata.request_indices is not None
                         else None
                     ),
                 )
-                # TODO(dark): add bf16 topk
                 topk_transform_paged_from_metadata(
                     logits,
                     metadata,
@@ -133,9 +134,9 @@ class FullTopKIndexer:
             table,
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
+            bf16=is_sail(),
             indices=metadata.request_indices,
         )
-        # TODO(dark): add bf16 topk
         topk_transform_paged_from_metadata(
             logits, metadata, inputs.out_page_indices, None
         )

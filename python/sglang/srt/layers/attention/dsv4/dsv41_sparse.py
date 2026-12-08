@@ -19,6 +19,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_fp4,
 )
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
+from sglang.srt.layers.deep_gemm_wrapper import try_deepgemm_bf16_linear
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils import add_prefix, is_gfx95_supported, is_sail
@@ -71,19 +72,31 @@ class RMSNorm(nn.Module):
         return (self.weight * x).to(dtype)
 
 
+def _repeat_requests(req: torch.Tensor, repeats: torch.Tensor, num_tokens) -> torch.Tensor:
+    idx = torch.repeat_interleave(req, repeats)
+    if num_tokens is None or idx.shape[0] == num_tokens:
+        return idx
+    if idx.shape[0] < num_tokens:
+        # MLP-sync token padding (attn_tp alignment) appends rows that belong to
+        # no request; attribute them to the last request so row-aligned consumers
+        # still work. Their outputs are masked by num_token_non_padded.
+        return torch.cat([idx, idx[-1:].expand(num_tokens - idx.shape[0])])
+    return idx[:num_tokens]
+
+
 def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     req = forward_batch.req_pool_indices.to(torch.int64)
     if forward_batch.forward_mode.is_decode():
         return req
     if forward_batch.forward_mode.is_target_verify():
-        return torch.repeat_interleave(
-            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
+        return _repeat_requests(
+            req, int(forward_batch.spec_info.draft_token_num), num_tokens
         )
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
-    return torch.repeat_interleave(
-        req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens
+    return _repeat_requests(
+        req, forward_batch.extend_seq_lens.to(torch.int64), num_tokens
     )
 
 
@@ -100,16 +113,18 @@ def rope_tail(
 
 
 def fused_low_ratio_compress_supported() -> bool:
-    """The fused c1 / c2 / index-K kernels use software FP4 on PPU sm89,
-    native FP4 on CUDA sm100+, or gfx950 on ROCm; the answer also fixes the
-    ratio-2 weight layout (`wkv_gate`, or `wkv` plus `wgate`)."""
+    """Enable fused c1 / c2 / index-K on CUDA SM100+, PPU SM90+, ZW-V900P, and gfx950.
+
+    This also selects the ratio-2 weight layout (`wkv_gate`, or `wkv` plus `wgate`).
+    """
     if not torch.cuda.is_available():
         return False
-    if is_sail():
-        return torch.cuda.get_device_capability() == (8, 9)
     if torch.version.hip is not None:
         return is_gfx95_supported()
-    return torch.cuda.get_device_capability()[0] >= 10
+    return (
+        torch.cuda.get_device_capability()[0] >= (9 if is_sail() else 10)
+        or torch.cuda.get_device_name() == "ZW-V900P"
+    )
 
 
 class DeepseekV41Compressor(nn.Module):
@@ -152,7 +167,8 @@ class DeepseekV41Compressor(nn.Module):
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
-            return self.wkv(x), None
+            kv = try_deepgemm_bf16_linear(x, self.wkv.weight)
+            return (self.wkv(x) if kv is None else kv), None
         if self.use_fused_gate:
             fused = self.project_fused(x)
             head_dim = fused.shape[-1] // 2
@@ -255,6 +271,9 @@ class DeepseekV41Indexer(nn.Module):
             self.index_head_dim, latent.shape[-1], latent.shape[0]
         ):
             return n128k512_gemm_bf16(latent, self.wk.weight)
+        projected = try_deepgemm_bf16_linear(latent, self.wk.weight)
+        if projected is not None:
+            return projected
         return self.wk(latent)
 
     def index_keys(self, latent: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
@@ -288,6 +307,9 @@ class DeepseekV41Indexer(nn.Module):
             from sglang.kernels.ops.gemm.small_gemm_bf16 import n32k5120_gemm_bf16
 
             return n32k5120_gemm_bf16(x, self.weights_proj.weight)
+        w = try_deepgemm_bf16_linear(x, self.weights_proj.weight)
+        if w is not None:
+            return w
         w, _ = self.weights_proj(x)
         return w
 

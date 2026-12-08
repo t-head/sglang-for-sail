@@ -29,6 +29,7 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignor
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    is_acext_supported,
     is_cpu,
     is_cuda,
     is_host_cpu_arm64,
@@ -68,9 +69,6 @@ if _is_cuda:
         N = mat_b.shape[-1]
         return mat_a.new_empty((M, N), dtype=out_dtype)
 
-
-if _is_sail:
-    from acext import int8_gemm as acext_int8_gemm
 
 logger = logging.getLogger(__name__)
 
@@ -278,7 +276,9 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             gemm_nt_i8i8bf16(x_q, x_scale, layer.weight.t(), layer.weight_scale, out)
             return out.to(out_dtype)
 
-        if _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
+        if envs.SGLANG_SAIL_USE_ACEXT_CUDA.get() and is_acext_supported():
+            from acext import int8_gemm as acext_int8_gemm
+
             return acext_int8_gemm(
                 x_q, layer.weight.t(), layer.weight_scale, x_scale, bias, out_dtype
             )
@@ -412,12 +412,10 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
                 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             ):
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
-            elif _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
+            elif envs.SGLANG_SAIL_USE_ACEXT_CUDA.get() and is_acext_supported():
                 moe_runner_backend = MoeRunnerBackend.ACEXT
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
-        if moe_runner_backend.is_acext():
-            import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401 – triggers @register_fused_func
         if moe_runner_backend.is_deep_gemm():
             import sglang.srt.layers.moe.moe_runner.ppu_deepgemm_moe  # noqa: F401 – triggers @register_fused_func
         if (

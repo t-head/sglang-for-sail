@@ -335,3 +335,59 @@ def downcast_to_mxfp4(
     out_quant_tensor = out_quant_tensor.transpose(axis, ndim - 1)
     out_scale = out_scale.transpose(axis, ndim - 1)
     return out_quant_tensor, out_scale
+
+
+def preprocess_mxfp4_scales_torch(scales: torch.Tensor) -> torch.Tensor:
+    """Pure-PyTorch fallback for ``deep_gemm.preprocess_mxfp4_scales``.
+
+    Converts raw E8M0 (uint8) MXFP4 scales into the "uint16 packed +
+    transposed-contiguous" layout required by DeepGEMM FP4 GEMM kernels
+    (e.g. ``gemm_nt_f4f4bf16``):
+
+      - two adjacent e8m0 scale bytes are packed into one uint16, with the
+        even group in the low byte and the odd group in the high byte
+        (same convention as the ``_downcast_to_mxfp4`` Triton kernel);
+      - the last two dims are physically stored column-major, i.e. the
+        returned tensor keeps logical shape ``[..., N, S_padded // 2]``
+        but has ``stride(-2) == 1`` (a non-contiguous transpose view).
+
+    Args:
+        scales: uint8 tensor of shape ``[..., N, S]`` where ``S = K // 32``.
+
+    Returns:
+        uint16 tensor of logical shape ``[..., N, S_padded // 2]`` with
+        transposed-contiguous physical storage. ``S_padded`` rounds ``S``
+        up to an even number of groups (K aligned to 64); padded groups
+        are zero-filled, matching ``downcast_to_mxfp4``.
+    """
+    assert scales.dtype == torch.uint8, (
+        f"expect uint8 E8M0 scales, got {scales.dtype}"
+    )
+    assert scales.ndim >= 2, f"expect at least 2-D scales, got {tuple(scales.shape)}"
+
+    S = scales.shape[-1]
+    S_padded = (S + 1) // 2 * 2
+    if S_padded != S:
+        pad = scales.new_zeros(*scales.shape[:-1], S_padded - S)
+        scales = torch.cat([scales, pad], dim=-1)
+    scales = scales.contiguous()
+
+    # Pack adjacent group pairs: [..., N, S//2, 2] -> [..., N, S//2] uint16.
+    # Compute in int32 since uint16 bitwise ops are not available on CPU.
+    # Byte order matches the Triton kernels' `tl.split` convention
+    # (lo = even group in low byte, hi = odd group in high byte):
+    # value = s[2p] | (s[2p+1] << 8).
+    paired = scales.reshape(*scales.shape[:-1], S_padded // 2, 2)
+    packed_i32 = paired[..., 0].to(torch.int32) | (
+        paired[..., 1].to(torch.int32) << 8
+    )
+    # int32 -> uint16 reinterpretation: each int32 yields 2 uint16 lanes,
+    # and the low lane (little-endian) holds the packed value.
+    packed = packed_i32.reshape(-1).view(torch.uint16).reshape(
+        *packed_i32.shape, 2
+    )[..., 0]
+
+    # Store physically as contiguous [S//2, N] while keeping logical shape
+    # [..., N, S//2], so the byte order matches the kernel's column-major
+    # access pattern.
+    return packed.transpose(-2, -1).contiguous().transpose(-2, -1)

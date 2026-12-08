@@ -10,7 +10,9 @@ import unittest
 import torch
 
 import sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 as fp8_wo_a_module
+from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
+    inverse_rope_quant_fp8_wo_a,
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
@@ -29,6 +31,88 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 _GROUP_SIZE = 128
+
+
+class TestInverseRoPEQuantWoA(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available() or get_device_sm() < 90:
+            raise unittest.SkipTest("Test requires CUDA SM 90 or higher")
+
+    def test_strided_heads_and_group_boundaries(self):
+        generator = torch.Generator(device="cuda").manual_seed(3)
+        freqs = torch.randn(256, 32, device="cuda", generator=generator)
+        freqs = torch.polar(torch.ones_like(freqs), freqs)
+        for tokens, position_dtype in [(1, torch.int32), (33, torch.int64)]:
+            with self.subTest(tokens=tokens, position_dtype=position_dtype):
+                storage = torch.randn(
+                    tokens, 17, 512, device="cuda", generator=generator
+                ).bfloat16()
+                o = storage[:, 1:]
+                o[0, 0].zero_()
+                positions = torch.arange(tokens, device="cuda", dtype=position_dtype)
+                positions = (255 - 3 * positions).contiguous()
+                ref = o.contiguous().clone()
+                fused_rope_inplace(ref[..., -64:], None, freqs, positions, inverse=True)
+                q_ref, s_ref = sglang_per_token_group_quant_fp8(
+                    ref.view(tokens * 2, 4096), _GROUP_SIZE
+                )
+                q, s = inverse_rope_quant_fp8_wo_a(o, freqs, positions, 2)
+                torch.testing.assert_close(s, s_ref.view_as(s), rtol=1e-6, atol=0)
+                torch.testing.assert_close(
+                    q.float(), q_ref.view_as(q).float(), rtol=0, atol=0
+                )
+
+    def test_sm90_fp8_einsum(self):
+        if get_device_sm() != 90:
+            self.skipTest("Test requires the SM90 FP32-scale einsum")
+        import deep_gemm
+        from deep_gemm.utils.math import per_block_cast_to_fp8
+
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        groups, rank, width = 8, 1024, 4096
+        weight = torch.randn(
+            groups * rank, width, device="cuda", generator=generator
+        ).bfloat16()
+        w, ws = per_block_cast_to_fp8(weight, use_ue8m0=False)
+        w, ws = w.view(groups, rank, width), ws.view(groups, 8, 32)
+        w_dequant = (
+            w.float().view(groups, 8, 128, 32, 128) * ws[:, :, None, :, None]
+        ).view(groups, rank, width)
+        freqs = torch.randn(256, 32, device="cuda", generator=generator)
+        freqs = torch.polar(torch.ones_like(freqs), freqs)
+
+        for tokens in (1, 32, 33, 64, 128):
+            with self.subTest(tokens=tokens):
+                o = torch.randn(
+                    tokens, 64, 512, device="cuda", generator=generator
+                ).bfloat16()
+                positions = torch.arange(tokens, device="cuda")
+
+                def project():
+                    q, qs = inverse_rope_quant_fp8_wo_a(o, freqs, positions, groups)
+                    out = o.new_empty((tokens, groups, rank))
+                    deep_gemm.fp8_einsum(
+                        "bhr,hdr->bhd", (q, qs), (w, ws), out, recipe=(1, 128, 128)
+                    )
+                    return out, q, qs
+
+                out, q, qs = project()
+                q_dequant = q.float().view(tokens, groups, 32, 128) * qs[..., None]
+                ref = torch.einsum("tgd,grd->tgr", q_dequant.flatten(-2), w_dequant)
+                error = (out.float() - ref).norm(dim=-1) / ref.norm(dim=-1)
+                self.assertLess(error.max().item(), 0.005)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured, _, _ = project()
+
+                for offset in (11, 27):
+                    o.normal_(generator=generator)
+                    positions.add_(offset)
+                    expected, _, _ = project()
+                    graph.replay()
+                    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
 class TestDeepSeekV4FP8WoA(CustomTestCase):

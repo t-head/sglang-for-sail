@@ -16,6 +16,7 @@
 import atexit
 import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -114,11 +115,6 @@ if compile_threads < 1:
     compile_threads = 1
 
 # ======================= hgcc (device compiler) Flags ======================= #
-# No `-gencode`: hgcc takes `--gpu-architecture=ppu_XX` instead, and SAIL torch
-# emits that itself from the PYTORCH_SAIL_ARCH environment variable (see
-# torch.utils.cpp_extension._get_cuda_arch_flags). Passing a CUDA `-gencode` here
-# makes hgcc fail outright, so the arch selection is left entirely to
-# PYTORCH_SAIL_ARCH (`ppu_10`, `ppu_15`, or a semicolon-separated list).
 sgl_kernel_cuda_flags = [
     "-DNDEBUG",
     f"-DOPERATOR_NAMESPACE={operator_namespace}",
@@ -153,6 +149,13 @@ sgl_kernel_cuda_flags = [
     f"-Xcompiler={abi_flag}",
     abi_flag,
 ]
+
+# Older native Torch releases reject ppu_17 in their architecture parser.
+# HGCC accepts the full list in one flag and Torch honors an explicit target.
+sail_arches = re.split(r"[;,\s]+", os.environ.get("PYTORCH_SAIL_ARCH", "").strip())
+if "ppu_17" in sail_arches:
+    targets = ",".join(dict.fromkeys(arch for arch in sail_arches if arch))
+    sgl_kernel_cuda_flags.append(f"--gpu-architecture={targets}")
 
 if enable_bf16:
     sgl_kernel_cuda_flags.append("-DFLASHINFER_ENABLE_BF16")
@@ -236,7 +239,7 @@ extra_link_args = ["-Wl,-rpath,$ORIGIN/../../torch/lib"]
 
 # ======================= Extension Modules ======================= #
 def _make_common_ops():
-    """common_ops for SM80/SM89."""
+    """common_ops for PPU1.0/1.5/1.7 (SM80/SM89/SM90)."""
     nvcc_flags = sgl_kernel_cuda_flags + ["-use_fast_math", "-DSGL_KERNEL_SAIL"]
     return CUDAExtension(
         name="sgl_kernel.common_ops",
@@ -541,5 +544,4 @@ setup(
     package_dir=_package_dir,
     ext_modules=ext_modules,
     cmdclass={"build_ext": _CustomBuildExt.with_options(use_ninja=True)},
-    options={"bdist_wheel": {"py_limited_api": "cp310"}},
 )

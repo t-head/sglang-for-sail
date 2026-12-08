@@ -283,6 +283,10 @@ inline bool getBoolEnv(char const* name) {
 }
 
 inline bool getEnvEnablePDL() {
+#ifdef SGL_KERNEL_SAIL
+  // HGCC does not lower the device-side PDL intrinsics on Zhenwu V900P.
+  return false;
+#else
   static std::once_flag flag;
   static bool enablePDL = false;
   std::call_once(flag, [&]() {
@@ -292,6 +296,7 @@ inline bool getEnvEnablePDL() {
     }
   });
   return enablePDL;
+#endif
 }
 
 // SGLANG_SHFL_XOR_* adapted from https://github.com/vllm-project/vllm/blob/v0.7.3/csrc/cuda_compat.h#L19-L28
@@ -462,7 +467,7 @@ inline uint32_t next_pow2(uint32_t x) noexcept {
 /*
  * LDG Support
  */
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(SGL_KERNEL_SAIL)
 #define SGLANG_LDG(arg) __ldg(arg)
 #else
 #define SGLANG_LDG(arg) *(arg)

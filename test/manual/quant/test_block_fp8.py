@@ -22,7 +22,12 @@ from sglang.srt.layers.quantization.fp8_utils import (
     input_to_float8,
     mxfp8_group_quantize,
 )
-from sglang.srt.utils import is_blackwell_supported, is_flashinfer_available
+from sglang.srt.utils import (
+    get_device_sm,
+    is_blackwell_supported,
+    is_flashinfer_available,
+    is_sail,
+)
 from sglang.test.test_utils import CustomTestCase
 
 _is_cuda = torch.cuda.is_available() and torch.version.cuda
@@ -747,11 +752,17 @@ class TestW8A8BlockFP8BatchedDeepGemm(CustomTestCase):
             w_s,
         )
 
-        from deep_gemm import fp8_m_grouped_gemm_nt_masked
+        import deep_gemm
+
+        gemm_fn = (
+            deep_gemm.ppu0017_fp8_m_grouped_gemm_nt_masked
+            if is_sail() and get_device_sm() == 90
+            else deep_gemm.fp8_m_grouped_gemm_nt_masked
+        )
 
         with torch.inference_mode():
             ref_out = torch_w8a8_block_fp8_bmm(a, a_s, w, w_s, block_size, dtype)
-            fp8_m_grouped_gemm_nt_masked(lhs, rhs, oe, masked_m, expected_m)
+            gemm_fn(lhs, rhs, oe, masked_m, expected_m)
             out = oe[:, :M, :]
 
         self.assertTrue(

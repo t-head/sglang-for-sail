@@ -590,11 +590,19 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
-def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """A host list on ``device``; staged in pinned memory so the copy is enqueued
-    on the current stream instead of synchronizing like a pageable copy."""
+def async_h2d(
+    args: List | np.ndarray, *, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Stage host values in pinned memory and enqueue a copy on the current stream."""
     pin = is_pin_memory_available(device)
-    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+    if isinstance(args, np.ndarray):
+        # torch.tensor(ndarray, pin_memory=True) is unsupported. Allocate the
+        # staging tensor first; copy_ also handles the requested dtype conversion.
+        host = torch.empty(args.shape, dtype=dtype, pin_memory=pin)
+        host.copy_(torch.from_numpy(args))
+    else:
+        host = torch.tensor(args, dtype=dtype, pin_memory=pin)
+    return host.to(device, non_blocking=pin)
 
 
 def async_h2d_stack(
@@ -5170,6 +5178,10 @@ def init_cublas():
     return c
 
 
+def is_acext_supported() -> bool:
+    return is_sail() and get_device_sm() == 80
+
+
 def set_acext_token_limit(acext_num_tokens: int = 6144):
     if "ACEXT_NUM_TOKENS_LIMIT" not in os.environ:
         os.environ["ACEXT_NUM_TOKENS_LIMIT"] = str(acext_num_tokens)
@@ -5177,8 +5189,8 @@ def set_acext_token_limit(acext_num_tokens: int = 6144):
 
 
 def check_acext_version_compatibility(acext_version: int = 1050100):
-    if get_device_sm() >= 89:
-        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(0)
+    if not is_acext_supported():
+        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(False)
         return
     from acext import get_version as acext_get_version
 

@@ -1830,6 +1830,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_cuda": "is_cuda",
     "is_hip": "is_hip",
     "is_ppu": "is_sail",
+    "is_sail": "is_sail",
     "is_npu": "is_npu",
     "is_xpu": "is_xpu",
     "is_musa": "is_musa",
@@ -2004,6 +2005,18 @@ def max_speculative_num_draft_tokens() -> int | None:
         ),
         default=None,
     )
+
+
+def max_decode_batch_tokens() -> int:
+    """The largest token count one decode or verify batch can carry: the
+    running-request bound times the widest draft speculative decoding may use,
+    so per-batch workspaces sized from it also cover adaptive widening."""
+    requests = (
+        get_schedule().max_running_requests
+        or get_exec().graph.cuda_graph_config.decode.max_bs
+        or 1
+    )
+    return requests * (max_speculative_num_draft_tokens() or 1)
 
 
 def uses_mla_backend() -> bool:
