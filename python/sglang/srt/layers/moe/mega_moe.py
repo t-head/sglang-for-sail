@@ -353,6 +353,14 @@ def forward_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
 
+    # MegaMoE requires whole-grid progress; join pending PCCL work before
+    # its fused kernels compete with LayerSplit broadcast for CTA residency.
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    kv_pool = get_token_to_kv_pool()
+    if getattr(kv_pool, "pending_remote_kv_broadcast", False):
+        torch.cuda.current_stream().wait_stream(kv_pool.kv_broadcast_stream)
+
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
