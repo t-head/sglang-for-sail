@@ -132,6 +132,18 @@ class TestTboFilterBatchMarker(CustomTestCase):
                 child = _filter(parent, lo=0, hi=4)
                 self.assertEqual(child.defer_logits_to_eager, deferred)
 
+    def test_filter_batch_children_inherit_cp_opt_out(self):
+        """The default False must pass the completeness guard, and an
+        unsharded draft's True must not reset when creating either child."""
+        for disabled in (False, True):
+            with self.subTest(cp_disabled=disabled):
+                parent = _make_target_verify_batch(8)
+                parent.cp_disabled = disabled
+                for lo, hi in ((0, 4), (4, 8)):
+                    child = _filter(parent, lo=lo, hi=hi)
+                    self.assertEqual(child.cp_disabled, disabled)
+                self.assertEqual(parent.cp_disabled, disabled)
+
     def test_filter_batch_drops_attention_kv_len_lower_bound(self):
         """init_new sets the bound on every one-request batch, so a TBO split
         of one would trip the completeness guard unless children drop it."""
