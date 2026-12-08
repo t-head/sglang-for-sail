@@ -169,7 +169,23 @@ jobs:
           ref: ${{ job.workflow_sha }}
           sparse-checkout: scripts/ci/ppu
           persist-credentials: false
+      - name: Check for a documentation-only PR
+        id: docs
+        uses: actions/github-script@v8
+        env:
+          PPU_NEEDS: ${{ toJSON(needs) }}
+        with:
+          retries: 3
+          script: |
+            const {canSkipPpu} = require('./scripts/ci/ppu/ppu_approval.cjs');
+            return canSkipPpu({github, context, needs: JSON.parse(process.env.PPU_NEEDS)});
+      - name: SKIP PPU tests for documentation-only changes
+        if: steps.docs.outputs.result == 'true'
+        run: |
+          echo '### SKIP — PPU tests skipped for a documentation-only PR' >> "$GITHUB_STEP_SUMMARY"
+          echo '::notice::SKIP — Only documentation changed and no PPU run was requested.'
       - name: Require Fast Sanity results for the approved PR head
+        if: steps.docs.outputs.result != 'true'
         uses: actions/github-script@v8
         env:
           PPU_NEEDS: ${{ toJSON(needs) }}

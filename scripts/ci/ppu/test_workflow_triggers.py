@@ -132,6 +132,14 @@ class TestWorkflowTriggers(unittest.TestCase):
             result_step["env"]["PPU_RUN_ATTEMPT"], "${{ github.run_attempt }}"
         )
         self.assertGreaterEqual(int(result_step["with"]["retries"]), 1)
+        docs = next(step for step in finish_steps if step.get("id") == "docs")
+        self.assertIn("canSkipPpu", docs["with"]["script"])
+        skip = next(
+            step for step in finish_steps if step.get("name", "").startswith("SKIP")
+        )
+        self.assertEqual(skip["if"], "steps.docs.outputs.result == 'true'")
+        self.assertIn("GITHUB_STEP_SUMMARY", skip["run"])
+        self.assertEqual(result_step["if"], "steps.docs.outputs.result != 'true'")
         expected_secrets = {
             key: f"${{{{ secrets.{key} }}}}"
             for key in (
