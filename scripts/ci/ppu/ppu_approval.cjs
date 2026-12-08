@@ -5,7 +5,7 @@ const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
 const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
-const ALLOWED_LABELS = new Set(["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
+const ALLOWED_LABELS = new Set(["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
 
 function deny(reason) {
   return Object.freeze({approved: false, sha: "", reason});
@@ -13,37 +13,38 @@ function deny(reason) {
 
 function formatDenialMessage(reason, {label = "run-ci-ppu", sha = ""} = {}) {
   const safeLabel = ALLOWED_LABELS.has(label) ? label : "run-ci-ppu";
+  const model = safeLabel === "run-ci-ppu-e2e-perf" ? "E2E Performance" : "Fast Sanity";
   const shortSha = isSha(sha) ? ` (${sha.slice(0, 8)})` : "";
   switch (reason) {
     case "missing_label":
-      return `PPU Fast Sanity approval gate (expected, not a CI outage): this PR does not have the \`${safeLabel}\` label. Ask a maintainer with write access to review the PR and apply \`${safeLabel}\` to approve head${shortSha}.`;
+      return `PPU ${model} approval gate (expected, not a CI outage): this PR does not have the \`${safeLabel}\` label. Ask a maintainer with write access to review the PR and apply \`${safeLabel}\` to approve head${shortSha}.`;
     case "missing_label_has_run_ci":
-      return `PPU Fast Sanity approval gate (expected, not a CI outage): this PR has \`run-ci\` but is missing \`${safeLabel}\` (\`run-ci\` targets upstream NVIDIA workflows and does not trigger PPU CI). Ask a maintainer with write access to apply \`${safeLabel}\` to approve head${shortSha}.`;
+      return `PPU ${model} approval gate (expected, not a CI outage): this PR has \`run-ci\` but is missing \`${safeLabel}\` (\`run-ci\` targets upstream NVIDIA workflows and does not trigger PPU CI). Ask a maintainer with write access to apply \`${safeLabel}\` to approve head${shortSha}.`;
     case "draft_pr":
-      return `PPU Fast Sanity approval gate (expected, not a CI outage): this PR is a draft. Mark it Ready for review and ask a maintainer with write access to apply (or re-apply) \`${safeLabel}\` for head${shortSha}.`;
+      return `PPU ${model} approval gate (expected, not a CI outage): this PR is a draft. Mark it Ready for review and ask a maintainer with write access to apply (or re-apply) \`${safeLabel}\` for head${shortSha}.`;
     case "stale_label":
-      return `PPU Fast Sanity approval gate (expected, not a CI outage): the \`${safeLabel}\` label predates the latest push to this PR head${shortSha}. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` to approve the current head commit.`;
+      return `PPU ${model} approval gate (expected, not a CI outage): the \`${safeLabel}\` label predates the latest push to this PR head${shortSha}. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` to approve the current head commit.`;
     case "label_actor_not_authorized":
-      return `PPU Fast Sanity approval gate: the \`${safeLabel}\` label was applied by a user without repository write permission. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` for head${shortSha}.`;
+      return `PPU ${model} approval gate: the \`${safeLabel}\` label was applied by a user without repository write permission. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` for head${shortSha}.`;
     case "head_moved":
-      return `PPU Fast Sanity approval gate: newer commits were pushed to this PR after this workflow run started (superseded). Check the latest run on the new head commit and ask a maintainer to re-apply \`${safeLabel}\` after pushing.`;
+      return `PPU ${model} approval gate: newer commits were pushed to this PR after this workflow run started (superseded). Check the latest run on the new head commit and ask a maintainer to re-apply \`${safeLabel}\` after pushing.`;
     case "pr_not_open":
-      return "PPU Fast Sanity approval gate: this PR is not open.";
+      return `PPU ${model} approval gate: this PR is not open.`;
     case "unsupported_target_branch":
-      return "PPU Fast Sanity approval gate: this PR does not target a supported PPU release branch (release/v0.5.23 or release/v1.0.0).";
+      return `PPU ${model} approval gate: this PR does not target a supported PPU release branch (release/v0.5.23 or release/v1.0.0).`;
     case "missing_label_event":
-      return `PPU Fast Sanity approval gate: no active \`${safeLabel}\` label event was found in the PR timeline. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` for head${shortSha}.`;
+      return `PPU ${model} approval gate: no active \`${safeLabel}\` label event was found in the PR timeline. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` for head${shortSha}.`;
     case "head_activity_unavailable":
     case "head_activity_mismatch":
     case "activity_timestamp_invalid":
-      return `PPU Fast Sanity approval gate: could not verify push activity for PR head${shortSha}. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` once the head push is visible.`;
+      return `PPU ${model} approval gate: could not verify push activity for PR head${shortSha}. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` once the head push is visible.`;
     case "pr_metadata_mismatch":
     case "invalid_pr_event":
-      return `PPU Fast Sanity approval gate: PR event metadata did not match live PR state for head${shortSha}. Re-run or ask a maintainer to re-apply \`${safeLabel}\`.`;
+      return `PPU ${model} approval gate: PR event metadata did not match live PR state for head${shortSha}. Re-run or ask a maintainer to re-apply \`${safeLabel}\`.`;
     case "gate_cancelled":
-      return "PPU Fast Sanity approval gate was cancelled (typically superseded by a newer push or label update on this PR). Check the latest workflow run.";
+      return `PPU ${model} approval gate was cancelled (typically superseded by a newer push or label update on this PR). Check the latest workflow run.`;
     default:
-      return `Fast Sanity requires fresh ${safeLabel} approval for the current PR head.`;
+      return `${model} requires fresh ${safeLabel} approval for the current PR head.`;
   }
 }
 
@@ -207,6 +208,7 @@ async function resolveInternal({github, context, label, ref = "", workflowSha = 
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
       !ALLOWED_LABELS.has(label)) return DENIED;
+  if (label === "run-ci-ppu-e2e-perf" && context.eventName !== "pull_request_target") return DENIED;
 
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);

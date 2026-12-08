@@ -8,7 +8,7 @@ run-name: >-
 # GitHub Actions loads pull_request_target workflows from the default branch
 # (sail_ci_cd). Verify PR label approval against the candidate head SHA here,
 # delegate execution to the target branch's reusable workflow, and publish the
-# top-level pr-test-ppu-finish status check on that PR head commit.
+# corresponding Fast Sanity or E2E Performance finish check on that PR head.
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
@@ -65,10 +65,14 @@ permissions:
 
 concurrency:
   group: >-
-    pr-test-ppu-dispatch-${{ inputs.legacy_call && 'reusable' || (inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' || 'recipe')) }}-${{
+    pr-test-ppu-dispatch-${{ inputs.legacy_call && 'reusable' || (inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' ||
+      (github.event_name == 'pull_request_target' &&
+       (contains(fromJSON('["synchronize","converted_to_draft"]'), github.event.action) && format('lifecycle-{0}', github.run_id) ||
+        (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+         github.event.label.name == 'run-ci-ppu-e2e-perf' && 'e2e-perf' || 'fast_sanity')) || 'recipe'))) }}-${{
       (github.event_name == 'pull_request_target' &&
        contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-       !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
+       !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
       format('ignored-label-{0}', github.run_id) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
@@ -79,23 +83,77 @@ defaults:
     shell: bash
 
 jobs:
-  pr-gate:
-    name: >-
-      ${{ (github.event_name == 'pull_request_target' && contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
-          'ignored-label-pr-gate' || 'pr-gate' }}
+  cancel-stale-ppu-runs:
     if: >-
       github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      contains(fromJSON('["synchronize","converted_to_draft"]'), github.event.action)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel older runs in both PPU approval lanes
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const {data: current} = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: context.runId,
+            });
+            for (const lane of ['fast_sanity', 'e2e-perf']) {
+              const group = `pr-test-ppu-dispatch-${lane}-${context.payload.pull_request.number}`;
+              let members;
+              try {
+                const {data} = await github.request('GET /repos/{owner}/{repo}/actions/concurrency_groups/{concurrency_group_name}', {
+                  ...context.repo, concurrency_group_name: group,
+                  headers: {'X-GitHub-Api-Version': '2026-03-10'},
+                });
+                members = data.group_members;
+              } catch (error) {
+                if (error.status === 404) continue;
+                throw error;
+              }
+              for (const member of members) {
+                if (member.job_id != null || member.run_id === context.runId) continue;
+                const {data: run} = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: member.run_id,
+                });
+                if (run.workflow_id !== current.workflow_id || run.event !== 'pull_request_target' ||
+                    run.run_number >= current.run_number || run.status === 'completed') continue;
+                try {
+                  await github.rest.actions.cancelWorkflowRun({...context.repo, run_id: run.id});
+                } catch (error) {
+                  if (error.status !== 409) throw error;
+                  const {data: latest} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: run.id});
+                  if (latest.status !== 'completed') throw error;
+                }
+              }
+            }
+
+  pr-gate:
+    needs: cancel-stale-ppu-runs
+    name: >-
+      ${{ (github.event_name == 'pull_request_target' && contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+           !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
+          'ignored-label-pr-gate' || 'pr-gate' }}
+    if: >-
+      !cancelled() && contains(fromJSON('["success","skipped"]'), needs.cancel-stale-ppu-runs.result) &&
+      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      !contains(fromJSON('["synchronize","converted_to_draft"]'), github.event.action) &&
       (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
-       contains(fromJSON('["run-ci-ppu"]'), github.event.label.name))
+       contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: run-ci-ppu
+      label: >-
+        ${{ (github.event_name == 'pull_request_target' &&
+             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+             github.event.label.name == 'run-ci-ppu-e2e-perf') && 'run-ci-ppu-e2e-perf' || 'run-ci-ppu' }}
 
   release-v0523:
     needs: pr-gate
     if: >-
+      !cancelled() && needs.pr-gate.result == 'success' &&
       github.event_name == 'pull_request_target' &&
+      !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        github.event.label.name == 'run-ci-ppu-e2e-perf') &&
       needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.target_branch == 'release/v0.5.23'
     uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@release/v0.5.23
@@ -111,12 +169,17 @@ jobs:
   release-v100:
     needs: pr-gate
     if: >-
+      !cancelled() && needs.pr-gate.result == 'success' &&
       github.event_name == 'pull_request_target' &&
       needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
     uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@release/v1.0.0
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
+      ppu_lane: >-
+        ${{ (github.event_name == 'pull_request_target' &&
+             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+             github.event.label.name == 'run-ci-ppu-e2e-perf') && 'e2e-perf' || 'fast_sanity' }}
       run_all_tests: false
       run_legacy_sanity: false
     secrets:
@@ -158,7 +221,11 @@ jobs:
   pr-test-ppu-finish:
     name: >-
       ${{ needs.pr-gate.result == 'skipped' &&
-          'ignored-ppu-dispatch-finish' || 'pr-test-ppu-finish' }}
+          'ignored-ppu-dispatch-finish' ||
+          ((github.event_name == 'pull_request_target' &&
+            contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+            github.event.label.name == 'run-ci-ppu-e2e-perf') &&
+           'pr-test-ppu-e2e-perf-finish' || 'pr-test-ppu-finish') }}
     needs: [pr-gate, release-v0523, release-v100]
     if: always() && needs.pr-gate.result != 'skipped'
     runs-on: ubuntu-latest
@@ -169,11 +236,15 @@ jobs:
           ref: ${{ job.workflow_sha }}
           sparse-checkout: scripts/ci/ppu
           persist-credentials: false
-      - name: Require Fast Sanity results for the approved PR head
+      - name: Require lane results for the approved PR head
         uses: actions/github-script@v8
         env:
           PPU_NEEDS: ${{ toJSON(needs) }}
           PPU_RUN_ATTEMPT: ${{ github.run_attempt }}
+          PPU_LANE: >-
+            ${{ (github.event_name == 'pull_request_target' &&
+                 contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+                 github.event.label.name == 'run-ci-ppu-e2e-perf') && 'e2e-perf' || 'fast_sanity' }}
         with:
           retries: 3
           script: |
@@ -183,4 +254,5 @@ jobs:
               context,
               needs: JSON.parse(process.env.PPU_NEEDS),
               runAttempt: Number(process.env.PPU_RUN_ATTEMPT),
+              lane: process.env.PPU_LANE,
             });
