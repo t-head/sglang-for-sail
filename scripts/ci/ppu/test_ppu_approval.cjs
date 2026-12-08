@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
@@ -156,6 +158,17 @@ function commandFixture() {
   }
   return {post, cancellations, github, pr, comments, replies, restarts, marker, jobs, run, context};
 }
+
+test("both PPU commands can restart a successful documentation-only run", async () => {
+  for (const command of ["/tag-and-rerun-ci ppu", "/approve-ci"]) {
+    const f = commandFixture();
+    f.run.conclusion = "success";
+    if (command === "/approve-ci") f.pr.labels.push({name: "run-ci-ppu"});
+    await f.post(command);
+    assert.deepEqual(f.pr.labels, [{name: "run-ci-ppu"}]);
+    assert.deepEqual(f.restarts, [["all", f.run.id]]);
+  }
+});
 
 test("bare retries reach both handlers while explicit PPU commands stay isolated", () => {
   const {routeCommand} = handlePpuCommand;
@@ -462,6 +475,73 @@ test("unrequested and revoked PRs stay required on both release branches; retire
   const retired = fixture();
   retired.pr.base.ref = retired.context.payload.pull_request.base.ref = "yuhe/v1.0.0";
   assert.deepEqual(await approved.resolve(retired), {approved: false, sha: ""});
+});
+
+test("finish can skip PPU only for documentation changes without an explicit request", async t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ppu-docs-"));
+  t.after(() => fs.rmSync(cwd, {recursive: true, force: true}));
+  const git = (...args) => execFileSync("git", args, {cwd, encoding: "utf8"});
+  git("init", "-q");
+  git("config", "user.name", "Scope Test");
+  git("config", "user.email", "scope@example.com");
+  git("config", "core.filemode", "true");
+  git("commit", "-qm", "base", "--allow-empty");
+
+  const f = fixture("run-ci-ppu-nightly");
+  const decision = await approved.resolve({...f, label: "run-ci-ppu", includeReason: true});
+  const gate = {result: "success", outputs: {approved: String(decision.approved), reason: decision.reason}};
+  f.needs = {"pr-gate": gate, "release-v0523": {result: "skipped"}, "release-v100": {result: "skipped"}};
+  // Both revisions are local. Run the same merge-base and diff commands as CI.
+  const skip = () => approved.canSkipPpu(f, (cmd, ...args) => cmd === "fetch" ? "" : git(cmd, ...args));
+  const event = f.context.payload.pull_request;
+  async function check(files, expected) {
+    f.pr.base.sha = git("rev-parse", "HEAD").trim();
+    for (const [name, content] of Object.entries(files)) {
+      const file = path.join(cwd, name);
+      fs.mkdirSync(path.dirname(file), {recursive: true});
+      if (content === null) fs.unlinkSync(file);
+      else fs.writeFileSync(file, content);
+    }
+    git("add", "-A");
+    git("commit", "-qm", "change", "--allow-empty");
+    event.head.sha = f.pr.head.sha = git("rev-parse", "HEAD").trim();
+    assert.equal(await skip(), expected, JSON.stringify(files));
+  }
+
+  await check({}, false);
+  await check({"intro.MD": "a", "docs/a b\n.MdX": "b"}, true);
+  const requestDuringFetch = (cmd, ...args) => {
+    if (cmd !== "fetch") return git(cmd, ...args);
+    f.pr.labels = [{name: "run-ci-ppu"}];
+  };
+  assert.equal(await approved.canSkipPpu(f, requestDuringFetch), false);
+  assert.equal(await skip(), false); // A rerun of finish must see the new label.
+  f.pr.labels = [];
+  gate.outputs.reason = "stale_label";
+  assert.equal(await skip(), false);
+  gate.outputs.reason = "missing_label";
+  f.needs["release-v100"].result = "failure";
+  assert.equal(await skip(), false);
+  f.needs["release-v100"].result = "skipped";
+
+  await check({"intro.MD": null, "guide.rst": "a"}, true);
+  await check({"guide.rst": null, "tool.py": "a"}, false);
+  await check({"tool.py": null, "guide.md": "a"}, false);
+  await check({"guide.md": null}, true);
+  await check({"README.md": "doc", ".github/workflows/lint.yml": "ci"}, false);
+  const releaseBase = f.pr.base.sha;
+  await check({"README.md": "more docs"}, true);
+  f.github.rest.repos.getBranch = async () => ({data: {commit: {sha: releaseBase}}});
+  f.pr.stack = {base: {ref: "release/v1.0.0"}};
+  assert.equal(await skip(), false); // The parent changed CI.
+  delete f.pr.stack;
+  await check({"requirements.txt": "dep"}, false);
+  await check({"image.md": "binary\0data"}, false);
+  await check({"image.md": null}, false);
+  fs.symlinkSync("README.md", path.join(cwd, "link.md"));
+  await check({}, false);
+  fs.chmodSync(path.join(cwd, "README.md"), 0o755);
+  await check({}, false);
 });
 
 function fastSanityFixture(branch = base) {

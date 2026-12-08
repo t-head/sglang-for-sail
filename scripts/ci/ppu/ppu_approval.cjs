@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
+const {execFileSync} = require("node:child_process");
 const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
@@ -106,7 +107,7 @@ async function trustedBranchHead(github, repo, branch, sha, perPage = 1) {
   return canWrite(github, repo, match.actor?.login);
 }
 
-async function approvedPullRequest(github, context, label, ref) {
+async function currentPullRequest(github, context, ref = "") {
   const eventPR = context.payload.pull_request;
   if (!eventPR || (ref && ref !== eventPR.head.sha)) return deny("invalid_pr_event");
   const {data: pr} = await github.rest.pulls.get({
@@ -121,8 +122,73 @@ async function approvedPullRequest(github, context, label, ref) {
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id) return deny("pr_metadata_mismatch");
   const targetBranch = resolveTargetBranch(pr);
   if (!targetBranch) return deny("unsupported_target_branch");
+  return {pr, targetBranch};
+}
+
+function hasLabel(labels, name) {
+  return Array.isArray(labels) && labels.some(item => item.name === name);
+}
+
+function runGit(...args) {
+  return execFileSync("git", args, {encoding: "utf8", maxBuffer: 64 * 1024 * 1024});
+}
+
+// The release jobs already skip unapproved PRs. Only waive the missing
+// approval when the entire diff is documentation and nobody requested PPU.
+async function canSkipPpu({github, context, needs}, git = runGit) {
+  const gate = needs["pr-gate"];
+  if (gate.result !== "success" || gate.outputs.approved !== "false" ||
+      !["missing_label", "missing_label_has_run_ci", "draft_pr"].includes(gate.outputs.reason) ||
+      needs["release-v0523"].result !== "skipped" || needs["release-v100"].result !== "skipped") {
+    return false;
+  }
+
+  // Re-read the PR even on a rerun of just the finish job.
+  const {pr, targetBranch} = await currentPullRequest(github, context);
+  if (!pr || !Array.isArray(pr.labels) || hasLabel(pr.labels, "run-ci-ppu")) return false;
+
+  // Include changes inherited from parent PRs in a stack.
+  let base = pr.base.sha;
+  if (pr.stack != null) {
+    const {data} = await github.rest.repos.getBranch({...context.repo, branch: targetBranch});
+    base = data.commit?.sha;
+  }
+  if (!isSha(base)) throw new Error("Missing or invalid PPU base SHA");
+  git("fetch", "--unshallow", "--no-tags", "--filter=blob:none", "origin", base, pr.head.sha);
+  if (!isDocumentationOnly(git, base, pr.head.sha)) return false;
+
+  // Fetching history can take minutes. Do not waive a request made meanwhile.
+  const live = await currentPullRequest(github, context);
+  return live.targetBranch === targetBranch && Array.isArray(live.pr?.labels) &&
+    !hasLabel(live.pr.labels, "run-ci-ppu");
+}
+
+function isDocumentationOnly(git, base, head) {
+  // Treat renames as deletion + addition so both paths must qualify.
+  const mergeBase = git("merge-base", base, head).trim();
+  const diff = (...flags) => git("diff", "--no-renames", "--ignore-submodules=none",
+    "--no-ext-diff", "--no-textconv", ...flags, mergeBase, head, "--");
+  const fields = diff("--raw", "-z").split("\0");
+  if (fields.pop() !== "" || !fields.length || fields.length % 2) return false;
+
+  // Each record is a header followed by a path. Mode 000000 means absent.
+  const allowedMode = mode => mode === "000000" || mode === "100644";
+  for (let i = 0; i < fields.length; i += 2) {
+    const [before, after] = fields[i].slice(1).split(" ");
+    if (!allowedMode(before) || !allowedMode(after)) return false;
+    if (!/\.(md|mdx|rst)$/i.test(fields[i + 1])) return false;
+  }
+
+  // Only download blobs for candidate docs. Git marks binary files with a dash.
+  const stats = diff("--numstat");
+  return stats.length > 0 && !/^-\t/m.test(stats);
+}
+
+async function approvedPullRequest(github, context, label, ref) {
+  const current = await currentPullRequest(github, context, ref);
+  if (!current.pr) return current;
+  const {pr, targetBranch} = current;
   if (pr.draft) return deny("draft_pr");
-  const hasLabel = (labels, name) => Array.isArray(labels) && labels.some(item => item.name === name);
   if (!hasLabel(pr.labels, label)) {
     return label === "run-ci-ppu" && hasLabel(pr.labels, "run-ci")
       ? deny("missing_label_has_run_ci")
@@ -274,5 +340,6 @@ async function ppuApproved(args) {
 
 ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
+ppuApproved.canSkipPpu = canSkipPpu;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;

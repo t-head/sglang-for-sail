@@ -68,4 +68,4 @@ jobs:
             return res.approved;
       - name: PPU approval missing
         if: steps.policy.outputs.result == 'false'
-        run: echo '::notice::PPU CI is waiting for approval for this revision.'
+        run: echo '::notice::No PPU approval for this revision. See the final check for the result.'
