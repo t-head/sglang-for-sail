@@ -65,7 +65,8 @@ ID and links it into the private offline cache used by the test.
 
 Both PR suites use the same approval for the current head and the workflow from
 the protected target branch. The CPU suite uses GitHub-hosted runners, and the
-PPU suite reuses the candidate wheel. To run both suites from the **PR Test (PPU)**
+PPU suite reuses the candidate wheel. When unit tests are selected,
+`pr-test-ppu-finish` requires both suites to pass. To run both suites from the **PR Test (PPU)**
 manual form, enable `run_unit_tests`. **Nightly Test (PPU)** still offers
 `cpu_unit_test` and `ppu_unit_test` as separate tiers.
 

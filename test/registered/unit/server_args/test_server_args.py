@@ -154,22 +154,20 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (94, "disable_attn_tp_gather"),
             (95, "enable_p2p_check"),
             (96, "device"),
-            (524, "watermark_default_enabled"),
-            (525, "watermark_enforce_all"),
-            (526, "grpc_response_timeout_secs"),
-            (527, "enable_paged_experts"),
-            (528, "paged_experts_num_resident"),
-            (529, "enable_nvidia_megakernel"),
-            (530, "enable_megamoe_for_layernorm_sp"),
+            (524, "grpc_response_timeout_secs"),
+            (525, "enable_paged_experts"),
+            (526, "paged_experts_num_resident"),
+            (527, "enable_nvidia_megakernel"),
+            (528, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:527]]
+        positional = [getattr(defaults, field.name) for field in fields[:525]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
-        positional[526] = 123.0
+        positional[524] = 123.0
 
         args = ServerArgs(*positional)
 
@@ -177,6 +175,10 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertFalse(args.enable_p2p_check)
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.grpc_response_timeout_secs, 123.0)
+        self.assertIs(
+            args.watermark_default_enabled, defaults.watermark_default_enabled
+        )
+        self.assertIs(args.watermark_enforce_all, defaults.watermark_enforce_all)
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
 
     def test_builtin_fields_have_explicit_positional_slots(self):

@@ -6,6 +6,9 @@ on:
       ref:
         type: string
         default: ''
+    outputs:
+      result:
+        value: ${{ jobs.cpu-unit-finish.outputs.result }}
 
 permissions:
   contents: read
@@ -66,3 +69,23 @@ jobs:
         env:
           UNIT_TEST_SHARD: ${{ matrix.shard }}
         run: bash scripts/ci/ppu/run_unit_suite.sh cpu "$UNIT_TEST_SHARD"
+
+  cpu-unit-finish:
+    if: always()
+    needs: [cpu-unit-approval, cpu-unit-shard]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+    steps:
+      - name: Require approval and successful CPU unit shards
+        id: check
+        env:
+          APPROVED: ${{ needs.cpu-unit-approval.outputs.approved }}
+          SHARD_RESULT: ${{ needs.cpu-unit-shard.result }}
+        run: |
+          if [[ "$APPROVED" != true || "$SHARD_RESULT" != success ]]; then
+            echo '::error::CPU unit tests require approval and all shards to pass.'
+            exit 1
+          fi
+          echo 'result=success' >> "$GITHUB_OUTPUT"

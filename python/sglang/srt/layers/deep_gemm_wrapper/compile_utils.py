@@ -751,16 +751,16 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     + _moe_align_mem
                 ) / _GB
             elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED]:
-                _GROUP_SIZE = 32  # k is came from quanted tensor
-                # lhs(uint8) + lhs_scale(uint16 groupwise) + rhs(uint8) + rhs_scale(uint16 groupwise) + out(bf16)
-                return (
-                    max_m * k
-                    + max_m * ceil_div(k, _GROUP_SIZE) * 2  # 2 means uint16_t
-                    + num_groups * n * k
-                    + num_groups * n * ceil_div(k, _GROUP_SIZE) * 2  # 2 means uint16_t
-                    + max_m * n * 2  # 2 means bfloat16
-                    + _moe_align_mem
-                ) / _GB
+                scale_bytes_per_row = ceil_div(k, 32) * 2
+                rhs_rows = num_groups * n
+                rhs_scale_bytes = rhs_rows * scale_bytes_per_row
+                resident_bytes = (
+                    max_m * (k + scale_bytes_per_row) + rhs_rows * k + rhs_scale_bytes
+                )
+                # The raw RHS scales are freed before allocating the output and top-k IDs.
+                preprocessing_peak = resident_bytes + rhs_scale_bytes
+                execution_peak = resident_bytes + max_m * (2 * n + 4) + _moe_align_mem
+                return max(preprocessing_peak, execution_peak) / _GB
             else:  # BF16_FUSED
                 # lhs(bf16) + rhs(bf16) + out(bf16)
                 return (

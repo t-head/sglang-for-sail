@@ -371,6 +371,9 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(pr_cpu_call["needs"], ["check-changes", "pr-gate"])
         self.assertEqual(pr_cpu_call["uses"], cpu_call["uses"])
         self.assertEqual(pr_cpu_call["with"]["ref"], ppu_call["with"]["ref"])
+        cpu_result = cpu_workflow["on"]["workflow_call"]["outputs"]["result"]["value"]
+        self.assertEqual(cpu_result, "${{ jobs.cpu-unit-finish.outputs.result }}")
+        self.assertIn("cpu-unit-test", pr_jobs["pr-test-ppu-finish"]["needs"])
         self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
         self.assertEqual(
             ppu_call["with"]["wheel_artifact_id"],
@@ -398,7 +401,12 @@ class TestLightPerf(unittest.TestCase):
         finish_env = finish["steps"][0]["env"]
         self.assertEqual(
             finish_env["REQUIRE_LIGHT_PERF"],
-            finish_env["REQUIRE_PPU_UNIT"].replace("run_unit_tests", "run_light_perf"),
+            finish_env["REQUIRE_UNIT_TESTS"].replace(
+                "run_unit_tests", "run_light_perf"
+            ),
+        )
+        self.assertEqual(
+            finish_env["CPU_UNIT_RESULT"], "${{ needs.cpu-unit-test.outputs.result }}"
         )
 
     def test_unit_test_summaries_include_only_the_requested_details(self):

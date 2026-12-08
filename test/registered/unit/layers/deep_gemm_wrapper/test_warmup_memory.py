@@ -199,6 +199,55 @@ class TestWarmupMemory(CustomTestCase):
                             # The tight block-FP8 estimates include the final row's TMA padding.
                             self.assertLess(budget_gib * (1 << 30) - peak_bytes, 64)
 
+    def test_fused_fp4_warmup_shrinks_for_scale_preprocessing_peak(self):
+        """The raw and converted weight scales coexist before output allocation."""
+        kernel = DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED
+        executed = []
+        preprocess_peaks = []
+
+        def preprocess(scales):
+            converted = scales.clone()
+            executor = allocate.call_args.args[0]
+            preprocess_peaks.append(
+                _storage_bytes(
+                    executor.lhs_q, executor.lhs_s, executor.rhs_q, scales, converted
+                )
+            )
+            return converted
+
+        executor_type = compile_utils._GroupedFusedWarmupExecutor_fp4
+        with (
+            patch.object(
+                executor_type,
+                "setup_tensors",
+                autospec=True,
+                side_effect=executor_type.setup_tensors,
+            ) as allocate,
+            patch.object(executor_type, "execute", lambda self, m: executed.append(m)),
+            patch.object(
+                compile_utils,
+                "deep_gemm",
+                SimpleNamespace(preprocess_mxfp4_scales=preprocess),
+                create=True,
+            ),
+            patch.object(compile_utils, "disable_symmetric_memory_context"),
+            patch.object(compile_utils, "restore_symmetric_memory_context"),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=1.0),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch, "empty", side_effect=_allocate_on_meta(torch.empty)),
+            patch.object(
+                torch, "randint", side_effect=_allocate_on_meta(torch.randint)
+            ),
+        ):
+            compile_utils._compile_deep_gemm_one_type_all(
+                kernel, n=4096, k=7168, num_groups=32, m_list=[2048, 4096]
+            )
+        self.assertEqual(executed, [2048])
+        self.assertEqual(len(preprocess_peaks), 1)
+        self.assertLessEqual(preprocess_peaks[0], 1 << 30)
+
 
 class TestInt8Int4Contracts(CustomTestCase):
     def test_masked_wrapper_returns_overlap_metadata(self):
