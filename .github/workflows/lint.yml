@@ -4,9 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 jobs:
   lint:
+    # Retargeting changes the merge commit. A metadata-only edit must not
+    # publish a skipped check under the required lint name.
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'ignored-lint-edit' || 'lint' }}
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     env:
       MINT_VERSION: 4.2.559
@@ -100,6 +105,18 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      # Run these checks even when the PR skips PPU hardware tests.
+      - name: Test PPU recipes
+        run: |
+          python3 -m pip install --quiet PyYAML huggingface-hub
+          python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+
+      - name: Test PPU approval
+        run: node --test scripts/ci/ppu/test_ppu_approval.cjs
+
+      - name: Run PPU infrastructure selftests
+        run: bash scripts/ci/ppu/run_selftests.sh
 
       - name: Check cookbook authoring contracts
         run: |

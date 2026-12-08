@@ -8,7 +8,15 @@ The release branch owns the SGLang serving recipes, test policies and chip-speci
 
 For release PRs, a maintainer with write access must apply `run-ci-ppu` for Fast Sanity or `run-ci-ppu-nightly` for Model Sanity (do **not** add `run-ci` in `t-head/sglang-for-sail`, as `run-ci` targets upstream NVIDIA GPU runners). A rerun rechecks the PR timeline. After a new push, remove and reapply the workload label to approve the current head. Apply the same labels to fork PRs after reviewing the exact revision. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
-The PR workflow finish job requires Linux infrastructure selftests, the native build, runner preflight and Recipe Fast Sanity for changes in PPU scope. PR-triggered workflows use the protected base branch's workflow and the approved head SHA as the test source. To run the separate single-device workflow on the release branch after it lands, dispatch the same workflow in legacy-only mode.
+The required `lint` job runs the Recipe, approval, and Linux infrastructure selftests once per PR lint run. Approved PPU builds can run in parallel with lint. A failed selftest blocks merging through lint even if the hardware checks pass or are skipped.
+
+Changing the PR base branch reruns lint against the new merge commit. Editing only the title or description creates a skipped run and leaves the required `lint` result intact. GitHub may display the skipped job's name as an expression containing `ignored-lint-edit`.
+
+If `/rerun-failed-ci` misses a lint failure after such an edit, open the failed `lint` check and rerun that workflow in Actions. The command selects the most recent run, which may be the skipped edit.
+
+For non-PR runs of `pr-test-ppu.yml`, `check-changes` runs the selftests before an in-scope build or cluster preflight. The reusable Recipe planner skips repeated selftests when the caller covers them. Standalone non-PR nightly runs still run their Recipe tests.
+
+The PR workflow finish job requires the native build, runner preflight and Recipe Fast Sanity for changes in PPU scope. PR-triggered workflows use the protected base branch's workflow and the approved head SHA as the test source. To run the separate single-device workflow on the release branch after it lands, dispatch the same workflow in legacy-only mode.
 
 ```bash
 gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
