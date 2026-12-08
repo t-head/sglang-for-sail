@@ -7,7 +7,10 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    max_speculative_num_draft_tokens,
+)
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
@@ -79,17 +82,23 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
         )
 
 
+_MINIMAX_M3_ARCHS = (
+    "MiniMaxM3SparseForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration",
+)
+
+
 # MoE blocks with no fused-MoE fallback under megamoe.
 MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
     {
         "DeepseekV4ForCausalLM",
         "KimiK31ForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
+        "GlmMoeDsaForCausalLMNextN",
         "Glm5NextForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
+        *_MINIMAX_M3_ARCHS,
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
@@ -124,18 +133,29 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         raise ValueError(
             "PPU SM80 INT8 MegaMoE does not support remote instance loading."
         )
+    if sm80_int8 and cfg.load_format in ("presharded", "sharded_state"):
+        raise ValueError(
+            "PPU SM80 INT8 MegaMoE does not support postprocessed sharded "
+            "checkpoints. Use --load-format auto or safetensors with the "
+            "original INT8 checkpoint."
+        )
     if remote_instance:
         return
     model_config = model_config_of(server_args)
+    model_arch = model_config.hf_config.architectures[0]
     if sm80_int8:
         if not (
-            model_config.hf_config.model_type == "deepseek_v41"
+            (
+                model_arch in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN")
+                or model_config.hf_config.model_type == "deepseek_v41"
+                or model_arch in _MINIMAX_M3_ARCHS
+            )
             and model_config.quantization == "w8a8_int8"
             and not model_config.is_fp4_experts
         ):
             raise ValueError(
-                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 "
-                "with INT8 experts and --quantization w8a8_int8."
+                "--moe-a2a-backend megamoe on PPU SM80 requires GLM-5.3, DeepSeek-V4.1, "
+                "or MiniMax-M3 with INT8 experts and --quantization w8a8_int8."
             )
         from sglang.srt.layers.moe.mega_moe_sm80 import (
             require_sm80_int8_mega_moe_apis,
@@ -143,7 +163,6 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
 
         require_sm80_int8_mega_moe_apis()
 
-    model_arch = model_config.hf_config.architectures[0]
     qwen_interleave = (
         model_arch == "Qwen4ExpForConditionalGeneration"
         and cfg.enable_prefill_cp
@@ -239,10 +258,7 @@ def validate_mega_moe_token_budget(
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    minimax = model_label in (
-        "MiniMaxM3SparseForCausalLM",
-        "MiniMaxM3SparseForConditionalGeneration",
-    )
+    minimax = model_label in _MINIMAX_M3_ARCHS
     if cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if (minimax or require_eager_decode_bound) and cfg.max_running_requests is None:
@@ -259,7 +275,7 @@ def validate_mega_moe_token_budget(
                 cfg.tp_size // cfg.attn_dp_size,
             )
             tokens_per_request = (
-                (cfg.speculative_num_draft_tokens or 1)
+                (max_speculative_num_draft_tokens(server_args) or 1)
                 if cfg.speculative_algorithm
                 else 1
             )
@@ -284,6 +300,10 @@ def validate_mega_moe_token_budget(
         return
 
     if cfg.pp_size > 1 and cfg.enable_dynamic_chunking:
+        if require_eager_decode_bound:
+            raise ValueError(
+                "PPU SM80 INT8 MegaMoE does not support unbounded PP dynamic chunking."
+            )
         return
 
     if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
@@ -298,7 +318,7 @@ def validate_mega_moe_token_budget(
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi or minimax:
+    if kimi or minimax or require_eager_decode_bound:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
@@ -338,7 +358,9 @@ def validate_mega_moe_token_budget(
             cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
             1,
         )
-        local_chunked_prefill_size = cfg.chunked_prefill_size
+        local_chunked_prefill_size = (
+            prefill_tokens if require_eager_decode_bound else cfg.chunked_prefill_size
+        )
         # CP has its own padding and layout; keep its existing budget.
         if cfg.attn_cp_size == 1 and token_alignment > 1:
             graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None

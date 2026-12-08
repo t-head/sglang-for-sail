@@ -9,11 +9,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import yaml
 
 RUNNER = Path(__file__).resolve().parents[3] / "test/run_suite.py"
+# Only core smoke coverage is required; additional registered UTs remain unrestricted.
+REQUIRED_CORE_SMOKE = {
+    "core/test_basic_sanity.py",
+    "core/test_basic_sanity_eagle3.py",
+    "core/test_basic_sanity_dflash.py",
+}
 REGISTRY_MODULE = "sglang.test.ci.ci_register"
 registry_path = RUNNER.parent.parent / "python/sglang/test/ci/ci_register.py"
 registry_spec = importlib.util.spec_from_file_location(REGISTRY_MODULE, registry_path)
@@ -22,6 +29,23 @@ registry = importlib.util.module_from_spec(registry_spec)
 with patch.dict(sys.modules, {REGISTRY_MODULE: registry}):
     registry_spec.loader.exec_module(registry)
     from run_speculative_sanity import select_tests
+
+
+def load_runner(path=RUNNER):
+    spec = importlib.util.spec_from_file_location("ppu_suite_runner", path)
+    runner = importlib.util.module_from_spec(spec)
+    # Exercise discovery without importing device code or installing UI dependencies.
+    with patch.dict(
+        sys.modules,
+        {
+            REGISTRY_MODULE: registry,
+            "tabulate": SimpleNamespace(),
+            "sglang.test.ci.ci_utils": SimpleNamespace(run_unittest_files=Mock()),
+        },
+    ):
+        spec.loader.exec_module(runner)
+    runner.pretty_print_tests = Mock()
+    return runner
 
 
 class TestPPUCISuite(unittest.TestCase):
@@ -71,49 +95,129 @@ class TestPPUCISuite(unittest.TestCase):
             ],
         )
 
-    def test_ppu_suite_contains_model_and_kernel_regressions(self):
-        registered = RUNNER.parent / "registered"
+    def assert_ppu_suite_registrations(self, registered):
         files = [
             str(path)
             for path in registered.rglob("*.py")
             if path.name not in ("conftest.py", "__init__.py")
         ]
         tests = registry.collect_tests(files)
-        ppu_tests = [
-            test
-            for test in tests
-            if test.backend == registry.HWBackend.PPU
-            and test.effective_suite == "extra-test-1-gpu-ppu"
-            and test.disabled is None
-            and not test.nightly
-        ]
-        self.assertCountEqual(
-            [
-                Path(test.filename).relative_to(registered).as_posix()
-                for test in ppu_tests
-            ],
-            [
-                "core/test_basic_sanity_eagle3.py",
-                "core/test_basic_sanity_dflash.py",
-                "core/test_basic_sanity.py",
-                "radix_cache/test_radix_attention.py",
-                "ppu/test_sail_attention_backends.py",
-                "kernels/ops/attention/test_dsa_sail_flashmla_q8.py",
-                "kernels/ops/attention/test_dsa_tilelang_sparse_layout.py",
-                "kernels/ops/attention/test_gdn_pla_prefill.py",
-                "kernels/ops/attention/qsa/test_qsa_shared_k_verify.py",
-                "kernels/ops/attention/dsv4/test_index_q_rope_pack_weights.py",
-                "unit/layers/attention/test_dsa_k_only_ppu.py",
-                "kernels/ops/attention/test_minimax_m3_msa_ppu_page_table_tail.py",
-                "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
-                "kernels/ops/activation/test_silu_and_mul_post_quant_mxfp4.py",
-                "kernels/ops/communication/test_engram_gather_peer.py",
-                "kernels/ops/gemm/test_ppu_bf16_dense_gemm.py",
-                "kernels/ops/kvcache/test_mooncake_head_slice_packing.py",
-                "kernels/ops/gemm/test_ppu_bf16_router_gemm.py",
-                "kernels/ops/moe/test_shared_gate_finalize.py",
-            ],
+        runner = load_runner()
+        ppu_tests = [test for test in tests if test.backend == registry.HWBackend.PPU]
+        runner.validate_all_suites(ppu_tests)
+        enabled, _ = runner.filter_tests(
+            ppu_tests,
+            registry.HWBackend.PPU,
+            runner.PER_COMMIT_SUITES[registry.HWBackend.PPU],
         )
+        self.assertTrue(enabled, "The PPU suite must not be empty")
+        enabled_paths = {
+            Path(test.filename).relative_to(registered).as_posix() for test in enabled
+        }
+        missing = REQUIRED_CORE_SMOKE - enabled_paths
+        self.assertFalse(
+            missing, f"Required PPU core smoke tests are not enabled: {sorted(missing)}"
+        )
+        for test in enabled:
+            with self.subTest(path=test.filename):
+                _, has_main = registry.ut_parse_one_file(test.filename)
+                self.assertTrue(
+                    has_main, "Registered PPU tests need a main entry point"
+                )
+
+    def test_ppu_suite_has_runnable_registrations(self):
+        self.assert_ppu_suite_registrations(RUNNER.parent / "registered")
+
+    def test_core_smoke_deregistration_or_filtering_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registered = Path(tmp) / "registered"
+            (registered / "core").mkdir(parents=True)
+            for name in REQUIRED_CORE_SMOKE:
+                (registered / name).write_bytes(
+                    (RUNNER.parent / "registered" / name).read_bytes()
+                )
+            # An additional kernel must be allowed without extending the core subset.
+            (registered / "test_new_kernel.py").write_text(
+                "from sglang.test.ci.ci_register import register_ppu_ci\n"
+                'register_ppu_ci(est_time=1, suite="extra-test-1-gpu-ppu")\n'
+                'if __name__ == "__main__":\n    print("fixture")\n'
+            )
+            self.assert_ppu_suite_registrations(registered)
+            for name in sorted(REQUIRED_CORE_SMOKE):
+                path = registered / name
+                original = path.read_text()
+                registration = next(
+                    line
+                    for line in original.splitlines()
+                    if line.startswith("register_ppu_ci(")
+                )
+                for state in ("removed", "disabled", "nightly"):
+                    with self.subTest(path=name, state=state):
+                        replacement = {
+                            "removed": "",
+                            "disabled": registration[:-1] + ', disabled="fixture")',
+                            "nightly": registration[:-1] + ", nightly=True)",
+                        }[state]
+                        path.write_text(original.replace(registration, replacement))
+                        if state == "removed":
+                            remaining = registry.collect_tests([str(path)])
+                            self.assertTrue(remaining)
+                            self.assertTrue(
+                                all(
+                                    test.backend != registry.HWBackend.PPU
+                                    for test in remaining
+                                )
+                            )
+                        with self.assertRaisesRegex(
+                            AssertionError, "Required PPU core smoke"
+                        ):
+                            self.assert_ppu_suite_registrations(registered)
+                        path.write_text(original)
+
+    def test_new_ppu_registration_is_discovered_without_a_file_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "test/run_suite.py"
+            registered = script.parent / "registered/nested"
+            registered.mkdir(parents=True)
+            script.write_bytes(RUNNER.read_bytes())
+
+            def add_test(
+                name, marker="register_ppu_ci", options="", suite="extra-test-1-gpu-ppu"
+            ):
+                path = registered / name
+                path.write_text(
+                    f"from sglang.test.ci.ci_register import {marker}\n"
+                    f'{marker}(est_time=1, suite="{suite}"{options})\n'
+                    'raise RuntimeError("Discovery must not execute test modules")\n'
+                    'if __name__ == "__main__":\n    print("fixture")\n'
+                )
+                return str(path)
+
+            expected = {add_test("test_existing.py")}
+            add_test("test_disabled.py", options=', disabled="unsupported"')
+            add_test("test_nightly.py", options=", nightly=True")
+            add_test("test_cpu.py", marker="register_cpu_ci", suite="base-a-test-cpu")
+            runner = load_runner(script)
+            for added in (False, True):
+                if added:
+                    expected.add(add_test("test_new_kernel.py"))
+                with (
+                    self.subTest(added=added),
+                    patch.object(
+                        runner, "run_unittest_files", return_value=0
+                    ) as execute,
+                    patch.object(
+                        sys,
+                        "argv",
+                        [str(script), "--hw", "ppu", "--suite", "extra-test-1-gpu-ppu"],
+                    ),
+                ):
+                    with self.assertRaises(SystemExit) as result:
+                        runner.main()
+                    self.assertEqual(result.exception.code, 0)
+                    self.assertEqual(
+                        {test.filename for test in execute.call_args.args[0]}, expected
+                    )
 
     def test_ppu_suite_contains_both_speculative_sanity_files(self):
         registered = RUNNER.parent / "registered"
@@ -126,7 +230,7 @@ class TestPPUCISuite(unittest.TestCase):
             ["core/test_basic_sanity_eagle3.py", "core/test_basic_sanity_dflash.py"],
         )
 
-    def test_runtime_requires_expected_sanity_files_to_pass(self):
+    def test_runtime_requires_a_nonempty_fully_passing_summary(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
         marker = 'cd "$artifacts"\n'
         self.assertIn(marker, source)
@@ -144,45 +248,35 @@ class TestPPUCISuite(unittest.TestCase):
             artifacts.mkdir()
             fixture = (
                 "import os, sys\n"
+                "sys.stderr.buffer.write(bytes.fromhex(os.environ['FIXTURE_RAW']))\n"
+                "sys.stderr.buffer.flush()\n"
                 "print(os.environ['FIXTURE_SUMMARY'], file=sys.stderr)\n"
                 "sys.exit(int(os.environ['FIXTURE_EXIT']))\n"
             )
             (root / "scripts/ci/ppu/run_speculative_sanity.py").write_text(fixture)
             (root / "test/run_suite.py").write_text(fixture)
-            for phase, cases in (
-                (
-                    "legacy",
-                    (
-                        ("Test Summary: 2/2 passed", 0, 0),
-                        ("Test Summary: 0/0 passed", 0, 1),
-                        ("Test Summary: 1/1 passed", 0, 1),
-                        ("Test Summary: 1/2 passed", 0, 1),
-                        ("Test Summary: 3/3 passed", 0, 1),
-                        ("Test Summary: 2/2 passed", 7, 7),
-                        ("Test Summary: 2/2 passed (incomplete)", 0, 1),
-                        ("", 0, 1),
-                    ),
-                ),
-                (
-                    "test",
-                    (
-                        ("Test Summary: 18/18 passed", 0, 0),
-                        ("Test Summary: 16/16 passed", 0, 1),
-                        ("Test Summary: 15/15 passed", 0, 1),
-                        ("Test Summary: 13/13 passed", 0, 1),
-                        ("Test Summary: 12/12 passed", 0, 1),
-                        ("Test Summary: 11/11 passed", 0, 1),
-                        ("Test Summary: 9/9 passed", 0, 1),
-                        ("Test Summary: 9/10 passed", 0, 1),
-                        ("Test Summary: 18/18 passed", 7, 7),
-                        ("Test Summary: 18/18 passed (incomplete)", 0, 1),
-                        ("", 0, 1),
-                    ),
-                ),
-            ):
-                for summary, exit_code, expected in cases:
+            cases = (
+                ("Test Summary: 1/1 passed", 0, 0),
+                ("Test Summary: 19/19 passed", 0, 0),
+                ("Test Summary: 20/20 passed", 0, 0),
+                ("Test Summary: 0/0 passed", 0, 1),
+                ("Test Summary: 19/20 passed", 0, 1),
+                ("Test Summary: 21/20 passed", 0, 1),
+                ("Test Summary: 20/20 passed", 7, 7),
+                ("Test Summary: 20/20 passed (incomplete)", 0, 1),
+                ("Test Summary: 1/1 passed\nTest Summary: 1/1 passed", 0, 1),
+                ("", 0, 1),
+            )
+            cases = tuple((*case, "") for case in cases) + (
+                ("Test Summary: 20/20 passed", 0, 0, "ff0a"),
+                ("Test Summary: 19/20 passed", 255, 255, "ff0a"),
+                ("Test Summary: 20/20 passed", 255, 255, "ff0a"),
+                ("", 255, 255, "ff0a"),
+            )
+            for phase in ("legacy", "test"):
+                for summary, exit_code, expected, raw in cases:
                     with self.subTest(
-                        phase=phase, summary=summary, exit_code=exit_code
+                        phase=phase, summary=summary, exit_code=exit_code, raw=raw
                     ):
                         result = subprocess.run(
                             ["bash", "-c", script],
@@ -193,14 +287,20 @@ class TestPPUCISuite(unittest.TestCase):
                                 artifacts=str(artifacts),
                                 FIXTURE_SUMMARY=summary,
                                 FIXTURE_EXIT=str(exit_code),
+                                FIXTURE_RAW=raw,
                             ),
                             capture_output=True,
-                            text=True,
                             timeout=10,
                         )
                         self.assertEqual(
                             result.returncode, expected, result.stdout + result.stderr
                         )
+                        self.assertNotIn(b"UnicodeDecodeError", result.stderr)
+                        if raw:
+                            self.assertIn(
+                                bytes.fromhex(raw),
+                                (artifacts / "sanity.log").read_bytes(),
+                            )
 
 
 class TestPPUCIWorkflow(unittest.TestCase):
@@ -329,6 +429,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 "ppu-build",
                 "ppu-cluster-config",
                 "ppu-fast-sanity",
+                "ppu-unit-test",
+                "ppu-light-perf",
             ],
         )
         self.assertEqual(
@@ -409,13 +511,86 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         steps = {step["id"]: step for step in sanity["steps"] if "id" in step}
         self.assertIn(
-            "recipe_publish.py --verify-only ppu-public/legacy.json",
+            'recipe_publish.py" --verify-only ppu-public/legacy.json',
             steps["evidence"]["run"],
         )
-        self.assertIn(
-            "exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh",
-            steps["cluster"]["run"],
+        self.assertEqual(
+            steps["cluster"]["uses"],
+            "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
         )
+        self.assertEqual(
+            steps["cluster"]["with"]["log_dir"],
+            "${{ steps.prepare.outputs.log_dir }}",
+        )
+        self.assertIn(
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare',
+            steps["prepare"]["run"],
+        )
+        self.assertIn(
+            'exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize',
+            steps["finalize"]["run"],
+        )
+        expected_cancelled = (
+            "${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled'"
+            " || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}"
+        )
+        self.assertEqual(
+            steps["finalize"]["env"]["WORKFLOW_CANCELLED"],
+            expected_cancelled,
+        )
+        for wf_name in ("pr-test-ppu.yml", "nightly-test-ppu.yml"):
+            wf = yaml.load(
+                (RUNNER.parent.parent / ".github/workflows" / wf_name).read_text(),
+                Loader=yaml.BaseLoader,
+            )
+            for key, val in (wf.get("env") or {}).items():
+                self.assertNotIn("cancelled()", str(val), f"{wf_name} env.{key}")
+            for job_id, job in (wf.get("jobs") or {}).items():
+                for key, val in (job.get("env") or {}).items():
+                    self.assertNotIn(
+                        "cancelled()", str(val), f"{wf_name} jobs.{job_id}.env.{key}"
+                    )
+                for step in job.get("steps") or []:
+                    for key, val in (step.get("env") or {}).items():
+                        self.assertNotIn(
+                            "cancelled()",
+                            str(val),
+                            f"{wf_name} jobs.{job_id}.steps.{key}",
+                        )
+                job_steps = job.get("steps") or []
+                for idx, step in enumerate(job_steps):
+                    if str(step.get("uses", "")).startswith(
+                        "t-head/ci-infra/cluster-run@"
+                    ):
+                        prep = next(
+                            (s for s in job_steps if s.get("id") == "prepare"), None
+                        )
+                        self.assertIsNotNone(prep, f"{wf_name}:{job_id}")
+                        opt_in = (prep.get("env") or {}).get(
+                            "PPU_CI_FORWARD_EXECUTION_TIMEOUT"
+                        ) == "true"
+                        self.assertEqual(
+                            opt_in,
+                            "execution_timeout_minutes" in (step.get("with") or {}),
+                            f"{wf_name}:{job_id}",
+                        )
+                        if wf_name == "nightly-test-ppu.yml":
+                            self.assertTrue(opt_in, f"{wf_name}:{job_id}")
+                            self.assertEqual(
+                                (step.get("with") or {}).get(
+                                    "execution_timeout_minutes"
+                                ),
+                                "${{ steps.prepare.outputs.execution_timeout_minutes }}",
+                                f"{wf_name}:{job_id}",
+                            )
+                    if "cleanup_recipe_cluster.sh" in str(step.get("run", "")):
+                        self.assertTrue(
+                            any(
+                                "--finalize" in str(later.get("run", ""))
+                                for later in job_steps[idx + 1 :]
+                            ),
+                            f"{wf_name}:{job_id} missing post-cleanup finalize recovery",
+                        )
 
     def test_legacy_mode_is_explicit_and_separate_from_recipe_ci(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
@@ -477,6 +652,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                 NEEDS_JSON=json.dumps(needs),
                                 PREFLIGHT_ONLY="false",
                                 SANITY_RESULT="success",
+                                REQUIRE_PPU_UNIT="true",
+                                PPU_UNIT_RESULT="success",
+                                REQUIRE_LIGHT_PERF="true",
+                                LIGHT_PERF_RESULT="success",
                                 PPU_IN_SCOPE=str(in_scope).lower(),
                             ),
                             capture_output=True,
@@ -489,6 +668,50 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             status in allowed,
                             result.stdout + result.stderr,
                         )
+
+    def test_finish_requires_evidence_for_selected_workloads(self):
+        job = self.jobs["pr-test-ppu-finish"]
+        for dependency, requirement_key, evidence_key in (
+            ("ppu-unit-test", "REQUIRE_PPU_UNIT", "PPU_UNIT_RESULT"),
+            ("ppu-light-perf", "REQUIRE_LIGHT_PERF", "LIGHT_PERF_RESULT"),
+        ):
+            for required, status, evidence, expected in (
+                ("true", "success", "", False),
+                ("true", "success", "success", True),
+                ("true", "skipped", "", False),
+                ("false", "skipped", "", True),
+            ):
+                with self.subTest(
+                    dependency=dependency,
+                    required=required,
+                    status=status,
+                    evidence=evidence,
+                ):
+                    needs = {name: {"result": "success"} for name in job["needs"]}
+                    needs[dependency] = {"result": status}
+                    env = dict(
+                        os.environ,
+                        NEEDS_JSON=json.dumps(needs),
+                        PREFLIGHT_ONLY="false",
+                        SANITY_RESULT="success",
+                        REQUIRE_PPU_UNIT="true",
+                        PPU_UNIT_RESULT="success",
+                        REQUIRE_LIGHT_PERF="true",
+                        LIGHT_PERF_RESULT="success",
+                        PPU_IN_SCOPE="true",
+                    )
+                    env[requirement_key] = required
+                    env[evidence_key] = evidence
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", job["steps"][0]["run"]],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(
+                        result.returncode == 0, expected, result.stdout + result.stderr
+                    )
 
 
 @unittest.skipUnless(

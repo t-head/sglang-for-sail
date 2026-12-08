@@ -394,6 +394,51 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
+def _uses_sm80_int8_megamoe(quant_config: Optional[QuantizationConfig]) -> bool:
+    return (
+        get_moe_a2a_backend().is_megamoe()
+        and get_platform().is_sail
+        and _device_sm == 80
+        and quant_config is not None
+        and quant_config.get_name() == "w8a8_int8"
+    )
+
+
+def _validate_int8_megamoe_loaders(experts, config, num_fused_shared_experts):
+    """Validate source shards before the fused weight loader slices or casts them."""
+    from sglang.srt.layers.moe.mega_moe_sm80 import validate_sm80_int8_expert_tensor
+
+    missing = {
+        (expert_id, shard_id, is_scale)
+        for expert_id in range(config.num_local_experts + num_fused_shared_experts)
+        for shard_id in ("w1", "w2", "w3")
+        for is_scale in (False, True)
+    }
+    gate_shape = (config.intermediate_size, config.hidden_size)
+
+    def load(param, weight, name, *, shard_id, expert_id, loader):
+        is_scale = name.endswith("_scale")
+        weight = validate_sm80_int8_expert_tensor(
+            name,
+            weight,
+            gate_shape[::-1] if shard_id == "w2" else gate_shape,
+            is_scale=is_scale,
+        )
+        result = loader(param, weight, name, shard_id=shard_id, expert_id=expert_id)
+        missing.discard((expert_id, shard_id, is_scale))
+        if not missing:
+            experts.w13_weight._sm80_int8_checkpoint_validated = True
+        return result
+
+    for param in (
+        experts.w13_weight,
+        experts.w2_weight,
+        experts.w13_weight_scale,
+        experts.w2_weight_scale,
+    ):
+        param.weight_loader = partial(load, loader=param.weight_loader)
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
 
@@ -447,6 +492,10 @@ class MiniMaxM3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
             gate_up_interleaved=False,
         )
+        if _uses_sm80_int8_megamoe(quant_config):
+            _validate_int8_megamoe_loaders(
+                self.experts, config, self.num_fused_shared_experts
+            )
         self.experts._minimax_activation = (
             "swigluoai" if config.hidden_act == "swigluoai" else "swiglu"
         )
@@ -551,7 +600,8 @@ class MiniMaxM3MoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         valid_rows = None
         if (
-            getattr(self.experts, "_mega_moe_mma_type", None) == "fp8xfp8_channelwise"
+            getattr(self.experts, "_mega_moe_mma_type", None)
+            in ("fp8xfp8_channelwise", "int8xint8")
             and forward_batch.num_token_non_padded is not None
         ):
             # Graph replay keeps the bucket size but changes the live prefix.
@@ -2103,6 +2153,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             return "Shared experts fusion on ROCm is validated on gfx950 only."
         if get_parallel().moe_ep_size > 1:
             return "Shared experts fusion is not supported together with expert parallelism yet."
+        if _uses_sm80_int8_megamoe(quant_config):
+            return "MiniMax SM80 INT8 MegaMoE dispatches only routed expert slots."
         if get_moe_a2a_backend().is_deepep():
             return "Shared experts fusion is not supported when Deepep MoE backend is enabled."
         return None

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
+const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
+
+const ROOT = path.resolve(__dirname, "../../..");
 
 const head = "a".repeat(40);
 const other = "b".repeat(40);
@@ -77,8 +82,36 @@ function fixture(label = "run-ci-ppu") {
   return {github, context, label, pr, timeline, change, repo, branchActivity};
 }
 
+test("approval fails closed when a push or label change races the comment lookup", async () => {
+  for (const mutate of [
+    f => { f.pr.head.sha = other; },
+    f => { f.pr.labels = []; },
+    f => { f.timeline.push({...f.timeline[0], id: 2}); },
+    f => { f.change.id = 2; }, // Same SHA and timestamp, different push.
+    f => { f.change.timestamp = "2026-11-20T10:04:00Z"; },
+  ]) {
+    const f = fixture();
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.timeline[0].id = f.change.id = 1;
+    f.timeline[0].actor.login = "github-actions[bot]";
+    const comment = {
+      node_id: "approval", body: "/approve-ci", user: {login: "maintainer"},
+      created_at: "2026-11-20T10:02:00Z", updated_at: "2026-11-20T10:02:00Z",
+    };
+    f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+    f.github.request = async () => ({data: [structuredClone(f.change)]});
+    f.github.paginate = async route => route === f.github.rest.issues.listEventsForTimeline
+      ? structuredClone(f.timeline) : [comment];
+    f.github.graphql = async () => {
+      mutate(f);
+      return {node: {lastEditedAt: null, body: comment.body, author: comment.user}};
+    };
+    assert.equal(await approved(f), false, String(mutate));
+  }
+});
+
 test("the same approved SHA works for either label notification and bot reruns", async () => {
-  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-cpu-unit"]) {
     const f = fixture(label);
     for (const notification of ["run-ci", label]) {
       f.context.payload.action = "labeled";
@@ -91,11 +124,62 @@ test("the same approved SHA works for either label notification and bot reruns",
   }
 });
 
+test("CPU unit approval still requires run-ci and run-ci-cpu-unit", async () => {
+  const f = fixture("run-ci-cpu-unit");
+  assert.equal(await approved(f), true);
+  f.pr.labels = [{name: "run-ci-cpu-unit"}];
+  assert.equal(await approved(f), false);
+});
+
+test("release Fast Sanity authorizes only a fresh, unedited maintainer comment", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  f.timeline[0].created_at = "2026-11-20T09:55:00Z";
+  const comment = {
+    node_id: "approval",
+    body: "/approve-ci",
+    created_at: "2026-11-20T10:01:00Z",
+    updated_at: "2026-11-20T10:01:00Z",
+    user: {login: "maintainer"},
+  };
+  const paginate = f.github.paginate;
+  f.github.graphql = async () => ({node: {lastEditedAt: comment.lastEditedAt ?? null, body: comment.body}});
+  const comments = Symbol("comments");
+  f.github.rest.issues.listComments = comments;
+  f.github.paginate = async (route, args) => route === comments ? [comment] : paginate(route, args);
+  assert.equal(await approved(f), true);
+  f.change.timestamp = "2026-11-20T10:02:00Z";
+  assert.equal(await approved(f), false, "a force-push back to the same SHA still requires approval");
+  f.change.timestamp = "2026-11-20T10:00:00Z";
+  comment.lastEditedAt = "2026-11-20T10:03:00Z";
+  assert.equal(await approved(f), false, "an edited comment does not approve");
+  comment.lastEditedAt = null;
+  comment.user.login = "contributor";
+  assert.equal(await approved(f), false, "an unprivileged commenter does not approve");
+  comment.user.login = "maintainer";
+  comment.body = "/rerun-failed-ci";
+  assert.equal(await approved(f), false, "retry does not approve");
+
+  // The initial command precedes the label applied by the handler.
+  f.timeline[0].actor.login = "github-actions[bot]";
+  f.timeline[0].created_at = "2026-11-20T10:02:00Z";
+  comment.body = "/approve-ci";
+  assert.equal(await approved(f), false, "approval requires an existing label");
+  comment.body = "/tag-and-rerun-ci ppu";
+  assert.equal(await approved(f), true, "the maintainer's initial command approves the head");
+  f.github.graphql = async () => ({node: {
+    lastEditedAt: comment.created_at, body: comment.body, author: comment.user,
+  }});
+  assert.equal(await approved(f), false, "same-second edit invalidates approval");
+  f.github.graphql = async () => ({node: null});
+  assert.equal(await approved(f), false, "missing edit history cannot approve");
+});
+
 test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },
     f => { f.pr.state = "closed"; },
-    f => { f.pr.labels.shift(); },
+    f => { f.pr.labels = [{name: "run-ci"}]; },
     f => { f.pr.labels.pop(); },
     f => { f.pr.base.ref = "main"; },
     f => { f.pr.head.sha = other; },
@@ -269,6 +353,40 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   });
 });
 
+test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
+  const f = fixture();
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  f.context.eventName = "workflow_dispatch";
+  f.context.ref = "refs/heads/ci/ut_perf";
+  f.context.actor = "maintainer";
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+
+  const denied = {approved: false, sha: ""};
+  assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
+  for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
+    const request = {...f, label, allowReleaseTarget: true};
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
+    for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha});
+    }
+    for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), denied);
+    }
+  }
+  const request = {...f, ref: base, allowReleaseTarget: true};
+  assert.deepEqual(await approved.resolve({...request, label: "run-ci-ppu-nightly"}), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "contributor";
+  assert.deepEqual(await approved.resolve(request), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "trusted-app[bot]";
+  assert.deepEqual(await approved.resolve({
+    ...request, allowedDispatchBots: "trusted-app[bot]",
+  }), denied);
+});
+
 test("allowlisted GitHub App bots can dispatch trusted release targets without weakening PR or feature-branch gates", async t => {
   const f = fixture("run-ci-ppu-nightly");
   const originalActor = process.env.GITHUB_TRIGGERING_ACTOR;
@@ -402,4 +520,117 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
   // Dedicated fresh run-ci-ppu-multinode label from a maintainer approves the PR SHA.
   const multi = fixture("run-ci-ppu-multinode");
   assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head});
+});
+
+test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]) {
+    const single = fixture(label);
+    single.pr.labels = [{name: label}];
+    assert.deepEqual(await approved.resolve(single), {approved: true, sha: head});
+
+    const dual = fixture(label);
+    dual.pr.labels = [{name: "run-ci"}, {name: label}];
+    assert.deepEqual(await approved.resolve(dual), {approved: true, sha: head});
+
+    const runCiOnly = fixture(label);
+    runCiOnly.pr.labels = [{name: "run-ci"}];
+    assert.equal(await approved(runCiOnly), false);
+  }
+});
+
+test("two-event workflow routing ignores subsequent run-ci labeling on release/v1.0.0", () => {
+  const prWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/pr-test-ppu.yml"), "utf8");
+  const nightlyWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/nightly-test-ppu.yml"), "utf8");
+
+  assert.doesNotMatch(prWorkflow, /\["run-ci","run-ci-ppu"\]/);
+  assert.match(prWorkflow, /contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)/);
+  assert.doesNotMatch(nightlyWorkflow, /\["run-ci","run-ci-ppu-nightly","run-ci-ppu-multinode"\]/);
+  assert.match(nightlyWorkflow, /contains\(fromJSON\('\["run-ci-ppu-nightly","run-ci-ppu-multinode"\]'\), github\.event\.label\.name\)/);
+});
+
+test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branches on t-head/sglang-for-sail", async () => {
+  const failed = [{
+    check: {name: "Lint", quoteErrors: false, hint: "Run pre-commit locally."},
+    run: {id: 101, html_url: "https://github.com/t-head/sglang-for-sail/actions/runs/101"},
+  }];
+  for (const pr of [
+    {base: {ref: "release/v1.0.0"}},
+    {base: {ref: "feat/child"}, stack: {base: {ref: "release/v0.5.23"}}},
+  ]) {
+    const theadBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.match(theadBody, /apply the `run-ci-ppu` label only/);
+    assert.match(theadBody, /do not add `run-ci`/);
+  }
+
+  for (const pr of [{base: {ref: "sail_ci_cd"}}, {base: {ref: "main"}}, null]) {
+    const nonPpuBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.doesNotMatch(nonPpuBody, /run-ci-ppu/);
+  }
+
+  const upstreamBody = await buildBody(
+    {},
+    {repo: {owner: "sgl-project", repo: "sglang"}},
+    head,
+    failed,
+    {base: {ref: "release/v1.0.0"}},
+  );
+  assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
+});
+
+test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give single-run ownership across both orders", async () => {
+  for (const [firstLabel, secondLabel] of [
+    ["run-ci-ppu-nightly", "run-ci-ppu-multinode"],
+    ["run-ci-ppu-multinode", "run-ci-ppu-nightly"],
+  ]) {
+    // 1) Second label lands before first inner approval reads live PR labels / timeline.
+    const firstOverlap = fixture(firstLabel);
+    firstOverlap.context.payload.action = "labeled";
+    firstOverlap.context.payload.label = {name: firstLabel};
+    firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}];
+    firstOverlap.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    firstOverlap.timeline.splice(
+      0,
+      firstOverlap.timeline.length,
+      {event: "labeled", label: {name: firstLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:01:00Z"},
+      {event: "labeled", label: {name: secondLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:02:00Z"},
+    );
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
+
+    // 2) Both labels appear in webhook snapshot simultaneously (first event still defers second label).
+    firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
+
+    // 3) Second label event approves both labels and owns multi-node scheduling.
+    const secondEvent = fixture(secondLabel);
+    secondEvent.context.payload.action = "labeled";
+    secondEvent.context.payload.label = {name: secondLabel};
+    secondEvent.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
+    secondEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    secondEvent.timeline.splice(0, secondEvent.timeline.length, ...firstOverlap.timeline);
+    assert.deepEqual(await approved.resolve({...secondEvent, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...secondEvent, label: secondLabel}), {approved: true, sha: head});
+
+    // 4) Non-paired synchronize / run-ci notifications preserve dual-label approval.
+    const syncEvent = fixture(firstLabel);
+    syncEvent.context.payload.action = "synchronize";
+    delete syncEvent.context.payload.label;
+    syncEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
+    syncEvent.timeline.splice(0, syncEvent.timeline.length, ...firstOverlap.timeline);
+    assert.deepEqual(await approved.resolve({...syncEvent, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...syncEvent, label: secondLabel}), {approved: true, sha: head});
+  }
 });

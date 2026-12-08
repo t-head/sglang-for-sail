@@ -4292,7 +4292,11 @@ class DeepseekV4Model(nn.Module):
         self.hc_stats_stream = (
             device_module.Stream()
             if _is_cuda
-            and (get_platform().is_blackwell or get_platform().is_sm90)
+            and (
+                get_platform().is_blackwell
+                or get_platform().is_sm90
+                or mhc.supports_sail_decode_stats()
+            )
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and config.hc_pre_from_prev_sublayer
             else None
@@ -5856,6 +5860,10 @@ class DeepseekV4ForCausalLM(
                 "w8a8_int8",
                 "w8a8_fp8",
                 "w4a8_int8",
+                # mixed_precision_w4 assumes channelwise scales here. This
+                # rename also affects blockwise weight_scale_inv, so blockwise
+                # quantization is currently unsupported by this mapping.
+                "mixed_precision_w4",
             ):
                 name = name.replace(".weight_scale_inv", ".weight_scale")
 

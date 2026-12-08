@@ -26,12 +26,13 @@ from sglang.srt.layers.attention.dsv4.v41_indexer import (
     sparse_table,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.types import PrefillInputs
-from sglang.srt.utils.device import is_sail
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 
 def make_inputs(request_lengths, ratio=1, zero_queries=False, seed=17):
@@ -885,6 +886,10 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
     # PPU) both sides would take DeepSelect, whose pick among tied bf16 scores is
     # unspecified, so pin fp32 to compare the two levels on untied values.
     @patch.object(index_logits, "index_logits_dtype", lambda: torch.float32)
+    @unittest.skipIf(
+        is_sail() and get_device_sm() == 80,
+        "The MXFP4 indexer is unavailable on 810E",
+    )
     def test_two_level_matches_dense(self):
         for ratio in (1, 2):
             with self.subTest(ratio=ratio):

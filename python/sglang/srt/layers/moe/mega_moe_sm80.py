@@ -47,6 +47,7 @@ def run_sm80_mega_routed(
     hidden_size: int,
     activation: str,
     activation_clamp: Optional[float] = None,
+    activation_alpha: Optional[float] = None,
 ) -> torch.Tensor:
     import deep_gemm
 
@@ -67,6 +68,9 @@ def run_sm80_mega_routed(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
+    activation_kwargs = (
+        {} if activation_alpha is None else {"activation_alpha": activation_alpha}
+    )
     deep_gemm.int8_int8_mega_moe(
         y,
         (experts.w13_weight, experts.w13_weight_scale),
@@ -75,6 +79,7 @@ def run_sm80_mega_routed(
         activation=activation,
         activation_clamp=activation_clamp,
         fast_math=True,
+        **activation_kwargs,
     )
     return y
 
@@ -104,6 +109,105 @@ def build_sm80_mega_moe_experts_weights(experts) -> None:
     )
     experts._mega_moe_mma_type = SM80_INT8_MMA_TYPE
     experts._mega_moe_weights_built = True
+
+
+class Sm80Int8ExpertCheckpointValidator:
+    """Track raw checkpoint shards required by each local physical expert."""
+
+    def __init__(self, modules):
+        from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8MoEMethod
+
+        self.layers = {}
+        self.shards = {}
+        self.required = {}
+        self.local_ids = {}
+        self.weight_shapes = {}
+        for prefix, layer in modules:
+            method = getattr(layer, "quant_method", None)
+            if (
+                not isinstance(method, W8A8Int8MoEMethod)
+                or not method.use_sm80_mega_moe
+            ):
+                continue
+            if layer._mega_moe_weights_built:
+                raise ValueError(
+                    "Online weight updates cannot load packed INT8 MegaMoE experts."
+                )
+            self.layers[prefix] = layer
+            layer.w13_weight._sm80_int8_checkpoint_validated = False
+            metadata = (
+                get_global_expert_location_metadata()
+                if layer.uses_expert_location
+                else None
+            )
+            for leaf in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale",
+                "w2_weight_scale",
+            ):
+                name = f"{prefix}.{leaf}"
+                param = getattr(layer, leaf)
+                require_global = getattr(param, "_sglang_require_global_experts", False)
+                ids = {}
+                num_logical_experts = (
+                    metadata.num_logical_experts
+                    if metadata is not None
+                    else layer.num_global_routed_experts
+                )
+                for logical in range(num_logical_experts):
+                    physical_ids = (
+                        metadata.logical_to_all_physical(
+                            layer.layer_id, logical, require_global
+                        )
+                        if metadata is not None
+                        else [logical]
+                    )
+                    local = (
+                        physical_ids
+                        if require_global
+                        else [
+                            layer._map_global_expert_id_to_local_expert_id(i)
+                            for i in physical_ids
+                        ]
+                    )
+                    ids[logical] = tuple(i for i in local if 0 <= i < param.shape[0])
+                shards = ("w1", "w3") if leaf.startswith("w13_") else ("w2",)
+                self.required[name] = {
+                    (i, shard) for i in range(param.shape[0]) for shard in shards
+                }
+                self.shards[name] = set()
+                self.local_ids[name] = ids
+                weight = (
+                    layer.w13_weight if leaf.startswith("w13_") else layer.w2_weight
+                )
+                shape = tuple(weight.shape[1:])
+                self.weight_shapes[name] = (
+                    (shape[0] // 2, shape[1]) if len(shards) == 2 else shape
+                )
+
+    def validate(self, name, tensor, expert_id, shard_id):
+        if name not in self.shards:
+            return tensor
+        tensor = validate_sm80_int8_expert_tensor(
+            name, tensor, self.weight_shapes[name], is_scale=name.endswith("_scale")
+        )
+        for local in self.local_ids[name].get(expert_id, ()):
+            self.shards[name].add((local, shard_id))
+        return tensor
+
+    def finish(self):
+        """Called only after every asynchronous expert loader has succeeded."""
+        for name, required in self.required.items():
+            missing = required - self.shards[name]
+            if missing:
+                raise ValueError(
+                    f"PPU SM80 INT8 MegaMoE checkpoint is missing expert shards "
+                    f"for {name}: loaded {len(required) - len(missing)} of {len(required)}."
+                )
+        for layer in self.layers.values():
+            layer.w13_weight._sm80_int8_checkpoint_validated = True
 
 
 def validate_sm80_int8_expert_tensor(

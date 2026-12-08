@@ -26,6 +26,14 @@ on:
         required: false
         type: boolean
         default: true
+      run_ppu_unit_tests:
+        description: "Also run the PPU unit test suite on 890P and 810E"
+        type: boolean
+        default: false
+      run_light_perf:
+        description: "Also run all Light Performance policies on 890P and 810E"
+        type: boolean
+        default: false
       run_legacy_sanity:
         description: "Run only the single-device DFlash and EAGLE3 checks"
         type: boolean
@@ -65,7 +73,7 @@ concurrency:
     pr-test-ppu-${{ inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' || 'recipe') }}-${{
       (github.event_name == 'pull_request_target' &&
        github.event.action == 'labeled' &&
-       !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+       !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
       format('ignored-label-{0}', github.run_id) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
@@ -83,7 +91,7 @@ jobs:
   check-changes:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-check-changes' || 'check-changes' }}
     needs: pr-gate
     if: needs.pr-gate.outputs.approved == 'true'
@@ -121,7 +129,10 @@ jobs:
       - name: Determine run mode
         id: run-mode
         env:
-          RUN_ALL_TESTS: ${{ inputs.run_all_tests || inputs.run_legacy_sanity }}
+          RUN_ALL_TESTS: >-
+            ${{ inputs.run_all_tests || inputs.run_legacy_sanity ||
+                (github.event_name == 'workflow_dispatch' && inputs.preflight_only != true &&
+                 (inputs.run_ppu_unit_tests || inputs.run_light_perf)) }}
         run: |
           if [[ "$RUN_ALL_TESTS" == "true" ]]; then
             echo "run_all_tests=true" >> "$GITHUB_OUTPUT"
@@ -153,12 +164,12 @@ jobs:
   pr-gate:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-pr-gate' || 'pr-gate' }}
     if: |
       github.event_name != 'pull_request_target' ||
       github.event.action != 'labeled' ||
-      contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)
+      contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
@@ -223,7 +234,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Verify the private staging configuration
@@ -232,7 +243,7 @@ jobs:
   ppu-build:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-ppu-build' || 'ppu-build' }}
     needs: [check-changes, ppu-ci-selftest]
     if: inputs.preflight_only != true && needs.check-changes.outputs.ppu == 'true'
@@ -330,7 +341,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 96e25147971f5d2a04d828f8ad508cae38a4fa8a
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -343,43 +354,102 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Orchestrate PPU Pod with private logs
+      - name: Prepare private Cluster Run inputs
+        id: prepare
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
+          mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
+      - name: Run PPU job via Cluster Run action
         id: cluster
+        if: success() && steps.prepare.outputs.ready == 'true'
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        with:
+          launch_mode: ${{ steps.prepare.outputs.launch_mode }}
+          nnodes: ${{ steps.prepare.outputs.nnodes }}
+          nproc_per_node: ${{ steps.prepare.outputs.nproc_per_node }}
+          command: ${{ steps.prepare.outputs.command }}
+          image: ${{ steps.prepare.outputs.image }}
+          namespace: ${{ steps.prepare.outputs.namespace }}
+          timeout_minutes: ${{ steps.prepare.outputs.timeout_minutes }}
+          host_volumes: ${{ steps.prepare.outputs.host_volumes }}
+          extra_env: ${{ steps.prepare.outputs.extra_env }}
+          source_dir: ${{ steps.prepare.outputs.source_dir }}
+          node_selector: ${{ steps.prepare.outputs.node_selector }}
+          dmesg_policy: ${{ steps.prepare.outputs.dmesg_policy }}
+          log_dir: ${{ steps.prepare.outputs.log_dir }}
+          container_options: ${{ steps.prepare.outputs.container_options }}
+      - name: Finalize PPU evidence and logs
+        id: finalize
+        if: always() && steps.prepare.outcome != 'skipped'
+        env:
+          WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          CLUSTER_JOB_STATUS: ${{ steps.cluster.outputs.job_status }}
+          CLUSTER_QUEUE_SECONDS: ${{ steps.cluster.outputs.queue_duration_seconds }}
         shell: bash
         run: |
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
-          exec bash .ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh
+          exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize
       - name: Guarantee cluster cleanup on cancel or interrupt
-        if: always() && steps.cluster.outcome != 'skipped'
+        if: always() && steps.prepare.outcome != 'skipped'
+        env:
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
         shell: bash
-        run: bash .ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh
+        run: bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh"
+      - name: Recover unarchived evidence after interrupted finalize
+        if: always() && steps.prepare.outcome != 'skipped' && steps.finalize.outcome != 'success'
+        env:
+          WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled' || steps.finalize.outcome == 'cancelled') && 'true' || 'false' }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CLUSTER_OUTCOME: ${{ steps.cluster.outcome == 'cancelled' && 'cancelled' || 'failure' }}
+          CLUSTER_JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          CLUSTER_JOB_STATUS: ${{ steps.cluster.outputs.job_status }}
+          CLUSTER_QUEUE_SECONDS: ${{ steps.cluster.outputs.queue_duration_seconds }}
+        shell: bash
+        run: |
+          if [[ ! -f "$RUNNER_TEMP/ppu-archive-committed.json" && -f "$RUNNER_TEMP/ppu-cluster-context.json" ]]; then
+            export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
+            timeout 60s bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --finalize || true
+          fi
       - name: Approve only the checked single-device evidence file
         id: evidence
-        if: always() && steps.cluster.outcome != 'skipped'
+        if: always() && steps.finalize.outcome != 'skipped'
         env:
-          CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
+          CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |
           if [[ -f ppu-public/legacy.json && ! -L ppu-public/legacy.json ]] &&
-            python3 -I -B .ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py --verify-only ppu-public/legacy.json >/dev/null 2>&1; then
-            if [[ "$CLUSTER_OUTCOME" != "success" ]] || python3 -I -B - ppu-public/legacy.json <<'PY' >/dev/null 2>&1
+            python3 -I -B "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/recipe_publish.py" --verify-only ppu-public/legacy.json >/dev/null 2>&1 &&
+            python3 -I -B - ppu-public/legacy.json <<'PY' >/dev/null 2>&1
           import json
           import os
           import sys
           from pathlib import Path
 
           record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected_outcome = (
+              "pass" if os.environ.get("CLUSTER_OUTCOME") == "success" else "fail"
+          )
           if (
-              record.get("outcome") != "pass"
+              record.get("outcome") != expected_outcome
               or record.get("source_sha") != os.environ["PPU_CI_SOURCE_SHA"]
               or record.get("board") != os.environ["PPU_CI_BOARD"]
           ):
               raise SystemExit(1)
           PY
-            then
-              printf 'approved=true\n' >> "$GITHUB_OUTPUT"
-              exit 0
+          then
+            printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+            if [[ "$CLUSTER_OUTCOME" == "success" ]]; then
+              printf 'passed=true\n' >> "$GITHUB_OUTPUT"
+            else
+              printf 'passed=false\n' >> "$GITHUB_OUTPUT"
             fi
+            exit 0
           fi
           if [[ "$CLUSTER_OUTCOME" == "success" ]]; then
             echo "::error::Single-device cluster step exited 0 without checked passing public evidence"
@@ -416,24 +486,72 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  ppu-unit-test:
+    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: >-
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_dispatch' && inputs.run_ppu_unit_tests == true)) &&
+      inputs.preflight_only != true &&
+      inputs.run_legacy_sanity != true &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.check-changes.outputs.ppu == 'true'
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+      tier: ppu_unit_test
+      skip_wheel_build: true
+      wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
+  ppu-light-perf:
+    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: >-
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_dispatch' && inputs.run_light_perf == true)) &&
+      inputs.preflight_only != true &&
+      inputs.run_legacy_sanity != true &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.check-changes.outputs.ppu == 'true'
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+      tier: light_perf
+      skip_wheel_build: true
+      wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   pr-test-ppu-finish:
     name: >-
       ${{ inputs.run_legacy_sanity && 'legacy-only-pr-test-ppu-finish' ||
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-            !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+            !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity]
+    needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, ppu-unit-test, ppu-light-perf]
     if: >-
       always() && inputs.run_legacy_sanity != true && (needs.pr-gate.result == 'failure' || needs.pr-gate.result == 'cancelled' ||
        needs.check-changes.result != 'skipped')
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Require successful Linux selftests, native build, runner preflight and Recipe Fast Sanity
+      - name: Require successful PPU CI checks
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
           SANITY_RESULT: ${{ needs.ppu-fast-sanity.outputs.sanity-result }}
+          REQUIRE_PPU_UNIT: >-
+            ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
+                (github.event_name == 'workflow_dispatch' && inputs.run_ppu_unit_tests == true)) }}
+          PPU_UNIT_RESULT: ${{ needs.ppu-unit-test.outputs.sanity-result }}
+          REQUIRE_LIGHT_PERF: >-
+            ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
+                (github.event_name == 'workflow_dispatch' && inputs.run_light_perf == true)) }}
+          LIGHT_PERF_RESULT: ${{ needs.ppu-light-perf.outputs.sanity-result }}
           PPU_IN_SCOPE: ${{ needs.check-changes.outputs.ppu }}
         run: |
           if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS_JSON" >/dev/null; then
@@ -441,6 +559,22 @@ jobs:
             exit 1
           fi
           if [[ "$PPU_IN_SCOPE" == "true" ]]; then
+            if [[ "$REQUIRE_PPU_UNIT" == true ]]; then
+              if [[ "$PPU_UNIT_RESULT" != success ]]; then
+                echo '::error::The PPU unit test suite must pass.'
+                exit 1
+              fi
+            else
+              NEEDS_JSON=$(jq 'del(.["ppu-unit-test"])' <<< "$NEEDS_JSON")
+            fi
+            if [[ "$REQUIRE_LIGHT_PERF" == true ]]; then
+              if [[ "$LIGHT_PERF_RESULT" != success ]]; then
+                echo '::error::PPU Light Performance must pass.'
+                exit 1
+              fi
+            else
+              NEEDS_JSON=$(jq 'del(.["ppu-light-perf"])' <<< "$NEEDS_JSON")
+            fi
             if [[ "$PREFLIGHT_ONLY" == true ]]; then
               jq -e '.["ppu-build"].result == "skipped" and (del(.["ppu-build"]) | all(.[]; .result == "success"))' <<< "$NEEDS_JSON" >/dev/null
               [[ "$SANITY_RESULT" == success ]]

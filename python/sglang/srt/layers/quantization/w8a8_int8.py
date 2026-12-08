@@ -330,7 +330,13 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
     """
 
     def __init__(self, quant_config: W8A8Int8Config):
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        super().__init__()
         self.quant_config = quant_config
+        self.use_sm80_mega_moe = (
+            _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe()
+        )
 
     def create_weights(
         self,
@@ -342,6 +348,26 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+        if self.use_sm80_mega_moe:
+            if layer.moe_tp_size != 1:
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE requires MoE tensor parallel size 1."
+                )
+            if layer.num_fused_shared_experts:
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE requires separate shared experts."
+                )
+            if (
+                hidden_size < 2048
+                or hidden_size % 512
+                or intermediate_size_per_partition % 256
+            ):
+                raise ValueError(
+                    "PPU SM80 INT8 MegaMoE needs hidden_size >= 2048 divisible by "
+                    "512 and moe_intermediate_size divisible by 256."
+                )
+            layer._mega_moe_mma_type = SM80_INT8_MMA_TYPE
 
         # WEIGHTS
         w13_weight = torch.nn.Parameter(
@@ -395,9 +421,7 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-
-        if _is_sail and get_device_sm() == 80 and get_moe_a2a_backend().is_megamoe():
+        if self.use_sm80_mega_moe:
             from sglang.srt.runtime_context import get_model
 
             if get_model().load_format != "dummy" and not getattr(
@@ -430,6 +454,9 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         )
 
         self.moe_runner_config = moe_runner_config
+        if self.use_sm80_mega_moe:
+            # MegaMoE executes DeepGEMM directly without an ordinary MoE runner.
+            return
         moe_runner_backend = get_moe_runner_backend()
         if (
             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM

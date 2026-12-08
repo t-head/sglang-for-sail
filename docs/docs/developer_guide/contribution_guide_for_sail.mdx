@@ -13,7 +13,7 @@ Unless noted, run all commands from the repository root.
 
 ### Fork and clone the repository
 
-Fork [t-head/sglang-for-sail](https://github.com/t-head/sglang-for-sail), clone it, and branch from your intended PR base. Confirm the base branch with maintainers; not every release uses `main`.
+Fork [t-head/sglang-for-sail](https://github.com/t-head/sglang-for-sail), clone it, and branch from your intended PR base. Confirm the base branch with maintainers. Throughout this guide, `release/x.x.x` stands for the PR base branch. Replace `x.x.x` with the full release version, including any `v` prefix.
 
 ```bash
 # Replace YOUR_USERNAME with your GitHub account.
@@ -21,7 +21,6 @@ git clone https://github.com/YOUR_USERNAME/sglang-for-sail.git
 cd sglang-for-sail
 git remote add upstream https://github.com/t-head/sglang-for-sail.git
 git fetch upstream
-# Replace x.x.x with the target release version.
 BASE_BRANCH=release/x.x.x
 git switch -c feature/my-change "upstream/$BASE_BRANCH"
 ```
@@ -110,12 +109,12 @@ Treat the committed `ppu-serving/v1` recipe as the source of serving parameters.
 - Leave cache switches and runner-injected options out of recipe arguments. The runner enables cache for accuracy validation and disables it for performance benchmarking. It supplies options such as `--host`, `--port`, `--load-format`, `--model-path`, and `--served-model-name`.
 - Coordinate with the test team before changing the recipe parser, PPU workflows, model gate eligibility, or accuracy tolerances. Confirm model weights and runner capacity before enabling a gate. Update `replaces_legacy_cases` in the model policy when a Model Sanity policy replaces existing cases.
 
-Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Substitute `upstream/release/x.x.x` if `origin` points to your fork. Replace `x.x.x` with the target release version.
+Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Use the `BASE_BRANCH` value you set above. If you cloned the main repository directly, replace `upstream` with `origin`.
 
 ```bash
 python3 -m pip install PyYAML
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
-python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref origin/release/x.x.x
+python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref "upstream/$BASE_BRANCH"
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
 python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
@@ -241,25 +240,41 @@ Find any of the following reviewers to review your pull request:
 
 ## Run PPU CI
 
-Use the PPU checks below for validation. Leave community CI at its default settings. Community checks may appear on the PR, and their results are outside PPU acceptance criteria.
+Mark your PR ready for review and ask someone with repository **Write**, **Maintain**, or **Admin** access to review the latest push and approve PPU CI. This also applies to fork PRs. Leave the upstream `run-ci` label alone. PPU checks use their own labels.
 
 ### Run checks on a pull request
 
-| Check in GitHub Actions | What it verifies | Labels |
-| --- | --- | --- |
-| **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci` and `run-ci-ppu` |
-| **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci` and `run-ci-ppu-nightly` |
+For PRs targeting `release/x.x.x`, one approval covers the routine PPU checks enabled on that branch. These can include **Fast Sanity, PPU unit tests, and Light Perf**.
 
-1. Mark the PR ready for review. These workflows accept PRs targeting `main`, `sail_ci_cd`, or a branch matching `release/**`.
-2. Ask a maintainer to review the latest commit and apply `run-ci` and the label for the check you need.
-3. After each push, ask a maintainer to remove and reapply the check-specific label. The same process applies to fork PRs.
-4. Open the PR's **Checks** tab and verify that the run passed for your latest commit. For a Recipe change, confirm Fast Sanity covered the affected models.
+GitHub handles PR comments on the repository’s **default branch**. To check whether your target branch supports the commands below, see **Route release PPU commands** in `.github/workflows/slash-command-handler.yml` on the default branch. If your branch is outside that list, use the manual column.
+
+PPU approvals and retries require write access or higher. Put each command on the first line of a **new PR comment**. Editing an existing comment does not grant approval.
+
+| What you need | PR comment | Manual alternative |
+| --- | --- | --- |
+| Start PPU CI for the first time | `/tag-and-rerun-ci ppu` adds the label and approves the current push | Add `run-ci-ppu` under **Labels** |
+| Approve a new push or restart the full suite with the label present | `/approve-ci` | Remove `run-ci-ppu`, confirm it disappears, then add it again |
+| Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Open the PPU run and choose **Re-run failed jobs** |
+
+**Every push or force-push requires fresh approval**, even if the label remains. Ask the reviewer to check the new changes before approving again.
+
+- **Full restart.** `/approve-ci` keeps the label. If PPU CI is running, it requests cancellation and starts a fresh attempt after checking approval again. Previously successful PPU jobs run again. Independent checks such as lint are unaffected.
+- **Failed jobs only.** A retry includes dependent jobs and requires a completed run. It cannot approve a new push or carry individual failed test cases across commits.
+- **Other CI failures.** PR authors can use `/rerun-failed-ci` to retry eligible jobs such as lint. The same command also retries eligible PPU jobs if the commenter has write access or higher and the current push is approved.
+
+**Model Sanity** uses real weights and runs separately in **Nightly Test (PPU)**. Apply `run-ci-ppu-nightly`. If the target branch supports multi-node coverage and you need it, also apply `run-ci-ppu-multinode`. After each push, remove and reapply each requested label. These labels require separate approval even if routine PPU CI has passed.
+
+### Check PPU CI results
+
+In the PR's **Checks** tab, verify that `pr-test-ppu-finish` passed for the latest commit. For recipe changes, confirm that Fast Sanity covered the affected models. If you requested Model Sanity, also check **Nightly Test (PPU)**.
+
+Before merging, check the target branch’s required reviews and status checks. A CI approval comment does not count as a review.
 
 ### Run a check manually
 
 In **Actions**, select the check, choose **Run workflow**, and select the branch you want to validate. Manual runs require write access.
 
-- **PR Test (PPU)** runs Fast Sanity. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
+- **PR Test (PPU)** runs Fast Sanity by default. If the selected workflow offers them, select `run_ppu_unit_tests` or `run_light_perf` to include those suites in a manual run. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
 - **Nightly Test (PPU)** runs Model Sanity. Leave `target_ref` blank to test the selected branch. Use `model_filter` to enter comma-separated policy names for specific models.
 
 ## Code style guidance

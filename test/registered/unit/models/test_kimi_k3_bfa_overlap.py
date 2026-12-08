@@ -19,11 +19,12 @@ from sglang.srt.models.kimi_k3 import (
     KimiK3MoE,
     _get_k3_dense_weight,
 )
-from sglang.srt.utils import is_sail
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_ppu_ci(est_time=12, suite="extra-test-1-gpu-ppu")
 
 _H = 7168
 _QKVG = 6144  # q,k,v,g slices per rank at TP8
@@ -661,6 +662,10 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             self.assertTrue(torch.equal(got, ref))
 
     @envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True)
+    @unittest.skipIf(
+        is_sail() and get_device_sm() == 80,
+        "FP8 torch._scaled_mm is unavailable on 810E",
+    )
     def test_fp8_channelwise_merge_matches_unmerged_projections(self):
         if not is_sail():
             self.skipTest("KDA FP8 fused input projection requires PPU")

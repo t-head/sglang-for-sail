@@ -163,16 +163,18 @@ class NotifySummaryTest(unittest.TestCase):
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
         self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && inputs.model_filter == '' && "
-            "needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' && "
-            "needs.plan.result == 'success' &&",
+            "startsWith(github.workflow_ref, "
+            "'t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/') &&",
             condition,
         )
         self.assertIn(
-            "(github.event_name == 'schedule' && startsWith(github.workflow_ref, "
-            "'t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/')) ||",
+            "(github.event_name == 'schedule' || "
+            "(github.event_name == 'workflow_dispatch' && inputs.model_filter == '' && "
+            "needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' && "
+            "needs.plan.result == 'success'))",
             condition,
         )
+        self.assertNotIn("nightly-test-ppu.yml@refs/heads/", condition)
 
     def test_hmac_signature_encodes_query_and_replaces_stale_signature(self):
         url = "https://example.test/hooks?key=alpha%2Bbeta&timestamp=old&sign=old"
@@ -1220,6 +1222,139 @@ class SGLangNotificationTest(unittest.TestCase):
                 self.assertIsNone(report["results"][0]["golden_score"])
                 md = notify.make_payload(report, "", "Mon")["markdown"]["text"]
                 self.assertIn("90.98% (—)", md)
+
+    def test_run_jobs_retries_transient_gh_api_502_and_recovers(self):
+        job_row = {
+            "name": "atlas",
+            "id": 301,
+            "run_attempt": 1,
+            "conclusion": "success",
+            "started_at": "2023-01-02T01:00:00Z",
+            "completed_at": "2023-01-02T01:10:00Z",
+        }
+        calls = {"attempt": 0, "jobs": 0}
+
+        def flaky_gh_api(command, **_):
+            endpoint = command[4]
+            if endpoint.endswith("/attempts/1"):
+                calls["attempt"] += 1
+                if calls["attempt"] == 1:
+                    raise subprocess.CalledProcessError(
+                        1,
+                        command,
+                        stderr=b"gh: HTTP 502: Bad Gateway (https://api.github.com/repos/example/framework/actions/runs/123/attempts/1)\n",
+                    )
+                return b'{"run_started_at":"2023-01-02T01:00:00Z"}'
+            if "/attempts/1/jobs?" in endpoint:
+                calls["jobs"] += 1
+                if calls["jobs"] == 1:
+                    # Simulate page-1 stdout containing "HTTP 404" in a job name while page-2 fails with 502 on stderr.
+                    raise subprocess.CalledProcessError(
+                        1,
+                        command,
+                        output=b'[{"jobs":[{"name":"HTTP 404 check"}]}]',
+                        stderr=b"gh: HTTP 502: Bad Gateway (https://api.github.com/repos/example/framework/actions/runs/123/attempts/1/jobs?page=2)\n",
+                    )
+                if calls["jobs"] == 2:
+                    raise subprocess.TimeoutExpired(command, 20)
+                if calls["jobs"] == 3:
+                    return b'[{"jobs":'
+                return json.dumps([{"jobs": [job_row]}]).encode("utf-8")
+            raise AssertionError(endpoint)
+
+        base_env = {
+            "GITHUB_REPOSITORY": "example/framework",
+            "GITHUB_REF_NAME": "main",
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+        }
+        with (
+            patch.dict("os.environ", base_env, clear=True),
+            patch.object(notify.subprocess, "check_output", side_effect=flaky_gh_api),
+            patch.object(notify.time, "sleep") as mock_sleep,
+            patch.object(notify.time, "time", return_value=1672621800),
+            redirect_stderr(io.StringIO()) as stderr_buf,
+        ):
+            jobs, elapsed = notify.run_jobs({"atlas"})
+
+        self.assertEqual(
+            {"atlas": notify.JobExecution("success", 1, 301, 600)},
+            jobs,
+        )
+        self.assertEqual(600, elapsed)
+        self.assertEqual({"attempt": 2, "jobs": 4}, calls)
+        self.assertEqual(
+            [1.0, 1.0, 2.0, 4.0],
+            [call.args[0] for call in mock_sleep.call_args_list],
+        )
+        self.assertEqual("", stderr_buf.getvalue())
+
+    def test_run_jobs_exhausted_502_and_permanent_4xx_fail_closed_without_leak(self):
+        base_env = {
+            "GITHUB_REPOSITORY": "example/framework",
+            "GITHUB_REF_NAME": "main",
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+        }
+        secret_in_err = "ghp_sensitive_error_token_do_not_echo"
+        persistent_502 = subprocess.CalledProcessError(
+            1,
+            ["gh", "api"],
+            stderr=f"gh: HTTP 502: Bad Gateway ({secret_in_err})\n".encode("utf-8"),
+        )
+        with (
+            patch.dict("os.environ", base_env, clear=True),
+            patch.object(
+                notify.subprocess, "check_output", side_effect=persistent_502
+            ) as mock_exec,
+            patch.object(notify.time, "sleep") as mock_sleep,
+            redirect_stderr(io.StringIO()) as stderr_buf,
+        ):
+            jobs, elapsed = notify.run_jobs({"atlas"})
+        self.assertEqual({}, jobs)
+        self.assertIsNone(elapsed)
+        self.assertEqual(len(notify.GH_API_BACKOFF_SECONDS) + 1, mock_exec.call_count)
+        self.assertEqual(
+            list(notify.GH_API_BACKOFF_SECONDS),
+            [call.args[0] for call in mock_sleep.call_args_list],
+        )
+        self.assertIn(
+            "::warning::GitHub job metadata is incomplete.", stderr_buf.getvalue()
+        )
+        self.assertNotIn(secret_in_err, stderr_buf.getvalue())
+
+        for permanent_err in (
+            subprocess.CalledProcessError(
+                1, ["gh", "api"], stderr=b"gh: HTTP 404: Not Found\n"
+            ),
+            subprocess.CalledProcessError(
+                1, ["gh", "api"], stderr=b"gh: HTTP 401: Bad credentials\n"
+            ),
+            subprocess.CalledProcessError(
+                1,
+                ["gh", "api"],
+                stderr=b"gh: HTTP 403: Resource not accessible by integration\n",
+            ),
+            FileNotFoundError("gh"),
+        ):
+            with (
+                self.subTest(err=repr(permanent_err)),
+                patch.dict("os.environ", base_env, clear=True),
+                patch.object(
+                    notify.subprocess, "check_output", side_effect=permanent_err
+                ) as mock_exec,
+                patch.object(notify.time, "sleep") as mock_sleep,
+                redirect_stderr(io.StringIO()) as stderr_buf,
+            ):
+                jobs, _ = notify.run_jobs({"atlas"})
+            self.assertEqual({}, jobs)
+            self.assertEqual(1, mock_exec.call_count)
+            self.assertEqual(0, mock_sleep.call_count)
+            self.assertIn(
+                "::warning::GitHub job metadata is incomplete.", stderr_buf.getvalue()
+            )
 
 
 if __name__ == "__main__":

@@ -2322,14 +2322,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
 
 def enable_num_token_non_padded():
-    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 
-    # Elastic joiners also need graph padding masked after joining WORLD; a
-    # customized A2A backend consumes the count whatever the EP size.
+    # Elastic joiners need graph padding masked after joining WORLD.
+    # MegaMoE and customized A2A consume the live-row bound even at EP1.
     if (
         get_parallel().moe_ep_size > 1
         or world_dp_gather_enabled()
-        or get_moe_a2a_backend().is_customized()
+        or get_moe_a2a_backend() in (MoeA2ABackend.CUSTOMIZED, MoeA2ABackend.MEGAMOE)
     ):
         return True
     # DP attention + TP MoE gathers each rank's whole padded chunk into the MoE,
