@@ -9,6 +9,8 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from sglang.kernels.ops.attention.step5 import is_ppu_device
+
 from sglang.srt.configs.step5 import (
     Step5Config,
     resolve_step5_layer_selection,
@@ -157,11 +159,29 @@ class Step5DraftModel(nn.Module):
             if self.mtp_image_token_id is not None or input_embeds is None
             else input_embeds
         )
-        embedded = self.enorm(embedded.bfloat16())
-        normalized_previous = self.hnorm(previous.bfloat16())
-        hidden_states, _ = self.eh_proj(
-            torch.cat((embedded, normalized_previous), dim=-1)
-        )
+        if (
+            is_ppu_device(previous.device)
+            and self.hidden_size == 4096
+            and embedded.shape == previous.shape
+            and embedded.device == previous.device
+            and self.enorm.weight.dtype == self.hnorm.weight.dtype == torch.float32
+            and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
+            and self.enorm.weight.is_contiguous() and self.hnorm.weight.is_contiguous()
+            and not any(
+                norm._forward_hooks or norm._forward_pre_hooks for norm in (self.enorm, self.hnorm)
+            )
+        ):
+            from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import mtp_norm_pair
+
+            projected_input = mtp_norm_pair(
+                embedded, previous, self.enorm.weight, self.hnorm.weight,
+                self.enorm.variance_epsilon,
+            )
+        else:
+            embedded = self.enorm(embedded.bfloat16())
+            normalized_previous = self.hnorm(previous.bfloat16())
+            projected_input = torch.cat((embedded, normalized_previous), dim=-1)
+        hidden_states, _ = self.eh_proj(projected_input)
         residual_batch.start(forward_batch)
         hidden_states = self.mtp_block(
             positions=positions,
