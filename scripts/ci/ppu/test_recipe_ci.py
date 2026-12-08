@@ -398,9 +398,7 @@ class TestLightPerf(unittest.TestCase):
         finish_env = finish["steps"][0]["env"]
         self.assertEqual(
             finish_env["REQUIRE_LIGHT_PERF"],
-            finish_env["REQUIRE_PPU_UNIT"].replace(
-                "run_unit_tests", "run_light_perf"
-            ),
+            finish_env["REQUIRE_PPU_UNIT"].replace("run_unit_tests", "run_light_perf"),
         )
 
     def test_unit_test_summaries_include_only_the_requested_details(self):
