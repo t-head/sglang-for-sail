@@ -23,6 +23,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported
+from sglang.srt.utils.device import is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -469,9 +470,9 @@ class MultimemAllGatherer:
         self._max_tokens = int(max_tokens)
         self._skip_entry_sync = skip_entry_sync
         # None => always NCCL; _UNINIT => build on first eager call.
-        if not get_platform().is_cuda:
+        if not get_platform().is_cuda or is_sail():
             # Multimem symmetric-memory all-gather is an NVLink/CUDA feature;
-            # other platforms (e.g. NPU) always take the standard gather path.
+            # SAIL reports CUDA compatibility but has no multicast support.
             self._state = None
         elif is_gfx95_supported():
             # gfx950 has no multicast; the build's symm-mem rendezvous hung MI355X start.
