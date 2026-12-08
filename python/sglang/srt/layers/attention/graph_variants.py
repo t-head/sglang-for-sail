@@ -32,17 +32,17 @@ class DsaGraphVariants:
     capture_labels: ClassVar[tuple[str, ...]] = (DSA_DENSE, DSA_SPARSE)
 
     def select(self, forward_batch: ForwardBatch) -> str:
+        # Only the host mirror is read: a device max would sync every replay.
         seq_lens_cpu = forward_batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
-            # Plain decode maintains this host mirror without a D2H sync.
+        if (
+            seq_lens_cpu is not None
+            and getattr(getattr(seq_lens_cpu, "device", None), "type", "cpu") == "cpu"
+            and seq_lens_cpu.numel() > 0
+        ):
             max_kv_len = int(seq_lens_cpu.max().item())
-        elif forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
-            # Fallback: a single scalar reduction d2h (cheap, per-step).
-            max_kv_len = int(forward_batch.seq_lens.max().item())
-        else:
-            # No length info: be safe and use the correct-for-all sparse graph.
-            return DSA_SPARSE
-        return DSA_DENSE if max_kv_len <= self.index_topk else DSA_SPARSE
+            return DSA_DENSE if max_kv_len <= self.index_topk else DSA_SPARSE
+        # No host length mirror: stay on the always-valid sparse graph without D2H sync.
+        return DSA_SPARSE
 
 
 class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
@@ -68,13 +68,25 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
         return self.fallback_label
 
 
-def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariants]:
+def create_attention_graph_variants(
+    hf_config,
+    capture_forward_mode=None,
+) -> Optional[AttentionGraphVariants]:
     from sglang.srt.configs.model_config import (
         get_dsa_index_kpool,
         get_dsa_index_topk,
         is_deepseek_dsa,
     )
     from sglang.srt.utils import is_hip, is_sail
+
+    # K-only decode skip only applies to plain decode/idle graphs; TARGET_VERIFY
+    # and other capture modes always run the full indexer, so capturing a
+    # dense/sparse pair there would duplicate identical graphs.
+    if (
+        capture_forward_mode is not None
+        and not capture_forward_mode.is_decode_or_idle()
+    ):
+        return None
 
     if (is_hip() or is_sail()) and is_deepseek_dsa(hf_config):
         # KPool has no dense-skip path: both variants run the full indexer.
