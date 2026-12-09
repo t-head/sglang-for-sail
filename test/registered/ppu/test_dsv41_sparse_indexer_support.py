@@ -795,6 +795,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     "quantize_index_q": Mock(return_value=(tensor, tensor)),
                     "get_index_k_cache": Mock(return_value=tensor),
                 }
+                load_function(scoring_path, "_call_indexer_queries", namespace)
                 decode = load_function(scoring_path, "decode_score_chunks", namespace)
                 with patch.dict(
                     sys.modules,

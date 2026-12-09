@@ -280,13 +280,18 @@ class DeepseekV41Indexer(nn.Module):
 
     def queries(
         self,
-        q_lora: torch.Tensor,
+        q_lora: Optional[torch.Tensor],
         freqs: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
+        *,
+        projected_index_q: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """freqs per token, or the whole table with positions (gathered inside the
         fused RoPE launch)."""
-        q, _ = self.wq_b(q_lora)
+        if projected_index_q is None:
+            q, _ = self.wq_b(q_lora)
+        else:
+            q = projected_index_q
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         if self.use_int8:
             return rope_tail(
