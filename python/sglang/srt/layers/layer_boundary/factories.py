@@ -91,7 +91,10 @@ def _unpadded_possible() -> bool:
     """Whether a batch whose rows do not divide over attention TP may reach an
     FFN that would run on this rank's attention-TP slice, so that FFN needs a
     variant that stays on the attention's rows."""
-    return batches_are_unpadded() and (
+    unpadded_stack = (
+        _stack is not None and _stack.allow_unpadded and get_parallel().attn_tp_size > 1
+    )
+    return (batches_are_unpadded() or unpadded_stack) and (
         is_moe_input_scattered_across_dp_ranks() or is_dense_ffn_fully_dp()
     )
 
@@ -1021,13 +1024,22 @@ class _LayerStack:
     """A layer stack under construction: what was appended, in order, and how
     to reach the layers other pipeline ranks hold on either side of it."""
 
-    __slots__ = ("appends", "previous_layers", "next_layers", "final_read")
+    __slots__ = (
+        "appends",
+        "previous_layers",
+        "next_layers",
+        "final_read",
+        "allow_unpadded",
+    )
 
-    def __init__(self, previous_layers=(), next_layers=(), final_read=None):
+    def __init__(
+        self, previous_layers=(), next_layers=(), final_read=None, allow_unpadded=False
+    ):
         self.appends = []
         self.previous_layers = previous_layers
         self.next_layers = next_layers
         self.final_read = final_read
+        self.allow_unpadded = allow_unpadded
 
 
 # The stack being built; layer_stack saves and restores an outer one.
@@ -1035,7 +1047,9 @@ _stack: Optional[_LayerStack] = None
 
 
 @contextlib.contextmanager
-def layer_stack(*, previous_layers=(), next_layers=(), final_read=None):
+def layer_stack(
+    *, previous_layers=(), next_layers=(), final_read=None, allow_unpadded=False
+):
     """Open a layer stack that append_stages extends in order.
 
     Every stage binds when the stack closes, once its producer and its
@@ -1060,10 +1074,13 @@ def layer_stack(*, previous_layers=(), next_layers=(), final_read=None):
             ``attn_tp_gather`` gathers the rows that stage leaves on this
             rank's attention-TP slice, and with ``reads_attn_tp_slices`` it
             reads that slice instead.
+        allow_unpadded: Eager forwards can supply rows that are not padded
+            to attention TP. This stack sizes its attention-TP gathers from
+            its own shards, independently of DP padding.
     """
     global _stack
     outer = _stack
-    stack = _LayerStack(previous_layers, next_layers, final_read)
+    stack = _LayerStack(previous_layers, next_layers, final_read, allow_unpadded)
     _stack = stack
     try:
         yield stack
@@ -1316,6 +1333,7 @@ def _bind_line(stages, chained, connections, bound, sources, *, final_read=None)
                 norm,
                 connections[position],
                 connections[position + 1],
+                allow_unpadded=_require_stack().allow_unpadded,
                 final_read=final_read if position == last else None,
                 pipeline_handoff=position == last
                 and connections[position + 1].consumer is not None,

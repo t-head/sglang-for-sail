@@ -14,12 +14,15 @@
 """Bind one stage to predeclared boundaries and reusable batch paths."""
 
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Callable, Optional
 
 import msgspec
 
-from sglang.srt.layers.layer_boundary.adapters.attention import get_attn_tp_context
+from sglang.srt.layers.layer_boundary.adapters.attention import (
+    attn_tp_gather,
+    get_attn_tp_context,
+)
 from sglang.srt.layers.layer_boundary.boundary import (
     ExitMove,
     _cp_moves,
@@ -285,6 +288,7 @@ def _bind_stage(
     incoming,
     outgoing,
     *,
+    allow_unpadded=False,
     final_read=None,
     capture_preserves_residual=None,
     pipeline_handoff=False,
@@ -350,6 +354,10 @@ def _bind_stage(
         variants[variant] = VariantEdges(
             edge, outgoing.exits[variant], attn_input_adapter, moves
         )
+    # A stack without DP padding gathers equal shards into its own buffer.
+    # The deployment's last published DP length can belong to another model.
+    default_gather = partial(attn_tp_gather, owned=True) if allow_unpadded else None
+    consumer = outgoing.consumer if outgoing.consumer is not None else final_read
     plan = StagePlan(
         declaration.kind,
         norm,
@@ -359,14 +367,10 @@ def _bind_stage(
         terminal=declaration.terminal,
         writes_at_handoff=declaration.writes_at_handoff,
         row_transport=declaration.row_transport,
-        attn_tp_gather=declaration.attn_tp_gather,
+        attn_tp_gather=declaration.attn_tp_gather or default_gather,
         # The exit runs its consumer's gather: the next stage's, or the
         # final read's.
-        exit_gather=getattr(
-            outgoing.consumer if outgoing.consumer is not None else final_read,
-            "attn_tp_gather",
-            None,
-        ),
+        exit_gather=getattr(consumer, "attn_tp_gather", None) or default_gather,
         finishes_directly=declaration.kind is StageKind.ATTENTION
         and declaration.reduction is ProducerReduction.ALWAYS_PARTIAL,
         # Layout eligibility comes from the connected consumer, not a mutable
