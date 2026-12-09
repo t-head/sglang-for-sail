@@ -22,7 +22,9 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_flags,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     mamba_track_grid,
@@ -747,6 +749,30 @@ class DSparkWorkerV2(BaseSpecWorker):
                     available_mem,
                 )
         with draft_pp_context(), self._draft_context():
+            if (
+                capture_decode_cuda_graph
+                and get_platform().is_sail
+                and get_flags().dp.scoped_gather_slot is not None
+            ):
+                from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+                    get_batch_sizes_to_capture,
+                )
+
+                runner = self.draft_model_runner
+                with runner.model_context():
+                    capture_bs, _ = get_batch_sizes_to_capture(
+                        runner,
+                        runner.decode_num_tokens_per_req(),
+                        gathered_buffer_required=any(
+                            runner.decode_graph_gather_requirements()
+                        ),
+                    )
+                if not capture_bs:
+                    capture_decode_cuda_graph = False
+                    logger.warning(
+                        "Disable DSpark draft cuda graph because no configured "
+                        "batch size aligns with the draft attention TP group."
+                    )
             if capture_decode_cuda_graph:
                 # Keep the draft model graph enabled when folded proposal is
                 # disabled, but do not capture the proposal head as a tail
