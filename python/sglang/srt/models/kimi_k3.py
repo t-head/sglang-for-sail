@@ -617,6 +617,7 @@ class KimiK3MoE(nn.Module):
         layer_idx: int = 0,
         alt_stream: Optional[torch.cuda.Stream] = None,
         kda_dwdp: Optional[KdaDwdp] = None,
+        shared_comm_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -832,6 +833,20 @@ class KimiK3MoE(nn.Module):
             and self.shared_experts is not None
             and self.alt_stream is not None
         )
+        self._shared_expert_comm = None
+        if (
+            _is_sail
+            and self._use_mega_moe
+            and self._sbo_shared_overlap
+            and self._shared_experts_tp_comm
+            and self.use_latent_moe
+            and shared_comm_stream is not None
+        ):
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                KimiSharedExpertComm,
+            )
+
+            self._shared_expert_comm = KimiSharedExpertComm(shared_comm_stream)
 
         if self.use_latent_moe:
             latent_quant_config = (
@@ -1442,7 +1457,13 @@ class KimiK3MoE(nn.Module):
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
+        shared_comm = self._shared_expert_comm
+        if shared_comm is not None and (
+            hidden_states.shape[0] == 0 or is_in_breakable_cuda_graph()
+        ):
+            shared_comm = None
         shared_input = None
+        shared_gather_event = None
         shared_output = None
         shared_event = None
         shared_compute_event = None
@@ -1465,9 +1486,12 @@ class KimiK3MoE(nn.Module):
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
-                shared_input = hidden_states
-                if self._shared_experts_tp_comm:
-                    shared_input = self._gather_shared_expert_inputs(hidden_states)
+                if shared_gather_event is not None:
+                    self.alt_stream.wait_event(shared_gather_event)
+                else:
+                    shared_input = hidden_states
+                    if self._shared_experts_tp_comm:
+                        shared_input = self._gather_shared_expert_inputs(hidden_states)
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = self.shared_experts(shared_input)
@@ -1538,6 +1562,8 @@ class KimiK3MoE(nn.Module):
             # still needs to reduce-scatter its TP-partial MLP output here.
             current_stream = torch.cuda.current_stream()
             current_stream.wait_event(shared_event)
+            if shared_comm is not None:
+                return
             # TODO: Remove this workaround once PTA fixes side-stream graph capture.
             if _is_npu:
                 shared_output.record_stream(current_stream)
@@ -1560,6 +1586,8 @@ class KimiK3MoE(nn.Module):
         # hidden_states is the decoder layer's post-attention RMSNorm output.
         if _is_npu and self._sbo_shared_overlap:
             issue_shared()
+        if shared_comm is not None:
+            shared_input, shared_gather_event = shared_comm.gather(self, hidden_states)
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
@@ -1606,6 +1634,12 @@ class KimiK3MoE(nn.Module):
             else:
                 routed_input, _ = self.routed_expert_down_proj(hidden_states)
         expert_output = run_experts(routed_input, topk_output)
+        if shared_comm is not None:
+            # Queue RS beside the routed RMSNorm and up projection.
+            shared_alt_output = shared_output
+            shared_output, shared_event = shared_comm.reduce_scatter(
+                self, shared_output, hidden_states, shared_event
+            )
         if expert_output.shape[0] == 0:
             # The EP combine returns one row per source token.  Keep the
             # source-side empty result while avoiding empty RMSNorm/up-proj
@@ -1630,6 +1664,8 @@ class KimiK3MoE(nn.Module):
                 if shared_output is not shared_alt_output:
                     release_shared_output()
             out = _add3(out, shared_output, prefix_sum)
+            if shared_comm is not None:
+                shared_comm.wait_for_consumer()
             release_shared_output()
             return out
         out = out if prefix_sum is None else out + prefix_sum
@@ -3374,6 +3410,9 @@ class KimiK3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 alt_stream=alt_streams[0] if alt_streams is not None else None,
                 kda_dwdp=kda_dwdp,
+                shared_comm_stream=(
+                    alt_streams[2] if _is_sail and alt_streams is not None else None
+                ),
             )
         else:
             self.mlp = KimiK3MLP(

@@ -1955,6 +1955,93 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             expected[:valid] = routed_input[:valid] * 2
                             torch.testing.assert_close(actual, expected)
 
+    def test_kimi_sail_shared_tp_collectives_overlap_routed_front_and_tail(self):
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        trace = []
+
+        class Stream:
+            def __init__(self, name):
+                self.name = name
+
+            def wait_stream(self, stream):
+                trace.append((self.name, "wait", stream.name))
+
+            def wait_event(self, event):
+                trace.append((self.name, "wait", event))
+
+            def record_event(self):
+                return len(trace)
+
+        current, compute, comm = (Stream(name) for name in ("main", "mlp", "tp"))
+        active = current
+
+        @contextmanager
+        def use_stream(stream):
+            nonlocal active
+            previous, active = active, stream
+            try:
+                yield
+            finally:
+                active = previous
+
+        def run(name, value):
+            trace.append((active.name, name))
+            return value
+
+        owner = SimpleNamespace(
+            _shared_expert_comm=sail_mega_moe.KimiSharedExpertComm(comm),
+            _can_overlap_shared_experts_npu=lambda x: False,
+            _sbo_shared_overlap=True,
+            _shared_experts_tp_comm=True,
+            _shared_experts_tp1=False,
+            alt_stream=compute,
+            shared_experts=lambda x: run("shared", x * 2),
+            _gather_shared_expert_inputs=lambda x: run("gather", x.repeat(2, 1)),
+            _reduce_scatter_shared_experts=lambda x, h: run(
+                "scatter", x[: len(h)] + x[len(h) :]
+            ),
+            _use_mega_moe=True,
+            _can_fuse_mega_moe_norm=lambda: False,
+            _ep_front=lambda x: None,
+            _ep_front_overlap=lambda x: None,
+            gate=lambda x: run("gate", x),
+            topk=lambda x, logits: logits,
+            use_latent_moe=True,
+            routed_expert_down_proj=lambda x: (x, None),
+            _forward_mega_experts=lambda x, *args, **kwargs: run("routed", x * 3),
+            _reduce_latent=lambda x: x,
+            routed_expert_up_proj=lambda x: run("up", (x, None)),
+            tp_size=2,
+        )
+        x = torch.ones(2, 4)
+        with (
+            patch("sglang.srt.models.kimi_k3._is_npu", False),
+            patch("torch.cuda.current_stream", side_effect=lambda: active),
+            patch("torch.cuda.stream", side_effect=use_stream),
+        ):
+            result = KimiK3MoE._forward_unfused(owner, x, prefix_sum=None)
+
+        torch.testing.assert_close(result, 7 * x)
+        self.assertEqual(
+            trace,
+            [
+                ("tp", "wait", "main"),
+                ("tp", "gather"),
+                ("main", "gate"),
+                ("mlp", "wait", 2),
+                ("mlp", "wait", "main"),
+                ("mlp", "shared"),
+                ("main", "routed"),
+                ("tp", "wait", 6),
+                ("tp", "scatter"),
+                ("main", "up"),
+                ("main", "wait", 9),
+                ("tp", "wait", "main"),
+                ("mlp", "wait", "main"),
+            ],
+        )
+
     def test_mxf4_l1_uses_packed_gate_up_interleave(self):
         source = torch.arange(32).reshape(1, 32)
         expected = torch.tensor(

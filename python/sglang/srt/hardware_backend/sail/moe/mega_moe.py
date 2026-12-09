@@ -379,6 +379,29 @@ def mega_moe_buffer_kimi(moe):
     )
 
 
+class KimiSharedExpertComm:
+    """Place the shared-expert TP collectives on a SAIL communication stream."""
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self.stream = stream
+
+    def gather(self, moe, hidden_states):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            gathered = moe._gather_shared_expert_inputs(hidden_states)
+            return gathered, self.stream.record_event()
+
+    def reduce_scatter(self, moe, shared_output, hidden_states, compute_done):
+        self.stream.wait_event(compute_done)
+        with torch.cuda.stream(self.stream):
+            output = moe._reduce_scatter_shared_experts(shared_output, hidden_states)
+            return output, self.stream.record_event()
+
+    def wait_for_consumer(self):
+        # The result was allocated on this stream and consumed on current.
+        self.stream.wait_stream(torch.cuda.current_stream())
+
+
 def forward_mega_experts_kimi(
     moe,
     routed_input: torch.Tensor,
