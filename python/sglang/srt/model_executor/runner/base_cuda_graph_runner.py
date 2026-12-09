@@ -30,6 +30,8 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_parallel,
+    get_platform,
 )
 from sglang.srt.utils import ceil_align
 
@@ -102,6 +104,17 @@ def get_batch_sizes_to_capture(
             is_deepseek_dsa(hf_config)
             and getattr(hf_config, "q_lora_rank", None) is not None
         )
+    # A narrowed DSpark draft hides target DP from the gather predicates,
+    # but its local token rows must still be aligned for attention TP.
+    if (
+        not gathered_buffer_required
+        and get_platform().is_sail
+        and get_flags().dp.scoped_gather_slot is not None
+        and model_runner.is_draft_worker
+        and model_runner.spec_algorithm.is_dspark()
+        and captured_req_width % get_parallel().attn_tp_size != 0
+    ):
+        gathered_buffer_required = True
     mul_base = get_cuda_graph_batch_size_alignment(
         gathered_buffer_required=gathered_buffer_required,
         include_cp_alignment=not decode_uses_tp_rows,
