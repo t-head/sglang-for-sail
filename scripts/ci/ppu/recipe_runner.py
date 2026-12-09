@@ -917,8 +917,6 @@ def probes(cfg, *, fast):
             finish_seen |= bool(choice.get("finish_reason"))
     if not (token_seen and finish_seen and done_seen):
         raise ValueError("incomplete SSE response")
-    if fast and os.environ.get("MODEL_KEY") == "deepseek-v4-pro":
-        raise ValueError("Intentional post-warmup failure for the seed reuse experiment")
 
 
 def metrics_zero(text, names):
