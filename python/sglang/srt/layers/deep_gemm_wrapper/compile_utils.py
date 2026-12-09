@@ -348,11 +348,11 @@ def _compile_deep_gemm_one_type_all(
             if (
                 os.environ.get("MODEL_KEY") == "glm-5.3-flash"
                 and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
-                and (n, k, num_groups, m) == (12288, 4096, 1, 1)
+                and (n, k, num_groups, m) == (12288, 4096, 1, 64)
             ):
                 # Exercise one changed generated specialization in this CI trial.
-                _NormalWarmupExecutor_channel(1, n + 128, k, num_groups).execute(m=1)
-                logger.info("DeepGEMM experiment: changed N=12288 to N=12416 for one M=1 dispatch")
+                _NormalWarmupExecutor_channel(m, n, k + 256, num_groups).execute(m=m)
+                logger.info("DeepGEMM experiment: changed K=4096 to K=4352 for one M=64 dispatch")
                 continue
             executor.execute(m=m)
         if has_compile_mode_api:
