@@ -206,6 +206,63 @@ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 _is_ppu = is_sail()
+_SAIL_12BIT_PREPACK = None
+_SAIL_12BIT_ALLOC = None
+
+
+def _get_sail_12bit_prepack():
+    global _SAIL_12BIT_PREPACK
+    if _SAIL_12BIT_PREPACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            prepack_sail_12bit_dense,
+        )
+
+        _SAIL_12BIT_PREPACK = prepack_sail_12bit_dense
+    return _SAIL_12BIT_PREPACK
+
+
+def _get_sail_12bit_alloc():
+    global _SAIL_12BIT_ALLOC
+    if _SAIL_12BIT_ALLOC is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            try_sail_12bit_dense_alloc,
+        )
+
+        _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
+    return _SAIL_12BIT_ALLOC
+
+
+def _try_ppu_12bit_bf16_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if not (
+        _is_ppu
+        and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+        and (bias is None or (bias.ndim == 1 and bias.dtype == torch.bfloat16))
+        and x.ndim >= 1
+        and x.shape[-1] > 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and type(weight.data) is torch.Tensor
+        and weight.dtype == torch.bfloat16
+        and not x.requires_grad
+        and not weight.requires_grad
+        and (bias is None or not bias.requires_grad)
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    x_shapes = x.shape
+    m = x.numel() // x_shapes[-1]
+    if not (1 <= m <= 64):
+        return None
+    out_12bit = _get_sail_12bit_alloc()(x.reshape(m, x_shapes[-1]), weight, bias=bias)
+    if out_12bit is None:
+        return None
+    return out_12bit.view(*x_shapes[:-1], weight.shape[0])
+
+
 # PPU1.0 (SM80, e.g. 810E) and later satisfy DeepGEMM's own configurer floor
 # (sm_version >= 80); the switch below is what actually gates the BF16 path.
 _PPU_BF16_DENSE_MIN_SM = 80
@@ -846,6 +903,10 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    output = _try_ppu_12bit_bf16_gemm(x, weight, bias)
+    if output is not None:
+        return output if addend is None else output.add_(addend)
+
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
@@ -1107,6 +1168,19 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = getattr(layer, "weight", None)
+        if (
+            _is_ppu
+            and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+            and type(layer).__name__ == "ParallelLMHead"
+            and weight is not None
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+        ):
+            _get_sail_12bit_prepack()(weight)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -1174,6 +1248,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        if (
+            _is_ppu
+            and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.is_cuda
+            and layer.weight.dtype == torch.bfloat16
+        ):
+            _get_sail_12bit_prepack()(layer.weight)
 
     def apply(
         self,
@@ -1181,6 +1263,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # Opt-in 12-bit PRMT-LUT8 decode GEMM (SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS=1)
+        # intentionally takes priority over the opt-in SGLANG_SAIL_DEEPGEMM_DENSE_BF16
+        # path below when both flags are enabled, falling back cleanly outside its
+        # decode shape/batch regime.
+        out_12bit = _try_ppu_12bit_bf16_gemm(x, layer.weight, bias)
+        if out_12bit is not None:
+            return out_12bit
+
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
