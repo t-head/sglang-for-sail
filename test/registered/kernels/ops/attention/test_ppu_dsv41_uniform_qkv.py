@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -10,7 +10,12 @@ from sglang.kernels.ops.attention.dsv4.kv_norm_rope_store import (
     fused_k_norm_rope_uniform_fp8,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+from sglang.srt.environ import envs
 from sglang.srt.layers import ppu_dsv41_qkv as qkv
+from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+    DSV4AttnMetadata,
+    DeepseekV4MegaAttnBackend,
+)
 from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
@@ -18,6 +23,61 @@ register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
 
 
 class TestPPUDSV41UniformQKV(unittest.TestCase):
+    def test_fused_q8_dispatch_is_opt_in_and_packet_only(self):
+        attn = SimpleNamespace(layer_id=3, compress_ratio=1)
+        batch, positions = object(), object()
+        backend = SimpleNamespace(
+            native_q_projection_positions=Mock(return_value=positions)
+        )
+        flag = envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8
+        with flag.override(False):
+            self.assertIsNone(qkv._fused_q8_positions(attn, batch, backend, 256, True))
+        with flag.override(True):
+            self.assertIsNone(qkv._fused_q8_positions(attn, batch, backend, 256, False))
+            self.assertIsNone(qkv._fused_q8_positions(attn, batch, backend, 128, True))
+            backend.native_q_projection_positions.assert_not_called()
+            self.assertIs(
+                qkv._fused_q8_positions(attn, batch, backend, 256, True), positions
+            )
+            backend.native_q_projection_positions.assert_called_once_with(
+                batch, 3, 1, 256, fused_qkv=True
+            )
+            backend.native_q_projection_positions.return_value = None
+            self.assertIsNone(qkv._fused_q8_positions(attn, batch, backend, 256, True))
+
+    def test_fused_q8_positions_require_fixed_width_native_verify(self):
+        positions = torch.arange(256, dtype=torch.int32)
+        metadata = Mock(spec=DSV4AttnMetadata)
+        metadata.positions = positions
+        metadata.swa_page_indices = torch.empty(256, 128, dtype=torch.int32)
+        backend = SimpleNamespace(
+            native_fp8=True,
+            trtllm_attn=False,
+            is_dspark_draft=False,
+            forward_metadata=SimpleNamespace(core_attn_metadata=metadata),
+            token_to_kv_pool=SimpleNamespace(
+                get_swa_key_buffer_radix=lambda _: torch.empty(2, 64 * 512),
+                get_swa_key_bytes_per_token=lambda: 512,
+                get_swa_key_page_size=lambda: 64,
+            ),
+        )
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=Mock(return_value=True)),
+            ragged_verify_layout=None,
+        )
+        select = DeepseekV4MegaAttnBackend.native_q_projection_positions
+        self.assertIs(select(backend, batch, 0, 0, 256, fused_qkv=True), positions)
+        self.assertIsNone(select(backend, batch, 0, 0, 256))
+        self.assertIsNone(select(backend, batch, 0, 0, 1024, fused_qkv=True))
+        batch.ragged_verify_layout = object()
+        self.assertIsNone(select(backend, batch, 0, 0, 256, fused_qkv=True))
+        metadata.positions = torch.arange(1024, dtype=torch.int32)
+        self.assertIs(select(backend, batch, 0, 0, 1024), metadata.positions)
+        with patch.object(backend, "native_fp8", False):
+            self.assertIsNone(select(backend, batch, 0, 0, 1024))
+        batch.forward_mode.is_target_verify.return_value = False
+        self.assertIsNone(select(backend, batch, 0, 0, 1024))
+
     def test_uniform_cache_bytes_and_packet_order_after_graph_replay(self):
         self._check_replay(256, with_indexer=False)
 
