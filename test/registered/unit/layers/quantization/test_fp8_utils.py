@@ -569,5 +569,62 @@ class TestApplyFp8LinearBmmFlashinferBias(CustomTestCase):
                 )
 
 
+class TestPerTokenFp8LinearEligibility(CustomTestCase):
+    """A per-token FP8 reuse producer may only feed a linear that reuses it."""
+
+    def _w8a8(self, **overrides):
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+        method = MagicMock(spec=W8A8Fp8LinearMethod)
+        method.cutlass_fp8_supported = True
+        method.block_quant = False
+        method.use_mxfp8 = False
+        method.use_marlin = False
+        linear = SimpleNamespace(
+            quant_method=method,
+            input_scale=None,
+            weight=torch.empty((16, 4), dtype=torch.float8_e4m3fn),
+            weight_scale=torch.empty((4, 1), dtype=torch.float32),
+        )
+        for key, value in overrides.items():
+            setattr(linear, key, value)
+        return linear
+
+    def test_w8a8_per_channel_accepts_a_prequantized_pair(self):
+        linear = self._w8a8()
+        self.assertTrue(fp8_utils.is_per_token_fp8_linear(linear))
+        self.assertFalse(
+            fp8_utils.is_per_token_fp8_linear(
+                self._w8a8(weight=torch.empty((16, 4), dtype=torch.bfloat16))
+            )
+        )
+        self.assertFalse(
+            fp8_utils.is_per_token_fp8_linear(
+                self._w8a8(weight_scale=torch.empty(1, dtype=torch.float32))
+            )
+        )
+
+    def test_block_quant_or_static_scale_is_rejected(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        method = MagicMock(spec=Fp8LinearMethod)
+        for key in ("block_quant", "use_mxfp8", "use_marlin"):
+            setattr(method, key, False)
+        method.use_per_token_if_dynamic = True
+        method.cutlass_fp8_supported = True
+        linear = SimpleNamespace(
+            quant_method=method,
+            input_scale=None,
+            weight=torch.empty((16, 4), dtype=torch.float8_e4m3fn),
+            weight_scale=torch.empty((4, 1), dtype=torch.float32),
+        )
+        self.assertTrue(fp8_utils.is_per_token_fp8_linear(linear))
+        method.block_quant = True
+        self.assertFalse(fp8_utils.is_per_token_fp8_linear(linear))
+        method.block_quant = False
+        linear.input_scale = torch.empty(1, dtype=torch.float32)
+        self.assertFalse(fp8_utils.is_per_token_fp8_linear(linear))
+
+
 if __name__ == "__main__":
     unittest.main()
