@@ -484,6 +484,7 @@ payload = {
     "skip_wheel_install": os.environ.get("SKIP_WHEEL_INSTALL", "false"),
     "expected_image_repo": os.environ.get("EXPECTED_IMAGE_REPO", ""),
     "expected_image_digest": os.environ.get("EXPECTED_IMAGE_DIGEST", ""),
+    "deepgemm_seed_publish": os.environ.get("deepgemm_seed_publish", ""),
     "recipe_tree_sha256": os.environ.get("RECIPE_TREE_SHA256", ""),
     "scratch_root": os.environ.get("PPU_CI_K8S_HOST_SCRATCH_ROOT", ""),
     "has_scratch_root": "PPU_CI_K8S_HOST_SCRATCH_ROOT" in os.environ,
@@ -790,6 +791,40 @@ PY
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
 
+    export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
+    if [[ "$mode" == fast_sanity && "$RECIPE_NNODES" == 1 &&
+          "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
+          "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ &&
+          "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]; then
+        seed_scope=""
+        case "${GITHUB_EVENT_NAME:-}" in
+            push|pull_request_target) seed_scope=protected ;;
+            workflow_dispatch)
+                if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]]; then
+                    seed_scope="dispatch/$GITHUB_SHA"
+                fi
+                ;;
+        esac
+        if [[ -n "$seed_scope" ]]; then
+            seed_tree=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --tree "$PPU_CI_SOURCE_SHA")
+            seed_path="$root/.deepgemm-seeds-v1/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$seed_tree/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
+            seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
+            if [[ -d "$seed_path" && ! -L "$seed_path" && ! -e "$seed_stage" && ! -L "$seed_stage" ]]; then
+                if (umask 077; mkdir -- "$seed_stage" &&
+                    python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "$seed_path" "$seed_stage"); then
+                    PPU_CI_DEEPGEMM_SEED_MODE=restore
+                else
+                    rm -rf -- "$seed_stage"
+                fi
+            elif [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
+                { [[ "$seed_scope" == dispatch/* ]] ||
+                  [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true ]]; }; then
+                deepgemm_seed_publish="$seed_path"
+                PPU_CI_DEEPGEMM_SEED_MODE=record
+            fi
+        fi
+    fi
+
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
 import os
@@ -830,6 +865,8 @@ else:
             "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
         ]
 values = {key: os.environ.get(key, "") for key in keys}
+if seed_mode := os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE"):
+    values["PPU_CI_DEEPGEMM_SEED_MODE"] = seed_mode
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -849,6 +886,7 @@ for key, value in values.items():
         raise ValueError(f"missing or invalid worker input: {key}")
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
+        "PPU_CI_DEEPGEMM_SEED_MODE",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -960,6 +998,7 @@ fields = {
     "SKIP_WHEEL_INSTALL": str(doc.get("skip_wheel_install", "false")),
     "EXPECTED_IMAGE_REPO": str(doc.get("expected_image_repo", "")),
     "EXPECTED_IMAGE_DIGEST": str(doc.get("expected_image_digest", "")),
+    "deepgemm_seed_publish": str(doc.get("deepgemm_seed_publish", "")),
     "RECIPE_TREE_SHA256": str(doc.get("recipe_tree_sha256", "")),
     "EXEC_TIMEOUT_MINUTES": str(doc.get("exec_timeout_minutes", "")),
     "QUEUE_TIMEOUT_MINUTES": str(doc.get("queue_timeout_minutes", "")),
@@ -1157,6 +1196,13 @@ if (( rc == 0 )); then
     export RECIPE_OUTCOME=success
 elif [[ "$INPUT_WORKFLOW_STATUS" == cancelled ]]; then
     export RECIPE_OUTCOME=cancelled
+fi
+
+if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" ]]; then
+    if ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --publish \
+        "$raw/deepgemm-cache-export" "$deepgemm_seed_publish"; then
+        echo 'DeepGEMM seed publication unavailable; Fast Sanity passed.'
+    fi
 fi
 
 if [[ "$mode" == legacy ]]; then
