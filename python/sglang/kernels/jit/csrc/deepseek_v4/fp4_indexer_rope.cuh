@@ -50,6 +50,9 @@ struct IndexQParams {
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+  int64_t input_token_padding;  // Extra BF16 elements between consecutive tokens.
+#endif
 };
 
 /// One warp owns one row. Chosen from B200 decode measurements, where occupancy
@@ -278,7 +281,7 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 
 /// \brief One warp per (token, head); grid = ceil(num_rows / kFp4RopeWarpsPerCTA).
 ///
-/// Input is contiguous [num_tokens, heads, kHeadDim]; row r uses token r / heads
+/// Input heads are contiguous within each token. Row r uses token r / heads
 /// and head r % heads.
 template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams params) {
@@ -300,12 +303,17 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
   if (row >= params.num_rows) return;
 
   // The position lookup is independent of the PDL producer.
-  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[row / params.heads]);
+  const auto token = row / params.heads;
+  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[token]);
   PDLWaitPrimary<kUsePDL>();
 
+  auto input_offset = static_cast<int64_t>(row) * kHeadDim;
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+  input_offset += token * params.input_token_padding;
+#endif
   bf16_vec_t head_in, tail_in;
-  head_in.load(params.input + row * kHeadDim, lane);
-  tail_in.load(params.input + row * kHeadDim, lane + kWarpThreads);
+  head_in.load(params.input + input_offset, lane);
+  tail_in.load(params.input + input_offset, lane + kWarpThreads);
   fp32_vec_t freq;
   freq.load(params.freqs_cis + position * kRopeDim, lane);
 
@@ -589,7 +597,20 @@ struct IndexQKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+    auto token_stride = SymbolicSize{"input_token_stride"};
+    TensorMatcher({N, H, kHeadDim})
+        .with_strides({token_stride, kHeadDim, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(4)
+        .verify(input);
+    const auto token_padding = token_stride.unwrap() - H.unwrap() * kHeadDim;
+    RuntimeCheck(
+        token_padding >= 0 && token_padding % 2 == 0, "IndexQ token stride must be non-overlapping and aligned");
+#else
     TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(input);
+#endif
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
     TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
     auto pos_dtype = SymbolicDType{};
@@ -626,6 +647,9 @@ struct IndexQKernel {
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+        .input_token_padding = token_padding,
+#endif
     };
     const auto i32 = pos_dtype.is_type<int32_t>();
 #if !defined(USE_ROCM) && !defined(__HGGCCC__)
