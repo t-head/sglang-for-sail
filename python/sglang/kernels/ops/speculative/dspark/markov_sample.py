@@ -48,18 +48,7 @@ def markov_sample_topk(
     corrected = (base_logits[:, :width].float() + bias.float()).to(logits_out.dtype)
     values, indices = torch.topk(corrected, min(force_topk, width), dim=-1, sorted=True)
     greedy = (temperatures == 0).unsqueeze(1)
-    scaled = values.float() / torch.where(greedy, 1.0, temperatures.unsqueeze(1))
-    probs = torch.softmax(scaled, dim=-1)
-    # Keep the first candidate that brings the cumulative mass up to top-p.
-    preceding_mass = probs.cumsum(dim=-1)[:, :-1]
-    drop = (top_ps < 1).unsqueeze(1) & (preceding_mass >= top_ps.unsqueeze(1))
-    # Request top-k intersects top-p; it does not change the mass used to
-    # find the nucleus within the forced shortlist.
-    ranks = torch.arange(1, values.shape[1], device=values.device)
-    drop |= (top_ks > 0).unsqueeze(1) & (ranks >= top_ks.unsqueeze(1))
-    values = torch.cat(
-        (values[:, :1], values[:, 1:].masked_fill(drop, -torch.inf)), dim=1
-    )
+    values = filter_markov_topk(values, temperatures, top_ks, top_ps)
 
     # Preserve the lowest-token-ID tie rule and a one-hot proposal for greedy
     # rows, even if topk chose a different tied token at the cutoff.
@@ -88,6 +77,28 @@ def markov_sample_topk(
     return torch.where(
         greedy, greedy_ids, indices.gather(1, picked.unsqueeze(1))
     ).squeeze(1)
+
+
+def filter_markov_topk(
+    values: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> torch.Tensor:
+    """Mask score-ordered candidates with the request's TopK and nucleus."""
+    greedy = (temperatures == 0).unsqueeze(1)
+    scaled = values.float() / torch.where(greedy, 1.0, temperatures.unsqueeze(1))
+    probs = torch.softmax(scaled, dim=-1)
+    # Keep the first candidate that brings the cumulative mass up to top-p.
+    preceding_mass = probs.cumsum(dim=-1)[:, :-1]
+    drop = (top_ps < 1).unsqueeze(1) & (preceding_mass >= top_ps.unsqueeze(1))
+    # Request top-k intersects top-p; it does not change the mass used to
+    # find the nucleus within the forced shortlist.
+    ranks = torch.arange(1, values.shape[1], device=values.device)
+    drop |= (top_ks > 0).unsqueeze(1) & (ranks >= top_ks.unsqueeze(1))
+    return torch.cat(
+        (values[:, :1], values[:, 1:].masked_fill(drop, -torch.inf)), dim=1
+    )
 
 
 @triton.jit

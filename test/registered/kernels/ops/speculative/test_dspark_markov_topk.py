@@ -1,9 +1,15 @@
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.kernels.ops.speculative.dspark.dspark_accept import SoftmaxTemp
 from sglang.kernels.ops.speculative.dspark.markov_sample import markov_sample_topk
+from sglang.srt.speculative.dspark_components.dspark_draft import (
+    DraftNoise,
+    draft_markov_block,
+)
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cpu_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -132,6 +138,81 @@ class TestMarkovTopK(CustomTestCase):
             self.assertTrue((retained <= k).all())
             if p == 1.0:
                 self.assertTrue((retained == k).all())
+
+    @unittest.skipUnless(is_sail(), "requires PPU")
+    def test_preselected_markov_draft_replays_with_its_own_proposal(self):
+        rows, gamma, vocab, k = 64, 3, 129280, 1024
+        device = "cuda"
+        base = torch.full((rows, gamma, vocab), -8, dtype=torch.bfloat16, device=device)
+        base[:, :, :k] = 2
+        base[:, :, -1] = 1
+        weight = torch.zeros((vocab, 256), dtype=torch.bfloat16, device=device)
+        weight[5:7, 0] = 1
+        weight[-1, 0] = 6
+        latent = torch.zeros((rows, 256), dtype=torch.bfloat16, device=device)
+        latent[:, 0] = 1
+        markov = SimpleNamespace(
+            vocab_shard=None,
+            markov_w2=SimpleNamespace(weight=weight),
+            get_prev_embeddings=lambda _tokens: latent,
+        )
+        anchor = torch.zeros(rows, dtype=torch.int64, device=device)
+        temp = torch.full((rows,), 0.3, device=device)
+        temp[::2] = 0
+        top_ks = torch.full((rows,), k, dtype=torch.int32, device=device)
+        top_ps = torch.full_like(temp, 0.95)
+        offsets = torch.zeros(1, dtype=torch.int64, device=device)
+        logits = torch.empty_like(base, dtype=torch.float32)
+        eager_logits = torch.empty_like(logits)
+
+        def run(out, offset):
+            return draft_markov_block(
+                markov_head=markov,
+                base_logits=base,
+                anchor_tokens=anchor,
+                draft_hidden=None,
+                step_temperatures=temp,
+                noise=DraftNoise(key=199, offset=offset),
+                tp_sync=SimpleNamespace(sync=lambda _site, tokens: tokens),
+                logits_out=out,
+                force_topk=k,
+                preselect_topk=True,
+                top_ks=top_ks,
+                top_ps=top_ps,
+            )[0]
+
+        for _ in range(3):
+            run(logits, offsets)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = run(logits, offsets)
+
+        for new_base, new_p, new_k, expected_greedy in (
+            (1, 0.95, 1024, 5),
+            (9, 0.5, 64, vocab - 1),
+            (1, 1.0, 128, 5),
+        ):
+            base[:, :, -1].fill_(new_base)
+            top_ps.fill_(new_p)
+            top_ks.fill_(new_k)
+            control = run(eager_logits, offsets.clone())
+            graph.replay()
+            self.assertTrue(torch.equal(replay, control))
+            self.assertTrue(torch.equal(logits, eager_logits))
+            self.assertTrue((replay[::2] == expected_greedy).all())
+            self.assertTrue((logits[::2].isfinite().sum(-1) == 1).all())
+            self.assertTrue((logits.isfinite().sum(-1) <= new_k).all())
+            if new_base == 1:
+                # This token would win after dense W2, but is not a base candidate.
+                self.assertTrue(logits[:, :, -1].isneginf().all())
+            verify_probs = SoftmaxTemp.execute(
+                logits=logits.view(rows * gamma, vocab),
+                temperatures=torch.full_like(temp, 0.3),
+                rows_per_request=gamma,
+            ).view_as(logits)
+            self.assertTrue((verify_probs.gather(2, replay.unsqueeze(-1)) > 0).all())
+            self.assertTrue(torch.equal(verify_probs > 0, logits.isfinite()))
 
 
 if __name__ == "__main__":

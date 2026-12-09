@@ -55,6 +55,7 @@ class DsparkDraftSampler:
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
         force_topk: int = 0,
+        preselect_topk: bool = False,
     ):
         self.model = model
         self.markov_head = model.markov_head
@@ -100,6 +101,7 @@ class DsparkDraftSampler:
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
         self._force_topk = force_topk
+        self._preselect_topk = preselect_topk
         self._noise = noise
         self._tp_sync = tp_sync
         # Staged before each replay.
@@ -270,6 +272,7 @@ class DsparkDraftSampler:
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
             force_topk=self._force_topk,
+            preselect_topk=self._preselect_topk,
             top_ks=None if self.params.top_ks is None else self.params.top_ks[:bs],
             top_ps=None if self.params.top_ps is None else self.params.top_ps[:bs],
         )
@@ -298,6 +301,7 @@ def maybe_build_draft_sampler(
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
     force_topk: int = 0,
+    preselect_topk: bool = False,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -336,6 +340,7 @@ def maybe_build_draft_sampler(
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
         force_topk=force_topk,
+        preselect_topk=preselect_topk,
     )
     if tp_rank == 0:
         logger.info(
