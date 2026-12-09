@@ -59,6 +59,7 @@ from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.arg_groups.platform_hook import (
     _sail_flashmla_fp8_kv_cache_fallback,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
 
 AUTO = {"kv_cache_dtype": "auto"}
@@ -153,6 +154,98 @@ GUARD_CASES = [
         True,
         89,
         dict(speculative_draft_attention_backend="flashmla"),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_dflash_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_sparse_prefill_kv_decode_dflash_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_dspark_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="DSPARK",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_eagle_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="EAGLE",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_sparse_prefill_kv_decode_eagle_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            speculative_algorithm="EAGLE",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_dflash_enum_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm=SpeculativeAlgorithm.DFLASH,
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_eagle_enum_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm=SpeculativeAlgorithm.EAGLE,
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_invalid_algo_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="INVALID_SPEC_ALGO",
+            speculative_draft_attention_backend="flashmla",
+        ),
         AUTO,
     ),
     (

@@ -383,6 +383,31 @@ def _sail_fa3_qv_fallbacks(view: Any) -> dict:
     return overrides
 
 
+def _draft_flashmla_reads_target_fp8_pool(view: Any) -> bool:
+    """Whether draft flashmla reads the target FP8 KV pool on SAIL.
+
+    EAGLE/NextN share the target pool, so SailFlashMLA would see FP8 KV and
+    fail. DFLASH/DSPARK allocate an independent draft KV pool that
+    ``configure_kv_cache_dtype`` always overrides to compute dtype on SAIL when
+    the draft backend is ``flashmla``.
+    """
+    if getattr(view, "speculative_draft_attention_backend", None) != "flashmla":
+        return False
+    algo = getattr(view, "speculative_algorithm", None)
+    if algo is None:
+        return True
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if isinstance(algo, str):
+        try:
+            algo = SpeculativeAlgorithm.from_string(algo)
+        except ValueError:
+            return True
+    if isinstance(algo, SpeculativeAlgorithm) and algo.is_dflash_family():
+        return False
+    return True
+
+
 @register_post_process
 def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     if not get_platform().is_sail or view.kv_cache_dtype not in (
@@ -448,15 +473,16 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
         and view.dsa_decode_backend == "flashmla_kv"
         # The draft-flashmla incompatibility below stays in force: SailFlashMLA
-        # rejects fp8 KV, so an exempt target pair must not keep fp8 when the
-        # EAGLE/NextN draft runs flashmla on the inherited pool.
-        and getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
+        # rejects fp8 KV, so an exempt target pair must not keep fp8 when an
+        # EAGLE/NextN draft runs flashmla on the inherited pool. DFLASH/DSPARK
+        # allocate an independent compute-dtype draft pool on SAIL.
+        and not _draft_flashmla_reads_target_fp8_pool(view)
     ):
         return {}
     incompatible = []
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
-    if view.speculative_draft_attention_backend == "flashmla":
+    if _draft_flashmla_reads_target_fp8_pool(view):
         incompatible.append("draft flashmla")
     dsa_flashmla = ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
     if "dsa" in (prefill_backend, decode_backend) and (
