@@ -264,7 +264,7 @@ verify_evalscope_wheels() {
     ) || true
     actual_count=$(find evalscope-wheels -maxdepth 1 -type f -name '*.whl' | wc -l | tr -d '[:space:]')
     echo "evalscope-wheels checksum verification failed (expected ${expected_count} entries in SHA256SUMS, found ${actual_count} wheel file(s))" >&2
-    printf '%s\n' "$actual_sums" | python3 -I -B - evalscope-wheels/SHA256SUMS >&2 << 'PY' || true
+    printf '%s\n' "$actual_sums" | python3 -I -B -c '
 from pathlib import Path
 import sys
 
@@ -302,7 +302,7 @@ for item in notes[:20]:
     print(f" - {item}")
 if len(notes) > 20:
     print(f" - ... and {len(notes) - 20} more issue(s)")
-PY
+' evalscope-wheels/SHA256SUMS >&2 || true
     echo "::error::evalscope-wheels checksum verification failed (expected ${expected_count} entries, found ${actual_count} wheel file(s); likely truncated artifact download)" >&3
     return 1
 }

@@ -14598,16 +14598,24 @@ exit 0
 
     def test_evalscope_wheels_verification_emits_clear_diagnostics_on_truncation(self):
         import hashlib
-        import yaml
 
         result = dict(fast_result(), model="glm-5.3")
         truncated_line = hashlib.sha256(b"full\n").hexdigest() + "  dummy.whl\n"
-        for case, setup_fn, expected_err, unexpected_err in (
+        for (
+            case,
+            setup_fn,
+            expected_err,
+            expected_log_lines,
+            forbidden_log_lines,
+            forbidden_stdout_tokens,
+        ) in (
             (
                 "missing_sha256sums",
                 lambda ew: (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8"),
                 "evalscope-wheels SHA256SUMS is missing or empty",
-                None,
+                (),
+                (),
+                (),
             ),
             (
                 "truncated_wheel",
@@ -14616,7 +14624,20 @@ exit 0
                     (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
                 ),
                 "expected 1 entries, found 1 wheel file(s)",
-                None,
+                ("- checksum mismatch: dummy.whl",),
+                ("missing wheel: dummy.whl",),
+                (),
+            ),
+            (
+                "missing_and_unexpected_wheel",
+                lambda ew: (
+                    (ew / "extra.whl").write_text("extra\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+                ("- missing wheel: dummy.whl", "- unexpected wheel: extra.whl"),
+                (),
+                (),
             ),
             (
                 "non_wheel_manifest_entry_not_opened",
@@ -14632,7 +14653,9 @@ exit 0
                     ),
                 ),
                 "expected 2 entries, found 1 wheel file(s)",
-                "open or read",
+                ("non-wheel or invalid manifest entry",),
+                ("open or read", "Permission denied", "missing wheel: dummy.whl"),
+                ("non_wheel_probe.txt",),
             ),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as raw_root:
@@ -14681,14 +14704,16 @@ exit 0
                         probe.chmod(0o600)
                 self.assertNotEqual(prep.returncode, 0)
                 self.assertIn(expected_err, prep.stdout)
-                if unexpected_err is not None:
+                for token in forbidden_stdout_tokens:
+                    self.assertNotIn(token, prep.stdout)
+                if expected_log_lines or forbidden_log_lines:
                     launcher_logs = list((root / "scratch").glob("**/launcher.log"))
                     self.assertTrue(launcher_logs)
                     log_text = launcher_logs[0].read_text(encoding="utf-8")
-                    self.assertNotIn(unexpected_err, log_text)
-                    self.assertNotIn("Permission denied", log_text)
-                    self.assertIn("non-wheel or invalid manifest entry", log_text)
-                    self.assertNotIn("non_wheel_probe.txt", prep.stdout)
+                    for line in expected_log_lines:
+                        self.assertIn(line, log_text)
+                    for line in forbidden_log_lines:
+                        self.assertNotIn(line, log_text)
                 self.assertNotIn("ready", _parse_github_output(gh_out))
 
         wf = yaml.load(
