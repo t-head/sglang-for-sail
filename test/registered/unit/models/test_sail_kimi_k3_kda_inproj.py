@@ -7,7 +7,10 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.sail.attention.kda_inproj import prepare_kda_fp8_inproj
+from sglang.srt.hardware_backend.sail.attention.kda_inproj import (
+    prepare_kda_fp8_inproj,
+    prepare_kda_inproj,
+)
 from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config, W8A8Fp8LinearMethod
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -16,6 +19,93 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestSailKimiK3KdaInproj(CustomTestCase):
+    def test_dense_fusion_and_reload_for_bf16_and_block_fp8(self):
+        from sglang.srt.models.kimi_k3 import (
+            _get_k3_dense_weight,
+            _merge_weights_as_views,
+        )
+
+        x = torch.tensor([[0, 1, 2, 3]], dtype=torch.bfloat16)
+        for block_fp8 in (False, True):
+            with self.subTest(block_fp8=block_fp8):
+                modules = []
+                for rows, cols in ((4, 4), (2, 4), (1, 4), (2, 2)):
+                    weight = torch.arange(rows * cols).reshape(rows, cols)
+                    mod = SimpleNamespace(
+                        weight=weight.to(
+                            torch.float8_e4m3fn if block_fp8 else torch.bfloat16
+                        ),
+                        quant_method=SimpleNamespace(weight_block_size=[2, 2]),
+                        params_dtype=torch.bfloat16,
+                    )
+                    if block_fp8:
+                        mod.weight_scale_inv = torch.arange(
+                            1, ((rows + 1) // 2) * (cols // 2) + 1, dtype=torch.float32
+                        ).reshape((rows + 1) // 2, cols // 2)
+                    modules.append(mod)
+
+                layer = SimpleNamespace(
+                    _qkvg_gate_float_shard=False,
+                    _kda_dwdp=False,
+                    _bfa_uses_block_fp8=block_fp8,
+                    fused_qkvg_proj=modules[0],
+                    f_a_proj=modules[1],
+                    b_proj=modules[2],
+                    f_b_proj=modules[3],
+                    split_sizes=[3, 1],
+                )
+                original_weights = [mod.weight.data_ptr() for mod in modules]
+                packed = None
+                with (
+                    patch(
+                        "sglang.srt.runtime_context.get_platform",
+                        return_value=SimpleNamespace(device_sm=80),
+                    ),
+                    patch(
+                        "sglang.kernels.ops.gemm.kimi_k3_tiny_gemm",
+                        side_effect=torch.nn.functional.linear,
+                    ) as gemm,
+                ):
+                    for defer_f_b in (False, True):
+                        old = packed
+                        packed = prepare_kda_inproj(
+                            layer,
+                            old,
+                            get_dense_weight=_get_k3_dense_weight,
+                            merge_weights_as_views=_merge_weights_as_views,
+                        )
+                        if old is not None:
+                            self.assertIs(packed.weight, old.weight)
+                            self.assertIs(packed.f_b_weight, old.f_b_weight)
+                        self.assertEqual(packed.weight.shape, (16, 4))
+                        if block_fp8:
+                            self.assertEqual(
+                                [mod.weight.data_ptr() for mod in modules],
+                                original_weights,
+                            )
+                        expected_weights = [_get_k3_dense_weight(m) for m in modules]
+                        qkvg, f_a, beta = [
+                            torch.nn.functional.linear(x, w)
+                            for w in expected_weights[:3]
+                        ]
+                        expected_gate = (
+                            f_a
+                            if defer_f_b
+                            else torch.nn.functional.linear(f_a, expected_weights[3])
+                        )
+                        gemm.reset_mock()
+                        actual = packed.forward(layer, x, defer_f_b=defer_f_b)
+                        for got, want in zip(
+                            actual, (qkvg[:, :3], beta, expected_gate, qkvg[:, 3:])
+                        ):
+                            torch.testing.assert_close(got, want, rtol=0, atol=0)
+                        self.assertEqual(gemm.call_count, 1 if defer_f_b else 2)
+                        if block_fp8:
+                            modules[1].weight_scale_inv.add_(1)
+                            modules[3].weight_scale_inv.add_(1)
+                        else:
+                            modules[1].weight.add_(1)
+
     def test_fused_projection_and_reloaded_scale_views(self):
         method = W8A8Fp8LinearMethod(W8A8Fp8Config(is_checkpoint_fp8_serialized=True))
 
