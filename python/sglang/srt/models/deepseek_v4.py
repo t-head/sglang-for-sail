@@ -1705,6 +1705,27 @@ class MQALayer(MqaAttentionBase):
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
+    def accepts_ppu_mhc_token_fp8_input(self) -> bool:
+        """Whether every first projection consumes a pre-quantized per-token
+        ``(fp8, scale)`` activation from the MegaMHC boundary."""
+        if not (
+            get_platform().is_sail
+            and self.is_dsv41
+            and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()
+        ):
+            return False
+        from sglang.srt.layers.quantization.fp8_utils import is_per_token_fp8_linear
+
+        if self.fuse_wqa_wkv:
+            linears = [getattr(self, "wqkv_a", None)]
+        else:
+            # Both projections read the same activation on this path.
+            linears = [getattr(self, "wq_a", None), getattr(self, "wkv", None)]
+        return all(
+            is_per_token_fp8_linear(linear) and self.hidden_size in linear.weight.shape
+            for linear in linears
+        )
+
     def _wq_b_uses_flashinfer_mxfp8(self) -> bool:
         method = self.wq_b.quant_method
         backend = getattr(method, "mxfp8_dense_backend", None)

@@ -462,6 +462,18 @@ class MegaMoeInput(NamedTuple):
         setattr(rows, MEGA_MOE_INPUT_TAG, (self.buf, self.num_tokens))
 
 
+class MegaMoeFp4Input(NamedTuple):
+    """SAIL W4A4: MegaMHC writes the routed activation straight into the buffer."""
+
+    buf: SymmBuffer
+    num_tokens: int
+    y_fp4: torch.Tensor
+    y_fp4_sf: torch.Tensor
+
+    def mark(self, rows: torch.Tensor) -> None:
+        setattr(rows, MEGA_MOE_INPUT_TAG, (self.buf, self.num_tokens))
+
+
 def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     tag = getattr(rows, MEGA_MOE_INPUT_TAG, None)
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
@@ -469,13 +481,39 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
 
 def mega_moe_input_target(
     moe: DeepseekV2MoE, hidden_states: torch.Tensor, forward_batch
-) -> Optional[MegaMoeInput]:
+) -> Optional[MegaMoeInput | MegaMoeFp4Input]:
+    # Reject foreign backends and unprepared experts before probing the MMA type:
+    # packed-only expert layouts expose w13_weight_packed, not w13_weight.
+    if not get_moe_a2a_backend().is_megamoe() or not is_mega_moe_experts_ready(
+        moe.experts
+    ):
+        return None
+    # MoeRowTransport scatters 1/attn_tp rows before the MoE and loses the tag,
+    # so a direct-write target would only quantize discarded rows.
+    if get_parallel().attn_tp_size > 1:
+        return None
+    mma_type = _mega_moe_mma_type(moe.experts)
+    if _is_sail and mma_type == "mxf4xmxf4":
+        # W4A4 consumes buf.x / buf.x_sf in place, so the MegaMHC boundary must
+        # write them and the routed kernel skips mega_moe_pre_dispatch.
+        from sglang.kernels.ops.layernorm.mhc_mega import mega_mhc_capabilities
+
+        _, has_mxfp4 = mega_mhc_capabilities()
+        if not (has_mxfp4 and should_use_mega_gate(moe, hidden_states, forward_batch)):
+            return None
+        buf = _mega_moe_buffer(moe)
+        num_tokens = hidden_states.shape[0]
+        if not 0 < num_tokens <= buf.num_max_tokens_per_rank:
+            return None
+        y_fp4 = buf.x[:num_tokens]
+        y_fp4_sf = buf.x_sf[0, 0, :num_tokens]
+        if not (y_fp4.is_contiguous() and y_fp4_sf.is_contiguous()):
+            return None
+        return MegaMoeFp4Input(buf, num_tokens, y_fp4, y_fp4_sf)
     if not (
         should_use_mega_gate(moe, hidden_states, forward_batch)
-        and get_moe_a2a_backend().is_megamoe()
-        and is_mega_moe_experts_ready(moe.experts)
         and moe.mega_shared_l1_weights is not None
-        and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
+        and mma_type == "fp8xfp4"
     ):
         return None
     import deep_gemm
@@ -522,13 +560,29 @@ def _run_mega_routed(
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
+        mma_type = _mega_moe_mma_type(moe.experts)
+        # The gate may stage routes in the buffer only when the routed kernel
+        # will skip pre-dispatch. SAIL W4A4 needs BOTH the routed activation
+        # (MegaMHC wrote buf.x / buf.x_sf) and the routes in this buffer;
+        # otherwise the regular router runs and pre-dispatch stages both.
+        gate_buf = (
+            buf
+            if (
+                mma_type == "fp8xfp4"
+                or (
+                    _is_sail
+                    and mma_type == "mxf4xmxf4"
+                    and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+                )
+            )
+            else None
+        )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             routing = run_mega_gate(
                 moe,
                 hidden_states,
                 input_ids_global,
-                # Only the fp8xfp4 pre-dispatch can skip its top-k copy (kCopyTopk).
-                buf if _mega_moe_mma_type(moe.experts) == "fp8xfp4" else None,
+                gate_buf,
                 forward_batch,
             )
 
@@ -664,7 +718,15 @@ def run_mega_routed_experts(
 
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32
     if routing_in_buffer:
-        assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp4"
+        assert (
+            num_tokens > 0
+            and _device_sm != 90
+            and (mma_type == "fp8xfp4" or (_is_sail and mma_type == "mxf4xmxf4"))
+        )
+        if _is_sail and mma_type == "mxf4xmxf4":
+            # Routing and routed activation must hit the same buffer/token rows;
+            # a partial hit falls back to the regular router, never to a None.
+            assert _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
         topk_ids_in = topk_weights_in = None
     elif num_tokens > 0:
         topk_ids_in = topk_ids.to(topk_ids_dtype)
@@ -711,18 +773,23 @@ def run_mega_routed_experts(
     global_num_tokens = _mega_moe_global_tokens_hint(buf)
     mega_kwargs = {"recipe": (1, 1, 32)}
     if _is_sail:
-        deep_gemm.mega_moe_pre_dispatch(
-            hidden_states.contiguous(),
-            topk_ids_in.contiguous(),
-            topk_weights_in.contiguous(),
-            buf.x,
-            buf.x_sf,
-            buf.topk_idx,
-            buf.topk_weights,
-            num_tokens=num_tokens,
-            group_size=0 if mma_type == "fp8xfp8_channelwise" else 32,
-            mma_type=_ppu_mega_moe_mma_type(mma_type),
-        )
+        if not (
+            mma_type == "mxf4xmxf4"
+            and routing_in_buffer
+            and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+        ):
+            deep_gemm.mega_moe_pre_dispatch(
+                hidden_states.contiguous(),
+                topk_ids_in.contiguous(),
+                topk_weights_in.contiguous(),
+                buf.x,
+                buf.x_sf,
+                buf.topk_idx,
+                buf.topk_weights,
+                num_tokens=num_tokens,
+                group_size=0 if mma_type == "fp8xfp8_channelwise" else 32,
+                mma_type=_ppu_mega_moe_mma_type(mma_type),
+            )
         if mma_type != "mxf4xmxf4":
             mega_kwargs = {}
     elif mma_type == "nvfp4xnvfp4":
