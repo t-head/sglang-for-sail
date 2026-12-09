@@ -36,7 +36,9 @@ class TestDSV41FullTopKCP(CustomTestCase):
         rows = pos.numel()
         indexer = SimpleNamespace(
             index_topk=3,
-            queries=lambda q, freqs: q[:, None, :],
+            queries=lambda q, freqs, *, projected_index_q=None: (
+                q if projected_index_q is None else projected_index_q
+            )[:, None, :],
             head_weights=lambda x: x.new_ones((x.shape[0], 1)),
             scores=lambda q, k, weights: q[:, 0, 0, None] * k[None, :, 0],
         )
@@ -86,6 +88,21 @@ class TestDSV41FullTopKCP(CustomTestCase):
             expected_page[row, : len(picks)] = slots.to(torch.int32)
         torch.testing.assert_close(inputs.out_raw_indices, expected_raw)
         torch.testing.assert_close(inputs.out_page_indices, expected_page)
+
+    def test_index_queries_omits_none_projected_kwarg(self):
+        from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+            _call_indexer_queries,
+        )
+
+        legacy = SimpleNamespace(queries=lambda q, freqs: (q, freqs))
+        self.assertEqual(_call_indexer_queries(legacy, "q", "f"), ("q", "f"))
+        projected = torch.ones(4)
+        with_kwarg = SimpleNamespace(
+            queries=lambda q, freqs, projected_index_q=None: (
+                q if projected_index_q is None else projected_index_q
+            )
+        )
+        self.assertIs(_call_indexer_queries(with_kwarg, "q", "f", projected), projected)
 
     def test_interleaved_cp_topk_with_prefix_and_empty_requests(self):
         lengths = [3, 0, 9]
