@@ -510,6 +510,105 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
 
 
 @triton.jit
+def _resolve_qsa_physical_slots_kernel(
+    logical_indices,
+    sequence_lengths,
+    sequence_ids,
+    slot_table,
+    req_pool_indices,
+    output,
+    num_sequences,
+    table_height,
+    table_width,
+    table_row_stride,
+    table_col_stride,
+    index_row_stride: tl.constexpr,
+    index_col_stride: tl.constexpr,
+    length_stride: tl.constexpr,
+    sequence_id_stride: tl.constexpr,
+    request_stride: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    sequence_id = tl.load(sequence_ids + row * sequence_id_stride).to(tl.int64)
+    valid_sequence = (sequence_id >= 0) & (sequence_id < num_sequences)
+    length = tl.load(
+        sequence_lengths + sequence_id * length_stride, mask=valid_sequence, other=0
+    ).to(tl.int32)
+    table_row = sequence_id
+    if req_pool_indices is not None:
+        table_row = tl.load(
+            req_pool_indices + sequence_id * request_stride,
+            mask=valid_sequence,
+            other=0,
+        ).to(tl.int64)
+        table_row = tl.where(table_row < 0, table_row + table_height, table_row)
+    logical = tl.load(
+        logical_indices + row * index_row_stride + col * index_col_stride,
+        mask=col < WIDTH,
+        other=-1,
+    )
+    valid = (
+        (logical >= 0)
+        & (logical < length)
+        & (table_row >= 0)
+        & (table_row < table_height)
+    )
+    # Match the reference even if the length exceeds the width of the slot table.
+    safe_col = tl.minimum(logical, table_width - 1).to(tl.int64)
+    physical = tl.load(
+        slot_table + table_row * table_row_stride + safe_col * table_col_stride,
+        mask=valid,
+        other=-1,
+    )
+    tl.store(output + row * WIDTH + col, physical, mask=col < WIDTH)
+
+
+def resolve_qsa_physical_slots(
+    logical_indices: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    slot_table: torch.Tensor,
+    req_pool_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Map query rows through sequence IDs and optionally through request-pool IDs."""
+    rows, width = logical_indices.shape
+    if sequence_ids.numel() != rows:
+        raise ValueError("QSA top-k rows do not match query rows")
+    if (
+        req_pool_indices is not None
+        and req_pool_indices.numel() < sequence_lengths.numel()
+    ):
+        raise ValueError("QSA request-pool mapping must cover every sequence")
+    output = torch.empty(
+        (rows, width), dtype=torch.int32, device=logical_indices.device
+    )
+    if rows and width:
+        _resolve_qsa_physical_slots_kernel[(rows,)](
+            logical_indices,
+            sequence_lengths,
+            sequence_ids,
+            slot_table,
+            req_pool_indices,
+            output,
+            sequence_lengths.numel(),
+            slot_table.shape[0],
+            slot_table.shape[1],
+            *slot_table.stride(),
+            *logical_indices.stride(),
+            sequence_lengths.stride(0),
+            sequence_ids.stride(0),
+            req_pool_indices.stride(0) if req_pool_indices is not None else 0,
+            WIDTH=width,
+            BLOCK=triton.next_power_of_2(width),
+            num_warps=4,
+        )
+    return output
+
+
+@triton.jit
 def _resolve_prefill_slots(
     indices,
     slots,
