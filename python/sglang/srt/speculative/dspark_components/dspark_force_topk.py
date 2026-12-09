@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 
+from sglang.kernels.ops.sampling.fused_logprob_topk import fused_logprob_top5
 from sglang.kernels.ops.sampling.topk import ppu_deepselect_topk, radix_topk
 from sglang.kernels.ops.sampling.unsorted_candidates import (
     normalize_unsorted_candidates,
@@ -24,7 +25,7 @@ from sglang.srt.utils import is_sail
 
 
 class ForcedTargetCandidates(NamedTuple):
-    token_ids: torch.Tensor  # [batch, verify rows, k]
+    token_ids: torch.Tensor  # [batch, verify rows, k], int32 for DeepSelect.
     logprobs: torch.Tensor
     probs: torch.Tensor
     best_slots: torch.Tensor | None = None  # None for the descending path (slot 0).
@@ -54,7 +55,7 @@ def build_forced_target_candidates(
         )
         shape = (bs, rows, k)
         return ForcedTargetCandidates(
-            token_ids.reshape(shape).long(),
+            token_ids.reshape(shape),
             logprobs.view(shape),
             probs.view(shape),
             best.view(bs, rows),
@@ -96,7 +97,8 @@ def align_draft_to_target(
     local_ids = torch.nn.functional.pad(mapped, (1, 0))
     p = torch.nn.functional.pad(target.probs, (0, 1))
     q_outside = draft_probs.gather(-1, proposals).masked_fill(in_support[..., None], 0)
-    q = torch.cat((draft_probs.gather(-1, ids), q_outside), dim=-1)
+    # Only the dense Torch fallback uses vocabulary IDs as gather indices.
+    q = torch.cat((draft_probs.gather(-1, ids.long()), q_outside), dim=-1)
     return local_ids, p, q
 
 
@@ -151,7 +153,8 @@ def accept_forced_topk(
         0 if target.best_slots is None else target.best_slots[row, correct_len.long()]
     )
     slots = torch.where(slots < target.token_ids.shape[-1], slots, fallback)
-    return correct_len, target.token_ids[row, correct_len.long(), slots], trim
+    bonus = target.token_ids[row, correct_len.long(), slots]
+    return correct_len, bonus.long(), trim
 
 
 def sample_forced_bonus(
@@ -181,20 +184,30 @@ def write_forced_spec_logprobs(
     logits_output.next_token_logprobs = selected
     if batch.top_logprobs_nums and any(batch.top_logprobs_nums):
         requested_topk = min(k, max(batch.top_logprobs_nums))
-        if (
+        ppu_top5 = (
             k == 1024
             and requested_topk == 5
             and logprobs.is_cuda
             and logprobs.dtype == torch.float32
             and is_sail()
-            and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get()
+        )
+        if (
+            ppu_top5
+            and ids.dtype == torch.int32
+            and ids.stride(1) == logprobs.stride(1) == 1
+            and envs.SGLANG_DSPARK_PPU_FUSED_LOGPROB_TOP5.get()
         ):
-            values, slots = ppu_deepselect_topk(logprobs, requested_topk, sorted=True)
-            slots = slots.long()
+            values, top_ids = fused_logprob_top5(logprobs, ids)
         else:
-            values, slots = logprobs.topk(requested_topk, dim=-1)
-        top_ids = ids.gather(-1, slots)
-        values = values.clamp_min(floor)
+            if ppu_top5 and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get():
+                values, slots = ppu_deepselect_topk(
+                    logprobs, requested_topk, sorted=True
+                )
+                slots = slots.long()
+            else:
+                values, slots = logprobs.topk(requested_topk, dim=-1)
+            top_ids = ids.gather(-1, slots)
+            values = values.clamp_min(floor)
         if pack_output:
             logits_output.packed_decode_logprobs = PackedDecodeLogprobs.pack(
                 selected, values, top_ids, batch.top_logprobs_nums
@@ -214,7 +227,7 @@ def write_forced_spec_logprobs(
         requested = [x or [] for x in batch.token_ids_logprobs for _ in range(rows)]
         values = []
         for row, tokens in enumerate(requested):
-            token_ids = torch.tensor(tokens, dtype=ids.dtype, device=ids.device)
+            token_ids = torch.tensor(tokens, dtype=torch.int64, device=ids.device)
             values.append(lookup(token_ids[:, None], ids[row], logprobs[row]))
         logits_output.next_token_token_ids_logprobs_val = values
         logits_output.next_token_token_ids_logprobs_idx = requested

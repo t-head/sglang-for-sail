@@ -625,6 +625,8 @@ class Envs:
     SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS = EnvBool(False)
     # Use sorted PPU DeepSelect FP32 for forced Draft K1024 and returned Top-5.
     SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5 = EnvBool(False)
+    # Fuse Verify logprob Top-5 with vocabulary remapping (ties use slot order).
+    SGLANG_DSPARK_PPU_FUSED_LOGPROB_TOP5 = EnvBool(False)
     SGLANG_DSPARK_DRAFT_PRESELECT_TOPK = EnvBool(False)
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.
