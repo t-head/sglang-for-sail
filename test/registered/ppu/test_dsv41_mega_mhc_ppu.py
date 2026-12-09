@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 
 class TestMegaMHCPPU(CustomTestCase):
@@ -46,6 +46,12 @@ class TestMegaMHCPPU(CustomTestCase):
         context = get_context().override_server_args(model_path="dummy")
         context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
+
+    def require_mega_mhc_direct_write(self):
+        from sglang.kernels.ops.layernorm.mhc_mega import mega_mhc_capabilities
+
+        if not all(mega_mhc_capabilities()):
+            self.skipTest("MegaMHC token-FP8 and MXFP4 outputs are required")
 
     def boundary(
         self,
@@ -284,6 +290,274 @@ class TestMegaMHCPPU(CustomTestCase):
             expected = forward(False)
             for got, want in zip(actual, expected, strict=True):
                 torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    def direct_write(self, args, rows, capacity=None):
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        torch = self.torch
+        capacity = capacity or max(rows, 128)
+        y_fp8 = torch.empty((rows, 5120), device="cuda", dtype=torch.float8_e4m3fn)
+        y_sf = torch.empty((rows, 1), device="cuda", dtype=torch.float32)
+        x_buf = torch.zeros((capacity, 2560), device="cuda", dtype=torch.uint8)
+        sf_buf = torch.zeros((2, 1, capacity, 80), device="cuda", dtype=torch.uint16)
+        out = try_mhc_mega_boundary(
+            *args,
+            1e-6,
+            1e-6,
+            1e-20,
+            20,
+            y_fp8=y_fp8,
+            y_token_sf=y_sf,
+            y_fp4=x_buf[:rows],
+            y_fp4_sf=sf_buf[0, 0, :rows],
+        )
+        self.assertIsNotNone(out, "both direct-write outputs must be accepted")
+        return out, y_fp8, y_sf, x_buf, sf_buf
+
+    def mxfp4_dequant(self, packed, scales):
+        torch = self.torch
+        codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2).long()
+        lut = torch.tensor(
+            [0, 0.5, 1, 1.5, 2, 3, 4, 6], device=packed.device, dtype=torch.float32
+        )
+        values = lut[codes & 7] * torch.where(codes < 8, 1.0, -1.0)
+        raw = scales.view(torch.uint8).reshape(packed.shape[0], -1)
+        return values * torch.exp2(raw.float() - 127.0).repeat_interleave(32, dim=-1)
+
+    @staticmethod
+    def rel_l2(actual, expected):
+        return (
+            (actual.float() - expected.float()).norm() / expected.float().norm()
+        ).item()
+
+    def test_token_fp8_and_mxfp4_direct_write_numerics(self):
+        self.require_mega_mhc_direct_write()
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        torch = self.torch
+        for rows in (65, 257):
+            with self.subTest(rows=rows):
+                args = self.make_inputs(rows)
+                out, y_fp8, y_sf, x_buf, sf_buf = self.direct_write(args, rows)
+                _, normalized, _ = out
+
+                ref_q, ref_s = sglang_per_token_quant_fp8(normalized)
+                self.assertLess(
+                    (
+                        (y_sf.flatten() - ref_s.flatten()).abs()
+                        / ref_s.flatten().clamp_min(1e-12)
+                    )
+                    .max()
+                    .item(),
+                    1e-6,
+                )
+                dequant = y_fp8.float() * y_sf
+                ref_dequant = ref_q.float() * ref_s
+                self.assertLess(self.rel_l2(dequant, ref_dequant), 1e-2)
+                self.assertLess(self.rel_l2(dequant, normalized), 5e-2)
+
+                weight = torch.randn((5120, 256), device="cuda", dtype=torch.float32)
+                ref_proj = normalized.float() @ weight
+                self.assertLess(self.rel_l2(dequant @ weight, ref_proj), 5e-2)
+
+                packed = x_buf[:rows]
+                scales = sf_buf[0, 0, :rows]
+                self.assertEqual(packed.shape, (rows, 2560))
+                self.assertEqual(packed.dtype, torch.uint8)
+                self.assertEqual(scales.shape, (rows, 80))
+                self.assertEqual(scales.dtype, torch.uint16)
+                self.assertGreater(int((scales != 0).sum()), 0)
+                self.assertLess(
+                    self.rel_l2(self.mxfp4_dequant(packed, scales), normalized), 0.2
+                )
+                self.assertEqual(int((x_buf[rows:] != 0).sum()), 0)
+                self.assertEqual(int((sf_buf[0, 0, rows:] != 0).sum()), 0)
+
+    def test_skip_pre_dispatch_inputs_match_pre_dispatch(self):
+        self.require_mega_mhc_direct_write()
+        import os
+        import random
+
+        import torch.distributed as dist
+
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        torch = self.torch
+        if not dist.is_available():
+            self.skipTest("torch.distributed is required")
+        owns_group = not dist.is_initialized()
+        if not owns_group and dist.get_world_size() != 1:
+            self.skipTest("a single-rank process group is required")
+        if owns_group:
+            os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+            os.environ.setdefault("MASTER_PORT", str(random.randint(20000, 40000)))
+            dist.init_process_group("nccl", rank=0, world_size=1)
+        try:
+            import deep_gemm
+
+            rows = 65
+            args = self.make_inputs(rows)
+            buf = deep_gemm.get_symm_buffer_for_mega_moe(
+                dist.group.WORLD,
+                8,
+                128,
+                8,
+                5120,
+                2304,
+                mma_type="fp4xfp4",
+            )
+            out = try_mhc_mega_boundary(
+                *args,
+                1e-6,
+                1e-6,
+                1e-20,
+                20,
+                y_fp8=torch.empty(
+                    (rows, 5120), device="cuda", dtype=torch.float8_e4m3fn
+                ),
+                y_token_sf=torch.empty((rows, 1), device="cuda", dtype=torch.float32),
+                y_fp4=buf.x[:rows],
+                y_fp4_sf=buf.x_sf[0, 0, :rows],
+            )
+            self.assertIsNotNone(out)
+            direct_x = buf.x[:rows].clone()
+            direct_sf = buf.x_sf[0, 0, :rows].clone()
+            normalized = out[1]
+            buf.x.zero_()
+            buf.x_sf.zero_()
+            order = torch.argsort(torch.rand((rows, 8), device="cuda"), dim=-1).to(
+                torch.int32
+            )
+            topk_w = torch.rand((rows, 8), device="cuda")
+            topk_w /= topk_w.sum(-1, keepdim=True)
+            deep_gemm.mega_moe_pre_dispatch(
+                normalized.contiguous(),
+                order,
+                topk_w,
+                buf.x,
+                buf.x_sf,
+                buf.topk_idx,
+                buf.topk_weights,
+                num_tokens=rows,
+                group_size=32,
+                mma_type="fp4xfp4",
+            )
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(buf.x[:rows], direct_x))
+            self.assertTrue(torch.equal(buf.x_sf[0, 0, :rows], direct_sf))
+
+            # The routed kernel consumes the same bytes on both paths, so its
+            # output must agree with the normal pre-dispatch path.
+            torch.manual_seed(7)
+            w13 = torch.randint(
+                0, 256, (8, 2 * 2304, 2560), device="cuda", dtype=torch.uint8
+            )
+            s13 = torch.randint(
+                124, 131, (8, 2 * 2304, 160), device="cuda", dtype=torch.uint8
+            )
+            w2_w = torch.randint(
+                0, 256, (8, 5120, 1152), device="cuda", dtype=torch.uint8
+            )
+            s2_s = torch.randint(
+                124, 131, (8, 5120, 72), device="cuda", dtype=torch.uint8
+            )
+            l1, l2 = deep_gemm.transform_weights_for_mega_moe(
+                (w13, s13), (w2_w, s2_s), activation="swiglu"
+            )
+            topk_idx = buf.topk_idx.clone()
+            topk_w = buf.topk_weights.clone()
+            y_normal = torch.empty((rows, 5120), device="cuda", dtype=torch.bfloat16)
+            deep_gemm.fp4_fp4_mega_moe(
+                y_normal, l1, l2, buf, recipe=(1, 1, 32), activation="swiglu"
+            )
+            buf.x[:rows].copy_(direct_x)
+            buf.x_sf[0, 0, :rows].copy_(direct_sf)
+            buf.topk_idx.copy_(topk_idx)
+            buf.topk_weights.copy_(topk_w)
+            y_direct = torch.empty((rows, 5120), device="cuda", dtype=torch.bfloat16)
+            deep_gemm.fp4_fp4_mega_moe(
+                y_direct, l1, l2, buf, recipe=(1, 1, 32), activation="swiglu"
+            )
+            torch.cuda.synchronize()
+            self.assertTrue(torch.isfinite(y_direct).all())
+            self.assertLess(self.rel_l2(y_direct, y_normal), 1e-6)
+        finally:
+            if owns_group:
+                dist.destroy_process_group()
+
+    def test_graph_replay_with_changed_inputs_writes_fp8_and_fp4(self):
+        self.require_mega_mhc_direct_write()
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        torch = self.torch
+        rows = 65
+        args = self.make_inputs(rows)
+        static_args = [arg.clone() for arg in args]
+        y_fp8 = torch.empty((rows, 5120), device="cuda", dtype=torch.float8_e4m3fn)
+        y_sf = torch.empty((rows, 1), device="cuda", dtype=torch.float32)
+        x_buf = torch.zeros((128, 2560), device="cuda", dtype=torch.uint8)
+        sf_buf = torch.zeros((2, 1, 128, 80), device="cuda", dtype=torch.uint16)
+
+        def run():
+            return try_mhc_mega_boundary(
+                *static_args,
+                1e-6,
+                1e-6,
+                1e-20,
+                20,
+                y_fp8=y_fp8,
+                y_token_sf=y_sf,
+                y_fp4=x_buf[:rows],
+                y_fp4_sf=sf_buf[0, 0, :rows],
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(stream):
+            for _ in range(3):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+            run()
+        first = (
+            y_fp8.clone(),
+            y_sf.clone(),
+            x_buf[:rows].clone(),
+            sf_buf[0, 0, :rows].clone(),
+        )
+
+        new_args = [torch.randn_like(args[0]), torch.randn_like(args[1])] + args[2:]
+        static_args[0].copy_(new_args[0])
+        static_args[1].copy_(new_args[1])
+        graph.replay()
+        torch.cuda.synchronize()
+
+        eager_y_fp8 = torch.empty_like(y_fp8)
+        eager_sf = torch.empty_like(y_sf)
+        eager_buf = torch.zeros_like(x_buf)
+        eager_sf_buf = torch.zeros_like(sf_buf)
+        self.assertIsNotNone(
+            try_mhc_mega_boundary(
+                *new_args,
+                1e-6,
+                1e-6,
+                1e-20,
+                20,
+                y_fp8=eager_y_fp8,
+                y_token_sf=eager_sf,
+                y_fp4=eager_buf[:rows],
+                y_fp4_sf=eager_sf_buf[0, 0, :rows],
+            )
+        )
+        torch.cuda.synchronize()
+        self.assertFalse(torch.equal(first[0], y_fp8))
+        self.assertTrue(torch.equal(y_fp8, eager_y_fp8))
+        self.assertTrue(torch.equal(y_sf, eager_sf))
+        self.assertTrue(torch.equal(x_buf[:rows], eager_buf[:rows]))
+        self.assertTrue(torch.equal(sf_buf[0, 0, :rows], eager_sf_buf[0, 0, :rows]))
 
 
 if __name__ == "__main__":
