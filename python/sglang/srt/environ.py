@@ -2808,6 +2808,36 @@ class Envs:
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
     SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT = EnvInt(1000)
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
+    # GLM DSA MegaAttention: route GLM5.3 (D576) and GLM5.3-Flash
+    # DSA layers (D512 NoPE) through the FlashMLA-for-sail PR#115 fused
+    # norm+rope+attn+cast kernel on SAIL SM89. Default OFF; the gate only opens
+    # for GLM DSA archs in the supported envelope, every other model/config keeps
+    # the standard DSA path. Requires a flash_mla wheel built from PR#115 main.
+    SGLANG_GLM_DSA_MEGA_ATTN = EnvBool(False)
+    # Per-dispatch frame markers for the GLM DSA MegaAttention path
+    # (GLM_MEGA_DECODE_HIT / GLM_MEGA_PREFILL_HIT / GLM_MEGA_PREFILL_FALLBACK).
+    # Verification aid only: emits one log line per layer per batch, so keep it
+    # OFF during timed rounds (log I/O pollutes timing) and enable it only for
+    # hit-precheck / domain-annotation runs. Default OFF.
+    SGLANG_GLM_DSA_MEGA_ATTN_FRAME_LOG = EnvBool(False)
+    # Debug-only forced prefill domain for the GLM DSA MegaAttention path.
+    # When ON, mega_prefill_domain bypasses ONLY the q<=1024 and
+    # gather>=max(32768,192q) thresholds so whole long prefill (large q) is
+    # forced through the fused kernel for profiling. The mode (EXTEND/MIXED),
+    # seq_lens_cpu and CUDA-capture guards still apply (capture is never
+    # bypassed, so no batch-specific branch is baked into a replayed graph),
+    # and the static envelope gate is untouched. Default OFF => production
+    # semantics unchanged. Profiling aid only; not a production knob.
+    SGLANG_GLM_DSA_MEGA_PREFILL_FORCE_DOMAIN = EnvBool(False)
+    # Prototype b1 (DECODE only): request BF16 native output from the GLM DSA
+    # MegaAttention fused decode kernel (num_per_channels=0) instead of FP8
+    # channel4096. The kernel skips the output FP8 cast and the framework bridge
+    # skips dequant (it still un-permutes the WV layout). Removes the decode fp8
+    # round-trip; compute is unchanged (bf16). Prefill keeps FP8 output (deferred
+    # to the next operator version). Requires a flash_mla wheel with the b1
+    # BF16-output decode support. Default OFF => the FP8 output path is
+    # byte-identical to before. A/B knob only.
+    SGLANG_GLM_DSA_MEGA_BF16_OUTPUT = EnvBool(False)
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
     # SAIL FA3 flash_attn_with_kvcache, passing the per-row top-k token-slot
     # table as page_table, instead of the Triton prefill / packed-FA2 decode

@@ -5151,6 +5151,28 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
         elif self.dsa_kv_cache_store_fp8:
+            # GLM DSA MegaAttention NoPE (Flash D512): emit the 528-byte V4.1 row
+            # (512 FP8 + 16 per-32 e8m0 scales) the fused decode reads natively.
+            # Same byte count as the V32_NO_ROPE row, so sizing/scatter unchanged.
+            if (
+                getattr(self, "glm_mega_nope_v41", False)
+                and (cache_k_rope is None or cache_k_rope.numel() == 0)
+                and cache_k_nope.shape[-1] == 512
+            ):
+                from sglang.srt.layers.attention.glm_dsa_mega import (
+                    quantize_k_cache_v41_nope,
+                )
+
+                cache_k_nope_fp8 = quantize_k_cache_v41_nope(cache_k_nope)
+                cache_k_rope_fp8 = torch.empty(
+                    (cache_k_nope_fp8.shape[0], 1, 0),
+                    dtype=torch.uint8,
+                    device=cache_k_nope_fp8.device,
+                )
+                self._scatter_mla_rows(
+                    dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8
+                )
+                return
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
@@ -5566,6 +5588,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_replicated=dcp_replicated,
         )
         self.kv_scale_ue8m0 = kv_scale_ue8m0
+        # GLM DSA MegaAttention: when the DSA backend enables the
+        # fused D512 NoPE path for GLM5.3-Flash, the decode cache must use the
+        # 528-byte V4.1 row (512 FP8 + 16 per-32 e8m0 scales) instead of the
+        # V32_NO_ROPE row (512 FP8 + 4 FP32). Same byte count, different scale
+        # encoding. Set by the backend (which holds hf_config); default False
+        # keeps every other model's write path unchanged.
+        self.glm_mega_nope_v41 = False
         # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write.
         self.fp8_cast_on_write = (
             fp8_cast_on_write
