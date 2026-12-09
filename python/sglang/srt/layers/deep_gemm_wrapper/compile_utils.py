@@ -351,7 +351,7 @@ def _compile_deep_gemm_one_type_all(
                 and (n, k, num_groups, m) == (12288, 4096, 1, 64)
             ):
                 # Exercise one changed generated specialization in this CI trial.
-                _NormalWarmupExecutor_channel(m, n, k + 256, num_groups).execute(m=m)
+                _NormalWarmupExecutor_channel(m + 1, n, k + 256, num_groups).execute(m=m)
                 logger.info("DeepGEMM experiment: changed K=4096 to K=4352 for one M=64 dispatch")
                 continue
             executor.execute(m=m)
