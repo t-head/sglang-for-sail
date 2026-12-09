@@ -2602,6 +2602,13 @@ class Envs:
     SGLANG_OPT_FUSED_WO_B_AR_SHAPE_LOG = EnvBool(False)
     # Debug: run both the fused and the unfused wo_b and log their relative L2.
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
+    # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_qkv_lora.
+    # Enabled by default on SAIL; set to 0 to opt out. The fused QKV projection
+    # consumes the per-token FP8 pair from MegaMHC or quantizes BF16 rows itself.
+    SGLANG_OPT_V41F_QKV_LORA = EnvBool(_default_sail)
+    # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_wv_o_proj.
+    # Enabled by default on SAIL; set to 0 to opt out.
+    SGLANG_OPT_V41F_WV_O = EnvBool(_default_sail)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
