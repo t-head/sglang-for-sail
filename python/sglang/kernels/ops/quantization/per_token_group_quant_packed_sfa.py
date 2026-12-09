@@ -28,12 +28,10 @@ _GROUP_SIZE = 32
 
 
 @cache_once
-def _jit_module(dtype: torch.dtype) -> Module:
+def _jit_module(dtype: torch.dtype, grouped: bool = False) -> Module:
     if dtype not in (torch.bfloat16, torch.float16):
-        raise RuntimeError(
-            f"Unsupported dtype {dtype}. Supported: bfloat16, float16"
-        )
-    args = make_cpp_args(dtype)
+        raise RuntimeError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
+    args = make_cpp_args(dtype, grouped)
     return load_jit(
         "per_token_group_quant_packed_sfa",
         *args,
@@ -59,7 +57,10 @@ def _per_token_group_quant_packed_sfa_custom_op(
     output_q: torch.Tensor,
     output_s: torch.Tensor,
 ) -> None:
-    _jit_module(input.dtype).per_token_group_quant_packed_sfa(
+    grouped = input.ndim == 3
+    if grouped:
+        input = input.view(input.shape[1], 8192)
+    _jit_module(input.dtype, grouped).per_token_group_quant_packed_sfa(
         input, output_q, output_s
     )
 
@@ -70,7 +71,8 @@ def sglang_per_token_group_quant_fp8_packed_ue8m0(
     """Fused group-32 FP8 quant writing DeepGEMM's PPU packed UE8M0 scales.
 
     Args:
-        x: ``(mn, k)`` contiguous 16-bit activations, ``k`` a multiple of 32.
+        x: ``(mn, k)`` contiguous 16-bit activations, ``k`` a multiple of 32,
+            or grouped WO_A output ``(8, mn, 1024)`` for up to 192 tokens.
 
     Returns:
         ``(x_q, x_s)``: ``x_q`` is ``(mn, k)`` FP8-E4M3; ``x_s`` is int32
@@ -78,7 +80,13 @@ def sglang_per_token_group_quant_fp8_packed_ue8m0(
         rows in ``[mn, align(mn, 128))`` zero-filled (the layout DeepGEMM's
         ``transform_sf_into_required_layout(..., is_sfa=True)`` produces).
     """
-    mn, k = x.shape
+    if x.ndim == 3:
+        groups, mn, width = x.shape
+        assert (groups, width) == (8, 1024) and 0 < mn <= 192
+        assert x.is_contiguous() and x.dtype == torch.bfloat16
+        k = groups * width
+    else:
+        mn, k = x.shape
     aligned_mn = (mn + _ALIGNED_ROWS - 1) // _ALIGNED_ROWS * _ALIGNED_ROWS
     packed_sf_k = (k // _GROUP_SIZE + _GROUPS_PER_WORD - 1) // _GROUPS_PER_WORD
 

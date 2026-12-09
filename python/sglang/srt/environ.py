@@ -1971,11 +1971,13 @@ class Envs:
     SGLANG_HIP_MHC_BOUNDARY_WIDE_TILE = EnvBool(True)
 
     # cache, GEMM, and distributed
+    # V900 V4.1: prefer FP8 einsum for regular attention and K32 MegaAttention.
+    # With the switch off or no K32 support, MegaAttention keeps grouped GEMM.
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
     # Opt-in MegaAttention CP prefill: requires PPU SM90, DeepSeek-V4.1, an
     # explicit sparse prefill opt-in, and the FlashMLA fused prefill binding.
     SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL = EnvBool(False)
-    # Fused inverse RoPE and FP8 WO-A with BF16 source weights (FP8_WO_A_GEMM=0).
+    # Legacy per-mode opt-ins for regular attention when FP8_WO_A_GEMM=0.
     SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL = EnvBool(False)
     SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE = EnvBool(False)
     # ROCm gfx950: fuse inverse-RoPE into the wo_a mxfp8 quant (aiter

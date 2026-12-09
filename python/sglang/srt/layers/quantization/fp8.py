@@ -797,6 +797,8 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         # Derived from weight_scale_inv; drop it before rebuilding on a reload.
         layer.register_buffer("weight_scale_inv_ppu_packed", None, persistent=False)
+        if hasattr(layer, "ppu_mega_query_heads"):
+            layer.ppu_mega_query_packed = False
         if self.convert_mxfp8_to_block:
             from sglang.srt.layers.quantization.mxfp8_block_convert import (
                 convert_mxfp8_weight_to_block_fp8,
@@ -958,13 +960,33 @@ class Fp8LinearMethod(LinearMethodBase):
         if self.block_fp8_as_mxfp8:
             self._prepare_block_fp8_as_mxfp8(layer)
         elif use_deepgemm_runner:
-            prepack_block_fp8_weight_scale_for_deepgemm(
+            packed = prepack_block_fp8_weight_scale_for_deepgemm(
                 layer,
                 self.weight_block_size,
                 ue8m0_scales=(
                     getattr(self.quant_config, "scale_fmt", None) == "ue8m0"
                 ),
             )
+            if packed and hasattr(layer, "ppu_mega_query_heads"):
+                from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+                    interleave_query_rows,
+                )
+                from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                    interleave_packed_query_scales,
+                )
+                from sglang.srt.utils import print_info_once
+
+                heads = layer.ppu_mega_query_heads
+                sf = layer.weight_scale_inv_ppu_packed
+                # One checkpoint scale spans two 16-row query tiles. Reorder
+                # the expanded per-channel words with the corresponding rows.
+                sf.copy_(interleave_packed_query_scales(sf, heads))
+                w = layer.weight.data
+                w.copy_(interleave_query_rows(w, heads))
+                layer.ppu_mega_query_packed = True
+                print_info_once(
+                    f"Interleaved PPU MegaAttention block32 WQ_B ({heads} heads)"
+                )
 
         # The preshuffle rewrites the weight into a layout only
         # aiter_w8a8_block_fp8_linear can read, so it is correct exactly when

@@ -251,6 +251,8 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
     request_starts = torch.repeat_interleave(
         starts_dev,
         inputs.rows_per_request_device.to(torch.int64),
+        # Use the host counts to avoid synchronizing on the device sum.
+        output_size=sum(inputs.rows_per_request),
     )
     if request_starts.shape[0] < num_tokens:
         request_starts = torch.cat(
@@ -480,7 +482,9 @@ def prefill_requests(
             repeats = async_h2d(
                 inputs.rows_per_request, dtype=torch.int32, device=pos.device
             )
-        req = torch.repeat_interleave(inputs.req_pool_indices, repeats)
+        req = torch.repeat_interleave(
+            inputs.req_pool_indices, repeats, output_size=sum(inputs.rows_per_request)
+        )
         if req.shape[0] < pos.numel():
             # MLP-sync padding rows belong to no request; the last request's
             # scores are discarded by num_token_non_padded.

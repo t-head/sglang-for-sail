@@ -19,8 +19,11 @@ import torch
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
 from sglang.srt.utils import is_sail
+from sglang.srt.utils.common import ppu_mega_packed_scales
 
-_channelwise_mega = is_sail() and torch.cuda.get_device_capability() != (9, 0)
+# SM90-class PPU MegaAttention emits packed per-32 UE8M0 scales; the consumer
+# (``project_wo_a``) keys off the same predicate, so both sides always agree.
+_channelwise_mega = is_sail() and not ppu_mega_packed_scales()
 
 # MegaAttention only exists from FlashMLA's 2026.09.30 release on; a fork that
 # tracks the pre-Mega interface (e.g. the PPU wheel) exports everything else.
@@ -266,10 +269,14 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    grouped_wo_a: bool = False,
+) -> Tuple[torch.Tensor, ...]:
+    """Return FP8, scales and LSE, plus counts on grouped WO_A wheels."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    options = {"use_legacy": use_legacy}
+    if grouped_wo_a and "grouped_wo_a" in (_accepted_kwargs(_mega.decode) or ()):
+        options["grouped_wo_a"] = True
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -287,5 +294,5 @@ def flash_mla_mega_decode(
         rms_norm_eps=rms_norm_eps,
         **_MEGA_FIXED_PARAMS,
         # The PPU MegaAttention has a single kernel set and no ``use_legacy``.
-        **_filter_kwargs(_mega.decode, {"use_legacy": use_legacy}),
+        **_filter_kwargs(_mega.decode, options),
     )

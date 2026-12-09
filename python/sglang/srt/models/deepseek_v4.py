@@ -227,6 +227,7 @@ from sglang.srt.utils import (
     log_info_on_rank0,
     make_pp_layers,
 )
+from sglang.srt.utils.common import ppu_mega_packed_scales
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -770,6 +771,41 @@ def _fp8_wo_a_einsum(
         "bhr,hdr->bhd", (o_fp8, o_s), (weight, weight_scale), out, recipe=recipe
     )
     return out
+
+
+def _use_ppu_mega_wo_a_einsum():
+    from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+        supports_mxfp8_einsum,
+    )
+
+    return _FP8_WO_A_GEMM and supports_mxfp8_einsum()
+
+
+def _ppu_mega_wo_a_einsum(result, weight, weight_scale, out, quantize_wo_b):
+    from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import _pack_wo_a_scales
+
+    groups, rank, _ = weight.shape
+    if len(result) == 3:
+        # FlashMLA writes every group with the same M. DeepGEMM permutes
+        # these views back to group-major, including the padded scale tiles.
+        data, sf, _counts = result
+        x = data.transpose(0, 1)
+    else:
+        data, scales = result
+        x = data[:, :groups]
+        sf = _pack_wo_a_scales(scales[:, :groups])
+    rows = x.shape[0]
+    if quantize_wo_b:
+        y = x.new_empty((rows, groups, rank))
+        sfd = sf.new_empty(((rows + 127) // 128, groups * rank // 128, 128))
+        out = (y, sfd)
+    projected = _fp8_wo_a_einsum(
+        x, sf.transpose(0, 1), weight, weight_scale, recipe=(1, 1, 32), out=out
+    )
+    if quantize_wo_b:
+        # F8_128x4 tiles already match WO_B's 2D packed scale storage.
+        return y.flatten(1), sfd.view(-1, groups * rank // 128)
+    return projected
 
 
 def _apply_gguf_grouped_wo_a(
@@ -1593,8 +1629,7 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
-        # The DeepGEMM MXFP8-pair input is a Blackwell path; PPU MegaAttention
-        # feeds wo_a with per-token fp8 and keeps wo_b on its bf16 input.
+        # PPU Block32 checks its own packed weight scales after loading.
         if self.use_mega_attention and not _is_sail:
             self.wo_b.deepgemm_mxfp8_input = (
                 self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
@@ -1673,12 +1708,23 @@ class MQALayer(MqaAttentionBase):
                 param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
             self.mega_wq_b_permuted = True
         G, R = self.n_local_groups, self.o_lora_rank
-        if _is_sail and get_platform().is_sm90:
+        if ppu_mega_packed_scales():
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import prepare_wo_a
 
+            # The loader packs block32 scales after model.post_load_weights.
+            # Request interleaving there, once the packed scale exists.
+            if (
+                not self.mega_wq_b_permuted
+                and self.n_local_heads in (64, 128)
+                and self.head_dim == 512
+                and self.q_lora_rank % 128 == 0
+                and getattr(self.wq_b, "orig_dtype", None) == torch.bfloat16
+            ):
+                self.wq_b.ppu_mega_query_heads = self.n_local_heads
             self.mega_wo_a = prepare_wo_a(self.wo_a.weight.data, G)
+            self.mega_wo_a_einsum = _use_ppu_mega_wo_a_einsum()
         elif _is_sail:
-            # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
+            # The non-packed PPU backend emits one
             # fp32 scale per (token, wv group) and wo_a runs as per-token x
             # per-channel fp8_einsum. wo_a was dequantized to bf16 on load; requantize
             # it per output channel and permute the contraction dim to the
@@ -1728,7 +1774,7 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
-        if not self.mega_wq_b_permuted:
+        if not self._mega_query_is_packed():
             q = pack_query(q, kernel_num_heads)
         if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
             rows = q.shape[0]
@@ -1747,6 +1793,11 @@ class MQALayer(MqaAttentionBase):
             q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=True
         )
 
+    def _mega_query_is_packed(self) -> bool:
+        return self.mega_wq_b_permuted or getattr(
+            self.wq_b, "ppu_mega_query_packed", False
+        )
+
     def _mega_mxfp8_output(self, rows: int) -> bool:
         return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
 
@@ -1760,7 +1811,28 @@ class MQALayer(MqaAttentionBase):
         out: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """``out`` is a bf16 tensor or an (fp8, DeepGEMM-packed scale) pair."""
-        data, scale = attn_backend.forward(
+        groups = self.n_local_groups
+        packed = ppu_mega_packed_scales()
+        quantize_wo_b = (
+            packed
+            and allow_mxfp8_output
+            and out is None
+            and groups == 8
+            and self.o_lora_rank == 1024
+            and self.wo_b.input_is_parallel
+            and self.wo_b.weight.shape[1] == 8192
+            and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
+            and 1 < q.shape[0] <= 192
+        )
+        options = {}
+        if quantize_wo_b and q.shape[1] == 64:
+            from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                wo_a_grouped_gemm,
+            )
+
+            if self.mega_wo_a_einsum or callable(wo_a_grouped_gemm()):
+                options["grouped_wo_a"] = True
+        result = attn_backend.forward(
             q=q,
             k=q,
             v=q,
@@ -1770,14 +1842,27 @@ class MQALayer(MqaAttentionBase):
             attn_sink=attn_sink,
             save_kv_cache=False,
             cos_sin_cache=self.mega_cos_sin_cache,
+            **options,
         )
-        groups = self.n_local_groups
+        if packed and self.mega_wo_a_einsum:
+            return _ppu_mega_wo_a_einsum(
+                result, *self.mega_wo_a, out, quantize_wo_b
+            )
+        if packed and len(result) == 3:
+            from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                project_packed_wo_a,
+            )
+
+            return project_packed_wo_a(*result, *self.mega_wo_a)
+        data, scale = result
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
-        if _is_sail and get_platform().is_sm90:
+        if packed:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import project_wo_a
 
-            return project_wo_a(o_fp8, o_s, *self.mega_wo_a, out=out)
+            return project_wo_a(
+                o_fp8, o_s, *self.mega_wo_a, out=out, quantize_for_wo_b=quantize_wo_b
+            )
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows, groups * self.o_lora_rank, data.device
@@ -2793,7 +2878,7 @@ class MQALayer(MqaAttentionBase):
             and _is_sail
             and get_platform().is_sm90
             and self.is_dsv41
-            and not _FP8_WO_A_GEMM
+            and not self.wo_a_fp8
             and x.dtype == torch.bfloat16
             and self.attn_tp_size == 1
             and (self.n_local_heads, self.n_local_groups, self.head_dim) == (64, 8, 512)
@@ -2813,7 +2898,7 @@ class MQALayer(MqaAttentionBase):
 
         weight = getattr(self.wo_a, "weight", None)
         return (
-            is_available()
+            is_available(allow_einsum=_FP8_WO_A_GEMM)
             and weight is not None
             and weight.dtype == torch.bfloat16
             and weight.is_cuda
@@ -2858,7 +2943,12 @@ class MQALayer(MqaAttentionBase):
             self.n_local_groups,
             self.q_head_norm,
             self.eps,
+            q_is_packed=self._mega_query_is_packed(),
         )
+        if _use_ppu_mega_wo_a_einsum():
+            return _ppu_mega_wo_a_einsum(
+                (data, scales), packed_weight, weight_scales, None, False
+            )
         return project_wo_a(data, scales, packed_weight, weight_scales)
 
     def _supports_ppu_fp8_wo_a(self) -> bool:
@@ -2866,7 +2956,8 @@ class MQALayer(MqaAttentionBase):
             _is_sail
             and get_platform().is_sm90
             and self.is_dsv41
-            and not _FP8_WO_A_GEMM
+            and not self.use_mega_attention
+            and not self.wo_a_fp8
             and self.head_dim == 512
             and self.qk_rope_head_dim == 64
         )
@@ -2910,10 +3001,10 @@ class MQALayer(MqaAttentionBase):
     def _try_ppu_fp8_wo_a(self, o, positions, forward_batch, attn_backend):
         mode = forward_batch.forward_mode
         if mode.is_decode() or mode.is_target_verify():
-            enabled = envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get()
+            enabled = _FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get()
         else:
             enabled = (
-                envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL.get()
+                (_FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL.get())
                 and mode == ForwardMode.EXTEND
                 and not get_is_capture_mode()
                 and not is_in_tc_piecewise_cuda_graph()
@@ -2933,16 +3024,10 @@ class MQALayer(MqaAttentionBase):
         if cached is None:
             return None
 
-        import deep_gemm
-
         activation = inverse_rope_quant_fp8_wo_a(
             o, self.freqs_cis, positions, self.n_local_groups
         )
-        output = o.new_empty((o.shape[0], self.n_local_groups, self.o_lora_rank))
-        deep_gemm.fp8_einsum(
-            "bhr,hdr->bhd", activation, cached, output, recipe=(1, 128, 128)
-        )
-        return output
+        return _fp8_wo_a_einsum(*activation, *cached, recipe=(1, 128, 128))
 
     def _get_wo_a_channel_einsum_args(
         self, G: int, R: int, D: int
@@ -5719,7 +5804,7 @@ class DeepseekV4ForCausalLM(nn.Module):
 
         for module in self.modules():
             if (
-                envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get()
+                (_FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get())
                 and isinstance(module, MQALayer)
                 and module._supports_ppu_fp8_wo_a()
             ):

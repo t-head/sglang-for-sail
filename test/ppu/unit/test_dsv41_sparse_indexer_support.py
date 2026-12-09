@@ -5,6 +5,7 @@ kernel numerics and graph replay still require PPU hardware.
 """
 
 import ast
+import itertools
 import sys
 import unittest
 from pathlib import Path
@@ -35,6 +36,34 @@ def load_function(path, name, namespace):
 
 
 class TestDSV41SparseIndexerSupport(unittest.TestCase):
+    def test_prefill_plan_uses_real_rows_before_padding(self):
+        import torch
+
+        plan = load_function(
+            LAYERS / "attention/dsv4/v41_indexer/scoring.py",
+            "prefill_index_plan",
+            {
+                "torch": torch,
+                "itertools": itertools,
+                "async_h2d": torch.tensor,
+                "PrefillIndexPlan": SimpleNamespace,
+            },
+        )
+        inputs = SimpleNamespace(
+            positions=torch.tensor([6, 7, 9, 10, 11, 0, 0, 0]),
+            compress_ratio=4,
+            seq_lens_cpu=[8, 4, 12],
+            rows_per_request=[2, 0, 3],
+            rows_per_request_device=torch.tensor([2, 0, 3], dtype=torch.int32),
+        )
+        with patch.object(
+            torch, "repeat_interleave", wraps=torch.repeat_interleave
+        ) as repeat:
+            result = plan(inputs)
+        self.assertEqual(repeat.call_args.kwargs["output_size"], 5)
+        self.assertEqual(result.request_starts.tolist(), [0, 0, 3, 3, 3, 3, 3, 3])
+        self.assertEqual(result.compress_lens.tolist(), [1, 2, 2, 2, 3, 0, 0, 0])
+
     def supports(self, *, sail, sm, enabled=True, blackwell=False, missing=None):
         deep_gemm = ModuleType("deep_gemm")
         for name in (

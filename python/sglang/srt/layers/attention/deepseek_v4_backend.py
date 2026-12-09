@@ -3104,10 +3104,7 @@ class DeepseekV4AttnBackend(
             not self.trtllm_attn
             and not get_platform().is_sm120
             and self.forward_metadata.late_layer_tail is None
-            and (
-                num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
-                or sparse_prefill.get()
-            )
+            and (num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD or sparse_prefill.get())
         )
 
     def _snapshot_prefill_shared_reads(
@@ -4462,6 +4459,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        grouped_wo_a: bool = False,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4620,6 +4618,7 @@ class DeepseekV4AttnBackend(
 
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
+                    grouped_wo_a=grouped_wo_a,
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),

@@ -251,6 +251,18 @@ def is_sail() -> bool:
     return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
 
 
+@lru_cache(maxsize=1)
+def ppu_mega_packed_scales() -> bool:
+    """PPU SM90 MegaAttention emits packed per-32 UE8M0 scales.
+
+    Single source of truth shared by the MegaAttention producer
+    (``flash_mla_interface._channelwise_mega``) and consumer
+    (``MQA *._mega_core`` -> ``project_wo_a``) so the two never disagree.
+    Match the SM90 DeepGEMM ABI, independent of the CUDA version string.
+    """
+    return is_sail() and torch.cuda.get_device_capability() == (9, 0)
+
+
 def is_float4_e2m1fn_x2(dtype) -> bool:
     """Check if dtype is float4_e2m1fn_x2 and CUDA is available."""
     target_dtype = getattr(torch, "float4_e2m1fn_x2", None)

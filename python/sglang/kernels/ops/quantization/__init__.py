@@ -114,6 +114,7 @@ __all__ = [
 # srt/layers/quantization (RFC #29630, Phase 2.5); registered for inventory.
 # Import them from their modules.
 _TRITON_KERNELS = [
+    ("ppu_wo_a", "pack_wo_a_decode"),
     ("fp8_kernel", "sglang_per_token_group_quant_fp8"),
     ("fp8_kernel", "sglang_per_token_quant_fp8"),
     ("fp8_kernel", "static_quant_fp8"),

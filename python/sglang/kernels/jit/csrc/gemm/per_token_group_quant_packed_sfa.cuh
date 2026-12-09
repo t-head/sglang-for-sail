@@ -11,12 +11,13 @@
 /// the four bytes of a word (little endian) are the UE8M0 exponents of groups
 /// [pack * 4, pack * 4 + 4). Rows in [num_rows, align(num_rows, 128)) are
 /// zero-filled so the launch covers the whole packed tensor.
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
+
+#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -56,7 +57,7 @@ SGL_DEVICE float group_reduce_max(float val) {
 /// zero scale bytes.
 ///
 /// \tparam T 16-bit activation type (bf16 or fp16).
-template <typename T>
+template <typename T, bool GroupedInput>
 __global__ void per_token_group_quant_packed_sfa_kernel(
     const T* __restrict__ input,
     fp8_e4m3_t* __restrict__ output_q,
@@ -72,11 +73,9 @@ __global__ void per_token_group_quant_packed_sfa_kernel(
   const uint32_t token_idx = subwarp_id / num_groups;
   const uint32_t group_idx = subwarp_id - token_idx * num_groups;
 
-  const uint64_t word = (static_cast<uint64_t>(token_idx / kTokenTile) * packed_sf_k +
-                         group_idx / kGroupsPerWord) *
-                            kTokenTile +
-                        (token_idx % kTokensPerInner) * kGroupsPerWord +
-                        (token_idx / kTokensPerInner) % kGroupsPerWord;
+  const uint64_t word =
+      (static_cast<uint64_t>(token_idx / kTokenTile) * packed_sf_k + group_idx / kGroupsPerWord) * kTokenTile +
+      (token_idx % kTokensPerInner) * kGroupsPerWord + (token_idx / kTokensPerInner) % kGroupsPerWord;
   const uint32_t pack_idx = group_idx % kGroupsPerWord;
   uint8_t* scale_byte = reinterpret_cast<uint8_t*>(output_s) + word * sizeof(uint32_t) + pack_idx;
 
@@ -87,7 +86,8 @@ __global__ void per_token_group_quant_packed_sfa_kernel(
     // kernel down ~6x, so the store stays unconditional.
     *scale_byte = 0;
     if (group_idx + 1 == num_groups) {
-      for (uint32_t b = pack_idx + 1; b < kGroupsPerWord; ++b) *(scale_byte + (b - pack_idx)) = 0;
+      for (uint32_t b = pack_idx + 1; b < kGroupsPerWord; ++b)
+        *(scale_byte + (b - pack_idx)) = 0;
     }
   }
   if (token_idx >= num_rows) return;
@@ -98,9 +98,18 @@ __global__ void per_token_group_quant_packed_sfa_kernel(
   constexpr uint32_t kInputInt4s = kElemsPerLane * sizeof(T) / sizeof(int4);
   int4 input_buf[kInputInt4s];
   T* input_vec = reinterpret_cast<T*>(input_buf);
-  const auto* input_int4 = reinterpret_cast<const int4*>(input + lane_offset);
+  // WO_A stores [8, M, 1024]. Read its group directly while keeping the
+  // destination token-major for WO_B. Each 32-element group stays contiguous.
+  uint32_t input_offset = lane_offset;
+  if constexpr (GroupedInput) {
+    constexpr uint32_t width = 1024;
+    const uint32_t col = group_idx * kGroupSize + lane_id * kElemsPerLane;
+    input_offset = ((col / width) * num_rows + token_idx) * width + col % width;
+  }
+  const auto* input_int4 = reinterpret_cast<const int4*>(input + input_offset);
 #pragma unroll
-  for (uint32_t j = 0; j < kInputInt4s; ++j) input_buf[j] = input_int4[j];
+  for (uint32_t j = 0; j < kInputInt4s; ++j)
+    input_buf[j] = input_int4[j];
 
   float local_absmax = kAbsMaxFloor;
 #pragma unroll
@@ -143,7 +152,7 @@ __global__ void per_token_group_quant_packed_sfa_kernel(
 /// \param output_q (mn, k) FP8-E4M3 quantized activations.
 /// \param output_s (align(mn, 128), ceil(ceil(k / 32) / 4)) int32 packed scales;
 ///                 rows in [mn, align(mn, 128)) are written as zero.
-template <typename T>
+template <typename T, bool GroupedInput>
 void per_token_group_quant_fp8_packed_ue8m0(
     tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
   using namespace host;
@@ -159,6 +168,9 @@ void per_token_group_quant_fp8_packed_ue8m0(
   CHECK_HOST(hidden % kGroupSize == 0)  //
       << "k must be a multiple of " << kGroupSize << ", got " << hidden;
 
+  if constexpr (GroupedInput) {
+    CHECK_HOST(hidden == 8192 && num_rows <= 192) << "Unexpected WO_A layout";
+  }
   const int64_t num_groups = hidden / kGroupSize;
   const int64_t packed_sf_k = div_ceil(num_groups, static_cast<int64_t>(kGroupsPerWord));
   const int64_t aligned_rows = div_ceil(num_rows, static_cast<int64_t>(kTokenTile)) * kTokenTile;
@@ -174,7 +186,7 @@ void per_token_group_quant_fp8_packed_ue8m0(
       << "grid too large: " << num_blocks << " blocks";
 
   LaunchKernel(static_cast<uint32_t>(num_blocks), kSubwarpsPerBlock * kLanesPerGroup, device.unwrap())(
-      per_token_group_quant_packed_sfa_kernel<T>,
+      per_token_group_quant_packed_sfa_kernel<T, GroupedInput>,
       static_cast<const T*>(input.data_ptr()),
       static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
       reinterpret_cast<uint32_t*>(output_s.data_ptr()),
