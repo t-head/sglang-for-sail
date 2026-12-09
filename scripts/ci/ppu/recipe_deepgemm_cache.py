@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Copy a runtime image's DeepGEMM seed to a fresh case-local cache."""
 
-import hashlib
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -50,23 +48,8 @@ def publish(source: Path, target: Path) -> None:
                 raise
 
 
-def tree_key(revision: str) -> str:
-    entries = subprocess.check_output(["git", "ls-tree", "-r", "-z", revision])
-    digest = hashlib.sha256()
-    for entry in entries.split(b"\0"):
-        if not entry:
-            continue
-        _, path = entry.split(b"\t", 1)
-        if path.startswith(b"docs/") and path.endswith(b".md"):
-            continue
-        digest.update(entry + b"\0")
-    return digest.hexdigest()
-
-
 if __name__ == "__main__":
     if sys.argv[1] == "--publish":
         publish(Path(sys.argv[2]), Path(sys.argv[3]))
-    elif sys.argv[1] == "--tree":
-        print(tree_key(sys.argv[2]))
     else:
         seed(Path(sys.argv[1]), Path(sys.argv[2]))

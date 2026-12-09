@@ -800,14 +800,16 @@ PY
         case "${GITHUB_EVENT_NAME:-}" in
             push|pull_request_target) seed_scope=protected ;;
             workflow_dispatch)
-                if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]]; then
-                    seed_scope="dispatch/$GITHUB_SHA"
+                if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" &&
+                      "${GITHUB_REF:-}" == refs/heads/* ]]; then
+                    seed_scope="dispatch/$(printf '%s' "$GITHUB_REF" | sha256sum | cut -d ' ' -f 1)"
                 fi
                 ;;
         esac
         if [[ -n "$seed_scope" ]]; then
-            seed_tree=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --tree "$PPU_CI_SOURCE_SHA")
-            seed_path="$root/.deepgemm-seeds-v1/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$seed_tree/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
+            # Within a pinned runtime and board, DeepGEMM checks each JIT
+            # artifact against the generated kernel and compiler signature.
+            seed_path="$root/.deepgemm-seeds-v2/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
             seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
             if [[ -d "$seed_path" && ! -L "$seed_path" && ! -e "$seed_stage" && ! -L "$seed_stage" ]]; then
                 if (umask 077; mkdir -- "$seed_stage" &&
