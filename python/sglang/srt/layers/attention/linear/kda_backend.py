@@ -1342,6 +1342,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
             beta_is_raw=True,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            req_pool_indices_cpu=forward_batch.req_pool_indices_cpu,
+            forward_metadata=self.forward_metadata,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             layer_id=layer.layer_id,
             # draft_extend_v2 must stay rollback-able, so kernels that commit state

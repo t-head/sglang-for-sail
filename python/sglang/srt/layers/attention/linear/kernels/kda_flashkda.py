@@ -168,6 +168,9 @@ class FlashKDAKernel(LinearAttnKernelBase):
             dt_bias=dt_bias,
             lower_bound=lower_bound,
             beta_is_raw=beta_is_raw,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            req_pool_indices_cpu=kwargs.get("req_pool_indices_cpu"),
+            forward_metadata=kwargs.get("forward_metadata"),
         )
 
     @staticmethod
@@ -221,6 +224,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
         dt_bias: Optional[torch.Tensor] = None,
         lower_bound: Optional[float] = None,
         beta_is_raw: bool = False,
+        **prefill_metadata,
     ) -> torch.Tensor:
         # Input shapes (varlen, B == 1, matching chunk_kda's contract):
         #   q, k = [1, packed_seq, H, K]   v = [1, packed_seq, HV, V]
@@ -243,9 +247,41 @@ class FlashKDAKernel(LinearAttnKernelBase):
         if dt_bias is not None:
             dt_bias = dt_bias.reshape(num_heads, -1).float()
 
+        return self._launch_extend(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            scale,
+            lower_bound,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            **prefill_metadata,
+        )
+
+    def _launch_extend(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        scale,
+        lower_bound,
+        *,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+        **kwargs,
+    ):
         # cu_seqlens must be int64 for flash_kda (FLA casts to long).
         cu_seqlens = query_start_loc.to(torch.int64)
-
         # flash_kda varlen state is [N, H, V, K] -- the SAME layout as sglang's
         # KDA pool, so no transpose is needed. Advanced indexing copies, so the
         # final state is written back in-place below (matching chunk_kda).
@@ -274,8 +310,6 @@ class FlashKDAKernel(LinearAttnKernelBase):
         )
 
         ssm_states[cache_indices] = final_state
-
-        # out_buf is already [1, packed_seq, HV, V].
         return out_buf
 
     def _launch_fused(

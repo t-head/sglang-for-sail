@@ -10,7 +10,9 @@ this module is what lets the upstream kernel files stay platform-free.
 
 from __future__ import annotations
 
+import inspect
 import logging
+from functools import cache
 from typing import Optional
 
 import torch
@@ -271,6 +273,17 @@ def packed_decode(
     return out, initial_state
 
 
+@cache
+def supports_indexed_prefill() -> bool:
+    from pla.prefill.flashkdapro import flashkda_fwd
+
+    try:
+        params = inspect.signature(flashkda_fwd).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"state_pool", "state_indices", "raw_cu_seqlens"} <= params.keys()
+
+
 def prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -282,9 +295,8 @@ def prefill(
     dt_bias: torch.Tensor,
     scale: float,
     lower_bound: Optional[float],
-    initial_state: torch.Tensor,
-    final_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    **state_kwargs,
 ) -> None:
     """FlashKDA-style chunked prefill on PLA (writes ``out``/``final_state``)."""
     from pla.prefill.flashkdapro import flashkda_fwd
@@ -306,9 +318,8 @@ def prefill(
         out=out.view(tokens, num_v_heads, v_dim),
         scale=scale,
         lower_bound=lower_bound,
-        initial_state=initial_state,
-        final_state=final_state,
         cu_seqlens=cu_seqlens,
+        **state_kwargs,
     )
 
 
