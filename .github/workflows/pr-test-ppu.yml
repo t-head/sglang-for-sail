@@ -2,7 +2,7 @@ name: PR Test (PPU)
 
 on:
   push:
-    branches: [main, sail_ci_cd]
+    branches: [main, sail_ci_cd, release/v1.0.0]
   # Use the protected base branch's workflow for privileged runner jobs.
   pull_request_target:
     branches: [main, sail_ci_cd, 'yuhe/v1.0.0', 'release/**']

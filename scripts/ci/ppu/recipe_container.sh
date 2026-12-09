@@ -29,18 +29,16 @@ fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
-if [[ "${2:-}" == fast_sanity && "${RECIPE_NNODES:-1}" == 1 && -n "${MODEL_KEY:-}" ]]; then
-    seed="/opt/sglang/deepgemm-seeds/${PPU_CI_BOARD:?}/${RECIPE_PPU_COUNT:?}/$MODEL_KEY"
-    if [[ -d "$seed" ]]; then
-        cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
-        cleanup_dirs+=("$cache_work")
-        candidate_cache="$cache_work/deepgemm"
-        if python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" "$seed" "$candidate_cache"; then
-            export SGLANG_DG_CACHE_DIR="$candidate_cache"
-            export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
-        else
-            printf '%s\n' 'DeepGEMM image seed unavailable; using the existing JIT cache.'
-        fi
+seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
+if [[ "${2:-}" == fast_sanity && -n "$seed_mode" ]]; then
+    cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
+    cleanup_dirs+=("$cache_work")
+    candidate_cache="$cache_work/deepgemm"
+    if [[ "$seed_mode" == record ]] ||
+        python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" \
+            "$source_dir/.ppu-deepgemm-seed" "$candidate_cache"; then
+        export SGLANG_DG_CACHE_DIR="$candidate_cache"
+        export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
     fi
 fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
@@ -222,3 +220,7 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+if [[ "${2:-}" == fast_sanity && "$seed_mode" == record ]]; then
+    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py \
+        "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
+fi
