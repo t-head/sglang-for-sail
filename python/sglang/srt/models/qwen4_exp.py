@@ -112,7 +112,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
-from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.srt.utils.device import get_device_sm, is_sail, is_sail_m890p_family
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -2379,7 +2379,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 "SGLANG_SAIL_HC_VERIFY_MODE must be off, apply_norm, or gate_apply_norm"
             )
         if self._verify_combine_mode != "off" and (
-            is_nextn or not is_sail() or torch.cuda.get_device_name() != "ZW-M890P"
+            is_nextn or not is_sail_m890p_family()
         ):
             self._verify_combine_mode = "off"
         self.hc_count = config.hc_count

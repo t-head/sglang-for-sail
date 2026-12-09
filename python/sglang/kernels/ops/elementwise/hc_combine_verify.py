@@ -1,4 +1,4 @@
-"""Same-stream HC combine and branch norm for four-row 890P Target Verify."""
+"""Same-stream HC combine and branch norm for four-row M890P/M890P2 Target Verify."""
 
 import torch
 
