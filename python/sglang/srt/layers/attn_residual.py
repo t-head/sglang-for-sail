@@ -25,7 +25,7 @@ import triton.language as tl
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.common import bind_or_assign
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
 
 _is_gfx95 = is_gfx95_supported()
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
@@ -520,6 +520,25 @@ class AttnResidual:
             if read is not None:
                 return read
         nvb = self.num_valid_blocks
+        if is_sail() and (nvb or write):
+            from sglang.srt.hardware_backend.sail.attention.attn_residual import (
+                try_aggregate_attn_residual,
+            )
+
+            result = try_aggregate_attn_residual(
+                hidden_states,
+                prefix_sum,
+                self.block_residual if rows is None else self.block_residual[rows],
+                nvb,
+                score_proj,
+                score_norm,
+                out_norm,
+                write,
+            )
+            if result is not None:
+                if write:
+                    self._count_write(rows)
+                return result
         # Layer 0 attention side: nothing banked yet
         if nvb == 0:
             assert prefix_sum is None
