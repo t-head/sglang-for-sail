@@ -12,6 +12,7 @@ from torch import nn
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.utils import get_model_architecture
@@ -28,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.utils import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -340,6 +342,11 @@ class StartupWeightLoadManager:
         # Keep these checks here because they depend on resolved loader and model
         # state; ServerArgs owns only the mode selection.
         basic_rules = (
+            (
+                is_sail() and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get(),
+                "SGLANG_SAIL_12BIT_BF16_WEIGHTS derived 12-bit weight caches "
+                "are not compatible with post-capture weight commit",
+            ),
             (
                 not (options.is_cuda_platform or options.is_npu)
                 or options.device not in ("cuda", "npu"),

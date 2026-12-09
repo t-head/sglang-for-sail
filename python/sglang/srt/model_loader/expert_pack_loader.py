@@ -286,6 +286,11 @@ class ExpertPackModelLoader(BaseModelLoader):
                 if quant_method is not None:
                     with device_loading_context(module, target_device):
                         quant_method.process_weights_after_loading(module)
+            from sglang.srt.layers.quantization.unquant import (
+                finalize_sail_12bit_tied_lm_head,
+            )
+
+            finalize_sail_12bit_tied_lm_head(model)
 
         store.initialize_device_cache(target_device)
         if not is_kimi:

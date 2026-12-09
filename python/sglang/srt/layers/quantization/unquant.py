@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import collections
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
 
@@ -207,6 +209,127 @@ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 _is_ppu = is_sail()
+_SAIL_12BIT_PREPACK = None
+_SAIL_12BIT_ALLOC = None
+
+
+def _get_sail_12bit_prepack():
+    global _SAIL_12BIT_PREPACK
+    if _SAIL_12BIT_PREPACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            prepack_sail_12bit_dense,
+        )
+
+        _SAIL_12BIT_PREPACK = prepack_sail_12bit_dense
+    return _SAIL_12BIT_PREPACK
+
+
+def _get_sail_12bit_alloc():
+    global _SAIL_12BIT_ALLOC
+    if _SAIL_12BIT_ALLOC is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            try_sail_12bit_dense_alloc,
+        )
+
+        _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
+    return _SAIL_12BIT_ALLOC
+
+
+def _try_ppu_12bit_bf16_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if not (
+        _is_ppu
+        and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        and (bias is None or (bias.ndim == 1 and bias.dtype == torch.bfloat16))
+        and x.ndim >= 1
+        and x.shape[-1] > 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and type(weight.data) is torch.Tensor
+        and weight.dtype == torch.bfloat16
+        and not x.requires_grad
+        and not weight.requires_grad
+        and (bias is None or not bias.requires_grad)
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    x_shapes = x.shape
+    m = x.numel() // x_shapes[-1]
+    if not (1 <= m <= 32):
+        return None
+    out_12bit = _get_sail_12bit_alloc()(x.reshape(m, x_shapes[-1]), weight, bias=bias)
+    if out_12bit is None:
+        return None
+    return out_12bit.view(*x_shapes[:-1], weight.shape[0])
+
+
+def _is_parallel_lm_head(layer: torch.nn.Module) -> bool:
+    return any(cls.__name__ == "ParallelLMHead" for cls in type(layer).__mro__)
+
+
+_SAIL_12BIT_DEFER_TLS = threading.local()
+
+
+def _is_sail_12bit_prepack_deferred() -> bool:
+    return getattr(_SAIL_12BIT_DEFER_TLS, "depth", 0) > 0
+
+
+@contextmanager
+def defer_sail_12bit_prepack():
+    """Suppress 12-bit prepacking while a loader invokes
+    ``process_weights_after_loading`` on uninitialized parameters."""
+    depth = getattr(_SAIL_12BIT_DEFER_TLS, "depth", 0)
+    _SAIL_12BIT_DEFER_TLS.depth = depth + 1
+    try:
+        yield
+    finally:
+        _SAIL_12BIT_DEFER_TLS.depth = depth
+
+
+def _cpu_offload_disables_sail_12bit_prepack() -> bool:
+    """Skip GPU 12-bit prepacking when CPU/group weight offload is active."""
+    try:
+        offload = get_exec().offload
+        return (getattr(offload, "cpu_offload_gb", 0) or 0) > 0 or (
+            getattr(offload, "offload_group_size", 0) or 0
+        ) > 0
+    except ValueError:
+        return False
+
+
+def _lm_head_skips_sail_12bit_prepack(layer: torch.nn.Module) -> bool:
+    """Skip prepacking LM heads that bypass the 12-bit kernel (FP32 / RL)."""
+    if getattr(layer, "_sail_12bit_skip_prepack", False):
+        return True
+    try:
+        exec_cfg = get_exec()
+        if getattr(exec_cfg.features, "enable_fp32_lm_head", False) or (
+            getattr(exec_cfg.deterministic, "rl_on_policy_target", None) is not None
+        ):
+            return True
+    except ValueError:
+        pass
+    try:
+        from sglang.srt.runtime_context import process_model_config
+
+        model_config = process_model_config()
+        for cfg in (
+            getattr(model_config, "hf_config", None),
+            getattr(model_config, "hf_text_config", None),
+        ):
+            if cfg is not None and (
+                getattr(cfg, "enable_lm_head_fp32", False)
+                or getattr(cfg, "enable_lm_head_output_fp32", False)
+            ):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 # PPU1.0 (SM80, e.g. 810E) and later satisfy DeepGEMM's own configurer floor
 # (sm_version >= 80); the switch below is what actually gates the BF16 path.
 _PPU_BF16_DENSE_MIN_SM = 80
@@ -901,6 +1024,10 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    output = _try_ppu_12bit_bf16_gemm(x, weight, bias)
+    if output is not None:
+        return output if addend is None else output.add_(addend)
+
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
@@ -1116,6 +1243,160 @@ def _unquantized_lm_heads(model: torch.nn.Module):
             yield module
 
 
+_SAIL_12BIT_FUSED_PROJECTIONS = (
+    ("_fused_in_proj_weight", ("in_proj_qkvz", "in_proj_ba")),
+    ("qkv_gate_weight", ("qkv_proj", "g_proj")),
+)
+_SAIL_12BIT_DIRECT_DISPATCH_LINEARS = (
+    "pre_expert_proj",
+    "post_expert_proj",
+)
+
+
+def _finalize_sail_12bit_fused_projections(
+    model: torch.nn.Module, seen: Optional[set[int]] = None
+) -> None:
+    """Prepack fused/direct-dispatch BF16 decode projections and drop shadowed copies.
+
+    Models such as Qwen3.5/Qwen4Exp GDN (``_fused_in_proj_weight``) and
+    Step5Attention (``qkv_gate_weight``) execute decode GEMMs on a merged BF16
+    tensor that shadows the underlying sub-projection ``Parameter`` weights,
+    while MuseSpark1xMoE routes plain ``nn.Linear`` layers
+    (``pre_expert_proj`` / ``post_expert_proj``, without ``quant_method``)
+    directly into ``bf16_gemm_dispatch``. Finalizing them here keeps VRAM
+    accounting accurate before KV-cache sizing and inside
+    ``GPU_MEMORY_TYPE_WEIGHTS``.
+    """
+    from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+        _evict_tensor_cache,
+    )
+
+    prepack = _get_sail_12bit_prepack()
+    for _, module in model.named_modules():
+        for fused_attr, shadowed_attrs in _SAIL_12BIT_FUSED_PROJECTIONS:
+            fused = getattr(module, fused_attr, None)
+            if (
+                not isinstance(fused, torch.Tensor)
+                or type(fused.data) is not torch.Tensor
+                or not fused.is_cuda
+                or fused.ndim != 2
+                or fused.dtype != torch.bfloat16
+            ):
+                continue
+            for sub_attr in shadowed_attrs:
+                sub = getattr(module, sub_attr, None)
+                sub_w = getattr(sub, "weight", None)
+                if isinstance(sub_w, torch.Tensor):
+                    _evict_tensor_cache(sub_w)
+                    if seen is not None:
+                        seen.add(id(sub_w))
+            if seen is None or id(fused) not in seen:
+                if seen is not None:
+                    seen.add(id(fused))
+                prepack(fused)
+        for linear_attr in _SAIL_12BIT_DIRECT_DISPATCH_LINEARS:
+            sub = getattr(module, linear_attr, None)
+            if (
+                not isinstance(sub, torch.nn.Linear)
+                or getattr(sub, "quant_method", None) is not None
+            ):
+                continue
+            sub_w = getattr(sub, "weight", None)
+            if (
+                isinstance(sub_w, torch.Tensor)
+                and not sub_w.requires_grad
+                and type(sub_w.data) is torch.Tensor
+                and sub_w.is_cuda
+                and sub_w.ndim == 2
+                and sub_w.dtype == torch.bfloat16
+                and (seen is None or id(sub_w) not in seen)
+            ):
+                if seen is not None:
+                    seen.add(id(sub_w))
+                prepack(sub_w)
+
+
+def finalize_sail_12bit_model_weights(model: torch.nn.Module) -> None:
+    """Prepack all eligible BF16 dense and LM-head weights after a deferred load.
+
+    Used by loaders (``ShardedStateLoader``, ``PreshardedModelLoader``,
+    ``RemoteModelLoader._load_model_from_remote_kv``) that call
+    ``process_weights_after_loading`` before copying checkpoint tensors into
+    ``param.data`` (which does not bump ``_version``).
+    """
+    if (
+        not _is_ppu
+        or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        or _cpu_offload_disables_sail_12bit_prepack()
+        or _is_sail_12bit_prepack_deferred()
+    ):
+        return
+    seen: set[int] = set()
+    _finalize_sail_12bit_fused_projections(model, seen)
+    for _, module in model.named_modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, UnquantizedLinearMethod):
+            if _is_parallel_lm_head(module) and _lm_head_skips_sail_12bit_prepack(
+                module
+            ):
+                continue
+            weight = getattr(module, "weight", None)
+            if (
+                weight is not None
+                and id(weight) not in seen
+                and type(weight.data) is torch.Tensor
+                and weight.is_cuda
+                and weight.dtype == torch.bfloat16
+            ):
+                seen.add(id(weight))
+                _get_sail_12bit_prepack()(weight)
+    for head in _unquantized_lm_heads(model):
+        if _lm_head_skips_sail_12bit_prepack(head):
+            continue
+        weight = getattr(head, "weight", None)
+        if (
+            weight is not None
+            and id(weight) not in seen
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+        ):
+            seen.add(id(weight))
+            _get_sail_12bit_prepack()(weight)
+
+
+def finalize_sail_12bit_tied_lm_head(model: torch.nn.Module) -> None:
+    """Prepack tied unquantized ``lm_head`` embeddings and fused decode projections.
+
+    For models with ``tie_word_embeddings=True``, ``lm_head`` is a
+    ``VocabParallelEmbedding`` (not ``ParallelLMHead``), so its quant method
+    cannot distinguish it from a plain input embedding. Fused non-Parameter
+    decode projections (e.g. ``_fused_in_proj_weight``, ``qkv_gate_weight``)
+    similarly bypass ``process_weights_after_loading`` while shadowing their
+    sub-projections. Finalizing both here keeps VRAM accounting accurate for
+    KV-cache sizing and memory-saver regions.
+    """
+    if (
+        not _is_ppu
+        or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        or _cpu_offload_disables_sail_12bit_prepack()
+        or _is_sail_12bit_prepack_deferred()
+    ):
+        return
+    _finalize_sail_12bit_fused_projections(model)
+    for head in _unquantized_lm_heads(model):
+        if _is_parallel_lm_head(head) or _lm_head_skips_sail_12bit_prepack(head):
+            continue
+        weight = getattr(head, "weight", None)
+        if (
+            weight is not None
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+        ):
+            _get_sail_12bit_prepack()(weight)
+
+
 def _log_gfx115_padding(model: torch.nn.Module) -> None:
     # Imported here to avoid an import cycle through sglang.srt.layers.quantization.
     from sglang.srt.layers.linear import LinearBase
@@ -1161,6 +1442,22 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = getattr(layer, "weight", None)
+        if (
+            _is_ppu
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            and not _is_sail_12bit_prepack_deferred()
+            and _is_parallel_lm_head(layer)
+            and weight is not None
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and not _cpu_offload_disables_sail_12bit_prepack()
+            and not _lm_head_skips_sail_12bit_prepack(layer)
+        ):
+            _get_sail_12bit_prepack()(weight)
 
     def apply(
         self,
@@ -1245,6 +1542,19 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        if (
+            _is_ppu
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            and not _is_sail_12bit_prepack_deferred()
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.is_cuda
+            and layer.weight.dtype == torch.bfloat16
+            and not _cpu_offload_disables_sail_12bit_prepack()
+            and not (
+                _is_parallel_lm_head(layer) and _lm_head_skips_sail_12bit_prepack(layer)
+            )
+        ):
+            _get_sail_12bit_prepack()(layer.weight)
 
     def apply(
         self,
@@ -1252,6 +1562,14 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # Opt-in 12-bit PRMT-LUT8 decode GEMM (SGLANG_SAIL_12BIT_BF16_WEIGHTS=1)
+        # intentionally takes priority over the opt-in SGLANG_SAIL_DEEPGEMM_DENSE_BF16
+        # path below when both flags are enabled, falling back cleanly outside its
+        # decode shape/batch regime.
+        out_12bit = _try_ppu_12bit_bf16_gemm(x, layer.weight, bias)
+        if out_12bit is not None:
+            return out_12bit
+
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
