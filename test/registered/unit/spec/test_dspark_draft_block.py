@@ -5,12 +5,15 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.kernel_plugins.nvidia import dspark_binding
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.dspark import (
     GatedMarkovHead,
     Nemotron35VanillaMarkov,
     RNNHead,
     VanillaMarkov,
 )
+from sglang.srt.speculative.dspark_components import dspark_draft as draft_module
 from sglang.srt.speculative.dspark_components import dspark_draft_sampler as ds
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
@@ -249,6 +252,151 @@ class TestDraftParamsRestage(CustomTestCase):
         self.assertEqual([bs for bs, _ in staged], [4, 3, 2, 2, 2])
         self.assertEqual(proposer.num_staged_params_skips, 2)
         self.assertEqual(proposer.num_staged_params_calls, 7)
+
+
+class TestDraftEagerPadding(CustomTestCase):
+    def _run_forward(self, bs, width, attn_tp_size, *, graph=False, owns_embed=False):
+        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
+        proposer.gamma = width
+        proposer.query_token_num = width
+        proposer.sample_from_anchor = True
+        proposer._mask_token_id = 0
+        proposer._draft_block_ids_buf = None
+        proposer._draft_block_spec_info = SimpleNamespace(
+            num_tokens_per_req=width, is_draft_input=lambda: False
+        )
+        proposer._num_token_non_padded = None
+        proposer._dp_moe_sync = False
+        proposer.deferred_draft_kv = None
+        proposer.draft_model = SimpleNamespace(forward_embed=Mock())
+        observed = {}
+
+        def forward(batch):
+            observed["batch"] = batch
+            rows = batch.batch_size * width
+            self.assertEqual(batch.input_ids.numel(), rows)
+            self.assertEqual(batch.positions.numel(), rows)
+            self.assertEqual(batch.out_cache_loc.numel(), rows)
+            self.assertEqual(batch.req_pool_indices.numel(), batch.batch_size)
+            self.assertEqual(batch.seq_lens.numel(), batch.batch_size)
+            self.assertEqual(batch.seq_lens_cpu.numel(), batch.batch_size)
+            if batch.input_embeds is not None:
+                self.assertEqual(batch.input_embeds.shape, (rows, HIDDEN))
+            if not graph:
+                self.assertEqual(rows % attn_tp_size, 0)
+            hidden = torch.arange(rows * HIDDEN).view(rows, HIDDEN).float()
+            return SimpleNamespace(
+                can_run_graph=graph,
+                logits_output=SimpleNamespace(hidden_states=hidden),
+            )
+
+        proposer.draft_model_runner = SimpleNamespace(
+            device="cpu",
+            attn_backend=SimpleNamespace(
+                needs_cpu_seq_lens=True,
+                get_cuda_graph_seq_len_fill_value=lambda: 1,
+                get_cpu_graph_seq_len_fill_value=lambda: 1,
+            ),
+            runner_ids=None,
+            decode_cuda_graph_runner=SimpleNamespace(can_run_graph=lambda batch: graph),
+            forward=forward,
+        )
+        batch = SimpleNamespace(
+            seq_lens=torch.full((bs,), 10),
+            seq_lens_cpu=torch.full((bs,), 10),
+            req_pool_indices=torch.arange(bs) + 1,
+            can_run_decode_cuda_graph=True,
+            is_extend_in_batch=False,
+            dp_spec_prefill_coordination_applied=False,
+        )
+        window = SimpleNamespace(
+            positions_2d=torch.arange(bs * (width + 1)).view(bs, width + 1),
+            verify_cache_loc_2d=torch.arange(bs * (width + 1)).view(bs, width + 1),
+            iteration_ids=SimpleNamespace(bind=Mock()),
+        )
+        with (
+            patch.object(draft_module, "require_gathered_buffer", return_value=True),
+            patch.object(
+                draft_module,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=attn_tp_size),
+            ),
+            patch.object(
+                draft_module,
+                "_make_num_token_non_padded",
+                side_effect=lambda n, dev: torch.tensor(n),
+            ),
+            patch.object(
+                draft_module.envs.SGLANG_DSPARK_EMBED_IN_GRAPH,
+                "get",
+                return_value=owns_embed,
+            ),
+        ):
+            result = proposer._run_forward(
+                batch=batch,
+                draft_input=SimpleNamespace(bonus_tokens=torch.arange(bs)),
+                verify_window=window,
+                bs=bs,
+                device="cpu",
+                embed_module=lambda ids: (
+                    ids.unsqueeze(-1).expand(*ids.shape, HIDDEN).float()
+                ),
+            )
+        self.assertEqual(result.raw_hidden.shape, (bs * width, HIDDEN))
+        self.assertEqual(result.draft_hidden_3d.shape, (bs, width, HIDDEN))
+        torch.testing.assert_close(
+            result.raw_hidden,
+            torch.arange(bs * width * HIDDEN).view(bs * width, HIDDEN).float(),
+        )
+        self.assertEqual(result.draft_block_ids.shape, (bs, width))
+        self.assertEqual(batch.seq_lens.numel(), bs)
+        self.assertEqual(batch.req_pool_indices.numel(), bs)
+        return observed["batch"]
+
+    def test_eager_pads_whole_requests_and_trims_outputs(self):
+        for bs in (1, 2, 3, 4, 63, 64, 65):
+            for owns_embed in (False, True):
+                with self.subTest(bs=bs, owns_embed=owns_embed):
+                    batch = self._run_forward(bs, 7, 4, owns_embed=owns_embed)
+                    self.assertEqual(batch.batch_size, (bs + 3) // 4 * 4)
+                    self.assertEqual(batch.global_num_token_non_padded_cpu, bs * 7)
+                    if bs % 4:
+                        self.assertFalse(batch.can_run_decode_cuda_graph)
+                    self.assertEqual(batch.forward_mode, ForwardMode.TARGET_VERIFY)
+
+    def test_alignment_uses_query_width_and_group_size(self):
+        for bs, width, tp, expected_bs in ((3, 8, 4, 3), (3, 6, 4, 4), (3, 7, 1, 3)):
+            with self.subTest(width=width, tp=tp):
+                self.assertEqual(
+                    self._run_forward(bs, width, tp).batch_size, expected_bs
+                )
+
+    def test_graph_inputs_are_not_changed(self):
+        batch = self._run_forward(3, 7, 4, graph=True)
+        self.assertEqual(batch.batch_size, 3)
+        self.assertTrue(batch.can_run_decode_cuda_graph)
+
+    def test_sync_and_unsharded_inputs_are_not_padded(self):
+        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
+        proposer.query_token_num = 7
+        for counts, gathered in (([21], True), (None, False)):
+            batch = ForwardBatch(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=3,
+                input_ids=torch.arange(21),
+                req_pool_indices=torch.arange(3),
+                seq_lens=torch.ones(3, dtype=torch.int64),
+                out_cache_loc=torch.arange(21),
+                seq_lens_sum=3,
+                positions=torch.arange(21),
+                global_num_tokens_cpu=counts,
+            )
+            with patch.object(
+                draft_module, "require_gathered_buffer", return_value=gathered
+            ):
+                self.assertFalse(proposer._pad_eager_forward_batch(batch))
+            self.assertEqual(batch.batch_size, 3)
+            self.assertEqual(batch.input_ids.numel(), 21)
 
 
 if __name__ == "__main__":

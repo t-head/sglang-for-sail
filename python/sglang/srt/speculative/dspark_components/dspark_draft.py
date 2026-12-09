@@ -3,6 +3,7 @@ from __future__ import annotations
 import bisect
 import functools
 import logging
+import math
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
@@ -14,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
 from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import require_gathered_buffer
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import (
@@ -21,6 +23,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -672,6 +675,9 @@ class DraftBlockProposer:
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
             draft_forward_batch
         )
+        padded_eager = not runs_graph and self._pad_eager_forward_batch(
+            draft_forward_batch
+        )
         if draft_sampler is not None and runs_graph:
             self._stage_sampling_params(
                 draft_sampler, bs=bs, sampling_info=sampling_info
@@ -696,6 +702,8 @@ class DraftBlockProposer:
         raw_hidden = logits_output.hidden_states
         if raw_hidden is None:
             raise RuntimeError("DSpark draft model returned no hidden states.")
+        if padded_eager:
+            raw_hidden = raw_hidden[:draft_num_tokens]
         if self.sample_from_anchor:
             expected_rows = bs * gamma
             if raw_hidden.shape[0] != expected_rows:
@@ -717,6 +725,26 @@ class DraftBlockProposer:
             draft_hidden_3d=draft_hidden_3d,
             can_run_graph=draft_out.can_run_graph,
         )
+
+    def _pad_eager_forward_batch(self, forward_batch: ForwardBatch) -> bool:
+        if (
+            forward_batch.global_num_tokens_cpu is not None
+            or not require_gathered_buffer()
+        ):
+            return False
+        attn_tp_size = get_parallel().attn_tp_size
+        bs_alignment = attn_tp_size // math.gcd(self.query_token_num, attn_tp_size)
+        bs = forward_batch.batch_size
+        padded_bs = (bs + bs_alignment - 1) // bs_alignment * bs_alignment
+        if padded_bs == bs:
+            return False
+        # Keep whole query blocks: token-only padding breaks attention's request layout.
+        forward_batch._pad_inputs_to_size(
+            self.draft_model_runner, padded_bs * self.query_token_num, padded_bs
+        )
+        forward_batch.batch_size = padded_bs
+        forward_batch.can_run_decode_cuda_graph = False
+        return True
 
     def _fill_dp_moe_sync_metadata(
         self, forward_batch: ForwardBatch, batch: ScheduleBatch
