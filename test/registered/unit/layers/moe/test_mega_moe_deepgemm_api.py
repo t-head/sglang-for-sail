@@ -1955,6 +1955,54 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             expected[:valid] = routed_input[:valid] * 2
                             torch.testing.assert_close(actual, expected)
 
+    def test_kimi_sail_unmerged_routed_front_uses_side_stream(self):
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        current, side = MagicMock(), MagicMock()
+        inputs = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+        trace = []
+
+        @contextmanager
+        def use_stream(stream):
+            trace.append(stream)
+            yield
+            trace.append(current)
+
+        def gate(x):
+            self.assertIs(trace[-1], side)
+            return x.sum(-1)
+
+        def down(x):
+            self.assertIs(trace[-1], current)
+            return x[:, :2] * 2, None
+
+        owner = SimpleNamespace(
+            _ep_front_eligible=False,
+            use_latent_moe=True,
+            alt_stream=side,
+            gate=gate,
+            topk=lambda x, logits: (logits,),
+            routed_expert_down_proj=down,
+        )
+        with (
+            patch("sglang.srt.models.kimi_k3._is_sail", True),
+            patch(
+                "sglang.srt.models.kimi_k3.is_in_breakable_cuda_graph",
+                return_value=False,
+            ),
+            patch("torch.cuda.current_stream", return_value=current),
+            patch("torch.cuda.stream", side_effect=use_stream),
+            patch.object(torch.Tensor, "record_stream"),
+        ):
+            (scores,), routed = KimiK3MoE._ep_front_overlap(owner, inputs)
+            torch.testing.assert_close(scores, inputs.sum(-1))
+            torch.testing.assert_close(routed, inputs[:, :2] * 2)
+            side.wait_stream.assert_called_once_with(current)
+            current.wait_stream.assert_called_once_with(side)
+
+        with patch("sglang.srt.models.kimi_k3._is_sail", False):
+            self.assertIsNone(KimiK3MoE._ep_front_overlap(owner, inputs))
+
     def test_kimi_sail_shared_tp_collectives_overlap_routed_front_and_tail(self):
         from sglang.srt.models.kimi_k3 import KimiK3MoE
 

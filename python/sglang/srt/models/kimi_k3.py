@@ -1338,18 +1338,28 @@ class KimiK3MoE(nn.Module):
         existing shared-expert overlap, which is deliberately issued later.
         """
         if (
-            not self._ep_front_eligible
+            not (_is_sail or self._ep_front_eligible)
             or self.alt_stream is None
             or hidden_states.shape[0] == 0
         ):
             return None
-        from sglang.kernels.ops.moe import moe_front
+        if _is_sail:
+            if (
+                not self.use_latent_moe
+                or self.routed_expert_down_proj is None
+                or is_in_breakable_cuda_graph()
+            ):
+                return None
+        else:
+            from sglang.kernels.ops.moe import moe_front
 
-        if (
-            moe_front.get_front_strategy(hidden_states.shape[0], hidden_states.device)
-            != "overlap"
-        ):
-            return None
+            if (
+                moe_front.get_front_strategy(
+                    hidden_states.shape[0], hidden_states.device
+                )
+                != "overlap"
+            ):
+                return None
 
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
