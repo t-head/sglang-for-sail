@@ -1891,8 +1891,11 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             self.assertTrue(torch.isfinite(x).all())
             valid = int(valid_token_count)
             self.assertTrue(torch.all(ids[valid:] == -1))
-            self.assertTrue(torch.all(weights[valid:] == 0))
-            staged.update(x=x, weights=weights)
+            if mma_type == "fp4xfp4":
+                self.assertIs(weights, topk.topk_weights)
+            else:
+                self.assertTrue(torch.all(weights[valid:] == 0))
+            staged.update(x=x, weights=weights.masked_fill(ids < 0, 0))
 
         def kernel(y, l1, l2, buf, **kwargs):
             y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
