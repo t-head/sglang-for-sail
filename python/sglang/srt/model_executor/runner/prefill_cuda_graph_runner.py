@@ -91,8 +91,10 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
+    get_forward_context,
     get_req_to_token_pool,
     get_token_to_kv_pool,
+    has_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -1012,6 +1014,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 **pp_kwargs,
             )
 
+    def _init_prefill_graph_eager_metadata(
+        self, attn_backend: AttentionBackend, forward_batch: ForwardBatch
+    ) -> None:
+        """Run eager metadata setup for graph-prefill without batch page plans.
+
+        Captured LayerSplit prefetches bake page-plan addresses and lengths
+        into the graph, so graph capture/replay must stay on full-pool
+        transport until batch plans are replay-safe.
+        """
+        ctx = (
+            dataclasses.replace(
+                get_forward_context(),
+                attn_backend=attn_backend,
+                in_prefill_cuda_graph=True,
+            )
+            if has_forward_context()
+            else ForwardContext(attn_backend=attn_backend, in_prefill_cuda_graph=True)
+        )
+        with forward_context(ctx, forward_batch=forward_batch):
+            attn_backend.init_forward_metadata(forward_batch)
+
     def _run_dummy_forward(self, num_tokens: int) -> None:
         """Build a dummy ForwardBatch at this shape, init attn metadata,
         run forward once. Used by TcPiecewiseCudaGraphBackend.prepare
@@ -1020,7 +1043,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         inside enable_torch_compile_warmup).
         """
         fb, attn_backend = self.capture_prepare(num_tokens)
-        attn_backend.init_forward_metadata(fb)
+        self._init_prefill_graph_eager_metadata(attn_backend, fb)
         self._run_forward(fb, num_tokens)
 
     def run_dummy_multimodal_deepstack_forward(
@@ -1049,7 +1072,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             or self.model_runner.model_config.hidden_size
         )
         fb, attn_backend = self.capture_prepare(num_tokens)
-        attn_backend.init_forward_metadata(fb)
+        self._init_prefill_graph_eager_metadata(attn_backend, fb)
         deepstack_embeds = torch.zeros(
             (num_tokens, hidden_size * num_deepstack),
             dtype=self.model_runner.dtype,
@@ -1383,7 +1406,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
         ):
             if not self.use_captured_attn_metadata:
-                attn_backend.init_forward_metadata(forward_batch)
+                self._init_prefill_graph_eager_metadata(attn_backend, forward_batch)
                 return
             metadata = (
                 attn_backend.init_forward_metadata_for_breakable_cuda_graph_capture(
@@ -1447,7 +1470,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 attn_backend.skips_prefill_metadata_on_idle_dp_rank
                 and getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0
             ):
-                attn_backend.init_forward_metadata(forward_batch)
+                self._init_prefill_graph_eager_metadata(attn_backend, forward_batch)
                 build_snapshot = True
         else:
             assert self.attn_metadata_buffers is not None

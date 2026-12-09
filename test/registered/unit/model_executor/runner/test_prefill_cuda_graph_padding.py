@@ -59,6 +59,7 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
             extend_prefix_lens_cpu=[0],
             seq_lens_cpu=torch.tensor([num_tokens], dtype=torch.int64),
             seq_lens=torch.tensor([num_tokens], dtype=torch.int64),
+            moe_num_token_non_padded=None,
         )
 
     def test_rejects_more_than_two_x_token_padding(self):

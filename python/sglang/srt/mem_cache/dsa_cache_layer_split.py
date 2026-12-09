@@ -37,9 +37,15 @@ import torch
 
 from sglang.kernels.ops.kvcache import dsa_index_k_cache
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
+from sglang.srt.mem_cache.layer_split_batch_pages import (
+    DEFAULT_BATCH_PAGE_WORKSPACE_MAX_BYTES,
+    BatchPageBroadcastPlan,
+    build_batch_page_ids,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_tensor_size_bytes,
@@ -208,6 +214,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.layer_shard_size = layer_shard_size
         self.layer_shard_enabled = True
         self.layer_broadcast_comm = None
+        self.batch_page_broadcast_enabled = (
+            envs.SGLANG_ENABLE_DSA_LAYER_SPLIT_BATCH_PAGES.get()
+        )
+        self.batch_page_workspace_budget_bytes = DEFAULT_BATCH_PAGE_WORKSPACE_MAX_BYTES
+        self.batch_page_broadcast_plan = None
         super().__init__(*args, **kwargs)
         # First global layer index owned by this rank (used by PD transfer to
         # label the contiguous owned-buffer range).
@@ -250,6 +261,67 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
     # ---- broadcast plumbing -----------------------------------------------
 
+    def reset_batch_page_broadcast_plan(self) -> None:
+        """Reset LayerSplit active-page broadcast plan and scratch cache between batches."""
+        if not self.batch_page_broadcast_enabled:
+            return
+        # Join the old stream before dropping its plan/workspaces. A scratch
+        # cache valid for one batch is not valid for a different page union.
+        self._finalize_pending_kv_broadcast(set_remote_layer_id=False)
+        self.remote_kv_layer_id = None
+        self.pending_remote_kv_layer_id = None
+        self.index_key_cache.remote_layer_id = None
+        self.batch_page_broadcast_plan = None
+
+    def prepare_batch_page_broadcast_plan(self, token_table, seq_lens) -> None:
+        """Build a LayerSplit active-page broadcast plan for the current batch (or fall back to full)."""
+        if not self.batch_page_broadcast_enabled:
+            self.batch_page_broadcast_plan = None
+            return
+
+        num_pages = self.remote_kv_buffer.shape[0] // self.page_size
+        pages = build_batch_page_ids(
+            token_table,
+            seq_lens,
+            self.page_size,
+            num_pages,
+            group=get_parallel().attn_cp_group.device_group,
+        )
+        # Fall back to full-pool broadcast on dense batches (>= 60% active
+        # pages) or when the combined KV + Indexer packed workspaces would
+        # exceed the reserved byte budget. Every term here is identical across
+        # CP ranks, keeping the fallback decision strictly rank-consistent.
+        if pages.numel() * 5 >= num_pages * 3:
+            self.batch_page_broadcast_plan = None
+            return
+        budget_bytes = getattr(
+            self,
+            "batch_page_workspace_budget_bytes",
+            DEFAULT_BATCH_PAGE_WORKSPACE_MAX_BYTES,
+        )
+        if budget_bytes is not None and budget_bytes > 0 and num_pages > 0:
+            kv_page_bytes = self.remote_kv_buffer.nbytes // num_pages
+            index_remote = getattr(
+                getattr(self, "index_key_cache", None), "remote_buffer", None
+            )
+            index_page_bytes = (
+                index_remote.nbytes // index_remote.shape[0]
+                if index_remote is not None and index_remote.shape[0] > 0
+                else 0
+            )
+            if pages.numel() * (kv_page_bytes + index_page_bytes) > budget_bytes:
+                self.batch_page_broadcast_plan = None
+                return
+        self.batch_page_broadcast_plan = BatchPageBroadcastPlan(pages)
+        if not getattr(self, "_batch_page_plan_logged", False):
+            logger.info(
+                "LayerSplit batch-page transport active: rank=%s, pages=%s/%s",
+                self.layer_shard_rank,
+                pages.numel(),
+                num_pages,
+            )
+            self._batch_page_plan_logged = True
+
     def _init_layer_broadcast_comm(self) -> None:
         cp_group = get_parallel().attn_cp_group
         if cp_group.world_size <= 1 or cp_group.get_available_pynccl_comm() is None:
@@ -272,6 +344,39 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         )
 
     def _broadcast_tensor_from_owner(
+        self,
+        tensor: torch.Tensor,
+        layer_id: int,
+        src_tensor: Optional[torch.Tensor] = None,
+        use_layer_broadcast_comm: bool = False,
+    ) -> torch.Tensor:
+        plan = self.batch_page_broadcast_plan
+        if plan is None:
+            return self._broadcast_full_tensor_from_owner(
+                tensor, layer_id, src_tensor, use_layer_broadcast_comm
+            )
+        if tensor is self.remote_kv_buffer:
+            shape = (-1, self.page_size) + tuple(tensor.shape[1:])
+            destination_pages = tensor.view(shape)
+            source_pages = src_tensor.view(shape) if src_tensor is not None else None
+        elif tensor is self.index_key_cache.remote_buffer:
+            destination_pages = tensor
+            source_pages = src_tensor
+        else:
+            raise RuntimeError("Unrecognized LayerSplit broadcast buffer")
+
+        def collective(packed):
+            self._broadcast_full_tensor_from_owner(
+                packed,
+                layer_id,
+                src_tensor=packed if src_tensor is not None else None,
+                use_layer_broadcast_comm=use_layer_broadcast_comm,
+            )
+
+        plan.broadcast(destination_pages, source_pages, collective)
+        return tensor
+
+    def _broadcast_full_tensor_from_owner(
         self,
         tensor: torch.Tensor,
         layer_id: int,
