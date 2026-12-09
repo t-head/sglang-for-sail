@@ -137,6 +137,10 @@ from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
     is_cuda,
@@ -770,6 +774,60 @@ def _validate_flashmla_sparse_fp8_kv_backend(
                 "fp8_e4m3 KV cache for NoPE MLA models (qk_rope_head_dim=0) yet; "
                 "use --kv-cache-dtype bfloat16."
             )
+
+
+def _maybe_reset_batch_page_broadcast_plan(token_to_kv_pool) -> None:
+    """Clear LayerSplit batch-scoped active-page broadcast plan (no-op for other pools)."""
+    reset_page_broadcast_plan = getattr(
+        token_to_kv_pool, "reset_batch_page_broadcast_plan", None
+    )
+    if reset_page_broadcast_plan is not None:
+        reset_page_broadcast_plan()
+
+
+def _maybe_prepare_batch_page_broadcast_plan(
+    backend,
+    forward_batch: ForwardBatch,
+    page_table: torch.Tensor,
+    cache_seqlens_int32: torch.Tensor,
+) -> None:
+    """Prepare a LayerSplit batch-scoped active-page broadcast plan when safe.
+
+    Only applies to ``LayerSplitDSATokenToKVPool`` (no-op for pools without
+    ``prepare_batch_page_broadcast_plan``). Must run before InterleaveCPStrategy
+    discards requests that have no local query rows on this rank, because the
+    CP bitmap all-reduce requires every rank to contribute all requests' pages.
+    """
+    prepare_page_broadcast_plan = getattr(
+        getattr(backend, "token_to_kv_pool", None),
+        "prepare_batch_page_broadcast_plan",
+        None,
+    )
+    if prepare_page_broadcast_plan is None:
+        return
+
+    attn_cp_metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    if (
+        # Restrict to eager interleave-CP prefill; decode/draft/verify use
+        # separate metadata paths and retain full-pool transport.
+        forward_batch.forward_mode.is_extend()
+        and can_dsa_prefill_cp_interleave(forward_batch)
+        # Require 1:1 64-token page mapping (no pooled indexer or DCP-expanded
+        # page span) so KV and Indexer pages align with build_batch_page_ids.
+        and backend.real_page_span == 64
+        and backend.dsa_index_kpool == 1
+        # TBO initializes parent and both children against the same pool, so
+        # per-child plans would clobber each other; keep full-pool transport.
+        and getattr(forward_batch, "tbo_children", None) is None
+        and getattr(forward_batch, "tbo_parent_token_range", None) is None
+        # Prefill CUDA graph capture/replay bakes page-plan pointers and sizes
+        # into the graph; keep full-pool transport until plans are replay-safe.
+        and getattr(attn_cp_metadata, "graph_num_tokens", None) is None
+        and not (
+            has_forward_context() and get_forward_context().in_prefill_cuda_graph
+        )
+    ):
+        prepare_page_broadcast_plan(page_table, cache_seqlens_int32)
 
 
 class DeepseekSparseAttnBackend(
@@ -1704,6 +1762,7 @@ class DeepseekSparseAttnBackend(
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        _maybe_reset_batch_page_broadcast_plan(getattr(self, "token_to_kv_pool", None))
         batch_size = forward_batch.batch_size
         device = forward_batch.seq_lens.device
 
@@ -1731,6 +1790,9 @@ class DeepseekSparseAttnBackend(
             self._kv_shard_pool, self.req_to_token, forward_batch
         )
         indexer_logical_page_table = None
+        _maybe_prepare_batch_page_broadcast_plan(
+            self, forward_batch, page_table, cache_seqlens_int32
+        )
 
         page_table_1_flattened = None
         topk_indices_offset = None
@@ -2491,6 +2553,7 @@ class DeepseekSparseAttnBackend(
         also call this directly via _apply_cuda_graph_metadata when they
         need to pass out_cache_loc / actual_forward_mode explicitly.
         """
+        _maybe_reset_batch_page_broadcast_plan(getattr(self, "token_to_kv_pool", None))
         if bs not in self.decode_cuda_graph_metadata:
             self._build_forward_metadata_cuda_graph(
                 bs,
@@ -2829,6 +2892,7 @@ class DeepseekSparseAttnBackend(
             precomputed: Precomputed metadata to copy from
             forward_mode: Forward mode
         """
+        _maybe_reset_batch_page_broadcast_plan(getattr(self, "token_to_kv_pool", None))
         self.set_dsa_prefill_impl(forward_batch=None)
 
         metadata = self.decode_cuda_graph_metadata[bs]
