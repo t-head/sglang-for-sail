@@ -90,6 +90,12 @@ class GatedResidualState:
         self.normed = None
         self.gate_partials = None
 
+    def take_rows(self, residual, rows):
+        self.normed = self.normed.index_select(0, rows)
+        if self.gate_partials is not None:
+            self.gate_partials = self.gate_partials.index_select(0, rows)
+        return residual.index_select(0, rows)
+
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size

@@ -21,6 +21,7 @@ class TestQwenExpContextParallelRows(CustomTestCase):
             has_ple=False,
             start_layer=0,
             end_layer=0,
+            _terminal_qsa_rows=Mock(return_value=None),
         )
         self.enterContext(
             patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=True)
@@ -95,6 +96,120 @@ class TestQwenExpContextParallelRows(CustomTestCase):
             model = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP(config)
 
         self.assertEqual(model.input_embeds_hidden_size, config.hidden_size)
+
+
+class TestQwen4ExpTerminalQsaRows(CustomTestCase):
+    def setUp(self):
+        last_layer = object.__new__(qwen4_exp.Qwen4ExpAttentionDecoderLayer)
+        last_layer.is_qsa = True
+        last_layer.ple = None
+        self.model = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+            layers=[last_layer],
+            end_layer=1,
+        )
+        self.hidden = SimpleNamespace(is_cuda=True, shape=(6, 2))
+        self.forward_state = SimpleNamespace(sp_active=False)
+        self.attn_tp_state = SimpleNamespace(input_scattered=False)
+        self.exec_state = SimpleNamespace(
+            features=SimpleNamespace(enable_return_routed_experts=False)
+        )
+        self.recorder_state = SimpleNamespace(recording=False)
+        self.moe_scattered = self.enterContext(
+            patch.object(
+                qwen4_exp,
+                "is_moe_input_scattered_across_dp_ranks",
+                return_value=False,
+            )
+        )
+        self.enterContext(
+            patch.object(qwen4_exp, "get_is_capture_mode", return_value=False)
+        )
+        self.enterContext(
+            patch.object(qwen4_exp, "is_in_breakable_cuda_graph", return_value=False)
+        )
+        self.enterContext(
+            patch.object(qwen4_exp, "get_forward", return_value=self.forward_state)
+        )
+        self.enterContext(
+            patch.object(
+                qwen4_exp, "get_attn_tp_context", return_value=self.attn_tp_state
+            )
+        )
+        self.enterContext(
+            patch.object(qwen4_exp, "get_exec", return_value=self.exec_state)
+        )
+        self.enterContext(
+            patch.object(
+                qwen4_exp,
+                "get_global_expert_distribution_recorder",
+                return_value=self.recorder_state,
+            )
+        )
+        self.enterContext(
+            patch.object(
+                qwen4_exp,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_dp_size=1, attn_cp_size=1),
+            )
+        )
+
+    @staticmethod
+    def _batch():
+        return SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: True),
+            spec_info=None,
+            return_logprob=False,
+            capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
+            return_hidden_states_before_norm=False,
+            return_pooled_hidden_states=False,
+            is_prefill_only=False,
+            tbo_split_seq_index=None,
+            lora_ids=[None, None],
+            full_prefill_cuda_graph_capture=False,
+            extend_seq_lens_cpu=[4, 2],
+            extend_seq_lens=torch.tensor([4, 2], dtype=torch.int32),
+        )
+
+    def rows(self, batch):
+        return qwen4_exp.Qwen4ExpModel._terminal_qsa_rows(
+            self.model, self.hidden, batch
+        )
+
+    def test_terminal_rows_select_each_request_output(self):
+        torch.testing.assert_close(
+            self.rows(self._batch()), torch.tensor([3, 5], dtype=torch.int64)
+        )
+
+    def test_terminal_rows_reject_incompatible_layouts_and_outputs(self):
+        batch = self._batch()
+        with self.subTest("active LoRA"):
+            batch.lora_ids = ["adapter", None]
+            self.assertIsNone(self.rows(batch))
+            batch.lora_ids = [None, None]
+        with self.subTest("TBO"):
+            batch.tbo_split_seq_index = 1
+            self.assertIsNone(self.rows(batch))
+            batch.tbo_split_seq_index = None
+        with self.subTest("sequence parallel"):
+            self.forward_state.sp_active = True
+            self.assertIsNone(self.rows(batch))
+            self.forward_state.sp_active = False
+        with self.subTest("attention input scattered"):
+            self.attn_tp_state.input_scattered = True
+            self.assertIsNone(self.rows(batch))
+            self.attn_tp_state.input_scattered = False
+        with self.subTest("MoE input scattered"):
+            self.moe_scattered.return_value = True
+            self.assertIsNone(self.rows(batch))
+            self.moe_scattered.return_value = False
+        with self.subTest("routed expert return"):
+            self.exec_state.features.enable_return_routed_experts = True
+            self.assertIsNone(self.rows(batch))
+            self.exec_state.features.enable_return_routed_experts = False
+        with self.subTest("expert distribution recording"):
+            self.recorder_state.recording = True
+            self.assertIsNone(self.rows(batch))
 
 
 if __name__ == "__main__":

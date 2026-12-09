@@ -765,6 +765,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        query_row_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Portable orchestration shared by different platforms.
         Fast paths are gated per platforms inside kernel calls.
@@ -871,10 +872,26 @@ class QSAIndexer(MultiPlatformOp):
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
             )
 
-        compressed_keys, row_starts, row_ends, sequence_lengths = (
-            indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
-        )
-        query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
+        if query_row_indices is None:
+            compressed_keys, row_starts, row_ends, sequence_lengths = (
+                indexer_metadata.get_prefill_mqa_inputs(
+                    self.layer_id, logical_positions
+                )
+            )
+            query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
+        else:
+            q = q.index_select(0, query_row_indices)
+            logical_positions = logical_positions.index_select(0, query_row_indices)
+            query_sequence_ids = indexer_metadata.get_token_to_batch_idx().index_select(
+                0, query_row_indices
+            )
+            compressed_keys, row_starts, row_ends, sequence_lengths = (
+                indexer_metadata.get_prefill_mqa_inputs(
+                    self.layer_id,
+                    logical_positions,
+                    query_sequence_ids=query_sequence_ids,
+                )
+            )
         row_sequence_lengths = sequence_lengths.index_select(
             0, query_sequence_ids.long()
         )
@@ -897,6 +914,7 @@ class QSAIndexer(MultiPlatformOp):
         forward_batch,
         indexer_metadata,
         cp_global_rope_positions: torch.Tensor | None = None,
+        query_row_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._forward_impl(
             hidden_states,
@@ -904,6 +922,7 @@ class QSAIndexer(MultiPlatformOp):
             forward_batch,
             indexer_metadata,
             cp_global_rope_positions,
+            query_row_indices,
         )
 
     def forward_xpu(
