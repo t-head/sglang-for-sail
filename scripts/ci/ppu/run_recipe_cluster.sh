@@ -226,6 +226,35 @@ finalize_local_cleanup() {
     return 1
 }
 
+verify_evalscope_wheels() {
+    if [[ ! -d evalscope-wheels || -L evalscope-wheels ]]; then
+        echo "evalscope-wheels directory is missing or is a symlink" >&2
+        echo "::error::evalscope-wheels directory is missing or invalid" >&3
+        return 1
+    fi
+    if [[ ! -f evalscope-wheels/SHA256SUMS || -L evalscope-wheels/SHA256SUMS || ! -s evalscope-wheels/SHA256SUMS ]]; then
+        echo "evalscope-wheels/SHA256SUMS is missing, symlinked, or empty" >&2
+        echo "::error::evalscope-wheels SHA256SUMS is missing or empty (likely truncated artifact download)" >&3
+        return 1
+    fi
+    local expected_count actual_count
+    expected_count=$(wc -l < evalscope-wheels/SHA256SUMS | tr -d '[:space:]')
+    if (
+        cd evalscope-wheels &&
+        shopt -s nullglob &&
+        whls=(*.whl) &&
+        (( ${#whls[@]} > 0 )) &&
+        sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
+    ); then
+        return 0
+    fi
+    actual_count=$(find evalscope-wheels -maxdepth 1 -type f -name '*.whl' | wc -l | tr -d '[:space:]')
+    echo "evalscope-wheels checksum verification failed (expected ${expected_count} entries in SHA256SUMS, found ${actual_count} wheel file(s))" >&2
+    (cd evalscope-wheels && sha256sum -c --quiet SHA256SUMS) >&2 || true
+    echo "::error::evalscope-wheels checksum verification failed (expected ${expected_count} entries, found ${actual_count} wheel file(s); likely truncated artifact download)" >&3
+    return 1
+}
+
 record_runtime_image() {
     [[ "${POD_STATUS_COLLECTION_OK:-false}" == true ]] || return 1
     [[ -n "${verified_pods_dir:-}" && -d "$verified_pods_dir" && ! -L "$verified_pods_dir" ]] || return 1
@@ -670,7 +699,7 @@ PY
             fi
             export PPU_CI_SKIP_WHEEL_INSTALL="$SKIP_WHEEL_INSTALL"
             if [[ "$mode" == model_sanity ]]; then
-                (cd evalscope-wheels && sha256sum -- *.whl | cmp -s SHA256SUMS -)
+                verify_evalscope_wheels
             fi
             ;;
         legacy)

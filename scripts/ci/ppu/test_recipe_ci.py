@@ -14596,6 +14596,101 @@ exit 0
             )
             self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
 
+    def test_evalscope_wheels_verification_emits_clear_diagnostics_on_truncation(self):
+        import hashlib
+        import yaml
+
+        result = dict(fast_result(), model="glm-5.3")
+        for case, setup_fn, expected_err in (
+            (
+                "missing_sha256sums",
+                lambda ew: (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8"),
+                "evalscope-wheels SHA256SUMS is missing or empty",
+            ),
+            (
+                "truncated_wheel",
+                lambda ew: (
+                    (ew / "dummy.whl").write_text("partial\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(
+                        f"{hashlib.sha256(b'full\n').hexdigest()}  dummy.whl\n",
+                        encoding="utf-8",
+                    ),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw_root:
+                root = Path(raw_root).resolve()
+                staging = root / "staging"
+                staging.mkdir(mode=0o700)
+                ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
+                    root, staging
+                )
+                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+                (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                    "# stub\n", encoding="utf-8"
+                )
+                (ws / "wheels").mkdir(parents=True, exist_ok=True)
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                    encoding="utf-8",
+                )
+                ew = ws / "evalscope-wheels"
+                ew.mkdir(parents=True, exist_ok=True)
+                setup_fn(ew)
+                (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+                (fake_bin / "kubectl").chmod(0o755)
+                prep = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env={
+                        **env,
+                        "TIER": "model_sanity",
+                        "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                        "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertNotEqual(prep.returncode, 0)
+                self.assertIn(expected_err, prep.stdout)
+                self.assertNotIn("ready", _parse_github_output(gh_out))
+
+        wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        checked_jobs = 0
+        for job_name in (
+            "recipe-sanity",
+            "recipe-sanity-810e",
+            "recipe-sanity-multinode",
+        ):
+            steps = wf["jobs"][job_name]["steps"]
+            names = [s.get("name") for s in steps]
+            idx = names.index("Fetch the isolated evaluator wheelhouse")
+            self.assertIn(steps[idx].get("continue-on-error"), (True, "true"))
+            self.assertEqual(names[idx + 1], "Verify evaluator wheelhouse download")
+            self.assertEqual(steps[idx + 1].get("id"), "verify-evalscope-wheels")
+            self.assertEqual(
+                names[idx + 2], "Retry fetching the isolated evaluator wheelhouse"
+            )
+            self.assertNotIn(steps[idx + 2].get("continue-on-error"), (True, "true"))
+            self.assertIn(
+                "steps.verify-evalscope-wheels.outputs.ok != 'true'",
+                steps[idx + 2].get("if", ""),
+            )
+            checked_jobs += 1
+        self.assertEqual(checked_jobs, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

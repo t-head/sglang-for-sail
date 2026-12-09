@@ -601,6 +601,32 @@ jobs:
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
         if: env.TIER == 'model_sanity'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
+          merge-multiple: true
+          path: evalscope-wheels
+      - name: Verify evaluator wheelhouse download
+        id: verify-evalscope-wheels
+        if: env.TIER == 'model_sanity'
+        shell: bash
+        run: |
+          if [[ -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
+            cd evalscope-wheels &&
+            shopt -s nullglob &&
+            whls=(*.whl) &&
+            (( ${#whls[@]} > 0 )) &&
+            sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
+          ); then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::evalscope-wheels download incomplete or failed checksum; cleaning directory for retry"
+            rm -rf -- evalscope-wheels
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retry fetching the isolated evaluator wheelhouse
+        if: env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -805,6 +831,32 @@ jobs:
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
         if: env.TIER == 'model_sanity'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
+          merge-multiple: true
+          path: evalscope-wheels
+      - name: Verify evaluator wheelhouse download
+        id: verify-evalscope-wheels
+        if: env.TIER == 'model_sanity'
+        shell: bash
+        run: |
+          if [[ -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
+            cd evalscope-wheels &&
+            shopt -s nullglob &&
+            whls=(*.whl) &&
+            (( ${#whls[@]} > 0 )) &&
+            sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
+          ); then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::evalscope-wheels download incomplete or failed checksum; cleaning directory for retry"
+            rm -rf -- evalscope-wheels
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retry fetching the isolated evaluator wheelhouse
+        if: env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -1012,6 +1064,32 @@ jobs:
           path: wheels
       - name: Fetch the isolated evaluator wheelhouse
         if: env.TIER == 'model_sanity'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
+          merge-multiple: true
+          path: evalscope-wheels
+      - name: Verify evaluator wheelhouse download
+        id: verify-evalscope-wheels
+        if: env.TIER == 'model_sanity'
+        shell: bash
+        run: |
+          if [[ -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
+            cd evalscope-wheels &&
+            shopt -s nullglob &&
+            whls=(*.whl) &&
+            (( ${#whls[@]} > 0 )) &&
+            sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
+          ); then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::evalscope-wheels download incomplete or failed checksum; cleaning directory for retry"
+            rm -rf -- evalscope-wheels
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retry fetching the isolated evaluator wheelhouse
+        if: env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
