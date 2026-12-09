@@ -21,7 +21,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary import prepare as boundary_prepare
 from sglang.srt.layers.layer_boundary.facts import facts_of
-from sglang.srt.layers.layer_boundary.layout import SumGroup
+from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.ops import (
     keep_output,
 )
@@ -29,6 +29,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import ForwardFlags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
@@ -764,6 +765,50 @@ class TestInputScatteredAttentionInput(CustomTestCase):
         ):
             hidden = entry.attn_input_adapter(rows, SimpleNamespace(), None)
         self.assertEqual(hidden.shape[0], 4)
+
+
+class TestUnpaddedDenseDraft(CustomTestCase):
+    def test_dense_draft_uses_rank_rows_only_for_equal_shards(self):
+        """A dense draft can receive unpadded rows while its target uses DP padding."""
+        parallel = fixture.parallel_of(attn_dp=2, attn_tp=4, moe_dense_tp_size=1)
+        with fixture.planning(parallel):
+            with layer_stack(allow_unpadded=True):
+                _, ffn = layer()
+            for requests, sharded in ((65, False), (68, True)):
+                with self.subTest(requests=requests):
+                    batch = SimpleNamespace(
+                        input_ids=torch.empty(requests * 7),
+                        forward_mode=ForwardMode.TARGET_VERIFY,
+                        attn_cp_metadata=None,
+                    )
+                    rows = ffn.plan.path_for(batch).entry.input_rows
+                    self.assertEqual(TokenAxis.ATTN_TP in rows.sharded, sharded)
+
+    def test_gather_uses_current_shards_after_a_different_dp_batch(self):
+        """The preceding target's DP buffer length can differ from the draft's."""
+        parallel = fixture.parallel_of(attn_dp=2, attn_tp=4, moe_dense_tp_size=1)
+        shard = torch.arange(119).reshape(-1, 1)
+        expected = torch.cat([shard + rank for rank in range(4)])
+        with (
+            fixture.planning(parallel),
+            patch_communicator(
+                "get_local_dp_buffer",
+                return_value=shard.new_empty((120, 1)),
+            ),
+            patch_communicator(
+                "attn_tp_all_gather_into_tensor",
+                lambda out, local: out.copy_(torch.cat([local + i for i in range(4)])),
+            ),
+        ):
+            with layer_stack(allow_unpadded=True):
+                _, _, attention, _ = [s for _ in range(2) for s in layer()]
+            batch = SimpleNamespace(
+                input_ids=torch.empty(68 * 7),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                attn_cp_metadata=None,
+            )
+            move = attention.plan.path_for(batch).entry.input_move
+            torch.testing.assert_close(move(shard, batch), expected)
 
 
 if __name__ == "__main__":
