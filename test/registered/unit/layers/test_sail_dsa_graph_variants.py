@@ -1,0 +1,56 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.graph_variants import (
+    DSA_DENSE,
+    DSA_SPARSE,
+    create_attention_graph_variants,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+
+
+class TestSailDsaGraphVariants(CustomTestCase):
+    def test_plain_decode_uses_host_lengths_and_verify_captures_once(self):
+        hf_config = SimpleNamespace(
+            architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+        )
+
+        class Batch:
+            seq_lens_cpu = None
+
+            @property
+            def seq_lens(self):
+                raise AssertionError("SAIL graph selection read device lengths")
+
+        with (
+            envs.SGLANG_SAIL_BF16_INDEXER.override(False),
+            patch(
+                "sglang.srt.runtime_context.get_platform",
+                return_value=SimpleNamespace(is_sail=True),
+            ),
+            patch("sglang.srt.utils.is_hip", return_value=False),
+        ):
+            self.assertIsNone(
+                create_attention_graph_variants(hf_config, ForwardMode.TARGET_VERIFY)
+            )
+            for mode in (ForwardMode.DECODE, ForwardMode.IDLE):
+                graphs = create_attention_graph_variants(hf_config, mode)
+                self.assertEqual(graphs.capture_labels, (DSA_DENSE, DSA_SPARSE))
+                batch = Batch()
+                self.assertEqual(graphs.select(batch), DSA_SPARSE)
+                batch.seq_lens_cpu = torch.tensor([128, 2048])
+                self.assertEqual(graphs.select(batch), DSA_DENSE)
+                batch.seq_lens_cpu = torch.tensor([128, 2049])
+                self.assertEqual(graphs.select(batch), DSA_SPARSE)
+
+
+if __name__ == "__main__":
+    unittest.main()

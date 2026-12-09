@@ -8,6 +8,7 @@ import msgspec
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,9 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
         return self.fallback_label
 
 
-def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariants]:
+def create_attention_graph_variants(
+    hf_config, capture_forward_mode: ForwardMode
+) -> Optional[AttentionGraphVariants]:
     from sglang.srt.configs.model_config import (
         get_dsa_index_kpool,
         get_dsa_index_topk,
@@ -78,7 +81,7 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
     from sglang.srt.utils import is_hip
 
     sail_supported = False
-    if get_platform().is_sail:
+    if get_platform().is_sail and capture_forward_mode.is_decode_or_idle():
         from sglang.srt.hardware_backend.sail.attention import (
             dsa_graph_variants_supported,
         )
@@ -97,6 +100,8 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
             "dispatch on batch_max_kv_len vs index_topk=%d.",
             index_topk,
         )
+        if sail_supported:
+            return SeqLenBucketGraphVariants(((DSA_DENSE, index_topk),), DSA_SPARSE)
         return DsaGraphVariants(index_topk)
     return None
 
