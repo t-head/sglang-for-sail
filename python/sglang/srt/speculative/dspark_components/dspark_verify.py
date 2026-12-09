@@ -1229,6 +1229,9 @@ def sample_simulated_bonus(
             sampling_info=sampling_info,
             draft_token_num=1,
             bs=bs,
+            # Reuse the host bound rather than reading top_ks.max() back from
+            # the device after every Verify. Missing bounds keep the fallback.
+            max_top_k=getattr(sampling_info, "max_top_k", None),
         ).view(bs, -1)
         bonus = torch.multinomial(probs, num_samples=1)
     else:
