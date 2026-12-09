@@ -251,6 +251,32 @@ def is_sail() -> bool:
     return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
 
 
+def is_sail_m890p_family() -> bool:
+    """Check whether the current CUDA device is a ZW-M890P or ZW-M890P2."""
+    if not torch.cuda.is_available():
+        return False
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
+    models = ("ZW-M890P", "ZW-M890P2")
+    if device.name != "ZW-Unknown":
+        return device.name in models
+
+    # Older SDKs report M890P2 as ZW-Unknown. The driver lists physical
+    # devices, so match the UUID even when CUDA_VISIBLE_DEVICES reorders them.
+    uuid = getattr(device, "uuid", None)
+    if not uuid:
+        return False
+    uuid = str(uuid).lower().removeprefix("gpu-")
+    for info in Path("/proc/driver/alixpu/ppus").glob("*/information"):
+        try:
+            lines = info.read_text().splitlines()
+        except OSError:
+            continue
+        fields = dict(line.split(":", 1) for line in lines if ":" in line)
+        if fields.get("PPU UUID", "").strip().lower() == f"gpu-{uuid}":
+            return fields.get("Model", "").strip() in models
+    return False
+
+
 def is_float4_e2m1fn_x2(dtype) -> bool:
     """Check if dtype is float4_e2m1fn_x2 and CUDA is available."""
     target_dtype = getattr(torch, "float4_e2m1fn_x2", None)

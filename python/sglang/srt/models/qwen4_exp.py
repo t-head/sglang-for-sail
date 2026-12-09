@@ -108,7 +108,14 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, get_device_sm, is_hip, is_sail, logger
+from sglang.srt.utils import (
+    get_bool_env_var,
+    get_device_sm,
+    is_hip,
+    is_sail,
+    is_sail_m890p_family,
+    logger,
+)
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
@@ -2117,7 +2124,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 "SGLANG_SAIL_HC_VERIFY_MODE must be off, apply_norm, or gate_apply_norm"
             )
         if self._verify_combine_mode != "off" and (
-            is_nextn or not is_sail() or torch.cuda.get_device_name() != "ZW-M890P"
+            is_nextn or not is_sail_m890p_family()
         ):
             self._verify_combine_mode = "off"
         self.hc_count = config.hc_count

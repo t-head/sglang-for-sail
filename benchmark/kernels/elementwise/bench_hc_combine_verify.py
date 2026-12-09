@@ -1,4 +1,4 @@
-"""Bitwise and CUDA Graph A/C/B comparison for 890P four-row HC combine."""
+"""Bitwise and CUDA Graph A/C/B comparison for four-row HC on M890P and M890P2."""
 
 import argparse
 import hashlib
@@ -12,6 +12,7 @@ import torch
 from sglang.kernels.ops.elementwise.hc_combine import hc_combine_split
 from sglang.kernels.ops.elementwise.hc_combine_verify import _jit_module
 from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
+from sglang.srt.utils import is_sail_m890p_family
 
 TENSORS = ("block_output", "residual", "normed", "inject_weight", "norm_weight")
 
@@ -135,9 +136,9 @@ def main():
     args = parser.parse_args()
     if min(args.warmup, args.samples, args.unroll) < 1:
         parser.error("warmup, samples, and unroll must be positive")
-    device = torch.cuda.get_device_properties(0)
-    if device.name != "ZW-M890P":
-        raise RuntimeError(f"Expected ZW-M890P, got {device.name}")
+    if not is_sail_m890p_family():
+        raise RuntimeError("Four-row HC verify requires a ZW-M890P or ZW-M890P2")
+    device = torch.cuda.get_device_properties(torch.cuda.current_device())
 
     module = _jit_module()
     cases = [(str(path), read_fixture(path)) for path in args.fixture]
