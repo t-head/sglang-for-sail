@@ -1887,7 +1887,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             self.assertEqual(num_tokens, 3)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
-            self.assertEqual(ids.dtype, torch.int64)
+            self.assertEqual(ids.dtype, torch.int32)
             self.assertTrue(torch.isfinite(x).all())
             valid = int(valid_token_count)
             self.assertTrue(torch.all(ids[valid:] == -1))
