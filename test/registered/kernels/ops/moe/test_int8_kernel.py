@@ -260,6 +260,14 @@ class TestSm80Int8MegaMoeKernel(CustomTestCase):
         """Full GLM-5.3 checkpoint geometry: H6144/I2048/E256/topk8."""
         self._exercise_geometry(256, 6144, 2048, 8)
 
+    def test_full_glm53_flash_int8_geometry(self):
+        """Full GLM-5.3-Flash checkpoint geometry: H4096/I2048/E288/topk8."""
+        self._exercise_geometry(288, 4096, 2048, 8)
+
+    def test_full_glm53_flash_int8_geometry_clamped(self):
+        """GLM-5.3-Flash clamps SiLU with swiglu_limit=10.0."""
+        self._exercise_geometry(288, 4096, 2048, 8, limit=10.0)
+
     def _exercise_geometry(
         self, experts_count, hidden, intermediate, topk, *, limit=None
     ):

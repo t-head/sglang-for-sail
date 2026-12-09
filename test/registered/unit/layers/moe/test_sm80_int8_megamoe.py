@@ -13,7 +13,13 @@ from sglang.srt.layers.moe.utils import resolve_shared_experts_config
 from sglang.srt.layers.quantization import w8a8_int8
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.model_loader import loader as model_loader
-from sglang.srt.models import deepseek_v4, glm4_moe
+from sglang.srt.models import (
+    deepseek_nextn,
+    deepseek_v4,
+    glm4_moe,
+    glm5_next,
+    glm5_next_nextn,
+)
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.runtime_context import (
     get_context,
@@ -642,6 +648,190 @@ class TestFullGlmSm80Int8MegaMoe(CustomTestCase):
                 )
 
 
+class TestGlm5NextSm80Int8MegaMoe(CustomTestCase):
+    """GLM-5.3-Flash ships a custom loader, so it must validate before packing."""
+
+    def setUp(self):
+        super().setUp()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(get_context().override_server_args(model_path="dummy"))
+        stack.enter_context(
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.AUTO,
+                a2a_backend=MoeA2ABackend.MEGAMOE,
+            )
+        )
+        stack.enter_context(
+            get_parallel().override(
+                moe_ep_size=1,
+                moe_ep_rank=0,
+                moe_tp_size=1,
+                moe_tp_rank=0,
+                tp_size=1,
+                tp_rank=0,
+            )
+        )
+        stack.enter_context(patch.object(w8a8_int8, "_is_sail", True))
+        stack.enter_context(patch.object(w8a8_int8, "get_device_sm", return_value=80))
+        stack.enter_context(
+            patch.object(
+                glm5_next,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True, device_sm=80),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                glm5_next_nextn,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True, device_sm=80),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                layer_module,
+                "create_moe_dispatcher",
+                return_value=SimpleNamespace(
+                    quant_config={}, set_quant_config=MagicMock()
+                ),
+            )
+        )
+        self.quant = W8A8Int8Config({})
+
+    def _experts(self, num_experts=2):
+        return layer_module.FusedMoE(
+            num_experts=num_experts,
+            hidden_size=4096,
+            intermediate_size=2048,
+            layer_id=0,
+            top_k=2,
+            quant_config=self.quant,
+            params_dtype=torch.bfloat16,
+        )
+
+    def _model(self):
+        cls = glm5_next.Glm5NextForConditionalGeneration
+        owner = cls.__new__(cls)
+        torch.nn.Module.__init__(owner)
+        owner.config = SimpleNamespace(
+            n_routed_experts=2,
+            hidden_size=4096,
+            moe_intermediate_size=2048,
+            num_hidden_layers=2,
+        )
+        owner.quant_config = self.quant
+        owner.num_fused_shared_experts = 0
+        owner.pp_group = SimpleNamespace(is_last_rank=True)
+        owner.model = torch.nn.Module()
+        block = torch.nn.Module()
+        block.mlp = torch.nn.Module()
+        block.mlp.experts = self._experts()
+        owner.model.layers = torch.nn.ModuleList([block])
+        return owner, block.mlp.experts
+
+    def _checkpoint(self):
+        for expert in range(2):
+            for projection, channels, width in (
+                ("gate_proj", 2048, 4096),
+                ("up_proj", 2048, 4096),
+                ("down_proj", 4096, 2048),
+            ):
+                name = f"model.layers.0.mlp.experts.{expert}.{projection}"
+                yield (
+                    name + ".weight",
+                    torch.full((channels, width), expert + 1, dtype=torch.int8),
+                )
+                yield (
+                    name + ".weight_scale",
+                    torch.full((channels,), (expert + 1) / 128, dtype=torch.float16),
+                )
+
+    def _load(self, owner, weights):
+        with (
+            patch.object(glm5_next.DeepseekV2WeightLoaderMixin, "post_load_weights"),
+            patch.object(
+                glm5_next.Glm5NextForConditionalGeneration,
+                "_prepare_fused_decode_layers",
+            ),
+        ):
+            owner.load_weights(weights)
+
+    def test_flash_loader_validates_before_packing(self):
+        owner, experts = self._model()
+        self._load(owner, self._checkpoint())
+        self.assertTrue(experts.w13_weight._sm80_int8_checkpoint_validated)
+        self.assertIsNone(experts.runner)
+        self.assertIsNone(experts.runner_backend)
+        self.assertTrue(torch.all(experts.w13_weight[1] == 2))
+        self.assertTrue(torch.all(experts.w2_weight_scale[1] == 2 / 128))
+        self.assertEqual(experts.w13_weight_scale.dtype, torch.float32)
+
+    def test_invalid_or_missing_payload_cannot_be_cast_or_packed(self):
+        for corruption in ("weight_dtype", "scale_shape", "missing_up_scale"):
+            with self.subTest(corruption=corruption):
+                owner, experts = self._model()
+                weights = list(self._checkpoint())
+                if corruption == "weight_dtype":
+                    weights[0] = (weights[0][0], weights[0][1].bfloat16())
+                    error = "INT8 weight"
+                elif corruption == "scale_shape":
+                    weights[1] = (weights[1][0], torch.ones(1))
+                    error = "channel scale"
+                else:
+                    weights.pop(3)
+                    error = "missing expert shards"
+                with self.assertRaisesRegex(ValueError, error):
+                    self._load(owner, weights)
+                self.assertFalse(experts.w13_weight._sm80_int8_checkpoint_validated)
+                with get_context().override_server_args(load_format="safetensors"):
+                    with self.assertRaisesRegex(ValueError, "validates checkpoint"):
+                        experts.quant_method.process_weights_after_loading(experts)
+
+    def test_shared_experts_remain_separate_even_when_enforced(self):
+        with get_context().override_server_args(enforce_shared_experts_fusion=True):
+            layout = resolve_shared_experts_config(
+                glm5_next.Glm5NextForConditionalGeneration,
+                SimpleNamespace(n_shared_experts=1),
+                self.quant,
+            )
+        self.assertTrue(layout.fusion_disabled)
+        self.assertEqual(layout.num_fused_shared_experts, 0)
+
+    def test_fusion_gate_preserves_other_backends(self):
+        cls = glm5_next.Glm5NextForConditionalGeneration
+        with get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE):
+            reason = cls.shared_experts_fusion_disable_reason(
+                SimpleNamespace(n_shared_experts=1), self.quant
+            )
+        self.assertNotIn("MegaMoE", reason or "")
+
+    def test_nextn_draft_keeps_shared_experts_separate(self):
+        with get_context().override_server_args(enforce_shared_experts_fusion=True):
+            layout = resolve_shared_experts_config(
+                glm5_next_nextn.Glm5NextForConditionalGenerationNextN,
+                SimpleNamespace(n_shared_experts=1),
+                self.quant,
+            )
+        self.assertTrue(layout.fusion_disabled)
+        self.assertEqual(layout.num_fused_shared_experts, 0)
+
+    def test_nextn_fusion_gate_preserves_other_backends(self):
+        cls = glm5_next_nextn.Glm5NextForConditionalGenerationNextN
+        with (
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE),
+            patch.object(
+                deepseek_nextn.DeepseekV3ForCausalLMNextN,
+                "shared_experts_fusion_disable_reason",
+                return_value="parent fusion contract",
+            ),
+        ):
+            reason = cls.shared_experts_fusion_disable_reason(
+                SimpleNamespace(n_shared_experts=1), self.quant
+            )
+        self.assertEqual(reason, "parent fusion contract")
+
+
 class TestSm80Int8MegaMoeCapacity(CustomTestCase):
     def _cfg(self, **overrides):
         fields = dict(
@@ -657,6 +847,7 @@ class TestSm80Int8MegaMoeCapacity(CustomTestCase):
             max_running_requests=192,
             speculative_algorithm="EAGLE",
             speculative_num_draft_tokens=6,
+            speculative_adaptive=False,
             speculative_eagle_topk=1,
             chunked_prefill_size=128,
             max_prefill_tokens=128,
@@ -701,7 +892,11 @@ class TestSm80Int8MegaMoeCapacity(CustomTestCase):
             mega_moe_hook.validate_mega_moe_token_budget_for_model(cfg)
 
     def test_full_target_and_draft_architectures_are_admitted(self):
-        for architecture in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"):
+        for architecture in (
+            "GlmMoeDsaForCausalLM",
+            "GlmMoeDsaForCausalLMNextN",
+            "Glm5NextForConditionalGeneration",
+        ):
             self._validate(self._cfg(), 8192, architecture)
         with self.assertRaisesRegex(ValueError, "requires GLM"):
             self._validate(self._cfg(), 8192, "DeepseekV3ForCausalLM")
