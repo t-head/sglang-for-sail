@@ -12,7 +12,7 @@ from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
 )
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4
-from sglang.srt.utils import is_sail
+from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -94,6 +94,22 @@ def _check_boundaries(heads):
 
 @unittest.skipUnless(is_sail() and torch.cuda.is_available(), "requires a PPU")
 class TestIndexQRoPEPackWeights(CustomTestCase):
+    @unittest.skipUnless(
+        is_sail() and torch.cuda.is_available() and get_device_sm() >= 89,
+        "requires SAIL SM89+",
+    )
+    def test_padded_token_stride(self):
+        torch.manual_seed(1234)
+        q, freqs, pos, weights, scale = make_index_q_inputs(17, 32, 64, torch.int32)
+        joint = q.new_full((q.size(0), 36864), float("nan"))
+        tail = joint[:, 32768:].unflatten(-1, q.shape[1:])
+        tail.copy_(q)
+        _assert_bytes_equal(
+            run_fused_index_q(tail, freqs, pos, weights, scale),
+            run_fused_index_q(q, freqs, pos, weights, scale),
+            "index-Q with joint projection stride",
+        )
+
     def test_shapes_and_position_dtypes(self):
         torch.manual_seed(1234)
         # Exercise empty dispatch, CTA tails and power-of-two/non-power-of-two
