@@ -1323,14 +1323,23 @@ class SchedulerBatchResultProcessor:
             next_token_ids = [[t] for t in ids]
 
         if batch.return_logprob:
-            next_token_logprobs = logits_output.next_token_logprobs.tolist()
-            if logits_output.next_token_top_logprobs_val:
-                logits_output.next_token_top_logprobs_val = _rows_to_lists(
-                    logits_output.next_token_top_logprobs_val
-                )
-                logits_output.next_token_top_logprobs_idx = _rows_to_lists(
-                    logits_output.next_token_top_logprobs_idx
-                )
+            packed_logprobs = logits_output.packed_decode_logprobs
+            if packed_logprobs is not None:
+                (
+                    next_token_logprobs,
+                    logits_output.next_token_top_logprobs_val,
+                    logits_output.next_token_top_logprobs_idx,
+                ) = packed_logprobs.unpack_after_copy()
+                logits_output.packed_decode_logprobs = None
+            else:
+                next_token_logprobs = logits_output.next_token_logprobs.tolist()
+                if logits_output.next_token_top_logprobs_val:
+                    logits_output.next_token_top_logprobs_val = _rows_to_lists(
+                        logits_output.next_token_top_logprobs_val
+                    )
+                    logits_output.next_token_top_logprobs_idx = _rows_to_lists(
+                        logits_output.next_token_top_logprobs_idx
+                    )
 
             if logits_output.next_token_token_ids_logprobs_val:
                 logits_output.next_token_token_ids_logprobs_val = _rows_to_lists(

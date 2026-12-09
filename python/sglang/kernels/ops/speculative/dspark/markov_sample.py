@@ -9,10 +9,17 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.sampling.topk import ppu_deepselect_topk
+from sglang.kernels.ops.speculative.dspark.compact_draft import (
+    CompactDraftProbs,
+    filter_markov_and_save_probs,
+)
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
-from sglang.srt.utils import is_npu
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_npu, is_sail
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 # Measured fastest for 1-64 rows, where the per-block Philox work sets latency.
 _BLOCK = 1024
@@ -34,35 +41,61 @@ def markov_sample_topk(
     key: int,
     offset: torch.Tensor,
     step: int,
-    logits_out: torch.Tensor,
+    logits_out: Optional[torch.Tensor],
+    compact_out: Optional[CompactDraftProbs] = None,
+    step_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Sample from a vocab-wide TopK, then truncate the temperature-scaled mass.
 
-    Keep the unscaled surviving logits so Verify's draft softmax sees exactly
-    this support. All intermediates have fixed shapes for graph replay.
+    Store either masked dense logits or the normalized compact distribution
+    that Verify will use. The output shapes are fixed for graph replay.
     """
     width = bias.shape[1]
     assert 0 < width <= base_logits.shape[1] and force_topk > 0
-    assert logits_out.shape == base_logits.shape
+    assert (logits_out is None) != (compact_out is None)
+    if logits_out is not None:
+        assert logits_out.shape == base_logits.shape
+        step_dtype = logits_out.dtype
+    assert step_dtype is not None
     # Match MarkovSampleStep's rounding before selecting candidates.
-    corrected = (base_logits[:, :width].float() + bias.float()).to(logits_out.dtype)
-    values, indices = torch.topk(corrected, min(force_topk, width), dim=-1, sorted=True)
+    corrected = (base_logits[:, :width].float() + bias.float()).to(step_dtype)
+    k = min(force_topk, width)
+    if (
+        _is_sail
+        and corrected.is_cuda
+        and corrected.dtype == torch.float32
+        and k == 1024
+        and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get()
+    ):
+        # Markov filtering and sampling use score order on the shortlist.
+        values, indices = ppu_deepselect_topk(corrected, k, sorted=True)
+        indices = indices.long()
+    else:
+        values, indices = torch.topk(corrected, k, dim=-1, sorted=True)
     greedy = (temperatures == 0).unsqueeze(1)
-    values = filter_markov_topk(values, temperatures, top_ks, top_ps)
 
     # Preserve the lowest-token-ID tie rule and a one-hot proposal for greedy
     # rows, even if topk chose a different tied token at the cutoff.
     greedy_ids = corrected.argmax(dim=-1, keepdim=True)
 
-    logits_out.fill_(-torch.inf)
-    logits_out.scatter_(1, indices, values.masked_fill(greedy, -torch.inf))
-    logits_out.scatter_(
-        1,
-        greedy_ids,
-        torch.where(
-            greedy, corrected.gather(1, greedy_ids), logits_out.gather(1, greedy_ids)
-        ),
-    )
+    if compact_out is not None:
+        values = filter_markov_and_save_probs(
+            values, indices, temperatures, top_ks, top_ps, greedy_ids, compact_out
+        )
+    else:
+        assert logits_out is not None
+        values = filter_markov_topk(values, temperatures, top_ks, top_ps)
+        logits_out.fill_(-torch.inf)
+        logits_out.scatter_(1, indices, values.masked_fill(greedy, -torch.inf))
+        logits_out.scatter_(
+            1,
+            greedy_ids,
+            torch.where(
+                greedy,
+                corrected.gather(1, greedy_ids),
+                logits_out.gather(1, greedy_ids),
+            ),
+        )
 
     picked = MarkovSampleStep.execute(
         base_logits=values,
@@ -71,7 +104,7 @@ def markov_sample_topk(
         key=key,
         offset=offset,
         step=step,
-        step_dtype=logits_out.dtype,
+        step_dtype=step_dtype,
         has_sampled_rows=True,
     )
     return torch.where(

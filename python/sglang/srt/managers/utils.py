@@ -228,6 +228,9 @@ class GenerationBatchResult:
         e.g., next_token_ids, logits outputs
         """
         if return_logprob:
+            packed_logprobs = self.logits_output.packed_decode_logprobs
+            if packed_logprobs is not None:
+                packed_logprobs.copy_to_host()
             if self.logits_output.next_token_logprobs is not None:
                 self.logits_output.next_token_logprobs = _async_d2h(
                     self.logits_output.next_token_logprobs

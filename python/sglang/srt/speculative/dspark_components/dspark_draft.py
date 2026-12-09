@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.compact_draft import CompactDraftProbs
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
@@ -77,6 +78,7 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    compact_probs: Optional[CompactDraftProbs] = None
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -253,8 +255,9 @@ def _draft_step(
     force_topk: int = 0,
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
+    compact_out: Optional[CompactDraftProbs] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    if logits_out is None and len(prev_tokens) == 1:
+    if not force_topk and logits_out is None and len(prev_tokens) == 1:
         # One greedy row, no logits kept: one kernel does the GEMV, add and argmax.
         w2_weight = markov_head.greedy_w2_weight()
         # The kernel reads one w2 row per base-logit column.
@@ -270,7 +273,7 @@ def _draft_step(
     )
     shard = markov_head.vocab_shard
     if force_topk:
-        assert shard is None and logits_out is not None
+        assert shard is None and (logits_out is not None or compact_out is not None)
         assert top_ks is not None and top_ps is not None
         return (
             markov_sample_topk(
@@ -284,6 +287,8 @@ def _draft_step(
                 offset=noise.offset,
                 step=step,
                 logits_out=logits_out,
+                compact_out=compact_out,
+                step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
             ),
             state,
         )
@@ -328,12 +333,18 @@ def draft_markov_block(
     preselect_topk: bool = False,
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
+    compact_out: Optional[CompactDraftProbs] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Returns the drafted tokens and the [bs, gamma, width] step logits, written
-    to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
-    shard with ``sharded_accept``. A greedy draft keeps no logits."""
+    """Return the drafted tokens and, for legacy sampling, the step logits.
+
+    When given ``compact_out``, write normalized shortlist probabilities
+    instead of retaining dense step logits. A greedy draft keeps neither.
+    """
     bs, gamma = base_logits.shape[:2]
-    if not greedy_draft and logits_out is None:
+    if compact_out is not None:
+        assert force_topk and not (preselect_topk or greedy_draft or sharded_accept)
+        assert logits_out is None
+    if not greedy_draft and logits_out is None and compact_out is None:
         width = step_logits_width(markov_head, base_logits.shape[-1], sharded_accept)
         logits_out = torch.empty(
             (bs, gamma, width),
@@ -376,11 +387,16 @@ def draft_markov_block(
             temperatures=step_temperatures,
             noise=noise,
             step=step,
-            logits_out=None if greedy_draft else logits_out[:, step],
+            logits_out=None
+            if greedy_draft or logits_out is None
+            else logits_out[:, step],
             sharded_accept=sharded_accept,
             force_topk=force_topk,
             top_ks=top_ks,
             top_ps=top_ps,
+            compact_out=None
+            if compact_out is None
+            else compact_out.take(slice(None), step),
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -404,12 +420,23 @@ def sample_draft_block(
     sharded_accept: bool = False,
     force_topk: int = 0,
     preselect_topk: bool = False,
+    compact_draft_probs: bool = False,
 ) -> DraftBlockResult:
     params = resolve_draft_params(
         sampling_info=sampling_info,
         bs=base_logits.shape[0],
         device=device,
         force_topk=force_topk,
+    )
+    compact_out = (
+        CompactDraftProbs.empty(
+            base_logits.shape[0],
+            base_logits.shape[1],
+            min(force_topk, markov_head.vocab_size),
+            base_logits.device,
+        )
+        if compact_draft_probs
+        else None
     )
     draft_tokens, step_logits = draft_markov_block(
         markov_head=markov_head,
@@ -425,17 +452,19 @@ def sample_draft_block(
         preselect_topk=preselect_topk,
         top_ks=params.top_ks,
         top_ps=params.top_ps,
+        compact_out=compact_out,
     )
     return DraftBlockResult(
         draft_tokens=draft_tokens,
         corrected_logits=(
-            None if greedy_draft else expect(_DRAFT_STEP_LOGITS, step_logits)
+            None if step_logits is None else expect(_DRAFT_STEP_LOGITS, step_logits)
         ),
         greedy_mask=params.greedy_mask,
         temperatures=params.temperatures,
         greedy_draft=greedy_draft,
         vocab_shard=markov_head.vocab_shard if sharded_accept else None,
         noise=noise if sharded_accept else None,
+        compact_probs=compact_out,
     )
 
 
@@ -463,6 +492,7 @@ class DraftBlockProposer:
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         force_topk: int = 0,
         preselect_topk: bool = False,
+        compact_draft_probs: bool = False,
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
@@ -477,6 +507,7 @@ class DraftBlockProposer:
         self._sharded_accept = sharded_accept
         self._force_topk = force_topk
         self._preselect_topk = preselect_topk
+        self._compact_draft_probs = compact_draft_probs
         self._noise = DraftNoise(
             key=draft_noise_key(random_seed),
             offset=torch.zeros(
@@ -593,7 +624,9 @@ class DraftBlockProposer:
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
-                    None if self._greedy_draft else draft_sampler.step_logits[:bs]
+                    None
+                    if draft_sampler.step_logits is None
+                    else draft_sampler.step_logits[:bs]
                 ),
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
@@ -604,6 +637,11 @@ class DraftBlockProposer:
                     else None
                 ),
                 noise=self._noise if self._sharded_accept else None,
+                compact_probs=(
+                    draft_sampler.compact_probs.take(slice(bs))
+                    if self._compact_draft_probs
+                    else None
+                ),
             )
             if draft_sampler.acceptance_features_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
@@ -632,6 +670,7 @@ class DraftBlockProposer:
                 sharded_accept=self._sharded_accept,
                 force_topk=self._force_topk,
                 preselect_topk=self._preselect_topk,
+                compact_draft_probs=self._compact_draft_probs,
             )
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(

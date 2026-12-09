@@ -617,6 +617,14 @@ class Envs:
     # Limit the unsharded Markov draft vocabulary before request-level
     # sampling. Zero preserves the regular full-vocab proposal distribution.
     SGLANG_DSPARK_DRAFT_FORCE_TOPK = EnvInt(0)
+    # Restrict both DSpark draft and target sampling to a fixed candidate set.
+    SGLANG_DSPARK_FORCE_TOPK = EnvInt(0)
+    # Use unsorted DeepSelect FP32 and a threshold sampler for PPU target Verify.
+    SGLANG_DSPARK_PPU_UNSORTED_TOPK = EnvBool(False)
+    # Carry the normalized Draft shortlist into forced Verify acceptance.
+    SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS = EnvBool(False)
+    # Use sorted PPU DeepSelect FP32 for forced Draft K1024 and returned Top-5.
+    SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5 = EnvBool(False)
     SGLANG_DSPARK_DRAFT_PRESELECT_TOPK = EnvBool(False)
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.

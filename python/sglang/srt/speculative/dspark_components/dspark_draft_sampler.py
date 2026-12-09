@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.compact_draft import CompactDraftProbs
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
@@ -56,6 +57,7 @@ class DsparkDraftSampler:
         markov_walker: Optional[MarkovWalker] = None,
         force_topk: int = 0,
         preselect_topk: bool = False,
+        compact_draft_probs: bool = False,
     ):
         self.model = model
         self.markov_head = model.markov_head
@@ -102,6 +104,16 @@ class DsparkDraftSampler:
         self.sharded_accept = sharded_accept
         self._force_topk = force_topk
         self._preselect_topk = preselect_topk
+        self.compact_probs = (
+            CompactDraftProbs.empty(
+                self.max_bs,
+                self.gamma,
+                min(force_topk, self.markov_head.vocab_size),
+                device,
+            )
+            if compact_draft_probs
+            else None
+        )
         self._noise = noise
         self._tp_sync = tp_sync
         # Staged before each replay.
@@ -267,7 +279,7 @@ class DsparkDraftSampler:
             noise=self._noise,
             tp_sync=self._tp_sync,
             logits_out=None
-            if self.greedy_draft
+            if self.greedy_draft or self.compact_probs is not None
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
@@ -275,6 +287,9 @@ class DsparkDraftSampler:
             preselect_topk=self._preselect_topk,
             top_ks=None if self.params.top_ks is None else self.params.top_ks[:bs],
             top_ps=None if self.params.top_ps is None else self.params.top_ps[:bs],
+            compact_out=None
+            if self.compact_probs is None
+            else self.compact_probs.take(slice(bs)),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
@@ -302,6 +317,7 @@ def maybe_build_draft_sampler(
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
     force_topk: int = 0,
     preselect_topk: bool = False,
+    compact_draft_probs: bool = False,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -341,6 +357,7 @@ def maybe_build_draft_sampler(
         markov_walker=markov_walker,
         force_topk=force_topk,
         preselect_topk=preselect_topk,
+        compact_draft_probs=compact_draft_probs,
     )
     if tp_rank == 0:
         logger.info(

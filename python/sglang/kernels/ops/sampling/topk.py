@@ -33,4 +33,29 @@ def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor
     return torch.topk(scores, k, dim=-1)
 
 
-__all__ = ["radix_topk"]
+def ppu_deepselect_topk(
+    scores: torch.Tensor, k: int, *, sorted: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select FP32 candidates with int32 indices using the PPU wheel."""
+    try:
+        from deep_select.interface import get_stride_requirement, topk
+    except ImportError as exc:
+        raise RuntimeError("PPU DeepSelect sampling requires its FP32 wheel.") from exc
+
+    alignment, _ = get_stride_requirement()
+    if scores.stride(1) != 1 or scores.stride(0) * scores.element_size() % alignment:
+        # Keep the vocabulary length in the view; pad only its backing stride.
+        width = scores.shape[1]
+        multiple = alignment // scores.element_size()
+        padded_width = ((width + multiple - 1) // multiple) * multiple
+        padded = scores.new_empty((scores.shape[0], padded_width))[:, :width]
+        padded.copy_(scores)
+        scores = padded
+    values, ids = topk(
+        scores, k, sorted=sorted, sorted_index=False, indices_type=torch.int32
+    )
+    assert values is not None
+    return values, ids
+
+
+__all__ = ["ppu_deepselect_topk", "radix_topk"]

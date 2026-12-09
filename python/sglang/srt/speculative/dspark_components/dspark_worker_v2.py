@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
-
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
@@ -57,6 +56,9 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
+)
+from sglang.srt.speculative.dspark_components.dspark_force_topk import (
+    write_forced_spec_logprobs,
 )
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
@@ -375,7 +377,34 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._draft_force_topk = envs.SGLANG_DSPARK_DRAFT_FORCE_TOPK.get()
+        self._force_topk = envs.SGLANG_DSPARK_FORCE_TOPK.get()
+        if envs.SGLANG_DSPARK_PPU_UNSORTED_TOPK.get() and self._force_topk != 1024:
+            raise ValueError(
+                "SGLANG_DSPARK_PPU_UNSORTED_TOPK requires SGLANG_DSPARK_FORCE_TOPK=1024."
+            )
+        if self._force_topk:
+            if (
+                self._force_topk < 0
+                or not is_sail()
+                or read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                or get_spec().speculative_use_block_verification
+            ):
+                raise ValueError(
+                    "SGLANG_DSPARK_FORCE_TOPK requires a positive k, SAIL, "
+                    "and static chain verification."
+                )
+            if self._draft_force_topk not in (0, self._force_topk):
+                raise ValueError("Draft and target force-top-k must match.")
+            self._draft_force_topk = self._force_topk
         self._draft_preselect_topk = envs.SGLANG_DSPARK_DRAFT_PRESELECT_TOPK.get()
+        self._compact_draft_probs = envs.SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS.get()
+        if self._compact_draft_probs and (
+            self._force_topk != 1024 or self._draft_preselect_topk
+        ):
+            raise ValueError(
+                "SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS requires "
+                "SGLANG_DSPARK_FORCE_TOPK=1024 and preselection disabled."
+            )
         if self._draft_force_topk < 0:
             raise ValueError("SGLANG_DSPARK_DRAFT_FORCE_TOPK must be nonnegative.")
         if self._draft_force_topk and (
@@ -440,6 +469,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             acceptance_estimator=self._acceptance_estimator,
             force_topk=self._draft_force_topk,
             preselect_topk=self._draft_preselect_topk,
+            compact_draft_probs=self._compact_draft_probs,
         )
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
@@ -748,6 +778,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             acceptance_estimator=self._acceptance_estimator,
             force_topk=self._draft_force_topk,
             preselect_topk=self._draft_preselect_topk,
+            compact_draft_probs=self._compact_draft_probs,
         )
 
     def clear_cache_pool(self):
@@ -1282,6 +1313,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                force_topk=self._force_topk,
             )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
@@ -1325,12 +1357,22 @@ class DSparkWorkerV2(BaseSpecWorker):
                 commit_lens=accept.commit_lens,
             )
         if batch.return_logprob:
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                accept.out_tokens.reshape(-1),
-                chain_stride=self.verify_num_draft_tokens,
-            )
+            if accept.forced_target is not None:
+                write_forced_spec_logprobs(
+                    accept.forced_target,
+                    batch,
+                    logits_output,
+                    accept.out_tokens,
+                    # PP relays the legacy logprob fields in its wire protocol.
+                    pack_output=get_parallel().pp_size == 1,
+                )
+            else:
+                compute_spec_logprobs(
+                    batch,
+                    logits_output,
+                    accept.out_tokens.reshape(-1),
+                    chain_stride=self.verify_num_draft_tokens,
+                )
 
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
@@ -1453,6 +1495,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         """An all-sampled static step the sampling-accept region reproduces exactly."""
         return (
             self._sampling_accept_graph is not None
+            and not self._force_topk
             and proposal_folded
             and self._verify_planner.mode_value == "static"
             and sampling_info is not None
