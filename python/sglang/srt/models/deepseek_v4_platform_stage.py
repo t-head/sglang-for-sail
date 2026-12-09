@@ -147,7 +147,12 @@ class NonCudaDecoderMixin:
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
             residual = state.residual
-            quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
+            quantized = (
+                []
+                if isinstance(state.input, mhc.HcQuantized)
+                or self.self_attn.accepts_mxfp8_swizzled_input()
+                else None
+            )
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
             precomputed = state.stats

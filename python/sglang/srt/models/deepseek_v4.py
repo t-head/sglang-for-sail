@@ -1743,6 +1743,15 @@ class MQALayer(MqaAttentionBase):
             self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
+        if _is_sail:
+            # Only the PPU Block32 DeepGEMM runner creates this buffer.
+            return (
+                self.use_mega_attention
+                and self.fuse_wqa_wkv
+                and get_platform().is_sm90
+                and getattr(self.wqkv_a, "weight_scale_inv_ppu_packed", None)
+                is not None
+            )
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
     def _wq_b_uses_flashinfer_mxfp8(self) -> bool:

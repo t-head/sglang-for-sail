@@ -49,12 +49,13 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail, is_xpu
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_is_sail = is_sail()
 
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
 _FUSED_MHC_TP_SIZES = (2, 4)
@@ -655,17 +656,52 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig, forward_batch: Optional[ForwardBatch]) -> bool:
+def _can_use_cp_prefill_mega_mhc(forward_batch: ForwardBatch) -> bool:
+    if (
+        not _is_sail
+        or not envs.SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL.get()
+        or is_in_prefill_graph_scope()
+    ):
+        return False
+
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+
+    # Interleave keeps the residual and MegaMoE input in the same local row
+    # order. MegaMoE uses the CP token bound to mask padded routes.
+    return is_interleave_extend(forward_batch) and get_moe_a2a_backend().is_megamoe()
+
+
+def _can_use_mega_mhc(
+    cfg: HcConfig, next_cfg: HcConfig, forward_batch: Optional[ForwardBatch]
+) -> bool:
     return (
         cfg.pre_from_prev
         and cfg.mult == 4
-        and not cfg.cp_prefill
         and not get_forward().sp_active
         and forward_batch is not None
+        and (
+            not (cfg.cp_prefill or next_cfg.cp_prefill)
+            or _can_use_cp_prefill_mega_mhc(forward_batch)
+        )
         and (
             can_use_mega_mhc_prefill(forward_batch)
             or can_use_mega_mhc_decode(forward_batch)
         )
+    )
+
+
+def _ppu_packed_sfa_supported(rows: int, cfg: HcConfig) -> bool:
+    if rows > 192 or cfg.hidden != 5120 or cfg.sinkhorn_iters != 20:
+        return False
+    import deep_gemm
+
+    return (
+        get_platform().is_sm90
+        and getattr(
+            getattr(deep_gemm, "_C", None), "supports_ppu_mhc_packed_sfa", False
+        )
+        and deep_gemm.get_num_sms() >= 80
     )
 
 
@@ -689,14 +725,26 @@ def _post_fusion(
         and next.hc.cfg.pre_from_prev
         and next.hc.cfg.mult == cfg.mult
         and next.hc.cfg.hidden == cfg.hidden
-        and not next.hc.cfg.cp_prefill
-        and _can_use_mega_mhc(cfg, forward_batch)
+        and _can_use_mega_mhc(cfg, next.hc.cfg, forward_batch)
         and y.shape[0] > 0
     ):
         next_hc = next.hc
         y_fp8 = y_sf = moe_input = None
+        packed_sfa = False
         if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
-            y_fp8, y_sf = empty_deepgemm_mxfp8_pair(*y.shape, y.device)
+            rows, hidden = y.shape
+            packed_sfa = _is_sail and _ppu_packed_sfa_supported(rows, next_hc.cfg)
+            if packed_sfa:
+                # Only scales are padded. The rank-4 output requests PPU TMA
+                # order directly from the small-M MegaMHC epilogue.
+                y_fp8 = y.new_empty(y.shape, dtype=torch.float8_e4m3fn)
+                # The packed epilogue overwrites all 40 words of each live
+                # row. WQKV_A uses the unpadded M from y_fp8, not the SF tile.
+                y_sf = y.new_empty(
+                    ((rows + 127) // 128, hidden // 128, 32, 4), dtype=torch.int32
+                )
+            elif not _is_sail or rows % 128 == 0:
+                y_fp8, y_sf = empty_deepgemm_mxfp8_pair(*y.shape, y.device)
         elif next.mega_moe_input is not None:
             moe_input = next.mega_moe_input(y)
         result = try_mhc_mega_boundary(
@@ -722,6 +770,16 @@ def _post_fusion(
             # Pre belongs to this post; input/stats belong to the next rows.
             # Existing take_rows/with_residual/release own their lifecycle.
             if y_fp8 is not None:
+                if packed_sfa:
+                    y_sf = y_sf.view(-1, y.shape[1] // 128)
+                elif _is_sail:
+                    # MegaMHC emits column-major UE8M0 words. Only the small
+                    # scale matrix needs the PPU 128-row TMA permutation.
+                    from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                        pack_ppu_gemm_scales,
+                    )
+
+                    y_sf = pack_ppu_gemm_scales(y_sf)
                 return HcState(
                     updated, pre, HcQuantized(normalized, (y_fp8, y_sf)), stats
                 )

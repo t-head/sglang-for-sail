@@ -1567,10 +1567,28 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     deepgemm_supported = weight.ndim == 2 and _deepgemm_block_fp8_supported(
         weight.shape, block_size, output_dtype
     )
+    ppu_packed = (
+        input_scale is not None
+        and _is_sail
+        and deepgemm_supported
+        and list(block_size) == [32, 32]
+        and weight_scale.dtype == torch.int32
+        and input_scale.dtype == torch.int32
+        and input.ndim == 2
+        and input.shape[1] == weight.shape[1]
+        and input.shape[1] % 128 == 0
+        and input.shape[0] > 0
+        and input_scale.shape == (
+            (input.shape[0] + 127) // 128 * 128,
+            input.shape[1] // 128,
+        )
+        and input_scale.is_contiguous()
+        and input_scale.device == input.device
+    )
     if input_scale is not None:
         if input_scale.dtype == torch.int32:
             # Packed activation scales cannot go through the Triton fallback.
-            if not (
+            if not ppu_packed and not (
                 deepgemm_supported
                 and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
                 and list(block_size) == [128, 128]
@@ -1590,8 +1608,9 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             )
         assert input.dtype == torch.float8_e4m3fn
     # TODO: https://github.com/sgl-project/sglang/pull/6890#issuecomment-2943395737
-    if not deepgemm_supported or _ue8m0_deepgemm_skips_block32(
-        block_size, weight_scale, input_scale
+    if not ppu_packed and (
+        not deepgemm_supported
+        or _ue8m0_deepgemm_skips_block32(block_size, weight_scale, input_scale)
     ):
         # fall back to triton
         # If weight_scale is in UE8M0 packed format (int32), convert back to float32

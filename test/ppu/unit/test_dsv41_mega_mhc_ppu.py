@@ -6,6 +6,7 @@ The FP32 reference follows DeepGEMM's third-party/tilelang_ops/ref_mhc.py.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,9 +53,14 @@ class TestMegaMHCPPU(CustomTestCase):
         hc_eps,
         norm_eps,
         sinkhorn_iters,
+        *,
+        cp_prefill=False,
+        batch=None,
     ):
         mhc = self.mhc
-        cfg = mhc.HcConfig(4, sinkhorn_iters, hc_eps, rms_eps, x.shape[1], True, False)
+        cfg = mhc.HcConfig(
+            4, sinkhorn_iters, hc_eps, rms_eps, x.shape[1], True, cp_prefill
+        )
         norm = SimpleNamespace(
             weight=weight,
             variance_epsilon=norm_eps,
@@ -65,12 +71,34 @@ class TestMegaMHCPPU(CustomTestCase):
         next_boundary = mhc.make_boundary(norm, accepts_mxfp8=False, hc=hc)
         with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
             state = mhc._post_fusion(
-                hc, x, residual, (pre, post, comb), next_boundary, self.batch
+                hc, x, residual, (pre, post, comb), next_boundary, batch or self.batch
             )
         self.assertIs(state.pre, pre)
         self.assertIsInstance(state.input, mhc.HcNormed, "valid inputs must fuse")
         self.assertIsNotNone(state.stats, "the next sublayer must receive its stats")
         return state
+
+    def test_eager_interleave_cp_matches_reference(self):
+        from sglang.srt.layers import moe
+        from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=InterleaveContextParallelMetadata(),
+        )
+        args = self.make_inputs(65)
+        with (
+            self.envs.SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL.override(True),
+            patch.object(
+                moe, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+        ):
+            actual = self.boundary(
+                *args, 1e-6, 1e-6, 1e-6, 10, cp_prefill=True, batch=batch
+            )
+        self.assert_numerics(self.flatten_result(actual), self.reference(args))
 
     def make_inputs(self, rows):
         torch = self.torch

@@ -627,10 +627,18 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
+            # Fuse only the intra-stage attention -> FFN handoff. Draft
+            # attention does not consume target-side quantized inputs.
             boundary_mhc_fusions=False,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
+        )
+        self.ppu_draft_moe_boundary = (
+            _is_sail
+            and _is_cuda
+            and config.hc_pre_from_prev_sublayer
+            and config.model_type == "deepseek_v41"
         )
         self.stage_id = stage_id
         self.dim = config.hidden_size

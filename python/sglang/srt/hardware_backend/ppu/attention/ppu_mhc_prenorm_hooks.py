@@ -7,10 +7,9 @@ the DeepGEMM tf32 prenorm projection, without modifying the community source.
 Registered hooks:
 
 1. ``DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache`` (AROUND) — the
-   community gate only builds the tf32/bf16 weight split on SM90/SM100, so PPU
-   keeps the plain Triton projection. The hook builds the tf32 split there and
-   rebinds the hyper-connections; the bf16x3 compensated Triton projection is
-   skipped because it is fixed to 16 K slices and PPU DeepGEMM has no split-k.
+   hook prepares each mHC weight for the PPU DeepGEMM path and rebinds the
+   hyper-connections. SM89/SM90 pass the FP32 weight to a single projection.
+   Other PPU architectures keep the compensated hi/lo weights.
 2. ``sglang.srt.models.deepseek_v4_mhc._mix_stats_impl`` (AROUND) — for
    prefill-sized batches, compute the triplet with
    ``hc_mix_stats_sinkhorn_deepgemm`` (one K slice) instead of the separate
@@ -41,7 +40,15 @@ def _build_tf32_parts(layer) -> None:
 
     if not callable(getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)):
         return
-    from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
+    from sglang.kernels.ops.layernorm.mhc import (
+        ppu_single_call_hc_prenorm_supported,
+        split_tf32_hc_weight,
+    )
+
+    if ppu_single_call_hc_prenorm_supported():
+        layer._hc_attn_tf32_parts = layer.hc_attn_fn.data.contiguous()
+        layer._hc_ffn_tf32_parts = layer.hc_ffn_fn.data.contiguous()
+        return
 
     layer._hc_attn_tf32_parts = split_tf32_hc_weight(layer.hc_attn_fn.data)
     layer._hc_ffn_tf32_parts = split_tf32_hc_weight(layer.hc_ffn_fn.data)

@@ -181,9 +181,14 @@ class HcReadCall(HcRead):
 
     @property
     def next_boundary(self):
-        if not self.layer.boundary_mhc_fusions or (
-            self.attention and self.layer.engram is not None
-        ):
+        if not self.layer.boundary_mhc_fusions:
+            if self.attention or not getattr(self.layer, "ppu_draft_moe_boundary", False):
+                return None
+            if not get_moe_a2a_backend().is_megamoe() or not mhc.can_use_mega_mhc_decode(
+                self.batch
+            ):
+                return None
+        if self.attention and self.layer.engram is not None:
             return None
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc
         return mhc.make_boundary(
@@ -227,7 +232,11 @@ class HcReadCall(HcRead):
             mhc.fork_stats_stream(stream)
             quantized = (
                 []
-                if self.attention and layer.self_attn.accepts_mxfp8_swizzled_input()
+                if self.attention
+                and (
+                    isinstance(residual.input, mhc.HcQuantized)
+                    or layer.self_attn.accepts_mxfp8_swizzled_input()
+                )
                 else None
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc

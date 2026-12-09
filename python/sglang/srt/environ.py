@@ -1898,6 +1898,8 @@ class Envs:
     # Kill switch for GLM's unshifted H4096 MegaMHC boundary only; shifted DSV4.1
     # prefill/decode and the original GLM fallback are unaffected. Default False.
     SGLANG_DISABLE_GLM_MEGA_MHC = EnvBool(False)
+    # Allow eager interleave CP prefill with MegaMoE to fuse the MegaMHC boundary.
+    SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
