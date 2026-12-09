@@ -10,7 +10,9 @@ alone does not support SAIL. Unsupported inputs/APIs leave the existing path int
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
+import re
 
 import torch
 
@@ -75,6 +77,56 @@ def _mega_mhc_supported() -> bool:
     return _mega_mhc_kernel() is not None
 
 
+def _kernel_signature_names(kernel) -> tuple:
+    """Keyword names the bound kernel accepts, or ``None`` when unavailable.
+
+    pybind11 exposes the full signature in ``__doc__`` but ``inspect.signature``
+    raises on some builds, so a failed inspection is not "no support"."""
+    try:
+        return tuple(inspect.signature(kernel).parameters)
+    except (TypeError, ValueError):
+        return None
+
+
+def _doc_has_keyword(doc: str, name: str) -> bool:
+    return re.search(r"\b" + re.escape(name) + r"\b\s*[:=,]?", doc) is not None
+
+
+@functools.cache
+def mega_mhc_capabilities() -> tuple[bool, bool]:
+    """(per-token FP8 output, MXFP4 output) for this DeepGEMM wheel on SAIL SM89+.
+
+    Old wheels lack the newer ``y_token_sf`` / ``y_fp4`` / ``y_fp4_sf`` kwargs; the
+    probe never attempts a launch, so a missing capability falls back cleanly."""
+    if not (_is_sail and get_device_sm() >= 89):
+        return False, False
+    kernel = _mega_mhc_kernel()
+    if kernel is None:
+        return False, False
+    names = _kernel_signature_names(kernel)
+    if names is not None:
+        return "y_token_sf" in names, ("y_fp4" in names and "y_fp4_sf" in names)
+    doc = kernel.__doc__ or ""
+    return _doc_has_keyword(doc, "y_token_sf"), (
+        _doc_has_keyword(doc, "y_fp4") and _doc_has_keyword(doc, "y_fp4_sf")
+    )
+
+
+def can_use_mega_mhc_token_fp8(forward_batch, rows: int) -> bool:
+    return (
+        rows > 0
+        and forward_batch is not None
+        and _is_sail
+        and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()
+        and get_device_sm() >= 89
+        and mega_mhc_capabilities()[0]
+        and (
+            can_use_mega_mhc_prefill(forward_batch)
+            or can_use_mega_mhc_decode(forward_batch)
+        )
+    )
+
+
 def mhc_mega_boundary(
     x,
     residual,
@@ -92,6 +144,9 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    y_token_sf=None,
+    y_fp4=None,
+    y_fp4_sf=None,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -99,7 +154,9 @@ def mhc_mega_boundary(
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
     Before CUDA graph capture, warm each execution stream to initialize
     DeepGEMM's per-stream barriers. ``y_fp8`` / ``y_gemm_sf`` also receive the
-    normed rows as a DeepGEMM MXFP8 pair. Failures after dispatch propagate:
+    normed rows as a DeepGEMM MXFP8 pair; ``y_fp8`` / ``y_token_sf`` as a
+    per-token E4M3+FP32 pair; ``y_fp4`` / ``y_fp4_sf`` as packed MXFP4 that the
+    W4A4 ``SymmBuffer`` consumes in place. Failures after dispatch propagate:
     never retry against possibly written buffers.
     """
     kernel = _mega_mhc_kernel()
@@ -114,8 +171,19 @@ def mhc_mega_boundary(
     next_comb = torch.empty_like(comb)
     y_routed_sf = y_shared_sf = None
     shared_sf_block_m = 0
+    # Optional outputs are forwarded only when set, so an older wheel that lacks
+    # them never sees an unexpected keyword.
+    extra_kwargs = {}
+    if y_token_sf is not None:
+        assert y_fp8 is not None and y_gemm_sf is None and moe_input is None
+        extra_kwargs["y_token_sf"] = y_token_sf
+    if y_fp4 is not None or y_fp4_sf is not None:
+        assert y_fp4 is not None and y_fp4_sf is not None
+        assert moe_input is None
+        extra_kwargs["y_fp4"] = y_fp4
+        extra_kwargs["y_fp4_sf"] = y_fp4_sf
     if moe_input is not None:
-        assert y_fp8 is None
+        assert y_fp8 is None and y_fp4 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
     # DeepGEMM's shifted BF16 API; FP8/SF outputs remain optional so attention
     # and MoE keep their own quantization contracts, including MXFP8 swizzling.
@@ -147,6 +215,7 @@ def mhc_mega_boundary(
         y_routed_sf=y_routed_sf,
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
+        **extra_kwargs,
     )
     return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
 
@@ -168,6 +237,9 @@ def try_mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    y_token_sf=None,
+    y_fp4=None,
+    y_fp4_sf=None,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -199,6 +271,53 @@ def try_mhc_mega_boundary(
         return None
     if not _mega_mhc_supported():
         return None
+    # 810E (AC_PPU0010) supports BF16 output only; the capability probe gates it.
+    if _is_sail and get_device_sm() < 89 and (y_fp8 is not None or y_fp4 is not None):
+        return None
+    if y_fp8 is None:
+        if y_gemm_sf is not None or y_token_sf is not None:
+            return None
+    elif (y_gemm_sf is not None) + (y_token_sf is not None) != 1:
+        # DeepGEMM accepts exactly one FP8 scale-factor output with y_fp8.
+        return None
+    supports_token_fp8, supports_mxfp4 = mega_mhc_capabilities()
+    if y_token_sf is not None:
+        if (
+            y_fp8 is None
+            or y_gemm_sf is not None
+            or moe_input is not None
+            or not supports_token_fp8
+            or y_fp8.shape != (rows, hidden)
+            or y_fp8.dtype != torch.float8_e4m3fn
+            or y_fp8.device != x.device
+            or not y_fp8.is_contiguous()
+            or y_token_sf.shape not in ((rows, 1), (rows,))
+            or y_token_sf.dtype != torch.float32
+            or y_token_sf.device != x.device
+            or not y_token_sf.is_contiguous()
+        ):
+            return None
+    if y_fp4 is not None or y_fp4_sf is not None:
+        fp4_sf_ok = y_fp4_sf is not None and (
+            (y_fp4_sf.dtype == torch.uint8 and y_fp4_sf.shape == (rows, hidden // 32))
+            or (
+                y_fp4_sf.dtype == torch.uint16
+                and y_fp4_sf.shape == (rows, hidden // 64)
+            )
+        )
+        if (
+            not supports_mxfp4
+            or y_fp4 is None
+            or not fp4_sf_ok
+            or moe_input is not None
+            or y_fp4.shape != (rows, hidden // 2)
+            or y_fp4.dtype != torch.uint8
+            or y_fp4.device != x.device
+            or not y_fp4.is_contiguous()
+            or y_fp4_sf.device != x.device
+            or not y_fp4_sf.is_contiguous()
+        ):
+            return None
     return mhc_mega_boundary(
         x,
         residual,
@@ -216,4 +335,7 @@ def try_mhc_mega_boundary(
         y_fp8=y_fp8,
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
+        y_token_sf=y_token_sf,
+        y_fp4=y_fp4,
+        y_fp4_sf=y_fp4_sf,
     )
