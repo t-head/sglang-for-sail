@@ -14596,6 +14596,195 @@ exit 0
             )
             self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
 
+    def test_evalscope_wheels_verification_emits_clear_diagnostics_on_truncation(self):
+        import hashlib
+
+        result = dict(fast_result(), model="glm-5.3")
+        truncated_line = hashlib.sha256(b"full\n").hexdigest() + "  dummy.whl\n"
+        for (
+            case,
+            setup_fn,
+            expected_err,
+            expected_log_lines,
+            forbidden_log_lines,
+            forbidden_stdout_tokens,
+        ) in (
+            (
+                "missing_sha256sums",
+                lambda ew: (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8"),
+                "evalscope-wheels SHA256SUMS is missing or empty",
+                (),
+                (),
+                (),
+            ),
+            (
+                "truncated_wheel",
+                lambda ew: (
+                    (ew / "dummy.whl").write_text("partial\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+                ("- checksum mismatch: dummy.whl",),
+                ("missing wheel: dummy.whl",),
+                (),
+            ),
+            (
+                "missing_and_unexpected_wheel",
+                lambda ew: (
+                    (ew / "extra.whl").write_text("extra\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+                ("- missing wheel: dummy.whl", "- unexpected wheel: extra.whl"),
+                (),
+                (),
+            ),
+            (
+                "non_wheel_manifest_entry_not_opened",
+                lambda ew: (
+                    (ew / "dummy.whl").write_text("full\n", encoding="utf-8"),
+                    (ew / "non_wheel_probe.txt").write_text(
+                        "secret\n", encoding="utf-8"
+                    ),
+                    (ew / "non_wheel_probe.txt").chmod(0o000),
+                    (ew / "SHA256SUMS").write_text(
+                        truncated_line + "0" * 64 + "  non_wheel_probe.txt\n",
+                        encoding="utf-8",
+                    ),
+                ),
+                "expected 2 entries, found 1 wheel file(s)",
+                ("non-wheel or invalid manifest entry",),
+                ("open or read", "Permission denied", "missing wheel: dummy.whl"),
+                ("non_wheel_probe.txt",),
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw_root:
+                root = Path(raw_root).resolve()
+                staging = root / "staging"
+                staging.mkdir(mode=0o700)
+                ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
+                    root, staging
+                )
+                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+                (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                    "# stub\n", encoding="utf-8"
+                )
+                (ws / "wheels").mkdir(parents=True, exist_ok=True)
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                    encoding="utf-8",
+                )
+                ew = ws / "evalscope-wheels"
+                ew.mkdir(parents=True, exist_ok=True)
+                setup_fn(ew)
+                (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+                (fake_bin / "kubectl").chmod(0o755)
+                try:
+                    prep = subprocess.run(
+                        [
+                            "bash",
+                            str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                            "--prepare",
+                        ],
+                        cwd=ws,
+                        env={
+                            **env,
+                            "TIER": "model_sanity",
+                            "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                            "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                finally:
+                    probe = ew / "non_wheel_probe.txt"
+                    if probe.exists():
+                        probe.chmod(0o600)
+                self.assertNotEqual(prep.returncode, 0)
+                self.assertIn(expected_err, prep.stdout)
+                for token in forbidden_stdout_tokens:
+                    self.assertNotIn(token, prep.stdout)
+                if expected_log_lines or forbidden_log_lines:
+                    launcher_logs = list((root / "scratch").glob("**/launcher.log"))
+                    self.assertTrue(launcher_logs)
+                    log_text = launcher_logs[0].read_text(encoding="utf-8")
+                    for line in expected_log_lines:
+                        self.assertIn(line, log_text)
+                    for line in forbidden_log_lines:
+                        self.assertNotIn(line, log_text)
+                self.assertNotIn("ready", _parse_github_output(gh_out))
+
+        wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        checked_jobs = 0
+        verify_scripts = set()
+        for job_name in (
+            "recipe-sanity",
+            "recipe-sanity-810e",
+            "recipe-sanity-multinode",
+        ):
+            steps = wf["jobs"][job_name]["steps"]
+            names = [s.get("name") for s in steps]
+            idx = names.index("Fetch the isolated evaluator wheelhouse")
+            self.assertEqual(names[idx - 1], "Clean stale evaluator wheelhouse target")
+            self.assertEqual(steps[idx - 1].get("if"), "env.TIER == 'model_sanity'")
+            self.assertEqual(steps[idx].get("id"), "fetch-evalscope-wheels")
+            self.assertEqual(steps[idx].get("if"), "env.TIER == 'model_sanity'")
+            self.assertIn(steps[idx].get("continue-on-error"), (True, "true"))
+            self.assertEqual(names[idx + 1], "Verify evaluator wheelhouse download")
+            self.assertEqual(steps[idx + 1].get("id"), "verify-evalscope-wheels")
+            self.assertEqual(steps[idx + 1].get("if"), "env.TIER == 'model_sanity'")
+            verify_run = steps[idx + 1].get("run", "")
+            self.assertIn("steps.fetch-evalscope-wheels.outcome", verify_run)
+            verify_scripts.add(verify_run)
+            self.assertEqual(
+                names[idx + 2], "Retry fetching the isolated evaluator wheelhouse"
+            )
+            self.assertNotIn(steps[idx + 2].get("continue-on-error"), (True, "true"))
+            self.assertEqual(
+                steps[idx + 2].get("if"),
+                "env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'",
+            )
+            checked_jobs += 1
+        self.assertEqual(checked_jobs, 3)
+        self.assertEqual(len(verify_scripts), 1)
+        verify_tpl = next(iter(verify_scripts))
+        for outcome, expect_ok, expect_exists in (
+            ("failure", "false", False),
+            ("success", "true", True),
+        ):
+            with (
+                self.subTest(verify_outcome=outcome),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                td_path = Path(td)
+                ew = td_path / "evalscope-wheels"
+                ew.mkdir()
+                (ew / "dummy.whl").write_text("full\n", encoding="utf-8")
+                (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8")
+                gh_out = td_path / "gh_out.txt"
+                gh_out.write_text("", encoding="utf-8")
+                script = verify_tpl.replace(
+                    "${{ steps.fetch-evalscope-wheels.outcome }}", outcome
+                )
+                res = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=td_path,
+                    env={**os.environ, "GITHUB_OUTPUT": str(gh_out)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(_parse_github_output(gh_out).get("ok"), expect_ok)
+                self.assertEqual(ew.exists(), expect_exists)
+
 
 if __name__ == "__main__":
     unittest.main()
