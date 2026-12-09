@@ -113,14 +113,16 @@ def is_layer_skipped(
     # proj_name: q_proj
     proj_name = prefix.split(".")[-1]
 
-    # Fused layers like gate_up_proj or qkv_proj will not be fused
-    # in the safetensors checkpoint. So, we convert the name
-    # from the fused version to unfused + check to make sure that
-    # each shard of the fused layer has the same scheme.
+    # Exclusions may name the whole fused module or its checkpoint shards.
+    # Honor whole-module exclusions first; otherwise require all shards
+    # to agree on whether quantization is skipped.
     effective_fused = (
         fused_mapping if proj_name in fused_mapping else _FALLBACK_FUSED_SHARDS
     )
     if proj_name in effective_fused:
+        # A whole-module exclusion applies regardless of checkpoint storage layout.
+        if any(_module_path_match(ignored, prefix) for ignored in ignored_layers):
+            return True
         shard_prefixes = [
             prefix.replace(proj_name, shard_proj_name)
             for shard_proj_name in effective_fused[proj_name]
