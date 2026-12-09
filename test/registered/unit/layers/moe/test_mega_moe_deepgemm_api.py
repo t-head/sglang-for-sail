@@ -1979,14 +1979,18 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             self.assertIs(trace[-1], current)
             return x[:, :2] * 2, None
 
+        weights = torch.ones((2, 1))
+        ids = torch.zeros((2, 1), dtype=torch.int32)
         owner = SimpleNamespace(
             _ep_front_eligible=False,
+            _use_mega_moe=True,
             use_latent_moe=True,
             alt_stream=side,
             gate=gate,
-            topk=lambda x, logits: (logits,),
+            topk=lambda x, logits: topk_module.StandardTopKOutput(weights, ids, logits),
             routed_expert_down_proj=down,
         )
+        registered = []
         with (
             patch("sglang.srt.models.kimi_k3._is_sail", True),
             patch(
@@ -1995,13 +1999,27 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             ),
             patch("torch.cuda.current_stream", return_value=current),
             patch("torch.cuda.stream", side_effect=use_stream),
-            patch.object(torch.Tensor, "record_stream"),
+            patch.object(
+                torch.Tensor,
+                "record_stream",
+                lambda tensor, stream: registered.append((tensor, stream)),
+            ),
         ):
-            (scores,), routed = KimiK3MoE._ep_front_overlap(owner, inputs)
-            torch.testing.assert_close(scores, inputs.sum(-1))
+            routes, routed = KimiK3MoE._ep_front_overlap(owner, inputs)
+            torch.testing.assert_close(routes.router_logits, inputs.sum(-1))
             torch.testing.assert_close(routed, inputs[:, :2] * 2)
             side.wait_stream.assert_called_once_with(current)
             current.wait_stream.assert_called_once_with(side)
+            self.assertEqual(len(registered), 2)
+            self.assertIs(registered[0][0], weights)
+            self.assertIs(registered[1][0], ids)
+            self.assertTrue(all(stream is current for _, stream in registered))
+
+            owner._use_mega_moe = False
+            registered.clear()
+            routes, _ = KimiK3MoE._ep_front_overlap(owner, inputs)
+            self.assertEqual(len(registered), 3)
+            self.assertIs(registered[-1][0], routes.router_logits)
 
         with patch("sglang.srt.models.kimi_k3._is_sail", False):
             self.assertIsNone(KimiK3MoE._ep_front_overlap(owner, inputs))

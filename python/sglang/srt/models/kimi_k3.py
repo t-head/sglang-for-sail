@@ -1372,7 +1372,11 @@ class KimiK3MoE(nn.Module):
         # Top-k tensors were allocated on alt_stream but are consumed by the
         # routed experts on current_stream. Tell the caching allocator about
         # that lifetime before alt_stream is reused for the shared experts.
-        for value in topk_output:
+        if _is_sail and self._use_mega_moe:
+            consumed = (topk_output.topk_weights, topk_output.topk_ids)
+        else:
+            consumed = topk_output
+        for value in consumed:
             if isinstance(value, torch.Tensor):
                 value.record_stream(current_stream)
         return topk_output, routed_input
