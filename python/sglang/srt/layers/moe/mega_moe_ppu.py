@@ -10,17 +10,17 @@ always mirrors the packed weights.
 
 from __future__ import annotations
 
+import inspect
 from typing import Optional
 
 import torch
 
 _DEFAULT_MMA_TYPE = "fp8xfp4"
 
-# Legacy DeepGEMM entry-point names with the ppu0017_* fallback used by newer
-# builds. The quant layer records which family the weights were packed for.
+# mega_moe.py enters this backend only on SAIL SM90. Never mix the two ABIs.
 _PPU_MEGA_MOE_KERNELS = {
-    "fp4xfp4": ("fp4_fp4_mega_moe", "ppu0017_fp4_fp4_mega_moe"),
-    "fp8xfp4": ("fp8_fp4_mega_moe", "ppu0017_fp8_fp4_mega_moe"),
+    "fp4xfp4": "ppu0017_fp4_fp4_mega_moe",
+    "fp8xfp4": "ppu0017_fp8_fp4_mega_moe",
 }
 
 
@@ -36,29 +36,108 @@ def _ppu_mega_moe_mma_type(experts) -> Optional[str]:
     return mma_type
 
 
-def _ppu_mega_moe_kernel(deep_gemm, mma_type: str):
-    names = _PPU_MEGA_MOE_KERNELS.get(mma_type)
-    if names is None:
+def _supports_shared_api(deep_gemm, mma_type):
+    # The unprefixed functions in multi-arch wheels have different ABIs.
+    if mma_type not in _PPU_MEGA_MOE_KERNELS:
+        return False
+    if mma_type == "fp4xfp4":
+        ext = getattr(deep_gemm, "_C", None)
+        if not (
+            callable(getattr(ext, "ppu0017_mega_moe_pre_dispatch", None))
+            and hasattr(getattr(ext, "QuantMode", None), "MXFP8")
+        ):
+            return False
+    kernel = _ppu_mega_moe_kernel(deep_gemm, mma_type)
+    transform = getattr(deep_gemm, "ppu0017_transform_weights_for_mega_moe", None)
+    try:
+        params = inspect.signature(kernel).parameters
+        return (
+            "sym_buffer" in inspect.signature(transform).parameters
+            and "shared_l1_weights" in params
+            and "shared_l2_weights" in params
+            and (mma_type != "fp4xfp4" or "shared_input" in params)
+            and callable(getattr(deep_gemm, "ppu0017_mega_moe_pre_dispatch", None))
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _shared_pair(linear, n, k):
+    # Preserve the original dense parameters for above-cap fallback.
+    if getattr(linear, "weight", None) is None:
         return None
-    for name in names:
-        kernel = getattr(deep_gemm, name, None)
-        if kernel is not None:
-            return kernel
-    return None
+    w = linear.weight.detach()
+    sf = getattr(linear, "weight_scale_inv", None)
+    if (
+        w.shape != (n, k)
+        or w.dtype != torch.float8_e4m3fn
+        or sf is None
+        or sf.device != w.device
+        or sf.dtype != torch.float32
+        or sf.shape != (n // 32, k // 32)
+        or getattr(linear, "bias", None) is not None
+    ):
+        return None
+    sf = sf.detach()
+    bits = sf.contiguous().view(torch.int32)
+    normal = (bits >= 0x00800000) & (bits <= 0x7F000000) & ((bits & 0x007FFFFF) == 0)
+    if not (normal | (bits == 0x00400000)).all().item():
+        return None
+    return w.contiguous(), sf.repeat_interleave(32, dim=0).contiguous()
 
 
-def _ppu_mega_moe_pre_dispatch(deep_gemm):
-    fn = getattr(deep_gemm, "mega_moe_pre_dispatch", None)
-    if fn is None:
-        fn = getattr(deep_gemm, "ppu0017_mega_moe_pre_dispatch")
-    return fn
+def prepare_ppu_shared_experts(moe, get_buffer):
+    """Pack one replicated Block32 expert before graph capture."""
+    import deep_gemm
+
+    mma = _ppu_mega_moe_mma_type(moe.experts)
+    shared = getattr(moe, "shared_experts", None)
+    h, i = moe.config.hidden_size, moe.config.moe_intermediate_size
+    if (
+        shared is None
+        or moe.n_shared_experts != 1
+        or moe.num_fused_shared_experts != 0
+        or not moe.shared_experts_is_fp8
+        or (h, i) != (5120, 2304)
+        or shared.swiglu_limit != moe.experts.moe_runner_config.swiglu_limit
+        or not _supports_shared_api(deep_gemm, mma)
+    ):
+        return False
+    first = _shared_pair(shared.gate_up_proj, 2 * i, h)
+    second = _shared_pair(shared.down_proj, h, i)
+    if first is None or second is None:
+        return False
+    buf = get_buffer(moe, num_shared_experts=1)
+    moe.mega_shared_l1_weights, moe.mega_shared_l2_weights = (
+        deep_gemm.ppu0017_transform_weights_for_mega_moe(first, second, sym_buffer=buf)
+    )
+    return True
 
 
-def _ppu_transform_weights_for_mega_moe(deep_gemm):
-    fn = getattr(deep_gemm, "transform_weights_for_mega_moe", None)
-    if fn is None:
-        fn = getattr(deep_gemm, "ppu0017_transform_weights_for_mega_moe")
-    return fn
+def _shared_fp8_input(deep_gemm, rows, buf):
+    # Pre-dispatch must not overwrite MegaGate routes. Give its unused route
+    # outputs private storage, and use exactly the MXFP8 workspace scale order.
+    n, h = rows.shape
+    x = rows.new_empty((n, h), dtype=torch.float8_e4m3fn)
+    sf = rows.new_empty((n, h // 128), dtype=torch.int32)
+    if n:
+        ids, weights = buf.topk_idx[:n], buf.topk_weights[:n]
+        deep_gemm._C.ppu0017_mega_moe_pre_dispatch(
+            rows.contiguous(),
+            ids,
+            weights,
+            x,
+            sf,
+            torch.empty_like(ids),
+            torch.empty_like(weights),
+            deep_gemm._C.QuantMode.MXFP8,
+        )
+    return x, sf
+
+
+def _ppu_mega_moe_kernel(deep_gemm, mma_type: str):
+    name = _PPU_MEGA_MOE_KERNELS.get(mma_type)
+    return getattr(deep_gemm, name, None) if name else None
 
 
 def is_ppu_mega_moe_available(experts) -> bool:
@@ -69,11 +148,9 @@ def is_ppu_mega_moe_available(experts) -> bool:
         import deep_gemm
     except ImportError:
         return False
-    has_dispatch = (
-        getattr(deep_gemm, "mega_moe_pre_dispatch", None) is not None
-        or getattr(deep_gemm, "ppu0017_mega_moe_pre_dispatch", None) is not None
+    return callable(_ppu_mega_moe_kernel(deep_gemm, mma_type)) and callable(
+        getattr(deep_gemm, "ppu0017_mega_moe_pre_dispatch", None)
     )
-    return _ppu_mega_moe_kernel(deep_gemm, mma_type) is not None and has_dispatch
 
 
 def build_ppu_mega_moe_experts_weights(experts) -> None:
@@ -107,7 +184,7 @@ def build_ppu_mega_moe_experts_weights(experts) -> None:
         w2_sf = w2_sf.float()
 
     experts.mega_l1_weights, experts.mega_l2_weights = (
-        _ppu_transform_weights_for_mega_moe(deep_gemm)(
+        deep_gemm.ppu0017_transform_weights_for_mega_moe(
             (w13, w13_sf), (w2, w2_sf), activation="swiglu", mma_type=mma_type
         )
     )
@@ -120,43 +197,62 @@ def build_ppu_mega_moe_experts_weights(experts) -> None:
 def run_ppu_mega_routed(
     experts,
     hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
+    topk_ids: Optional[torch.Tensor],
+    topk_weights: Optional[torch.Tensor],
     buf,
     num_tokens: int,
     *,
     hidden_size: int,
+    input_in_buffer: bool = False,
+    routing_in_buffer: bool = False,
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    shared_input=None,
 ) -> torch.Tensor:
     import deep_gemm
 
     mma_type = _ppu_mega_moe_mma_type(experts)
     assert mma_type in _PPU_MEGA_MOE_KERNELS, mma_type
     assert buf.mma_type == mma_type, (buf.mma_type, mma_type)
+    shared = shared_l1_weights is not None
+    if (
+        shared != (shared_l2_weights is not None)
+        or getattr(buf, "num_shared_experts", 0) != int(shared)
+        or (shared_input is not None and (not shared or mma_type != "fp4xfp4"))
+    ):
+        raise ValueError("PPU shared weights and workspace must agree")
     kernel = _ppu_mega_moe_kernel(deep_gemm, mma_type)
     assert kernel is not None, mma_type
 
-    x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
-    if routed_scaling_factor != 1.0:
-        topk_weights = topk_weights * routed_scaling_factor
-
-    _ppu_mega_moe_pre_dispatch(deep_gemm)(
-        x,
-        topk_ids,
-        topk_weights,
-        buf.x,
-        buf.x_sf,
-        buf.topk_idx,
-        buf.topk_weights,
-        num_tokens,
-        group_size=32,
-        mma_type=mma_type,
-    )
+    if routing_in_buffer:
+        assert input_in_buffer and routed_scaling_factor == 1.0
+    else:
+        assert topk_ids is not None and topk_weights is not None
+        if routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * routed_scaling_factor
+        if input_in_buffer:
+            # The regular router can still supply top-k after a MegaGate fallback.
+            buf.topk_idx[:num_tokens].copy_(topk_ids)
+            buf.topk_weights[:num_tokens].copy_(topk_weights)
+        else:
+            deep_gemm.ppu0017_mega_moe_pre_dispatch(
+                hidden_states.contiguous(),
+                topk_ids.contiguous(),
+                topk_weights.contiguous(),
+                buf.x,
+                buf.x_sf,
+                buf.topk_idx,
+                buf.topk_weights,
+                num_tokens,
+                group_size=32,
+                mma_type=mma_type,
+            )
     y = torch.empty(
-        (max(num_tokens, 1), hidden_size),
+        (num_tokens if shared else max(num_tokens, 1), hidden_size),
         dtype=torch.bfloat16,
-        device=x.device,
+        device=hidden_states.device,
     )
     kernel_kwargs = {
         "activation": "swiglu",
@@ -166,6 +262,14 @@ def run_ppu_mega_routed(
         # The native MXFP4 kernel takes no recipe/fast_math knobs.
         kernel_kwargs["recipe"] = (1, 1, 32)
         kernel_kwargs["fast_math"] = True
+    if shared:
+        kernel_kwargs.update(
+            shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights
+        )
+        if mma_type == "fp4xfp4":
+            if shared_input is None:
+                shared_input = _shared_fp8_input(deep_gemm, hidden_states, buf)
+            kernel_kwargs["shared_input"] = shared_input
     kernel(
         y,
         experts.mega_l1_weights,

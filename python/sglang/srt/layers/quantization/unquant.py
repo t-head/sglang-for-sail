@@ -180,13 +180,12 @@ def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None
 
 
 # Counters used as evidence for the DeepGEMM bf16 dense route:
-#   hit      - the DeepGEMM kernel was called successfully
 #   fallback - the switch is on but the shape/dtype gate did not match; every
 #              bias-carrying layer lands here by construction
 #              (see _is_k_major_bf16_dense), behaviour is acblas
 #   error    - the kernel raised and we fell back; this is a DEFECT signal and
 #              must be 0 in a validation run
-_SAIL_BF16_DENSE_STATS = {"hit": 0, "fallback": 0, "error": 0}
+_SAIL_BF16_DENSE_STATS = {"fallback": 0, "error": 0}
 
 
 def _sail_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -229,17 +228,6 @@ def _sail_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tens
         exc.__cause__ = None
         exc.__context__ = None
         return F.linear(x, weight)
-    _SAIL_BF16_DENSE_STATS["hit"] += 1
-    # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
-    # validation; keep the message and cadence stable.
-    if _SAIL_BF16_DENSE_STATS["hit"] <= 20 or _SAIL_BF16_DENSE_STATS["hit"] % 500 == 0:
-        logger.warning(
-            "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
-            _SAIL_BF16_DENSE_STATS["hit"],
-            m,
-            weight.shape[0],
-            weight.shape[1],
-        )
     return out.view(*x_shapes[:-1], -1)
 
 

@@ -262,16 +262,36 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
 
 def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
-    # DeepGEMM's in-kernel shared expert takes FP8 weights on SM100 fp8xfp4 only.
+    if not get_moe_a2a_backend().is_megamoe() or not getattr(
+        moe.experts, "_mega_moe_weights_built", False
+    ):
+        return False
+    if _is_sail and _device_sm == 90:
+        # PPU validates the shared weights and DeepGEMM ABI during preparation.
+        return True
     return (
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS.get()
-        and get_moe_a2a_backend().is_megamoe()
-        and getattr(moe.experts, "_mega_moe_weights_built", False)
-        and is_sm100_supported()
+        is_sm100_supported()
         and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
         and moe.shared_experts_is_fp8
         and moe.shared_experts_weight_block_size is not None
         and moe.shared_experts_weight_block_size[1] % 32 == 0
+    )
+
+
+def prepare_mega_moe_shared_experts(moe: DeepseekV2MoE) -> None:
+    if not should_fuse_mega_moe_shared_experts(moe):
+        return
+    if _is_sail and _device_sm == 90:
+        from sglang.srt.layers.moe.mega_moe_ppu import prepare_ppu_shared_experts
+
+        if not prepare_ppu_shared_experts(moe, _mega_moe_buffer):
+            _MEGA_HIT_LOGGER.warning(
+                "PPU shared expert unavailable for %s, using separate MLP",
+                getattr(moe, "prefix", ""),
+            )
+        return
+    moe.mega_shared_l1_weights, moe.mega_shared_l2_weights = (
+        build_mega_moe_shared_weights(moe.shared_experts)
     )
 
 
@@ -294,6 +314,7 @@ def forward_mega_moe(
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
         moe.alt_stream is not None
+        and not (_is_sail and fused_shared)
         and (fused_shared or moe.num_fused_shared_experts == 0)
         and num_tokens > 0
         and get_is_capture_mode()
@@ -321,9 +342,13 @@ def forward_mega_moe(
     return y
 
 
-def _mega_moe_buffer(moe: DeepseekV2MoE):
+def _mega_moe_buffer(moe: DeepseekV2MoE, *, num_shared_experts=None):
     from sglang.srt.runtime_context import get_parallel
 
+    if num_shared_experts is None:
+        num_shared_experts = (
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
+        )
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
         num_experts=moe.experts.num_experts,
@@ -333,9 +358,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
         num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
         hidden=moe.config.hidden_size,
         intermediate_hidden=moe.config.moe_intermediate_size,
-        num_shared_experts=(
-            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
-        ),
+        num_shared_experts=num_shared_experts,
         mma_type=_mega_moe_mma_type(moe.experts),
     )
 
@@ -348,14 +371,19 @@ class MegaMoeInput(NamedTuple):
     num_tokens: int
     x: torch.Tensor
     routed_sf: torch.Tensor
-    shared_sf: torch.Tensor
+    shared_sf: Optional[torch.Tensor]
     shared_block_m: int
+    shared_x: Optional[torch.Tensor] = None
 
     def views(self):
-        return (self.x, self.routed_sf, self.shared_sf, self.shared_block_m)
+        views = (self.x, self.routed_sf, self.shared_sf, self.shared_block_m)
+        return views if self.shared_x is None else (*views, self.shared_x)
 
     def mark(self, rows: torch.Tensor) -> None:
-        setattr(rows, MEGA_MOE_INPUT_TAG, (self.buf, self.num_tokens))
+        tag = (self.buf, self.num_tokens)
+        if self.shared_x is not None:
+            tag += ((self.shared_x, self.shared_sf),)
+        setattr(rows, MEGA_MOE_INPUT_TAG, tag)
 
 
 def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
@@ -366,6 +394,46 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
 def mega_moe_input_target(
     moe: DeepseekV2MoE, hidden_states: torch.Tensor, forward_batch
 ) -> Optional[MegaMoeInput]:
+    if _is_sail:
+        # Both formats use contiguous packed UE8M0 words for K32 groups.
+        n, hidden = hidden_states.shape
+        mma = _mega_moe_mma_type(moe.experts)
+        if not (
+            _device_sm == 90
+            and mma in ("fp4xfp4", "fp8xfp4")
+            and n > 0
+            and should_use_mega_moe(moe, hidden_states)
+        ):
+            return None
+        fp4 = mma == "fp4xfp4"
+        if fp4:
+            import deep_gemm
+
+            if hidden != 5120 or not getattr(
+                getattr(deep_gemm, "_C", None), "supports_ppu_mhc_mxfp4", False
+            ):
+                return None
+        buf = _mega_moe_buffer(moe)
+        x, sf = buf.x[:n], buf.x_sf[:n]
+        if not (
+            x.dtype == (torch.int8 if fp4 else torch.float8_e4m3fn)
+            and x.shape == (n, hidden // 2 if fp4 else hidden)
+            and x.is_contiguous()
+            and sf.dtype == torch.int32
+            and sf.shape == (n, hidden // 128)
+            and sf.is_contiguous()
+        ):
+            return None
+        if fp4:
+            if moe.mega_shared_l1_weights is not None and getattr(
+                deep_gemm._C, "supports_ppu_mhc_dual_output", False
+            ):
+                shared_x = x.new_empty((n, hidden), dtype=torch.float8_e4m3fn)
+                return MegaMoeInput(buf, n, x, sf, torch.empty_like(sf), 0, shared_x)
+            return MegaMoeInput(buf, n, x, sf, None, 0)
+        # The FP8 API requires a shared scale output even for separate experts.
+        shared_sf = sf.new_empty((hidden // 128, ceil_div(n, 128) * 128)).T
+        return MegaMoeInput(buf, n, x, sf, shared_sf[:n], 128)
     if not (
         should_use_mega_gate(moe, hidden_states, forward_batch)
         and get_moe_a2a_backend().is_megamoe()
@@ -415,13 +483,14 @@ def _run_mega_routed(
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
-        # CUDA fp8xfp4 can skip the top-k copy (kCopyTopk); PPU pre-dispatch
-        # still requires explicit top-k tensors.
-        buf = (
-            _mega_moe_buffer(moe)
-            if not _is_sail and _mega_moe_mma_type(moe.experts) == "fp8xfp4"
-            else None
-        )
+        buf = None
+        if _is_sail:
+            if hasattr(hidden_states, MEGA_MOE_INPUT_TAG):
+                candidate = _mega_moe_buffer(moe)
+                if _mega_moe_input_in_buffer(hidden_states, candidate, num_tokens):
+                    buf = candidate
+        elif _mega_moe_mma_type(moe.experts) == "fp8xfp4":
+            buf = _mega_moe_buffer(moe)
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             routing = run_mega_gate(
                 moe, hidden_states, input_ids_global, buf, forward_batch
@@ -532,9 +601,16 @@ def run_mega_routed_experts(
         activation=activation,
     )
 
+    ppu_input_ready = (
+        _is_sail
+        and _device_sm == 90
+        and mma_type in ("fp4xfp4", "fp8xfp4")
+        and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+    )
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32
     if routing_in_buffer:
-        assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp4"
+        assert num_tokens > 0
+        assert ppu_input_ready if _is_sail else mma_type == "fp8xfp4"
         topk_ids_in = topk_weights_in = None
     elif num_tokens > 0:
         topk_ids_in = topk_ids.to(topk_ids_dtype)
@@ -543,12 +619,8 @@ def run_mega_routed_experts(
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
 
-    if _is_sail and _device_sm == 90 and not routing_in_buffer:
-        if num_shared_experts:
-            raise ValueError(
-                "PPU MegaMoE does not fuse shared experts (num_shared_experts=0 "
-                "required); keep shared-expert fusion disabled."
-            )
+    if _is_sail and _device_sm == 90:
+        tag = getattr(hidden_states, MEGA_MOE_INPUT_TAG, ()) if ppu_input_ready else ()
         from sglang.srt.layers.moe.mega_moe_ppu import run_ppu_mega_routed
 
         return run_ppu_mega_routed(
@@ -559,6 +631,11 @@ def run_mega_routed_experts(
             buf,
             num_tokens,
             hidden_size=hidden_size,
+            input_in_buffer=ppu_input_ready,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            shared_input=tag[2] if len(tag) == 3 else None,
+            routing_in_buffer=routing_in_buffer,
             activation_clamp=activation_clamp,
             routed_scaling_factor=routed_scaling_factor,
         )

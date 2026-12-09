@@ -5798,8 +5798,7 @@ class DeepseekV4ForCausalLM(nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (
-            build_mega_moe_shared_weights,
-            should_fuse_mega_moe_shared_experts,
+            prepare_mega_moe_shared_experts,
         )
 
         # The only deployments whose fused-collective gates can fire; registration
@@ -5818,12 +5817,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                 and module._supports_ppu_fp8_wo_a()
             ):
                 module._prepare_ppu_fp8_wo_a_weight()
-            if isinstance(
-                module, deepseek_v2.DeepseekV2MoE
-            ) and should_fuse_mega_moe_shared_experts(module):
-                module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
-                    build_mega_moe_shared_weights(module.shared_experts)
-                )
+            if isinstance(module, deepseek_v2.DeepseekV2MoE):
+                prepare_mega_moe_shared_experts(module)
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(

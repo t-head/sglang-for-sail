@@ -304,7 +304,7 @@ class DeepGemmRunnerInput(RunnerInput):
     # Number of activation elements sharing one scale along K.
     # Records the actual input quantization group, independently of weight scales.
     activation_scale_block_size: Optional[int] = None
-    # PPU SM90 W4A4 DeepEP normal: run the TP dual-fused pipeline on the
+    # PPU SM90 DeepEP normal: run the TP dual-fused pipeline on the
     # dispatched recv rows instead of the expert-contiguous nopad GEMMs.
     use_fused: bool = False
 
@@ -488,14 +488,18 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     SGLANG_PROFILE_NVTX_PRINT_TOPID
                     and not torch.cuda.is_current_stream_capturing()
                 ):
-                    num_recv_tokens_per_expert = (
-                        runner_input.masked_m
-                        if runner_input.use_masked_gemm
-                        else torch.bincount(
-                            runner_input.m_indices[runner_input.m_indices >= 0],
+                    if runner_input.use_masked_gemm:
+                        num_recv_tokens_per_expert = runner_input.masked_m
+                    else:
+                        ids = (
+                            running_state["topk_ids"]
+                            if runner_input.use_fused
+                            else runner_input.m_indices
+                        )
+                        num_recv_tokens_per_expert = torch.bincount(
+                            ids[ids >= 0],
                             minlength=self.config.num_local_experts,
                         )
-                    )
                     token_counts_list = (
                         num_recv_tokens_per_expert.flatten().cpu().tolist()
                     )
@@ -1076,7 +1080,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         running_state: dict,
     ) -> torch.Tensor:
         hidden_states = runner_input.hidden_states
-        all_tokens = running_state["all_tokens"]
+        if runner_input.use_fused:
+            topk_ids = running_state["topk_ids"].to(torch.int32)
+            all_tokens = topk_ids.numel()
+        else:
+            all_tokens = running_state["all_tokens"]
         hidden_states_device = running_state["hidden_states_device"]
         hidden_states_shape = running_state["hidden_states_shape"]
         m_indices = runner_input.m_indices
@@ -1098,7 +1106,23 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             dtype=torch.bfloat16,
         )
 
-        if not _is_sail:
+        if runner_input.use_fused:
+            # Both GEMMs use the same route order. Only GEMM1 expands tokens.
+            block_m, experts, sorted_ids, blocks = (
+                deep_gemm_wrapper.moe_align_block_size(hidden_states, w13_weight, topk_ids)
+            )
+            deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused(
+                (hidden_states, None),
+                (w13_weight, None),
+                gateup_output,
+                sorted_ids,
+                experts,
+                blocks,
+                block_m=block_m,
+                topk=topk_ids.shape[1],
+                bias=quant_info.b13,
+            )
+        elif not _is_sail:
             deep_gemm_wrapper.grouped_gemm_nt_bf16_contig(
                 hidden_states,
                 w13_weight,
@@ -1165,7 +1189,19 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=hidden_states_device,
                 dtype=torch.bfloat16,
             )
-        if not _is_sail:
+        if runner_input.use_fused:
+            deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused(
+                (down_input, None),
+                (w2_weight, None),
+                down_output,
+                sorted_ids,
+                experts,
+                blocks,
+                block_m=block_m,
+                topk=1,
+                bias=quant_info.b2,
+            )
+        elif not _is_sail:
             deep_gemm_wrapper.grouped_gemm_nt_bf16_contig(
                 down_input,
                 w2_weight,
@@ -3160,8 +3196,12 @@ def pre_permute_deepep_normal_to_deep_gemm(
     ) = dispatch_output
     assert runner_config.activation in ("silu", "situ")
 
-    if _is_sail and _device_sm == 90 and (quant_info.use_fp8 or quant_info.use_mxfp4):
-        # PPU1.7 FP8/W4A4 DeepEP normal: skip the expert-contiguous scatter and
+    if _is_sail and _device_sm == 90 and (
+        quant_info.w13_weight.dtype == torch.bfloat16
+        or quant_info.use_fp8
+        or quant_info.use_mxfp4
+    ):
+        # PPU1.7 BF16/FP8/W4A4 DeepEP normal: skip the expert-contiguous scatter and
         # reuse the TP dual-fused pipeline (moe_align + gather-read fused
         # GEMMs + route-order ep_gather). The dispatched recv layout -- [R, K]
         # rows plus topk_ids [R, topk] holding local expert ids and -1 for
@@ -3338,7 +3378,7 @@ def post_permute_deep_gemm_to_deepep_normal(
     hidden_states = runner_output.hidden_states
     topk_ids = running_state["topk_ids"]
     topk_weights = running_state["topk_weights"]
-    # None on the PPU SM90 W4A4 fused path: the runner output is already in
+    # None on the PPU SM90 fused path: the runner output is already in
     # route order (token * topk + slot), which ep_gather indexes directly.
     output_index = running_state.get("output_index")
 

@@ -114,9 +114,16 @@ def mhc_mega_boundary(
     next_comb = torch.empty_like(comb)
     y_routed_sf = y_shared_sf = None
     shared_sf_block_m = 0
+    quant_kwargs = {}
     if moe_input is not None:
         assert y_fp8 is None
-        y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
+        y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input[:4]
+        if _is_sail and y_fp8.dtype == torch.int8:
+            # Packed E2M1 goes directly to the routed input, two values per byte.
+            quant_kwargs["y_fp4"] = y_fp8
+            y_fp8 = moe_input[4] if len(moe_input) == 5 else None
+    # DeepGEMM's shifted BF16 API; FP8/SF outputs remain optional so attention
+    # and MoE keep their own quantization contracts, including MXFP8 swizzling.
     kernel(
         x=x,
         residual=residual,
@@ -145,6 +152,7 @@ def mhc_mega_boundary(
         y_routed_sf=y_routed_sf,
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
+        **quant_kwargs,
     )
     return (
         updated,
@@ -183,6 +191,13 @@ def try_mhc_mega_boundary(
         return None
     if pre is None and (
         envs.SGLANG_DISABLE_GLM_MEGA_MHC.get() or not _is_sail or hidden != 4096
+    ):
+        return None
+    if (
+        _is_sail
+        and moe_input is not None
+        and moe_input[0].dtype == torch.int8
+        and (hidden != 5120 or sinkhorn_iters != 20)
     ):
         return None
     tensors = (

@@ -25,8 +25,8 @@ from sglang.srt.utils import is_sail, print_info_once
 
 _is_sail = is_sail()
 _FALLBACK_MSG = "MegaGate fallback: the regular router keeps routing"
-# DeepGEMM bf16_mega_gate scores one token block per launch.
-_MEGA_GATE_MAX_ROWS = 2048
+# PPU17 launches multiple token blocks up to mega_gate_layout::kNumMaxTokens.
+_PPU17_MEGA_GATE_MAX_ROWS = 1 << 20
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
 
@@ -87,6 +87,11 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
+def _mega_gate_rows_supported(rows: int) -> bool:
+    limit = _PPU17_MEGA_GATE_MAX_ROWS if _is_sail and _device_sm == 90 else 2048
+    return 0 < rows <= limit
+
+
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
         return False
@@ -102,10 +107,15 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
         (
             mode.is_decode()
             or mode.is_target_verify()
-            or (_is_sail and _device_sm == 90 and mode == ForwardMode.EXTEND)
+            or (
+                _is_sail
+                and _device_sm == 90
+                and mode
+                in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL)
+            )
         )
         and moe.mega_gate_supported
-        and 0 < hidden_states.shape[0] <= _MEGA_GATE_MAX_ROWS
+        and _mega_gate_rows_supported(hidden_states.shape[0])
         and not get_forward().sp_active
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
@@ -317,7 +327,7 @@ def maybe_mega_gate_topk(
         return None
     if (
         not _is_sail
-        or not 0 < hidden_states.shape[0] <= _MEGA_GATE_MAX_ROWS
+        or not _mega_gate_rows_supported(hidden_states.shape[0])
         or get_forward().sp_active
     ):
         return None
