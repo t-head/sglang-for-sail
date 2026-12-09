@@ -782,6 +782,7 @@ class TboForwardBatchPreparer:
             "orig_seq_lens",  # only used by qwen-1m, thus not care
             "return_pooled_hidden_states",
             "reuse_dsa_topk_indices",  # forward-level flag, inherited by both child batches
+            "cp_disabled",  # both children keep the parent's CP opt-out
         ]:
             output_dict[key] = getattr(batch, key)
 

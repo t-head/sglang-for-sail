@@ -266,18 +266,17 @@ class EagerRunner(BaseRunner):
 
         forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
 
-        cp_active = is_cp_active(forward_batch)
-        if cp_active and (
+        forward_batch.cp_disabled = (
             model_runner.is_draft_worker
             and not get_parallel().enable_cp_tp_group_sharing
             and getattr(model_runner.model, "prepare_cp_inputs", None) is None
-        ):
-            # Models without a CP boundary (e.g. EAGLE draft towers) run the
-            # batch unsharded: their token counts sit far below the CP
-            # strategy's minimum, and they lack the pp_group/logits delegation
-            # the CP extend runner requires.
-            cp_active = False
+        )
+        if forward_batch.cp_disabled:
+            # Draft prefill may be long enough for the target's CP strategy,
+            # but a model without a CP boundary must keep the full batch.
+            # Publish the fallback before DSA metadata/indexer planning too.
             forward_batch.attn_cp_metadata = None
+        cp_active = is_cp_active(forward_batch)
         if cp_active:
             prepare_cp_forward(forward_batch)
 
