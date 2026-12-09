@@ -274,14 +274,21 @@ def packed_decode(
 
 
 @cache
-def supports_indexed_prefill() -> bool:
+def _prefill_parameters() -> frozenset[str]:
     from pla.prefill.flashkdapro import flashkda_fwd
 
     try:
-        params = inspect.signature(flashkda_fwd).parameters
+        return frozenset(inspect.signature(flashkda_fwd).parameters)
     except (TypeError, ValueError):
-        return False
-    return {"state_pool", "state_indices", "raw_cu_seqlens"} <= params.keys()
+        return frozenset()
+
+
+def supports_prefill_host_offsets() -> bool:
+    return "raw_cu_seqlens" in _prefill_parameters()
+
+
+def supports_indexed_prefill() -> bool:
+    return {"state_pool", "state_indices", "raw_cu_seqlens"} <= _prefill_parameters()
 
 
 def prefill(

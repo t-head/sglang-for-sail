@@ -61,11 +61,17 @@ class TestSailKdaIndexedPrefill(CustomTestCase):
             self.assertIsNot(seen[2], seen[0])
             self.assertEqual(seen[2].tolist(), [True, False])
 
-    def test_indexed_prefill_reuses_host_offsets_and_updates_only_live_slots(self):
+    def test_prefill_reuses_host_offsets_for_indexed_and_compact_state(self):
         query = torch.ones((1, 5, 1, 2), dtype=torch.bfloat16)
         offsets = torch.tensor([0, 3, 5], dtype=torch.int32)
         slots = torch.tensor([1, 3], dtype=torch.int32)
-        metadata = SimpleNamespace(pla_prefill_host_offsets=None)
+
+        def new_metadata():
+            return SimpleNamespace(
+                pla_prefill_host_offsets=None, pla_prefill_indexed_state_eligible=None
+            )
+
+        metadata = new_metadata()
         pool = torch.zeros((4, 1, 2, 2))
         kernel = kda_flashkda.SailFlashKDAKernel()
         launches = []
@@ -79,14 +85,16 @@ class TestSailKdaIndexedPrefill(CustomTestCase):
             else:
                 kwargs["final_state"].copy_(kwargs["initial_state"] + 1)
 
-        def extend(req_slots, seq_lens=(3, 2), forward_metadata=metadata):
+        def extend(
+            req_slots, seq_lens=(3, 2), forward_metadata=metadata, state_pool=pool
+        ):
             return kernel.extend(
                 query,
                 query,
                 query,
                 query,
                 torch.zeros((1, 5, 1)),
-                ssm_states=pool,
+                ssm_states=state_pool,
                 cache_indices=slots,
                 query_start_loc=offsets,
                 A_log=torch.zeros(1),
@@ -100,6 +108,11 @@ class TestSailKdaIndexedPrefill(CustomTestCase):
         with (
             patch.object(kda_flashkda.sail_kda, "pla_enabled", return_value=True),
             patch.object(
+                kda_flashkda.sail_kda,
+                "supports_prefill_host_offsets",
+                return_value=True,
+            ) as supports_host_offsets,
+            patch.object(
                 kda_flashkda.sail_kda, "supports_indexed_prefill", return_value=True
             ) as supports_indexed,
             patch.object(kda_flashkda.sail_kda, "prefill", side_effect=prefill),
@@ -108,15 +121,48 @@ class TestSailKdaIndexedPrefill(CustomTestCase):
             torch.testing.assert_close(extend(slots, seq_lens=None), query)
             self.assertEqual(launches[0]["raw_cu_seqlens"], (0, 3, 5))
             self.assertIs(launches[0]["raw_cu_seqlens"], launches[1]["raw_cu_seqlens"])
-            duplicate = SimpleNamespace(pla_prefill_host_offsets=None)
+            duplicate = new_metadata()
             extend(torch.tensor([1, 1]), forward_metadata=duplicate)
             self.assertIn("initial_state", launches[-1])
-            self.assertIsNone(duplicate.pla_prefill_host_offsets)
+            self.assertEqual(launches[-1]["raw_cu_seqlens"], (0, 3, 5))
+            self.assertFalse(duplicate.pla_prefill_indexed_state_eligible)
+
+            # Strided pools use compact state with the same host plan across layers.
+            backing = torch.zeros((4, 2, 1, 2, 2))
+            strided_pool = backing[:, 0]
+            compact = new_metadata()
+            for seq_lens in ((3, 2), None):
+                output = extend(
+                    slots, seq_lens, forward_metadata=compact, state_pool=strided_pool
+                )
+                torch.testing.assert_close(output, query)
+                self.assertIn("initial_state", launches[-1])
+                self.assertEqual(launches[-1]["raw_cu_seqlens"], (0, 3, 5))
+                self.assertIs(launches[-1]["cu_seqlens"], offsets)
+            self.assertIs(
+                launches[-2]["raw_cu_seqlens"], launches[-1]["raw_cu_seqlens"]
+            )
+            self.assertEqual(strided_pool[:, 0, 0, 0].tolist(), [0.0, 2.0, 0.0, 2.0])
+            self.assertEqual(torch.count_nonzero(backing[:, 1]).item(), 0)
+
             supports_indexed.return_value = False
             extend(slots)
             self.assertIn("initial_state", launches[-1])
+            self.assertEqual(launches[-1]["raw_cu_seqlens"], (0, 3, 5))
+
+            with patch.object(
+                kda_flashkda, "is_in_breakable_cuda_graph", return_value=True
+            ):
+                extend(slots, state_pool=strided_pool)
+                self.assertNotIn("raw_cu_seqlens", launches[-1])
+
+            supports_host_offsets.return_value = False
+            extend(slots, state_pool=strided_pool)
+            self.assertNotIn("raw_cu_seqlens", launches[-1])
+            self.assertEqual(launches[-1]["cu_seqlens"].dtype, torch.int64)
 
         self.assertEqual(pool[:, 0, 0, 0].tolist(), [0.0, 4.0, 0.0, 4.0])
+        self.assertEqual(strided_pool[:, 0, 0, 0].tolist(), [0.0, 4.0, 0.0, 4.0])
 
 
 if __name__ == "__main__":

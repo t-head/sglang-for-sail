@@ -101,8 +101,9 @@ class ForwardMetadata:
     # GDN prefill on packed copies of a strided state pool: built by the first
     # layer that stages and shared by the rest of the forward.
     prefill_state_staging: Optional["PoolStaging"] = None
-    # Host offsets for the PLA indexed-state KDA prefill path, shared by layers.
+    # PLA KDA prefill metadata shared by layers in this forward.
     pla_prefill_host_offsets: Optional[tuple[int, ...]] = None
+    pla_prefill_indexed_state_eligible: Optional[bool] = None
     # Shared by SAIL KDA prefill convolutions in this forward.
     prefill_has_initial_state: Optional[torch.Tensor] = None
 

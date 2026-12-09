@@ -86,31 +86,16 @@ class SailFlashKDAKernel(FlashKDAKernel):
         forward_metadata=None,
     ):
         offsets = None
-        if (
-            forward_metadata is not None
-            and req_pool_indices_cpu is not None
-            and req_pool_indices_cpu.device.type == "cpu"
-            and ssm_states.is_contiguous()
-            and cache_indices.dtype == torch.int32
-            and cache_indices.is_contiguous()
-            and not is_in_breakable_cuda_graph()
-            and not (q.is_cuda and torch.cuda.is_current_stream_capturing())
-            and sail_kda.supports_indexed_prefill()
+        if not is_in_breakable_cuda_graph() and not (
+            q.is_cuda and torch.cuda.is_current_stream_capturing()
         ):
             tokens = q.shape[0] * q.shape[1]
-            offsets = forward_metadata.pla_prefill_host_offsets
+            if forward_metadata is not None:
+                offsets = forward_metadata.pla_prefill_host_offsets
             if offsets is None:
                 offsets = pla_host_offsets(extend_seq_lens_cpu, query_start_loc, tokens)
-                slots = req_pool_indices_cpu.tolist()
-                if (
-                    offsets is None
-                    or len(set(slots)) != len(slots)
-                    or len(slots) + 1 != len(offsets)
-                    or min(slots, default=0) <= 0
-                    or any(end <= start for start, end in zip(offsets, offsets[1:]))
-                ):
-                    offsets = None
-                forward_metadata.pla_prefill_host_offsets = offsets
+                if forward_metadata is not None:
+                    forward_metadata.pla_prefill_host_offsets = offsets
             if offsets is not None and (
                 offsets[-1] != tokens
                 or len(offsets) != query_start_loc.numel()
@@ -118,7 +103,40 @@ class SailFlashKDAKernel(FlashKDAKernel):
             ):
                 offsets = None
 
-        if offsets is not None:
+        if offsets is not None and sail_kda.supports_prefill_host_offsets():
+            use_indexed_state = False
+            if (
+                forward_metadata is not None
+                and req_pool_indices_cpu is not None
+                and req_pool_indices_cpu.device.type == "cpu"
+                and ssm_states.is_contiguous()
+                and cache_indices.dtype == torch.int32
+                and cache_indices.is_contiguous()
+                and sail_kda.supports_indexed_prefill()
+            ):
+                use_indexed_state = forward_metadata.pla_prefill_indexed_state_eligible
+                if use_indexed_state is None:
+                    slots = req_pool_indices_cpu.tolist()
+                    use_indexed_state = (
+                        len(set(slots)) == len(slots) == len(offsets) - 1
+                        and min(slots, default=0) > 0
+                        and all(end > start for start, end in zip(offsets, offsets[1:]))
+                    )
+                    forward_metadata.pla_prefill_indexed_state_eligible = (
+                        use_indexed_state
+                    )
+
+            if use_indexed_state:
+                state_kwargs = dict(state_pool=ssm_states, state_indices=cache_indices)
+            else:
+                initial_state = ssm_states[cache_indices]
+                final_state = torch.empty_like(
+                    initial_state, memory_format=torch.contiguous_format
+                )
+                state_kwargs = dict(
+                    initial_state=initial_state, final_state=final_state
+                )
+
             out_buf = torch.empty_like(v, memory_format=torch.contiguous_format)
             sail_kda.prefill(
                 q=q,
@@ -133,9 +151,10 @@ class SailFlashKDAKernel(FlashKDAKernel):
                 lower_bound=lower_bound,
                 cu_seqlens=query_start_loc,
                 raw_cu_seqlens=offsets,
-                state_pool=ssm_states,
-                state_indices=cache_indices,
+                **state_kwargs,
             )
+            if not use_indexed_state:
+                ssm_states[cache_indices] = final_state
             return out_buf
 
         return super()._launch_extend(
