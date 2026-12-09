@@ -103,6 +103,8 @@ class ForwardMetadata:
     prefill_state_staging: Optional["PoolStaging"] = None
     # Host offsets for the PLA indexed-state KDA prefill path, shared by layers.
     pla_prefill_host_offsets: Optional[tuple[int, ...]] = None
+    # Shared by SAIL KDA prefill convolutions in this forward.
+    prefill_has_initial_state: Optional[torch.Tensor] = None
 
     has_mamba_track_mask: bool = False
     mamba_track_mask_indices: Optional[torch.Tensor] = None

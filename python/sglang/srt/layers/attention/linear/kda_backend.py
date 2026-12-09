@@ -1176,13 +1176,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )
+        has_initial_state = self.forward_metadata.prefill_has_initial_state
+        if has_initial_state is None:
+            has_initial_state = forward_batch.extend_prefix_lens > 0
         conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
             activation="silu",
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=has_initial_state,
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,

@@ -108,6 +108,13 @@ class SailKDAAttnBackend(KDAAttnBackend):
             backends.decode, backends.prefill, backends.verify
         )
 
+    def init_forward_metadata(self, forward_batch):
+        super().init_forward_metadata(forward_batch)
+        if forward_batch.forward_mode.is_extend_without_speculative():
+            prefix_lens = forward_batch.extend_prefix_lens
+            if prefix_lens is not None:
+                self.forward_metadata.prefill_has_initial_state = prefix_lens > 0
+
     def _needs_intermediate_states(self, track_ssm: bool) -> bool:
         # Chunk-aligned tracked rows read the final state, not per-chunk h.
         # Avoid requesting h when the PLA prefill can serve the entire batch.

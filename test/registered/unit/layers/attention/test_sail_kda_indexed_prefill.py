@@ -12,6 +12,55 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestSailKdaIndexedPrefill(CustomTestCase):
+    def test_sail_convolutions_reuse_the_batch_prefix_mask(self):
+        from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+            SailKDAAttnBackend,
+        )
+        from sglang.srt.layers.attention.linear import kda_backend
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        indices = torch.tensor([1, 2], dtype=torch.int32)
+        backend = object.__new__(SailKDAAttnBackend)
+        backend.kernel_dispatcher = SimpleNamespace(
+            prefill_backend=SimpleNamespace(is_flashinfer=lambda: False)
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_prefix_lens=torch.tensor([0, 5]),
+            extend_seq_lens_cpu=[1, 1],
+        )
+        layer = SimpleNamespace(q_dim=2, k_dim=2, v_dim=2, conv_weights=None, bias=None)
+        mixed_qkv = torch.zeros((2, 6))
+
+        def init(owner, _batch):
+            owner.forward_metadata = ForwardMetadata(
+                mamba_cache_indices=indices,
+                query_start_loc=torch.tensor([0, 1, 2]),
+            )
+
+        seen = []
+
+        def conv(x, *_args, has_initial_state, **_kwargs):
+            seen.append(has_initial_state)
+            return x
+
+        with (
+            patch.object(kda_backend.KDAAttnBackend, "init_forward_metadata", init),
+            patch.object(kda_backend, "causal_conv1d_fn", side_effect=conv),
+        ):
+            backend.init_forward_metadata(batch)
+            backend._convolve_prefill(layer, batch, mixed_qkv, None, indices)
+            backend._convolve_prefill(layer, batch, mixed_qkv, None, indices)
+            self.assertIs(seen[0], seen[1])
+            self.assertEqual(seen[0].tolist(), [False, True])
+
+            batch.extend_prefix_lens = torch.tensor([7, 0])
+            backend.init_forward_metadata(batch)
+            backend._convolve_prefill(layer, batch, mixed_qkv, None, indices)
+            self.assertIsNot(seen[2], seen[0])
+            self.assertEqual(seen[2].tolist(), [True, False])
+
     def test_indexed_prefill_reuses_host_offsets_and_updates_only_live_slots(self):
         query = torch.ones((1, 5, 1, 2), dtype=torch.bfloat16)
         offsets = torch.tensor([0, 3, 5], dtype=torch.int32)
