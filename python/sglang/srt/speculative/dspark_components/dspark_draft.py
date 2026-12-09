@@ -11,6 +11,10 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
+from sglang.kernels.ops.speculative.dspark.markov_preselect import (
+    markov_preselected_step,
+    preselect_markov_candidates,
+)
 from sglang.kernels.ops.speculative.dspark.markov_sample import (
     MarkovSampleStep,
     markov_sample_topk,
@@ -321,6 +325,7 @@ def draft_markov_block(
     greedy_draft: bool = False,
     sharded_accept: bool = False,
     force_topk: int = 0,
+    preselect_topk: bool = False,
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -335,9 +340,32 @@ def draft_markov_block(
             dtype=markov_head.step_logits_dtype(base_logits.dtype),
             device=base_logits.device,
         )
-    state = markov_head.init_state(draft_hidden)
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
+    if preselect_topk:
+        assert force_topk > 0 and not (greedy_draft or sharded_accept)
+        assert logits_out is not None and top_ks is not None and top_ps is not None
+        values, ids = preselect_markov_candidates(base_logits, force_topk)
+        logits_out.fill_(-torch.inf)
+        for step in range(gamma):
+            prev_tokens = markov_preselected_step(
+                latent=markov_head.get_prev_embeddings(prev_tokens),
+                weight=markov_head.markov_w2.weight,
+                base_values=values[:, step],
+                candidate_ids=ids[:, step],
+                temperatures=step_temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                key=noise.key,
+                offset=noise.offset,
+                step=step,
+                logits_out=logits_out[:, step],
+            )
+            prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
+            draft_tokens.append(prev_tokens)
+        noise.offset.add_(1)
+        return torch.stack(draft_tokens, dim=1), logits_out
+    state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
         prev_tokens, state = _draft_step(
             markov_head,
@@ -375,6 +403,7 @@ def sample_draft_block(
     greedy_draft: bool,
     sharded_accept: bool = False,
     force_topk: int = 0,
+    preselect_topk: bool = False,
 ) -> DraftBlockResult:
     params = resolve_draft_params(
         sampling_info=sampling_info,
@@ -393,6 +422,7 @@ def sample_draft_block(
         greedy_draft=greedy_draft,
         sharded_accept=sharded_accept,
         force_topk=force_topk,
+        preselect_topk=preselect_topk,
         top_ks=params.top_ks,
         top_ps=params.top_ps,
     )
@@ -411,6 +441,7 @@ def sample_draft_block(
 
 class DraftBlockProposer:
     _force_topk: int = 0
+    _preselect_topk: bool = False
     _staged_params_key = None
     num_staged_params_skips = 0
     num_staged_params_calls = 0
@@ -431,6 +462,7 @@ class DraftBlockProposer:
         dp_moe_sync: bool = False,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         force_topk: int = 0,
+        preselect_topk: bool = False,
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
@@ -444,6 +476,7 @@ class DraftBlockProposer:
         self._greedy_draft = greedy_draft
         self._sharded_accept = sharded_accept
         self._force_topk = force_topk
+        self._preselect_topk = preselect_topk
         self._noise = DraftNoise(
             key=draft_noise_key(random_seed),
             offset=torch.zeros(
@@ -598,6 +631,7 @@ class DraftBlockProposer:
                 greedy_draft=self._greedy_draft,
                 sharded_accept=self._sharded_accept,
                 force_topk=self._force_topk,
+                preselect_topk=self._preselect_topk,
             )
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(

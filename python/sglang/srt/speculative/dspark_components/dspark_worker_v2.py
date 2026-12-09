@@ -106,7 +106,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -375,6 +375,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._draft_force_topk = envs.SGLANG_DSPARK_DRAFT_FORCE_TOPK.get()
+        self._draft_preselect_topk = envs.SGLANG_DSPARK_DRAFT_PRESELECT_TOPK.get()
         if self._draft_force_topk < 0:
             raise ValueError("SGLANG_DSPARK_DRAFT_FORCE_TOPK must be nonnegative.")
         if self._draft_force_topk and (
@@ -390,6 +391,26 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "without greedy-only draft, INT8 walk, an online acceptance estimator, "
                 "or simulated greedy acceptance."
             )
+        if self._draft_preselect_topk:
+            from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+
+            if (
+                not is_sail()
+                or not 0 < self._draft_force_topk <= 2048
+                or not isinstance(markov_head, DSparkV4MarkovHead)
+                or not markov_head._is_dsv41
+                or not markov_head._opt_markov_w2_bf16
+                or markov_head.markov_w2.weight.shape != (129280, 256)
+                or markov_head.markov_w2.weight.dtype != torch.bfloat16
+                or not markov_head.markov_w2.weight.is_contiguous()
+                or envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
+                or get_spec().speculative_dspark_lm_head_dtype is not None
+            ):
+                raise ValueError(
+                    "SGLANG_DSPARK_DRAFT_PRESELECT_TOPK requires a rank-local PPU "
+                    "DSV4.1 BF16 Markov head (129280 vocabulary, rank 256), BF16 "
+                    "draft logits and SGLANG_DSPARK_DRAFT_FORCE_TOPK in [1, 2048]."
+                )
         self._sharded_accept = (
             is_hip()
             and not self._greedy_draft
@@ -418,6 +439,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
             acceptance_estimator=self._acceptance_estimator,
             force_topk=self._draft_force_topk,
+            preselect_topk=self._draft_preselect_topk,
         )
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
@@ -725,6 +747,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             ),
             acceptance_estimator=self._acceptance_estimator,
             force_topk=self._draft_force_topk,
+            preselect_topk=self._draft_preselect_topk,
         )
 
     def clear_cache_pool(self):
