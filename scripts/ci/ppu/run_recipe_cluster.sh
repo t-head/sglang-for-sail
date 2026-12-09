@@ -237,20 +237,72 @@ verify_evalscope_wheels() {
         echo "::error::evalscope-wheels SHA256SUMS is missing or empty (likely truncated artifact download)" >&3
         return 1
     fi
-    local expected_count actual_count
+    local expected_count actual_count actual_sums=""
     expected_count=$(wc -l < evalscope-wheels/SHA256SUMS | tr -d '[:space:]')
     if (
         cd evalscope-wheels &&
         shopt -s nullglob &&
         whls=(*.whl) &&
         (( ${#whls[@]} > 0 )) &&
+        for w in "${whls[@]}"; do
+            [[ -f "$w" && ! -L "$w" ]] || exit 1
+        done &&
         sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
     ); then
         return 0
     fi
+    actual_sums=$(
+        cd evalscope-wheels &&
+        shopt -s nullglob &&
+        reg_whls=() &&
+        for w in *.whl; do
+            [[ -f "$w" && ! -L "$w" ]] && reg_whls+=("$w")
+        done &&
+        if (( ${#reg_whls[@]} > 0 )); then
+            sha256sum -- "${reg_whls[@]}"
+        fi
+    ) || true
     actual_count=$(find evalscope-wheels -maxdepth 1 -type f -name '*.whl' | wc -l | tr -d '[:space:]')
     echo "evalscope-wheels checksum verification failed (expected ${expected_count} entries in SHA256SUMS, found ${actual_count} wheel file(s))" >&2
-    (cd evalscope-wheels && sha256sum -c --quiet SHA256SUMS) >&2 || true
+    printf '%s\n' "$actual_sums" | python3 -I -B - evalscope-wheels/SHA256SUMS >&2 << 'PY' || true
+from pathlib import Path
+import sys
+
+manifest_path = Path(sys.argv[1])
+actual_map = {}
+for line in sys.stdin.read().splitlines():
+    parts = line.split(None, 1)
+    if len(parts) == 2:
+        actual_map[parts[1].lstrip("*")] = parts[0]
+
+seen = set()
+notes = []
+for raw in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    parts = raw.split(None, 1)
+    if len(parts) != 2:
+        notes.append("malformed SHA256SUMS entry")
+        continue
+    exp_sha, raw_name = parts[0], parts[1].lstrip("*")
+    name = Path(raw_name).name
+    if not raw_name.endswith(".whl") or name != raw_name or "/" in raw_name or "\\" in raw_name:
+        notes.append(f"non-wheel or invalid manifest entry: {name!r}")
+        continue
+    seen.add(name)
+    got_sha = actual_map.get(name)
+    if got_sha is None:
+        notes.append(f"missing wheel: {name}")
+    elif got_sha != exp_sha:
+        notes.append(f"checksum mismatch: {name}")
+
+for extra in sorted(set(actual_map) - seen):
+    notes.append(f"unexpected wheel: {extra}")
+if not notes:
+    notes.append("manifest order, format, symlink, or non-regular wheel mismatch")
+for item in notes[:20]:
+    print(f" - {item}")
+if len(notes) > 20:
+    print(f" - ... and {len(notes) - 20} more issue(s)")
+PY
     echo "::error::evalscope-wheels checksum verification failed (expected ${expected_count} entries, found ${actual_count} wheel file(s); likely truncated artifact download)" >&3
     return 1
 }

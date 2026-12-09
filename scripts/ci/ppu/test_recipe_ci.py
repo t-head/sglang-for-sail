@@ -14601,22 +14601,38 @@ exit 0
         import yaml
 
         result = dict(fast_result(), model="glm-5.3")
-        for case, setup_fn, expected_err in (
+        truncated_line = hashlib.sha256(b"full\n").hexdigest() + "  dummy.whl\n"
+        for case, setup_fn, expected_err, unexpected_err in (
             (
                 "missing_sha256sums",
                 lambda ew: (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8"),
                 "evalscope-wheels SHA256SUMS is missing or empty",
+                None,
             ),
             (
                 "truncated_wheel",
                 lambda ew: (
                     (ew / "dummy.whl").write_text("partial\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+                None,
+            ),
+            (
+                "non_wheel_manifest_entry_not_opened",
+                lambda ew: (
+                    (ew / "dummy.whl").write_text("full\n", encoding="utf-8"),
+                    (ew / "non_wheel_probe.txt").write_text(
+                        "secret\n", encoding="utf-8"
+                    ),
+                    (ew / "non_wheel_probe.txt").chmod(0o000),
                     (ew / "SHA256SUMS").write_text(
-                        f"{hashlib.sha256(b'full\n').hexdigest()}  dummy.whl\n",
+                        truncated_line + "0" * 64 + "  non_wheel_probe.txt\n",
                         encoding="utf-8",
                     ),
                 ),
-                "expected 1 entries, found 1 wheel file(s)",
+                "expected 2 entries, found 1 wheel file(s)",
+                "open or read",
             ),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as raw_root:
@@ -14641,25 +14657,38 @@ exit 0
                 setup_fn(ew)
                 (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
                 (fake_bin / "kubectl").chmod(0o755)
-                prep = subprocess.run(
-                    [
-                        "bash",
-                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
-                        "--prepare",
-                    ],
-                    cwd=ws,
-                    env={
-                        **env,
-                        "TIER": "model_sanity",
-                        "PPU_CI_SKIP_WHEEL_INSTALL": "false",
-                        "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                try:
+                    prep = subprocess.run(
+                        [
+                            "bash",
+                            str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                            "--prepare",
+                        ],
+                        cwd=ws,
+                        env={
+                            **env,
+                            "TIER": "model_sanity",
+                            "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                            "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                finally:
+                    probe = ew / "non_wheel_probe.txt"
+                    if probe.exists():
+                        probe.chmod(0o600)
                 self.assertNotEqual(prep.returncode, 0)
                 self.assertIn(expected_err, prep.stdout)
+                if unexpected_err is not None:
+                    launcher_logs = list((root / "scratch").glob("**/launcher.log"))
+                    self.assertTrue(launcher_logs)
+                    log_text = launcher_logs[0].read_text(encoding="utf-8")
+                    self.assertNotIn(unexpected_err, log_text)
+                    self.assertNotIn("Permission denied", log_text)
+                    self.assertIn("non-wheel or invalid manifest entry", log_text)
+                    self.assertNotIn("non_wheel_probe.txt", prep.stdout)
                 self.assertNotIn("ready", _parse_github_output(gh_out))
 
         wf = yaml.load(
@@ -14669,6 +14698,7 @@ exit 0
             Loader=yaml.BaseLoader,
         )
         checked_jobs = 0
+        verify_scripts = set()
         for job_name in (
             "recipe-sanity",
             "recipe-sanity-810e",
@@ -14677,19 +14707,58 @@ exit 0
             steps = wf["jobs"][job_name]["steps"]
             names = [s.get("name") for s in steps]
             idx = names.index("Fetch the isolated evaluator wheelhouse")
+            self.assertEqual(names[idx - 1], "Clean stale evaluator wheelhouse target")
+            self.assertEqual(steps[idx - 1].get("if"), "env.TIER == 'model_sanity'")
+            self.assertEqual(steps[idx].get("id"), "fetch-evalscope-wheels")
+            self.assertEqual(steps[idx].get("if"), "env.TIER == 'model_sanity'")
             self.assertIn(steps[idx].get("continue-on-error"), (True, "true"))
             self.assertEqual(names[idx + 1], "Verify evaluator wheelhouse download")
             self.assertEqual(steps[idx + 1].get("id"), "verify-evalscope-wheels")
+            self.assertEqual(steps[idx + 1].get("if"), "env.TIER == 'model_sanity'")
+            verify_run = steps[idx + 1].get("run", "")
+            self.assertIn("steps.fetch-evalscope-wheels.outcome", verify_run)
+            verify_scripts.add(verify_run)
             self.assertEqual(
                 names[idx + 2], "Retry fetching the isolated evaluator wheelhouse"
             )
             self.assertNotIn(steps[idx + 2].get("continue-on-error"), (True, "true"))
-            self.assertIn(
-                "steps.verify-evalscope-wheels.outputs.ok != 'true'",
-                steps[idx + 2].get("if", ""),
+            self.assertEqual(
+                steps[idx + 2].get("if"),
+                "env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'",
             )
             checked_jobs += 1
         self.assertEqual(checked_jobs, 3)
+        self.assertEqual(len(verify_scripts), 1)
+        verify_tpl = next(iter(verify_scripts))
+        for outcome, expect_ok, expect_exists in (
+            ("failure", "false", False),
+            ("success", "true", True),
+        ):
+            with (
+                self.subTest(verify_outcome=outcome),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                td_path = Path(td)
+                ew = td_path / "evalscope-wheels"
+                ew.mkdir()
+                (ew / "dummy.whl").write_text("full\n", encoding="utf-8")
+                (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8")
+                gh_out = td_path / "gh_out.txt"
+                gh_out.write_text("", encoding="utf-8")
+                script = verify_tpl.replace(
+                    "${{ steps.fetch-evalscope-wheels.outcome }}", outcome
+                )
+                res = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=td_path,
+                    env={**os.environ, "GITHUB_OUTPUT": str(gh_out)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(_parse_github_output(gh_out).get("ok"), expect_ok)
+                self.assertEqual(ew.exists(), expect_exists)
 
 
 if __name__ == "__main__":

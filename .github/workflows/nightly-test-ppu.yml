@@ -599,7 +599,12 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: wheels
+      - name: Clean stale evaluator wheelhouse target
+        if: env.TIER == 'model_sanity'
+        shell: bash
+        run: rm -rf -- evalscope-wheels
       - name: Fetch the isolated evaluator wheelhouse
+        id: fetch-evalscope-wheels
         if: env.TIER == 'model_sanity'
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -612,16 +617,19 @@ jobs:
         if: env.TIER == 'model_sanity'
         shell: bash
         run: |
-          if [[ -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
+          if [[ "${{ steps.fetch-evalscope-wheels.outcome }}" == "success" && -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
             cd evalscope-wheels &&
             shopt -s nullglob &&
             whls=(*.whl) &&
             (( ${#whls[@]} > 0 )) &&
+            for w in "${whls[@]}"; do
+              [[ -f "$w" && ! -L "$w" ]] || exit 1
+            done &&
             sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
           ); then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::evalscope-wheels download incomplete or failed checksum; cleaning directory for retry"
+            echo "::warning::evalscope-wheels download incomplete or failed checksum (outcome=${{ steps.fetch-evalscope-wheels.outcome }}); cleaning directory for retry"
             rm -rf -- evalscope-wheels
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
@@ -829,7 +837,12 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: wheels
+      - name: Clean stale evaluator wheelhouse target
+        if: env.TIER == 'model_sanity'
+        shell: bash
+        run: rm -rf -- evalscope-wheels
       - name: Fetch the isolated evaluator wheelhouse
+        id: fetch-evalscope-wheels
         if: env.TIER == 'model_sanity'
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -842,16 +855,19 @@ jobs:
         if: env.TIER == 'model_sanity'
         shell: bash
         run: |
-          if [[ -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
+          if [[ "${{ steps.fetch-evalscope-wheels.outcome }}" == "success" && -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
             cd evalscope-wheels &&
             shopt -s nullglob &&
             whls=(*.whl) &&
             (( ${#whls[@]} > 0 )) &&
+            for w in "${whls[@]}"; do
+              [[ -f "$w" && ! -L "$w" ]] || exit 1
+            done &&
             sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
           ); then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::evalscope-wheels download incomplete or failed checksum; cleaning directory for retry"
+            echo "::warning::evalscope-wheels download incomplete or failed checksum (outcome=${{ steps.fetch-evalscope-wheels.outcome }}); cleaning directory for retry"
             rm -rf -- evalscope-wheels
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
@@ -1062,7 +1078,12 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: wheels
+      - name: Clean stale evaluator wheelhouse target
+        if: env.TIER == 'model_sanity'
+        shell: bash
+        run: rm -rf -- evalscope-wheels
       - name: Fetch the isolated evaluator wheelhouse
+        id: fetch-evalscope-wheels
         if: env.TIER == 'model_sanity'
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -1075,16 +1096,19 @@ jobs:
         if: env.TIER == 'model_sanity'
         shell: bash
         run: |
-          if [[ -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
+          if [[ "${{ steps.fetch-evalscope-wheels.outcome }}" == "success" && -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
             cd evalscope-wheels &&
             shopt -s nullglob &&
             whls=(*.whl) &&
             (( ${#whls[@]} > 0 )) &&
+            for w in "${whls[@]}"; do
+              [[ -f "$w" && ! -L "$w" ]] || exit 1
+            done &&
             sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
           ); then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::evalscope-wheels download incomplete or failed checksum; cleaning directory for retry"
+            echo "::warning::evalscope-wheels download incomplete or failed checksum (outcome=${{ steps.fetch-evalscope-wheels.outcome }}); cleaning directory for retry"
             rm -rf -- evalscope-wheels
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
