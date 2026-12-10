@@ -364,7 +364,7 @@ def _compile_deep_gemm_one_type_all(
         loop_start = time.monotonic_ns()
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
             if measure_probe and m == 64:
-                probe_k = k
+                probe_k = k + 256
                 probe_start = time.monotonic_ns()
                 if probe_k == k:
                     executor.execute(m=m)
