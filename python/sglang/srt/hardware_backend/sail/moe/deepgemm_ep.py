@@ -42,7 +42,6 @@ from sglang.srt.layers.moe.moe_runner.deep_gemm import (
     _apply_swiglu_limit,
     _cast_to_e8m0_with_rounding_up,
     _is_h20,
-    _legacy_silu_and_mul,
     _situ_mul_quant_contig_kernel,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -212,7 +211,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         verbatim to keep the shared runner free of SAIL branches.
         """
         from sglang.kernels.ops.activation.silu_and_mul_clamp import (
-            silu_and_mul_clamp,
             silu_and_mul_contig_post_quant,
         )
         from sglang.kernels.ops.moe.ep_moe_kernels import tma_align_input_scale
@@ -386,19 +384,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 sglang_per_token_group_quant_fp8,
             )
 
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
-            )
-            if self.swiglu_limit is not None:
-                # Fuse the SwiGLU limit with the activation. The quantizing
-                # sibling only supports a group size of 128.
-                silu_and_mul_clamp(
-                    gateup_output.view(-1, N), down_input, self.swiglu_limit
-                )
-            else:
-                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            down_input = self._sail_activation_and_mul(gateup_output)
             del gateup_output
 
             down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
@@ -513,16 +499,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 self.config.gate_up_interleaved,
             )
         else:
-            if self.swiglu_limit is not None:
-                gateup_output = _apply_swiglu_limit(
-                    gateup_output, swiglu_limit=self.swiglu_limit
-                )
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
-            )
-            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            down_input = self._sail_activation_and_mul(gateup_output)
         del gateup_output
 
         # GroupGemm-2: (M, N/2) (E, K, N/2) -> (M, K)
@@ -621,16 +598,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                     self.config.gate_up_interleaved,
                 )
             else:
-                if self.swiglu_limit is not None:
-                    gateup_output = _apply_swiglu_limit(
-                        gateup_output, swiglu_limit=self.swiglu_limit
-                    )
-                down_input = torch.empty(
-                    (all_tokens, N // 2),
-                    device=gateup_output.device,
-                    dtype=torch.bfloat16,
-                )
-                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+                down_input = self._sail_activation_and_mul(gateup_output)
             del gateup_output
 
             down_input_int8, down_input_scale = sglang_per_token_quant_fp8(down_input)
@@ -708,16 +676,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 self.config.gate_up_interleaved,
             )
         else:
-            if self.swiglu_limit is not None:
-                gateup_output = _apply_swiglu_limit(
-                    gateup_output, swiglu_limit=self.swiglu_limit
-                )
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
-            )
-            _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            down_input = self._sail_activation_and_mul(gateup_output)
         del gateup_output
 
         down_input_int8, down_input_scale = per_token_quant_int8(down_input)
@@ -747,9 +706,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
     ) -> torch.Tensor:
         from deep_gemm import QuantMode, preprocess_mxfp4_scales
 
-        from sglang.kernels.ops.activation.silu_mul_quant import (
-            silu_and_mul_post_quant_mxfp4,
-        )
         from sglang.kernels.ops.quantization.sail_mxfp4 import downcast_to_mxfp4
 
         hidden_states = runner_input.hidden_states
@@ -814,8 +770,8 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             down_input_fp4, down_input_scale = downcast_to_mxfp4(down_input, axis=1)
             del down_input
         else:
-            down_input_fp4, down_input_scale = silu_and_mul_post_quant_mxfp4(
-                gateup_output, swiglu_limit=self.swiglu_limit
+            down_input_fp4, down_input_scale = self._sail_activation_and_mul(
+                gateup_output, QuantMode.MXFP4
             )
         del gateup_output
 
@@ -927,19 +883,11 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 self.config.gate_up_interleaved,
             )
         else:
-            if self.swiglu_limit is not None:
+            if self.config.activation == "situ" and self.swiglu_limit is not None:
                 gateup_output = _apply_swiglu_limit(
                     gateup_output, swiglu_limit=self.swiglu_limit
                 )
-            if self.config.activation == "situ":
-                down_input = self._sail_activation_and_mul(gateup_output)
-            else:
-                down_input = torch.empty(
-                    (all_tokens, N // 2),
-                    device=gateup_output.device,
-                    dtype=torch.bfloat16,
-                )
-                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            down_input = self._sail_activation_and_mul(gateup_output)
         del gateup_output
 
         down_output = torch.empty(
@@ -1259,9 +1207,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             "use --deepep-mode normal or another MoE runner. "
             "SiTU uses its dedicated beta activation path."
         )
-        from sglang.kernels.ops.activation.silu_mul_quant import (
-            silu_and_mul_masked_post_quant_mxfp4,
-        )
+        from deep_gemm import QuantMode
 
         hidden_states = runner_input.hidden_states
         hidden_states_scale = runner_input.hidden_states_scale
@@ -1295,25 +1241,10 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
-        swiglu_limit_arg: Optional[float] = None
-        if self.swiglu_limit is not None:
-            swiglu_limit_arg = self.swiglu_limit
-
         # DeepGEMM returns packed scales directly in [experts, tokens, scale_pairs].
-        if self.config.activation == "situ":
-            from deep_gemm import QuantMode
-
-            down_input, down_input_scale = self._sail_activation_and_mul(
-                gateup_output, QuantMode.MXFP4, masked_m=masked_m, expected_m=expected_m
-            )
-        else:
-            down_input, down_input_scale = silu_and_mul_masked_post_quant_mxfp4(
-                gateup_output,
-                masked_m,
-                swiglu_limit=swiglu_limit_arg,
-                expected_m=expected_m,
-            )
-            down_input_scale = down_input_scale.permute(0, 2, 1)
+        down_input, down_input_scale = self._sail_activation_and_mul(
+            gateup_output, QuantMode.MXFP4, masked_m=masked_m, expected_m=expected_m
+        )
         del gateup_output
 
         # GroupGemm-1
@@ -1399,7 +1330,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         )
         dispose_tensor(hidden_states)
 
-        if self.config.activation == "situ":
+        if self.config.activation == "situ" or not self.config.gemm1_alpha:
             down_input = self._sail_activation_and_mul(
                 gateup_output, masked_m=masked_m, expected_m=expected_m
             )
@@ -1481,7 +1412,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             )
 
         # Act
-        if self.config.activation == "situ":
+        if self.config.activation == "situ" or not self.config.gemm1_alpha:
             down_input = self._sail_activation_and_mul(
                 gateup_output, masked_m=masked_m, expected_m=expected_m
             )
