@@ -8,9 +8,10 @@ import pytest
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import mxfp4
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-# Known PPU CPU runner issue, revisit once imports work without libnvrtc.so.13.
+maybe_stub_sgl_kernel()
 
 
 @pytest.mark.parametrize("sail", [True, False])

@@ -130,6 +130,7 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                     is_draft_worker=False,
                 )
                 with (
+                    get_context().override_server_args(),
                     patch.object(pc, "_is_npu", True),
                     patch.object(kcc, "_should_elide_dsa_index_k", return_value=False),
                     patch.object(

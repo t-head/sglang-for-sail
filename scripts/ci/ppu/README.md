@@ -61,14 +61,14 @@ ID and links it into the private offline cache used by the test.
 
 | PR labels | Unit tests |
 | --- | --- |
-| `run-ci` + `run-ci-cpu-unit` | CPU suite via PR CPU Unit Tests |
-| `run-ci-ppu` | PPU suite alongside Fast Sanity, reusing the candidate wheel |
+| `run-ci-ppu` | CPU and PPU suites via PR Test (PPU), alongside Fast Sanity |
 
-The same maintainer approval rules apply to both label combinations. For GitHub
-to dispatch the standalone CPU PR workflow, the default branch must contain
-`.github/workflows/pr-test-cpu-unit.yml` and its approval logic must accept
-`run-ci-cpu-unit`. PR Test (PPU) uses the workflow from the protected target
-branch.
+Both PR suites use the same approval for the current head and the workflow from
+the protected target branch. The CPU suite uses GitHub-hosted runners, and the
+PPU suite reuses the candidate wheel. When unit tests are selected,
+`pr-test-ppu-finish` requires both suites to pass. To run both suites from the **PR Test (PPU)**
+manual form, enable `run_unit_tests`. **Nightly Test (PPU)** still offers
+`cpu_unit_test` and `ppu_unit_test` as separate tiers.
 
 The Actions job summaries list failed tests. CPU summaries also include a short
 diagnostic, and PPU summaries list the test names while retaining the diagnostics
@@ -132,14 +132,14 @@ cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
 | `glm-5.3` | 890P | 8 cards, TP8 |
 
 On a PR, `run-ci-ppu` schedules all Light Perf policies
-alongside Fast Sanity and PPU Unit Tests after approval of the current head.
+alongside Fast Sanity and both unit test suites after approval of the current head.
 Light Perf reuses the PR's candidate wheel and must pass the PR PPU check.
 
 To add Light Perf to a manual PR workflow run, open **PR Test (PPU)**,
 click **Run workflow**, select the branch, and enable `run_light_perf`.
 The job runs all eight Light Perf policies and shares the wheel with the
 selected sanity workload. `model_filter` on this workflow applies to sanity.
-`run_ppu_unit_tests` can be enabled in the same run.
+`run_unit_tests` can be enabled in the same run.
 
 For standalone Light Perf runs, open **Nightly Test (PPU)** and click **Run workflow**.
 Select a branch with the Light Perf changes, set `tier` to `light_perf`,
@@ -195,7 +195,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
+| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the CPU and single-device PPU unit suites (PR Fast has no `model_filter` and stays single-node) |
 | Re-run PR CI after push / force-push | Post `/approve-ci` with `run-ci-ppu` present or reapply the label. Refresh nightly and multi-node labels separately. | Approve the new revision for each selected workload |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
