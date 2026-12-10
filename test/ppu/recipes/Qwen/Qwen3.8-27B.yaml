@@ -58,3 +58,56 @@ variants:
       - "1"
       - --reasoning-parser
       - "qwen3"
+
+presets:
+  light_perf_prefill:
+    variants: [default, bf16_810e]
+    remove_args:
+      - --context-length
+      - --dist-timeout
+      - --watchdog-timeout
+      - --soft-watchdog-timeout
+      - --log-level
+      - --stream-interval
+      - --cuda-graph-max-bs-decode
+      - --decode-log-interval
+      - --reasoning-parser
+    args:
+      - --attention-backend
+      - fa3
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --dtype
+      - bfloat16
+      - --mem-fraction-static
+      - "0.7"
+      - --max-total-tokens
+      - "106496"
+
+  light_perf_decode:
+    variants: [default, bf16_810e]
+    remove_args:
+      - --context-length
+      - --dist-timeout
+      - --watchdog-timeout
+      - --soft-watchdog-timeout
+      - --log-level
+      - --stream-interval
+      - --cuda-graph-max-bs-decode
+      - --decode-log-interval
+      - --reasoning-parser
+    args:
+      - --attention-backend
+      - fa3
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --dtype
+      - bfloat16
+      - --mem-fraction-static
+      - "0.8"

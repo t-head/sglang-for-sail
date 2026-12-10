@@ -42,6 +42,38 @@ model:
 variants:
   default: {precision: mxfp4}
 presets:
+  light_perf_prefill:
+    hardware: zhenwu_m890
+    variants: [default]
+    remove_args:
+      - --context-length
+      - --attention-backend
+      - --max-running-requests
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --reasoning-parser
+      - --chunked-prefill-size
+    args:
+      - --max-total-tokens
+      - "106496"
+
+  light_perf_decode:
+    hardware: zhenwu_m890
+    variants: [default]
+    remove_args:
+      - --context-length
+      - --attention-backend
+      - --max-running-requests
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --reasoning-parser
+    args:
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --max-total-tokens
+      - "360448"
   prefill:
     remove_args:
       - --speculative-algorithm

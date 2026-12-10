@@ -24,3 +24,34 @@ model:
     - deep_gemm
 variants:
   default: {precision: fp8}
+
+presets:
+  light_perf_prefill:
+    hardware: zhenwu_m890
+    variants: [default]
+    remove_args:
+      - --page-size
+      - --kv-cache-dtype
+    args:
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --max-total-tokens
+      - "106496"
+
+  light_perf_decode:
+    hardware: zhenwu_m890
+    variants: [default]
+    remove_args:
+      - --page-size
+      - --kv-cache-dtype
+    args:
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --chunked-prefill-size
+      - "8192"
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --max-total-tokens
+      - "360448"
