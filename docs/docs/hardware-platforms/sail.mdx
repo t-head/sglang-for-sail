@@ -81,3 +81,21 @@ python3 -m sglang.benchmark.serving \
   --random-input 128 \
   --random-output 128
 ```
+
+## DeepSeek-V4.1 Flash 1017 on M890
+
+Use the [SAIL v1.0.0 serving recipe](https://github.com/t-head/sglang-for-sail/blob/release/v1.0.0/test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml)
+for the MXFP4 model on Zhenwu M890. The recipe identifies the matching model and
+tokenizer assets. Its base configuration uses eight PPUs on one node with TP8,
+the `dsv4` attention backend, and Engram all-reduce lookup.
+
+For separate prefill and decode, use the recipe's `pd_prefill` and `pd_decode`
+presets together. Each prefill worker uses one eight-PPU node, TP8, and
+interleaved context parallelism. The decode role spans two eight-PPU nodes and
+uses TP16 with attention DP16. Supply the RDMA devices, bootstrap address, and
+distributed rendezvous values for your cluster.
+
+The [M890 test policy](https://github.com/t-head/sglang-for-sail/blob/release/v1.0.0/test/ppu/policy/models/deepseek-v4.1-flash-1017.yaml)
+defines the accuracy and performance workloads. Follow the
+[PPU Recipe CI guide](https://github.com/t-head/sglang-for-sail/blob/release/v1.0.0/scripts/ci/ppu/README.md)
+to run the model checks against the matching SAIL release image.
