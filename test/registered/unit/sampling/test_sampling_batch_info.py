@@ -97,6 +97,24 @@ class TestMergeBiasTensor(CustomTestCase):
         self.assertEqual(result[2, 0].item(), 1.0)
 
 
+class TestDSparkDraftTemperatures(CustomTestCase):
+    def test_filter_and_merge_keep_request_temperatures_aligned(self):
+        info = _make_info(
+            batch_size=3,
+            temperatures=torch.tensor([[0.3], [1.0], [1.0]]),
+            dspark_draft_temperatures=torch.tensor([0.3, 0.0, 1.0]),
+        )
+        info.filter_batch([2, 1], torch.tensor([2, 1]))
+        other = _make_info(batch_size=1, temperatures=torch.tensor([[0.7]]))
+        info.merge_batch(other)
+        torch.testing.assert_close(
+            info.dspark_draft_temperatures, torch.tensor([1.0, 0.0, 0.7])
+        )
+        torch.testing.assert_close(
+            info.temperatures.flatten(), torch.tensor([1.0, 1.0, 0.7])
+        )
+
+
 class TestSamplingMaskBatchIndices(CustomTestCase):
     def test_filter_and_merge_preserve_support_logprob_modes(self):
         info = _make_info(

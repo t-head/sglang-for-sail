@@ -144,7 +144,7 @@ def resolve_greedy_mask(
 class DraftParams(NamedTuple):
     temperatures: torch.Tensor
     greedy_mask: torch.Tensor
-    # The temperature each step samples at: 0 on argmax rows.
+    # The temperature each step samples at: 0 only on argmax rows.
     step_temperatures: torch.Tensor
     top_ks: Optional[torch.Tensor] = None
     top_ps: Optional[torch.Tensor] = None
@@ -162,6 +162,7 @@ def resolve_draft_params(
     device: Optional[torch.device] = None,
     out: Optional[DraftParams] = None,
     force_topk: int = 0,
+    compact_draft_probs: bool = False,
 ) -> DraftParams:
     """Written into the ``[:bs]`` rows of ``out`` when given (the graph's
     static buffers), else into fresh tensors on ``device``."""
@@ -209,6 +210,13 @@ def resolve_draft_params(
             top_ks.copy_(request_top_ks)
         if top_ps is not None:
             top_ps.copy_(sampling_info.top_ps.view(-1)[:bs])
+        if compact_draft_probs and top_ks is not None and top_ps is not None:
+            requested = getattr(sampling_info, "dspark_draft_temperatures", None)
+            if requested is not None:
+                low_temp = requested[:bs] < 1e-5
+                step_temperatures.masked_fill_(low_temp, 1e-5)
+                top_ks.masked_fill_(low_temp, -1)
+                top_ps.masked_fill_(low_temp, 1.0)
     return DraftParams(temperatures, greedy_mask, step_temperatures, top_ks, top_ps)
 
 
@@ -435,6 +443,7 @@ def sample_draft_block(
         bs=base_logits.shape[0],
         device=device,
         force_topk=force_topk,
+        compact_draft_probs=compact_draft_probs,
     )
     compact_out = (
         CompactDraftProbs.empty(
@@ -567,13 +576,14 @@ class DraftBlockProposer:
             sampling_info.top_ps
             if sampling_info is not None and self._force_topk
             else None,
+            getattr(sampling_info, "dspark_draft_temperatures", None),
         )
         staged = self._staged_params_key
         self.num_staged_params_calls += 1
         skip = (
             staged is not None
             and staged[1] == bs
-            and all(staged[i] is key[i] for i in (0, 2, 3, 4))
+            and all(staged[i] is key[i] for i in (0, 2, 3, 4, 5))
         )
         self.num_staged_params_skips += skip
         if self.num_staged_params_calls % STAGED_PARAMS_LOG_EVERY == 0:
