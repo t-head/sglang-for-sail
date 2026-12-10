@@ -94,7 +94,11 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             self.pool.layer_transfer_counter.wait_until(
                 layer_id - self.pool.start_layer
             )
-        return self.get_broadcastable_buffer(layer_id)
+        buf = self.get_broadcastable_buffer(layer_id)
+        # Prefetch latent KV on every index-buffer read path (not only
+        # get_k_and_scale); prefetch_kv_buffer is idempotent for the same layer.
+        self.pool.prefetch_kv_buffer(layer_id)
+        return buf
 
     def get_k_and_scale(
         self,
@@ -105,7 +109,6 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         max_seq_len: int,
     ):
         buf = self.get_buffer(layer_id)
-        self.pool.prefetch_kv_buffer(layer_id)
         return dsa_index_k_cache.GetKAndS.execute(
             self.pool,
             buf,
