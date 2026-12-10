@@ -4696,6 +4696,14 @@ class HybridLinearKVPool(KVCache):
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
 
+    @property
+    def index_key_bytes_per_token(self) -> int:
+        return self.full_kv_pool.index_key_bytes_per_token
+
+    @property
+    def use_bf16_indexer(self) -> bool:
+        return getattr(self.full_kv_pool, "use_bf16_indexer", False)
+
     def get_kv_size_bytes(self):
         return self.full_kv_pool.get_kv_size_bytes()
 

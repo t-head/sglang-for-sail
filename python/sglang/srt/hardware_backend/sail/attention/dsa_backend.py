@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+_HAS_DEEP_SELECT = find_spec("deep_select") is not None
 
 
 def _resolve_flashmla_kv_q_fn(forward_batch: ForwardBatch):
@@ -145,6 +149,7 @@ class SailDSAIndexerMetadata(DSAIndexerMetadata):
             and offsets is not None
             and 0 < kwargs["topk"] <= 2048
             and kwargs["lengths"].shape[0] == logits.shape[0] == offsets.shape[0]
+            and _HAS_DEEP_SELECT
         ):
             from sglang.kernels.ops.attention.dsa.sail.topk import (
                 topk_transform_ragged_bf16,
@@ -370,6 +375,26 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     ) -> torch.Tensor:
         if self.dsa_shards_index_k and paged_kv_cache is not None:
             assert page_table_1_flattened is not None
+            if (
+                paged_kv_cache.dtype == torch.float8_e4m3fn
+                and not self.dsa_kv_cache_store_fp8
+            ):
+                from sglang.kernels.ops.attention.utils import (
+                    concat_mla_absorb_q_general,
+                )
+                from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                    forward_sail_flashmla_sparse_q8_prefill,
+                )
+
+                # DCP already gathered raw FP8 rows in the ragged top-k's order.
+                return forward_sail_flashmla_sparse_q8_prefill(
+                    q_all=concat_mla_absorb_q_general(q_nope, q_rope),
+                    kv_cache=paged_kv_cache,
+                    page_table_1=page_table_1,
+                    kv_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+                    sm_scale=sm_scale,
+                    v_head_dim=v_head_dim,
+                )
             page_table_1_flattened = torch.arange(
                 page_table_1_flattened.numel(),
                 dtype=page_table_1_flattened.dtype,
