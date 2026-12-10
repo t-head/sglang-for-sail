@@ -25,7 +25,9 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskStatus,
     TokenCustomizedInfo,
 )
+from sglang.srt.layers.logprob_buffers import PackedDecodeLogprobs
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.packed_output_logprobs import PackedTopLogprobHistory
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
@@ -1166,12 +1168,14 @@ class SchedulerBatchResultProcessor:
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
         materialize_typed_customized_info(logits_output)
 
-        next_token_ids, next_token_logprobs = self._normalize_decode_outputs(
-            batch=batch,
-            result=result,
-            still_in_batch_rows=still_in_batch_rows,
-            logits_output=logits_output,
-            next_token_ids=next_token_ids,
+        next_token_ids, next_token_logprobs, packed_rows = (
+            self._normalize_decode_outputs(
+                batch=batch,
+                result=result,
+                still_in_batch_rows=still_in_batch_rows,
+                logits_output=logits_output,
+                next_token_ids=next_token_ids,
+            )
         )
 
         batch_size = batch.batch_size()
@@ -1250,6 +1254,7 @@ class SchedulerBatchResultProcessor:
                     batch=batch,
                     next_token_id=next_token_id,
                     next_token_logprobs=next_token_logprobs,
+                    packed_rows=packed_rows,
                     logits_output=logits_output,
                 )
 
@@ -1305,8 +1310,13 @@ class SchedulerBatchResultProcessor:
         still_in_batch_rows: List[bool],
         logits_output: LogitsProcessorOutput,
         next_token_ids: Union[torch.Tensor, List[int]],
-    ) -> Tuple[Union[List[int], List[List[int]]], Optional[List[float]]]:
+    ) -> Tuple[
+        List[List[int]],
+        Optional[Union[list, np.ndarray]],
+        Optional[Tuple[PackedDecodeLogprobs, np.ndarray]],
+    ]:
         next_token_logprobs = None
+        packed_rows = None
         # Normalize to a uniform per-req list of accepted tokens (List[List[int]]):
         # spec unpacks the padded verify output; non-spec wraps its single token.
         if not batch.spec_algorithm.is_none():
@@ -1325,11 +1335,26 @@ class SchedulerBatchResultProcessor:
         if batch.return_logprob:
             packed_logprobs = logits_output.packed_decode_logprobs
             if packed_logprobs is not None:
-                (
-                    next_token_logprobs,
-                    logits_output.next_token_top_logprobs_val,
-                    logits_output.next_token_top_logprobs_idx,
-                ) = packed_logprobs.unpack_after_copy()
+                if (
+                    envs.SGLANG_EXPERIMENT_PACKED_TOP_LOGPROBS_OUTPUT.get()
+                    and self.output_streamer.rust_server is None
+                    and not batch.spec_algorithm.is_none()
+                ):
+                    words = packed_logprobs.host_words_after_copy()
+                    next_token_logprobs = (
+                        words[:, 0]
+                        .view(np.float32)
+                        .reshape(
+                            packed_logprobs.batch_size, packed_logprobs.rows_per_request
+                        )
+                    )
+                    packed_rows = (packed_logprobs, words)
+                else:
+                    (
+                        next_token_logprobs,
+                        logits_output.next_token_top_logprobs_val,
+                        logits_output.next_token_top_logprobs_idx,
+                    ) = packed_logprobs.unpack_after_copy()
                 logits_output.packed_decode_logprobs = None
             else:
                 next_token_logprobs = logits_output.next_token_logprobs.tolist()
@@ -1345,7 +1370,7 @@ class SchedulerBatchResultProcessor:
                 logits_output.next_token_token_ids_logprobs_val = _rows_to_lists(
                     logits_output.next_token_token_ids_logprobs_val
                 )
-        return next_token_ids, next_token_logprobs
+        return next_token_ids, next_token_logprobs, packed_rows
 
     def _apply_decode_logprobs(
         self,
@@ -1354,7 +1379,8 @@ class SchedulerBatchResultProcessor:
         i: int,
         batch: ScheduleBatch,
         next_token_id: Union[int, List[int]],
-        next_token_logprobs: list,
+        next_token_logprobs: Union[list, np.ndarray],
+        packed_rows: Optional[Tuple[PackedDecodeLogprobs, np.ndarray]],
         logits_output: LogitsProcessorOutput,
     ) -> None:
         # accepted_ids is already a per-req list; non-spec logprobs are flat, so
@@ -1368,14 +1394,38 @@ class SchedulerBatchResultProcessor:
             accepted_ids = next_token_id
             max_accept = 1
 
+        if packed_rows is not None and accepted_ids:
+            packed, words = packed_rows
+            k = packed.top_counts[i]
+            if req.logprob.top_logprobs_num > 0 and k:
+                history = req.logprob.packed_output_top_logprobs
+                if history is None:
+                    history = PackedTopLogprobHistory(k)
+                    req.logprob.packed_output_top_logprobs = history
+                assert history.width == k
+                n = len(accepted_ids)
+                offset = len(req.logprob.output_top_logprobs_val)
+                start = i * packed.rows_per_request
+                history.append(
+                    offset, words[start : start + n], (words.shape[1] - 1) // 2
+                )
+                req.logprob.output_top_logprobs_val.extend([None] * n)
+                req.logprob.output_top_logprobs_idx.extend([None] * n)
+
         for j, tok_id in enumerate(accepted_ids):
             self.logprob_result_processor.append_output_token_logprobs(
                 req,
                 tok_id,
-                accepted_logprobs[j],
+                float(accepted_logprobs[j])
+                if packed_rows is not None
+                else accepted_logprobs[j],
                 row=i * max_accept + j,
-                top_logprobs_val=logits_output.next_token_top_logprobs_val,
-                top_logprobs_idx=logits_output.next_token_top_logprobs_idx,
+                top_logprobs_val=logits_output.next_token_top_logprobs_val
+                if packed_rows is None
+                else None,
+                top_logprobs_idx=logits_output.next_token_top_logprobs_idx
+                if packed_rows is None
+                else None,
                 token_ids_logprobs_val=logits_output.next_token_token_ids_logprobs_val,
                 token_ids_logprobs_idx=logits_output.next_token_token_ids_logprobs_idx,
             )

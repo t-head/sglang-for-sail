@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
+import numpy as np
 import torch
+
 from sglang.srt.utils.device import is_pin_memory_available
 
 
@@ -60,6 +62,12 @@ class PackedDecodeLogprobs:
             self.host_buffer = src.cpu()
         # This batch owns src until the consumer waits for its copy_done event.
         # Holding it across that event makes allocator record_stream unnecessary.
+
+    def host_words_after_copy(self) -> np.ndarray:
+        host = self.host_buffer
+        assert host is not None
+        self.device_buffer = None
+        return host.numpy()
 
     def unpack_after_copy(self) -> tuple[list, list, list]:
         host = self.host_buffer
