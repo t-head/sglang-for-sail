@@ -837,16 +837,9 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         dispose_tensor(hidden_states_scale)
 
         if self.config.activation == "situ":
-            down_input_fp4 = torch.empty(
-                (all_tokens, N // 4), device=gateup_output.device, dtype=torch.uint8
+            down_input_fp4, down_input_scale = self._deepgemm_situ_and_mul(
+                gateup_output, mxfp4=True
             )
-            down_input_scale = torch.empty(
-                (N // 128, all_tokens), device=gateup_output.device, dtype=torch.uint16
-            )
-            self._apply_situ_and_mul(
-                gateup_output, down_input_fp4, down_input_scale=down_input_scale
-            )
-            down_input_scale = down_input_scale.t()
         elif self.config.gemm1_alpha is not None:
             # The fused MXFP4 activation has no alpha variant, so activate first
             # and then produce the same MN-major scales.
@@ -880,40 +873,46 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
 
         return down_output
 
+    def _deepgemm_situ_and_mul(
+        self,
+        gateup_output: torch.Tensor,
+        *,
+        mxfp4: bool = False,
+        masked_m: Optional[torch.Tensor] = None,
+        expected_m: Optional[int] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        import deep_gemm
+
+        mode = deep_gemm.ActivationMode.SITU
+        quant = deep_gemm.QuantMode.MXFP4 if mxfp4 else deep_gemm.QuantMode.BF16
+        beta = self.config.gemm1_alpha if self.config.gemm1_alpha is not None else 4.0
+        linear_beta = self.config.gemm1_clamp_limit
+        if masked_m is None:
+            return deep_gemm.activation_and_mul(
+                mode, quant, gateup_output, beta=beta, linear_beta=linear_beta
+            )
+        return deep_gemm.activation_and_mul_masked(
+            mode,
+            quant,
+            gateup_output,
+            masked_m,
+            beta=beta,
+            linear_beta=linear_beta,
+            expected_m=expected_m,
+        )
+
     def _apply_situ_and_mul(
         self,
         gateup_output: torch.Tensor,
         down_input: torch.Tensor,
         masked_m: Optional[torch.Tensor] = None,
-        down_input_scale: Optional[torch.Tensor] = None,
         expected_m: Optional[int] = None,
     ) -> None:
-        from sglang.kernels.ops.activation import (
-            situ_and_mul,
-            situ_and_mul_masked,
-            situ_and_mul_masked_post_quant_mxfp4,
-            situ_and_mul_post_quant_mxfp4,
-        )
+        from sglang.kernels.ops.activation import situ_and_mul, situ_and_mul_masked
 
         beta = self.config.gemm1_alpha if self.config.gemm1_alpha is not None else 4.0
         linear_beta = self.config.gemm1_clamp_limit
-        if down_input_scale is not None:
-            if masked_m is None:
-                situ_and_mul_post_quant_mxfp4(
-                    gateup_output, down_input, down_input_scale, beta, linear_beta
-                )
-            else:
-                situ_and_mul_masked_post_quant_mxfp4(
-                    gateup_output,
-                    down_input,
-                    down_input_scale,
-                    masked_m,
-                    beta,
-                    linear_beta,
-                    self.config.top_k,
-                    expected_m,
-                )
-        elif masked_m is None:
+        if masked_m is None:
             situ_and_mul(gateup_output, down_input, beta, linear_beta)
         else:
             situ_and_mul_masked(
@@ -984,15 +983,18 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 gateup_output = _apply_swiglu_limit(
                     gateup_output, swiglu_limit=self.swiglu_limit
                 )
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
-            )
-            if self.config.activation == "situ":
-                self._apply_situ_and_mul(gateup_output.view(-1, N), down_input)
+            if self.config.activation == "situ" and quant_info.use_mxfp4_w4a16:
+                down_input = self._deepgemm_situ_and_mul(gateup_output)
             else:
-                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+                down_input = torch.empty(
+                    (all_tokens, N // 2),
+                    device=gateup_output.device,
+                    dtype=torch.bfloat16,
+                )
+                if self.config.activation == "situ":
+                    self._apply_situ_and_mul(gateup_output.view(-1, N), down_input)
+                else:
+                    _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
         del gateup_output
 
         down_output = torch.empty(
@@ -1352,22 +1354,10 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         if self.swiglu_limit is not None:
             swiglu_limit_arg = self.swiglu_limit
 
-        # Act
+        # DeepGEMM returns packed scales directly in [experts, tokens, scale_pairs].
         if self.config.activation == "situ":
-            down_input = torch.empty(
-                (num_groups, m, n // 4), device=hidden_states_device, dtype=torch.uint8
-            )
-            down_input_scale = torch.empty(
-                (num_groups, n // 128, m),
-                device=hidden_states_device,
-                dtype=torch.uint16,
-            )
-            self._apply_situ_and_mul(
-                gateup_output,
-                down_input,
-                masked_m=masked_m,
-                down_input_scale=down_input_scale,
-                expected_m=expected_m,
+            down_input, down_input_scale = self._deepgemm_situ_and_mul(
+                gateup_output, mxfp4=True, masked_m=masked_m, expected_m=expected_m
             )
         else:
             down_input, down_input_scale = silu_and_mul_masked_post_quant_mxfp4(
@@ -1376,6 +1366,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 swiglu_limit=swiglu_limit_arg,
                 expected_m=expected_m,
             )
+            down_input_scale = down_input_scale.permute(0, 2, 1)
         del gateup_output
 
         # GroupGemm-1
@@ -1396,8 +1387,6 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 "max_block_n": max_block_n,
             }
 
-        # DeepGemm kernel expects [E, T, S//2] for mxfp4 scale
-        down_input_scale = down_input_scale.permute(0, 2, 1)
         deep_gemm_return_value = sail_entrypoint.grouped_gemm_nt_f4f4bf16_masked(
             (down_input, down_input_scale),
             (w2_weight, w2_scale),
@@ -1463,28 +1452,32 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         )
         dispose_tensor(hidden_states)
 
-        # Act
-        down_input = torch.empty(
-            (
-                gateup_output.shape[0],
-                gateup_output.shape[1],
-                gateup_output.shape[2] // 2,
-            ),
-            device=hidden_states_device,
-            dtype=torch.bfloat16,
-        )
-        if self.config.activation == "situ":
-            self._apply_situ_and_mul(
-                gateup_output, down_input, masked_m, expected_m=expected_m
+        if self.config.activation == "situ" and quant_info.use_mxfp4_w4a16:
+            down_input = self._deepgemm_situ_and_mul(
+                gateup_output, masked_m=masked_m, expected_m=expected_m
             )
         else:
-            silu_and_mul_masked_fwd(
-                gateup_output,
-                down_input,
-                masked_m,
-                gemm1_alpha=self.config.gemm1_alpha or 0.0,
-                gemm1_clamp_limit=self.config.gemm1_clamp_limit or 0.0,
+            down_input = torch.empty(
+                (
+                    gateup_output.shape[0],
+                    gateup_output.shape[1],
+                    gateup_output.shape[2] // 2,
+                ),
+                device=hidden_states_device,
+                dtype=torch.bfloat16,
             )
+            if self.config.activation == "situ":
+                self._apply_situ_and_mul(
+                    gateup_output, down_input, masked_m, expected_m=expected_m
+                )
+            else:
+                silu_and_mul_masked_fwd(
+                    gateup_output,
+                    down_input,
+                    masked_m,
+                    gemm1_alpha=self.config.gemm1_alpha or 0.0,
+                    gemm1_clamp_limit=self.config.gemm1_clamp_limit or 0.0,
+                )
         del gateup_output
 
         # GroupGemm-1
