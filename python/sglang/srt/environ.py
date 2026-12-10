@@ -2450,6 +2450,9 @@ class Envs:
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
+    # Opt-in: defer LayerSplit next-layer KV prefetch until after FFN/MoE so
+    # the broadcast stream does not contend with MegaMoE on the current layer.
+    SGLANG_OPT_DSA_LAYER_SPLIT_PREFETCH_AFTER_MOE = EnvBool(False)
 
     # ===================================================================
     # Muse Spark
