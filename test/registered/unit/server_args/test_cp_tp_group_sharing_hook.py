@@ -20,6 +20,10 @@ _QWEN_EXP = SimpleNamespace(
     hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"])
 )
 
+_GLM5 = SimpleNamespace(
+    hf_config=SimpleNamespace(architectures=["Glm5NextForConditionalGeneration"])
+)
+
 
 def _args(**kwargs):
     base = dict(
@@ -164,6 +168,58 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
     def test_interleave_moe_rejects_native_mtp(self):
         with self.assertRaisesRegex(ValueError, "--speculative-algorithm"):
             self._resolve(speculative_algorithm="NEXTN")
+
+
+class TestGlm5NextCpTpGroupSharing(CustomTestCase):
+    """PD prefill keeps the MegaMoE EP expert partition on SAIL/PPU only."""
+
+    def _resolve(self, *, is_sail=True, **kwargs):
+        config = dict(
+            tp_size=8,
+            attn_cp_size=8,
+            ep_size=8,
+            moe_a2a_backend="megamoe",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+        )
+        platform = SimpleNamespace(is_sail=is_sail)
+        with patch.object(
+            cp_tp_group_sharing_hook, "get_platform", return_value=platform
+        ):
+            return _resolve(_args(**(config | kwargs)), _GLM5)
+
+    def test_sail_pd_prefill_allows_megamoe_ep(self):
+        with envs.SGLANG_DISAGG_STAGING_BUFFER.override(False):
+            declare = self._resolve()
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_other_platform_pd_prefill_rejects_ep(self):
+        with self.assertRaisesRegex(ValueError, "ep-size > 1"):
+            self._resolve(is_sail=False)
+
+    def test_sail_rejects_non_megamoe_backend(self):
+        with self.assertRaisesRegex(ValueError, "ep-size > 1"):
+            self._resolve(moe_a2a_backend="deepep", ep_size=8)
+
+    def test_sail_rejects_zigzag_strategy(self):
+        with self.assertRaisesRegex(ValueError, "--cp-strategy interleave"):
+            self._resolve(cp_strategy="zigzag")
+
+    def test_sail_rejects_decode_node(self):
+        with self.assertRaisesRegex(ValueError, "disaggregation-mode decode"):
+            self._resolve(disaggregation_mode="decode")
+
+    def test_sail_keeps_other_topology_restrictions(self):
+        with self.assertRaisesRegex(ValueError, "pp-size > 1"):
+            self._resolve(pp_size=2)
+        with self.assertRaisesRegex(ValueError, "dp-size > 1"):
+            self._resolve(dp_size=2)
+        with self.assertRaisesRegex(ValueError, "disaggregation-transfer-backend"):
+            self._resolve(disaggregation_transfer_backend="nixl")
+
+    def test_sail_integrated_prefill_unchanged(self):
+        declare = self._resolve(disaggregation_mode="null")
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
 
 
 if __name__ == "__main__":
