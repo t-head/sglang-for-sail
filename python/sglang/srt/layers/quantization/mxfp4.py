@@ -1886,13 +1886,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     block_shape=[0, 32],
                 )
             elif self.use_deepgemm_mxfp4_w4a8:
-                quant_info = DeepGemmMoeQuantInfo(
+                from sglang.srt.hardware_backend.sail.moe.deepgemm_ep import (
+                    SailDeepGemmW4A8QuantInfo,
+                )
+
+                quant_info = SailDeepGemmW4A8QuantInfo(
                     w13_weight=layer.w13_weight,
                     w2_weight=layer.w2_weight,
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
-                    use_mxfp4_w4a8=True,
-                    w4a8_inv_scales=layer.w4a8_inv_scales,
+                    inv_scales=layer.w4a8_inv_scales,
                 )
             elif _is_sail:
                 # FP4xFF4: both operands stay MXFP4 and the GEMM applies the
