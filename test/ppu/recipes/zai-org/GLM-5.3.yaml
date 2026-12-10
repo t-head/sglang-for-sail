@@ -176,6 +176,24 @@ hardware_overrides:
       - "0.90"
     extra_env: {}
 presets:
+  light_perf:
+    hardware: zhenwu_m890
+    variants: [default]
+    remove_args:
+      - --context-length
+      - --page-size
+      - --chunked-prefill-size
+      - --cuda-graph-max-bs-decode
+    args:
+      - --mem-fraction-static
+      - "0.75"
+      - --prefill-attention-backend
+      - fa3
+      - --decode-attention-backend
+      - flashmla
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill
+      - disabled
   prefill:
     hardware: zhenwu_m890
     select:
