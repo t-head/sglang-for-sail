@@ -651,7 +651,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -667,9 +667,6 @@ jobs:
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
-          GITHUB_JOB_NAME: ${{ github.job }}
-          MATRIX_JSON: ${{ toJSON(matrix) }}
-          PPU_RUNNER_NAME: ${{ runner.name }}
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -689,7 +686,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -892,7 +889,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -908,9 +905,6 @@ jobs:
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
-          GITHUB_JOB_NAME: ${{ github.job }}
-          MATRIX_JSON: ${{ toJSON(matrix) }}
-          PPU_RUNNER_NAME: ${{ runner.name }}
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -930,7 +924,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}

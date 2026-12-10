@@ -34,35 +34,7 @@ if [[ "${2:-}" == fast_sanity && -n "$seed_mode" ]]; then
     cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
     cleanup_dirs+=("$cache_work")
     candidate_cache="$cache_work/deepgemm"
-    seed_source="$source_dir/.ppu-deepgemm-seed"
-    if [[ "$seed_mode" == resolve || "$seed_mode" == resolve-record ]]; then
-        image_digest=""
-        for ((attempt = 0; attempt < 30; attempt++)); do
-            if [[ -f "$artifact_dir/seed-image.txt" ]] &&
-                read -r image_digest < "$artifact_dir/seed-image.txt" &&
-                [[ "$image_digest" =~ ^@sha256:([0-9a-f]{64})$ ]]; then
-                seed_source="/ppu-deepgemm-seeds/${BASH_REMATCH[1]}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
-                echo "DeepGEMM seed runtime image ${image_digest#@}"
-                break
-            fi
-            sleep 1
-        done
-        if [[ "$seed_source" == /ppu-deepgemm-seeds/* && -d "$seed_source" ]] &&
-            python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" \
-                "$seed_source" "$candidate_cache"; then
-            seed_mode=restore
-        elif [[ "$seed_mode" == resolve-record && "$seed_source" == /ppu-deepgemm-seeds/* ]]; then
-            rm -rf -- "$candidate_cache"
-            seed_mode=record
-            echo 'DeepGEMM seed miss; recording this case'
-        else
-            rm -rf -- "$candidate_cache"
-            seed_mode=cold
-            echo 'DeepGEMM seed unavailable; using a private cold cache'
-        fi
-        export SGLANG_DG_CACHE_DIR="$candidate_cache"
-        export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
-    elif [[ "$seed_mode" == record ]] ||
+    if [[ "$seed_mode" == record ]] ||
         python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" \
             "$source_dir/.ppu-deepgemm-seed" "$candidate_cache"; then
         export SGLANG_DG_CACHE_DIR="$candidate_cache"
