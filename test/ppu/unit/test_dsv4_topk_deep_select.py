@@ -16,14 +16,10 @@ import pytest
 import torch
 
 import sglang.kernels.ops.attention.deep_select as ds
-
-
-def _wheel_present() -> bool:
-    return ds._wheel_available()
-
+from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail_ds
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and _wheel_present()),
+    not (torch.cuda.is_available() and sail_ds.wheel_available()),
     reason="requires the deep_select wheel on a CUDA-compatible device",
 )
 
@@ -62,7 +58,175 @@ def _reference_page(scores, seq_lens, page_tables, k, page_size):
     return torch.where(raw >= 0, slots, torch.full_like(slots, -1)).to(torch.int32)
 
 
-@pytest.mark.parametrize("k", [64, 100, 2048])
+@pytest.mark.parametrize("wheel", [True, False], ids=["deepselect", "jit"])
+def test_v900_two_level_replay(monkeypatch: pytest.MonkeyPatch, wheel: bool) -> None:
+    if not sail_ds.supports_v900_topk(512, paged=True):
+        pytest.skip("requires the V900 paged wheel")
+    from deep_select import interface
+
+    from sglang.kernels.ops.attention.dsv4 import candidate_blocks, topk
+
+    if not wheel:
+        monkeypatch.setattr(sail_ds, "wheel_available", lambda: False)
+    monkeypatch.delenv("SGLANG_OPT_USE_TOPK_V2", raising=False)
+    calls = []
+
+    def track(name):
+        original = getattr(interface, name)
+
+        def wrapped(scores, k, **kwargs):
+            calls.append((name, k))
+            return original(scores, k, **kwargs)
+
+        monkeypatch.setattr(interface, name, wrapped)
+
+    track("topk")
+    track("topk_page_transform")
+    from sglang.kernels.ops.attention.dsv4.candidate_table import sort_candidate_blocks
+
+    device = torch.device("cuda")
+    # 4097 possible blocks, with only the prefix live in each row.
+    scores = _distinct_bf16_rows(6, 32776, device)
+    scores[-1, ::8] = torch.inf
+    lens = torch.tensor(
+        [0, 341, 16384, 16385, 32775, 16385], dtype=torch.int32, device=device
+    )
+    table = torch.stack(
+        [torch.randperm(257, dtype=torch.int32, device=device) for _ in range(6)]
+    )
+    storage = torch.full((6, 520), -7, device=device, dtype=torch.int32)
+    out = storage[:, :512]
+    offsets = torch.arange(8, device=device)
+
+    def run():
+        counts, valid = candidate_blocks.candidate_row_lens(lens, 2048)
+        ids = candidate_blocks.amax_topk_blocks(scores, lens, counts, 2048)
+        blocks = ids.clone()
+        pages = sort_candidate_blocks(blocks, lens, table, 128)
+        # Gather the same logical positions as the sparse consumer. Mask
+        # unused entries before using INT32_MAX as an address.
+        safe = torch.where(blocks < counts[:, None], blocks, 0).long()
+        cols = (safe[:, :, None] * 8 + offsets).flatten(1)
+        sparse = scores.gather(1, cols)
+        topk.topk_transform_sparse(sparse, valid, pages, out)
+        return ids, blocks, pages, valid
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    expected_calls = [("topk", 2048), ("topk_page_transform", 512)]
+    if not wheel:
+        expected_calls = []
+    assert calls == expected_calls
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result = run()
+    assert calls == expected_calls * 2
+    host = scores.cpu().float()
+    for _ in range(2):
+        graph.replay()
+        ids, blocks, pages, valid = (x.cpu() for x in result)
+        for row, length in enumerate(lens.tolist()):
+            n = (length + 7) // 8
+            take = min(n, 2048)
+            selected = ids[row, :take].long().sort().values
+            assert selected.unique().numel() == take
+            assert ((selected >= 0) & (selected < n)).all()
+            assert (ids[row, take:] == -1).all()
+            if n:
+                assert selected[-1] == n - 1
+                keys = host[row].view(-1, 8)[:n].amax(-1)
+                keys[-1] = torch.inf
+                assert torch.equal(
+                    keys[selected].sort(descending=True).values, keys.topk(take).values
+                )
+            mapping = table[row].cpu().long()
+            expected_pages = mapping[selected // 16] * 16 + selected % 16
+            assert torch.equal(blocks[row, :take], selected)
+            assert torch.equal(pages[row, :take], expected_pages)
+            for buf in (blocks, pages):
+                assert (buf[row, take:] == torch.iinfo(torch.int32).max).all()
+            tokens = (selected[:, None] * 8 + torch.arange(8)).flatten()
+            tokens = tokens[tokens < length]
+            assert valid[row] == len(tokens)
+            slots = mapping[tokens // 128] * 128 + tokens % 128
+            k = min(512, len(tokens))
+            chosen = out[row, :k].cpu().long()
+            assert chosen.unique().numel() == k
+            assert torch.isin(chosen, slots).all()
+            logical = mapping.argsort()[chosen // 128] * 128 + chosen % 128
+            assert torch.equal(
+                host[row, logical].sort(descending=True).values,
+                host[row, tokens].topk(k).values,
+            )
+            assert (out[row, k:] == -1).all()
+        assert (storage[:, 512:] == -7).all()
+        lens[:-1].copy_(lens[:-1].roll(1))
+        table.copy_(table.roll(1, 0))
+
+    # Force an allowed selector result which omits the latest of 2049 tied keys.
+    def omit_newest(x, k, **kw):
+        return None, torch.arange(k, dtype=torch.int32, device=device)[None, :]
+
+    def omit_newest_v1(keys, counts, pages, ids, page_size):
+        ids.copy_(torch.arange(2048, dtype=torch.int32, device=device))
+
+    monkeypatch.setattr(interface, "topk", omit_newest)
+    monkeypatch.setattr(candidate_blocks, "topk_transform_paged", omit_newest_v1)
+    fixed = candidate_blocks.amax_topk_blocks(
+        scores[-1:], lens[-1:], (lens[-1:] + 7) // 8, 2048
+    )
+    assert fixed.unique().numel() == 2048
+    assert (fixed == 2048).any()
+
+
+def test_two_level_nonstandard_k() -> None:
+    if not sail_ds.supports_v900_topk(64, paged=True):
+        pytest.skip("requires the V900 paged wheel")
+    from sglang.kernels.ops.attention.dsv4 import candidate_blocks, topk
+
+    scores = _distinct_bf16_rows(2, 1024, torch.device("cuda"))
+    lengths = torch.tensor([1024, 41], dtype=torch.int32, device="cuda")
+    counts, valid = candidate_blocks.candidate_row_lens(lengths, 100)
+    ids = candidate_blocks.amax_topk_blocks(scores, lengths, counts, 100)
+    keys = scores[0].view(-1, 8).amax(-1)
+    keys[-1] = torch.inf
+    assert torch.equal(ids[0].long().sort().values, keys.topk(100).indices.sort().values)
+    assert (ids[1, 6:] == -1).all()
+    pages = torch.arange(100, device="cuda", dtype=torch.int32).repeat(2, 1)
+    out = torch.empty((2, 64), dtype=torch.int32, device="cuda")
+    sparse = scores[:, :800]
+    topk.topk_transform_sparse(sparse, valid, pages, out)
+    ref = _reference_page(sparse, valid, pages, 64, 8)
+    assert torch.equal(out.sort().values, ref.sort().values)
+
+
+def test_two_level_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.kernels.ops.attention.dsv4 import candidate_blocks, topk
+
+    monkeypatch.delenv("SGLANG_OPT_USE_TOPK_V2", raising=False)
+    monkeypatch.setattr(sail_ds, "wheel_available", lambda: False)
+    calls = []
+    monkeypatch.setattr(
+        candidate_blocks, "amax8_varlen", lambda *a, **kw: calls.append(kw["out"].dtype)
+    )
+    monkeypatch.setattr(
+        candidate_blocks, "topk_transform_paged", lambda *a: calls.append("paged")
+    )
+    monkeypatch.setattr(
+        topk, "topk_transform_bf16_small", lambda *a: calls.append("small")
+    )
+    scores = torch.empty(2, 16384, dtype=torch.bfloat16)
+    lens = torch.tensor([0, 16384], dtype=torch.int32)
+    blocks = candidate_blocks.amax_topk_blocks(scores, lens, lens // 8, 2048)
+    out = torch.empty(2, 512, dtype=torch.int32)
+    topk.topk_transform_sparse(scores, lens, blocks, out)
+    assert calls == [torch.float32, "paged", "small"]
+
+
+@pytest.mark.parametrize("k", [64, 100, 512, 2048])
 def test_page_transform_matches_torch(k: int) -> None:
     device, rows, width, page_size = torch.device("cuda"), 7, 4096, 64
     scores = _distinct_bf16_rows(rows, width, device)
@@ -95,6 +259,37 @@ def test_page_transform_unaligned_row_stride(width: int) -> None:
     got = ds.topk_page_transform(
         scores, k, page_table=page_tables, page_size=page_size, end=seq_lens
     )
+    torch.testing.assert_close(got.sort(dim=-1).values, expected.sort(dim=-1).values)
+
+
+@pytest.mark.parametrize("legacy_wheel", [False, True])
+def test_page_transform_out_stride_and_custom_fill(
+    monkeypatch: pytest.MonkeyPatch, legacy_wheel: bool
+) -> None:
+    if legacy_wheel:
+        # Exercise the Triton slot mapping even on wheels with fused page lookup.
+        from deep_select import interface
+
+        monkeypatch.delattr(interface, "topk_page_transform", raising=False)
+
+    scores = _distinct_bf16_rows(3, 4096, torch.device("cuda"), seed=3)
+    lens = torch.tensor([0, 17, 4096], device="cuda", dtype=torch.int32)
+    table = torch.arange(3 * 70, dtype=torch.int32, device="cuda").view(3, 70)[:, :64]
+    storage = torch.full((3, 104), -9, dtype=torch.int32, device="cuda")
+    out = storage[:, :100]
+    expected = _reference_page(scores, lens, table, 100, 64)
+    expected.masked_fill_(expected < 0, -7)
+    got = ds.topk_page_transform(
+        scores,
+        100,
+        page_table=table,
+        page_size=64,
+        end=lens,
+        output_idx=out,
+        idx_oob_fill_value=-7,
+    )
+    assert got is out
+    assert torch.all(storage[:, 100:] == -9)
     torch.testing.assert_close(got.sort(dim=-1).values, expected.sort(dim=-1).values)
 
 
@@ -140,10 +335,8 @@ def test_ragged_offsets_match_reference() -> None:
 
 
 def test_fp32_fallback_without_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A device with neither the wheel nor a supported JIT arch ranks the exact
-    # fp32 values on the top-k v2 kernel: same selected set, no dtype error.
-    monkeypatch.setattr(ds, "_wheel_available", lambda: False)
-    monkeypatch.setattr(ds, "is_deep_select_supported", lambda: False)
+    # SAIL without the wheel must use the FP32 path even on an SM90 device.
+    monkeypatch.setattr(sail_ds, "wheel_available", lambda: False)
     device, rows, width, k = torch.device("cuda"), 4, 2048, 64
     scores = _distinct_bf16_rows(rows, width, device, seed=7)
     lens = torch.tensor([2048, 900, 3, 0], dtype=torch.int32, device=device)

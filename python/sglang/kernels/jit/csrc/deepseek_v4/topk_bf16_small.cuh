@@ -280,12 +280,19 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
 #pragma unroll
     for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
       const auto raw = bitcast<uint32_t>(vecs[i][j]);
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+      // Only pivot matches participate. Sending every other element to
+      // one unused shared counter serializes thousands of PPU atomics.
+      if (((raw >> 8) & 255u) == pivot_hi) atomicAdd(hist_lsb + (raw & 255u), 1);
+      if ((raw >> 24) == pivot_hi) atomicAdd(hist_lsb + ((raw >> 16) & 255u), 1);
+#else
       const auto hi = __byte_perm(raw, 0, 0x5341);  // {byte1, 0, byte3, 0}
       const auto sel = __heq2_mask(bitcast<bf16x2_t>(hi), pivot_hi_x2);
       const auto lo = raw & 0x00FF00FFu;
       const auto bins = (sel & lo) | (~sel & kSinkBinX2);     // sel ? lo : kSinkBin
       atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4410), 1);  // bins & 0xFFFF
       atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4432), 1);  // bins >> 16
+#endif
     }
   }
   __syncthreads();

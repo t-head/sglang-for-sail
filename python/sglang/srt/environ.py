@@ -1544,6 +1544,8 @@ class Envs:
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
+    # V900: compile DeepSeek V4 TopK v2 with --no-simt.
+    SGLANG_DSA_TOPK_NO_SIMT = EnvBool(False)
 
     # ===================================================================
     # Kernel selection and fused backends

@@ -5,6 +5,7 @@ kernel numerics and graph replay still require PPU hardware.
 """
 
 import ast
+import functools
 import itertools
 import sys
 import unittest
@@ -17,6 +18,7 @@ LAYERS = ROOT / "python/sglang/srt/layers"
 
 
 def load_function(path, name, namespace):
+    namespace["functools"] = functools
     nodes = ast.parse(path.read_text()).body
     function = next(
         n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == name
@@ -91,6 +93,13 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         config_name = "sglang.srt.layers.deep_gemm_wrapper.configurer"
         config = ModuleType(config_name)
         config.DEEPGEMM_PAGED_SPARSE_MQA_LOGITS = supported
+        config.DEEPGEMM_SPARSE_MQA_LOGITS = supported
+        environ = ModuleType("sglang.srt.environ")
+        environ.envs = Mock()
+        environ.envs.SGLANG_SAIL_DSV41_DEEP_GEMM_PAGED_SPARSE_MQA.get.return_value = (
+            True
+        )
+        environ.envs.SGLANG_SAIL_DSV41_DEEP_GEMM_SPARSE_MQA.get.return_value = True
         dense = ModuleType(package + ".dense_blocks")
         dense.DenseBlocksBackend = Mock()
         sparse = ModuleType(package + ".sparse_table")
@@ -112,9 +121,16 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                 "logger": Mock(),
             },
         )
+        for name in ("is_sail_deep_gemm_sparse", "has_paged_sparse_mqa_logits"):
+            load_function(
+                LAYERS / "attention/dsv4/v41_indexer/__init__.py",
+                name,
+                factory.__globals__,
+            )
         with patch.dict(
             sys.modules,
             {
+                environ.__name__: environ,
                 config_name: config,
                 dense.__name__: dense,
                 sparse.__name__: sparse,
@@ -313,12 +329,19 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     "quantize_index_q": Mock(return_value=(tensor, tensor)),
                     "get_index_k_cache": Mock(return_value=tensor),
                 }
+                load_function(scoring_path, "_decode_logits_by_deep_gemm", namespace)
                 decode = load_function(scoring_path, "decode_score_chunks", namespace)
+                environ = ModuleType("sglang.srt.environ")
+                environ.envs = Mock()
+                environ.envs.SGLANG_SAIL_DSV41_DECODE_INDEXER.get.return_value = (
+                    "deep_gemm"
+                )
                 with patch.dict(
                     sys.modules,
                     {
                         int8_module.__name__: int8_module,
                         fp4_module.__name__: fp4_module,
+                        environ.__name__: environ,
                     },
                 ):
                     outputs = list(

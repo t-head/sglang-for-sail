@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.jit.utils.common import is_sail_runtime
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
@@ -42,7 +43,13 @@ def _jit_topk_v2_module(stable_ties: bool = False):
     extra_cuda_cflags = [f"-DSGL_TOPK_STABLE_TIES={int(stable_ties)}"]
     # PPU1.7 cannot read another CTA's shared memory. Use the same
     # cluster-free variant for planning and selection, including dense fallback.
-    disable_cluster = is_sail_runtime() and get_jit_cuda_arch().major == 9
+    sail_arch = get_jit_cuda_arch() if is_sail_runtime() else None
+    disable_cluster = sail_arch is not None and sail_arch.major == 9
+    module_name = "topk_v2_no_cluster" if disable_cluster else "topk_v2"
+    if disable_cluster and sail_arch.minor == 0 and envs.SGLANG_DSA_TOPK_NO_SIMT.get():
+        extra_cuda_cflags.append("--no-simt")
+        # Compiler flags alone do not distinguish cached JIT modules.
+        module_name += "_nosimt"
     if disable_cluster:
         extra_cuda_cflags.extend(
             ["-DSGL_TOPK_V2_MAX_C8_OCC2=0", "-DSGL_TOPK_V2_MAX_C16_OCC1=0"]
@@ -70,7 +77,7 @@ def _jit_topk_v2_module(stable_ties: bool = False):
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
     return load_jit(
-        make_name("topk_v2_no_cluster" if disable_cluster else "topk_v2"),
+        make_name(module_name),
         *args,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
@@ -510,6 +517,23 @@ def topk_transform_sparse(
     ``logits`` within its first ``valid_lens[b]`` columns, ``-1`` padded, unordered;
     column ``j`` is written as ``blocks[b, j // 8] * 8 + j % 8``: pool slots for the
     published blocks as pool slots / 8, compressed positions for logical ids."""
+    if is_sail_runtime():
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            sail_topk_page_transform,
+            supports_v900_topk,
+        )
+
+        k = out_indices.shape[1]
+        if supports_v900_topk(k, paged=True):
+            sail_topk_page_transform(
+                logits,
+                k,
+                end=valid_lens,
+                page_table=blocks,
+                page_size=CANDIDATE_BLOCK_SIZE,
+                output_idx=out_indices,
+            )
+            return
     topk_transform_bf16_small(
         logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
     )
