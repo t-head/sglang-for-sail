@@ -539,11 +539,6 @@ jobs:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: ${{ inputs.preflight_only && 'cluster_preflight' || (github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'model_sanity' || 'fast_sanity') }}
       model_filter: ${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}
-      image_digest: >-
-        ${{ !inputs.preflight_only && !inputs.run_model_sanity &&
-            (github.base_ref == 'release/v1.0.0' || github.ref == 'refs/heads/release/v1.0.0' ||
-             github.event_name == 'workflow_dispatch') &&
-            'sha256:c27d9a4cc700b235aff18b807796980f3290166a276a4feee022779f547fcdea' || '' }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:
