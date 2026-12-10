@@ -7,6 +7,9 @@ from sglang.kernels.ops.attention import kda_fused_decode
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
+    gather_verify_output,
+    pad_verify_input,
+    ragged_verify_dense_scatter_indices as ragged_verify_dense_scatter_indices,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
@@ -27,7 +30,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_sail, logger
-from sglang.srt.utils.common import is_gfx95_supported, rank0_log
+from sglang.srt.utils.common import get_pla_op, is_gfx95_supported, rank0_log
 
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
 # Only causal_conv1d_update needs platform-specific overrides for decode.
@@ -128,7 +131,7 @@ def ppu_pla_prefill_default(model_config) -> Optional[str]:
     if not is_sail():
         return None
     # The SAIL PLA master gate guards the PLA kernels (same gate as decode).
-    if not envs.SGLANG_SAIL_PLA_CUDA.get():
+    if get_pla_op("pla.prefill.flashkdapro", "flashkda_fwd") is None:
         return None
     try:
         hf_config = model_config.hf_config
@@ -516,29 +519,6 @@ class KDAKernelDispatcher:
         if isinstance(result, tuple):
             return result
         return result, None
-
-
-def ragged_verify_dense_scatter_indices(
-    *,
-    query_start_loc: torch.Tensor,
-    seq_len: int,
-    draft_token_num: int,
-) -> torch.Tensor:
-    """Dense [bs, draft_token_num] slot index per packed ragged-verify token.
-
-    Rows never exceed draft_token_num under either layout variant (cap for
-    graph replay, planner construction for eager -- see
-    RaggedVerifyLayout.padded_to_bucket), so in-row offsets stay in-row;
-    tokens past the layout's coverage collapse into one ghost row at index
-    bs * draft_token_num.
-    """
-    batch_size = query_start_loc.shape[0] - 1
-    token_pos = torch.arange(seq_len, device=query_start_loc.device, dtype=torch.int32)
-    token_slots = torch.searchsorted(query_start_loc[1:], token_pos, right=True)
-    return (
-        token_slots * draft_token_num
-        + (token_pos - query_start_loc[token_slots]).to(torch.int64)
-    ).clamp_(max=batch_size * draft_token_num)
 
 
 class KDAAttnBackend(MambaAttnBackendBase):
@@ -960,7 +940,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # the output-norm gate for this forward (attempt-and-verify stash,
         # see kimi_k3.py) and the shapes are covered; the model applies the
         # norm itself whenever the stash is left unconsumed.
-        if replayssm_d is None:
+        # Spec-only rings fold into temporal on every commit. They don't
+        # buffer decode updates, so PLA can read the committed state directly.
+        if replayssm_d is None or (
+            is_sail() and get_exec().mamba.enable_linear_replayssm_spec
+        ):
             fused_static = getattr(layer, "_k3_fused_decode_args", None)
             onorm_gate = getattr(layer, "_k3_onorm_gate", None)
             if (
@@ -1040,9 +1024,21 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
 
         # The packed kernel assumes one token per request.
-        if self.kernel_dispatcher.supports_packed_decode and (
-            getattr(layer, "lower_bound", None) is None
-            or self.kernel_dispatcher.supports_packed_decode_safe_gate
+        # The packed KDA kernel has no PLA implementation. Prefer PLA's
+        # recurrent update unless buffered decode owns pending state.
+        pla_recurrent = (
+            ssm_states.dtype == torch.float32
+            and replayssm_write_pos is None
+            and get_pla_op("pla.decode", "fused_sigmoid_gating_delta_rule_forward_k_last")
+            is not None
+        )
+        if (
+            not pla_recurrent
+            and self.kernel_dispatcher.supports_packed_decode
+            and (
+                getattr(layer, "lower_bound", None) is None
+                or self.kernel_dispatcher.supports_packed_decode_safe_gate
+            )
         ):
             assert qkv.shape[0] == cache_indices.shape[0], (
                 "KDA packed decode requires one token per sequence (T=1): "
@@ -1410,6 +1406,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_g=mamba_cache_params.replayssm_g,
                 replayssm_beta=mamba_cache_params.replayssm_beta,
             )
+        packed_conv = (
+            ragged_layout is not None
+            and mixed_qkv.is_cuda
+            and mixed_qkv.dtype == torch.bfloat16
+        )
+        conv_kwargs = {}
+        verify_out = None
         if ragged_layout is None:
             physical_num_tokens = seq_len
             # Derive logical token count via host-side arithmetic to avoid
@@ -1479,34 +1482,44 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 a = a[:, :logical_num_tokens] if a.ndim >= 3 else a[:logical_num_tokens]
                 b = b[:, :logical_num_tokens]
                 seq_len = logical_num_tokens
-            dense_token_indices = None
-            mixed_qkv_dense = mixed_qkv.view(batch_size, draft_token_num, -1)
+            conv_input = mixed_qkv.view(batch_size, draft_token_num, -1).transpose(1, 2)
         else:
-            # Conv update and its per-step scratch want the dense
-            # [bs, draft_token_num] layout: scatter ragged tokens to their
-            # step slots, gather back after (pad steps are never committed).
-            # Uncovered tier-leftover tokens land in the ghost row (see
-            # ragged_verify_dense_scatter_indices); their values are pad
-            # garbage, discarded downstream (ghost collisions are
-            # value-irrelevant).
-            batch_size = query_start_loc.shape[0] - 1
-            num_dense_tokens = batch_size * draft_token_num
-            dense_token_indices = ragged_verify_dense_scatter_indices(
-                query_start_loc=query_start_loc,
-                seq_len=seq_len,
-                draft_token_num=draft_token_num,
-            )
-            dense = mixed_qkv.new_zeros(num_dense_tokens + 1, mixed_qkv.shape[-1])
-            dense.index_copy_(0, dense_token_indices, mixed_qkv)
-            mixed_qkv_dense = dense[:num_dense_tokens].view(
-                batch_size, draft_token_num, -1
-            )
+            batch_size = query_start_loc.numel() - 1
+            if packed_conv:
+                conv_input = mixed_qkv
+                conv_kwargs = dict(
+                    query_start_loc=query_start_loc,
+                    max_seqlen=draft_token_num,
+                    out=torch.empty_like(
+                        mixed_qkv, memory_format=torch.contiguous_format
+                    ),
+                )
+                if (
+                    not ring_kwargs
+                    and retrieve_next_token is None
+                    and retrieve_next_sibling is None
+                    and retrieve_parent_token is None
+                    and ssm_states.dtype == torch.float32
+                    and intermediate_state_cache is not None
+                    and intermediate_state_cache.dtype == torch.float32
+                    and getattr(
+                        self.kernel_dispatcher.verify_kernel,
+                        "supports_target_verify_out",
+                        False,
+                    )
+                ):
+                    verify_out = mixed_qkv.new_empty(
+                        (1, seq_len, layer.num_v_heads, layer.head_v_dim)
+                    )
+                    conv_kwargs["extra_zero_tail_out"] = verify_out[0]
+            else:
+                dense, dense_token_indices = pad_verify_input(
+                    mixed_qkv, query_start_loc, draft_token_num
+                )
+                conv_input = dense.transpose(1, 2)
 
-        # causal_conv1d_update expects [.., dim, width]. KDA keeps dense conv-window
-        # scratch because the deduplicated overlapping layout cannot be transposed.
-        mixed_qkv_reshaped = mixed_qkv_dense.transpose(1, 2)
         mixed_qkv_processed = causal_conv1d_update(
-            mixed_qkv_reshaped,
+            conv_input,
             conv_states.transpose(-1, -2),
             layer.conv_weights,
             layer.bias,
@@ -1517,19 +1530,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             retrieve_next_token=retrieve_next_token,
             retrieve_next_sibling=retrieve_next_sibling,
             retrieve_parent_token=retrieve_parent_token,
+            **conv_kwargs,
         )
-        mixed_qkv_flat = mixed_qkv_processed.transpose(1, 2).reshape(
-            batch_size * draft_token_num, -1
-        )
-        if dense_token_indices is None:
-            mixed_qkv = mixed_qkv_flat
+        if packed_conv:
+            mixed_qkv = mixed_qkv_processed
         else:
-            # Ghost row (zeros) so uncovered tail tokens gather finite values.
-            padded_flat = mixed_qkv_flat.new_zeros(
-                batch_size * draft_token_num + 1, mixed_qkv_flat.shape[-1]
+            mixed_qkv = mixed_qkv_processed.transpose(1, 2).reshape(
+                batch_size * draft_token_num, -1
             )
-            padded_flat[: batch_size * draft_token_num] = mixed_qkv_flat
-            mixed_qkv = padded_flat[dense_token_indices]
+            if ragged_layout is not None:
+                mixed_qkv = gather_verify_output(mixed_qkv, dense_token_indices)
 
         q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
@@ -1553,6 +1563,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             retrieve_parent_token=retrieve_parent_token,
             lower_bound=layer.lower_bound,
             **ring_kwargs,
+            **({"out": verify_out} if verify_out is not None else {}),
             **(
                 dict(
                     zip(
@@ -1569,11 +1580,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 else {}
             ),
         )
-        if dense_token_indices is not None:
-            # Kernel output is empty-allocated and the capped qsl skips the
-            # uncovered tail rows; zero them so discarded pad hidden states
-            # stay finite. Uncovered == clamped-to-ghost.
-            covered = dense_token_indices < (batch_size * draft_token_num)
+        if ragged_layout is not None and verify_out is None:
+            # The recurrent kernel also skips the uncovered physical tail.
+            if packed_conv:
+                token_pos = torch.arange(
+                    seq_len, device=query_start_loc.device, dtype=torch.int32
+                )
+                covered = token_pos < query_start_loc[-1:]
+            else:
+                covered = dense_token_indices < batch_size * draft_token_num
             core_attn_out = torch.where(covered.view(1, -1, 1, 1), core_attn_out, 0.0)
 
         # Pad output back to physical length if we trimmed (mirrors forward_extend)
@@ -1847,7 +1862,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         replayssm_rawv: Optional[torch.Tensor],
     ) -> bool:
         """Check the fused dense KDA verify contract for PLA or CuTe DSL."""
-        use_pla = is_sail() and envs.SGLANG_SAIL_PLA_CUDA.get()
+        use_pla = get_pla_op(
+            "pla.decode.kda_mtp_sglang", "fused_kda_decode_mtp_dspark"
+        ) is not None
         if not use_pla:
             if (
                 not self.kernel_dispatcher.verify_backend.is_nv_cutedsl()
@@ -1909,7 +1926,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if use_pla:
             # PLA verify writes raw-input rings, not per-token SSM snapshots.
             # Unsupported serving layouts keep the existing Triton path.
-            if intermediate_state_cache is not None or replayssm_rawv is None:
+            if (
+                intermediate_state_cache is not None
+                or replayssm_rawv is None
+                or replayssm_rawv.shape[-2] < draft_token_num
+                or intermediate_conv_window_cache.shape[1] < draft_token_num
+            ):
                 return False
             cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
             rings = (
@@ -1992,12 +2014,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         replayssm_g: Optional[torch.Tensor] = None,
         replayssm_beta: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        use_pla = is_sail() and envs.SGLANG_SAIL_PLA_CUDA.get()
-        if use_pla:
-            from pla.decode import kda_mtp_sglang
-
-            fused_kda_decode_mtp_dspark = kda_mtp_sglang.fused_kda_decode_mtp_dspark
-        else:
+        fused_kda_decode_mtp_dspark = get_pla_op(
+            "pla.decode.kda_mtp_sglang", "fused_kda_decode_mtp_dspark"
+        )
+        use_pla = fused_kda_decode_mtp_dspark is not None
+        if not use_pla:
             from sglang.kernels.ops.attention.kda_decode_mtp import (
                 fused_kda_decode_mtp_dspark,
             )

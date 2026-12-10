@@ -20,6 +20,67 @@ from sglang.srt.utils.common import is_acext_supported, is_host_cpu_arm64, is_sa
 logger = logging.getLogger(__name__)
 
 
+def handle_ppu_kda_spec(server_args: Any):
+    """Choose the PLA verify ring only after draft width and top-k are final."""
+    cfg = resolving_view(server_args)
+    if (cfg.speculative_algorithm or "").upper() not in (
+        "DFLASH",
+        "DSPARK",
+        "EAGLE",
+        "EAGLE3",
+        "NEXTN",
+    ):
+        return
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.model_config import uses_kda_attention
+    from sglang.srt.environ import envs
+    from sglang.srt.utils.common import get_pla_op, is_sail_v900p
+
+    width = cfg.speculative_num_draft_tokens
+    if (
+        not is_sail_v900p()
+        or cfg.enable_linear_replayssm_spec
+        or cfg.enable_linear_replayssm
+        or cfg.speculative_adaptive
+        or cfg.disaggregation_mode == "prefill"
+        or cfg.speculative_eagle_topk not in (None, 1)
+        or width is None
+        or not 2 <= width <= 16
+        or not width <= cfg.linear_replayssm_cache_len <= 32
+        or cfg.linear_replayssm_cache_len & (cfg.linear_replayssm_cache_len - 1)
+        or cfg.mamba_ssm_dtype not in (None, "float32")
+        or (cfg.linear_attn_decode_backend or cfg.linear_attn_backend) != "triton"
+        # Kimi defaults to nv_cutedsl before the SAIL dispatcher substitutes
+        # its Triton wrapper, which also owns PLA verify.
+        or cfg.linear_attn_verify_backend not in (None, "triton", "nv_cutedsl")
+        or envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static"
+    ):
+        return
+    model = model_config_of(server_args)
+    if not uses_kda_attention(model.hf_config):
+        return
+    text = getattr(model, "hf_text_config", None) or model.hf_config
+    linear = getattr(text, "linear_attn_config", None)
+    if isinstance(linear, dict) and (
+        linear.get("gate_lower_bound") is None
+        or linear.get("head_dim", 128) != 128
+        or linear.get("short_conv_kernel_size", 4) != 4
+    ):
+        return
+    module = "pla.decode.kda_mtp_sglang"
+    if (
+        get_pla_op(module, "fused_kda_decode_mtp_dspark") is not None
+        and get_pla_op(module, "commit_kda_replayssm_after_verify") is not None
+    ):
+        declare_resolution(
+            server_args,
+            "handle_ppu_kda_spec",
+            enable_linear_replayssm_spec=True,
+            mamba_ssm_dtype="float32",
+        )
+        logger.info("V900P KDA: enabling ReplaySSM for PLA verify and commit.")
+
+
 def handle_ppu_backends(server_args: Any):
     if not is_sail():
         return

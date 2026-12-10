@@ -3,7 +3,7 @@
 This test checks:
 1. pla package is importable (user installed it, uninstalled fla).
 2. The two required kernel functions exist in pla with the expected signatures.
-3. The compatibility import layer (try pla -> fallback fla) resolves correctly.
+3. Partial PLA installations only enable the available kernels.
 4. The SGLANG_SAIL_PLA_CUDA environment variable is properly set on PPU.
 """
 
@@ -105,7 +105,7 @@ class TestPLAAvailability(CustomTestCase):
 
 
 class TestPLACompatImportLayer(CustomTestCase):
-    """Verify the try-pla-fallback-fla import layer in sglang source."""
+    """Verify optional PLA operator resolution."""
 
     def test_fused_sigmoid_gating_recurrent_imports(self):
         """The fused_sigmoid_gating_recurrent module must be importable."""
@@ -125,40 +125,26 @@ class TestPLACompatImportLayer(CustomTestCase):
         except ImportError as e:
             self.fail(f"fused_recurrent failed to import: {e}")
 
-    def test_compat_layer_uses_pla(self):
-        """当 SGLANG_SAIL_PLA_CUDA 为 True 时，代码应直接使用 pla.decode。"""
-        # 验证源码中包含 from pla.decode import
-        import sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent as mod
+    def test_partial_pla_install(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
 
-        source = inspect.getsource(mod)
-        self.assertIn(
-            "from pla.decode import",
-            source,
-            "fused_sigmoid_gating_recurrent.py 应包含 'from pla.decode import'",
-        )
-        # 确保不再有 fla fallback
-        self.assertNotIn(
-            "from fla import",
-            source,
-            "fused_sigmoid_gating_recurrent.py 不应再包含 'from fla import'",
-        )
+        from sglang.srt.utils import common
 
-    def test_compat_layer_uses_pla_fused_recurrent(self):
-        """对 fused_recurrent.py 做同样的检查。"""
-        import sglang.kernels.ops.attention.fla.fused_recurrent as mod
-
-        source = inspect.getsource(mod)
-        self.assertIn(
-            "from pla.decode import",
-            source,
-            "fused_recurrent.py 应包含 'from pla.decode import'",
-        )
-        # 确保不再有 fla fallback
-        self.assertNotIn(
-            "from fla import",
-            source,
-            "fused_recurrent.py 不应再包含 'from fla import'",
-        )
+        decode = SimpleNamespace(fused_sigmoid_gating_delta_rule_forward_k_last=abs)
+        name = "fused_sigmoid_gating_delta_rule_forward_k_last"
+        common._load_pla_module.cache_clear()
+        self.addCleanup(common._load_pla_module.cache_clear)
+        with patch.object(common, "is_sail", return_value=True), patch.dict(
+            sys.modules, {"pla.decode": decode, "pla.prefill.flashkdapro": None}
+        ), common.envs.SGLANG_SAIL_PLA_CUDA.override(True):
+            self.assertIs(common.get_pla_op("pla.decode", name), abs)
+            self.assertIsNone(common.get_pla_op("pla.decode", name + "_packed"))
+            self.assertIsNone(
+                common.get_pla_op("pla.prefill.flashkdapro", "flashkda_fwd")
+            )
+            with common.envs.SGLANG_SAIL_PLA_CUDA.override(False):
+                self.assertIsNone(common.get_pla_op("pla.decode", name))
 
 
 class TestSGLANGSAILPLACUDAEnvVar(CustomTestCase):

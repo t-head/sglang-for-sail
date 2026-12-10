@@ -32,16 +32,30 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.environ import envs
-from sglang.srt.utils import is_sail
+from sglang.srt.utils import get_pla_op, is_sail
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _SUPPORTED_HEADS = {3, 6, 12}
 _SAIL_ORIGINAL_HEADS = {12, 24, 48, 96}
-_SAIL_ADDITIONAL_HEADS = {4, 6, 8, 16, 64}
+_SAIL_PLA_HEADS = _SAIL_ORIGINAL_HEADS | {4, 6, 8, 16, 64}
 _CONV_STATE_W = 3  # kernel width 4 -> 3 cached tokens
+
+
+@cache_once
+def _installed_pla_heads() -> set[int]:
+    try:
+        from pla.decode.kda import KDA_MEGA_SUPPORTS_H32
+    except (ImportError, OSError):
+        return _SAIL_PLA_HEADS
+    return _SAIL_PLA_HEADS | {32} if KDA_MEGA_SUPPORTS_H32 else _SAIL_PLA_HEADS
+
+
+def sail_supported_heads() -> set[int]:
+    if get_pla_op("pla.decode.kda", "fused_kda_decode_mega_forward") is None:
+        return set()
+    return _installed_pla_heads()
 
 
 @cache_once
@@ -132,13 +146,11 @@ def _sail_covered(
     if ssm_states.ndim != 4:
         return False
     H, V, K = ssm_states.shape[-3:]
+    if H not in sail_supported_heads() or ssm_states.dtype != torch.float32:
+        return False
     if H in _SAIL_ORIGINAL_HEADS:
         # The existing SAIL model handoff already prepares the PLA inputs.
         return True
-    if H not in _SAIL_ADDITIONAL_HEADS:
-        return False
-    if not envs.SGLANG_SAIL_PLA_CUDA.get():
-        return False
 
     seg = H * 128
     conv_dim = 3 * seg
@@ -209,16 +221,20 @@ def kda_fused_decode(
     seg = H * 128
 
     if is_sail():
-        from pla.decode.kda import fused_kda_decode_mega_forward
-
         if actual_batch_size is None:
             actual_batch_size = B
+        if not 0 <= actual_batch_size <= B:
+            raise ValueError(f"Invalid actual_batch_size={actual_batch_size} for B={B}")
         output_shape = (1, B, H, 128)
         out = (
             mixed_qkv.new_empty(output_shape)
             if actual_batch_size == B
             else mixed_qkv.new_zeros(output_shape)
         )
+        if actual_batch_size == 0:
+            return out
+        from pla.decode.kda import fused_kda_decode_mega_forward
+
         fused_kda_decode_mega_forward(
             x=mixed_qkv[:actual_batch_size],
             weight=fused_weight,

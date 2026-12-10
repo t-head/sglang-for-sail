@@ -221,7 +221,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # PPU acext backend init + token limit (reads the resolved chunked-prefill
     # size, so it must run after handle_gpu_memory_settings).
-    from sglang.srt.arg_groups.platform_hook import handle_ppu_backends
+    from sglang.srt.arg_groups.platform_hook import (
+        handle_ppu_backends,
+        handle_ppu_kda_spec,
+    )
 
     handle_ppu_backends(server_args)
 
@@ -313,6 +316,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 
     run_hook(handle_speculative_decoding, server_args)
+    handle_ppu_kda_spec(server_args)
 
     from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 

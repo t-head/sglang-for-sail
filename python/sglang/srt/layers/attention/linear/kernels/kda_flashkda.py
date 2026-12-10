@@ -5,11 +5,10 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.utils import is_sail, logger
+from sglang.srt.utils import get_pla_op, is_sail, logger
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -30,9 +29,7 @@ def ppu_pla_prefill_gate_open() -> bool:
     on PPU. Off-PPU this is always False -- other platforms use the external
     ``flash_kda`` package instead of PLA.
     """
-    if not is_sail():
-        return False
-    return envs.SGLANG_SAIL_PLA_CUDA.get()
+    return get_pla_op("pla.prefill.flashkdapro", "flashkda_fwd") is not None
 
 
 def _pla_host_offsets(
@@ -245,7 +242,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 "(why=intermediate-states), which the fused kernel does not emit"
             )
         if is_sail() and not ppu_pla_prefill_gate_open():
-            return "the PPU SAIL PLA prefill gate is closed (SGLANG_SAIL_PLA_CUDA)"
+            return "PLA flashkda_fwd is unavailable or disabled"
         if not self._should_fall_back(
             lower_bound, is_spec_decode, query_start_loc, extend_seq_lens_cpu
         ):

@@ -345,14 +345,15 @@ def commit_kda_replayssm_after_verify(
     accepted prefix into the fp32 checkpoint, so `temporal` stays current. Conv
     still needs its usual accept-rollback.
     """
-    from sglang.srt.environ import envs
-    from sglang.srt.utils import is_sail, logger
+    from sglang.srt.utils import get_pla_op, logger
 
     # Use the public PLA entry point for both exact fold and conv rollback.
     # Width-major conv pools are passed as views; no packing or copy-back.
+    pla_commit = get_pla_op(
+        "pla.decode.kda_mtp_sglang", "commit_kda_replayssm_after_verify"
+    )
     if (
-        is_sail()
-        and envs.SGLANG_SAIL_PLA_CUDA.get()
+        pla_commit is not None
         and spec_state.temporal.dtype == torch.float32
         and spec_state.temporal.shape[-2:] == (128, 128)
         and spec_state.replayssm_rawv.dtype == torch.bfloat16
@@ -369,9 +370,7 @@ def commit_kda_replayssm_after_verify(
             )
         )
     ):
-        from pla.decode import kda_mtp_sglang
-
-        kda_mtp_sglang.commit_kda_replayssm_after_verify(
+        pla_commit(
             spec_state=spec_state,
             state_batch_indices=state_batch_indices,
             accept_lens=accept_lens,

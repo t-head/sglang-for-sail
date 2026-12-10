@@ -17,9 +17,11 @@ from einops import rearrange
 
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     PAD_SLOT_ID,
+    _native_conv,
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import get_device
 from sglang.test.test_utils import empty_gpu_cache
 
@@ -489,6 +491,125 @@ def test_causal_conv1d_varlen_mixed_input_and_state_dtype():
 
     torch.testing.assert_close(out, torch.cat(expected, dim=-1), rtol=1e-2, atol=5e-2)
     torch.testing.assert_close(conv_states, conv_states_ref, rtol=1e-2, atol=5e-2)
+
+
+def _require_native_conv(name):
+    if not torch.cuda.is_available():
+        pytest.skip("Requires a CUDA-compatible device")
+    with envs.SGLANG_SAIL_PLA_CUDA.override(True):
+        op = _native_conv(name)
+    if op is None:
+        pytest.skip("Requires a PLA build with pla.conv1d")
+    return op
+
+
+@pytest.mark.parametrize("with_table", [False, True])
+def test_prefill_pad_slot_zero_with_remapped_requests(with_table):
+    op = _require_native_conv("causal_conv1d_fwd_out")
+    x = torch.arange(32, device="cuda", dtype=torch.bfloat16).view(4, 8).T
+    w = x.new_zeros(8, 4)
+    w[:, -1] = 1
+    state = x.new_full((2, 8, 3), 9)
+    offsets = torch.tensor([0, 2, 4], dtype=torch.int32, device=x.device)
+    slots = torch.tensor([1, 0], dtype=torch.int32, device=x.device)
+    table = (
+        torch.tensor([[0, 0], [1, 0], [-1, 0]], dtype=torch.int32, device=x.device)
+        if with_table
+        else None
+    )
+    out = torch.full_like(x, -1)
+    assert op(x, w, None, state, offsets, slots, None, False, 0, out=out, block_table=table)
+    torch.testing.assert_close(out[:, :2], x[:, :2], rtol=0, atol=0)
+    assert torch.all(out[:, 2:] == -1) and torch.all(state[0] == 9)
+    torch.testing.assert_close(state[1, :, 1:], x[:, :2], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_table", [False, True])
+def test_native_prefill_single_physical_token(with_table):
+    op = _require_native_conv("causal_conv1d_fwd_out")
+    dim = 8
+    x = torch.arange(dim, device="cuda", dtype=torch.bfloat16).view(dim, 1)
+    out = torch.empty_like(x)
+    assert x.stride() == out.stride() == (1, 1)
+    state = x.new_full((2, dim, 3), 7)
+    weight = x.new_zeros(dim, 4)
+    weight[:, -1] = 1
+    offsets = torch.tensor([0, 0, 1], device=x.device, dtype=torch.int32)
+    slots = torch.tensor([-1, 1], device=x.device, dtype=torch.int32)
+    initial = torch.tensor([False, True], device=x.device)
+    table = (
+        torch.tensor([[1, 0], [-1, 0]], device=x.device, dtype=torch.int32)
+        if with_table
+        else None
+    )
+    assert op(
+        x,
+        weight,
+        None,
+        state,
+        offsets,
+        slots,
+        initial,
+        False,
+        -1,
+        out=out,
+        block_table=table,
+    )
+    torch.testing.assert_close(out, x, rtol=0, atol=0)
+    torch.testing.assert_close(state[1, :, -1], x[:, 0], rtol=0, atol=0)
+    assert torch.all(state[0] == 7) and torch.all(state[1, :, :2] == 7)
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_native_packed_verify_updates_state_and_windows(weight_dtype):
+    op = _require_native_conv("causal_conv1d_update_out")
+    steps, dim = 8, 64
+    x = torch.randn(10, dim, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(dim, 4, device=x.device, dtype=weight_dtype)
+    slots = torch.tensor([2, PAD_SLOT_ID, 1, 0], device=x.device, dtype=torch.int32)
+    rows = torch.tensor([1, 3, 0, 2], device=x.device, dtype=torch.int32)
+    offsets = torch.tensor([0, 2, 4, 4, 8], device=x.device, dtype=torch.int32)
+    state = x.new_empty(4, 3, dim).normal_().transpose(-1, -2)
+    windows = x.new_full((4, steps, 3, dim), 37).transpose(-1, -2)
+    ref_state, ref_windows = state.clone(), windows.clone()
+    dense = x.new_zeros(4, steps, dim)
+    dense[0, :2], dense[1, :2], dense[3, :4] = x[:2], x[2:4], x[4:8]
+    # validate_data keeps this reference on the original dense Triton path.
+    ref = causal_conv1d_update(
+        dense.transpose(1, 2),
+        ref_state,
+        w,
+        activation="silu",
+        conv_state_indices=slots,
+        intermediate_conv_window=ref_windows,
+        intermediate_state_indices=rows,
+        validate_data=True,
+    ).transpose(1, 2)
+    out = torch.full_like(x, torch.nan)
+    extra = torch.full((10, dim + 6), 17, dtype=weight_dtype, device=x.device)
+    assert op(
+        x,
+        state,
+        w,
+        None,
+        True,
+        None,
+        slots,
+        PAD_SLOT_ID,
+        out=out,
+        query_start_loc=offsets,
+        intermediate_conv_window=windows,
+        intermediate_state_indices=rows,
+        extra_zero_tail_out=extra,
+    )
+    torch.testing.assert_close(out[:2], ref[0, :2])
+    torch.testing.assert_close(out[4:8], ref[3, :4])
+    assert torch.count_nonzero(out[2:4]) == 0
+    assert torch.all(extra[:2] == 17) and torch.all(extra[4:8] == 17)
+    assert torch.count_nonzero(extra[2:4]) == 0 and torch.count_nonzero(extra[8:]) == 0
+    assert torch.count_nonzero(out[8:]) == 0
+    torch.testing.assert_close(state, ref_state, rtol=0, atol=0)
+    torch.testing.assert_close(windows, ref_windows, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

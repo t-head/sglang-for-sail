@@ -252,6 +252,34 @@ def is_sail() -> bool:
 
 
 @lru_cache(maxsize=1)
+def is_sail_v900p() -> bool:
+    return is_sail() and torch.cuda.get_device_name() == "ZW-V900P"
+
+
+@lru_cache(maxsize=None)
+def _load_pla_module(module: str):
+    # Wheels can ship only a subset of the extensions. Cache failed imports
+    # too, so a missing binary isn't probed once per layer per token.
+    try:
+        if module == "pla.decode.kda_mtp_sglang":
+            from pla.decode import kda_mtp_sglang
+
+            return kda_mtp_sglang
+        return importlib.import_module(module)
+    except (ImportError, OSError, AttributeError) as exc:
+        logger.warning("Cannot load %s, using fallback kernels: %s", module, exc)
+        return None
+
+
+def get_pla_op(module: str, name: str):
+    """Resolve an optional PPU kernel before any in-place state update."""
+    if not envs.SGLANG_SAIL_PLA_CUDA.get() or not is_sail():
+        return None
+    op = getattr(_load_pla_module(module), name, None)
+    return op if callable(op) else None
+
+
+@lru_cache(maxsize=1)
 def ppu_mega_packed_scales() -> bool:
     """PPU SM90 MegaAttention emits packed per-32 UE8M0 scales.
 

@@ -19,10 +19,26 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensor
     CompressedTensorsWNA16DeepGemmMoE,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils import common
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+@pytest.fixture
+def pla_ops(monkeypatch):
+    """Model an installed PPU wheel without importing any native extension."""
+    monkeypatch.setattr(common, "is_sail", lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "pla.decode.kda", SimpleNamespace(fused_kda_decode_mega_forward=abs)
+    )
+    monkeypatch.setitem(
+        sys.modules, "pla.prefill.flashkdapro", SimpleNamespace(flashkda_fwd=abs)
+    )
+    common._load_pla_module.cache_clear()
+    yield
+    common._load_pla_module.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -366,7 +382,7 @@ class TestFlashKDAStridedInputs(CustomTestCase):
 )
 @pytest.mark.parametrize("capturing", [False, True])
 def test_ppu_flashkda_dispatches_to_platform_operator(
-    extend_kwargs, device_offsets, expected_raw, capturing
+    pla_ops, extend_kwargs, device_offsets, expected_raw, capturing
 ):
     num_heads = 12
     head_dim = 128
@@ -668,7 +684,7 @@ def test_ppu_flashkda_only_bypasses_cuda_sequence_length_fallback():
         assert kernel._should_fall_back(-5.0, False, long_query_start_loc, [4096])
 
 
-def test_ppu_pla_prefill_gate_follows_sail_pla_gate():
+def test_ppu_pla_prefill_gate_follows_sail_pla_gate(pla_ops):
     with patch.object(kda_flashkda, "is_sail", return_value=True):
         with envs.SGLANG_SAIL_PLA_CUDA.override(True):
             assert kda_flashkda.ppu_pla_prefill_gate_open()
@@ -676,7 +692,7 @@ def test_ppu_pla_prefill_gate_follows_sail_pla_gate():
             assert not kda_flashkda.ppu_pla_prefill_gate_open()
 
     # PLA prefill is PPU-only; other platforms use the flash_kda package.
-    with patch.object(kda_flashkda, "is_sail", return_value=False):
+    with patch.object(common, "is_sail", return_value=False):
         with envs.SGLANG_SAIL_PLA_CUDA.override(True):
             assert not kda_flashkda.ppu_pla_prefill_gate_open()
 
@@ -717,7 +733,45 @@ def _hf_model_config(linear_attn_config):
     )
 
 
-def test_ppu_pla_prefill_default_is_per_runner_and_kda_only():
+@pytest.mark.parametrize(
+    "width,topk,has_commit,expected",
+    [(8, 1, True, True), (8, 2, True, False), (17, 1, True, False), (8, 1, False, False)],
+)
+def test_v900p_pla_spec_default(pla_ops, monkeypatch, width, topk, has_commit, expected):
+    from sglang.srt.arg_groups.platform_hook import handle_ppu_kda_spec
+
+    mtp = SimpleNamespace(fused_kda_decode_mtp_dspark=abs)
+    if has_commit:
+        mtp.commit_kda_replayssm_after_verify = abs
+    monkeypatch.setitem(sys.modules, "pla.decode", SimpleNamespace(kda_mtp_sglang=mtp))
+    monkeypatch.setattr(common, "is_sail_v900p", lambda: True)
+    args = SimpleNamespace(
+        _model_config=_hf_model_config({"kda_layers": [0], "gate_lower_bound": -5.0}),
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=width,
+        speculative_eagle_topk=topk,
+        speculative_adaptive=False,
+        disaggregation_mode="null",
+        enable_linear_replayssm_spec=False,
+        enable_linear_replayssm=False,
+        linear_replayssm_cache_len=16,
+        linear_attn_backend="triton",
+        linear_attn_decode_backend=None,
+        linear_attn_verify_backend="nv_cutedsl",
+        mamba_ssm_dtype=None,
+    )
+    with (
+        envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+    ):
+        handle_ppu_kda_spec(args)
+    cfg = overrides_module.resolved_view(args)
+    assert cfg.enable_linear_replayssm_spec is expected
+    assert cfg.mamba_ssm_dtype == ("float32" if expected else None)
+    assert not args.enable_linear_replayssm_spec
+
+
+def test_ppu_pla_prefill_default_is_per_runner_and_kda_only(pla_ops):
     with patch.object(kda_backend, "is_sail", return_value=True):
         with envs.SGLANG_SAIL_PLA_CUDA.override(True):
             # KDA runner (target): opts in to the SAIL PLA prefill kernel.
@@ -810,7 +864,7 @@ def _fused_decode_coverage_inputs(num_heads, dtype=torch.bfloat16):
     )
 
 
-def test_fused_decode_uses_platform_head_and_layout_contracts():
+def test_fused_decode_uses_platform_head_and_layout_contracts(pla_ops):
     with (
         patch.object(kda_fused_decode, "is_sail", return_value=True),
         envs.SGLANG_SAIL_PLA_CUDA.override(True),
@@ -840,23 +894,22 @@ def test_fused_decode_uses_platform_head_and_layout_contracts():
         assert not kda_fused_decode.covered(*_fused_decode_coverage_inputs(24))
 
 
-def test_additional_sail_fused_decode_heads_respect_pla_switch():
+def test_all_sail_fused_decode_heads_respect_pla_switch(pla_ops):
     with (
         patch.object(kda_fused_decode, "is_sail", return_value=True),
         envs.SGLANG_SAIL_PLA_CUDA.override(False),
     ):
-        for num_heads in (4, 6, 8, 16, 64):
+        for num_heads in (4, 6, 8, 12, 16, 24, 48, 64, 96):
             assert not kda_fused_decode.covered(
                 *_fused_decode_coverage_inputs(num_heads)
             )
-        assert kda_fused_decode.covered(*_fused_decode_coverage_inputs(12))
 
 
 @pytest.mark.parametrize(
     "impl,fp16_covered", [("ppu", True), ("ref", False), ("1", False)]
 )
 def test_additional_sail_fused_decode_heads_use_reference_dtype_contract(
-    monkeypatch, impl, fp16_covered
+    pla_ops, monkeypatch, impl, fp16_covered
 ):
     monkeypatch.setenv("KDA_DECODE_IMPL", impl)
     with (

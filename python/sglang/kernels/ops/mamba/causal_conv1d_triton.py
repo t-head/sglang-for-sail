@@ -4,6 +4,7 @@
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 # and https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 
+from functools import lru_cache
 from typing import List, Optional, Union
 
 import torch
@@ -11,8 +12,32 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.environ import envs
 
 PAD_SLOT_ID = -1
+
+
+@lru_cache(maxsize=2)
+def _load_native_conv(name):
+    try:
+        from pla import conv1d
+
+        return getattr(conv1d, name)
+    except (ImportError, OSError, AttributeError):
+        return None
+
+
+def _native_conv(name):
+    if envs.SGLANG_SAIL_PLA_CUDA.get():
+        return _load_native_conv(name)
+    return None
+
+
+def _launch_native(name, x, *args, **kwargs):
+    if not x.is_cuda or x.dtype != torch.bfloat16:
+        return False
+    op = _native_conv(name)
+    return op is not None and op(x, *args, **kwargs)
 
 
 # Tokens per program of _causal_conv1d_fwd_kernel; a block_table enumerates
@@ -78,7 +103,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if USE_BLOCK_TABLE:
         # CUDA-graph safe launch: the grid is a fixed upper bound on the
         # (sequence, BLOCK_M-chunk) pairs of a token bucket and each program
-        # reads its pair from the table; padded rows carry pad_slot_id.
+        # reads its pair from the table; unused entries have a negative request index.
         idx_block = tl.program_id(0)
         idx_seq = tl.load(block_table_ptr + idx_block * 2)
         chunk_offset = tl.load(block_table_ptr + idx_block * 2 + 1)
@@ -90,7 +115,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # BLOCK_N elements along the feature-dimension (channel)
     idx_feats = tl.program_id(2) * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    if idx_seq == pad_slot_id:
+    if USE_BLOCK_TABLE and idx_seq < 0:
         return
 
     sequence_start_index = tl.load(query_start_loc_ptr + idx_seq)
@@ -469,6 +494,27 @@ def causal_conv1d_fn(
 
     out = torch.empty_like(x)
 
+    if (
+        not validate_data
+        and type(pad_slot_id) is int
+        and activation in (None, False, "silu", "swish")
+        and _launch_native(
+            "causal_conv1d_fwd_out",
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            cache_indices,
+            has_initial_state,
+            activation in ("silu", "swish"),
+            pad_slot_id,
+            out=out,
+            block_table=block_table,
+        )
+    ):
+        return out
+
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
     _, width = weight.shape
@@ -682,13 +728,16 @@ def _causal_conv1d_update_kernel(
         conv_state_batch_coord = tl.load(
             conv_state_indices_ptr + idx_seq * stride_state_indices
         ).to(tl.int64)
-        if SAVE_INTERMEDIATE:
+    else:
+        conv_state_batch_coord = idx_seq
+    if SAVE_INTERMEDIATE:
+        if intermediate_state_indices_ptr is not None:
             intermediate_state_batch_coord = tl.load(
                 intermediate_state_indices_ptr
                 + idx_seq * stride_intermediate_state_indices
             ).to(tl.int64)
-    else:
-        conv_state_batch_coord = idx_seq
+        else:
+            intermediate_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
             # not processing as this is not the actual sequence
@@ -1018,6 +1067,46 @@ def _causal_conv1d_update_kernel(
             )
 
 
+def ragged_verify_dense_scatter_indices(
+    *,
+    query_start_loc: torch.Tensor,
+    seq_len: int,
+    draft_token_num: int,
+) -> torch.Tensor:
+    """Dense [bs, draft_token_num] slot index per packed ragged-verify token.
+
+    Rows never exceed draft_token_num under either layout variant (cap for
+    graph replay, planner construction for eager -- see
+    RaggedVerifyLayout.padded_to_bucket), so in-row offsets stay in-row;
+    tokens past the layout's coverage collapse into one ghost row at index
+    bs * draft_token_num.
+    """
+    batch_size = query_start_loc.shape[0] - 1
+    token_pos = torch.arange(seq_len, device=query_start_loc.device, dtype=torch.int32)
+    token_slots = torch.searchsorted(query_start_loc[1:], token_pos, right=True)
+    return (
+        token_slots * draft_token_num
+        + (token_pos - query_start_loc[token_slots]).to(torch.int64)
+    ).clamp_(max=batch_size * draft_token_num)
+
+
+def pad_verify_input(x, offsets, steps):
+    batch, dim = offsets.numel() - 1, x.size(1)
+    indices = ragged_verify_dense_scatter_indices(
+        query_start_loc=offsets, seq_len=x.size(0), draft_token_num=steps
+    )
+    dense = x.new_zeros(batch * steps + 1, dim)
+    dense.index_copy_(0, indices, x)
+    return dense[:-1].view(batch, steps, dim), indices
+
+
+def gather_verify_output(dense, indices, out=None):
+    # Uncovered physical tokens select the final zero row.
+    padded = dense.new_zeros(dense.size(0) + 1, dense.size(1))
+    padded[:-1] = dense
+    return torch.index_select(padded, 0, indices, out=out)
+
+
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1035,6 +1124,11 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    *,
+    query_start_loc=None,
+    out=None,
+    max_seqlen=None,
+    extra_zero_tail_out=None,
 ):
     """
     x: (batch, dim) or (batch, dim, seqlen)
@@ -1058,20 +1152,155 @@ def causal_conv1d_update(
             for example: cache_indices = [pad_slot_id, 1 ,20 ,pad_slot_id]
             in this case, the kernel will not process entries at
             indices 0 and 3
-    out: (batch, dim) or (batch, dim, seqlen)
+    query_start_loc: request boundaries for packed [physical_tokens, dim] Verify input.
+    max_seqlen: draft steps to advance, including zero-filled steps of shorter requests.
+    out: optional independent output with the same shape as x.
+    extra_zero_tail_out: optional packed token-major buffer. Clear its uncovered
+        tail and invalid request rows, leaving live rows for the next operator.
     """
+    if isinstance(activation, bool):
+        activation = "silu" if activation else None
+    elif activation is not None:
+        assert activation in ("silu", "swish")
+
+    packed = query_start_loc is not None
+    if packed:
+        if (
+            x.ndim != 2
+            or query_start_loc.ndim != 1
+            or query_start_loc.numel() < 1
+            or query_start_loc.device != x.device
+            or query_start_loc.dtype not in (torch.int32, torch.int64)
+            or intermediate_conv_window is None
+            or intermediate_conv_window.ndim != 4
+            or not isinstance(max_seqlen, int)
+            or not 0 < max_seqlen <= intermediate_conv_window.size(1)
+        ):
+            raise ValueError(
+                "packed Verify requires request offsets and a window for every draft step"
+            )
+        if intermediate_conv_window.size(1) != max_seqlen:
+            intermediate_conv_window = intermediate_conv_window[:, :max_seqlen]
+    inputs = (
+        x,
+        conv_state,
+        weight,
+        bias,
+        query_start_loc,
+        conv_state_indices,
+        intermediate_conv_window,
+        intermediate_state_indices,
+        cache_seqlens,
+        num_accept_tokens,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        retrieve_parent_token,
+    )
+    if out is None:
+        out = (
+            torch.empty_like(x, memory_format=torch.contiguous_format)
+            if packed
+            else torch.empty_like(x)
+        )
+    elif (
+        out.shape != x.shape
+        or out.device != x.device
+        or out.dtype != x.dtype
+        or torch._debug_has_internal_overlap(out) != 0
+        or any(torch._C._overlaps(out, t) for t in inputs if t is not None)
+    ):
+        raise ValueError(
+            "out must be a dense, independent tensor with the input shape, dtype and device"
+        )
+    if extra_zero_tail_out is not None:
+        extra = extra_zero_tail_out
+        if (
+            not packed
+            or extra.ndim < 1
+            or extra.size(0) != x.size(0)
+            or extra.device != x.device
+            or not extra.is_contiguous()
+            or any(
+                torch._C._overlaps(extra, t) for t in (*inputs, out) if t is not None
+            )
+        ):
+            raise ValueError(
+                "extra_zero_tail_out must be independent, contiguous and have one row per packed token"
+            )
+    unsqueeze = x.ndim == 2 and not packed
+    if unsqueeze:
+        x, out = x.unsqueeze(-1), out.unsqueeze(-1)
+    if (
+        not validate_data
+        and type(pad_slot_id) is int
+        and bias is None
+        and activation in ("silu", "swish")
+        and cache_seqlens is None
+        and num_accept_tokens is None
+        and metadata is None
+        and retrieve_next_token is None
+        and retrieve_next_sibling is None
+        and retrieve_parent_token is None
+        and _launch_native(
+            "causal_conv1d_update_out",
+            x,
+            conv_state,
+            weight,
+            bias,
+            True,
+            None,
+            conv_state_indices,
+            pad_slot_id,
+            out=out,
+            query_start_loc=query_start_loc,
+            intermediate_conv_window=intermediate_conv_window,
+            intermediate_state_indices=intermediate_state_indices,
+            extra_zero_tail_out=extra_zero_tail_out,
+        )
+    ):
+        return out.squeeze(-1) if unsqueeze else out
+    if packed:
+        if query_start_loc.numel() == 1:
+            if extra_zero_tail_out is not None:
+                extra_zero_tail_out.zero_()
+            return out.zero_()
+        dense, indices = pad_verify_input(x, query_start_loc, max_seqlen)
+        if extra_zero_tail_out is not None:
+            # Match verify_packed's zeroing in the dense Triton fallback.
+            requests = torch.arange(dense.size(0), device=x.device)
+            slots = requests if conv_state_indices is None else conv_state_indices
+            rows = (
+                requests
+                if intermediate_state_indices is None
+                else intermediate_state_indices
+            )
+            live = (
+                (slots >= 0)
+                & (slots < conv_state.size(0))
+                & (rows >= 0)
+                & (rows < intermediate_conv_window.size(0))
+            )
+            if pad_slot_id is None:
+                pad_slot_id = PAD_SLOT_ID
+            live &= slots != pad_slot_id
+            # Never index a missing state/window row in the dense launch.
+            conv_state_indices = torch.where(live, slots, pad_slot_id)
+            intermediate_state_indices = rows
+            # pad_verify_input maps uncovered physical tokens to a final dummy request.
+            live = torch.cat((live, live.new_zeros(1)))[indices // max_seqlen]
+            extra_zero_tail_out.masked_fill_(
+                (~live).view((-1,) + (1,) * (extra_zero_tail_out.ndim - 1)), 0
+            )
+        x = dense.transpose(1, 2)
+        packed_out = out
+        out = (
+            torch.empty_like(x) if extra_zero_tail_out is None else torch.zeros_like(x)
+        )
+
     if validate_data:
-        assert cache_seqlens is None  # not implemented yet - ok for vLLM
+        assert cache_seqlens is None
         assert pad_slot_id is not None
         assert x.stride(1) == 1
-    if isinstance(activation, bool):
-        activation = "silu" if activation is True else None
-    elif activation is not None:
-        assert activation in ["silu", "swish"]
-    unsqueeze = x.dim() == 2
-    if unsqueeze:
-        # make it (batch, dim, seqlen) with seqlen == 1
-        x = x.unsqueeze(-1)
     batch, dim, seqlen = x.shape
     _, width = weight.shape
     # conv_state: (..., dim, state_len), where state_len >= width - 1
@@ -1096,8 +1325,6 @@ def causal_conv1d_update(
         assert weight.stride(1) == 1  # Need this
         assert cache_seqlens is None  # not needed for vLLM - circular buffer
 
-    # adopt the strategy in vLLM that overwrite on 'x' directly, rather than creating a new tensor 'o'
-    out = torch.empty_like(x)
     stride_w_dim, stride_w_width = weight.stride()
 
     stride_x_seq, stride_x_dim, stride_x_token = x.stride()  # X (batch, dim, seqlen)
@@ -1226,6 +1453,9 @@ def causal_conv1d_update(
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
         **pdl_kwargs,
     )
+    if packed:
+        flat = out.transpose(1, 2).reshape(-1, dim)
+        return gather_verify_output(flat, indices, out=packed_out)
     if unsqueeze:
         out = out.squeeze(-1)
     return out
