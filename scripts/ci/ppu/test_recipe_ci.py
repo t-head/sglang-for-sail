@@ -12469,6 +12469,11 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     (entry / "kernel.cu").write_text(name)
                     (entry / "kernel.cubin").write_bytes(b"binary")
 
+                # Stub only the external GitHub branch lookup in this fixture.
+                with (scripts / "recipe_deepgemm_dispatch.py").open("a") as stream:
+                    stream.write(
+                        "\nbranch_head = lambda ref: os.environ['GITHUB_SHA']\n"
+                    )
                 add_kernel(shared, "kernel.old")
 
                 def simulate(outputs, worker, logs):
@@ -12478,7 +12483,12 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                         expected_mode != "record",
                     )
                     raw = next((root / "scratch").glob("cluster.*"))
+                    self.assertEqual(
+                        worker.get("PPU_CI_DEEPGEMM_PRUNE"),
+                        "true" if expected_mode == "refresh" else None,
+                    )
                     add_kernel(raw / "deepgemm-cache-export", "kernel.new")
+                    (raw / "deepgemm-cache-export/USED").write_text('["kernel.new"]')
                     (raw / "results").mkdir()
                     summary = dict(
                         outcome="pass",
@@ -12511,6 +12521,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     fin.returncode, int(not valid), fin.stdout + fin.stderr
                 )
                 self.assertEqual((shared / "cache/kernel.new").exists(), publish)
+                self.assertEqual((shared / "cache/kernel.old").exists(), not publish)
                 if event == "workflow_dispatch":
                     self.assertEqual(
                         len(list((seeds / "dispatch").rglob("kernel.new"))), 1

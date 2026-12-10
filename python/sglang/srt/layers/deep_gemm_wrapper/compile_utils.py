@@ -249,9 +249,7 @@ def _maybe_compile_deep_gemm_one_type_all(
             f"{' It only takes a little time (typically 1 sec) if you have run `python3 -m sglang.compile_deep_gemm`. ' if not _IN_PRECOMPILE_STAGE else ''}"
         )
 
-        session_start = time.monotonic_ns()
         with _local_rank_compile_lock(kernel_type, n, k, num_groups):
-            acquired = time.monotonic_ns()
             _compile_deep_gemm_one_type_all(
                 kernel_type=kernel_type,
                 n=n,
@@ -259,16 +257,6 @@ def _maybe_compile_deep_gemm_one_type_all(
                 num_groups=num_groups,
                 m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
                 **executor_kwargs,
-            )
-
-            logger.warning(
-                "DG_SESSION kind=%s n=%d k=%d start=%d acquired=%d end=%d",
-                kernel_type.name,
-                n,
-                k,
-                session_start,
-                acquired,
-                time.monotonic_ns(),
             )
 
 
@@ -356,31 +344,8 @@ def _compile_deep_gemm_one_type_all(
             deep_gemm.set_compile_mode(1)
 
         # TODO can use multi thread
-        measure_probe = (
-            os.environ.get("MODEL_KEY") == "glm-5.3-flash"
-            and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
-            and (n, k, num_groups) == (12288, 4096, 1)
-        )
-        loop_start = time.monotonic_ns()
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            if measure_probe and m == 64:
-                probe_k = k + 256
-                probe_start = time.monotonic_ns()
-                if probe_k == k:
-                    executor.execute(m=m)
-                else:
-                    _NormalWarmupExecutor_channel(m + 1, n, probe_k, num_groups).execute(
-                        m=m
-                    )
-                logger.warning(
-                    "DG_PROBE k=%d start=%d end=%d",
-                    probe_k,
-                    probe_start,
-                    time.monotonic_ns(),
-                )
-            else:
-                executor.execute(m=m)
-        logger.warning("DG_LOOP start=%d end=%d", loop_start, time.monotonic_ns())
+            executor.execute(m=m)
         if has_compile_mode_api:
             deep_gemm.set_compile_mode(old_compile_mode)
 
