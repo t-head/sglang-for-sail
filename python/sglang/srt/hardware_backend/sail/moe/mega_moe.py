@@ -425,11 +425,11 @@ def forward_mega_experts_kimi(
     mma_type = _mega_moe_mma_type(moe.experts)
     buf = moe._mega_moe_buffer()
     if num_tokens > 0:
-        topk_ids_in = topk_output.topk_ids
-        topk_weights_in = topk_output.topk_weights.to(torch.float32)
+        topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights
     else:
-        topk_ids_in = routed_input.new_empty((0, moe._mega_top_k), dtype=torch.int32)
-        topk_weights_in = routed_input.new_empty(
+        topk_ids = routed_input.new_empty((0, moe._mega_top_k), dtype=torch.int32)
+        topk_weights = routed_input.new_empty(
             (0, moe._mega_top_k), dtype=torch.float32
         )
     valid_rows = None
@@ -438,12 +438,12 @@ def forward_mega_experts_kimi(
             torch.arange(num_tokens, device=routed_input.device) < valid_token_count
         )
         routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
-        topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
+        topk_ids = topk_ids.masked_fill(~valid_rows[:, None], -1)
         # DeepGEMM pre-dispatch zeros the weights of invalid expert IDs.
     deep_gemm.mega_moe_pre_dispatch(
         routed_input.contiguous(),
-        topk_ids_in.contiguous(),
-        topk_weights_in.contiguous(),
+        topk_ids.contiguous(),
+        topk_weights.contiguous(),
         buf.x,
         buf.x_sf,
         buf.topk_idx,
