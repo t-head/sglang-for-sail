@@ -230,13 +230,21 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 needs[key]["result"] = "success"
             if context["inputs"].get("preflight_only"):
                 needs["ppu-build"]["result"] = "skipped"
-            executions = [item[1] for item in LANES.values()]
-            executions += ["ppu-unit-test", "ppu-light-perf"]
-            for execution in executions:
+            executions = {
+                execution: "sanity-result" for _, execution, _ in LANES.values()
+            }
+            executions.update(
+                {
+                    "cpu-unit-test": "result",
+                    "ppu-unit-test": "sanity-result",
+                    "ppu-light-perf": "sanity-result",
+                }
+            )
+            for execution, result_output in executions.items():
                 if job_enabled(jobs[execution], context, needs):
                     needs[execution] = {
                         "result": "success",
-                        "outputs": {"sanity-result": "success"},
+                        "outputs": {result_output: "success"},
                     }
         return needs
 
@@ -346,15 +354,19 @@ class PerformanceWorkflowTest(unittest.TestCase):
         for lane, (gate, _, finish) in LANES.items():
             context = caller_context(jobs[gate]["with"]["label"], ppu_lane=lane)
             needs = self.caller_needs(context)
-            for auxiliary in ("ppu-unit-test", "ppu-light-perf"):
+            for auxiliary in ("cpu-unit-test", "ppu-unit-test", "ppu-light-perf"):
                 with self.subTest(lane=lane, auxiliary=auxiliary):
                     self.assertEqual(
                         job_enabled(jobs[auxiliary], context, needs),
                         lane == "fast_sanity",
                     )
-                    needs[auxiliary]["outputs"] = {}
+                    missing_output = {
+                        **needs,
+                        auxiliary: {**needs[auxiliary], "outputs": {}},
+                    }
                     self.assertEqual(
-                        self.finish_result(finish, context, needs).returncode == 0,
+                        self.finish_result(finish, context, missing_output).returncode
+                        == 0,
                         lane == "e2e-perf",
                     )
 
@@ -889,7 +901,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         for lane, (gate, execution, finish) in LANES.items():
             expected_needs = common | {gate, execution}
             if lane == "fast_sanity":
-                expected_needs |= {"ppu-unit-test", "ppu-light-perf"}
+                expected_needs |= {"cpu-unit-test", "ppu-unit-test", "ppu-light-perf"}
             self.assertEqual(set(jobs[finish]["needs"]), expected_needs)
             context = caller_context(jobs[gate]["with"]["label"], ppu_lane=lane)
             other_gate, other_execution, other_finish = next(
@@ -977,11 +989,16 @@ class PerformanceWorkflowTest(unittest.TestCase):
         self,
     ):
         jobs = self.pr["jobs"]
-        context = caller_context(event="workflow_dispatch", preflight_only=True)
+        context = caller_context(
+            event="workflow_dispatch", preflight_only=True, run_unit_tests=True
+        )
         needs = self.caller_needs(context)
         finish = "pr-test-ppu-finish"
+        self.assertEqual(needs["cpu-unit-test"]["result"], "skipped")
+        self.assertEqual(needs["ppu-unit-test"]["result"], "skipped")
         self.assertEqual(self.finish_result(finish, context, needs).returncode, 0)
         for dependency in set(jobs[finish]["needs"]) - {
+            "cpu-unit-test",
             "ppu-unit-test",
             "ppu-light-perf",
         }:

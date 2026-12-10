@@ -400,8 +400,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         self.assertEqual(loaded_weights[0].dtype, torch.bfloat16)
         self.assertGreater(loaded_weights[0].abs().sum().item(), 0)
 
-    def test_deepseek_v4_streaming_dequant_preserves_missing_scale_behavior(self):
-        weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
+    def test_deepseek_v4_streaming_dequant_validates_missing_scale(self):
+        weight = torch.eye(128, dtype=torch.bfloat16)
+        quantized = weight.to(torch.float8_e4m3fn)
         ordinary = torch.tensor([3])
 
         converted = dict(
@@ -416,13 +417,16 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         self.assertIs(converted["layers.0.attn.wo_a.weight"], weight)
         self.assertIs(converted["layers.0.attn.wq.weight"], ordinary)
 
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(
+            ValueError, "quantized wo_a weight is missing its scale"
+        ):
+            list(
+                _dequant_fp8_wo_a_streaming([("layers.0.attn.wo_a.weight", quantized)])
+            )
+        with self.assertRaisesRegex(ValueError, "wo_a scale is missing its weight"):
             list(
                 _dequant_fp8_wo_a_streaming(
-                    [
-                        ("layers.0.attn.wo_a.weight", weight),
-                        ("layers.1.attn.wo_a.scale", torch.ones((1, 1))),
-                    ]
+                    [("layers.1.attn.wo_a.scale", torch.ones((1, 1)))]
                 )
             )
 

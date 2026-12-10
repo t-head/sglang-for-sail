@@ -266,6 +266,7 @@ class _DecodeNode:
 
     def _build_prealloc_queue(self, meta_alloc):
         pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq._aux_states = ()
         pq.req_to_token_pool = self.req_to_token_pool
         pq.token_to_kv_pool_allocator = self.allocator
         pq.token_to_kv_pool = self.allocator.get_kvcache()

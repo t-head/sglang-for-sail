@@ -508,7 +508,14 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         tree_cache.token_to_kv_pool_host = SimpleNamespace(
             logical_size=1000, available_size=lambda: 400
         )
-        tree_cache.host_pool_group = SimpleNamespace(entry_map=entry_map)
+        tree_cache.host_pool_group = SimpleNamespace(
+            entry_map=entry_map,
+            entries=[
+                SimpleNamespace(name=name, host_pool=entry.host_pool)
+                for name, entry in entry_map.items()
+                if entry.host_pool is not None
+            ],
+        )
         reporter.scheduler = SimpleNamespace(
             enable_hierarchical_cache=True,
             tree_cache=tree_cache,

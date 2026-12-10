@@ -134,7 +134,9 @@ def _commit_disagg_handoff(
 ) -> None:
     queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
     queue.scheduler = SimpleNamespace(
-        batch_result_processor=processor, kv_checksum_computer=None
+        batch_result_processor=processor,
+        kv_checksum_computer=None,
+        disagg_decode_prealloc_queue=SimpleNamespace(aux_states=()),
     )
     queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
     queue.metadata_buffers = SimpleNamespace(

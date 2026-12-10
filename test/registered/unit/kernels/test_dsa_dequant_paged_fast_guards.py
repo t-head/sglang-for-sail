@@ -95,9 +95,9 @@ class TestFastEntryGuards(CustomTestCase):
             )
 
     def test_out_on_foreign_device_rejected(self):
-        cache = torch.zeros((2, 3, 512), dtype=FP8, device="meta")
+        cache = torch.zeros((2, 3, 656), dtype=FP8, device="meta")
         page_table = torch.zeros((6,), dtype=torch.int64, device="meta")
-        out = torch.zeros((6, 512), dtype=torch.bfloat16)
+        out = torch.zeros((6, 576), dtype=torch.bfloat16)
         with self.assertRaises(AssertionError):
             dkc.dequantize_k_cache_paged_fast_dsa(cache, page_table, out=out)
 

@@ -175,6 +175,10 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertFalse(args.enable_p2p_check)
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.grpc_response_timeout_secs, 123.0)
+        self.assertIs(
+            args.watermark_default_enabled, defaults.watermark_default_enabled
+        )
+        self.assertIs(args.watermark_enforce_all, defaults.watermark_enforce_all)
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
 
     def test_builtin_fields_have_explicit_positional_slots(self):
@@ -913,11 +917,16 @@ class TestPrepareServerArgs(CustomTestCase):
                         validate_mega_moe_token_budget(
                             args, "KimiK31ForConditionalGeneration"
                         )
+                    # Kimi has no fallback and reports the EP-wide workspace
+                    # constraint before the generic per-rank check.
+                    if backend == Backend.DISABLED:
+                        capacity = (required - 1) * 16
+                        message = f"ep_size = {required - 1} x 16 = {capacity}"
+                    else:
+                        message = f"required_per_rank={required}"
                     with (
                         cap.override(required - 1),
-                        self.assertRaisesRegex(
-                            ValueError, f"required_per_rank={required}"
-                        ),
+                        self.assertRaisesRegex(ValueError, message),
                     ):
                         validate_mega_moe_token_budget(
                             args, "KimiK31ForConditionalGeneration"

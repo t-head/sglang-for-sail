@@ -69,7 +69,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            hf_config=SimpleNamespace(), joint_head_config=None, pointer_head=None
         )
 
         for lengths in ((90, 10), (10, 90)):
@@ -385,10 +385,14 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
                         },
                     )
                 )
-                result = await pending
-                self.assertEqual(
-                    result["meta_info"]["finish_reason"]["status_code"], status
-                )
+                if status == 400:
+                    with self.assertRaisesRegex(ValueError, "test"):
+                        await pending
+                else:
+                    result = await pending
+                    self.assertEqual(
+                        result["meta_info"]["finish_reason"]["status_code"], status
+                    )
                 self.assertNotIn(state.obj.rid, self.tm.rid_to_state)
                 with self.assertRaises(StopAsyncIteration):
                     await anext(stream)
@@ -1505,8 +1509,10 @@ class TestAbortBeforeDispatch(CustomTestCase):
         item = SimpleNamespace(
             feature=Mock(spec=CudaIpcTensorTransportProxy),
             precomputed_embeddings=Mock(spec=CudaIpcTensorTransportProxy),
+            hash=None,
+            model_specific_data={},
         )
-        return SimpleNamespace(mm_items=[item])
+        return SimpleNamespace(mm_items=[item], shm_model_specific_data=False)
 
     def _assert_cuda_ipc_cancelled(self, tm, mm_inputs):
         item = mm_inputs.mm_items[0]

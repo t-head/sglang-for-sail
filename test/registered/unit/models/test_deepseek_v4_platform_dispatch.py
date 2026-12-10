@@ -23,6 +23,7 @@ class TestPlatformDispatch(unittest.TestCase):
         model = deepseek_v4.DeepseekV4Model.__new__(deepseek_v4.DeepseekV4Model)
         torch.nn.Module.__init__(model)
         model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        model.config = SimpleNamespace(model_type="deepseek_v4")
         model.hc_mult = 2
         model.hc_pre_from_prev_sublayer = False
         model.dspark_layers_to_capture = None
@@ -39,7 +40,9 @@ class TestPlatformDispatch(unittest.TestCase):
 
         model.layers = [layer]
         ids = torch.tensor([1])
-        batch = SimpleNamespace(input_ids=ids, attn_cp_metadata=None)
+        batch = SimpleNamespace(
+            input_ids=ids, attn_cp_metadata=None, residual_stream=None
+        )
         with (
             patch.object(deepseek_v4, "_is_cuda", True),
             patch.object(deepseek_v4, "_is_npu", False),

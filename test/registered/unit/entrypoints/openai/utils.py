@@ -66,6 +66,7 @@ class MockTokenizerManager:
         # Stands in for the context's resolved leaves: an override replaces the
         # field's one live value, the seed stays on server_args.
         self._config_overrides = {}
+        self.mm_processor = None
         self.tokenizer = Mock()
         self.tokenizer.encode.return_value = [1, 2, 3]
         self.tokenizer.chat_template = None

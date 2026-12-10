@@ -38,12 +38,17 @@ PREFILL_GRAPH = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
 CP = "sglang.srt.layers.cp"
 
 
+class _Batch(NS):
+    def contains_mm_inputs(self):
+        return any(item is not None for item in (self.mm_inputs or ()))
+
+
 @contextmanager
 def cp_context(size, rank, lengths=(3, 6), prefix_lengths=(7, 13)):
     """Keep real interleave indexing/padding; replace only runtime context."""
     strategy = InterleaveCPStrategy(size)
     parallel = NS(attn_cp_size=size, attn_cp_rank=rank, attn_cp_group=None)
-    batch = NS(
+    batch = _Batch(
         forward_mode=ForwardMode.EXTEND,
         input_ids=torch.arange(1, sum(lengths) + 1),
         positions=torch.cat(
@@ -146,12 +151,13 @@ class TestDSV41MultimodalCP(CustomTestCase):
         for backend_name, expected in (
             ("none", True),
             ("megamoe", True),
-            ("deepep", False),
+            ("deepep", True),
         ):
             with self.subTest(backend=backend_name):
                 backend = NS(
                     is_none=lambda: backend_name == "none",
                     is_megamoe=lambda: backend_name == "megamoe",
+                    is_deepep=lambda: backend_name == "deepep",
                 )
                 with (
                     patch(MODEL + ".get_moe_a2a_backend", return_value=backend),
@@ -393,7 +399,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     config=NS(image_token_id=IMAGE_ID),
                     _prepare_mm_embeddings=Mock(),
                 )
-                batch = NS(forward_mode=ForwardMode.EXTEND, mm_inputs=mm_inputs)
+                batch = _Batch(forward_mode=ForwardMode.EXTEND, mm_inputs=mm_inputs)
                 result, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
                     model, ids, batch
                 )
@@ -451,7 +457,7 @@ class TestDSV41MultimodalInputs(CustomTestCase):
             config=NS(image_token_id=129264),
             _prepare_mm_embeddings=Mock(return_value=self.embeds),
         )
-        self.batch = NS(
+        self.batch = _Batch(
             input_ids=self.ids,
             forward_mode=ForwardMode.EXTEND,
             mm_inputs=[MultimodalInputs(mm_items=[])],

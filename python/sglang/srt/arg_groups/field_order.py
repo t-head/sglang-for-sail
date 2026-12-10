@@ -530,8 +530,6 @@ POSITIONAL_FIELD_ORDER = (
     "watermark_context_window",
     "watermark_mixing_probability",
     "watermark_max_probability",
-    "watermark_default_enabled",
-    "watermark_enforce_all",
     "grpc_response_timeout_secs",
     "enable_paged_experts",
     "paged_experts_num_resident",
@@ -574,5 +572,7 @@ POSITIONAL_FIELD_ORDER = (
     "gc_freeze_on_idle_secs",
     "enable_dsa_fp4_indexer",
     "kda_dwdp_size",
+    "watermark_default_enabled",
+    "watermark_enforce_all",
 )
 # fmt: on

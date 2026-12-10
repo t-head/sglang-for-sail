@@ -146,7 +146,8 @@ class TestRequestClassOverridePoints(CustomTestCase):
         )
         manager._dispatch_to_scheduler = sent.append
         manager._mark_state_dispatched = lambda rid: None
-        asyncio.run(manager._send_batch_request([tokenized]))
+        with get_context().override_server_args():
+            asyncio.run(manager._send_batch_request([tokenized]))
         (batch,) = sent
         self.assertIsInstance(batch, _TaggedBatch)
         self.assertEqual(batch.batch, [tokenized])

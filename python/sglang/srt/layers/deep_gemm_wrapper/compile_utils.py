@@ -525,52 +525,43 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                 + rhs_scales
                 + scale_workspace
             ) / _GB
-        elif kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG:
+        elif kernel_type in (
+            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_NOPAD,
+        ):
             return (
-                max_m * k
-                + num_groups * n * k
-                + max_m * 4
-                + max_m * n * 2
+                max_m * (k + 4 + n * 2)
+                + num_groups * (n * k + rhs_scales)
                 + lhs_scales
                 + scale_workspace
-                + num_groups * rhs_scales
             ) / _GB
-        elif kernel_type in [
+        elif kernel_type in (
             DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL,
             DeepGemmKernelType.GEMM_NT_I8I8BF16,
-            DeepGemmKernelType.GEMM_NT_F4F4BF16,
-        ]:
-            return (max_m * k + n * k + max_m * n * 2) / _GB
-        elif kernel_type in [
+        ):
+            return (max_m * (k + 4 + n * 2) + n * (k + 4)) / _GB
+        elif kernel_type in (
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG_CHANNEL,
             DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_CONTIG,
-            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_NOPAD,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_NOPAD_CHANNEL,
             DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_NOPAD,
-            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD,
-        ]:
-            return (max_m * k + num_groups * n * k + max_m * 4 + max_m * n * 2) / _GB
-        elif kernel_type in [
+        ):
+            return (max_m * (k + 8 + n * 2) + num_groups * n * (k + 4)) / _GB
+        elif kernel_type in (
             DeepGemmKernelType.GROUPED_GEMM_NT_BF16_CONTIG,
             DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD,
-        ]:
+        ):
+            return (max_m * (k * 2 + 4 + n * 2) + num_groups * n * k * 2) / _GB
+        elif kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED:
             return (
-                max_m * k * 2 + num_groups * n * k * 2 + max_m * 4 + max_m * n * 2
-            ) / _GB
-        elif kernel_type in [
-            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED,
-            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED_CHANNEL,
-            DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_MASKED,
-            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED,
-        ]:
-            return (
-                num_groups * max_m * k
-                + num_groups * n * k
-                + num_groups * 4
-                + num_groups * max_m * n * 2
-                + num_groups * (lhs_scales + rhs_scales)
+                num_groups * (max_m * (k + n * 2) + n * k + 4 + lhs_scales + rhs_scales)
                 + scale_workspace
             ) / _GB
+        elif kernel_type in (
+            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED_CHANNEL,
+            DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_MASKED,
+        ):
+            return (num_groups * (max_m * (k + 4 + n * 2) + n * (k + 4) + 4)) / _GB
         elif kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_I8I4BF16_MASKED:
             # int8 activations x packed int4 weights -> bf16 output (masked).
             return (
@@ -605,24 +596,39 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                 + num_groups * 4
                 + num_groups * max_m * n * 2
             ) / _GB
-        elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD_BIAS]:
+        elif kernel_type in (
+            DeepGemmKernelType.GEMM_NT_F4F4BF16,
+            DeepGemmKernelType.GEMM_NT_F4F4BF16_BIAS,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD_BIAS,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED_BIAS,
+        ):
+            dense = kernel_type in (
+                DeepGemmKernelType.GEMM_NT_F4F4BF16,
+                DeepGemmKernelType.GEMM_NT_F4F4BF16_BIAS,
+            )
+            masked = kernel_type in (
+                DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED,
+                DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED_BIAS,
+            )
+            bias = kernel_type in (
+                DeepGemmKernelType.GEMM_NT_F4F4BF16_BIAS,
+                DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD_BIAS,
+                DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED_BIAS,
+            )
+            lhs_rows = num_groups * max_m if masked else max_m
+            rhs_rows = n if dense else num_groups * n
+            metadata = (num_groups if masked else max_m) * 4 if not dense else 0
+            # k is measured in packed bytes (two FP4 values per byte). Allow
+            # the raw scales and their preprocessed layout to coexist.
+            scale_bytes = (lhs_rows + rhs_rows) * ceil_div(k, 16) * 2
             return (
-                max_m * k
-                + num_groups * n * k
-                + num_groups * n * 4
-                + max_m * 4
-                + max_m * n * 2
+                lhs_rows * (k + n * 2)
+                + rhs_rows * (k + (4 if bias else 0))
+                + metadata
+                + scale_bytes
             ) / _GB
-        elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED_BIAS]:
-            return (
-                num_groups * max_m * k
-                + num_groups * n * k
-                + num_groups * n * 4
-                + num_groups * 4
-                + num_groups * max_m * n * 2
-            ) / _GB
-        elif kernel_type in [DeepGemmKernelType.GEMM_NT_F4F4BF16_BIAS]:
-            return (max_m * k + n * k + n * 4 + max_m * n * 2) / _GB
         elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_NOPAD]:
             return (
                 max_m * k * 2
@@ -728,6 +734,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     * ceil_div(k, _BLOCK_SIZE)
                     * 4
                     + max_m * n * 2
+                    + scale_workspace
                     + _moe_align_mem
                 ) / _GB
             elif kernel_type in [
@@ -744,16 +751,16 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     + _moe_align_mem
                 ) / _GB
             elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED]:
-                _GROUP_SIZE = 32  # k is came from quanted tensor
-                # lhs(uint8) + lhs_scale(uint16 groupwise) + rhs(uint8) + rhs_scale(uint16 groupwise) + out(bf16)
-                return (
-                    max_m * k
-                    + max_m * ceil_div(k, _GROUP_SIZE) * 2  # 2 means uint16_t
-                    + num_groups * n * k
-                    + num_groups * n * ceil_div(k, _GROUP_SIZE) * 2  # 2 means uint16_t
-                    + max_m * n * 2  # 2 means bfloat16
-                    + _moe_align_mem
-                ) / _GB
+                scale_bytes_per_row = ceil_div(k, 32) * 2
+                rhs_rows = num_groups * n
+                rhs_scale_bytes = rhs_rows * scale_bytes_per_row
+                resident_bytes = (
+                    max_m * (k + scale_bytes_per_row) + rhs_rows * k + rhs_scale_bytes
+                )
+                # The raw RHS scales are freed before allocating the output and top-k IDs.
+                preprocessing_peak = resident_bytes + rhs_scale_bytes
+                execution_peak = resident_bytes + max_m * (2 * n + 4) + _moe_align_mem
+                return max(preprocessing_peak, execution_peak) / _GB
             else:  # BF16_FUSED
                 # lhs(bf16) + rhs(bf16) + out(bf16)
                 return (
