@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.attention.attn_res_sail import attn_res_fused_sm8x
+from sglang.kernels.ops.attention.attn_res_sail import attn_res_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -33,7 +33,7 @@ class TestSailAttentionResidual(CustomTestCase):
                 delta = bf16(rows, 7168) if add else None
                 bank = bf16(rows, 9, 7168)
                 bank_before = bank.clone()
-                actual, updated = attn_res_fused_sm8x(
+                actual, updated = attn_res_sail(
                     prefix, bank, nvb, cw, weight, eps, delta, write
                 )
                 expected_prefix = prefix + delta if add else prefix

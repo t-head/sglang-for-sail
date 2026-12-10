@@ -19,10 +19,10 @@ def try_aggregate_attn_residual(
     ):
         return None
 
-    from sglang.kernels.ops.attention.attn_res_sail import attn_res_fused_sm8x
+    from sglang.kernels.ops.attention.attn_res_sail import attn_res_sail
     from sglang.srt.layers.attn_residual import get_cw
 
-    return attn_res_fused_sm8x(
+    return attn_res_sail(
         hidden_states if prefix_sum is None else prefix_sum,
         bank,
         nvb,

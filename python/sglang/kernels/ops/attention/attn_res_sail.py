@@ -185,7 +185,7 @@ def _aggregate_sm8x_kernel(
     )
 
 
-def attn_res_fused_sm8x(
+def attn_res_sail(
     prefix_sum: torch.Tensor,
     bank: torch.Tensor,
     nvb: int,

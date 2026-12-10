@@ -315,7 +315,7 @@ for _mod, _fn, _backend, _device in [
     ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, CapabilityRequirement.HIP),
     (
         "attn_res_sail",
-        "attn_res_fused_sm8x",
+        "attn_res_sail",
         KernelBackend.TRITON,
         CapabilityRequirement.cuda(min_sm=(8, 0)),
     ),
