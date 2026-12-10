@@ -425,7 +425,7 @@ def forward_mega_experts_kimi(
     mma_type = _mega_moe_mma_type(moe.experts)
     buf = moe._mega_moe_buffer()
     if num_tokens > 0:
-        topk_ids_in = topk_output.topk_ids.to(torch.int32)
+        topk_ids_in = topk_output.topk_ids
         topk_weights_in = topk_output.topk_weights.to(torch.float32)
     else:
         topk_ids_in = routed_input.new_empty((0, moe._mega_top_k), dtype=torch.int32)
@@ -439,10 +439,7 @@ def forward_mega_experts_kimi(
         )
         routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
         topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
-        # FP4 publication writes zero weights for invalid expert IDs without
-        # reading their input weights. Keep sanitizing the activation and output.
-        if mma_type != "mxf4xmxf4":
-            topk_weights_in = topk_weights_in.masked_fill(~valid_rows[:, None], 0)
+        # DeepGEMM pre-dispatch zeros the weights of invalid expert IDs.
     deep_gemm.mega_moe_pre_dispatch(
         routed_input.contiguous(),
         topk_ids_in.contiguous(),
