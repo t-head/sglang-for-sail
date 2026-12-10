@@ -4,7 +4,10 @@ from typing import NamedTuple
 
 import torch
 
-from sglang.kernels.ops.sampling.fused_logprob_topk import fused_logprob_top5
+from sglang.kernels.ops.sampling.fused_logprob_topk import (
+    fused_logprob_top5,
+    fused_packed_logprob_top5,
+)
 from sglang.kernels.ops.sampling.topk import ppu_deepselect_topk, radix_topk
 from sglang.kernels.ops.sampling.unsorted_candidates import (
     normalize_unsorted_candidates,
@@ -180,23 +183,43 @@ def write_forced_spec_logprobs(
             lp.masked_fill(vocab_ids != token_ids, -torch.inf).amax(-1).clamp_min(floor)
         )
 
-    selected = lookup(output_tokens.view(-1, 1), ids, logprobs).view(bs, rows)
-    logits_output.next_token_logprobs = selected
-    if batch.top_logprobs_nums and any(batch.top_logprobs_nums):
-        requested_topk = min(k, max(batch.top_logprobs_nums))
-        ppu_top5 = (
-            k == 1024
-            and requested_topk == 5
-            and logprobs.is_cuda
-            and logprobs.dtype == torch.float32
-            and is_sail()
+    counts = batch.top_logprobs_nums
+    requested_topk = min(k, max(counts)) if counts and any(counts) else 0
+    ppu_top5 = (
+        k == 1024
+        and requested_topk == 5
+        and logprobs.is_cuda
+        and logprobs.dtype == torch.float32
+        and is_sail()
+    )
+    fused_top5 = (
+        ppu_top5
+        and ids.dtype == torch.int32
+        and ids.stride(1) == logprobs.stride(1) == 1
+        and envs.SGLANG_DSPARK_PPU_FUSED_LOGPROB_TOP5.get()
+    )
+    direct_pack = (
+        pack_output
+        and fused_top5
+        and output_tokens.device == logprobs.device
+        and output_tokens.dtype in (torch.int32, torch.int64)
+        and output_tokens.is_contiguous()
+        and output_tokens.numel() == bs * rows
+    )
+    if direct_pack:
+        assert len(counts) == bs
+        logits_output.packed_decode_logprobs = PackedDecodeLogprobs(
+            fused_packed_logprob_top5(logprobs, ids, output_tokens),
+            bs,
+            rows,
+            tuple(min(n, requested_topk) for n in counts),
         )
-        if (
-            ppu_top5
-            and ids.dtype == torch.int32
-            and ids.stride(1) == logprobs.stride(1) == 1
-            and envs.SGLANG_DSPARK_PPU_FUSED_LOGPROB_TOP5.get()
-        ):
+        logits_output.next_token_logprobs = None
+    else:
+        selected = lookup(output_tokens.view(-1, 1), ids, logprobs).view(bs, rows)
+        logits_output.next_token_logprobs = selected
+    if requested_topk and not direct_pack:
+        if fused_top5:
             values, top_ids = fused_logprob_top5(logprobs, ids)
         else:
             if ppu_top5 and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get():
@@ -210,11 +233,11 @@ def write_forced_spec_logprobs(
             values = values.clamp_min(floor)
         if pack_output:
             logits_output.packed_decode_logprobs = PackedDecodeLogprobs.pack(
-                selected, values, top_ids, batch.top_logprobs_nums
+                selected, values, top_ids, counts
             )
             logits_output.next_token_logprobs = None
         else:
-            requested = [n for n in batch.top_logprobs_nums for _ in range(rows)]
+            requested = [n for n in counts for _ in range(rows)]
             logits_output.next_token_top_logprobs_val = [
                 row[:n] for row, n in zip(values, requested)
             ]
