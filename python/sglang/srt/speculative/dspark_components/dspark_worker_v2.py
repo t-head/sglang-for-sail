@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
-
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
@@ -59,7 +58,6 @@ from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
 )
 from sglang.srt.speculative.dspark_components.dspark_force_topk import (
-    try_write_greedy_spec_logprobs,
     write_forced_spec_logprobs,
 )
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
@@ -1368,13 +1366,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     # PP relays the legacy logprob fields in its wire protocol.
                     pack_output=get_parallel().pp_size == 1,
                 )
-            elif not try_write_greedy_spec_logprobs(
-                batch,
-                logits_output,
-                accept.out_tokens,
-                force_topk=self._force_topk,
-                pack_output=get_parallel().pp_size == 1,
-            ):
+            else:
                 compute_spec_logprobs(
                     batch,
                     logits_output,

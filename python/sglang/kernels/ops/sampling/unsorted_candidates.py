@@ -20,20 +20,13 @@ def _normalize_candidates(
     BLOCK: tl.constexpr,
     FILTER_P: tl.constexpr,
     FILTER_K: tl.constexpr,
-    GREEDY: tl.constexpr,
 ):
     row = tl.program_id(0)
     req = row // ROWS_PER_REQUEST
     slot = tl.arange(0, BLOCK)
     neg_inf = float("-inf")
     scores = tl.load(Scores + row * SCORE_STRIDE + slot, slot < K, other=neg_inf)
-    if GREEDY:
-        # DeepInfer clamps zero temperature to 1e-5 and removes request
-        # top-p/top-k filtering. Center first to retain near-tied logits.
-        maximum = tl.max(scores, 0)
-        scores = tl.div_rn(scores - maximum, 1e-5)
-    else:
-        scores = tl.div_rn(scores, tl.load(Temperatures + req))
+    scores = tl.div_rn(scores, tl.load(Temperatures + req))
     valid = (slot < K) & (scores > neg_inf) & (scores < float("inf"))
     best_score = tl.max(tl.where(valid, scores, neg_inf), 0)
     best = tl.min(tl.where(valid & (scores == best_score), slot, BLOCK), 0)
@@ -104,7 +97,6 @@ def normalize_unsorted_candidates(
     rows_per_request: int,
     filter_p: bool,
     filter_k: bool,
-    greedy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return logprobs, probs and best slots in the input candidate order."""
     rows, k = scores.shape
@@ -128,7 +120,6 @@ def normalize_unsorted_candidates(
             triton.next_power_of_2(k),
             filter_p,
             filter_k,
-            greedy,
             num_warps=4,
         )
     return logprobs, probs, best

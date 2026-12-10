@@ -217,8 +217,8 @@ def _filter_and_sample_compact(
     temp = tl.load(Temps + row)
     v = tl.load(Values + row * VS + i, valid, -float("inf")).to(tl.float32)
     ids = tl.load(Ids + row * IS + i, valid, -1).to(tl.int32)
-    # Explicit greedy rows still preserve the lowest vocabulary ID on ties.
-    # DeepInfer-style low-temperature requests are staged at 1e-5 instead.
+    # Non-greedy rows never read the full vocabulary again. Greedy rows
+    # preserve lowest-vocabulary-ID ties even when TopK omits the winner.
     if temp == 0.0:
         best = tl.full((), -float("inf"), tl.float32)
         best_id = tl.full((), 2147483647, tl.int32)
@@ -251,12 +251,7 @@ def _filter_and_sample_compact(
         tl.store(OutProbs + row * OS + i, tl.where(i == 0, 1.0, 0.0), valid)
         tl.store(Tokens + row, best_id.to(tl.int64))
     else:
-        # Center before amplifying by 1e5 so close logits and RNG noise do
-        # not disappear into a large common FP32 offset.
-        sample_logits = v
-        if temp <= 1e-5:
-            sample_logits = v - tl.max(v, 0)
-        scaled = tl.div_rn(sample_logits, temp)
+        scaled = tl.div_rn(v, temp)
         weights = tl.exp(scaled - tl.max(scaled, 0))
         probs = tl.div_rn(weights, tl.sum(weights, 0))
         cdf = tl.cumsum(probs, 0)
@@ -288,7 +283,7 @@ def _filter_and_sample_compact(
         bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
         uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
         noise = -libdevice.log1p(-uniform)
-        score = tl.where(keep, sample_logits, -float("inf")) / temp - tl.log(noise)
+        score = tl.where(keep, v, -float("inf")) / temp - tl.log(noise)
         nan = valid & (score != score)
         has_nan = tl.sum(nan.to(tl.int32), 0) > 0
         maximum = tl.max(tl.where(valid & ~nan, score, -float("inf")), 0)

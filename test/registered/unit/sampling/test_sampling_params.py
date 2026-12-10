@@ -649,16 +649,6 @@ class TestSamplingParamsNormalize(CustomTestCase):
 
 
 class TestSamplingParamsMsgspecStruct(CustomTestCase):
-    def test_low_temperature_marker_survives_wire_round_trip(self):
-        original = SamplingParams(temperature=0, top_k=1024)
-        original.normalize(None)
-        rebuilt = msgspec.msgpack.decode(
-            msgspec.msgpack.encode(original), type=SamplingParams
-        )
-        self.assertTrue(rebuilt.temperature_was_clamped)
-        self.assertEqual((rebuilt.temperature, rebuilt.top_k), (1.0, 1))
-        self.assertFalse(SamplingParams(temperature=1, top_k=1).temperature_was_clamped)
-
     def test_rust_sampling_schema_stays_in_lockstep(self):
         """Compare Rust fields with the imported Python wire schema."""
         rust_path = (

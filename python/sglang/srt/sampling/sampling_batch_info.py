@@ -177,9 +177,6 @@ class SamplingBatchInfo:
     # filter_batch keeps it unchanged (ScheduleBatch tightens it with
     # refresh_top_k_flags).
     max_top_k: Optional[int] = None
-    # Optional pre-clamp values for DSpark Draft; Verify consumes the standard
-    # temperatures and top-k flags.
-    dspark_draft_temperatures: Optional[torch.Tensor] = None
 
     @classmethod
     def from_schedule_batch(cls, batch: ScheduleBatch, vocab_size: int):
@@ -188,18 +185,6 @@ class SamplingBatchInfo:
         reqs = batch.reqs
         device = batch.device
         _pin = is_pin_memory_available(device)
-        dspark_draft_temperatures = None
-        if envs.SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS.get():
-            dspark_draft_temperatures = torch.tensor(
-                [
-                    0.0
-                    if r.sampling_params.temperature_was_clamped
-                    else r.sampling_params.temperature
-                    for r in reqs
-                ],
-                dtype=torch.float32,
-                pin_memory=_pin,
-            ).to(device, non_blocking=True)
         temperatures = (
             torch.tensor(
                 [r.sampling_params.temperature for r in reqs],
@@ -387,7 +372,6 @@ class SamplingBatchInfo:
                 sampling_support_logprobs_capture_indices
             ),
             sampling_mask_top_ks=sampling_mask_top_ks,
-            dspark_draft_temperatures=dspark_draft_temperatures,
         )
         ret.adjusted_from_schedule_batch(batch, vocab_size)
         return ret
@@ -544,7 +528,6 @@ class SamplingBatchInfo:
 
         for item in [
             "temperatures",
-            "dspark_draft_temperatures",
             "top_ps",
             "top_ks",
             "min_ps",
@@ -688,19 +671,6 @@ class SamplingBatchInfo:
                 self.sampling_seed = _filler_seeds(self_len, self.device)
             if other.sampling_seed is None:
                 other.sampling_seed = _filler_seeds(other_len, self.device)
-
-        if (
-            self.dspark_draft_temperatures is not None
-            or other.dspark_draft_temperatures is not None
-        ):
-            self.dspark_draft_temperatures = torch.cat(
-                [
-                    x.dspark_draft_temperatures
-                    if x.dspark_draft_temperatures is not None
-                    else x.temperatures.view(-1)
-                    for x in (self, other)
-                ]
-            )
 
         # Note: because the __len()__ operator is defined on the temperatures tensor,
         # please make sure any merge operation with len(self) or len(other) is done before

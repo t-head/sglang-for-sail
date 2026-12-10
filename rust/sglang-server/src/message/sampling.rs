@@ -262,9 +262,6 @@ pub struct SamplingParams {
     /// strip that wrapper from its own grammar, so it is a pipeline output only.
     #[serde(skip_deserializing)]
     pub ebnf_full_assistant: bool,
-    /// Distinguish a normalized low temperature from an explicit top_k=1.
-    #[serde(skip_deserializing)]
-    pub temperature_was_clamped: bool,
 }
 
 impl Default for SamplingParams {
@@ -307,7 +304,6 @@ impl Default for SamplingParams {
             stop_regex_max_len: 0,
             is_normalized: false,
             ebnf_full_assistant: false,
-            temperature_was_clamped: false,
         }
     }
 }
@@ -371,7 +367,6 @@ impl SamplingParams {
         if self.stop_token_ids.as_ref().is_some_and(|v| v.is_empty()) {
             self.stop_token_ids = None;
         }
-        self.temperature_was_clamped |= (0.0..SAMPLING_EPS).contains(&self.temperature);
         (self.temperature, self.top_k) = self.sampled_temperature_top_k();
         for constraint in [
             &mut self.json_schema,
@@ -793,7 +788,6 @@ mod tests {
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
-        "temperature_was_clamped",
     ];
 
     /// Every field reaches the wire, at the position Python expects.
@@ -872,35 +866,6 @@ mod tests {
         assert!(arr[at("stop_strs")].is_array());
         assert_eq!(arr[at("is_normalized")].as_bool(), Some(false));
         assert_eq!(arr[at("ebnf_full_assistant")].as_bool(), Some(false));
-        assert_eq!(arr[at("temperature_was_clamped")].as_bool(), Some(false));
-    }
-
-    #[test]
-    fn low_temperature_provenance_is_internal_and_serialized() {
-        let greedy = norm(r#"{"temperature": 0.0, "top_k": 1024}"#);
-        let top1 = norm(r#"{"temperature": 1.0, "top_k": 1}"#);
-        assert!(
-            serde_json::from_str::<SamplingParams>(
-                r#"{"temperature": 1.0, "top_k": 1, "temperature_was_clamped": true}"#,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            greedy.sampled_temperature_top_k(),
-            top1.sampled_temperature_top_k()
-        );
-        assert_eq!(
-            get(&wire(&greedy), "temperature_was_clamped")
-                .unwrap()
-                .as_bool(),
-            Some(true)
-        );
-        assert_eq!(
-            get(&wire(&top1), "temperature_was_clamped")
-                .unwrap()
-                .as_bool(),
-            Some(false)
-        );
     }
 
     #[test]

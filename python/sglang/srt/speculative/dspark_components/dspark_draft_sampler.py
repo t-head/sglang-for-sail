@@ -201,12 +201,7 @@ class DsparkDraftSampler:
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Must run before the draft graph replay that reads these buffers."""
-        resolve_draft_params(
-            sampling_info=sampling_info,
-            bs=bs,
-            out=self.params,
-            compact_draft_probs=self.compact_probs is not None,
-        )
+        resolve_draft_params(sampling_info=sampling_info, bs=bs, out=self.params)
         if self._markov_walker is not None or self._force_topk:
             # The graph walks the padded bucket, but staging writes only [:bs].
             # Clear stale sampling parameters when the live batch shrinks.

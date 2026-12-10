@@ -11,13 +11,11 @@ from sglang.srt.models.dspark import (
     RNNHead,
     VanillaMarkov,
 )
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.dspark_components import dspark_draft_sampler as ds
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     DraftNoise,
     _draft_step,
-    resolve_draft_params,
     sample_draft_block,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -59,43 +57,6 @@ def _step_logits_along(head, base, hidden, anchor, tokens):
 
 
 class TestSampleDraftBlock(CustomTestCase):
-    def test_compact_draft_distinguishes_low_temperature_from_explicit_top1(self):
-        requests = [
-            SamplingParams(temperature=0, top_k=1024, top_p=0.95),
-            SamplingParams(temperature=1, top_k=1),
-            SamplingParams(temperature=0.3, top_k=47, top_p=0.6),
-        ]
-        self.assertEqual(
-            [r.temperature_was_clamped for r in requests], [True, False, False]
-        )
-        info = SimpleNamespace(
-            temperatures=torch.tensor([r.temperature for r in requests]),
-            top_ks=torch.tensor([r.top_k for r in requests], dtype=torch.int32),
-            top_ps=torch.tensor([r.top_p for r in requests]),
-            dspark_draft_temperatures=torch.tensor([0.0, 1.0, 0.3]),
-        )
-        for compact in (False, True):
-            params = resolve_draft_params(
-                sampling_info=info,
-                bs=3,
-                device="cpu",
-                force_topk=1024,
-                compact_draft_probs=compact,
-            )
-            torch.testing.assert_close(
-                params.greedy_mask, torch.tensor([True, True, False])
-            )
-            eps = 1e-5 if compact else 0.0
-            torch.testing.assert_close(
-                params.step_temperatures, torch.tensor([eps, 0.0, 0.3])
-            )
-            self.assertEqual(params.top_ks.tolist(), [-1 if compact else 1, 1, 47])
-            torch.testing.assert_close(
-                params.top_ps, torch.tensor([1.0 if compact else 0.95, 1.0, 0.6])
-            )
-        torch.testing.assert_close(info.temperatures, torch.tensor([1.0, 1.0, 0.3]))
-        self.assertEqual(info.top_ks.tolist(), [1, 1, 47])
-
     def test_compact_step_uses_corrected_projection_or_bias_fallback(self):
         base = torch.zeros(2, 8)
         corrected = torch.ones_like(base)
@@ -333,7 +294,7 @@ class TestDraftParamsRestage(CustomTestCase):
         self.assertEqual(proposer.num_staged_params_skips, 2)
         self.assertEqual(proposer.num_staged_params_calls, 7)
 
-    def test_sampling_metadata_rebinding_restages_an_opted_in_graph(self):
+    def test_top_p_rebinding_restages_an_opted_in_graph(self):
         proposer = SimpleNamespace(
             _force_topk=2,
             _staged_params_key=None,
@@ -354,11 +315,6 @@ class TestDraftParamsRestage(CustomTestCase):
             proposer, sampler, bs=2, sampling_info=info
         )
         self.assertEqual(sampler.stage_sampling_params.call_count, 2)
-        info.dspark_draft_temperatures = torch.tensor([0.0, 0.7])
-        DraftBlockProposer._stage_sampling_params(
-            proposer, sampler, bs=2, sampling_info=info
-        )
-        self.assertEqual(sampler.stage_sampling_params.call_count, 3)
 
 
 if __name__ == "__main__":

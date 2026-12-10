@@ -205,7 +205,6 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     stop_regex_max_len: int = 0  # set by normalize()
     is_normalized: bool = False  # set by normalize()
     ebnf_full_assistant: bool = False
-    temperature_was_clamped: bool = False
 
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
@@ -263,7 +262,6 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         # Process some special cases
         if 0 <= self.temperature < _SAMPLING_EPS:
             # top_k = 1 means greedy sampling
-            self.temperature_was_clamped = True
             self.temperature = 1.0
             self.top_k = 1
         if self.top_k == -1:
