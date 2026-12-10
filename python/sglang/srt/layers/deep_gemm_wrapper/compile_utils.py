@@ -345,20 +345,6 @@ def _compile_deep_gemm_one_type_all(
 
         # TODO can use multi thread
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            if (
-                os.environ.get("MODEL_KEY") == "glm-5.3-flash"
-                and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
-                and (n, k, num_groups, m) == (4096, 6144, 1, 64)
-            ):
-                experiment_n, experiment_k = 12672, 6656
-                _NormalWarmupExecutor_channel(
-                    m + 1, experiment_n, experiment_k, num_groups
-                ).execute(m=m)
-                logger.info(
-                    "DeepGEMM experiment: N=%d K=%d -> N=%d K=%d at M=%d",
-                    n, k, experiment_n, experiment_k, m,
-                )
-                continue
             executor.execute(m=m)
         if has_compile_mode_api:
             deep_gemm.set_compile_mode(old_compile_mode)

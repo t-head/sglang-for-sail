@@ -802,7 +802,7 @@ PY
             workflow_dispatch)
                 if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" &&
                       "${GITHUB_REF:-}" == refs/heads/* ]]; then
-                    seed_scope="dispatch/$(printf '%s' refs/heads/codex/ppu-deepgemm-kernel-cache | sha256sum | cut -d ' ' -f 1)"
+                    seed_scope="dispatch/$(printf '%s' "$GITHUB_REF" | sha256sum | cut -d ' ' -f 1)"
                 fi
                 ;;
         esac
@@ -818,9 +818,6 @@ PY
                 else
                     rm -rf -- "$seed_stage"
                 fi
-            elif [[ "$seed_scope" == dispatch/* ]]; then
-                echo "Shared experiment seed is missing" >&2
-                exit 1
             elif [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
                 { [[ "$seed_scope" == dispatch/* ]] ||
                   [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true ]]; }; then
