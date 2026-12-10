@@ -153,7 +153,10 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 dsa_utils,
                 "process_model_config",
                 return_value=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+                    # Real DSA configs carry index_topk; is_deepseek_dsa() requires it.
+                    hf_config=SimpleNamespace(
+                        architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                    )
                 ),
             ),
             patch.object(er, "device_timer_ctx", lambda *_: contextlib.nullcontext()),
