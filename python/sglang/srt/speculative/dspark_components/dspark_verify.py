@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import Optional
 
 import msgspec
@@ -108,6 +109,7 @@ def verify_logits_adjustments_are_noop(sampling_info) -> bool:
 class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
+    greedy_ids: Optional[torch.Tensor] = None
 
 
 def candidate_request_length_bound(
@@ -190,6 +192,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        greedy_ids: Optional[torch.Tensor] = None,
     ) -> AcceptOuts:
         """Produce the per-request accept outcome after target verify.
 
@@ -212,6 +215,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_predict=greedy_ids[0] if greedy_ids is not None else None,
         )
         greedy_bonus = simulate_bonus_sampling_info is None and (
             sampling_info is None or sampling_info.is_all_greedy
@@ -235,6 +239,7 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            simulated_torch_predict=greedy_ids[1] if greedy_ids is not None else None,
         )
 
     def begin_simulated_step(self) -> None:
@@ -310,6 +315,7 @@ class TargetVerifyExecutor:
         verify_ids_2d: torch.Tensor,
         verify_window: VerifyWindow,
         sampling_info,
+        allow_greedy_top1: bool = False,
     ) -> TargetVerifyResult:
         verify_w = self.verify_num_draft_tokens
         positions_2d = verify_window.positions_2d
@@ -340,12 +346,22 @@ class TargetVerifyExecutor:
                 batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
                 batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        result = self._forward_prepared_verify(
-            batch=batch,
-            verify_input=verify_input,
-            seq_lens_cpu_backup=seq_lens_cpu_backup,
-            seq_lens_sum_backup=seq_lens_sum_backup,
-        )
+        greedy_stage = nullcontext(False)
+        if allow_greedy_top1:
+            from sglang.kernels.ops.gemm.verify_greedy_top1 import arm
+
+            greedy_stage = arm(verify_ids_2d.device, allow_greedy_top1)
+        with greedy_stage as stage_armed:
+            result = self._forward_prepared_verify(
+                batch=batch,
+                verify_input=verify_input,
+                seq_lens_cpu_backup=seq_lens_cpu_backup,
+                seq_lens_sum_backup=seq_lens_sum_backup,
+            )
+        greedy_ids = result.logits_output.verify_greedy_ids
+        if stage_armed and greedy_ids is not None:
+            result.logits_output.next_token_logits = None
+            return TargetVerifyResult(result.logits_output, result.can_run_cuda_graph, greedy_ids)
 
         if sampling_info is not None:
             apply_dflash_verify_logits_adjustments(
@@ -1141,6 +1157,7 @@ def build_accept_outs(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[AcceptOuts] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    simulated_torch_predict: Optional[torch.Tensor] = None,
 ) -> AcceptOuts:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
@@ -1160,6 +1177,10 @@ def build_accept_outs(
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
             )
+        elif simulated_torch_predict is not None:
+            bonus = simulated_torch_predict.index_select(
+                0, _simulated_rows(correct_len, verify_num_draft_tokens)
+            ).to(bonus.dtype).view_as(bonus)
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
             bonus = (
@@ -1334,6 +1355,7 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_predict: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1344,6 +1366,7 @@ def accept_draft_tokens(
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=target_predict,
         )
     if _accepts_on_shards(draft_block, sampling_info, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
