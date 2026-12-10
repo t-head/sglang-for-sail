@@ -4,12 +4,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.layers.moe.moe_runner import acext as acext_module
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-# Known PPU CPU runner issue, revisit once imports work without libnvrtc.so.13.
+maybe_stub_sgl_kernel()
+
+from sglang.srt.layers.moe.moe_runner import acext as acext_module
 
 
 class TestPpuKimiK3Moe(CustomTestCase):

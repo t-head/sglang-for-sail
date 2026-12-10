@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.choices import KV_CACHE_DTYPE_CHOICES
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import platform_kv_cache_dtype
 from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -76,6 +77,7 @@ class TestPlatformKVCacheDtype(CustomTestCase):
             full_attention_layer_ids=[0], swa_attention_layer_ids=[1]
         )
         with (
+            get_context().override_server_args(),
             patch.object(kcc, "current_platform", platform),
             patch.object(
                 kcc,

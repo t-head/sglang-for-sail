@@ -26,8 +26,8 @@ on:
         required: false
         type: boolean
         default: true
-      run_ppu_unit_tests:
-        description: "Also run the PPU unit test suite on 890P and 810E"
+      run_unit_tests:
+        description: "Also run the CPU and PPU unit test suites (PPU on 890P and 810E)"
         type: boolean
         default: false
       run_light_perf:
@@ -167,7 +167,7 @@ jobs:
           RUN_ALL_TESTS: >-
             ${{ inputs.run_all_tests || inputs.run_legacy_sanity ||
                 (github.event_name == 'workflow_dispatch' && inputs.preflight_only != true &&
-                 (inputs.run_ppu_unit_tests || inputs.run_light_perf)) }}
+                 (inputs.run_unit_tests || inputs.run_light_perf)) }}
         run: |
           if [[ "$RUN_ALL_TESTS" == "true" ]]; then
             echo "run_all_tests=true" >> "$GITHUB_OUTPUT"
@@ -568,13 +568,27 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  cpu-unit-test:
+    needs: [check-changes, pr-gate]
+    if: >-
+      !cancelled() && needs.pr-gate.result == 'success' &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_dispatch' && inputs.run_unit_tests == true)) &&
+      inputs.preflight_only != true &&
+      inputs.run_legacy_sanity != true &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.check-changes.outputs.ppu == 'true'
+    uses: ./.github/workflows/pr-test-cpu-unit.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+
   ppu-unit-test:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
       !cancelled() && needs.pr-gate.result == 'success' &&
       needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
-       (github.event_name == 'workflow_dispatch' && inputs.run_ppu_unit_tests == true)) &&
+       (github.event_name == 'workflow_dispatch' && inputs.run_unit_tests == true)) &&
       inputs.preflight_only != true &&
       inputs.run_legacy_sanity != true &&
       needs.pr-gate.outputs.approved == 'true' &&
@@ -618,7 +632,7 @@ jobs:
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
             !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, ppu-unit-test, ppu-light-perf]
+    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf]
     if: >-
       always() && inputs.run_legacy_sanity != true &&
       !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
@@ -636,9 +650,10 @@ jobs:
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
           SANITY_RESULT: ${{ needs.ppu-fast-sanity.outputs.sanity-result }}
           FAST_APPROVED: ${{ needs.pr-gate.outputs.approved }}
-          REQUIRE_PPU_UNIT: >-
+          REQUIRE_UNIT_TESTS: >-
             ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
-                (github.event_name == 'workflow_dispatch' && inputs.run_ppu_unit_tests == true)) }}
+                (github.event_name == 'workflow_dispatch' && inputs.run_unit_tests == true)) }}
+          CPU_UNIT_RESULT: ${{ needs.cpu-unit-test.outputs.result }}
           PPU_UNIT_RESULT: ${{ needs.ppu-unit-test.outputs.sanity-result }}
           REQUIRE_LIGHT_PERF: >-
             ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
@@ -654,13 +669,17 @@ jobs:
           jq -e '[.["lane-validation"], .["pr-gate"], .["check-changes"]] |
             all(.[]; .result == "success")' <<< "$NEEDS_JSON" >/dev/null
           if [[ "$PPU_IN_SCOPE" == "true" ]]; then
-            if [[ "$REQUIRE_PPU_UNIT" == true ]]; then
+            if [[ "$REQUIRE_UNIT_TESTS" == true ]]; then
+              if [[ "$CPU_UNIT_RESULT" != success ]]; then
+                echo '::error::The CPU unit test suite must pass.'
+                exit 1
+              fi
               if [[ "$PPU_UNIT_RESULT" != success ]]; then
                 echo '::error::The PPU unit test suite must pass.'
                 exit 1
               fi
             else
-              NEEDS_JSON=$(jq 'del(.["ppu-unit-test"])' <<< "$NEEDS_JSON")
+              NEEDS_JSON=$(jq 'del(.["cpu-unit-test"], .["ppu-unit-test"])' <<< "$NEEDS_JSON")
             fi
             if [[ "$REQUIRE_LIGHT_PERF" == true ]]; then
               if [[ "$LIGHT_PERF_RESULT" != success ]]; then
@@ -680,7 +699,7 @@ jobs:
               printf '%s\n' '::error::PPU scope requires successful Linux selftests, native build, runner preflight and Recipe Fast Sanity.'
               exit 1
             fi
-            printf '%s\n' 'Linux selftests, native build, runner preflight, Recipe Fast Sanity and requested PPU suites passed.'
+            printf '%s\n' 'Linux selftests, native build, runner preflight, Recipe Fast Sanity and requested test suites passed.'
           else
             [[ "$PPU_IN_SCOPE" == "false" ]] || exit 1
             printf '%s\n' 'PPU is outside this run scope; no PPU tests were requested.'

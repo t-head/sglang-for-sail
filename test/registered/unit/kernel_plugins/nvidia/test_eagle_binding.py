@@ -188,7 +188,10 @@ def _megakernel(**entries):
             draft_runner=SimpleNamespace(
                 model=_model(**entries),
                 model_config=SimpleNamespace(
-                    hidden_size=4, spec_hidden_size=4, dtype=torch.float32
+                    hidden_size=4,
+                    spec_hidden_size=4,
+                    dtype=torch.float32,
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
                 ),
                 spec_algorithm=SimpleNamespace(is_standalone=lambda: False),
             ),

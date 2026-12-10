@@ -2,6 +2,7 @@
 decision layout, and answers built from the joint schema head's option logits. Kev
 checkpoints: the per-question prompts and the pointer head positions."""
 
+import asyncio
 import base64
 import json
 import math
@@ -117,6 +118,9 @@ class HeadManager:
 
     def config_value(self, name):
         return None
+
+    async def run_in_request_preprocessor(self, func, *args, **kwargs):
+        return await asyncio.to_thread(func, *args, **kwargs)
 
     async def generate_request(self, request, raw_request):
         self.requests.append(request)

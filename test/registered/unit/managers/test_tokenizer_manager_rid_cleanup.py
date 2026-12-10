@@ -107,7 +107,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            hf_config=SimpleNamespace(), joint_head_config=None, pointer_head=None
         )
 
         for lengths in ((90, 10), (10, 90)):
@@ -535,10 +535,14 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
                         },
                     )
                 )
-                result = await pending
-                self.assertEqual(
-                    result["meta_info"]["finish_reason"]["status_code"], status
-                )
+                if status == 400:
+                    with self.assertRaisesRegex(ValueError, "test"):
+                        await pending
+                else:
+                    result = await pending
+                    self.assertEqual(
+                        result["meta_info"]["finish_reason"]["status_code"], status
+                    )
                 self.assertNotIn(state.obj.rid, self.tm.rid_to_state)
                 with self.assertRaises(StopAsyncIteration):
                     await anext(stream)
