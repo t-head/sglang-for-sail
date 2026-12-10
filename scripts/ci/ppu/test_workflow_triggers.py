@@ -63,6 +63,19 @@ class TestWorkflowTriggers(unittest.TestCase):
             "target_ref model_filter image_tag image_digest skip_wheel_build wheel_artifact_run_id".split(),
         )
 
+    def test_branch_delete_delegates_to_trusted_release_cleanup(self):
+        path = ROOT / ".github/workflows/ppu-deepgemm-delete.yml"
+        workflow = yaml.load(path.read_text(), Loader=WorkflowLoader)
+        self.assertEqual(set(workflow["on"]), {"delete"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        cleanup = workflow["jobs"]["cleanup"]
+        self.assertIn("github.event.ref_type == 'branch'", cleanup["if"])
+        self.assertEqual(
+            cleanup["uses"],
+            "t-head/sglang-for-sail/.github/workflows/ppu-deepgemm-cleanup.yml@release/v1.0.0",
+        )
+        self.assertNotIn("secrets", cleanup)
+
     def test_live_workflow_events_and_delegation(self):
         self.assert_events(
             {name: workflow["on"] for name, workflow in self.workflows.items()}
