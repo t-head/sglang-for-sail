@@ -1275,4 +1275,7 @@ if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-ex
         echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
     fi
 fi
+if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" ]]; then
+    python3 -I -B "$SCRIPT_DIR/dg_probe_inventory.py" published "$deepgemm_seed_publish" >&3
+fi
 exit "$rc"

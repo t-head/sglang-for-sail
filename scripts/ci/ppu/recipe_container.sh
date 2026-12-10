@@ -214,6 +214,9 @@ PY
     bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
     exit 0
 fi
+export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
+echo "DG_MODE $seed_mode"
+python3 -I -B scripts/ci/ppu/dg_probe_inventory.py before "$DG_JIT_CACHE_DIR"
 # The wrapper adds only the checked-in executor directory to the isolated path.
 python3 -I -B - "$@" <<'PY'
 import runpy
@@ -231,3 +234,5 @@ if [[ "${2:-}" == fast_sanity && ( "$seed_mode" == record || "$seed_mode" == ref
     python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py "${export_args[@]}" \
         "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
 fi
+
+python3 -I -B scripts/ci/ppu/dg_probe_inventory.py after "$DG_JIT_CACHE_DIR"
