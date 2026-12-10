@@ -1157,6 +1157,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
         )
 
+    def _prefill_initial_state_mask(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        return forward_batch.extend_prefix_lens > 0
+
+    def _prefill_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
+        return {}
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1176,16 +1182,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )
-        has_initial_state = self.forward_metadata.prefill_has_initial_state
-        if has_initial_state is None:
-            has_initial_state = forward_batch.extend_prefix_lens > 0
         conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
             activation="silu",
             conv_states=conv_states,
-            has_initial_state=has_initial_state,
+            has_initial_state=self._prefill_initial_state_mask(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -1345,8 +1348,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
             beta_is_raw=True,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
-            req_pool_indices_cpu=forward_batch.req_pool_indices_cpu,
-            forward_metadata=self.forward_metadata,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             layer_id=layer.layer_id,
             # draft_extend_v2 must stay rollback-able, so kernels that commit state
@@ -1368,6 +1369,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ),
             state_checkpoint_indices=self.forward_metadata.state_checkpoint_indices,
             track_ssm_h_batch_src=self.forward_metadata.track_ssm_h_batch_src,
+            **self._prefill_kernel_metadata(forward_batch),
         )
         # Kernels that emit per-chunk states return (out, h); the rest return a
         # bare output tensor.

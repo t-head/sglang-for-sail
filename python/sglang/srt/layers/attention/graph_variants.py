@@ -33,17 +33,17 @@ class DsaGraphVariants:
     capture_labels: ClassVar[tuple[str, ...]] = (DSA_DENSE, DSA_SPARSE)
 
     def select(self, forward_batch: ForwardBatch) -> str:
-        # Read only the CPU mirror to keep graph replay free of device sync.
         seq_lens_cpu = forward_batch.seq_lens_cpu
-        if (
-            seq_lens_cpu is None
-            or seq_lens_cpu.device.type != "cpu"
-            or seq_lens_cpu.numel() == 0
-        ):
+        if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
+            # Plain decode maintains this host mirror without a D2H sync.
+            batch_max_kv_len = int(seq_lens_cpu.max().item())
+        elif forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
+            # Fallback: a single scalar reduction d2h (cheap, per-step).
+            batch_max_kv_len = int(forward_batch.seq_lens.max().item())
+        else:
+            # No length info: be safe and use the correct-for-all sparse graph.
             return DSA_SPARSE
-        return (
-            DSA_DENSE if int(seq_lens_cpu.max()) <= self.index_topk else DSA_SPARSE
-        )
+        return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
 
 
 class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
@@ -80,12 +80,11 @@ def create_attention_graph_variants(
     from sglang.srt.runtime_context import get_platform
     from sglang.srt.utils import is_hip
 
-    # Speculative verify always runs the full indexer and needs one graph.
-    if not capture_forward_mode.is_decode_or_idle():
-        return None
-
     sail_supported = False
     if get_platform().is_sail:
+        # SAIL speculative verify always runs the full indexer.
+        if not capture_forward_mode.is_decode_or_idle():
+            return None
         from sglang.srt.hardware_backend.sail.attention import (
             dsa_graph_variants_supported,
         )

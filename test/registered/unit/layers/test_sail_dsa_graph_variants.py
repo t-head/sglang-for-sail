@@ -40,16 +40,27 @@ class TestSailDsaGraphVariants(CustomTestCase):
                 ),
                 patch("sglang.srt.utils.is_hip", return_value=not is_sail),
             ):
-                self.assertIsNone(
-                    create_attention_graph_variants(hf_config, ForwardMode.TARGET_VERIFY)
+                verify_graphs = create_attention_graph_variants(
+                    hf_config, ForwardMode.TARGET_VERIFY
                 )
+                if is_sail:
+                    self.assertIsNone(verify_graphs)
+                else:
+                    self.assertEqual(verify_graphs.capture_labels, (DSA_DENSE, DSA_SPARSE))
+                    self.assertEqual(
+                        verify_graphs.select(
+                            SimpleNamespace(seq_lens_cpu=None, seq_lens=torch.tensor([128]))
+                        ),
+                        DSA_DENSE,
+                    )
                 for mode in (ForwardMode.DECODE, ForwardMode.IDLE):
                     graphs = create_attention_graph_variants(hf_config, mode)
                     self.assertEqual(graphs.capture_labels, (DSA_DENSE, DSA_SPARSE))
                     batch = Batch()
-                    self.assertEqual(graphs.select(batch), DSA_SPARSE)
-                    batch.seq_lens_cpu = torch.empty(1, device="meta")
-                    self.assertEqual(graphs.select(batch), DSA_SPARSE)
+                    if is_sail:
+                        self.assertEqual(graphs.select(batch), DSA_SPARSE)
+                        batch.seq_lens_cpu = torch.empty(1, device="meta")
+                        self.assertEqual(graphs.select(batch), DSA_SPARSE)
                     batch.seq_lens_cpu = torch.tensor([128, 2048])
                     self.assertEqual(graphs.select(batch), DSA_DENSE)
                     batch.seq_lens_cpu = torch.tensor([128, 2049])

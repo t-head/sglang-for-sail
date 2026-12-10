@@ -450,8 +450,11 @@ class SailIndexer(Indexer):
             max(int(local_cpu.max()), 1),
         )
         rows = keys.shape[0]
-        key_bytes = pool.index_key_bytes_per_token
-        scale_bytes = 0 if pool.use_bf16_indexer else 4
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        index_pool = pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+        key_bytes = index_pool.index_key_bytes_per_token
+        scale_bytes = 0 if index_pool.use_bf16_indexer else 4
         gathered = dcp_gather_request_rows(
             torch.cat(
                 (
