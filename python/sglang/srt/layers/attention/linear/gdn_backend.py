@@ -63,7 +63,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available, is_sail
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
@@ -709,6 +709,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 is_qwen4_exp(self._model_runner.model_config.hf_config)
                 and not get_exec().mamba.enable_linear_replayssm
                 and not get_exec().mamba.enable_linear_replayssm_spec
+                # SAIL/PPU packed decode does not BF16-materialize sigmoid(beta)
+                # or reload a BF16 state at each token boundary, so aligning the
+                # verify precision to that premise downgrades the recurrent
+                # state and collapses MTP acceptance (issue #799: 0.70 -> 0.35).
+                and not is_sail()
             ),
         )
 
