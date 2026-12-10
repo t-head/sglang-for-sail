@@ -91,6 +91,7 @@ class TestEnginePrompt(unittest.TestCase):
         return SimpleNamespace(
             _prompt_text_round_trip_is_lossy=lossy,
             _uses_mistral_common_tokenizer=False,
+            _mm_processor_accepts_chat_prompt_ids=lambda: False,
             chat_encoding_spec=None,
         )
 

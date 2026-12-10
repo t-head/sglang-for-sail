@@ -1,39 +1,25 @@
 name: PR CPU Unit Tests
 
 on:
-  pull_request_target:
-    branches: [main, sail_ci_cd, 'yuhe/v1.0.0', 'release/**']
-    types: [opened, labeled, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
       ref:
         type: string
         default: ''
+    outputs:
+      result:
+        value: ${{ jobs.cpu-unit-finish.outputs.result }}
 
 permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  group: >-
-    cpu-unit-${{
-      github.event_name == 'pull_request_target' &&
-      (github.event.action != 'labeled' ||
-       contains(fromJSON('["run-ci","run-ci-cpu-unit"]'), github.event.label.name)) &&
-      github.event.pull_request.number || github.run_id
-    }}
-  cancel-in-progress: true
-
 jobs:
   cpu-unit-approval:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request_target' &&
-       (github.event.action != 'labeled' ||
-        contains(fromJSON('["run-ci","run-ci-cpu-unit"]'), github.event.label.name)))
+    if: github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: ${{ github.event_name == 'pull_request_target' && 'run-ci-cpu-unit' || 'run-ci-ppu' }}
+      label: run-ci-ppu
       ref: ${{ inputs.ref || '' }}
       allow_release_target: ${{ github.event_name == 'workflow_dispatch' }}
 
@@ -58,12 +44,48 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v5
+      - uses: ./.github/actions/download-rust-ext
+        id: rust-ext
+      - name: Check for the prebuilt CPU multimodal extension
+        id: multimodal
+        env:
+          RUST_CACHE_HIT: ${{ steps.rust-ext.outputs.hit }}
+        run: |
+          suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+          if [[ "$RUST_CACHE_HIT" == true && -f "python/sglang/srt/rust_extensions/_multimodal${suffix}" ]]; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the Rust build toolchain
+        if: steps.multimodal.outputs.prebuilt != 'true'
+        run: bash scripts/ci/utils/install_rust_protoc.sh
       - name: Install CPU test dependencies
         env:
           UV_SYSTEM_PYTHON: '1'
-          SGLANG_BUILD_RUST_EXTS: none
+          SGLANG_BUILD_RUST_EXTS: ${{ steps.multimodal.outputs.prebuilt == 'true' && 'none' || 'multimodal' }}
         run: uv pip install -e 'python[dev]' PyYAML --index-strategy unsafe-best-match --prerelease allow --torch-backend cpu
       - name: Run registered CPU tests
         env:
           UNIT_TEST_SHARD: ${{ matrix.shard }}
         run: bash scripts/ci/ppu/run_unit_suite.sh cpu "$UNIT_TEST_SHARD"
+
+  cpu-unit-finish:
+    if: always()
+    needs: [cpu-unit-approval, cpu-unit-shard]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+    steps:
+      - name: Require approval and successful CPU unit shards
+        id: check
+        env:
+          APPROVED: ${{ needs.cpu-unit-approval.outputs.approved }}
+          SHARD_RESULT: ${{ needs.cpu-unit-shard.result }}
+        run: |
+          if [[ "$APPROVED" != true || "$SHARD_RESULT" != success ]]; then
+            echo '::error::CPU unit tests require approval and all shards to pass.'
+            exit 1
+          fi
+          echo 'result=success' >> "$GITHUB_OUTPUT"
