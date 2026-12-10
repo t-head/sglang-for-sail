@@ -105,7 +105,8 @@ class TestUnsortedCandidateSampling(unittest.TestCase):
         values, ids = scores.topk(k, dim=-1)
         ordered = target.token_ids.flatten(0, 1).argsort(-1)
         torch.testing.assert_close(
-            target.token_ids.flatten(0, 1).gather(-1, ordered), ids.sort().values
+            target.token_ids.flatten(0, 1).gather(-1, ordered),
+            ids.sort().values.to(target.token_ids.dtype),
         )
         want, _ = sorted_reference(
             values, info.temperatures.flatten(), info.top_ps, info.top_ks, rows
@@ -140,7 +141,8 @@ class TestUnsortedCandidateSampling(unittest.TestCase):
             rtol=5e-6,
         )
         torch.testing.assert_close(
-            torch.stack(out.next_token_top_logprobs_idx), ids[:, :5]
+            torch.stack(out.next_token_top_logprobs_idx),
+            ids[:, :5].to(out.next_token_top_logprobs_idx[0].dtype),
         )
 
 

@@ -254,3 +254,63 @@ def write_forced_spec_logprobs(
             values.append(lookup(token_ids[:, None], ids[row], logprobs[row]))
         logits_output.next_token_token_ids_logprobs_val = values
         logits_output.next_token_token_ids_logprobs_idx = requested
+
+
+def try_write_greedy_spec_logprobs(
+    batch, logits_output, output_tokens, *, force_topk, pack_output
+):
+    """Report bounded greedy logprobs without changing acceptance or token IDs.
+
+    Like DeepInfer, forced candidates are normalized at temperature 1e-5
+    without request TopP/TopK filtering. This deliberately differs from the
+    default, untempered full-vocabulary SGLang greedy-logprob convention.
+    """
+    logits = logits_output.next_token_logits
+    counts = batch.top_logprobs_nums
+    rows = output_tokens.numel()
+    if (
+        not pack_output
+        or force_topk != 1024
+        or not is_sail()
+        or not envs.SGLANG_DSPARK_PPU_FUSED_LOGPROB_TOP5.get()
+        or not envs.SGLANG_DSPARK_PPU_UNSORTED_TOPK.get()
+        or not batch.sampling_info.is_all_greedy
+        or not counts
+        or max(counts) != 5
+        or min(counts) < 0
+        or logits is None
+        or not logits.is_cuda
+        or logits.dtype != torch.float32
+        or logits.ndim != 2
+        or logits.shape[0] != rows
+        or logits.shape[1] < 1024
+        or logits.stride(1) != 1
+        or not output_tokens.is_contiguous()
+        or output_tokens.dtype not in (torch.int32, torch.int64)
+        or output_tokens.device != logits.device
+        or rows % len(counts)
+    ):
+        return False
+    scores, token_ids = _deepselect_unsorted(logits, 1024)
+    bs, stride = len(counts), rows // len(counts)
+    info = batch.sampling_info
+    lp, probs, best = normalize_unsorted_candidates(
+        scores,
+        info.temperatures,
+        info.top_ps,
+        info.top_ks,
+        rows_per_request=stride,
+        filter_p=False,
+        filter_k=False,
+        greedy=True,
+    )
+    target = ForcedTargetCandidates(
+        token_ids.view(bs, stride, 1024),
+        lp.view(bs, stride, 1024),
+        probs.view(bs, stride, 1024),
+        best.view(bs, stride),
+    )
+    write_forced_spec_logprobs(
+        target, batch, logits_output, output_tokens, pack_output=True
+    )
+    return True
