@@ -307,29 +307,6 @@ if len(notes) > 20:
     return 1
 }
 
-handoff_seed_image() {
-    local pod=$1 snapshot digest tmp
-    export PATH="/opt/bin:$PATH"
-    snapshot=$(mktemp "$log_dir/seed-pod.XXXXXXXX") || return 1
-    # Wait through queueing and image pull. The worker has its own shorter
-    # deadline, starting only once the image has actually started.
-    local deadline=$((SECONDS + (INPUT_TIMEOUT_MINUTES + 5) * 60))
-    while (( SECONDS < deadline )); do
-        if [[ -f "$raw/runtime.log" ]] &&
-            run_kubectl_timed 10s -n "$INPUT_NAMESPACE" get pod "$pod" -o json > "$snapshot" 2>/dev/null &&
-            jq -e 'any(.spec.containers[] | select(.name == "worker") | .volumeMounts[];
-                       .mountPath == "/ppu-deepgemm-seeds" and .readOnly == true)' "$snapshot" >/dev/null &&
-            digest=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" verify-pods "$snapshot" \
-                --expected-repo "$EXPECTED_IMAGE_REPO" --expected-digest "$EXPECTED_IMAGE_DIGEST" 2>/dev/null); then
-            tmp=$(mktemp "$raw/.seed-image.XXXXXXXX") || break
-            printf '%s\n' "$digest" > "$tmp" && mv -fT -- "$tmp" "$raw/seed-image.txt"
-            break
-        fi
-        sleep 2
-    done
-    rm -f -- "$snapshot"
-}
-
 record_runtime_image() {
     [[ "${POD_STATUS_COLLECTION_OK:-false}" == true ]] || return 1
     [[ -n "${verified_pods_dir:-}" && -d "$verified_pods_dir" && ! -L "$verified_pods_dir" ]] || return 1
@@ -647,12 +624,7 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    backend_sha=$(git -C "$infra_root" rev-parse HEAD)
-    case "$backend_sha" in
-        b8bccd58db59ba91b42fef8dd89749585afae94d) readonly_nas=false ;;
-        0ef9756fe814ab970d4039847a903da2931b5f00) readonly_nas=true ;;
-        *) exit 2 ;;
-    esac
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -817,25 +789,11 @@ PY
         export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
     fi
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
-    if [[ "$readonly_nas" == true ]]; then
-        # The backend now mounts NAS roots read-only. Keep only this case's
-        # private artifact directory writable inside its worker.
-        host_worker_root=${pod_root%/}
-        case "$host_worker_root" in
-            /mnt/wl_nas/*) host_worker_root="/wl_nas/${host_worker_root#/mnt/wl_nas/}" ;;
-            /wl_nas/*|/nas_aisw/*) ;;
-            *) exit 2 ;;
-        esac
-        [[ "$host_worker_root" != *[:,$'\r\n']* ]]
-        INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$host_worker_root/$(basename -- "$raw"):/ppu-case:rw"
-        PPU_CI_WORKER_ARTIFACT_DIR=/ppu-case
-    fi
     export PPU_CI_WORKER_ARTIFACT_DIR
 
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
-    seed_worker_pod=""
     if [[ "$mode" == fast_sanity && "$RECIPE_NNODES" == 1 &&
-          ( "$readonly_nas" == true || "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ) &&
+          "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
           "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ &&
           "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]; then
         seed_scope=""
@@ -848,25 +806,7 @@ PY
                 fi
                 ;;
         esac
-        if [[ -n "$seed_scope" && "$readonly_nas" == true ]]; then
-            seed_root="$root/.deepgemm-seeds-v2/$seed_scope"
-            if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
-                { [[ "$seed_scope" == dispatch/* ]] ||
-                  [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true ]]; }; then
-                (umask 077; mkdir -p -- "$seed_root")
-                deepgemm_seed_publish="$seed_root/{image-digest}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
-            fi
-            if [[ -d "$seed_root" && ! -L "$seed_root" ]]; then
-                INPUT_HOST_VOLUMES+=",$host_worker_root/.deepgemm-seeds-v2/$seed_scope:/ppu-deepgemm-seeds:ro"
-                PPU_CI_DEEPGEMM_SEED_MODE=resolve
-                if [[ -n "$deepgemm_seed_publish" ]]; then
-                    PPU_CI_DEEPGEMM_SEED_MODE=resolve-record
-                fi
-                # Reuse the exact pinned naming implementation and action inputs.
-                job_name=$(INPUT_JOB_SUFFIX="" bash "$infra_root/cluster-run/scripts/job-name.sh")
-                seed_worker_pod="$job_name-worker-0"
-            fi
-        elif [[ -n "$seed_scope" ]]; then
+        if [[ -n "$seed_scope" ]]; then
             # Within a pinned runtime and board, DeepGEMM checks each JIT
             # artifact against the generated kernel and compiler signature.
             seed_path="$root/.deepgemm-seeds-v2/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
@@ -1021,11 +961,6 @@ PY
         printf 'container_options<<%s\n%s\n%s\n' "$_delim" "$CONTAINER_OPTIONS" "$_delim"
         printf 'ready=true\n'
     } >> "$GITHUB_OUTPUT"
-    if [[ -n "$seed_worker_pod" ]]; then
-        # This runner has Kubernetes read access. No API credential is needed
-        # by the worker. Close the Actions output FD in the background process.
-        handoff_seed_image "$seed_worker_pod" </dev/null >>"$raw/launcher.log" 2>&1 3>&- &
-    fi
     exit 0
 fi
 
@@ -1266,16 +1201,7 @@ elif [[ "$INPUT_WORKFLOW_STATUS" == cancelled ]]; then
 fi
 
 if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" ]]; then
-    if [[ "$deepgemm_seed_publish" == *'{image-digest}'* ]]; then
-        seed_digest=$(jq -r '.runtime_image' "$raw/provenance.json")
-        if [[ "$seed_digest" =~ ^@sha256:([0-9a-f]{64})$ ]]; then
-            deepgemm_seed_publish=${deepgemm_seed_publish/\{image-digest\}/${BASH_REMATCH[1]}}
-        else
-            deepgemm_seed_publish=""
-        fi
-    fi
-    if [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-export" ]] &&
-        ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --publish \
+    if ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --publish \
         "$raw/deepgemm-cache-export" "$deepgemm_seed_publish"; then
         echo 'DeepGEMM seed publication unavailable; Fast Sanity passed.'
     fi

@@ -80,7 +80,6 @@ from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
-PR_CI_INFRA_ACTION = "t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00"
 
 
 def _parse_github_output(path: Path) -> dict[str, str]:
@@ -8283,9 +8282,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 if not cluster_steps:
                     continue
                 self.assertEqual(
-                    cluster_steps[0]["uses"],
-                    PR_CI_INFRA_ACTION if wf_name == "pr-test-ppu.yml" else CI_INFRA_ACTION,
-                    f"{wf_name}:{job_id}",
+                    cluster_steps[0]["uses"], CI_INFRA_ACTION, f"{wf_name}:{job_id}"
                 )
                 self.assertEqual(
                     cluster_steps[0]["with"]["log_dir"],
@@ -10885,7 +10882,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
         )
         self.assertEqual(
             next(s["uses"] for s in pr_legacy["steps"] if s.get("id") == "cluster"),
-            PR_CI_INFRA_ACTION,
+            CI_INFRA_ACTION,
         )
         self.assertIn(
             "python3 -I -B",
