@@ -51,7 +51,6 @@ def test_decode_state_and_gate_kernels_are_discoverable(op, target):
     assert attr in _module_level_names(module)
 
 
-
 @pytest.mark.parametrize(
     "op,backend,target,available_with_40_sms",
     [

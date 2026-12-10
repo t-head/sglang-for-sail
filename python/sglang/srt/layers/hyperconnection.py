@@ -434,7 +434,8 @@ class GatedResidual(HyperConnectionBase):
                 old_gates = partials
                 if old_gates is None:
                     logits = F.linear(
-                        hyper_input_normed.float(), self.block_inject_weight.weight.float()
+                        hyper_input_normed.float(),
+                        self.block_inject_weight.weight.float(),
                     )
                     old_gates = 2.0 * torch.sigmoid(logits / self.hc_count)
                 fused = run_gated_hc(
