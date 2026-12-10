@@ -267,21 +267,35 @@ and compiles missing keys locally.
 | Run | Scope | Behavior |
 | --- | --- | --- |
 | PR | `protected` | Restore when available. Local additions expire with the Pod. |
-| Protected branch push testing the pushed SHA | `protected` | Record the first snapshot or refresh it after restoring. |
-| Manual dispatch testing its own branch SHA | `dispatch/<hash-of-ref>` | Record or refresh only that branch's snapshots. |
+| Protected branch push testing the pushed SHA | `protected` | Keep only keys used by this successful case. |
+| Manual dispatch testing its own branch SHA | `dispatch/<hash-of-ref>` | Merge additions until the branch is deleted. |
 
-A refresh exports only new `cache/kernel.*` directories. After the individual
-case passes result validation, the runner locks that model's publication file,
-reads the latest key set, installs missing source/binary pairs, and atomically
-replaces the `CURRENT` key list. Readers can finish copying the previous set
-because published kernel files stay immutable. Concurrent publishers keep
-each other's additions. The shared filesystem must support cross-runner
-file locking and atomic rename.
+For protected pushes, the Linux worker uses inotify to observe which restored
+kernel binaries the recipe opens across all ranks. It exports the names of
+those hits and any new compilations, copying only the new source/binary pairs.
+A successful case can retire unused keys even when it compiled nothing. A
+verified empty set clears the case. Missing or incomplete usage data, including
+an inotify queue overflow, leaves the previous snapshot in place.
 
-Existing v2 directories work without migration. The first incremental write
-creates their manifest. Runs with no new keys leave the snapshot unchanged.
-Old keys remain available for older branches and consume space until the
-cache is retired. A cache publication error leaves the test result intact.
+After result validation the runner takes the case lock, installs new keys,
+atomically replaces `CURRENT`, then removes unreferenced kernel directories.
+Readers hold a shared lock while copying. Each running Pod keeps its private
+copy. If another publisher retired a needed key during the run, the runner
+can recover it from that run's staged copy. Older PRs may recompile retired
+keys locally. The policy applies separately to each image, board, card count
+and model. It does not remove other image directories.
+
+The default branch forwards GitHub branch deletion events to
+`ppu-deepgemm-cleanup.yml` on the release branch. The cleanup job hashes the
+full `refs/heads/...` name and removes only the matching dispatch directory
+across all images and models. It skips tags and branches that already exist
+again. Branch lookup errors stop cleanup. A dispatch publisher checks that
+the ref still points at its tested commit under the same lifecycle lock, so
+a late job cannot recreate a deleted branch's cache. This requires shared
+storage supporting cross-runner file locks and atomic rename.
+
+Existing v2 snapshots are read directly. Cache publication failures leave
+the Fast Sanity result intact.
 
 ### Local structure checks
 

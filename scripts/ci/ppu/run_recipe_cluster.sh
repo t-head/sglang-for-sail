@@ -5,6 +5,9 @@ umask 077
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export SCRIPT_DIR
+# Only the trusted dispatch publisher needs the read-only branch lookup token.
+ref_lookup_token=${PPU_CI_REF_TOKEN:-}
+unset PPU_CI_REF_TOKEN
 subcmd=${1:-}
 if [[ $# -ne 1 ]] || [[ "$subcmd" != "--prepare" && "$subcmd" != "--finalize" ]]; then
     echo "::error::Usage: run_recipe_cluster.sh --prepare|--finalize" >&2
@@ -820,7 +823,7 @@ PY
             if [[ ! -e "$seed_stage" && ! -L "$seed_stage" && ! -L "$seed_path" ]]; then
                 if [[ -d "$seed_path" ]]; then
                     if (umask 077; mkdir -- "$seed_stage" &&
-                        python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "$seed_path" "$seed_stage" >&3); then
+                        python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --restore "$seed_path" "$seed_stage" >&3); then
                         PPU_CI_DEEPGEMM_SEED_MODE=restore
                         if [[ "$can_publish" == true ]]; then
                             PPU_CI_DEEPGEMM_SEED_MODE=refresh
@@ -880,6 +883,8 @@ else:
 values = {key: os.environ.get(key, "") for key in keys}
 if seed_mode := os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE"):
     values["PPU_CI_DEEPGEMM_SEED_MODE"] = seed_mode
+    if os.environ.get("deepgemm_seed_publish") and os.environ["GITHUB_EVENT_NAME"] == "push":
+        values["PPU_CI_DEEPGEMM_PRUNE"] = "true"
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -900,6 +905,7 @@ for key, value in values.items():
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
         "PPU_CI_DEEPGEMM_SEED_MODE",
+        "PPU_CI_DEEPGEMM_PRUNE",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -1270,7 +1276,11 @@ fi
 # Only a case with checked passing evidence may advance its shared snapshot.
 # The trusted runner owns the destination. Workers can only export a delta.
 if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-export" ]]; then
-    if ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --publish \
+    publish_args=(--publish)
+    if [[ "${GITHUB_EVENT_NAME:-}" == push ]]; then
+        publish_args=(--publish-current --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed")
+    fi
+    if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "${publish_args[@]}" \
         "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" >&3; then
         echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
     fi

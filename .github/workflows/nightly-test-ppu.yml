@@ -707,6 +707,7 @@ jobs:
         id: finalize
         if: always() && steps.prepare.outcome != 'skipped'
         env:
+          PPU_CI_REF_TOKEN: ${{ github.event_name == 'workflow_dispatch' && github.token || '' }}
           WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
