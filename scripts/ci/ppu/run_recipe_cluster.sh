@@ -813,11 +813,6 @@ PY
             # Within a pinned runtime and board, DeepGEMM checks each JIT
             # artifact against the generated kernel and compiler signature.
             seed_path="$root/.deepgemm-seeds-v2/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
-            if [[ "$seed_scope" == dispatch/* && "$GITHUB_REF" == refs/heads/codex/ppu-dg-native-47-1210 && "$MODEL_KEY" == glm-5.3-flash ]]; then
-                original=$seed_path
-                seed_path="$original-prune-test-${GITHUB_RUN_ID}"
-                python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --restore "$original" "$seed_path" >&3
-            fi
             seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
             can_publish=false
             if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
@@ -888,8 +883,6 @@ else:
 values = {key: os.environ.get(key, "") for key in keys}
 if seed_mode := os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE"):
     values["PPU_CI_DEEPGEMM_SEED_MODE"] = seed_mode
-    if os.environ.get("deepgemm_seed_publish") and (os.environ["GITHUB_EVENT_NAME"] == "push" or "-prune-test-" in os.environ["deepgemm_seed_publish"]):
-        values["PPU_CI_DEEPGEMM_PRUNE"] = "true"
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -910,7 +903,6 @@ for key, value in values.items():
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
         "PPU_CI_DEEPGEMM_SEED_MODE",
-        "PPU_CI_DEEPGEMM_PRUNE",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -1281,39 +1273,10 @@ fi
 # Only a case with checked passing evidence may advance its shared snapshot.
 # The trusted runner owns the destination. Workers can only export a delta.
 if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-export" ]]; then
-    publish_args=(--publish)
-    if [[ "${GITHUB_EVENT_NAME:-}" == push || "$deepgemm_seed_publish" == *-prune-test-* ]]; then
-        publish_args=(--publish-current --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed")
-    fi
-    if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "${publish_args[@]}" \
+    if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" \
+        --publish --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed" \
         "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" >&3; then
         echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
     fi
-fi
-if (( rc == 0 )) && [[ "$deepgemm_seed_publish" == *-prune-test-* ]]; then
-    python3 -I -B "$SCRIPT_DIR/dg_probe_inventory.py" published "$deepgemm_seed_publish" >&3
-    PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B - "$SCRIPT_DIR" "$deepgemm_seed_publish" >&3 <<'PYTEST'
-import os, sys, tempfile
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-import recipe_deepgemm_cache as dg
-import recipe_deepgemm_dispatch as branches
-root = Path(sys.argv[2])
-old = dg.keys(Path(os.environ["GITHUB_WORKSPACE"]) / ".ppu-deepgemm-seed")
-new = dg.keys(root)
-assert new == dg.snapshot(root)
-assert len(old) == 48 and len(new) == 47
-assert old - new == {"kernel.fp8_dense_gemm.01a711c091b757a5da6bc4abd8656266"}
-print("Verified physical retirement of exactly the unused K4352 kernel")
-with tempfile.TemporaryDirectory() as tmp:
-    scratch = Path(tmp).resolve()
-    dispatch = scratch / ".deepgemm-seeds-v2/dispatch"
-    for branch, keep in [("codex/absent-branch-probe-" + os.environ["GITHUB_RUN_ID"], False), (os.environ["GITHUB_REF"].removeprefix("refs/heads/"), True)]:
-        test = branches.branch_dir(dispatch, "refs/heads/"+branch)
-        test.mkdir(parents=True)
-        branches.delete_branch(scratch, {"ref_type":"branch","ref":branch})
-        assert test.exists() == keep
-print("Verified absent and existing GitHub refs against disposable directories")
-PYTEST
 fi
 exit "$rc"

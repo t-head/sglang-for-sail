@@ -38,7 +38,7 @@ if [[ "${2:-}" == fast_sanity && -n "$seed_mode" ]]; then
     if [[ "$seed_mode" == record ]] ||
         python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" \
             "$source_dir/.ppu-deepgemm-seed" "$candidate_cache"; then
-        if [[ "${PPU_CI_DEEPGEMM_PRUNE:-}" == true ]]; then
+        if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
             export PPU_CI_DEEPGEMM_HITS="$cache_work/hits.json"
         fi
         export SGLANG_DG_CACHE_DIR="$candidate_cache"
@@ -218,7 +218,6 @@ PY
     bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
     exit 0
 fi
-export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
 # The wrapper adds only the checked-in executor directory to the isolated path.
 python3 -I -B - "$@" <<'PY'
 import os
@@ -237,10 +236,7 @@ with tracking:
     runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
 if [[ "${2:-}" == fast_sanity && ( "$seed_mode" == record || "$seed_mode" == refresh ) ]]; then
-    export_args=(--export)
-    if [[ -n "${PPU_CI_DEEPGEMM_HITS:-}" ]]; then
-        export_args+=(--hits "$PPU_CI_DEEPGEMM_HITS")
-    fi
+    export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
     if [[ "$seed_mode" == refresh ]]; then
         export_args+=(--baseline "$source_dir/.ppu-deepgemm-seed")
     fi

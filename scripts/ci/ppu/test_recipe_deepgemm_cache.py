@@ -43,7 +43,7 @@ class DeepGemmSeedTest(unittest.TestCase):
         delta = self.root / "delta"
         dg.export(private, delta, stage, hits)
         self.assertEqual(dg.keys(delta), {"kernel.new"})
-        dg.publish(delta, self.shared, current_only=True, baseline=stage)
+        dg.publish(delta, self.shared, baseline=stage)
         expected = {"kernel.keep", "kernel.new"}
         self.assertEqual(dg.snapshot(self.shared), expected)
         self.assertEqual(dg.keys(self.shared), expected)
@@ -61,13 +61,13 @@ class DeepGemmSeedTest(unittest.TestCase):
         self.assertFalse(delta.exists())
         delta.mkdir()
         with self.assertRaises(FileNotFoundError):
-            dg.publish(delta, self.shared, current_only=True)
+            dg.publish(delta, self.shared)
         self.assertEqual(len(dg.keys(self.shared)), 2)
         for i, names in enumerate([["kernel.b"], []]):
             hits.write_text(json.dumps(names))
             export = self.root / str(i)
             dg.export(stage, export, stage, hits)
-            dg.publish(export, self.shared, current_only=True, baseline=stage)
+            dg.publish(export, self.shared, baseline=stage)
             self.assertEqual(dg.keys(self.shared), set(names))
             self.assertEqual(dg.snapshot(self.shared), set(names))
 
@@ -80,7 +80,7 @@ class DeepGemmSeedTest(unittest.TestCase):
             delta = self.root / name
             delta.mkdir()
             (delta / "USED").write_text(json.dumps(["kernel." + name]))
-            dg.publish(delta, self.shared, current_only=True, baseline=stage)
+            dg.publish(delta, self.shared, baseline=stage)
         self.assertEqual(dg.keys(self.shared), {"kernel.b"})
         self.assertEqual(
             (self.shared / "cache/kernel.b/kernel.cubin").read_bytes(), b"binary"
@@ -90,13 +90,14 @@ class DeepGemmSeedTest(unittest.TestCase):
         kernel(self.shared, "old")
         first = self.root / "first"
         kernel(first, "keep")
+        (first / "USED").write_text('["kernel.keep", "kernel.old"]')
         dg.publish(first, self.shared)
         delta = self.root / "delta"
         kernel(delta, "new")
         (delta / "USED").write_text('["kernel.new"]')
         with patch.object(Path, "replace", side_effect=OSError("interrupted")):
             with self.assertRaises(OSError):
-                dg.publish(delta, self.shared, current_only=True)
+                dg.publish(delta, self.shared)
         restored = self.root / "reader"
         dg.restore(self.shared, restored)
         self.assertEqual(dg.keys(restored), {"kernel.old", "kernel.keep"})
@@ -133,6 +134,7 @@ class DeepGemmSeedTest(unittest.TestCase):
         protected = seeds / "protected"
         for directory in (target, other, protected):
             kernel(directory / "image/board/8/model", "a")
+        (other / "image/board/8/model/USED").write_text('["kernel.a"]')
         (target / "link").symlink_to(protected, target_is_directory=True)
         event = {"ref_type": "branch", "ref": "topic/one"}
         with patch.object(branches, "branch_head", return_value=None):
@@ -169,10 +171,10 @@ class DeepGemmSeedTest(unittest.TestCase):
         dg.seed(self.shared, stage)
         dg.seed(stage, private)
         (private / "cache/kernel.old/kernel.cubin").write_bytes(b"private")
-        dg.export(private, delta, stage)
-        self.assertFalse(delta.exists())
+        hits = self.root / "hits"
+        hits.write_text('["kernel.old"]')
         kernel(private, "new")
-        dg.export(private, delta, stage)
+        dg.export(private, delta, stage, hits)
         self.assertEqual(dg.keys(delta), {"kernel.new"})
         dg.publish(delta, self.shared)
         current = (self.shared / "CURRENT").stat().st_ino
@@ -185,12 +187,13 @@ class DeepGemmSeedTest(unittest.TestCase):
             (restored / "cache/kernel.old/kernel.cubin").read_bytes(), b"binary"
         )
 
-    def test_parallel_publishers_merge_against_latest_snapshot(self):
+    def test_parallel_publishers_leave_one_complete_usage_set(self):
         jobs = []
         for key in ("a", "b", "c", "d"):
             delta = self.root / key
             kernel(delta, key, binary="kernel.hgbin")
             kernel(delta, "common", binary="kernel.hgbin")
+            (delta / "USED").write_text(json.dumps(["kernel." + key, "kernel.common"]))
             jobs.append(
                 subprocess.Popen(
                     [
@@ -208,17 +211,20 @@ class DeepGemmSeedTest(unittest.TestCase):
             self.assertEqual(job.wait(timeout=15), 0)
         restored = self.root / "next-pr"
         dg.seed(self.shared, restored)
-        self.assertEqual(
-            dg.keys(restored), {f"kernel.{k}" for k in ("a", "b", "c", "d", "common")}
-        )
+        selected = dg.keys(restored)
+        self.assertEqual(dg.keys(self.shared), selected)
+        self.assertIn("kernel.common", selected)
+        self.assertEqual(len(selected), 2)
 
     def test_interrupted_switch_keeps_previous_snapshot_and_can_retry(self):
         first = self.root / "first"
         kernel(first, "a")
+        (first / "USED").write_text('["kernel.a"]')
         dg.publish(first, self.shared)
         second = self.root / "second"
         kernel(second, "b")
         kernel(second, "c")
+        (second / "USED").write_text('["kernel.a", "kernel.b", "kernel.c"]')
         with patch.object(Path, "replace", side_effect=OSError("interrupted")):
             with self.assertRaises(OSError):
                 dg.publish(second, self.shared)
@@ -233,11 +239,14 @@ class DeepGemmSeedTest(unittest.TestCase):
         kernel(private, "ok")
         bad = kernel(private, "bad", data=b"") / "kernel.cubin"
         delta = self.root / "delta"
+        hits = self.root / "hits"
+        hits.write_text("[]")
         with self.assertRaises(ValueError):
-            dg.export(private, delta, None)
+            dg.export(private, delta, None, hits)
         self.assertFalse(delta.exists())
         bad.unlink()
         bad.symlink_to(__file__)
+        (private / "USED").write_text('["kernel.ok", "kernel.bad"]')
         with self.assertRaises(ValueError):
             dg.publish(private, self.shared)
         self.assertFalse((self.shared / "CURRENT").exists())

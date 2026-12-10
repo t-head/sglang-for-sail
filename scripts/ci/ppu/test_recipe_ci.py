@@ -2716,6 +2716,42 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
                 "PPU_CI_K8S_CONFIG_SHA256": digest_with_cfg,
                 "PPU_CI_PRIVATE_RESULTS_ROOT": str(env_archive),
             }
+            # The delete workflow must use the same scratch root as prepare,
+            # even when the private evidence archive is mounted elsewhere.
+            from recipe_deepgemm_dispatch import branch_dir
+
+            ref = "refs/heads/topic/retired"
+            scratch_cache = branch_dir(retained / ".deepgemm-seeds-v2/dispatch", ref)
+            archive_cache = branch_dir(env_archive / ".deepgemm-seeds-v2/dispatch", ref)
+            for cache in (scratch_cache, archive_cache):
+                cache.mkdir(parents=True)
+            event = root / "delete.json"
+            event.write_text(json.dumps({"ref_type": "branch", "ref": "topic/retired"}))
+            with (scripts / "recipe_deepgemm_dispatch.py").open("a") as stream:
+                stream.write("\nbranch_head = lambda ref: None\n")
+            deletion = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(scripts / "recipe_cluster_config.py"),
+                    "--delete-deepgemm-branch",
+                ],
+                cwd=workspace,
+                env={
+                    **env_case,
+                    "GITHUB_EVENT_NAME": "delete",
+                    "GITHUB_EVENT_PATH": str(event),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(deletion.returncode, 0, deletion.stdout + deletion.stderr)
+            self.assertFalse(scratch_cache.exists())
+            self.assertTrue(archive_cache.exists())
+            self.assertNotIn(str(retained), deletion.stdout + deletion.stderr)
+
             check_env = subprocess.run(
                 [
                     sys.executable,
@@ -12434,6 +12470,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             ("push", False, True, True, "restore", False),
             ("push", True, False, True, "restore", False),
             ("workflow_dispatch", False, True, True, "record", False),
+            ("workflow_dispatch", False, True, True, "refresh", False),
+            ("workflow_dispatch", False, True, False, "refresh", False),
         ):
             with (
                 self.subTest(
@@ -12475,6 +12513,15 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                         "\nbranch_head = lambda ref: os.environ['GITHUB_SHA']\n"
                     )
                 add_kernel(shared, "kernel.old")
+                from recipe_deepgemm_dispatch import branch_dir
+
+                branch = (
+                    branch_dir(seeds / "dispatch", env["GITHUB_REF"])
+                    / ("a" * 64)
+                    / "ZW-M890P/8/glm-5.3"
+                )
+                if event == "workflow_dispatch" and expected_mode == "refresh":
+                    add_kernel(branch, "kernel.old")
 
                 def simulate(outputs, worker, logs):
                     self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], expected_mode)
@@ -12483,10 +12530,6 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                         expected_mode != "record",
                     )
                     raw = next((root / "scratch").glob("cluster.*"))
-                    self.assertEqual(
-                        worker.get("PPU_CI_DEEPGEMM_PRUNE"),
-                        "true" if expected_mode == "refresh" else None,
-                    )
                     add_kernel(raw / "deepgemm-cache-export", "kernel.new")
                     (raw / "deepgemm-cache-export/USED").write_text('["kernel.new"]')
                     (raw / "results").mkdir()
@@ -12523,9 +12566,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 self.assertEqual((shared / "cache/kernel.new").exists(), publish)
                 self.assertEqual((shared / "cache/kernel.old").exists(), not publish)
                 if event == "workflow_dispatch":
-                    self.assertEqual(
-                        len(list((seeds / "dispatch").rglob("kernel.new"))), 1
-                    )
+                    self.assertEqual((branch / "cache/kernel.new").exists(), valid)
+                    self.assertEqual((branch / "cache/kernel.old").exists(), not valid)
 
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,

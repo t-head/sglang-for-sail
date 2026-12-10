@@ -98,23 +98,18 @@ def read_keys(path: Path) -> set[str]:
     return set(values)
 
 
-def export(
-    source: Path, target: Path, baseline: Path | None, hits: Path | None = None
-) -> None:
+def export(source: Path, target: Path, baseline: Path | None, hits: Path) -> None:
     restored = keys(baseline) if baseline else set()
     added = keys(source) - restored
     print(f"DeepGEMM seed export_keys={len(added)}")
-    if not added and hits is None:
-        return
     # A successful run with zero hits is distinct from a missing usage trace.
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         pending = Path(tmp) / "export"
         pending.mkdir()
-        if hits is not None:
-            used = read_keys(hits)
-            if not used <= restored:
-                raise ValueError("unknown restored key")
-            (pending / "USED").write_text(json.dumps(sorted(used | added)))
+        used = read_keys(hits)
+        if not used <= restored:
+            raise ValueError("unknown restored key")
+        (pending / "USED").write_text(json.dumps(sorted(used | added)))
         for key in added:
             copy_kernel(source, pending, key)
         pending.rename(target)
@@ -126,10 +121,10 @@ def switch(pending: Path, target: Path, selected: set[str]) -> None:
     manifest.replace(target / "CURRENT")
 
 
-def publish(source: Path, target: Path, *, current_only=False, baseline=None) -> None:
+def publish(source: Path, target: Path, *, baseline: Path | None = None) -> None:
     incoming = keys(source)
-    used = read_keys(source / "USED") if current_only else None
-    if current_only and not incoming <= used:
+    selected = read_keys(source / "USED")
+    if not incoming <= selected:
         raise ValueError("usage manifest omitted exported kernels")
     if target.resolve() != target:
         raise ValueError("expected canonical DeepGEMM storage")
@@ -137,7 +132,6 @@ def publish(source: Path, target: Path, *, current_only=False, baseline=None) ->
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
         with lock(target / ".publish.lock", exclusive=True):
             previous = snapshot(target)
-            selected = used if current_only else previous | incoming
             added = selected - previous
             with tempfile.TemporaryDirectory(dir=target) as tmp:
                 pending = Path(tmp)
@@ -164,7 +158,7 @@ def publish(source: Path, target: Path, *, current_only=False, baseline=None) ->
                     switch(pending, target, selected)
             # A failed switch leaves the old manifest and all its files intact.
             # Also collect files left behind by an interrupted earlier cleanup.
-            retired = keys(target) - selected if current_only else set()
+            retired = keys(target) - selected
             for key in retired:
                 shutil.rmtree(target / "cache" / key)
             print(
@@ -178,21 +172,17 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--restore", action="store_true")
     action.add_argument("--publish", action="store_true")
-    action.add_argument("--publish-current", action="store_true")
     action.add_argument("--export", action="store_true")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--hits", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     args = parser.parse_args()
-    if args.publish or args.publish_current:
-        publish(
-            args.source,
-            args.target,
-            current_only=args.publish_current,
-            baseline=args.baseline,
-        )
+    if args.publish:
+        publish(args.source, args.target, baseline=args.baseline)
     elif args.export:
+        if args.hits is None:
+            parser.error("--export requires --hits")
         export(args.source, args.target, args.baseline, args.hits)
     elif args.restore:
         restore(args.source, args.target)
