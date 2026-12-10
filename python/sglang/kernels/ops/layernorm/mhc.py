@@ -2661,6 +2661,7 @@ def split_tf32_hc_weight(weight: torch.Tensor):
 @triton.jit
 def _hc_mix_stats_bf16x3_kernel(
     X,
+    REPEAT_OUT,
     W_HI,
     W_MID,
     W_LO,
@@ -2668,6 +2669,7 @@ def _hc_mix_stats_bf16x3_kernel(
     SQ,
     M,
     K: tl.constexpr,
+    SOURCE_K: tl.constexpr,
     K_PER_SLICE: tl.constexpr,
     MIX_COLS: tl.constexpr,
     MIX_PAD: tl.constexpr,
@@ -2685,11 +2687,15 @@ def _hc_mix_stats_bf16x3_kernel(
     sq = tl.zeros((BLOCK_M,), tl.float32)
     for block in range(K_PER_SLICE // BLOCK_K):
         k = ks + block * BLOCK_K
-        x = tl.load(
-            X + rows[:, None].to(tl.int64) * K + k[None, :],
-            rows[:, None] < M,
-            0,
-        )
+        if SOURCE_K != K:
+            source_k = k % SOURCE_K
+            x = tl.load(X + rows[:, None].to(tl.int64) * SOURCE_K + source_k[None, :],
+                        rows[:, None] < M, 0)
+            tl.store(REPEAT_OUT + rows[:, None].to(tl.int64) * K + k[None, :],
+                     x, rows[:, None] < M)
+        else:
+            x = tl.load(X + rows[:, None].to(tl.int64) * K + k[None, :],
+                        rows[:, None] < M, 0)
         offsets = cols[None, :] * K + k[:, None]
         w_hi = tl.load(W_HI + offsets, cols[None, :] < MIX_COLS, 0)
         w_mid = tl.load(W_MID + offsets, cols[None, :] < MIX_COLS, 0)
@@ -2716,8 +2722,14 @@ def hc_mix_stats_sinkhorn_bf16x3(
     hc_eps: float,
     hc_mult: int = 4,
     decode_grid: bool = False,
+    repeated_out: torch.Tensor | None = None,
 ):
-    m, k = x.shape
+    m, source_k = x.shape
+    if repeated_out is not None:
+        assert repeated_out.shape == (m, hc_mult, source_k)
+        assert repeated_out.is_contiguous() and repeated_out.dtype == x.dtype
+        assert repeated_out.device == x.device
+    k = source_k if repeated_out is None else source_k * hc_mult
     mix = (2 + hc_mult) * hc_mult
     hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
     if decode_grid:
@@ -2740,11 +2752,13 @@ def hc_mix_stats_sinkhorn_bf16x3(
     comb = torch.empty((m, hc_mult, hc_mult), device=x.device, dtype=torch.float32)
     _hc_mix_stats_bf16x3_kernel[(triton.cdiv(m, block_m), slices)](
         x,
+        x if repeated_out is None else repeated_out,
         *weight_parts,
         part_mix,
         sq,
         m,
         K=k,
+        SOURCE_K=source_k,
         K_PER_SLICE=k // slices,
         MIX_COLS=mix,
         MIX_PAD=triton.next_power_of_2(mix),
