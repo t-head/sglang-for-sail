@@ -444,7 +444,7 @@ class TestSailMxfp4W4a16(CustomTestCase):
         )
 
         method = self._method()
-        method.use_sail_deepep_w4a8 = True
+        method.use_deepgemm_mxfp4_w4a8 = True
         method.use_deepgemm_mxfp4_w4a16_valu = False
         layer = SimpleNamespace(quant_method=method, quant_config=None)
         config = build_early_dispatcher_quant_config(layer)

@@ -35,7 +35,7 @@ def preprocess_sail_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
     return preprocess_mxfp4_scales(scales)
 
 
-def process_deepep_w4a8_weights(layer, *, with_bias: bool) -> None:
+def process_mxfp4_w4a8_weights(layer, *, with_bias: bool) -> None:
     from deep_gemm import PreprocessMode, preprocess_weights_and_scales
 
     if with_bias:

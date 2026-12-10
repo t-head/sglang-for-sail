@@ -423,7 +423,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
-    use_sail_deepep_w4a8 = False
+    use_deepgemm_mxfp4_w4a8 = False
 
     def __init__(
         self,
@@ -469,7 +469,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 self.use_deepgemm_mxfp4_w4a16_valu,
                 self.use_deepgemm_mxfp4_w4a16_mma,
             ) = self._sail_w4a16_modes()
-        self.use_sail_deepep_w4a8 = (
+        self.use_deepgemm_mxfp4_w4a8 = (
             _is_sail
             and self.use_deep_gemm
             and get_moe_a2a_backend().is_deepep()
@@ -770,12 +770,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
 
-        if self.use_sail_deepep_w4a8:
+        if self.use_deepgemm_mxfp4_w4a8:
             from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-                process_deepep_w4a8_weights,
+                process_mxfp4_w4a8_weights,
             )
 
-            process_deepep_w4a8_weights(layer, with_bias=self.with_bias)
+            process_mxfp4_w4a8_weights(layer, with_bias=self.with_bias)
             return
 
         if _is_sail and self.use_mega_moe:
@@ -1885,7 +1885,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     w2_scale=layer.w2_weight_scale,
                     block_shape=[0, 32],
                 )
-            elif self.use_sail_deepep_w4a8:
+            elif self.use_deepgemm_mxfp4_w4a8:
                 quant_info = DeepGemmMoeQuantInfo(
                     w13_weight=layer.w13_weight,
                     w2_weight=layer.w2_weight,

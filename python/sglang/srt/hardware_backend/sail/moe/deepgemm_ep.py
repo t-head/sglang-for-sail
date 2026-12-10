@@ -164,33 +164,12 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             *layout,
             inv_scale=quant_info.w4a8_inv_scales[0],
         )
-        if self.config.activation == "situ":
-            activation = deep_gemm.ActivationMode.SITU
-            activation_args = dict(
-                beta=(
-                    self.config.gemm1_alpha
-                    if self.config.gemm1_alpha is not None
-                    else 4.0
-                ),
-                linear_beta=self.config.gemm1_clamp_limit,
-            )
-        else:
-            activation = deep_gemm.ActivationMode.SILU
-            activation_args = dict(swiglu_limit=self.swiglu_limit)
-        quant = deep_gemm.QuantMode.FP8_CHANNEL
-        if runner_input.use_masked_gemm:
-            down, down_scales = deep_gemm.activation_and_mul_masked(
-                activation,
-                quant,
-                gateup,
-                runner_input.masked_m,
-                expected_m=runner_input.expected_m,
-                **activation_args,
-            )
-        else:
-            down, down_scales = deep_gemm.activation_and_mul(
-                activation, quant, gateup, **activation_args
-            )
+        down, down_scales = self._sail_activation_and_mul(
+            gateup,
+            deep_gemm.QuantMode.FP8_CHANNEL,
+            masked_m=runner_input.masked_m if runner_input.use_masked_gemm else None,
+            expected_m=runner_input.expected_m,
+        )
         down_k_pad = quant_info.w2_weight.shape[-1] * 2 - down.shape[-1]
         if down_k_pad:
             down = torch.nn.functional.pad(down, (0, down_k_pad))
@@ -783,7 +762,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
     ) -> torch.Tensor:
-        from deep_gemm import preprocess_mxfp4_scales
+        from deep_gemm import QuantMode, preprocess_mxfp4_scales
 
         from sglang.kernels.ops.activation.silu_mul_quant import (
             silu_and_mul_post_quant_mxfp4,
@@ -837,8 +816,8 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         dispose_tensor(hidden_states_scale)
 
         if self.config.activation == "situ":
-            down_input_fp4, down_input_scale = self._deepgemm_situ_and_mul(
-                gateup_output, mxfp4=True
+            down_input_fp4, down_input_scale = self._sail_activation_and_mul(
+                gateup_output, QuantMode.MXFP4
             )
         elif self.config.gemm1_alpha is not None:
             # The fused MXFP4 activation has no alpha variant, so activate first
@@ -873,32 +852,40 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
 
         return down_output
 
-    def _deepgemm_situ_and_mul(
+    def _sail_activation_and_mul(
         self,
         gateup_output: torch.Tensor,
+        quant_mode,
         *,
-        mxfp4: bool = False,
         masked_m: Optional[torch.Tensor] = None,
         expected_m: Optional[int] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         import deep_gemm
 
-        mode = deep_gemm.ActivationMode.SITU
-        quant = deep_gemm.QuantMode.MXFP4 if mxfp4 else deep_gemm.QuantMode.BF16
-        beta = self.config.gemm1_alpha if self.config.gemm1_alpha is not None else 4.0
-        linear_beta = self.config.gemm1_clamp_limit
+        if self.config.activation == "situ":
+            mode = deep_gemm.ActivationMode.SITU
+            activation_args = dict(
+                beta=(
+                    self.config.gemm1_alpha
+                    if self.config.gemm1_alpha is not None
+                    else 4.0
+                ),
+                linear_beta=self.config.gemm1_clamp_limit,
+            )
+        else:
+            mode = deep_gemm.ActivationMode.SILU
+            activation_args = dict(swiglu_limit=self.swiglu_limit)
         if masked_m is None:
             return deep_gemm.activation_and_mul(
-                mode, quant, gateup_output, beta=beta, linear_beta=linear_beta
+                mode, quant_mode, gateup_output, **activation_args
             )
         return deep_gemm.activation_and_mul_masked(
             mode,
-            quant,
+            quant_mode,
             gateup_output,
             masked_m,
-            beta=beta,
-            linear_beta=linear_beta,
             expected_m=expected_m,
+            **activation_args,
         )
 
     def _apply_situ_and_mul(
@@ -984,7 +971,11 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                     gateup_output, swiglu_limit=self.swiglu_limit
                 )
             if self.config.activation == "situ" and quant_info.use_mxfp4_w4a16:
-                down_input = self._deepgemm_situ_and_mul(gateup_output)
+                from deep_gemm import QuantMode
+
+                down_input = self._sail_activation_and_mul(
+                    gateup_output, QuantMode.BF16
+                )
             else:
                 down_input = torch.empty(
                     (all_tokens, N // 2),
@@ -1356,8 +1347,10 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
 
         # DeepGEMM returns packed scales directly in [experts, tokens, scale_pairs].
         if self.config.activation == "situ":
-            down_input, down_input_scale = self._deepgemm_situ_and_mul(
-                gateup_output, mxfp4=True, masked_m=masked_m, expected_m=expected_m
+            from deep_gemm import QuantMode
+
+            down_input, down_input_scale = self._sail_activation_and_mul(
+                gateup_output, QuantMode.MXFP4, masked_m=masked_m, expected_m=expected_m
             )
         else:
             down_input, down_input_scale = silu_and_mul_masked_post_quant_mxfp4(
@@ -1453,8 +1446,10 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         dispose_tensor(hidden_states)
 
         if self.config.activation == "situ" and quant_info.use_mxfp4_w4a16:
-            down_input = self._deepgemm_situ_and_mul(
-                gateup_output, masked_m=masked_m, expected_m=expected_m
+            from deep_gemm import QuantMode
+
+            down_input = self._sail_activation_and_mul(
+                gateup_output, QuantMode.BF16, masked_m=masked_m, expected_m=expected_m
             )
         else:
             down_input = torch.empty(
