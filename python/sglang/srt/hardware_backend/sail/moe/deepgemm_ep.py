@@ -29,6 +29,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.deep_gemm import entrypoint as sail_entrypoint
 from sglang.srt.hardware_backend.sail.moe.activations import (
     apply_oai_swiglu,
+    deepgemm_activation_and_mul,
     silu_and_mul_masked_fwd,
 )
 from sglang.srt.layers import deep_gemm_wrapper
@@ -115,7 +116,9 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
     ) -> DeepGemmRunnerOutput:
         if isinstance(quant_info, SailDeepGemmW4A8QuantInfo):
             return DeepGemmRunnerOutput(
-                hidden_states=self._run_w4a8_gemm(runner_input, quant_info, running_state)
+                hidden_states=self._run_w4a8_gemm(
+                    runner_input, quant_info, running_state
+                )
             )
         family = self._sail_quant_family(runner_input, quant_info)
         if family is None:
@@ -803,30 +806,15 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
 
         if quant_mode is None:
             quant_mode = deep_gemm.QuantMode.BF16
-        if self.config.activation == "situ":
-            mode = deep_gemm.ActivationMode.SITU
-            activation_args = dict(
-                beta=(
-                    self.config.gemm1_alpha
-                    if self.config.gemm1_alpha is not None
-                    else 4.0
-                ),
-                linear_beta=self.config.gemm1_clamp_limit,
-            )
-        else:
-            mode = deep_gemm.ActivationMode.SILU
-            activation_args = dict(swiglu_limit=self.swiglu_limit)
-        if masked_m is None:
-            return deep_gemm.activation_and_mul(
-                mode, quant_mode, gateup_output, **activation_args
-            )
-        return deep_gemm.activation_and_mul_masked(
-            mode,
-            quant_mode,
+        return deepgemm_activation_and_mul(
             gateup_output,
-            masked_m,
+            quant_mode,
+            activation=self.config.activation,
+            gemm1_alpha=self.config.gemm1_alpha,
+            gemm1_limit=self.config.gemm1_clamp_limit,
+            swiglu_limit=self.swiglu_limit,
+            masked_m=masked_m,
             expected_m=expected_m,
-            **activation_args,
         )
 
     def _run_int4_contiguous_gemm(

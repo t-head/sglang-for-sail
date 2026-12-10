@@ -39,7 +39,7 @@ def process_mxfp4_w4a8_weights(layer, *, with_bias: bool) -> None:
     from deep_gemm import PreprocessMode, preprocess_weights_and_scales
 
     if with_bias:
-        raise ValueError("SAIL DeepEP MXFP4 W4A8 requires bias-free experts.")
+        raise ValueError("SAIL MXFP4 W4A8 requires bias-free experts.")
     down_k_pad = -(layer.w2_weight.shape[-1] * 2) % 128
     if down_k_pad:
         layer.w2_weight.data = torch.nn.functional.pad(

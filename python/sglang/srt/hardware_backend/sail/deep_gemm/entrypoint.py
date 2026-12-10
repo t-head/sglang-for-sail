@@ -471,6 +471,8 @@ def moe_align_block_size(
     B: torch.Tensor,
     topk_ids: torch.Tensor,
     perchannel_quant: bool = False,
+    *,
+    mxfp4_w4a8: bool = False,
 ):
     gemm_names = {
         torch.float8_e4m3fn: "m_grouped_gemm_fp8_fp8_bf16_nt_fused",
@@ -481,7 +483,9 @@ def moe_align_block_size(
     if A.dtype not in gemm_names:
         raise ValueError(f"SAIL fused MoE does not support activation dtype {A.dtype}.")
     gemm_name = gemm_names[A.dtype]
-    if A.dtype == torch.bfloat16 and B.dtype in (torch.int32, torch.uint8):
+    if mxfp4_w4a8:
+        gemm_name = "m_grouped_gemm_fp8_fp4_bf16_nt_fused"
+    elif A.dtype == torch.bfloat16 and B.dtype in (torch.int32, torch.uint8):
         gemm_name = "m_grouped_gemm_w4a16_fused"
     _require_sail_fused_api(gemm_name)
     return deep_gemm.moe_align_block_size(

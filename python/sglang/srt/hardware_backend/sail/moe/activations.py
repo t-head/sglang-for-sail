@@ -10,6 +10,42 @@ import triton
 import triton.language as tl
 
 
+def deepgemm_activation_and_mul(
+    gateup_output: torch.Tensor,
+    quant_mode,
+    *,
+    activation: str,
+    gemm1_alpha: float | None,
+    gemm1_limit: float | None,
+    swiglu_limit: float | None,
+    masked_m: torch.Tensor | None = None,
+    expected_m: int | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    import deep_gemm
+
+    if activation == "situ":
+        mode = deep_gemm.ActivationMode.SITU
+        activation_args = dict(
+            beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
+            linear_beta=gemm1_limit,
+        )
+    else:
+        mode = deep_gemm.ActivationMode.SILU
+        activation_args = dict(swiglu_limit=swiglu_limit)
+    if masked_m is None:
+        return deep_gemm.activation_and_mul(
+            mode, quant_mode, gateup_output, **activation_args
+        )
+    return deep_gemm.activation_and_mul_masked(
+        mode,
+        quant_mode,
+        gateup_output,
+        masked_m,
+        expected_m=expected_m,
+        **activation_args,
+    )
+
+
 def apply_oai_swiglu(
     gateup_output: torch.Tensor,
     gemm1_alpha: float,

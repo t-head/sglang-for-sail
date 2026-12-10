@@ -472,11 +472,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.use_deepgemm_mxfp4_w4a8 = (
             _is_sail
             and self.use_deep_gemm
-            and get_moe_a2a_backend().is_deepep()
             and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            and (get_moe_a2a_backend().is_none() or get_moe_a2a_backend().is_deepep())
             and not (
-                self.use_deepgemm_mxfp4_w4a16_valu
-                or self.use_deepgemm_mxfp4_w4a16_mma
+                self.use_deepgemm_mxfp4_w4a16_valu or self.use_deepgemm_mxfp4_w4a16_mma
             )
         )
         self.flashinfer_mxfp4_moe_precision = (

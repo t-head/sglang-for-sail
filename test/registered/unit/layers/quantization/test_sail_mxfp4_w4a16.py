@@ -147,6 +147,34 @@ class TestSailMxfp4W4a16(CustomTestCase):
                 self.assertTrue(method.use_deep_gemm)
                 self.assertEqual(method.use_deep_gemm_w4a8, not sail)
 
+    def test_sail_w4a8_opt_in_selects_none_and_deepep(self):
+        for sail, backend, enabled in (
+            (True, MoeA2ABackend.NONE, True),
+            (True, MoeA2ABackend.DEEPEP, True),
+            (True, MoeA2ABackend.NONE, False),
+            (False, MoeA2ABackend.NONE, True),
+        ):
+            with (
+                self.subTest(sail=sail, backend=backend, enabled=enabled),
+                patch.object(mxfp4, "_is_sail", sail),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.DEEP_GEMM, a2a_backend=backend
+                ),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(enabled),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(False),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+                patch.object(
+                    mxfp4,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(flashinfer_mxfp4_moe_precision="default")
+                    ),
+                ),
+            ):
+                method = mxfp4.Mxfp4MoEMethod("experts")
+                self.assertEqual(method.use_deepgemm_mxfp4_w4a8, sail and enabled)
+                self.assertEqual(method.use_deep_gemm_w4a8, not sail)
+
     def test_apply_routes_each_deep_gemm_flavor(self):
         """One DeepGEMM branch, three flavors: SAIL W4A16, SAIL FP4xFF4 and
         NVIDIA's W4A8 recipe must each reach the runner with their own flags."""

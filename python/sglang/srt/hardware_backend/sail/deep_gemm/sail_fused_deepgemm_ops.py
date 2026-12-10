@@ -95,6 +95,57 @@ def grouped_gemm_nt_i8i8bf16_fused(
     return rows, inv_perm, expert_ids
 
 
+def grouped_gemm_nt_f8f4bf16_fused_fake(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    topk_ids: torch.Tensor,
+    inv_scale: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _fused_metadata_fake(A, B, topk_ids)
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=grouped_gemm_nt_f8f4bf16_fused_fake)
+def grouped_gemm_nt_f8f4bf16_fused(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    topk_ids: torch.Tensor,
+    inv_scale: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    import deep_gemm
+
+    config, rows, experts, tokens, blocks, inv_perm, expert_ids = (
+        sail_entrypoint.moe_align_block_size(A, B, topk_ids, mxfp4_w4a8=True)
+    )
+    deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_fused(
+        (A, As), (B, Bs), C, rows, experts, tokens, blocks, config, inv_scale=inv_scale
+    )
+    return rows, inv_perm, expert_ids
+
+
+@register_custom_op(mutates_args=["C"])
+def grouped_gemm_nt_f8f4bf16_nopad(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    m_indices: torch.Tensor,
+    m_rows: torch.Tensor,
+    inv_scale: float,
+) -> None:
+    import deep_gemm
+
+    deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_nopad(
+        (A, As), (B, Bs), C, m_indices, m_rows, inv_scale=inv_scale
+    )
+
+
 def grouped_gemm_nt_f4f4bf16_fused_fake(
     A: torch.Tensor,
     As: torch.Tensor,
