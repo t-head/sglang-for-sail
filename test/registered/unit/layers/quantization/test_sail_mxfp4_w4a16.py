@@ -435,6 +435,28 @@ class TestSailMxfp4W4a16(CustomTestCase):
                     {"dispatcher_output_dtype": expected, "is_channel_quant": False},
                 )
 
+    def test_deepep_w4a8_dispatches_fp8_with_one_scale_per_token(self):
+        from sglang.srt.hardware_backend.sail.moe.deepep import (
+            SailDeepEPDispatcherImplNormal,
+        )
+        from sglang.srt.hardware_backend.sail.moe.dispatcher_quant import (
+            build_early_dispatcher_quant_config,
+        )
+
+        method = self._method()
+        method.use_sail_deepep_w4a8 = True
+        method.use_deepgemm_mxfp4_w4a16_valu = False
+        layer = SimpleNamespace(quant_method=method, quant_config=None)
+        config = build_early_dispatcher_quant_config(layer)
+        self.assertEqual(config["dispatcher_output_dtype"], "fp8")
+        self.assertTrue(config["is_channel_quant"])
+        values, scales = SailDeepEPDispatcherImplNormal._quantize_dispatch_input(
+            SimpleNamespace(quant_config=config),
+            torch.empty(0, 7168, dtype=torch.bfloat16),
+        )
+        self.assertEqual((values.shape, values.dtype), ((0, 7168), torch.float8_e4m3fn))
+        self.assertEqual((scales.shape, scales.dtype), ((0, 1), torch.float32))
+
 
 if __name__ == "__main__":
     unittest.main()

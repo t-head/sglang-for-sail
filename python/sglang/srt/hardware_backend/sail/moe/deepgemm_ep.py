@@ -108,6 +108,10 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         running_state: dict,
         hooks: Optional[object] = None,
     ) -> DeepGemmRunnerOutput:
+        if quant_info.use_mxfp4_w4a8:
+            return DeepGemmRunnerOutput(
+                hidden_states=self._run_w4a8_gemm(runner_input, quant_info, running_state)
+            )
         family = self._sail_quant_family(runner_input, quant_info)
         if family is None:
             return super().run(runner_input, quant_info, running_state, hooks)
@@ -126,6 +130,79 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         with deep_gemm_wrapper.contiguous_layout_alignment_scope(alignment):
             hidden_states = gemm(runner_input, quant_info, running_state)
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
+
+    def _run_w4a8_gemm(
+        self,
+        runner_input: DeepGemmRunnerInput,
+        quant_info: DeepGemmMoeQuantInfo,
+        running_state: dict,
+    ) -> torch.Tensor:
+        import deep_gemm
+
+        x = runner_input.hidden_states
+        scales = runner_input.hidden_states_scale
+        assert x.dtype == torch.float8_e4m3fn
+        assert scales is not None and scales.dtype == torch.float32
+        assert scales.shape == (*x.shape[:-1], 1)
+        if x.numel() == 0:
+            return x.new_empty(x.shape, dtype=torch.bfloat16)
+
+        if runner_input.use_masked_gemm:
+            gemm = deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_masked
+            layout = (runner_input.masked_m, runner_input.expected_m)
+        else:
+            gemm = deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_nopad
+            layout = (runner_input.m_indices, running_state.get("m_rows"))
+
+        gateup = x.new_empty(
+            (*x.shape[:-1], quant_info.w13_weight.size(1)), dtype=torch.bfloat16
+        )
+        gemm(
+            (x, scales.contiguous()),
+            (quant_info.w13_weight, quant_info.w13_scale),
+            gateup,
+            *layout,
+            inv_scale=quant_info.w4a8_inv_scales[0],
+        )
+        if self.config.activation == "situ":
+            activation = deep_gemm.ActivationMode.SITU
+            activation_args = dict(
+                beta=(
+                    self.config.gemm1_alpha
+                    if self.config.gemm1_alpha is not None
+                    else 4.0
+                ),
+                linear_beta=self.config.gemm1_clamp_limit,
+            )
+        else:
+            activation = deep_gemm.ActivationMode.SILU
+            activation_args = dict(swiglu_limit=self.swiglu_limit)
+        quant = deep_gemm.QuantMode.FP8_CHANNEL
+        if runner_input.use_masked_gemm:
+            down, down_scales = deep_gemm.activation_and_mul_masked(
+                activation,
+                quant,
+                gateup,
+                runner_input.masked_m,
+                expected_m=runner_input.expected_m,
+                **activation_args,
+            )
+        else:
+            down, down_scales = deep_gemm.activation_and_mul(
+                activation, quant, gateup, **activation_args
+            )
+        down_k_pad = quant_info.w2_weight.shape[-1] * 2 - down.shape[-1]
+        if down_k_pad:
+            down = torch.nn.functional.pad(down, (0, down_k_pad))
+        output = x.new_empty(x.shape, dtype=torch.bfloat16)
+        gemm(
+            (down, down_scales),
+            (quant_info.w2_weight, quant_info.w2_scale),
+            output,
+            *layout,
+            inv_scale=quant_info.w4a8_inv_scales[1],
+        )
+        return output
 
     def _grouped_gemm_nt_f8f8bf16_masked(self, *args, **kwargs):
         """Route the shared blockwise masked FP8 GEMM to the SAIL wrapper.

@@ -423,6 +423,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
+    use_sail_deepep_w4a8 = False
 
     def __init__(
         self,
@@ -468,6 +469,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 self.use_deepgemm_mxfp4_w4a16_valu,
                 self.use_deepgemm_mxfp4_w4a16_mma,
             ) = self._sail_w4a16_modes()
+        self.use_sail_deepep_w4a8 = (
+            _is_sail
+            and self.use_deep_gemm
+            and get_moe_a2a_backend().is_deepep()
+            and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            and not (
+                self.use_deepgemm_mxfp4_w4a16_valu
+                or self.use_deepgemm_mxfp4_w4a16_mma
+            )
+        )
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
@@ -758,6 +769,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
+
+        if self.use_sail_deepep_w4a8:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                process_deepep_w4a8_weights,
+            )
+
+            process_deepep_w4a8_weights(layer, with_bias=self.with_bias)
+            return
 
         if _is_sail and self.use_mega_moe:
             from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
@@ -1865,6 +1884,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
                     block_shape=[0, 32],
+                )
+            elif self.use_sail_deepep_w4a8:
+                quant_info = DeepGemmMoeQuantInfo(
+                    w13_weight=layer.w13_weight,
+                    w2_weight=layer.w2_weight,
+                    w13_scale=layer.w13_weight_scale,
+                    w2_scale=layer.w2_weight_scale,
+                    use_mxfp4_w4a8=True,
+                    w4a8_inv_scales=layer.w4a8_inv_scales,
                 )
             elif _is_sail:
                 # FP4xFF4: both operands stay MXFP4 and the GEMM applies the

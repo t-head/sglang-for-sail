@@ -35,6 +35,31 @@ def preprocess_sail_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
     return preprocess_mxfp4_scales(scales)
 
 
+def process_deepep_w4a8_weights(layer, *, with_bias: bool) -> None:
+    from deep_gemm import PreprocessMode, preprocess_weights_and_scales
+
+    if with_bias:
+        raise ValueError("SAIL DeepEP MXFP4 W4A8 requires bias-free experts.")
+    down_k_pad = -(layer.w2_weight.shape[-1] * 2) % 128
+    if down_k_pad:
+        layer.w2_weight.data = torch.nn.functional.pad(
+            layer.w2_weight.data, (0, down_k_pad // 2)
+        )
+        layer.w2_weight_scale.data = torch.nn.functional.pad(
+            layer.w2_weight_scale.data, (0, down_k_pad // 32), value=127
+        )
+
+    inv_scales = []
+    for name in ("w13_weight", "w2_weight"):
+        weight = getattr(layer, name)
+        scale = getattr(layer, f"{name}_scale")
+        weight.data, scale.data, inv_scale = preprocess_weights_and_scales(
+            PreprocessMode.W4A8_MXFP4_MMA, False, weight.data, scale.data
+        )
+        inv_scales.append(inv_scale)
+    layer.w4a8_inv_scales = tuple(inv_scales)
+
+
 def mega_moe_precision() -> str:
     """Select SAIL MegaMoE precision using the framework's internal labels."""
     w4a8 = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()

@@ -360,6 +360,8 @@ class DeepGemmMoeQuantInfo(MoeQuantInfo):
     # directly with tiled scales.
     use_mxfp4_w4a16: bool = False
     per_channel_quant: bool = False
+    use_mxfp4_w4a8: bool = False
+    w4a8_inv_scales: tuple[float, float] = (1.0, 1.0)
 
     def __post_init__(self):
         if self.use_mxfp8:
