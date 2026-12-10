@@ -251,6 +251,9 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "decode_nographs",
         "dp_ep_low_latency",
         "eval_longctx",
+        "light_perf",
+        "light_perf_decode",
+        "light_perf_prefill",
         "pd_decode",
         "pd_prefill",
         "prefill",
@@ -2455,8 +2458,6 @@ def _resolve_recipe_from_doc(
         else (policy.get("variant") if policy is not None else None) or "default"
     )
     benchmark_engine = None
-    benchmark = {}
-    case_benchmark = {}
 
     if policy is not None:
         if tier is None:
@@ -2504,8 +2505,6 @@ def _resolve_recipe_from_doc(
                 )
             eff_preset = case.get("preset")
             benchmark_engine = case.get("engine", tier_cfg["engine"])
-            benchmark = tier_cfg.get("benchmark", {})
-            case_benchmark = case.get("benchmark", {})
             if eff_cache is None:
                 eff_cache = case.get("cache")
 
@@ -2583,9 +2582,6 @@ def _resolve_recipe_from_doc(
     for feat_name, flag_on in select_features.items():
         enabled_features[feat_name] = bool(flag_on)
 
-    for name in benchmark.get("disable_features", []):
-        enabled_features[name] = False
-
     features_blk = recipe.get("features", {})
     active_features: list[str] = []
     for feat_name, is_enabled in enabled_features.items():
@@ -2615,15 +2611,8 @@ def _resolve_recipe_from_doc(
         ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
         server_env.update(preset_blk.get("env", {}))
 
-    for overrides in (benchmark, case_benchmark):
-        ordered = _remove_flag_entries(ordered, overrides.get("remove_args", []))
-        ordered = _apply_flag_entries(ordered, overrides.get("args", []))
-
     eff_topology = copy.deepcopy(
-        benchmark.get("topology")
-        or preset_blk.get("topology")
-        or var_blk.get("topology")
-        or ppu_blk["topology"]
+        preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
     )
     if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
         if eff_preset == "pd_prefill":
@@ -4357,28 +4346,11 @@ def _validate_e2e_perf(
     return {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
 
 
-def _validate_benchmark_overrides(overrides, *, context: str, recipe=None) -> None:
-    keys = {"args", "remove_args"}
-    if recipe is not None:
-        keys |= {"disable_features", "topology"}
-    _check_keys(overrides, allowed=keys, required=set(), context=context)
-    _validate_flag_list(overrides.get("args", []), context=f"{context}.args")
-    for flag in _check_str_list(overrides.get("remove_args", []), context=context):
-        if not re.fullmatch(r"--[a-z0-9][a-z0-9-]*", flag):
-            raise ValidationError(f"{context}: remove_args must contain flag names")
-    if "disable_features" in overrides:
-        disabled = _check_str_list(overrides["disable_features"], context=context)
-        if set(disabled) - recipe.get("features", {}).keys():
-            raise ValidationError(f"{context}: unknown feature in disable_features")
-    if "topology" in overrides:
-        _validate_topology_block(overrides["topology"], context=f"{context}.topology")
-
-
 def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> None:
     keys = {"engine", "hardware", "variant", "dummy_weights", "cases"}
     _check_keys(
         tier,
-        allowed=keys | {"benchmark"},
+        allowed=keys,
         required=keys,
         context=context,
     )
@@ -4392,9 +4364,6 @@ def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> Non
     if recipe_path is None:
         raise ValidationError(f"{context}: requires a recipe")
     recipe = _load_yaml(recipe_path)
-    _validate_benchmark_overrides(
-        tier.get("benchmark", {}), context=f"{context}.benchmark", recipe=recipe
-    )
     if not isinstance(tier["variant"], str) or tier["variant"] not in recipe.get(
         "variants", {}
     ):
@@ -4408,7 +4377,7 @@ def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> Non
         keys = {"id", "input", "threshold"}
         _check_keys(
             case,
-            allowed=keys | {"engine", "cache", "preset", "benchmark"},
+            allowed=keys | {"engine", "cache", "preset"},
             required=keys,
             context=location,
         )
@@ -4431,9 +4400,6 @@ def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> Non
             preset = case["preset"]
             if not isinstance(preset, str) or preset not in recipe.get("presets", {}):
                 raise ValidationError(f"{location}: unknown recipe preset")
-        _validate_benchmark_overrides(
-            case.get("benchmark", {}), context=f"{location}.benchmark"
-        )
         keys = {"batch_size", "input_len", "output_len"}
         shape = _check_keys(
             case["input"], allowed=keys, required=keys, context=location
