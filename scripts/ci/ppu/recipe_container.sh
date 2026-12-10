@@ -212,6 +212,12 @@ PY
     exit 0
 fi
 # The wrapper adds only the checked-in executor directory to the isolated path.
+if [[ "${MODEL_KEY:-}" == glm-5.3-flash && "${2:-}" == fast_sanity ]]; then
+    export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
+    find "$DG_JIT_CACHE_DIR" -type d -name 'kernel.*' -print | sed 's|.*/||' | sort -u > "$artifact_dir/deepgemm-before.txt"
+    printf 'DeepGEMM initial cache-key list:\n'
+    cat "$artifact_dir/deepgemm-before.txt"
+fi
 python3 -I -B - "$@" <<'PY'
 import runpy
 import sys
@@ -220,6 +226,11 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+if [[ -f "$artifact_dir/deepgemm-before.txt" ]]; then
+    find "$DG_JIT_CACHE_DIR" -type d -name 'kernel.*' -print | sed 's|.*/||' | sort -u > "$artifact_dir/deepgemm-after.txt"
+    printf 'DeepGEMM new cache-key list:\n'
+    comm -13 "$artifact_dir/deepgemm-before.txt" "$artifact_dir/deepgemm-after.txt"
+fi
 if [[ "${2:-}" == fast_sanity && "$seed_mode" == record ]]; then
     python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py \
         "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
