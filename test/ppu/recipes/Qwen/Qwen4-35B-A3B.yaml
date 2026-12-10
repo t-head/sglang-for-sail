@@ -1,0 +1,117 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
+  hf_model_id: Qwen/Qwen4-35B-A3B-FP8
+  golden_model_key: qwen4_35b_a3b_fp8_tp1
+  served_name: qwen4-35b-a3b-fp8
+  topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+  external_env:
+    - HGGC_EMBEDDED_COPY_THRESHOLD
+model:
+  model_id: Qwen/Qwen4-35B-A3B
+  base_args:
+    - --tp-size
+    - "1"
+    - --page-size
+    - "64"
+    - --mem-fraction-static
+    - "0.85"
+    - --attention-backend
+    - fa3
+    - --disable-shared-experts-fusion
+    - --mm-feature-transport
+    - cpu
+    - --stream-interval
+    - "128"
+    - --max-mamba-cache-size
+    - "260"
+    - --mamba-radix-cache-strategy
+    - extra_buffer
+    - --mamba-ssm-dtype
+    - bfloat16
+    - --enable-linear-replayssm-spec
+    - --trust-remote-code
+  base_env:
+    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+    SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+    SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+features:
+  spec_decoding:
+    default_mode: nextn
+    modes:
+      nextn:
+        args:
+          - --speculative-algorithm
+          - NEXTN
+          - --speculative-num-steps
+          - "3"
+          - --speculative-eagle-topk
+          - "1"
+          - --speculative-num-draft-tokens
+          - "4"
+variants:
+  default:
+    precision: fp8
+    hardware: zhenwu_m890
+    assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
+    hf_model_id: Qwen/Qwen4-35B-A3B-FP8
+    golden_model_key: qwen4_35b_a3b_fp8_tp1
+    served_name: qwen4-35b-a3b-fp8
+    extra_args: []
+    extra_env: {}
+presets:
+  decode:
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+    tp: 1
+    select:
+      features:
+        spec_decoding: true
+    args:
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --cuda-graph-backend-prefill
+      - disabled
+    env: {}
+  prefill:
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+    tp: 1
+    select:
+      features:
+        spec_decoding: false
+    args:
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --cuda-graph-backend-prefill
+      - disabled
+    env: {}
+notes: >-
+  Qwen4-35B-A3B hybrid linear-attention (mamba/GDN-style) + MoE multimodal
+  thinking model with an MTP head. Single-card TP1 layout on Zhenwu M890.
+  Registered against the public FP8 checkpoint because no MXFP4 or FP4
+  checkpoint for this model is published on Hugging Face. The public FP8
+  checkpoint is block-wise FP8 (quantization_config weight_block_size 128x128,
+  activation_scheme dynamic); it is registered with the bare precision token fp8
+  to match every existing FP8 recipe in this repository. The serving flag set
+  below was verified on 2026-12-09 on one Zhenwu M890 card against a locally
+  quantized MXFP4-FP8 build of the same model; the launch script takes the
+  checkpoint path as an argument, so the flag set is checkpoint-independent, but
+  the public FP8 checkpoint itself has not been measured yet. This variant is
+  therefore catalog-only and must stay out of fast_sanity until the FP8
+  checkpoint is available in the runner offline cache. Removed because
+  ppu_recipe.py FORBIDDEN_RECIPE_FLAGS reserves them for the runner:
+  --model-path, --tokenizer-path, --host, --port, --served-model-name and the
+  cache switch --disable-radix-cache. Removed as host-private:
+  CUDA_VISIBLE_DEVICES, the torchinductor and DeepGEMM JIT cache directory
+  variables, and diagnostic logging variables. Removed as a local workaround
+  artifact that will not exist in a published checkpoint: --chat-template
+  pointing at a tokenizer-compat template, and --model-loader-extra-config
+  enable_multithread_load which has no precedent in any existing recipe.
+  Speculative decoding is NEXTN with steps 3 / topk 1 / draft 4.
