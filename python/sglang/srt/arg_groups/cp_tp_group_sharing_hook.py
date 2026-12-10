@@ -135,6 +135,16 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             }
     elif arch == "Glm5NextForConditionalGeneration":
         if cfg.disaggregation_mode != "null":
+            # PPU-only exemption mirroring the Qwen4Exp interleave-MegaMoE gate
+            # and the upstream NPU ep-size carve-out: under interleave CP the
+            # MoE keeps its MegaMoE EP expert partition instead of running TP
+            # experts on TP-gathered rows, on the PD prefill worker only.
+            glm_megamoe_ep = (
+                get_platform().is_sail
+                and cfg.cp_strategy == "interleave"
+                and view.moe_a2a_backend == "megamoe"
+                and cfg.disaggregation_mode == "prefill"
+            )
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
@@ -144,7 +154,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1,
+                "ep-size > 1": view.ep_size > 1 and not glm_megamoe_ep,
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).
