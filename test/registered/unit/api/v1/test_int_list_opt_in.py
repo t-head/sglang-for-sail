@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 import msgspec
 
+from sglang.srt.environ import exportable_env_vars, validate_env_values
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -30,9 +32,9 @@ def load_types(value):
     return module
 
 
-class TestIntListOptIn(unittest.TestCase):
+class TestIntListOptIn(CustomTestCase):
     def test_disabled_never_defines_or_calls_optimization(self):
-        for flag in (None, "0", "", "false", "true", "2"):
+        for flag in (None, "0", "", "false", "off"):
             with self.subTest(flag=flag):
                 api = load_types(flag)
                 self.assertFalse(hasattr(api, "_expect_int_list"))
@@ -48,11 +50,24 @@ class TestIntListOptIn(unittest.TestCase):
                             decode([True] * 1024)
 
     def test_enabled_uses_native_validation(self):
-        api = load_types("1")
-        with patch.object(msgspec, "convert", wraps=msgspec.convert) as convert:
-            for name in DECODERS:
-                self.assertEqual(getattr(api, name)(list(range(64))), list(range(64)))
-            self.assertEqual(convert.call_count, len(DECODERS))
+        for flag in ("1", "true", "ON"):
+            with self.subTest(flag=flag):
+                api = load_types(flag)
+                with patch.object(msgspec, "convert", wraps=msgspec.convert) as convert:
+                    for name in DECODERS:
+                        values = list(range(64))
+                        self.assertEqual(getattr(api, name)(values), values)
+                    self.assertEqual(convert.call_count, len(DECODERS))
+
+    def test_flag_is_exported_and_validated(self):
+        with patch.dict(os.environ, {FLAG: "true"}, clear=True):
+            self.assertEqual(exportable_env_vars()[FLAG], "true")
+            validate_env_values()
+        with patch.dict(os.environ, {FLAG: "2"}, clear=True):
+            with self.assertRaisesRegex(ValueError, FLAG):
+                validate_env_values()
+        with self.assertRaisesRegex(ValueError, FLAG):
+            load_types("2")
 
     def test_enabled_small_lists_keep_original_validation(self):
         api = load_types("1")

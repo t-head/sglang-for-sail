@@ -2,7 +2,7 @@
 //! [`model::MessageModel`]s the Rust serde emitter consumes, so both languages
 //! implement one JSON contract from one schema.
 //!
-//! The output is a single module over `typing` + `msgspec`. Each message maps
+//! The output is a single codec module. Each message maps
 //! to the Python shape its JSON contract implies rather than to a 1:1 mirror
 //! of the proto struct: plain objects and positional tuples are frozen
 //! `msgspec.Struct`s; bare lists are `List[T]`; one-or-many carriers are
@@ -34,10 +34,11 @@ options exactly as the Rust server does. Decode with
 
 from __future__ import annotations
 
-import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
+
+from sglang.srt.environ import envs
 
 ";
 
@@ -89,7 +90,7 @@ def _expect_int(v: Any, expected: str) -> int:
 
 
 # Read once at import; set before starting the server.
-_OPT_API_INT_LIST = os.environ.get("SGLANG_OPT_API_INT_LIST", "0") == "1"
+_OPT_API_INT_LIST = envs.SGLANG_OPT_API_INT_LIST.get()
 
 if _OPT_API_INT_LIST:
     def _expect_int_list(v: Any, expected: str) -> List[int]:

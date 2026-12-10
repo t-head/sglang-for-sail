@@ -389,6 +389,8 @@ class Envs:
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
+    # Use native strict validation for large token ID arrays in the Python API.
+    SGLANG_OPT_API_INT_LIST = EnvBool(False)
     # Name prefix of the usage accounting response headers on the kimi_k3 chat
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
