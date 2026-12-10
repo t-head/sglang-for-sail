@@ -1,0 +1,136 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets:
+    model: step-5-preview-mxfp4-fp8
+    tokenizer: step-5-preview-mxfp4-fp8
+  hf_model_id: stepfun-ai/Step-5-Preview
+  golden_model_key: step_5_preview_mxfp4_fp8
+  served_name: step-5-preview-mxfp4-fp8
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 8
+  default_features:
+    - tool_calling
+    - reasoning
+    - spec_decoding
+  external_env:
+    - DG_USE_MOE_DYNAMIC_TILE
+    - HGGC_EMBEDDED_COPY_THRESHOLD
+model:
+  model_id: stepfun-ai/Step-5-Preview
+  base_args:
+    - --trust-remote-code
+    - --tp-size
+    - "8"
+    - --ep-size
+    - "8"
+    - --moe-runner-backend
+    - deep_gemm
+    - --attention-backend
+    - fa3
+    - --page-size
+    - "64"
+    - --kv-cache-dtype
+    - bfloat16
+    - --mem-fraction-static
+    - "0.93"
+    - --swa-full-tokens-ratio
+    - "0.03"
+    - --chunked-prefill-size
+    - "8192"
+    - --max-running-requests
+    - "64"
+  base_env:
+    DG_USE_MOE_DYNAMIC_TILE: "1"
+    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+    NCCL_CUMEM_ENABLE: "1"
+    SGLANG_OPT_BF16_FP32_GEMM_ALGO: deep_gemm
+    SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "1"
+    SGLANG_OPT_FP8_WO_A_GEMM: "0"
+    SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+    SGLANG_SAIL_DEEPGEMM_DENSE_BF16: "1"
+features:
+  tool_calling:
+    args:
+      - --tool-call-parser
+      - step5
+  reasoning:
+    args:
+      - --reasoning-parser
+      - step5
+  spec_decoding:
+    default_mode: eagle
+    modes:
+      eagle:
+        args:
+          - --speculative-algorithm
+          - EAGLE
+          - --speculative-num-steps
+          - "3"
+          - --speculative-eagle-topk
+          - "1"
+          - --speculative-num-draft-tokens
+          - "4"
+          - --enable-multi-layer-eagle
+variants:
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    extra_args:
+      - --quantization
+      - mxfp4
+      - --moe-a2a-backend
+      - megamoe
+    extra_env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "8192"
+  fp8_channel:
+    precision: fp8_channel
+    hardware: zhenwu_m890
+    # The public model identifies the family. Each variant needs its own asset mapping.
+    allow_shared_fields: [hf_model_id]
+    assets:
+      model: step-5-preview-fp8-channel
+      tokenizer: step-5-preview-fp8-channel
+    golden_model_key: step_5_preview_fp8_channel
+    served_name: step-5-preview-fp8-channel
+    extra_args:
+      - --quantization
+      - compressed-tensors
+      - --moe-a2a-backend
+      - none
+      - --speculative-draft-model-quantization
+      - unquant
+presets:
+  prefill:
+    hardware: zhenwu_m890
+    tp: 4
+    select:
+      features:
+        spec_decoding: false
+    remove_args:
+      - --ep-size
+      - --speculative-draft-model-quantization
+    args:
+      - --pp-size
+      - "2"
+    env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  decode:
+    hardware: zhenwu_m890
+    tp: 8
+    select:
+      features:
+        spec_decoding: true
+notes: >-
+  Zhenwu M890 single-node serving with MXFP4-FP8 or FP8-Channelwise weights.
+  Map each variant's model and tokenizer asset to its quantized checkpoint
+  with --assets-map. The runner controls cache selection for accuracy and
+  performance runs.
+  Decode uses TP8 + EP8 with multi-layer EAGLE. For MXFP4 throughput
+  simulation, set SGLANG_SIMULATE_ACC_LEN=2.76,
+  SGLANG_SIMULATE_ACC_METHOD=match-expected, and
+  SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token in the launch environment.
