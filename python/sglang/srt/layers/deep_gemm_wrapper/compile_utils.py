@@ -348,7 +348,7 @@ def _compile_deep_gemm_one_type_all(
             if (
                 os.environ.get("MODEL_KEY") == "glm-5.3-flash"
                 and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
-                and (n, k, num_groups, m) == (12288, 4096, 1, 64)
+                and (n, k, num_groups, m) == (4096, 6144, 1, 64)
             ):
                 _NormalWarmupExecutor_channel(m + 1, n, k + 256, num_groups).execute(m=m)
                 logger.info("DeepGEMM experiment: N=%d K=%d -> %d at M=%d", n, k, k + 256, m)
