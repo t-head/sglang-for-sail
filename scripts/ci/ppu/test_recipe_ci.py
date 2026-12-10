@@ -2716,6 +2716,42 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
                 "PPU_CI_K8S_CONFIG_SHA256": digest_with_cfg,
                 "PPU_CI_PRIVATE_RESULTS_ROOT": str(env_archive),
             }
+            # The delete workflow must use the same scratch root as prepare,
+            # even when the private evidence archive is mounted elsewhere.
+            from recipe_deepgemm_dispatch import branch_dir
+
+            ref = "refs/heads/topic/retired"
+            scratch_cache = branch_dir(retained / ".deepgemm-seeds-v2/dispatch", ref)
+            archive_cache = branch_dir(env_archive / ".deepgemm-seeds-v2/dispatch", ref)
+            for cache in (scratch_cache, archive_cache):
+                cache.mkdir(parents=True)
+            event = root / "delete.json"
+            event.write_text(json.dumps({"ref_type": "branch", "ref": "topic/retired"}))
+            with (scripts / "recipe_deepgemm_dispatch.py").open("a") as stream:
+                stream.write("\nbranch_head = lambda ref: None\n")
+            deletion = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(scripts / "recipe_cluster_config.py"),
+                    "--delete-deepgemm-branch",
+                ],
+                cwd=workspace,
+                env={
+                    **env_case,
+                    "GITHUB_EVENT_NAME": "delete",
+                    "GITHUB_EVENT_PATH": str(event),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(deletion.returncode, 0, deletion.stdout + deletion.stderr)
+            self.assertFalse(scratch_cache.exists())
+            self.assertTrue(archive_cache.exists())
+            self.assertNotIn(str(retained), deletion.stdout + deletion.stderr)
+
             check_env = subprocess.run(
                 [
                     sys.executable,
