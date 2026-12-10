@@ -39,6 +39,9 @@ if [[ "${2:-}" == fast_sanity && -n "$seed_mode" ]]; then
             "$source_dir/.ppu-deepgemm-seed" "$candidate_cache"; then
         export SGLANG_DG_CACHE_DIR="$candidate_cache"
         export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+    else
+        # Never export the node-local fallback cache after a failed restore.
+        seed_mode=""
     fi
 fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
@@ -220,7 +223,11 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
-if [[ "${2:-}" == fast_sanity && "$seed_mode" == record ]]; then
-    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py \
+if [[ "${2:-}" == fast_sanity && ( "$seed_mode" == record || "$seed_mode" == refresh ) ]]; then
+    export_args=(--export)
+    if [[ "$seed_mode" == refresh ]]; then
+        export_args+=(--baseline "$source_dir/.ppu-deepgemm-seed")
+    fi
+    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py "${export_args[@]}" \
         "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
 fi

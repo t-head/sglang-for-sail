@@ -811,18 +811,29 @@ PY
             # artifact against the generated kernel and compiler signature.
             seed_path="$root/.deepgemm-seeds-v2/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
             seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
-            if [[ -d "$seed_path" && ! -L "$seed_path" && ! -e "$seed_stage" && ! -L "$seed_stage" ]]; then
-                if (umask 077; mkdir -- "$seed_stage" &&
-                    python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "$seed_path" "$seed_stage"); then
-                    PPU_CI_DEEPGEMM_SEED_MODE=restore
-                else
-                    rm -rf -- "$seed_stage"
-                fi
-            elif [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
+            can_publish=false
+            if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
                 { [[ "$seed_scope" == dispatch/* ]] ||
                   [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true ]]; }; then
-                deepgemm_seed_publish="$seed_path"
-                PPU_CI_DEEPGEMM_SEED_MODE=record
+                can_publish=true
+            fi
+            if [[ ! -e "$seed_stage" && ! -L "$seed_stage" && ! -L "$seed_path" ]]; then
+                if [[ -d "$seed_path" ]]; then
+                    if (umask 077; mkdir -- "$seed_stage" &&
+                        python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "$seed_path" "$seed_stage" >&3); then
+                        PPU_CI_DEEPGEMM_SEED_MODE=restore
+                        if [[ "$can_publish" == true ]]; then
+                            PPU_CI_DEEPGEMM_SEED_MODE=refresh
+                        fi
+                    else
+                        rm -rf -- "$seed_stage"
+                    fi
+                elif [[ "$can_publish" == true && ! -e "$seed_path" ]]; then
+                    PPU_CI_DEEPGEMM_SEED_MODE=record
+                fi
+                case "$PPU_CI_DEEPGEMM_SEED_MODE" in
+                    record|refresh) deepgemm_seed_publish="$seed_path" ;;
+                esac
             fi
         fi
     fi
@@ -1200,13 +1211,6 @@ elif [[ "$INPUT_WORKFLOW_STATUS" == cancelled ]]; then
     export RECIPE_OUTCOME=cancelled
 fi
 
-if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" ]]; then
-    if ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --publish \
-        "$raw/deepgemm-cache-export" "$deepgemm_seed_publish"; then
-        echo 'DeepGEMM seed publication unavailable; Fast Sanity passed.'
-    fi
-fi
-
 if [[ "$mode" == legacy ]]; then
     export PPU_LEGACY_RETAINED=true
     (
@@ -1262,5 +1266,13 @@ if [[ ! -f "$raw/public-candidate.json" ]] ||
         ppu-public/recipe.json "$public_summary" >&3; then
     echo "::error::PPU cluster result could not be published" >&3
     rc=1
+fi
+# Only a case with checked passing evidence may advance its shared snapshot.
+# The trusted runner owns the destination. Workers can only export a delta.
+if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-export" ]]; then
+    if ! python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --publish \
+        "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" >&3; then
+        echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
+    fi
 fi
 exit "$rc"

@@ -12424,6 +12424,98 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
+    def test_deepgemm_publication_requires_trusted_source_and_passing_evidence(self):
+        # Even if a worker supplies an export, the trusted runner must decide
+        # whether that case can advance the protected snapshot.
+        for event, protected, same_sha, valid, expected_mode, publish in (
+            ("push", True, True, True, "refresh", True),
+            ("push", True, True, False, "refresh", False),
+            ("pull_request_target", True, True, True, "restore", False),
+            ("push", False, True, True, "restore", False),
+            ("push", True, False, True, "restore", False),
+            ("workflow_dispatch", False, True, True, "record", False),
+        ):
+            with (
+                self.subTest(
+                    event=event, mode=expected_mode, valid=valid, same_sha=same_sha
+                ),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp).resolve()
+                staging = root / "staging"
+                staging.mkdir(mode=0o700)
+                ws, _, tools, _, env, _ = self._setup_cluster_test_env(root, staging)
+                scripts = ws / "scripts/ci/ppu"
+                (scripts / "recipe_bundle.py").write_text("# verified separately\n")
+                (ws / "wheels").mkdir()
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": "0" * 64})
+                )
+                (tools / "kubectl").write_text("#!/bin/sh\nexit 0\n")
+                (tools / "kubectl").chmod(0o755)
+                env.update(
+                    PPU_CI_SKIP_WHEEL_INSTALL="false",
+                    GITHUB_EVENT_NAME=event,
+                    GITHUB_REF="refs/heads/release/v1.0.0",
+                    GITHUB_REF_PROTECTED=str(protected).lower(),
+                    GITHUB_SHA=env["PPU_CI_SOURCE_SHA"] if same_sha else "f" * 40,
+                )
+                seeds = root / "scratch/.deepgemm-seeds-v2"
+                shared = seeds / "protected" / ("a" * 64) / "ZW-M890P/8/glm-5.3"
+
+                def add_kernel(cache, name):
+                    entry = cache / "cache" / name
+                    entry.mkdir(parents=True)
+                    (entry / "kernel.cu").write_text(name)
+                    (entry / "kernel.cubin").write_bytes(b"binary")
+
+                add_kernel(shared, "kernel.old")
+
+                def simulate(outputs, worker, logs):
+                    self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], expected_mode)
+                    self.assertEqual(
+                        (ws / ".ppu-deepgemm-seed/cache/kernel.old").is_dir(),
+                        expected_mode != "record",
+                    )
+                    raw = next((root / "scratch").glob("cluster.*"))
+                    add_kernel(raw / "deepgemm-cache-export", "kernel.new")
+                    (raw / "results").mkdir()
+                    summary = dict(
+                        outcome="pass",
+                        parser_checked=True,
+                        sse_verified=True,
+                        cold_start_s=3.0,
+                        queue_s=0,
+                        layer_override=None,
+                        config_digest="c" * 64,
+                    )
+                    if not valid:
+                        summary["unexpected"] = "reject this evidence"
+                    (raw / "results/summary.json").write_text(json.dumps(summary))
+                    status = dict(
+                        name="worker",
+                        imageID="docker-pullable://" + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                    )
+                    (logs / "pod-status-worker-0.json").write_text(
+                        json.dumps(
+                            {"kind": "Pod", "status": {"containerStatuses": [status]}}
+                        )
+                    )
+                    return "success", "succeeded"
+
+                prep, _, fin, _ = _run_prepare_then_finalize(
+                    scripts, ws, env, simulate_cluster=simulate
+                )
+                self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                self.assertEqual(
+                    fin.returncode, int(not valid), fin.stdout + fin.stderr
+                )
+                self.assertEqual((shared / "cache/kernel.new").exists(), publish)
+                if event == "workflow_dispatch":
+                    self.assertEqual(
+                        len(list((seeds / "dispatch").rglob("kernel.new"))), 1
+                    )
+
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,
     ):

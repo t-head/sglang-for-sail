@@ -257,6 +257,34 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
+### DeepGEMM snapshots for single-node Fast Sanity
+
+With a pinned runtime digest, the runner looks under its private scratch root
+in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/`.
+Each worker gets a private copy. DeepGEMM checks each generated kernel key
+and compiles missing keys locally.
+
+| Run | Scope | Behavior |
+| --- | --- | --- |
+| PR | `protected` | Restore when available. Local additions expire with the Pod. |
+| Protected branch push testing the pushed SHA | `protected` | Record the first snapshot or refresh it after restoring. |
+| Manual dispatch testing its own branch SHA | `dispatch/<hash-of-ref>` | Record or refresh only that branch's snapshots. |
+
+A refresh exports only new `cache/kernel.*` directories. After the individual
+case passes result validation, the runner locks that model's publication file,
+reads the latest key set, installs missing source/binary pairs, and atomically
+replaces the `CURRENT` key list. Readers can finish copying the previous set
+because published kernel files stay immutable. Concurrent publishers keep
+each other's additions. The shared filesystem must support cross-runner
+file locking and atomic rename.
+
+Existing v2 directories work without migration. The first incremental write
+creates their manifest. Runs with no new keys leave the snapshot unchanged.
+Old keys remain available for older branches and consume space until the
+cache is retired. A cache publication error leaves the test result intact.
+
+### Local structure checks
+
 For local structure checks, install PyYAML and use these commands. `test/ppu/README.md` is generated from the recipes and policies by `render-matrix` and checked in `test_recipe_ci.py`. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
 ```bash
