@@ -114,6 +114,59 @@ variants:
     extra_env:
       SGLANG_DISABLE_DSA_INDEXER_FUSION: "1"
 presets:
+  light_perf_prefill:
+    hardware: zhenwu_m890
+    variants: [default]
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    remove_args:
+      - --context-length
+      - --page-size
+      - --kv-cache-dtype
+      - --disable-prefill-cuda-graph
+      - --disable-custom-all-reduce
+    args:
+      - --tp-size
+      - "8"
+      - --attention-backend
+      - dsa
+      - --dsa-decode-backend
+      - tilelang
+      - --mem-fraction-static
+      - "0.9"
+      - --max-total-tokens
+      - "106496"
+
+  light_perf_decode:
+    hardware: zhenwu_m890
+    variants: [default]
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    remove_args:
+      - --context-length
+      - --page-size
+      - --kv-cache-dtype
+      - --disable-prefill-cuda-graph
+      - --disable-custom-all-reduce
+    args:
+      - --tp-size
+      - "8"
+      - --attention-backend
+      - dsa
+      - --dsa-decode-backend
+      - tilelang
+      - --mem-fraction-static
+      - "0.9"
+      - --chunked-prefill-size
+      - "8192"
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --max-total-tokens
+      - "360448"
   decode:
     hardware: zhenwu_810e
     variants: [w8a8_810e]

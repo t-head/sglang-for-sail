@@ -63,20 +63,9 @@ tiers:
     hardware: zhenwu_m890
     variant: default
     dummy_weights: true
-    benchmark:
-      remove_args:
-        - --page-size
-        - --kv-cache-dtype
-      args:
-        - --disable-shared-experts-fusion
-        - --cuda-graph-backend-prefill
-        - disabled
     cases:
       - id: minimax_m3_fp8_channel_tp_prefill
-        benchmark:
-          args:
-            - --max-total-tokens
-            - "106496"
+        preset: light_perf_prefill
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         threshold:
           metric: prefill_throughput
@@ -87,14 +76,7 @@ tiers:
             65536: 2901.4666684537224
             102400: 3510.1706224331747
       - id: minimax_m3_fp8_channel_tp_decode
-        benchmark:
-          args:
-            - --chunked-prefill-size
-            - "8192"
-            - --cuda-graph-max-bs-decode
-            - "64"
-            - --max-total-tokens
-            - "360448"
+        preset: light_perf_decode
         engine: one_batch_server
         cache: disabled
         input: {batch_size: 64, input_len: [4096], output_len: 1536}
