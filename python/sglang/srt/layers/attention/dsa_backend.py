@@ -837,6 +837,7 @@ class DeepseekSparseAttnBackend(
     draft_decode_len: int = 0
 
     _supports_paged_q8 = False
+    _q8_sparse_head_multiple = 64
 
     def _validate_sparse_q8_backend(self):
         _validate_flashmla_sparse_q8_backend(
@@ -4041,7 +4042,7 @@ class DeepseekSparseAttnBackend(
 
         # The SM90 kernel requires num_heads % 64 == 0; smaller head counts
         # (high-TP splits) are zero-padded up to 64.
-        required_padding = 64
+        required_padding = self._q8_sparse_head_multiple
         need_padding = num_heads % required_padding != 0
 
         # Born-fp8 fast path (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): the model's

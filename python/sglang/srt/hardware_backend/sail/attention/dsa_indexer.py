@@ -504,24 +504,27 @@ class SailIndexer(Indexer):
 
     @staticmethod
     def _paged_query_owners(forward_batch, metadata, rows, device):
-        owners = metadata.get_token_to_batch_idx()
-        if owners is None:
-            extends = torch.tensor(
-                metadata.get_dsa_extend_len_cpu(), dtype=torch.int32, device=device
-            )
-            owners = torch.repeat_interleave(
-                torch.arange(extends.numel(), dtype=torch.int32, device=device),
-                extends,
-                output_size=rows,
-            )
-        else:
-            owners = owners[:rows].to(torch.int32)
         # Shared speculative tables expand to fixed draft capacity; Q may contain variable-length requests.
         speculative = (
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend_v2()
         )
         stride = get_spec().speculative_num_draft_tokens if speculative else 1
+        owners = metadata.get_token_to_batch_idx()
+        if owners is None:
+            extend_lens = metadata.get_dsa_extend_len_cpu()
+            if speculative and len(extend_lens) != metadata.get_seqlens_int32().numel():
+                # Graph metadata stores one length entry per query, not per request.
+                owners = torch.arange(rows, dtype=torch.int32, device=device) // stride
+            else:
+                extends = torch.tensor(extend_lens, dtype=torch.int32, device=device)
+                owners = torch.repeat_interleave(
+                    torch.arange(extends.numel(), dtype=torch.int32, device=device),
+                    extends,
+                    output_size=rows,
+                )
+        else:
+            owners = owners[:rows].to(torch.int32)
         return owners, owners * stride
 
     def _get_topk_paged(self, forward_batch, layer_id, q_fp8, weights, metadata):

@@ -18,6 +18,83 @@ class TestSailBackendFallbacks(CustomTestCase):
     def setUp(self):
         self.enterContext(get_context().override_server_args())
 
+    def test_dflash_flashmla_draft_keeps_sparse_q8_target_kv(self):
+        from sglang.srt.arg_groups.platform_hook import (
+            _sail_flashmla_fp8_kv_cache_fallback,
+        )
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+        view = SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3",
+            attention_backend="dsa",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            dsa_prefill_backend="flashmla_sparse_q8",
+            dsa_decode_backend="flashmla_sparse_q8",
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        )
+        dtype_args = dict(
+            server_args_kv_cache_dtype=view.kv_cache_dtype,
+            quant_config=None,
+            model_dtype=torch.bfloat16,
+            is_dflash=True,
+            speculative_draft_attention_backend="flashmla",
+        )
+        with override_platform(is_sail=True, device_sm=89):
+            self.assertEqual(_sail_flashmla_fp8_kv_cache_fallback(view), {})
+            self.assertEqual(
+                configure_kv_cache_dtype(**dtype_args, is_draft_worker=False),
+                ("fp8_e4m3", torch.float8_e4m3fn),
+            )
+            self.assertEqual(
+                configure_kv_cache_dtype(**dtype_args, is_draft_worker=True),
+                ("auto", torch.bfloat16),
+            )
+            for overrides in (
+                {"speculative_algorithm": "EAGLE"},
+                {"kv_cache_dtype": "fp8_e5m2"},
+                {"decode_attention_backend": "flashmla"},
+            ):
+                with self.subTest(overrides=overrides):
+                    settings = SimpleNamespace(**(vars(view) | overrides))
+                    self.assertEqual(
+                        _sail_flashmla_fp8_kv_cache_fallback(settings),
+                        {"kv_cache_dtype": "auto"},
+                    )
+
+    def test_speculative_paged_indexer_query_owners(self):
+        from sglang.srt.hardware_backend.sail.attention.dsa_indexer import SailIndexer
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        metadata = Mock()
+        metadata.get_token_to_batch_idx.return_value = None
+        metadata.get_seqlens_int32.return_value = torch.tensor([12, 16])
+        page_table = torch.arange(12).reshape(12, 1)
+        for mode, lengths, expected in (
+            (ForwardMode.TARGET_VERIFY, [1] * 12, [0] * 6 + [1] * 6),
+            (ForwardMode.TARGET_VERIFY, [6, 6], [0] * 6 + [1] * 6),
+            (ForwardMode.DRAFT_EXTEND_V2, [2, 1], [0, 0, 1]),
+            (ForwardMode.DECODE, [1, 1], [0, 1]),
+        ):
+            with (
+                self.subTest(mode=mode, lengths=lengths),
+                patch(
+                    "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_spec",
+                    return_value=SimpleNamespace(speculative_num_draft_tokens=6),
+                ),
+            ):
+                metadata.get_dsa_extend_len_cpu.return_value = lengths
+                owners, table_rows = SailIndexer._paged_query_owners(
+                    SimpleNamespace(forward_mode=mode), metadata, sum(lengths), "cpu"
+                )
+                self.assertEqual(owners.tolist(), expected)
+                stride = 1 if mode is ForwardMode.DECODE else 6
+                self.assertEqual(
+                    page_table.index_select(0, table_rows).flatten().tolist(),
+                    [owner * stride for owner in expected],
+                )
+
     def test_kda_packed_decode_keeps_lower_bound_and_replay_on_triton(self):
         from sglang.srt.hardware_backend.sail.attention.kda_triton import (
             SailTritonKDAKernel,

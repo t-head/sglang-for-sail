@@ -471,7 +471,13 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
     if view.speculative_draft_attention_backend == "flashmla":
-        incompatible.append("draft flashmla")
+        # The DFLASH FlashMLA runner allocates compute-dtype KV separately.
+        if not (
+            view.speculative_algorithm == "DFLASH"
+            and prefill_backend == decode_backend == "dsa"
+            and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+        ):
+            incompatible.append("draft flashmla")
     if not incompatible:
         return {}
 

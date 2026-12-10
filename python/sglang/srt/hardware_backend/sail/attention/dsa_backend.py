@@ -284,6 +284,7 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     """DSA backend running on the SAIL FlashMLA build."""
 
     _supports_paged_q8 = True
+    _q8_sparse_head_multiple = 1
     _sail_q8_q_graph_buf: Optional[torch.Tensor] = None
 
     def _call_flash_attn_varlen_func(self, **kwargs):
