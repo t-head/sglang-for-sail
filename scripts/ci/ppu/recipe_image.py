@@ -163,6 +163,57 @@ def resolve_target(
     }
 
 
+def pin_registry_manifest(target: dict[str, str]) -> dict[str, str]:
+    if target["expected_digest"]:
+        return target
+    try:
+        result = subprocess.run(
+            ["docker", "manifest", "inspect", "--verbose", target["pull_ref"]],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise ValueError(
+            "Docker CLI unavailable for registry manifest inspection"
+        ) from None
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError(
+            "registry manifest inspection unavailable or timed out"
+        ) from None
+    if result.returncode != 0:
+        if any(
+            message in result.stderr.lower()
+            for message in ("unauthorized", "denied", "forbidden", "403")
+        ):
+            raise ValueError("registry denied access to the runtime manifest")
+        raise ValueError("registry manifest inspection failed")
+
+    try:
+        manifest = json.loads(result.stdout)
+        if isinstance(manifest, list):
+            # Pin a platform image rather than an index so Pod imageID and
+            # the digest used for cache selection identify the same manifest.
+            (descriptor,) = (
+                entry["Descriptor"]
+                for entry in manifest
+                if entry["Descriptor"].get("platform", {}).get("os") == "linux"
+                and entry["Descriptor"].get("platform", {}).get("architecture") == "amd64"
+            )
+        else:
+            descriptor = manifest["Descriptor"]
+        digest = validate_digest(descriptor["digest"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("registry did not return a unique runtime image digest") from None
+    return {
+        **target,
+        "pull_ref": f"{target['expected_repo']}@{digest}",
+        "expected_digest": digest,
+        "image_key": digest.split(":", 1)[1],
+    }
+
+
 def verify_pullable_image_id(
     image_id: str,
     env: dict[str, str],
@@ -373,6 +424,7 @@ def main() -> int:
     p_res = sub.add_parser("resolve")
     p_res.add_argument("--image-tag", default="")
     p_res.add_argument("--image-digest", default="")
+    p_res.add_argument("--pin-tag", action="store_true")
 
     p_pod = sub.add_parser("verify-pod")
     p_pod.add_argument("pod_status", type=Path)
@@ -403,6 +455,14 @@ def main() -> int:
                 image_tag=args.image_tag,
                 image_digest=args.image_digest,
             )
+            if args.pin_tag:
+                try:
+                    result = pin_registry_manifest(result)
+                except ValueError as error:
+                    print(
+                        f"DeepGEMM seed unavailable: {error}; using configured tag",
+                        file=sys.stderr,
+                    )
             print(json.dumps(result))
             return 0
         if args.command == "verify-pod":

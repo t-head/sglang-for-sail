@@ -80,9 +80,6 @@ from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
-READONLY_NAS_CI_INFRA_ACTION = (
-    "t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00"
-)
 
 
 def _parse_github_output(path: Path) -> dict[str, str]:
@@ -8284,14 +8281,8 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ]
                 if not cluster_steps:
                     continue
-                expected_action = CI_INFRA_ACTION
-                if wf_name == "nightly-test-ppu.yml" and job_id in (
-                    "recipe-sanity",
-                    "recipe-sanity-810e",
-                ):
-                    expected_action = READONLY_NAS_CI_INFRA_ACTION
                 self.assertEqual(
-                    cluster_steps[0]["uses"], expected_action, f"{wf_name}:{job_id}"
+                    cluster_steps[0]["uses"], CI_INFRA_ACTION, f"{wf_name}:{job_id}"
                 )
                 self.assertEqual(
                     cluster_steps[0]["with"]["log_dir"],
@@ -9642,12 +9633,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             self.assertEqual(trusted_checkout["with"]["ref"], "${{ job.workflow_sha }}")
             cluster_step = next(s for s in job_obj["steps"] if s.get("id") == "cluster")
-            self.assertEqual(
-                cluster_step["uses"],
-                READONLY_NAS_CI_INFRA_ACTION
-                if job_obj in (single, single_810e)
-                else CI_INFRA_ACTION,
-            )
+            self.assertEqual(cluster_step["uses"], CI_INFRA_ACTION)
             self.assertEqual(
                 cluster_step["with"]["log_dir"], "${{ steps.prepare.outputs.log_dir }}"
             )
