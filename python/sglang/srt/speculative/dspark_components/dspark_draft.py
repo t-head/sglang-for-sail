@@ -275,6 +275,7 @@ def draft_markov_block(
     greedy_draft: bool = False,
     sharded_accept: bool = False,
     first_bias: Optional[torch.Tensor] = None,
+    cached_bias=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
@@ -291,13 +292,18 @@ def draft_markov_block(
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
     for step in range(gamma):
+        bias = first_bias if step == 0 else None
+        if step > 0 and cached_bias is not None:
+            cache, weight = cached_bias
+            latent = markov_head.get_prev_embeddings(prev_tokens).to(weight.dtype)
+            bias, _ = cache.project(prev_tokens, latent, weight)
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
-            precomputed_bias=first_bias if step == 0 else None,
+            precomputed_bias=bias,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
