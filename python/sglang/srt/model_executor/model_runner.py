@@ -1079,7 +1079,7 @@ class ModelRunner:
                 num_tokens_per_req,
                 gathered_buffer_required=any(self.decode_graph_gather_requirements()),
             )
-            max_rows = max(max_rows, max(capture_bs, default=0) * num_tokens_per_req)
+            max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
         return max_rows
 
     @property

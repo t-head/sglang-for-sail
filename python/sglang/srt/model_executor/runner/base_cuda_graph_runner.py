@@ -30,8 +30,6 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
-    get_parallel,
-    get_platform,
 )
 from sglang.srt.utils import ceil_align
 
@@ -104,26 +102,16 @@ def get_batch_sizes_to_capture(
             is_deepseek_dsa(hf_config)
             and getattr(hf_config, "q_lora_rank", None) is not None
         )
+    mul_base = get_cuda_graph_batch_size_alignment(
+        gathered_buffer_required=gathered_buffer_required,
+        include_cp_alignment=not decode_uses_tp_rows,
+    )
     # TBO splits each request's rows across two micro-batches, so the
     # alignment constraint applies per request rather than per token row.
     alignment_width = captured_req_width
     if get_exec().overlap.enable_two_batch_overlap:
         alignment_width = 1
 
-    # A narrowed DSpark draft hides target DP from the gather predicates,
-    # but its local token rows must still be aligned for attention TP.
-    sail_dp_local_draft = (
-        get_platform().is_sail
-        and get_flags().dp.scoped_gather_slot is not None
-        and model_runner.is_draft_worker
-        and model_runner.spec_algorithm.is_dspark()
-    )
-    if sail_dp_local_draft and alignment_width % get_parallel().attn_tp_size != 0:
-        gathered_buffer_required = True
-    mul_base = get_cuda_graph_batch_size_alignment(
-        gathered_buffer_required=gathered_buffer_required,
-        include_cp_alignment=not decode_uses_tp_rows,
-    )
     # pad `num_max_requests` to avoid being filtered out
     num_max_requests = ceil_align(num_max_requests, mul_base)
     if max(capture_bs) > num_max_requests:
@@ -136,8 +124,6 @@ def get_batch_sizes_to_capture(
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     capture_bs = list(sorted(set(capture_bs)))
 
-    if sail_dp_local_draft and not capture_bs:
-        return [], []
     assert len(capture_bs) > 0 and capture_bs[0] > 0, f"{capture_bs=}"
     compile_bs = (
         [bs for bs in capture_bs if bs <= get_exec().graph.torch_compile_max_bs]
