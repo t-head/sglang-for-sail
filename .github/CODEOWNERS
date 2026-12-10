@@ -140,6 +140,7 @@
 /test/ppu/recipes/Qwen/Qwen3.8-2.4T-MXFP4.yaml           @yuhe-drinks-soda @Vinsmoke86
 /test/ppu/recipes/Qwen/Qwen3.8-27B.yaml                  @yuhe-drinks-soda @Vinsmoke86
 /test/ppu/recipes/Qwen/Qwen3.5-397B-A17B.yaml            @yuhe-drinks-soda @Vinsmoke86 @panxua-ali
+/test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml                @yuhe-drinks-soda @Vinsmoke86 @panxua-ali
 /test/ppu/recipes/zai-org/GLM-5.3-Flash.yaml             @YaohuiiiiPeng @linkewy
 /test/ppu/recipes/zai-org/GLM-5.3.yaml                   @linkewy @Vinsmoke86 @xujiantaoxjt-cyber
 /test/ppu/recipes/zai-org/GLM-5.3-TP4.yaml               @linkewy @Vinsmoke86
