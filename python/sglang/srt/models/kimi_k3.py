@@ -2485,7 +2485,7 @@ class KimiK3DeltaAttention(nn.Module):
             return
         if _is_npu:
             return
-        if _is_sail and envs.SGLANG_K3_KDA_INPUT_PROJ_FUSION.get():
+        if _is_sail:
             from sglang.srt.hardware_backend.sail.attention.kda_inproj import (
                 prepare_kda_inproj,
             )
