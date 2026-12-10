@@ -268,9 +268,9 @@ and compiles missing keys locally.
 | --- | --- | --- |
 | PR | `protected` | Restore when available. Local additions expire with the Pod. |
 | Protected branch push testing the pushed SHA | `protected` | Keep only keys used by this successful case. |
-| Manual dispatch testing its own branch SHA | `dispatch/<hash-of-ref>` | Merge additions until the branch is deleted. |
+| Manual dispatch testing its own branch SHA | `dispatch/<hash-of-ref>` | Keep only keys used by this successful case. Delete the branch cache when the branch is removed. |
 
-For protected pushes, the Linux worker uses inotify to observe which restored
+For both kinds of publication, the Linux worker uses inotify to observe which restored
 kernel binaries the recipe opens across all ranks. It exports the names of
 those hits and any new compilations, copying only the new source/binary pairs.
 A successful case can retire unused keys even when it compiled nothing. A

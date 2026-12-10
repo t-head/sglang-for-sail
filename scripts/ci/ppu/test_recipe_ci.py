@@ -12470,6 +12470,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             ("push", False, True, True, "restore", False),
             ("push", True, False, True, "restore", False),
             ("workflow_dispatch", False, True, True, "record", False),
+            ("workflow_dispatch", False, True, True, "refresh", False),
+            ("workflow_dispatch", False, True, False, "refresh", False),
         ):
             with (
                 self.subTest(
@@ -12511,6 +12513,15 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                         "\nbranch_head = lambda ref: os.environ['GITHUB_SHA']\n"
                     )
                 add_kernel(shared, "kernel.old")
+                from recipe_deepgemm_dispatch import branch_dir
+
+                branch = (
+                    branch_dir(seeds / "dispatch", env["GITHUB_REF"])
+                    / ("a" * 64)
+                    / "ZW-M890P/8/glm-5.3"
+                )
+                if event == "workflow_dispatch" and expected_mode == "refresh":
+                    add_kernel(branch, "kernel.old")
 
                 def simulate(outputs, worker, logs):
                     self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], expected_mode)
@@ -12519,10 +12530,6 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                         expected_mode != "record",
                     )
                     raw = next((root / "scratch").glob("cluster.*"))
-                    self.assertEqual(
-                        worker.get("PPU_CI_DEEPGEMM_PRUNE"),
-                        "true" if expected_mode == "refresh" else None,
-                    )
                     add_kernel(raw / "deepgemm-cache-export", "kernel.new")
                     (raw / "deepgemm-cache-export/USED").write_text('["kernel.new"]')
                     (raw / "results").mkdir()
@@ -12559,9 +12566,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 self.assertEqual((shared / "cache/kernel.new").exists(), publish)
                 self.assertEqual((shared / "cache/kernel.old").exists(), not publish)
                 if event == "workflow_dispatch":
-                    self.assertEqual(
-                        len(list((seeds / "dispatch").rglob("kernel.new"))), 1
-                    )
+                    self.assertEqual((branch / "cache/kernel.new").exists(), valid)
+                    self.assertEqual((branch / "cache/kernel.old").exists(), not valid)
 
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,

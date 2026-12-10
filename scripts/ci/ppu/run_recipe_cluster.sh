@@ -883,8 +883,6 @@ else:
 values = {key: os.environ.get(key, "") for key in keys}
 if seed_mode := os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE"):
     values["PPU_CI_DEEPGEMM_SEED_MODE"] = seed_mode
-    if os.environ.get("deepgemm_seed_publish") and os.environ["GITHUB_EVENT_NAME"] == "push":
-        values["PPU_CI_DEEPGEMM_PRUNE"] = "true"
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -905,7 +903,6 @@ for key, value in values.items():
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
         "PPU_CI_DEEPGEMM_SEED_MODE",
-        "PPU_CI_DEEPGEMM_PRUNE",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -1276,11 +1273,8 @@ fi
 # Only a case with checked passing evidence may advance its shared snapshot.
 # The trusted runner owns the destination. Workers can only export a delta.
 if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-export" ]]; then
-    publish_args=(--publish)
-    if [[ "${GITHUB_EVENT_NAME:-}" == push ]]; then
-        publish_args=(--publish-current --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed")
-    fi
-    if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" "${publish_args[@]}" \
+    if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" \
+        --publish --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed" \
         "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" >&3; then
         echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
     fi
