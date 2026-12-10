@@ -268,9 +268,16 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
-    )
+    corrected = None
+    project = getattr(markov_head, "step_corrected_logits", None)
+    if force_topk and compact_out is not None and project is not None:
+        corrected = project(prev_tokens, base_logits)
+    if corrected is None:
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+    else:
+        bias = None
     shard = markov_head.vocab_shard
     if force_topk:
         assert shard is None and (logits_out is not None or compact_out is not None)
@@ -289,6 +296,7 @@ def _draft_step(
                 logits_out=logits_out,
                 compact_out=compact_out,
                 step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+                corrected_logits=corrected,
             ),
             state,
         )

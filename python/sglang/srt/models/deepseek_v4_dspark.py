@@ -499,6 +499,27 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def step_corrected_logits(self, prev_tokens, base_logits):
+        """Optional PPU rank-local W2 plus logits, retaining BF16 rounding."""
+        if (
+            not _is_sail
+            or not base_logits.is_cuda
+            or not self._is_dsv41
+            or not self._opt_markov_w2_bf16
+            or self.vocab_shard is not None
+            or base_logits.shape[-1] != self.vocab_size
+            or self.markov_w2.weight.dtype != torch.bfloat16
+            or self.markov_rank != 256
+            or base_logits.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return None
+        from sglang.kernels.ops.speculative.dspark.markov_w2_accumulate import (
+            markov_w2_accumulate,
+        )
+
+        latent = self.get_prev_embeddings(prev_tokens).to(torch.bfloat16)
+        return markov_w2_accumulate(base_logits, latent, self.markov_w2.weight)
+
     def project_bias(
         self, latent_states: torch.Tensor, *, weight: Optional[torch.Tensor] = None
     ) -> torch.Tensor:

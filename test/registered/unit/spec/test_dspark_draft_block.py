@@ -15,6 +15,7 @@ from sglang.srt.speculative.dspark_components import dspark_draft_sampler as ds
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     DraftNoise,
+    _draft_step,
     sample_draft_block,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -56,6 +57,48 @@ def _step_logits_along(head, base, hidden, anchor, tokens):
 
 
 class TestSampleDraftBlock(CustomTestCase):
+    def test_compact_step_uses_corrected_projection_or_bias_fallback(self):
+        base = torch.zeros(2, 8)
+        corrected = torch.ones_like(base)
+        bias = torch.full_like(base, 2)
+        tokens = torch.zeros(2, dtype=torch.int64)
+        for result in (corrected, None):
+            with self.subTest(fused=result is not None):
+                head = SimpleNamespace(
+                    step_corrected_logits=Mock(return_value=result),
+                    step_bias=Mock(return_value=(bias, None)),
+                    vocab_shard=None,
+                    step_logits_dtype=lambda _: torch.float32,
+                )
+                with patch(
+                    "sglang.srt.speculative.dspark_components.dspark_draft.markov_sample_topk",
+                    return_value=tokens,
+                ) as sample:
+                    output, _ = _draft_step(
+                        head,
+                        tokens,
+                        base,
+                        hidden_states=None,
+                        state=None,
+                        temperatures=torch.ones(2),
+                        noise=DraftNoise(
+                            key=3, offset=torch.zeros(1, dtype=torch.int64)
+                        ),
+                        step=0,
+                        logits_out=None,
+                        sharded_accept=False,
+                        force_topk=4,
+                        top_ks=torch.full((2,), 4),
+                        top_ps=torch.ones(2),
+                        compact_out=SimpleNamespace(),
+                    )
+                self.assertIs(output, tokens)
+                self.assertIs(sample.call_args.kwargs["corrected_logits"], result)
+                self.assertIs(
+                    sample.call_args.kwargs["bias"], bias if result is None else None
+                )
+                self.assertEqual(head.step_bias.call_count, int(result is None))
+
     def test_greedy_rows_take_the_argmax_and_keep_their_logits(self):
         for head in (
             VanillaMarkov(vocab_size=VOCAB, markov_rank=RANK),

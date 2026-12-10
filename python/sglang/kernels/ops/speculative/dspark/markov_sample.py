@@ -33,7 +33,7 @@ _ROUND_CODE = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 def markov_sample_topk(
     *,
     base_logits: torch.Tensor,
-    bias: torch.Tensor,
+    bias: Optional[torch.Tensor],
     temperatures: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
@@ -44,13 +44,15 @@ def markov_sample_topk(
     logits_out: Optional[torch.Tensor],
     compact_out: Optional[CompactDraftProbs] = None,
     step_dtype: Optional[torch.dtype] = None,
+    corrected_logits: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Sample from a vocab-wide TopK, then truncate the temperature-scaled mass.
 
     Store either masked dense logits or the normalized compact distribution
     that Verify will use. The output shapes are fixed for graph replay.
     """
-    width = bias.shape[1]
+    assert bias is not None or corrected_logits is not None
+    width = bias.shape[1] if corrected_logits is None else corrected_logits.shape[1]
     assert 0 < width <= base_logits.shape[1] and force_topk > 0
     assert (logits_out is None) != (compact_out is None)
     if logits_out is not None:
@@ -58,7 +60,34 @@ def markov_sample_topk(
         step_dtype = logits_out.dtype
     assert step_dtype is not None
     # Match MarkovSampleStep's rounding before selecting candidates.
-    corrected = (base_logits[:, :width].float() + bias.float()).to(step_dtype)
+    if corrected_logits is None:
+        if (
+            _is_sail
+            and compact_out is not None
+            and base_logits.is_cuda
+            and base_logits.stride(1) == bias.stride(1) == 1
+        ):
+            corrected = torch.empty(
+                (base_logits.shape[0], width),
+                device=base_logits.device,
+                dtype=step_dtype,
+            )
+            _add_markov_bias[(base_logits.shape[0], triton.cdiv(width, 1024))](
+                base_logits,
+                bias,
+                corrected,
+                base_logits.stride(0),
+                bias.stride(0),
+                width,
+                1024,
+            )
+        else:
+            corrected = (base_logits[:, :width].float() + bias.float()).to(step_dtype)
+    else:
+        assert corrected_logits.shape == base_logits.shape
+        assert corrected_logits.device == base_logits.device
+        assert corrected_logits.dtype == step_dtype
+        corrected = corrected_logits
     k = min(force_topk, width)
     if (
         _is_sail
@@ -69,9 +98,40 @@ def markov_sample_topk(
     ):
         # Markov filtering and sampling use score order on the shortlist.
         values, indices = ppu_deepselect_topk(corrected, k, sorted=True)
-        indices = indices.long()
     else:
         values, indices = torch.topk(corrected, k, dim=-1, sorted=True)
+    if (
+        _is_sail
+        and compact_out is not None
+        and corrected.is_cuda
+        and corrected.dtype == torch.float32
+        and k == 1024
+    ):
+        tokens = torch.empty((len(values),), device=values.device, dtype=torch.int64)
+        _filter_and_sample_compact[(len(values),)](
+            corrected,
+            values,
+            indices,
+            temperatures,
+            top_ks,
+            top_ps,
+            offset,
+            compact_out.token_ids,
+            compact_out.probs,
+            tokens,
+            corrected.stride(0),
+            corrected.shape[1],
+            values.stride(0),
+            indices.stride(0),
+            compact_out.probs.stride(0),
+            key,
+            step,
+            k,
+            triton.next_power_of_2(k),
+            num_warps=4,
+        )
+        return tokens
+    indices = indices.long()
     greedy = (temperatures == 0).unsqueeze(1)
 
     # Preserve the lowest-token-ID tie rule and a one-hot proposal for greedy
@@ -110,6 +170,127 @@ def markov_sample_topk(
     return torch.where(
         greedy, greedy_ids, indices.gather(1, picked.unsqueeze(1))
     ).squeeze(1)
+
+
+@triton.jit
+def _add_markov_bias(
+    Base,
+    Bias,
+    Out,
+    BS: tl.constexpr,
+    WS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    base = tl.load(Base + row * BS + i, i < WIDTH, 0).to(tl.float32)
+    bias = tl.load(Bias + row * WS + i, i < WIDTH, 0).to(tl.float32)
+    tl.store(Out + row * WIDTH + i, base + bias, i < WIDTH)
+
+
+@triton.jit
+def _filter_and_sample_compact(
+    Corrected,
+    Values,
+    Ids,
+    Temps,
+    Ks,
+    Ps,
+    Offset,
+    OutIds,
+    OutProbs,
+    Tokens,
+    CS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    VS: tl.constexpr,
+    IS: tl.constexpr,
+    OS: tl.constexpr,
+    KEY: tl.constexpr,
+    STEP: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    valid = i < K
+    temp = tl.load(Temps + row)
+    v = tl.load(Values + row * VS + i, valid, -float("inf")).to(tl.float32)
+    ids = tl.load(Ids + row * IS + i, valid, -1).to(tl.int32)
+    # Non-greedy rows never read the full vocabulary again. Greedy rows
+    # preserve lowest-vocabulary-ID ties even when TopK omits the winner.
+    if temp == 0.0:
+        best = tl.full((), -float("inf"), tl.float32)
+        best_id = tl.full((), 2147483647, tl.int32)
+        found_nan = tl.full((), False, tl.int1)
+        for start in range(tl.cdiv(WIDTH, BLOCK)):
+            j = start * BLOCK + i
+            x = tl.load(Corrected + row * CS + j, j < WIDTH, -float("inf"))
+            nan = (j < WIDTH) & (x != x)
+            has_nan = tl.sum(nan.to(tl.int32), 0) > 0
+            maximum = tl.max(tl.where(nan, -float("inf"), x), 0)
+            winner = tl.min(
+                tl.where(
+                    tl.where(has_nan, nan, x == maximum) & (j < WIDTH), j, 2147483647
+                ),
+                0,
+            )
+            take = (has_nan & ~found_nan) | (~found_nan & ~has_nan & (maximum > best))
+            best_id = tl.where(
+                take,
+                winner,
+                tl.where(
+                    (has_nan == found_nan) & (has_nan | (maximum == best)),
+                    tl.minimum(best_id, winner),
+                    best_id,
+                ),
+            )
+            best = tl.where(take, maximum, best)
+            found_nan = found_nan | has_nan
+        tl.store(OutIds + row * OS + i, tl.where(i == 0, best_id, -1), valid)
+        tl.store(OutProbs + row * OS + i, tl.where(i == 0, 1.0, 0.0), valid)
+        tl.store(Tokens + row, best_id.to(tl.int64))
+    else:
+        scaled = tl.div_rn(v, temp)
+        weights = tl.exp(scaled - tl.max(scaled, 0))
+        probs = tl.div_rn(weights, tl.sum(weights, 0))
+        cdf = tl.cumsum(probs, 0)
+        prev = tl.gather(cdf, tl.maximum(i - 1, 0), 0)
+        request_k, request_p = tl.load(Ks + row), tl.load(Ps + row)
+        keep = valid & (
+            (i == 0)
+            | (
+                ((request_p >= 1.0) | (prev < request_p))
+                & ((request_k <= 0) | (i < request_k))
+            )
+        )
+        q = tl.where(keep, weights, 0.0)
+        q = tl.div_rn(q, tl.sum(q, 0))
+        tl.store(OutIds + row * OS + i, ids, valid)
+        tl.store(OutProbs + row * OS + i, q, valid)
+        # Same shortlist-position Philox counters and Gumbel-max transform
+        # as MarkovSampleStep; no candidate sorting or RNG policy change.
+        quad = tl.arange(0, BLOCK // 4)
+        lane = tl.zeros([BLOCK // 4], tl.int64)
+        w0, w1, w2, w3 = tl.philox(
+            KEY,
+            quad.to(tl.uint32),
+            (lane + row).to(tl.uint32),
+            (lane + STEP).to(tl.uint32),
+            ((lane + tl.load(Offset)) & 0xFFFFFFFF).to(tl.uint32),
+            10,
+        )
+        bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+        uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+        noise = -libdevice.log1p(-uniform)
+        score = tl.where(keep, v, -float("inf")) / temp - tl.log(noise)
+        nan = valid & (score != score)
+        has_nan = tl.sum(nan.to(tl.int32), 0) > 0
+        maximum = tl.max(tl.where(valid & ~nan, score, -float("inf")), 0)
+        wins = tl.where(has_nan, nan, valid & (score == maximum))
+        slot = tl.min(tl.where(wins, i, 2147483647), 0)
+        token = tl.sum(tl.where(i == slot, ids, 0), 0)
+        tl.store(Tokens + row, token.to(tl.int64))
 
 
 def filter_markov_topk(
