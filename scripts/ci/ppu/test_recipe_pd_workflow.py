@@ -778,9 +778,14 @@ class PerformanceWorkflowTest(unittest.TestCase):
         for name in ("recipe-sanity", "recipe-sanity-810e", "recipe-sanity-multinode"):
             job = jobs[name]
             cluster = step(job, "cluster")
+            expected_pin = (
+                "b8bccd58db59ba91b42fef8dd89749585afae94d"
+                if name == "recipe-sanity-multinode"
+                else "0ef9756fe814ab970d4039847a903da2931b5f00"
+            )
             self.assertEqual(
                 cluster["uses"],
-                "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
+                f"t-head/ci-infra/cluster-run@{expected_pin}",
             )
             self.assertEqual(
                 cluster["with"]["execution_timeout_minutes"],
