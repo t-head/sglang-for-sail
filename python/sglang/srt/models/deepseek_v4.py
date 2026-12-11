@@ -1796,6 +1796,20 @@ class MQALayer(MqaAttentionBase):
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        if (
+            _is_sail
+            and out is None
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import try_project
+
+            fused = try_project(self, o_fp8, o_s, *self.mega_wo_a)
+            if fused is not None:
+                return fused
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows,
@@ -3480,6 +3494,11 @@ class MQALayer(MqaAttentionBase):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
+        if _is_sail and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get():
+            from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import ProjectedOutput
+
+            if isinstance(o, ProjectedOutput):
+                return o.tensor
         defer_all_reduce = defer_all_reduce and (
             self.attn_tp_size > 1
             and (
