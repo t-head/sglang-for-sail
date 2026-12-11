@@ -795,61 +795,9 @@ PY
     export PPU_CI_WORKER_ARTIFACT_DIR
 
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
-    if [[ "$mode" == fast_sanity && "$RECIPE_NNODES" == 1 &&
-          "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
-          "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ &&
-          "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]; then
-        seed_scope=""
-        case "${GITHUB_EVENT_NAME:-}" in
-            push|workflow_dispatch|pull_request_target)
-                seed_scope=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_dispatch.py") || seed_scope=""
-                ;;
-        esac
-        if [[ -n "$seed_scope" ]]; then
-            # Within a pinned runtime and board, DeepGEMM checks each JIT
-            # artifact against the generated kernel and compiler signature.
-            seed_root="$root/.deepgemm-seeds-v2"
-            seed_case="${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
-            seed_target="$seed_root/$seed_scope/$seed_case"
-            seed_path="$seed_target"
-            # A failed first publish can leave only its lock. A committed empty
-            # snapshot has CURRENT, while legacy snapshots have a cache directory.
-            if [[ "$seed_scope" == dispatch/* && ! -L "$seed_target" &&
-                  ! -e "$seed_target/CURRENT" && ! -L "$seed_target/CURRENT" &&
-                  ! -e "$seed_target/cache" && ! -L "$seed_target/cache" ]]; then
-                protected_scope=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_dispatch.py" --protected-scope) || protected_scope=""
-                if [[ -n "$protected_scope" ]]; then
-                    seed_path="$seed_root/$protected_scope/$seed_case"
-                else
-                    seed_path=""
-                fi
-            fi
-            seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
-            can_publish=false
-            if [[ "$seed_scope" == dispatch/* ]] ||
-                [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true &&
-                   "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]]; then
-                can_publish=true
-            fi
-            if [[ ! -e "$seed_stage" && ! -L "$seed_stage" && ! -L "$seed_path" ]]; then
-                if [[ -d "$seed_path" ]]; then
-                    if (umask 077; mkdir -- "$seed_stage" &&
-                        python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" --restore "$seed_path" "$seed_stage" >&3); then
-                        PPU_CI_DEEPGEMM_SEED_MODE=restore
-                        if [[ "$can_publish" == true ]]; then
-                            PPU_CI_DEEPGEMM_SEED_MODE=refresh
-                        fi
-                    else
-                        rm -rf -- "$seed_stage"
-                    fi
-                elif [[ "$can_publish" == true && ! -e "$seed_path" ]]; then
-                    PPU_CI_DEEPGEMM_SEED_MODE=record
-                fi
-                case "$PPU_CI_DEEPGEMM_SEED_MODE" in
-                    record|refresh) deepgemm_seed_publish="$seed_target" ;;
-                esac
-            fi
-        fi
+    if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
+        source "$SCRIPT_DIR/deepgemm/runner.sh"
+        deepgemm_prepare "$mode" "$root"
     fi
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
@@ -1281,13 +1229,8 @@ if [[ ! -f "$raw/public-candidate.json" ]] ||
     echo "::error::PPU cluster result could not be published" >&3
     rc=1
 fi
-# Only a case with checked passing evidence may advance its shared snapshot.
-# The trusted runner owns the destination. Workers can only export a delta.
-if (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" && -d "$raw/deepgemm-cache-export" ]]; then
-    if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_cache.py" \
-        --publish --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed" \
-        "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" >&3; then
-        echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
-    fi
+if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
+    source "$SCRIPT_DIR/deepgemm/runner.sh"
+    deepgemm_finalize "$rc" "$raw" "$ref_lookup_token"
 fi
 exit "$rc"

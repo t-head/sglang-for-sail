@@ -2,7 +2,7 @@ name: PR Test (PPU)
 
 on:
   push:
-    branches: [main, sail_ci_cd, release/v1.0.0]
+    branches: [main, sail_ci_cd, 'release/**']
   # Use the protected base branch's workflow for privileged runner jobs.
   pull_request_target:
     branches: [main, sail_ci_cd, 'yuhe/v1.0.0', 'release/**']
@@ -245,11 +245,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Fetch DeepGEMM component for Recipe integration tests
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-deepgemm-selftest
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Run Recipe and PPU infrastructure selftests
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           BASE_REPO: ${{ github.repository }}
+          PPU_CI_TEST_DEEPGEMM_COMPONENT: ${{ github.workspace }}/.ppu-deepgemm-selftest/scripts/ci/ppu/deepgemm
         run: |
           python3 -m pip install --quiet PyYAML huggingface-hub
           python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip

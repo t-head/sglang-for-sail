@@ -29,24 +29,9 @@ fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
-unset PPU_CI_DEEPGEMM_HITS
-seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
-if [[ "${2:-}" == fast_sanity && -n "$seed_mode" ]]; then
-    cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
-    cleanup_dirs+=("$cache_work")
-    candidate_cache="$cache_work/deepgemm"
-    if [[ "$seed_mode" == record ]] ||
-        python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" \
-            "$source_dir/.ppu-deepgemm-seed" "$candidate_cache"; then
-        if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
-            export PPU_CI_DEEPGEMM_HITS="$cache_work/hits.json"
-        fi
-        export SGLANG_DG_CACHE_DIR="$candidate_cache"
-        export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
-    else
-        # Never export the node-local fallback cache after a failed restore.
-        seed_mode=""
-    fi
+if [[ "${2:-}" == fast_sanity && -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
+    source "$source_dir/.ppu-deepgemm-runtime/worker.sh"
+    deepgemm_worker_prepare
 fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
 cd "$source_dir"
@@ -218,28 +203,16 @@ PY
     bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
     exit 0
 fi
-# The wrapper adds only the checked-in executor directory to the isolated path.
-python3 -I -B - "$@" <<'PY'
-import os
+if declare -F deepgemm_worker_run >/dev/null; then
+    deepgemm_worker_run "$@"
+else
+    # The wrapper adds only the checked-in executor directory to the isolated path.
+    python3 -I -B - "$@" <<'PY'
 import runpy
 import sys
-from contextlib import nullcontext
 from pathlib import Path
 executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
-tracking = nullcontext()
-if hits := os.environ.get("PPU_CI_DEEPGEMM_HITS"):
-    from recipe_deepgemm_usage import track_usage
-
-    tracking = track_usage(Path(os.environ["DG_JIT_CACHE_DIR"]), Path(hits))
-with tracking:
-    runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
+runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
-if [[ "${2:-}" == fast_sanity && ( "$seed_mode" == record || "$seed_mode" == refresh ) ]]; then
-    export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
-    if [[ "$seed_mode" == refresh ]]; then
-        export_args+=(--baseline "$source_dir/.ppu-deepgemm-seed")
-    fi
-    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py "${export_args[@]}" \
-        "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
 fi

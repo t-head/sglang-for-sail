@@ -259,6 +259,13 @@ Use a runner configured for reviewed public PR revisions with public-safe runner
 
 ### DeepGEMM snapshots for single-node Fast Sanity
 
+The cache component is maintained on `sail_ci_cd` under
+`scripts/ci/ppu/deepgemm/`. Fast Sanity checks it out once per job into the
+trusted runner directory, then stages the worker files from that checkout into
+the Pod source bundle. The runner uses that same checkout to publish after
+result validation. Release workflow triggers accept `release/**`; protected
+pushes publish only for their own ref.
+
 With a pinned runtime digest, the runner looks under its private scratch root
 in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/`.
 Each worker gets a private copy. DeepGEMM checks each generated kernel key
@@ -296,7 +303,7 @@ can recover it from that run's staged copy. Older PRs may recompile retired
 keys locally. The policy applies separately to each image, board, card count
 and model. It does not remove other image directories.
 
-The default branch handles GitHub branch deletion events through
+The default branch also handles GitHub branch deletion events through
 `ppu-deepgemm-cleanup.yml`. The cleanup job hashes the
 full `refs/heads/...` name and removes only the matching dispatch directory
 across all images and models. It skips tags and branches that already exist

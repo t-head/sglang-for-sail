@@ -12425,6 +12425,12 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
+        source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not source or not (Path(source) / "runner.sh").is_file():
+            self.skipTest("DeepGEMM component checkout is unavailable")
+        component = Path(source)
+        sys.path.insert(0, str(component))
+        self.addCleanup(sys.path.remove, str(component))
         from recipe_deepgemm_cache import keys, snapshot
         from recipe_deepgemm_dispatch import branch_dir
 
@@ -12466,7 +12472,9 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 ws, _, tools, _, env, run_id = self._setup_cluster_test_env(
                     job, staging
                 )
-                scripts = ws / "scripts/ci/ppu"
+                scripts = job / "trusted/scripts/ci/ppu"
+                shutil.copytree(ws / "scripts/ci/ppu", scripts)
+                shutil.copytree(component, scripts / "deepgemm")
                 # Each run tests a distinct commit, including the PR fix.
                 subprocess.run(
                     ["git", "commit", "-q", "--allow-empty", "-m", job.name],
@@ -12509,7 +12517,9 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 )
                 # Stub only the remote ref lookup. A PR lookup must use the
                 # source branch and the tested SHA, independently of the base.
-                with (scripts / "recipe_deepgemm_dispatch.py").open("a") as stream:
+                with (scripts / "deepgemm/recipe_deepgemm_dispatch.py").open(
+                    "a"
+                ) as stream:
                     stream.write(
                         f"\ndef branch_head(ref):\n"
                         f"    assert ref == {'refs/heads/' + branch!r}\n"
@@ -12520,6 +12530,19 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 def simulate(outputs, worker, logs):
                     self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], mode)
                     self.assertNotIn("PPU_CI_REF_TOKEN", worker)
+                    staged_component = ws / ".ppu-deepgemm-runtime"
+                    for file in (
+                        "worker.sh",
+                        "worker.py",
+                        "recipe_deepgemm_cache.py",
+                        "recipe_deepgemm_dispatch.py",
+                        "recipe_deepgemm_usage.py",
+                    ):
+                        self.assertEqual(
+                            (staged_component / file).read_bytes(),
+                            (scripts / "deepgemm" / file).read_bytes(),
+                        )
+                    self.assertFalse((staged_component / "runner.sh").exists())
                     stage = ws / ".ppu-deepgemm-seed"
                     self.assertEqual(keys(stage) if stage.exists() else set(), restored)
                     raw = next(scratch.glob(f"cluster.{env['GITHUB_RUN_ID']}.1.*"))
