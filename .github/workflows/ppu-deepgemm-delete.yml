@@ -1,7 +1,6 @@
 name: Clean deleted PPU branch caches
 
-# GitHub delivers delete events only to the default branch. Keep storage
-# layout and runner configuration with the release workflow that owns them.
+# GitHub requires the delete workflow to exist on the default branch.
 on:
   delete:
 
@@ -11,4 +10,4 @@ permissions:
 jobs:
   cleanup:
     if: github.repository == 't-head/sglang-for-sail' && github.event.ref_type == 'branch'
-    uses: t-head/sglang-for-sail/.github/workflows/ppu-deepgemm-cleanup.yml@release/v1.0.0
+    uses: ./.github/workflows/ppu-deepgemm-cleanup.yml
