@@ -54,6 +54,30 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _wait_for_hicache_layer_load(
+    pool,
+    local_idx: int,
+    layer_transfer_counter: Optional[LayerDoneCounter] = None,
+    layer_transfer_idx: Optional[int] = None,
+) -> None:
+    """Queue a GPU-side wait on the current stream for this layer's HiCache H2D load.
+
+    Callers such as next-layer prefetch only pass ``layer_id`` and do not know
+    about HiCache internals, so omitted arguments default to the pool's
+    registered ``LayerDoneCounter`` (``None`` when HiCache is disabled) and
+    ``local_idx``. This prevents the owner rank from broadcasting
+    stale/incomplete ``kv_buffer[local_idx]`` bytes before HiCache finishes
+    copying them from host memory.
+    """
+    if layer_transfer_counter is None:
+        layer_transfer_counter = getattr(pool, "layer_transfer_counter", None)
+    if layer_transfer_counter is None:
+        return
+    if layer_transfer_idx is None:
+        layer_transfer_idx = local_idx
+    layer_transfer_counter.wait_until(layer_transfer_idx)
+
+
 class LayerSplitIndexKeyCache(IndexKeyCache):
     def __init__(self, pool: LayerSplitDSATokenToKVPool, index_buf_size: int):
         super().__init__(pool, index_buf_size)
@@ -478,6 +502,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             self.kv_buffer[local_idx] if self._is_layer_owned(layer_id) else None
         )
         if self.layer_broadcast_comm is None:
+            _wait_for_hicache_layer_load(
+                self, local_idx, layer_transfer_counter, layer_transfer_idx
+            )
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,
@@ -489,8 +516,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
         self.kv_broadcast_stream.wait_stream(self.device_module.current_stream())
         with self.device_module.stream(self.kv_broadcast_stream):
-            if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                layer_transfer_counter.wait_until(layer_transfer_idx)
+            _wait_for_hicache_layer_load(
+                self, local_idx, layer_transfer_counter, layer_transfer_idx
+            )
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,
