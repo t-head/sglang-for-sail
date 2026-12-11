@@ -3,13 +3,17 @@ import copy
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import cleanup_deepgemm_branch as branch_cleanup
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "deepgemm"))
+import cleanup_deepgemm_branch as branch_cleanup
+import recipe_deepgemm_dispatch as branch_dispatch
 
 ROOT = Path(__file__).resolve().parents[3]
 BRANCHES = {"release-v0523": "release/v0.5.23", "release-v100": "release/v1.0.0"}
@@ -90,7 +94,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         self.assertEqual(steps[1]["with"]["repository"], "t-head/ci-infra")
         self.assertEqual(
             steps[-1]["run"],
-            "python3 -I -B scripts/ci/ppu/cleanup_deepgemm_branch.py",
+            "python3 -I -B scripts/ci/ppu/deepgemm/cleanup_deepgemm_branch.py",
         )
 
     def test_cleanup_resolves_scratch_and_removes_only_deleted_branch(self):
@@ -140,7 +144,7 @@ class TestWorkflowTriggers(unittest.TestCase):
                     return_value=branch_cleanup.BACKEND_SHA.encode(),
                 ),
                 patch.object(
-                    branch_cleanup, "branch_head", return_value="live"
+                    branch_dispatch, "branch_head", return_value="live"
                 ) as head,
             ):
                 branch_cleanup.main()
