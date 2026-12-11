@@ -346,7 +346,7 @@ def _compile_deep_gemm_one_type_all(
         # TODO can use multi thread
         loop_start = time.monotonic_ns()
         # Two fixed test specializations of GLM's native dense FP8 warmup.
-        probe_k_by_shape = {(12288, 4096): 4352, (4096, 8192): 8448}
+        probe_k_by_shape = {(12288, 4096): 4608, (4096, 8192): 8704}
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
             if (
                 os.environ.get("MODEL_KEY") == "glm-5.3-flash"
