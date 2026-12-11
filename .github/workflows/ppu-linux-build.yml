@@ -25,7 +25,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-   
       - name: Install dependencies
         run: |
           python3 -m pip install --upgrade pip
