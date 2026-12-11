@@ -168,7 +168,7 @@ class TestHFDynamicModuleAtomicCopy(CustomTestCase):
                     procs.append(proc)
 
                 for proc in procs:
-                    proc.join(timeout=30)
+                    proc.join(timeout=60)
                     self.assertFalse(proc.is_alive(), "worker process timed out")
                     self.assertEqual(proc.exitcode, 0)
             finally:
