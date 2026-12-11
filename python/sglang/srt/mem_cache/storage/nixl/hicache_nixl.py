@@ -419,6 +419,18 @@ class HiCacheNixl(HiCacheStorage):
             return
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
+        if getattr(host_pool, "layer_num", None) == 0:
+            # Empty layer-split shard: skip zero-byte bounce/NIXL registration;
+            # v2 exists/get/set short-circuit on layer_num == 0.
+            self._hybrid_pool_ctx[host_pool_name] = _HybridPoolContext(
+                host_pool=host_pool, is_zero_copy=True
+            )
+            logger.info(
+                "HiCacheNixl: registered empty hybrid host pool %s (layer_num=0)",
+                host_pool_name,
+            )
+            return
+
         is_zero_copy = self._hybrid_pool_supports_zero_copy(host_pool, host_pool_name)
         if is_zero_copy:
             for i, buf in enumerate(host_pool.get_hybrid_pool_buffer()):
@@ -492,6 +504,10 @@ class HiCacheNixl(HiCacheStorage):
             return 1 + len(getattr(host_pool, "conv_buffer", []) or [])
         if hasattr(host_pool, "v_buffer"):
             return 2
+        if getattr(host_pool, "layout", None) == "layer_first" and hasattr(
+            host_pool, "index_k_with_scale_buffer"
+        ):
+            return getattr(host_pool, "layer_num", 1)
         return 1
 
     def _get_hybrid_zero_copy_buffers(
@@ -910,6 +926,8 @@ class HiCacheNixl(HiCacheStorage):
             if ctx is None:
                 final_pages = 0
                 break
+            if getattr(ctx.host_pool, "layer_num", None) == 0:
+                continue
             key_multiplier = (
                 self._get_hybrid_key_multiplier(transfer.name, ctx.host_pool)
                 if ctx.is_zero_copy
@@ -959,6 +977,10 @@ class HiCacheNixl(HiCacheStorage):
     ) -> dict[str, List[bool]]:
         results: dict[str, List[bool]] = {}
         for transfer in transfers:
+            ctx = self._hybrid_pool_ctx.get(transfer.name)
+            if ctx is not None and getattr(ctx.host_pool, "layer_num", None) == 0:
+                results[transfer.name] = [True] * len(transfer.keys or [])
+                continue
             host_pool, key_strs, host_buffers, page_offsets, key_multiplier = (
                 self._prepare_pool_transfer(transfer, for_write=False)
             )
@@ -997,6 +1019,10 @@ class HiCacheNixl(HiCacheStorage):
     ) -> dict[str, List[bool]]:
         results: dict[str, List[bool]] = {}
         for transfer in transfers:
+            ctx = self._hybrid_pool_ctx.get(transfer.name)
+            if ctx is not None and getattr(ctx.host_pool, "layer_num", None) == 0:
+                results[transfer.name] = [True] * len(transfer.keys or [])
+                continue
             _, key_strs, host_buffers, _, key_multiplier = self._prepare_pool_transfer(
                 transfer, for_write=True
             )
