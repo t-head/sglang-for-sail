@@ -5,6 +5,7 @@ of the index-K pool."""
 
 from __future__ import annotations
 
+from itertools import accumulate
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
@@ -13,6 +14,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
     candidate_row_lens,
+    topk_among_blocks,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import (
     CANDIDATE_BLOCK_SIZE,
@@ -31,11 +33,14 @@ from sglang.kernels.ops.attention.dsv4.topk import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_bf16
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_h2d
 
+from .dense_blocks import BlockIds, DenseBlocksBackend
 from .scoring import (
     DeepGEMMDecodeData,
     DeepGEMMPrefillData,
+    _deep_gemm_score_budget_bytes,
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
     get_index_k_cache,
@@ -462,6 +467,144 @@ class SparseTableBackend:
             buf = torch.arange(size, dtype=torch.int32, device=device)
             self._cached_row_ids = buf
         return buf[:rows]
+
+
+def _cp_index_page_table(
+    k_slots: torch.Tensor,
+    lens_per_request: List[int],
+    rows_per_request: List[int],
+    page_size: int,
+) -> torch.Tensor:
+    """Index-K page IDs for the query rows owned by this CP rank."""
+    device = k_slots.device
+    starts = async_h2d(
+        list(accumulate(lens_per_request, initial=0))[:-1],
+        dtype=torch.int64,
+        device=device,
+    )
+    lengths = async_h2d(lens_per_request, dtype=torch.int64, device=device)
+    width = (max(lens_per_request) + page_size - 1) // page_size
+    offsets = torch.arange(width, device=device, dtype=torch.int64) * page_size
+    valid = offsets[None, :] < lengths[:, None]
+    indices = starts[:, None] + offsets[None, :]
+    pages = k_slots[indices.masked_fill(~valid, 0)] // page_size
+    pages.masked_fill_(~valid, 0)
+    counts = async_h2d(rows_per_request, dtype=torch.int64, device=device)
+    return torch.repeat_interleave(
+        pages.to(torch.int32), counts, dim=0, output_size=sum(rows_per_request)
+    ).contiguous()
+
+
+class _ContextParallelSparseTable(CandidateMetadata, msgspec.Struct):
+    dense: BlockIds
+    table: _SparsePrefillTable
+    compact_block_order: torch.Tensor
+
+    def tail(self, rows_per_request: List[int]) -> BlockIds:
+        return self.dense.tail(rows_per_request)
+
+
+def _select_cp_prefill_positions(
+    logits: torch.Tensor,
+    table: _SparsePrefillTable,
+    compact_block_order: torch.Tensor,
+    topk: int,
+) -> torch.Tensor:
+    compact = topk_among_blocks(
+        logits, table.valid_lens, compact_block_order, topk, CANDIDATE_BLOCK_SIZE
+    )
+    block_ids = compact.clamp_min(0) // CANDIDATE_BLOCK_SIZE
+    positions = table.blocks.gather(1, block_ids) * CANDIDATE_BLOCK_SIZE
+    positions += compact.remainder(CANDIDATE_BLOCK_SIZE)
+    return positions.masked_fill_(compact < 0, -1)
+
+
+class ContextParallelSparseCandidates:
+    """Keep the dense publisher and TopK order while scoring only its blocks."""
+
+    def __init__(self, dense: DenseBlocksBackend, sparse: SparseTableBackend) -> None:
+        self.dense = dense
+        self.sparse = sparse
+
+    def publish_prefill(self, inputs: PrefillInputs) -> Optional[CandidateMetadata]:
+        published = self.dense.publish_prefill(inputs)
+        if (
+            published is None
+            or inputs.req_rows is not None
+            or inputs.row_shard is not None
+            or inputs.seq_lens_cpu is None
+            or published.rows_per_request is None
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return published
+        ratio = inputs.compress_ratio
+        lens = [length // ratio for length in inputs.seq_lens_cpu]
+        if max(lens, default=0) <= self.dense.topk_blocks * CANDIDATE_BLOCK_SIZE:
+            return published
+
+        rows_per_request = published.rows_per_request
+        page_size = self.sparse.token_to_kv_pool.get_index_k_page_size(ratio)
+        if (
+            page_size % CANDIDATE_BLOCK_SIZE != 0
+            or len(lens) != len(rows_per_request)
+            or sum(lens) != inputs.k_slots.numel()
+            or sum(rows_per_request) != inputs.positions.numel()
+        ):
+            return published
+        rows, block_count = published.blocks.shape
+        width = block_count * CANDIDATE_BLOCK_SIZE
+        # DeepGEMM aligns BF16 logits to multiples of 2 rows and 512 columns.
+        # TopK keeps those logits live while gathering an unpadded BF16 copy.
+        logits_bytes = 2 * (ceil_align(rows, 2) * ceil_align(width, 512) + rows * width)
+        if logits_bytes > _deep_gemm_score_budget_bytes():
+            return published
+
+        compress_lens = ((inputs.positions + 1) // ratio).to(torch.int32)
+        blocks = published.blocks.clone(memory_format=torch.contiguous_format)
+        _, valid_lens = candidate_row_lens(compress_lens, blocks.shape[1])
+        table = _build_prefill_table(
+            blocks=blocks,
+            compress_lens=compress_lens,
+            page_table=_cp_index_page_table(
+                inputs.k_slots, lens, rows_per_request, page_size
+            ),
+            page_size=page_size,
+            request_ids=_row_pair_ids(rows_per_request, device=blocks.device),
+            rows_per_request=rows_per_request,
+            q_dtype=torch.int8,
+            valid_lens=valid_lens,
+        )
+        # The schedule sorts blocks. Restore the publisher's input order for
+        # TopK so ties use the same candidate ordering as the dense consumer.
+        order = torch.searchsorted(table.blocks, published.blocks)
+        order.masked_fill_(published.blocks < 0, -1)
+        return _ContextParallelSparseTable(published, table, order)
+
+    def consume_prefill(
+        self, inputs: PrefillInputs, published: Optional[CandidateMetadata]
+    ) -> None:
+        if not isinstance(published, _ContextParallelSparseTable):
+            assert published is None or isinstance(published, BlockIds)
+            self.dense.consume_prefill(inputs, published)
+            return
+        inputs.reset_outputs()
+        data = get_deep_gemm_prefill_data(inputs)
+        if data is None:
+            return
+        table = published.table
+        pool = self.sparse.token_to_kv_pool
+        k_cache = get_index_k_cache(
+            token_to_kv_pool=pool,
+            layer_id=inputs.layer_id,
+            page_size=pool.get_index_k_page_size(inputs.compress_ratio),
+        )
+        torch.cuda.current_stream().wait_event(table.ready)
+        logits = _prefill_table_logits(table, data.q_fp4, data.q_sf, data.weights, k_cache)
+        positions = _select_cp_prefill_positions(
+            logits, table, published.compact_block_order, inputs.indexer.index_topk
+        )
+        inputs.out_raw_indices[: data.num_rows].copy_(positions)
+        data.write_page_indices(inputs)
 
 
 def _build_prefill_table(

@@ -70,6 +70,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         block_size=8,
         cp=1,
         prefill=True,
+        cp_prefill=None,
         int8=False,
         index_n_heads=None,
         index_head_dim=None,
@@ -83,6 +84,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         dense.DenseBlocksBackend = Mock()
         sparse = ModuleType(package + ".sparse_table")
         sparse.SparseTableBackend = Mock()
+        sparse.ContextParallelSparseCandidates = cp_prefill
         runtime = ModuleType("sglang.srt.runtime_context")
         runtime.get_parallel = lambda: SimpleNamespace(attn_cp_size=cp)
         quant = ModuleType("sglang.srt.layers.attention.dsv4.indexer_quant")
@@ -294,14 +296,31 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         self.assertEqual(result, (dense.return_value, dense.return_value))
         constructor.assert_not_called()
 
-    def test_cp_and_torch_prefill_keep_dense_prefill_sparse_decode(self):
+    def test_cp_and_torch_prefill_candidate_dispatch(self):
         for sm, int8 in ((89, False), (80, True)):
             for cp, prefill in ((2, True), (1, False)):
                 with self.subTest(sm=sm, int8=int8, cp=cp, prefill=prefill):
+                    cp_prefill = Mock()
                     result, sparse, dense = self.factory(
-                        sail=True, sm=sm, int8=int8, cp=cp, prefill=prefill
+                        sail=True,
+                        sm=sm,
+                        int8=int8,
+                        cp=cp,
+                        prefill=prefill,
+                        cp_prefill=cp_prefill,
                     )
-                    self.assertEqual(result, (dense.return_value, sparse.return_value))
+                    if sm == 89 and cp > 1 and prefill:
+                        cp_prefill.assert_called_once_with(
+                            dense.return_value, sparse.return_value
+                        )
+                        self.assertEqual(
+                            result, (cp_prefill.return_value, sparse.return_value)
+                        )
+                    else:
+                        cp_prefill.assert_not_called()
+                        self.assertEqual(
+                            result, (dense.return_value, sparse.return_value)
+                        )
 
     def test_sm89_int8_format_keeps_dense_for_both_phases(self):
         result, sparse, dense = self.factory(sail=True, sm=89, int8=True)
