@@ -96,10 +96,10 @@ class SparsePrefillKVBuffer:
         return self._reserve(num_tokens, dtype)
 
     def get_with_head(
-        self, num_tokens: int, head_source: tuple
+        self, num_tokens: int, head_source: tuple, *, dtype: torch.dtype = torch.bfloat16
     ) -> Tuple[torch.Tensor, bool]:
         """Returns the rows and whether the head already holds ``head_source``."""
-        buffer = self._reserve(num_tokens, torch.bfloat16)
+        buffer = self._reserve(num_tokens, dtype)
         head_filled = head_source == self._head_source
         self._head_source = head_source
         return buffer, head_filled
@@ -135,7 +135,7 @@ class CompressedGather:
     combined_lens: Optional[torch.Tensor] = None
     # Valid only for this forward's gather layout. Each ratio has its own
     # workspace; its compressed prefix survives consumer layers' SWA writes.
-    dequantized_source: Optional[tuple[int, int]] = None
+    dequantized_source: Optional[tuple[int, int, torch.dtype]] = None
 
 
 @dataclass
