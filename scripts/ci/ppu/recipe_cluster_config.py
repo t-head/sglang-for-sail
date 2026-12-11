@@ -157,15 +157,6 @@ def main():
         raise ValueError("invalid private results directory")
     if info.st_uid != os.geteuid():
         raise ValueError("the runner does not own the private results directory")
-    if sys.argv[1:] == ["--delete-deepgemm-branch"]:
-        if os.environ["GITHUB_EVENT_NAME"] != "delete":
-            raise ValueError("expected a branch deletion event")
-        from recipe_deepgemm_dispatch import delete_branch
-
-        delete_branch(
-            retained, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        )
-        return
     retention_root_raw, retention_source = resolve_retention_root(
         os.environ, values, retained
     )

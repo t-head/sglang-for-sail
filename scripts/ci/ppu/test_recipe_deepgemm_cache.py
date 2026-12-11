@@ -125,49 +125,27 @@ class DeepGemmSeedTest(unittest.TestCase):
                 kernel(self.shared, "still-runs")
         self.assertFalse(hits.exists())
 
-    def test_delete_is_scoped_and_late_dispatch_cannot_recreate_cache(self):
-        seeds = self.root / ".deepgemm-seeds-v2"
-        dispatch = seeds / "dispatch"
+    def test_late_dispatch_cannot_recreate_deleted_branch_cache(self):
+        dispatch = self.root / ".deepgemm-seeds-v2/dispatch"
         ref = "refs/heads/topic/one"
-        target = branches.branch_dir(dispatch, ref)
-        other = branches.branch_dir(dispatch, ref + "-other")
-        protected = seeds / "protected"
-        for directory in (target, other, protected):
-            kernel(directory / "image/board/8/model", "a")
-        (other / "image/board/8/model/USED").write_text('["kernel.a"]')
-        (target / "link").symlink_to(protected, target_is_directory=True)
-        event = {"ref_type": "branch", "ref": "topic/one"}
-        with patch.object(branches, "branch_head", return_value=None):
-            branches.delete_branch(self.root, dict(event, ref_type="tag"))
-            self.assertTrue(target.exists())
-            branches.delete_branch(self.root, event)
-            branches.delete_branch(self.root, event)
-            with patch.dict(
+        branch = branches.branch_dir(dispatch, ref)
+        target = branch / "image/board/8/model"
+        incoming = self.root / "incoming"
+        kernel(incoming, "a")
+        (incoming / "USED").write_text('["kernel.a"]')
+        with (
+            patch.object(branches, "branch_head", return_value=None),
+            patch.dict(
                 os.environ,
                 GITHUB_EVENT_NAME="workflow_dispatch",
                 GITHUB_REF=ref,
                 GITHUB_SHA="a" * 40,
                 PPU_CI_SOURCE_SHA="a" * 40,
-            ):
-                with self.assertRaises(ValueError):
-                    dg.publish(
-                        other / "image/board/8/model", target / "image/board/8/model"
-                    )
-        self.assertFalse(target.exists())
-        for directory in (other, protected):
-            self.assertEqual(dg.keys(directory / "image/board/8/model"), {"kernel.a"})
-
-    def test_recreated_branch_or_lookup_failure_preserves_cache(self):
-        dispatch = self.root / ".deepgemm-seeds-v2/dispatch"
-        target = branches.branch_dir(dispatch, "refs/heads/reused")
-        kernel(target, "a")
-        event = {"ref_type": "branch", "ref": "reused"}
-        with patch.object(branches, "branch_head", return_value="a" * 40):
-            branches.delete_branch(self.root, event)
-        with patch.object(branches, "branch_head", side_effect=OSError("offline")):
-            with self.assertRaises(OSError):
-                branches.delete_branch(self.root, event)
-        self.assertEqual(dg.keys(target), {"kernel.a"})
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                dg.publish(incoming, target)
+        self.assertFalse(branch.exists())
 
     def test_upgrade_legacy_seed_and_export_only_new_keys(self):
         kernel(self.shared, "old")

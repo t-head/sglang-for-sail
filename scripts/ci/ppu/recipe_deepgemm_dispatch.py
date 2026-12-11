@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import json
 import os
-import shutil
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -93,29 +92,6 @@ def branch_guard(target, *, publishing):
             yield
         return
     yield
-
-
-def delete_branch(root, event):
-    if event["ref_type"] != "branch":
-        return
-    ref = "refs/heads/" + event["ref"]
-    dispatch = root / ".deepgemm-seeds-v2" / "dispatch"
-    target = branch_dir(dispatch, ref)
-    if dispatch.resolve() != dispatch:
-        raise ValueError("noncanonical dispatch root")
-    if not dispatch.exists():
-        return
-    with lock(dispatch / ".branches.lock", exclusive=True):
-        if target.is_symlink():
-            raise ValueError("invalid branch cache")
-        if not target.exists():
-            return
-        if branch_head(ref) is not None:
-            print("Branch exists again. Keeping its cache.")
-            return
-        # Keep the exact path retryable if removal is interrupted.
-        shutil.rmtree(target)
-    print("Removed deleted branch's DeepGEMM cache.")
 
 
 def protected_scope():
