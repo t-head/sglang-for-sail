@@ -152,18 +152,23 @@ def silu_and_mul_post_per_token_quant_fp8(
 
 
 @cache_once
-def _jit_ep_module(apply_clamp: bool) -> Module:
+def _jit_ep_module(apply_clamp: bool, apply_gemm1_alpha: bool) -> Module:
     if not is_sail_runtime():
         raise RuntimeError(
             _PPU_ONLY_MSG.format(name="silu_and_mul_masked_post_quant_mxfp4")
         )
     clamp_str = "true" if apply_clamp else "false"
+    alpha_str = "true" if apply_gemm1_alpha else "false"
     return load_jit(
         "silu_and_mul_masked_post_quant_mxfp4",
         clamp_str,
+        alpha_str,
         cuda_files=["elementwise/silu_and_mul_masked_post_quant_mxfp4.cuh"],
         cuda_wrappers=[
-            ("run", f"SiluMulMxfp4EP<{_EP_BLOCK_N},{clamp_str}>::run"),
+            (
+                "run",
+                f"SiluMulMxfp4EP<{_EP_BLOCK_N},{clamp_str},{alpha_str}>::run",
+            ),
         ],
         extra_cuda_cflags=["-use_fast_math"],
     )
@@ -174,7 +179,20 @@ def silu_and_mul_masked_post_quant_mxfp4(
     masked_m: torch.Tensor,
     swiglu_limit: Optional[float] = None,
     expected_m: Optional[int] = None,
+    *,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_clamp_limit: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fuse [gate | up] activation with masked MXFP4 quantization.
+
+    OAI computes g * sigmoid(alpha * g) * (u + 1) in FP32, where
+    g = min(gate, L), u = clamp(up, -L, L), and L = gemm1_clamp_limit.
+    Round once to BF16 before quantization; swiglu_limit is a separate non-OAI
+    branch. Return uint8 payload [E, T, H//2] and uint16 packed scales
+    [E, ceil(H/64), T], preserving hidden-dimension padding in scale storage.
+    Only rows below masked_m[e] are written; expected_m tunes the launch grid.
+    gemm1_clamp_limit must be non-negative and provided together with gemm1_alpha.
+    """
     assert input.ndim == 3, "input must be 3D (E, T, 2H)"
     assert input.dtype == torch.bfloat16, "input must be bfloat16"
     assert masked_m.dtype == torch.int32, "masked_m must be int32"
@@ -192,19 +210,39 @@ def silu_and_mul_masked_post_quant_mxfp4(
     S_alloc = H_padded // 64
     S_valid = (H + 63) // 64
 
+    apply_clamp = swiglu_limit is not None
+    apply_gemm1_alpha = gemm1_alpha is not None
+    if not apply_gemm1_alpha and gemm1_clamp_limit is not None:
+        raise ValueError("gemm1_clamp_limit requires gemm1_alpha.")
+    if apply_gemm1_alpha and (apply_clamp or gemm1_clamp_limit is None):
+        raise ValueError(
+            "OAI requires gemm1_clamp_limit and cannot be combined with swiglu_limit."
+        )
+    if apply_gemm1_alpha and not (gemm1_clamp_limit >= 0):
+        raise ValueError("OAI requires a non-negative gemm1_clamp_limit.")
+    limit_val = float(swiglu_limit) if apply_clamp else 0.0
+    alpha_val = float(gemm1_alpha) if apply_gemm1_alpha else 0.0
+    clamp_val = float(gemm1_clamp_limit) if apply_gemm1_alpha else 0.0
+
     out_quant = torch.empty((E, T, H // 2), dtype=torch.uint8, device=input.device)
     out_scale = torch.empty((E, S_alloc, T), dtype=torch.uint16, device=input.device)
 
     if E == 0 or T == 0:
         return out_quant, out_scale[:, :S_valid, :]
 
-    apply_clamp = swiglu_limit is not None
-    limit_val = float(swiglu_limit) if apply_clamp else 0.0
-
     max_masked_m = int(expected_m) if expected_m is not None else int(T)
 
-    module = _jit_ep_module(apply_clamp)
-    module.run(input, out_quant, out_scale, masked_m, limit_val, max_masked_m)
+    module = _jit_ep_module(apply_clamp, apply_gemm1_alpha)
+    module.run(
+        input,
+        out_quant,
+        out_scale,
+        masked_m,
+        limit_val,
+        max_masked_m,
+        alpha_val,
+        clamp_val,
+    )
 
     return out_quant, out_scale[:, :S_valid, :]
 
