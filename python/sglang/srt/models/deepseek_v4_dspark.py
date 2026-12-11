@@ -54,6 +54,7 @@ from sglang.srt.models.deepseek_v4 import (
     MqaAttentionBase,
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
+    _wo_a_bf16_bmm_token_major,
     hc_head_torch,
     make_hc_head_params,
 )
@@ -85,6 +86,40 @@ _PAD_NUM_HEADS = 64
 
 _is_npu = is_npu()
 _is_gfx1250_supported = is_gfx1250_supported()
+
+
+def _apply_dspark_wo_a(
+    o: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    is_dsv41: bool,
+    is_decode: bool,
+    is_target_verify: bool,
+) -> torch.Tensor:
+    # DSpark's Draft model uses TARGET_VERIFY for its own fixed-length block.
+    # Store [T,G,R] directly so flattening for wo_b does not need a layout copy.
+    if (
+        _is_sail
+        and is_dsv41
+        and is_target_verify
+        and o.is_cuda
+        and o.device == weight.device
+        and o.dtype == weight.dtype == torch.bfloat16
+        and o.shape[1:] == (8, 4096)
+        and 0 < o.shape[0] <= 256
+        and weight.shape == (8, 1024, 4096)
+        and o.is_contiguous()
+        and weight.is_contiguous()
+        and torch.cuda.get_device_capability(o.device) == (8, 9)
+    ):
+        return _wo_a_bf16_bmm_token_major(o, weight)
+    return _apply_wo_a_bf16_matmul(
+        o,
+        weight,
+        is_decode=is_decode,
+        is_target_verify=is_target_verify,
+        fast_path=is_dsv41,
+    )
 
 
 def apply_rotary_emb(
@@ -206,7 +241,9 @@ class DSparkAttention(MqaAttentionBase):
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
-                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                fused_q_norm_rope(
+                    q, q_out, None, self.freqs_cis, positions, allow_direct_fp8=True
+                )
                 return q_out
             if not _is_npu:
                 fused_rope_inplace(
@@ -372,12 +409,12 @@ class DSparkAttention(MqaAttentionBase):
         )
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if not _is_npu:
-            o = _apply_wo_a_bf16_matmul(
+            o = _apply_dspark_wo_a(
                 o,
                 wo_a,
+                is_dsv41=self.is_dsv41,
                 is_decode=forward_batch.forward_mode.is_decode(),
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                fast_path=self.is_dsv41,
             )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)

@@ -27,8 +27,10 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     BuildCausalSwaPageIndices,
     BuildPageTablePositions,
     ExpandPrefillCausally,
+    PageTablePositionsResult,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    try_expand_uniform_causal_rows,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -1706,6 +1708,7 @@ class DeepseekV4AttnBackend(
         rows_per_request: int = 1,
         build_paged_mqa_logits_metadata: bool = True,
         request_indices: Optional[torch.Tensor] = None,
+        prebuilt_c1_page_table: Optional[torch.Tensor] = None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1717,17 +1720,21 @@ class DeepseekV4AttnBackend(
                 if compress_ratio == 1
                 else core_attn_metadata.c2_topk_lengths_raw
             )
-            # The low-ratio indexer-K pool pages at 64 slots, not page_size //
-            # ratio, so the kernel needs a block table at that granularity.
+            # The low-ratio indexer-K pool can page at a different granularity
+            # from page_size // ratio.
             index_page_size = self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             )
-            page_table = expand_index_page_table(
-                page_table,
-                full_page_size=self.page_size,
-                compress_ratio=compress_ratio,
-                index_page_size=index_page_size,
-            )
+            if compress_ratio == 1 and prebuilt_c1_page_table is not None:
+                assert self.page_size == 256 and index_page_size == 128
+                page_table = prebuilt_c1_page_table
+            else:
+                page_table = expand_index_page_table(
+                    page_table,
+                    full_page_size=self.page_size,
+                    compress_ratio=compress_ratio,
+                    index_page_size=index_page_size,
+                )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
         if is_sail() and request_indices is not None:
@@ -2562,6 +2569,32 @@ class DeepseekV4AttnBackend(
                         req_pool_indices_repeated[-1:].expand(pad_size),
                     )
                 )
+        page_table_prep = None
+        if (
+            not is_ragged
+            and num_draft_tokens == 4
+            and out_cache_loc.shape[0] == num_q_tokens
+            and self._uses_small_attn_metadata(seq_lens_casual, out_cache_loc)
+            and is_sail()
+            and torch.cuda.get_device_capability(seq_lens_casual.device) == (8, 9)
+        ):
+            from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+                build_page_table_positions_small,
+            )
+
+            page_table_prep = build_page_table_positions_small(
+                req_to_token=self.req_to_token,
+                req_pool_indices_repeated=req_pool_indices_repeated,
+                seq_lens_casual=seq_lens_casual,
+                max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
+                page_size=self.page_size,
+                swa_window=SWA_WINDOW,
+                reuse_request_pages=True,
+                write_c1_indexer_pages=(
+                    self.page_size == 256
+                    and self.token_to_kv_pool.get_index_k_page_size(1) == 128
+                ),
+            )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
@@ -2570,6 +2603,7 @@ class DeepseekV4AttnBackend(
             out_loc=out_cache_loc,
             need_compress=True,
             num_groups=bs,
+            page_table_prep=page_table_prep,
         )
         indexer_request_indices = req_pool_indices_repeated
         if is_sail():
@@ -2617,6 +2651,11 @@ class DeepseekV4AttnBackend(
                     rows_per_request=rows_per_request,
                     request_indices=indexer_request_indices,
                     use_prefill_cuda_graph=graph_backed,
+                    prebuilt_c1_page_table=(
+                        page_table_prep.indexer_page_table
+                        if page_table_prep is not None
+                        else None
+                    ),
                 )
                 if 1 in low
                 else None
@@ -5298,6 +5337,13 @@ class DeepseekV4AttnBackend(
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
     ):
+        if is_sail():
+            expanded = try_expand_uniform_causal_rows(
+                seq_lens, req_pool_indices, bs, qo_len
+            )
+            if expanded is not None:
+                return expanded.seq_lens_casual, expanded.req_pool_indices_repeated
+
         seq_lens_casual = seq_lens[:, None] + torch.arange(
             -qo_len + 1, 1, **self.cuda_int32_kwargs
         )
@@ -5307,6 +5353,19 @@ class DeepseekV4AttnBackend(
         ).repeat_interleave(qo_len)
         req_pool_indices_repeated = req_pool_indices[idx_to_req_repeated]
         return seq_lens_casual, req_pool_indices_repeated
+
+    def _uses_small_attn_metadata(
+        self, seq_lens_casual: torch.Tensor, out_loc: torch.Tensor
+    ) -> bool:
+        return (
+            seq_lens_casual.is_cuda
+            and 0 < seq_lens_casual.numel() <= 384
+            and out_loc.numel() == seq_lens_casual.numel()
+            and self.low_ratios == (1, 2)
+            and set(self.present_ratios) == {1, 2}
+            and get_parallel().attn_cp_size == 1
+            and self.token_to_kv_pool.request_window is None
+        )
 
     def make_core_attn_metadata(
         self,
@@ -5323,16 +5382,10 @@ class DeepseekV4AttnBackend(
         num_groups: Optional[int] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
+        page_table_prep: Optional[PageTablePositionsResult] = None,
     ) -> DSV4AttnMetadata:
-        small_metadata = (
-            not is_prefill
-            and seq_lens_casual.is_cuda
-            and 0 < seq_lens_casual.numel() <= 384
-            and out_loc.numel() == seq_lens_casual.numel()
-            and self.low_ratios == (1, 2)
-            and set(self.present_ratios) == {1, 2}
-            and get_parallel().attn_cp_size == 1
-            and self.token_to_kv_pool.request_window is None
+        small_metadata = not is_prefill and self._uses_small_attn_metadata(
+            seq_lens_casual, out_loc
         )
         build_pages = BuildPageTablePositions.execute
         if small_metadata:
@@ -5344,14 +5397,16 @@ class DeepseekV4AttnBackend(
             )
 
             build_pages = build_page_table_positions_small
-        prep = build_pages(
-            req_to_token=req_to_token,
-            req_pool_indices_repeated=req_pool_indices_repeated,
-            seq_lens_casual=seq_lens_casual,
-            max_seq_len=max_seq_len,
-            page_size=self.page_size,
-            swa_window=SWA_WINDOW,
-        )
+        prep = page_table_prep
+        if prep is None:
+            prep = build_pages(
+                req_to_token=req_to_token,
+                req_pool_indices_repeated=req_pool_indices_repeated,
+                seq_lens_casual=seq_lens_casual,
+                max_seq_len=max_seq_len,
+                page_size=self.page_size,
+                swa_window=SWA_WINDOW,
+            )
         seq_lens_casual = prep.seq_lens_casual
 
         raw_positions = prep.positions_casual
