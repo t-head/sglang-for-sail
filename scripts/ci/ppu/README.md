@@ -257,6 +257,66 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
+### DeepGEMM snapshots for single-node Fast Sanity
+
+The cache component is maintained on `sail_ci_cd` under
+`scripts/ci/ppu/deepgemm/`. Fast Sanity checks it out once per job into the
+trusted runner directory, then stages the worker files from that checkout into
+the Pod source bundle. The runner uses that same checkout to publish after
+result validation. Release workflow triggers accept `release/**`; protected
+pushes publish only for their own ref.
+
+With a pinned runtime digest, the runner looks under its private scratch root
+in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/`.
+Each worker gets a private copy. DeepGEMM checks each generated kernel key
+and compiles missing keys locally.
+
+| Run | Restore from | Publish to on success |
+| --- | --- | --- |
+| Protected push testing the pushed commit | Pushed branch's `protected/branches/<hash-of-ref>` | Same protected branch scope |
+| Approved same-repository PR | Source branch's `dispatch/<hash-of-ref>`, falling back to its target branch's protected scope | Source branch's dispatch scope |
+| Fork PR | PR target branch's protected scope | Worker-private cache only |
+| Manual dispatch testing its own branch commit | Source branch's dispatch scope. A protected branch may seed it from its own protected scope | Source branch's dispatch scope |
+
+Protected scopes hash the full branch ref, even if releases use the same
+runtime digest, board, card count and model. The old unscoped protected seed
+has no release attribution and is ignored. The first qualifying push for a
+release can record a fresh scoped snapshot. A manual dispatch on an ordinary
+branch without a snapshot starts cold because it has no PR target.
+
+Once a source branch publishes, later manual runs and PR updates on that
+branch use its snapshot, including a committed empty snapshot. Branch caches
+use the approved head repository, ref and commit. Fork PRs cannot publish.
+
+For each publication, the Linux worker uses inotify to observe which restored
+kernel binaries the recipe opens across all ranks. It exports the names of
+those hits and any new compilations, copying only the new source/binary pairs.
+A successful case can retire unused keys even when it compiled nothing. A
+verified empty set clears the case. Missing or incomplete usage data, including
+an inotify queue overflow, leaves the previous snapshot in place.
+
+After result validation the runner takes the case lock, installs new keys,
+atomically replaces `CURRENT`, then removes unreferenced kernel directories.
+Readers hold a shared lock while copying. Each running Pod keeps its private
+copy. If another publisher retired a needed key during the run, the runner
+can recover it from that run's staged copy. Older PRs may recompile retired
+keys locally. The policy applies separately to each image, board, card count
+and model. It does not remove other image directories.
+
+The default branch also handles GitHub branch deletion events through
+`ppu-deepgemm-cleanup.yml`. The cleanup job hashes the
+full `refs/heads/...` name and removes only the matching dispatch directory
+across all images and models. It skips tags and branches that already exist
+again. Branch lookup errors stop cleanup. A branch publisher checks that
+the ref still points at its tested commit under the same lifecycle lock, so
+a late job cannot recreate a deleted branch's cache. This requires shared
+storage supporting cross-runner file locks and atomic rename.
+
+Existing v2 dispatch snapshots are read directly. Cache publication failures
+leave the Fast Sanity result intact.
+
+### Local structure checks
+
 For local structure checks, install PyYAML and use these commands. `test/ppu/README.md` is generated from the recipes and policies by `render-matrix` and checked in `test_recipe_ci.py`. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
 ```bash

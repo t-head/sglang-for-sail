@@ -664,6 +664,16 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Fetch DeepGEMM cache component from the default branch
+        if: env.TIER == 'fast_sanity'
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-trusted-ci/.deepgemm-ci
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -681,6 +691,11 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          trusted="$RUNNER_TEMP/ppu-trusted-ci"
+          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
+          if [[ -d "$component" ]]; then
+            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -707,6 +722,10 @@ jobs:
         id: finalize
         if: always() && steps.prepare.outcome != 'skipped'
         env:
+          PPU_CI_REF_TOKEN: >-
+            ${{ (github.event_name == 'workflow_dispatch' ||
+                 (github.event_name == 'pull_request_target' &&
+                  github.event.pull_request.head.repo.id == github.event.repository.id)) && github.token || '' }}
           WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
