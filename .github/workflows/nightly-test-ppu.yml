@@ -669,7 +669,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: 21d2098489e4f039b69906a1adb859acb5d9d355
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false

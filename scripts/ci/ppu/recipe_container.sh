@@ -204,7 +204,11 @@ PY
     exit 0
 fi
 if declare -F deepgemm_worker_run >/dev/null; then
+    export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
+    echo "DG_MODE $PPU_CI_DEEPGEMM_SEED_MODE"
+    python3 -I -B scripts/ci/ppu/dg_probe_inventory.py before "$DG_JIT_CACHE_DIR"
     deepgemm_worker_run "$@"
+    python3 -I -B scripts/ci/ppu/dg_probe_inventory.py after "$DG_JIT_CACHE_DIR"
 else
     # The wrapper adds only the checked-in executor directory to the isolated path.
     python3 -I -B - "$@" <<'PY'
