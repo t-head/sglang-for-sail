@@ -2240,6 +2240,8 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8 = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
