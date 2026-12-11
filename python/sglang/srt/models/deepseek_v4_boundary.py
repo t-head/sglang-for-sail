@@ -5,6 +5,7 @@ from functools import partial
 import msgspec
 import torch
 
+from sglang.kernels.ops.layernorm.mhc_mega import can_defer_mega_mhc_shared_add
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant, ReadoutFusion
 from sglang.srt.layers.layer_boundary.factories import declare_attn, declare_ffn
@@ -27,6 +28,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     post_experts_output_is_complete,
 )
+from sglang.srt.layers.moe.mega_moe import MhcExpertPair
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
@@ -200,6 +202,11 @@ class HcReadCall(HcRead):
                 None
                 if self.attention
                 else mhc.mega_moe_input_of(self.layer, self.batch)
+            ),
+            ppu_routed_mxfp4_target=(
+                None
+                if self.attention
+                else mhc.ppu_routed_mxfp4_target_of(self.layer)
             ),
             extend=mhc.is_local_extend(self.batch),
         )
@@ -546,6 +553,23 @@ class MoeTransport(MoeRowTransport):
             and not self._use_tp_moe_gather
             and not self._use_tp_attn_a2a_scatter
         )
+        self.defer_mhc_add = (
+            call.allow_cross_layer_fusion
+            and layer.boundary_pre_from_prev
+            and get_moe_a2a_backend().is_megamoe()
+            and not self.defers_sum
+            and not self.mlp_reduce_scatter
+            and rows.group is None
+            and rows.decode_group is None
+            and rows.source == rows.compute == rows.returned
+            and not self._use_cp
+            and not self._use_tp_moe_gather
+            and not self._use_tp_attn_a2a_scatter
+            and not self.do_shared_local
+            and can_defer_mega_mhc_shared_add(
+                forward_batch, self.input, layer.hc_cfg.sinkhorn_iters
+            )
+        )
 
     def prepare_output(self, hidden_states):
         self.input = None
@@ -566,6 +590,11 @@ class MoeTransport(MoeRowTransport):
         return hidden_states
 
     def return_output(self, hidden_states):
+        if isinstance(hidden_states, MhcExpertPair):
+            assert (
+                self.defer_mhc_add and hidden_states.routed.shape[0] == self.source_rows
+            )
+            return hidden_states
         if self.defers_sum:
             return hidden_states
         value = super().return_output(hidden_states)
