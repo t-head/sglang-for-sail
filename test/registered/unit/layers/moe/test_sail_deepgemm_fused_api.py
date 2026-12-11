@@ -1377,6 +1377,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
         of GEMM1."""
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
         source = torch.full((2, 64), 0.01, dtype=torch.bfloat16)
         source[1].fill_(0.02)
@@ -1474,9 +1475,9 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                         weights,
                         ids,
                         use_mxfp4_w4a16=True,
-                        gemm1_alpha=4.0,
-                        gemm1_limit=25.0,
-                        activation="situ",
+                        runner_config=MoeRunnerConfig(
+                            activation="situ", gemm1_alpha=4.0, gemm1_clamp_limit=25.0
+                        ),
                         routed_scaling_factor=0.5,
                         out_hidden_states=actual,
                     )

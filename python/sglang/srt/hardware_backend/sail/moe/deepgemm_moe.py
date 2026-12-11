@@ -422,6 +422,7 @@ def deep_moe_impl_fused(
     w2_scale: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    runner_config: MoeRunnerConfig,
     routed_scaling_factor: Optional[float] = None,
     per_channel_quant: bool = False,
     block_shape: Optional[List[int]] = None,
@@ -432,11 +433,6 @@ def deep_moe_impl_fused(
     use_mxfp4_w4a16: bool = False,
     b1: Optional[torch.Tensor] = None,
     b2: Optional[torch.Tensor] = None,
-    gemm1_alpha: Optional[float] = None,
-    gemm1_limit: Optional[float] = None,
-    swiglu_limit: Optional[float] = None,
-    activation: str = "silu",
-    gate_up_interleaved: bool = True,
     out_hidden_states: Optional[torch.Tensor] = None,
     w4a8_inv_scales: Optional[Tuple[float, float]] = None,
 ):
@@ -630,16 +626,16 @@ def deep_moe_impl_fused(
     if use_w4a16 and not use_fused_path:
         del a
 
+    activation = runner_config.activation
+    gemm1_alpha = runner_config.gemm1_alpha
+    gemm1_limit = runner_config.gemm1_clamp_limit
+    swiglu_limit = runner_config.swiglu_limit
+
     if w4a8_inv_scales is not None:
         import deep_gemm
 
         a, a_scale = deepgemm_activation_and_mul(
-            out1,
-            deep_gemm.QuantMode.FP8_CHANNEL,
-            activation=activation,
-            gemm1_alpha=gemm1_alpha,
-            gemm1_limit=gemm1_limit,
-            swiglu_limit=swiglu_limit,
+            out1, runner_config, deep_gemm.QuantMode.FP8_CHANNEL
         )
         down_k_pad = w2.shape[-1] * 2 - a.shape[-1]
         if down_k_pad:
@@ -662,7 +658,7 @@ def deep_moe_impl_fused(
         elif gemm1_alpha is not None:
             swiglu_alpha_limit = (
                 swiglu_with_alpha_and_limit
-                if gate_up_interleaved
+                if runner_config.gate_up_interleaved
                 else swiglu_no_interleaved_with_alpha_and_limit
             )
             out2 = swiglu_alpha_limit(
@@ -802,6 +798,7 @@ def fused_experts_none_to_deep_gemm(
         w2_scale=w2_scale,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        runner_config=moe_runner_config,
         routed_scaling_factor=routed_scaling_factor,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
@@ -812,11 +809,6 @@ def fused_experts_none_to_deep_gemm(
         use_mxfp4_w4a16=use_mxfp4_w4a16,
         b1=b1,
         b2=b2,
-        gemm1_alpha=moe_runner_config.gemm1_alpha,
-        gemm1_limit=moe_runner_config.gemm1_clamp_limit,
-        swiglu_limit=moe_runner_config.swiglu_limit,
-        activation=moe_runner_config.activation,
-        gate_up_interleaved=moe_runner_config.gate_up_interleaved,
         out_hidden_states=output,
         w4a8_inv_scales=(
             quant_info.inv_scales
