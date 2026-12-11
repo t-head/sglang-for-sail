@@ -2815,6 +2815,9 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # Opt in to full causal attention for Qwen4 QSA models on SAIL. Requires
+    # FA3 for both prefill and decode; this changes the model's sparse mask.
+    SGLANG_SAIL_QSA_FA3_DENSE_ATTN = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)
