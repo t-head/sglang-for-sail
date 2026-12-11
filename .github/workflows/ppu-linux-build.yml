@@ -16,8 +16,8 @@ env:
 jobs:
   build:
     name: Build cuda-free wheels
-    # PPU SDK, the PPU build of torch, and the Rust toolchain are preinstalled; the working directory already has the target branch's source.
-    runs-on: self-hosted
+    # PPU SDK, the PPU build of torch, and the Rust toolchain are preinstalled; the working directory is filled by the checkout below.
+    runs-on: 8-ppu-m890p
     timeout-minutes: 360
     steps:
       - name: Checkout the triggering revision
