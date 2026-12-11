@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -521,6 +522,52 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
 
 class TestPrepareServerArgs(CustomTestCase):
+    def test_sail_disables_unsupported_kimi_fused_paths(self):
+        """A launch with Blackwell Kimi opt-ins must keep them off on SAIL."""
+        from sglang.srt.arg_groups.platform_hook import handle_sail_backends
+
+        k3_flags = (
+            envs.SGLANG_K3_AR_FUSION,
+            envs.SGLANG_K3_SP_COLLECTIVE,
+            envs.SGLANG_K3_SP_ATTN_RES,
+            envs.SGLANG_K3_FUSED_FRONT,
+        )
+        for is_sail in (True, False):
+            with (
+                self.subTest(is_sail=is_sail),
+                override_platform(is_sail=is_sail),
+                ExitStack() as env_overrides,
+                patch(
+                    "sglang.srt.arg_groups.platform_hook.model_config_of",
+                    return_value=SimpleNamespace(
+                        hf_config={"architectures": ["KimiK3ForConditionalGeneration"]}
+                    ),
+                ),
+                patch(
+                    "sglang.srt.arg_groups.platform_hook.use_mla_backend",
+                    return_value=False,
+                ),
+                patch("sglang.srt.hardware_backend.sail.kernels.kda.configure_pla"),
+            ):
+                for field in k3_flags:
+                    env_overrides.enter_context(field.override(True))
+                for field in (
+                    envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM,
+                    envs.SGLANG_OPT_USE_FLASHINFER_MHC,
+                    envs.SGLANG_SAIL_DEEPGEMM_DENSE,
+                    envs.SGLANG_SAIL_DEEPGEMM_MOE,
+                    envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16,
+                    envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA,
+                ):
+                    env_overrides.enter_context(field.override(False))
+                env_overrides.enter_context(
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.override(0)
+                )
+                handle_sail_backends(ServerArgs(model_path="dummy"))
+                for field in k3_flags:
+                    with self.subTest(flag=field.name):
+                        self.assertIs(field.get(), not is_sail)
+
     def test_optimistic_prefill_allows_l2_write_through_only(self):
         for policy, expected in (
             ("write_back", 2),
