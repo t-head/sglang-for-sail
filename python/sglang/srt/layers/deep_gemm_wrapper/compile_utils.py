@@ -344,8 +344,23 @@ def _compile_deep_gemm_one_type_all(
             deep_gemm.set_compile_mode(1)
 
         # TODO can use multi thread
+        loop_start = time.monotonic_ns()
+        # Two fixed test specializations of GLM's native dense FP8 warmup.
+        probe_k_by_shape = {(12288, 4096): 4352, (4096, 8192): 8448}
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            executor.execute(m=m)
+            if (
+                os.environ.get("MODEL_KEY") == "glm-5.3-flash"
+                and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
+                and num_groups == 1 and m == 64 and (n, k) in probe_k_by_shape
+            ):
+                probe_k = probe_k_by_shape[n, k]
+                root = os.path.join(os.environ["DG_JIT_CACHE_DIR"], "cache")
+                prior = set(os.listdir(root)) if os.path.isdir(root) else set()
+                _NormalWarmupExecutor_channel(m + 1, n, probe_k, num_groups).execute(m=m)
+                logger.warning("DG_PROBE n=%d k=%d created=%s", n, probe_k, sorted(set(os.listdir(root)) - prior))
+            else:
+                executor.execute(m=m)
+        logger.warning("DG_LOOP start=%d end=%d", loop_start, time.monotonic_ns())
         if has_compile_mode_api:
             deep_gemm.set_compile_mode(old_compile_mode)
 
