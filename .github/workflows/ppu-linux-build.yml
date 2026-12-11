@@ -18,7 +18,7 @@ env:
 jobs:
   build:
     name: Build cuda-free wheels
-    # PPU 构建机预装 PPU SDK、PPU 版 torch 和 Rust 工具链，工作目录已是目标分支源码
+    # PPU SDK, the PPU build of torch, and the Rust toolchain are preinstalled; the working directory already has the target branch's source.
     runs-on: self-hosted
     timeout-minutes: 360
     steps:
