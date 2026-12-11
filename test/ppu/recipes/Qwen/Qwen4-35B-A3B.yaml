@@ -61,6 +61,33 @@ variants:
     served_name: qwen4-35b-a3b-fp8
     extra_args: []
     extra_env: {}
+  bf16_810e:
+    precision: bf16
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 2}
+    assets: {model: qwen4-35b-a3b-810e-bf16, tokenizer: qwen4-35b-a3b-810e-bf16}
+    hf_model_id: Qwen/Qwen4-35B-A3B
+    golden_model_key: qwen4_35b_a3b_bf16_tp2
+    served_name: qwen4-35b-a3b-810e-bf16
+    extra_args:
+      - --tp-size
+      - "2"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --cuda-graph-backend-prefill
+      - disabled
+    extra_env:
+      SGLANG_PPU_MNNVL_FABRIC_SUPPORTED: "0"
 presets:
   decode:
     hardware: zhenwu_m890
@@ -115,3 +142,36 @@ notes: >-
   pointing at a tokenizer-compat template, and --model-loader-extra-config
   enable_multithread_load which has no precedent in any existing recipe.
   Speculative decoding is NEXTN with steps 3 / topk 1 / draft 4.
+  The bf16_810e variant registers the BF16 base checkpoint on Zhenwu 810E at
+  TP2 over two cards of one node. TP2 is a hard requirement rather than a
+  tuning choice: the BF16 checkpoint total_size is 113646523896 bytes
+  (105.84 GiB), which exceeds the 96 GiB (98304 MiB) of a single Zhenwu 810E
+  card, so TP1 cannot load. The measured launch exported
+  SGLANG_PPU_MNNVL_FABRIC_SUPPORTED=0 because Zhenwu 810E has no MNNVL fabric,
+  and this variant pins the same value to reproduce that environment. The
+  speculative flags are spelled out in the variant rather than selected through
+  features.spec_decoding because both presets in this file are hardware-scoped
+  to zhenwu_m890, so they are skipped for this variant and its baseline
+  expansion would otherwise carry no speculative flags at all.
+  SGLANG_SET_CPU_AFFINITY and TRITON_PRINT_AUTOTUNING were exported by the
+  measured run but are dropped here, since no recipe in this repository sets
+  either. Measured on 2026-12-11 with SGLang 1.0.0 on two Zhenwu 810E cards for
+  case Decode-4k
+  (input 4096 / output 1500): under the client-side SLA of Mean TPOT below
+  30 ms the largest usable concurrency is 64 at 1855.04 tok/s aggregate
+  (927.5 tok/s per card) and Mean TPOT 28.39 ms, and concurrency 96 crosses
+  the line at 39.55 ms. The server-side peak reading of the same run puts the
+  boundary in the same place, dp_batch 96 at 3470.87 tok/s and 27.66 ms over
+  16 samples; that reading counts rejected draft tokens through the MTP
+  accept length of 3.20 to 3.24, so the two must not be mixed. Three bench
+  passes were run and the delivered pass 2 agrees with pass 3 within 3.3% on
+  median TPOT at every concurrency level. Prefill was brought up at TP2 and
+  accepted a real chat request but was not benchmarked, because case
+  Prefill-Only has no SLA to sweep, so no prefill metric is registered here.
+  The measured run used a local copy of the BF16 checkpoint whose config.json
+  architecture labels were rewritten from qwen4_moe to qwen4_exp for the
+  transformers 5.19.0 rename; the safetensors are byte-identical to the source
+  checkpoint and that relabel is needed by every Qwen4-35B-A3B checkpoint, not
+  only by BF16. This variant is therefore catalog-only and must stay out of
+  fast_sanity until the BF16 checkpoint is available in the runner offline
+  cache.
