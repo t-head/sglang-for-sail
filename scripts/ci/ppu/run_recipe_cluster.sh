@@ -366,7 +366,7 @@ collect_pod_statuses() {
     local _stale_files=()
     local _f
     shopt -s nullglob
-    _stale_files=("$raw/pod-status.json" "$raw"/pod-status-worker-*.json)
+    _stale_files=("$raw/pod-status.json" "$raw"/pod-status-worker-*.json "$raw/pod-events.json")
     shopt -u nullglob
     for _f in "${_stale_files[@]}"; do
         if ! rm -f -- "$_f" || [[ -e "$_f" || -L "$_f" ]]; then
@@ -375,7 +375,7 @@ collect_pod_statuses() {
             return 1
         fi
     done
-    if [[ -e "$raw/pod-status.json" || -L "$raw/pod-status.json" ]] || compgen -G "$raw/pod-status-worker-*.json" >/dev/null; then
+    if [[ -e "$raw/pod-status.json" || -L "$raw/pod-status.json" || -e "$raw/pod-events.json" || -L "$raw/pod-events.json" ]] || compgen -G "$raw/pod-status-worker-*.json" >/dev/null; then
         POD_STATUS_COLLECTION_OK=false
         return 1
     fi
@@ -461,6 +461,11 @@ collect_pod_statuses() {
     elif [[ ! -s "$raw/pod-status.json" && -n "$job_log_dir" && -f "$job_log_dir/pod-status.json" && -s "$job_log_dir/pod-status.json" && ! -L "$job_log_dir/pod-status.json" ]]; then
         cp -- "$job_log_dir/pod-status.json" "$raw/pod-status.json" 2>/dev/null || true
         chmod 0600 "$raw/pod-status.json" 2>/dev/null || true
+    fi
+    if [[ -n "$job_log_dir" && -f "$job_log_dir/pod-events.json" && -s "$job_log_dir/pod-events.json" && ! -L "$job_log_dir/pod-events.json" ]] &&
+        jq -e 'type == "array" or .items != null' "$job_log_dir/pod-events.json" >/dev/null 2>&1; then
+        cp -- "$job_log_dir/pod-events.json" "$raw/pod-events.json" 2>/dev/null || true
+        chmod 0600 "$raw/pod-events.json" 2>/dev/null || true
     fi
 }
 
@@ -623,7 +628,7 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == 2a1f24b694d4431ea3822f10d0a9ae3d7ece70b2 ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -790,6 +795,20 @@ PY
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
 
+    # NAS roots are read-only in worker Pods. Allow writes only to this task's scratch directory.
+    worker_artifact_host="$raw"
+    if [[ "$worker_artifact_host" == /mnt/wl_nas/* ]]; then
+        # Worker nodes use /wl_nas as the host path for both mount aliases.
+        worker_artifact_host="/wl_nas/${worker_artifact_host#/mnt/wl_nas/}"
+    fi
+    if [[ "$worker_artifact_host" != /* || "$worker_artifact_host" == *[:,$'\r\n']* ||
+          "$PPU_CI_WORKER_ARTIFACT_DIR" != /* || "$PPU_CI_WORKER_ARTIFACT_DIR" == *[:,$'\r\n']* ]]; then
+        phase runner_preflight
+        echo "::error::Invalid worker artifact mount path" >&3
+        exit 2
+    fi
+    export INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}${worker_artifact_host}:${PPU_CI_WORKER_ARTIFACT_DIR}:rw"
+
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
 import os
@@ -884,6 +903,7 @@ PY
         "${INPUT_HOST_VOLUMES:-}" \
         "$log_dir" \
         "$raw" \
+        "$worker_artifact_host" \
         "$root" \
         "$pod_root" \
         "$stage_root" \
