@@ -220,6 +220,7 @@ class TestDraftParamsRestage(CustomTestCase):
         bs, another sampler) restages."""
 
         proposer = SimpleNamespace(
+            _force_topk=0,
             _staged_params_key=None,
             num_staged_params_skips=0,
             num_staged_params_calls=0,
@@ -249,6 +250,28 @@ class TestDraftParamsRestage(CustomTestCase):
         self.assertEqual([bs for bs, _ in staged], [4, 3, 2, 2, 2])
         self.assertEqual(proposer.num_staged_params_skips, 2)
         self.assertEqual(proposer.num_staged_params_calls, 7)
+
+    def test_top_p_rebinding_restages_an_opted_in_graph(self):
+        proposer = SimpleNamespace(
+            _force_topk=2,
+            _staged_params_key=None,
+            num_staged_params_skips=0,
+            num_staged_params_calls=0,
+        )
+        sampler = Mock()
+        info = SimpleNamespace(
+            temperatures=torch.ones(2), top_ks=torch.full((2,), 8), top_ps=torch.ones(2)
+        )
+        for _ in range(2):
+            DraftBlockProposer._stage_sampling_params(
+                proposer, sampler, bs=2, sampling_info=info
+            )
+        sampler.stage_sampling_params.assert_called_once()
+        info.top_ps = torch.tensor([0.7, 0.9])
+        DraftBlockProposer._stage_sampling_params(
+            proposer, sampler, bs=2, sampling_info=info
+        )
+        self.assertEqual(sampler.stage_sampling_params.call_count, 2)
 
 
 if __name__ == "__main__":

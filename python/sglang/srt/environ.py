@@ -627,6 +627,10 @@ class Envs:
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
+    # Limit the unsharded Markov draft vocabulary before request-level
+    # sampling. Zero preserves the regular full-vocab proposal distribution.
+    SGLANG_DSPARK_DRAFT_FORCE_TOPK = EnvInt(0)
+    SGLANG_DSPARK_DRAFT_PRESELECT_TOPK = EnvBool(False)
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
