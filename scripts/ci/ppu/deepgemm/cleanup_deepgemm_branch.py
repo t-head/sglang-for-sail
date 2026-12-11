@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Remove a deleted branch's DeepGEMM dispatch cache from shared storage."""
 
-import fcntl
 import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+
+# The isolated entry point uses only the checked-in component directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recipe_deepgemm_dispatch import delete_branch
 
 # Keep the staging configuration, dispatch path and lock compatible with
 # the Fast Sanity cache publishers on the release branches.
@@ -88,62 +87,6 @@ def load_settings(directory, expected):
     if set(values) - SETTINGS or not all(isinstance(v, str) for v in values.values()):
         raise ValueError("unknown configuration key")
     return values
-
-
-@contextmanager
-def lock(path, *, exclusive):
-    if path.resolve() != path:
-        raise ValueError("noncanonical cache lock")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        yield
-
-
-def branch_dir(dispatch, ref):
-    if not ref.startswith("refs/heads/") or not ref.removeprefix("refs/heads/"):
-        raise ValueError("expected full branch ref")
-    return dispatch / hashlib.sha256(ref.encode()).hexdigest()
-
-
-def branch_head(ref):
-    # matching-refs returns a list even for an absent branch. Never interpret
-    # a permission, network or API error as proof of deletion.
-    url = "https://api.github.com/repos/t-head/sglang-for-sail/git/matching-refs/"
-    request = Request(
-        url + quote(ref.removeprefix("refs/")),
-        headers={"Authorization": "Bearer " + os.environ["PPU_CI_REF_TOKEN"]},
-    )
-    with urlopen(request, timeout=15) as response:
-        matches = json.load(response)
-        if not isinstance(matches, list) or 'rel="next"' in response.headers.get(
-            "Link", ""
-        ):
-            raise ValueError("incomplete branch lookup")
-    return next((item["object"]["sha"] for item in matches if item["ref"] == ref), None)
-
-
-def delete_branch(root, event):
-    if event["ref_type"] != "branch":
-        return
-    ref = "refs/heads/" + event["ref"]
-    dispatch = root / ".deepgemm-seeds-v2" / "dispatch"
-    target = branch_dir(dispatch, ref)
-    if dispatch.resolve() != dispatch:
-        raise ValueError("noncanonical dispatch root")
-    if not dispatch.exists():
-        return
-    with lock(dispatch / ".branches.lock", exclusive=True):
-        if target.is_symlink():
-            raise ValueError("invalid branch cache")
-        if not target.exists():
-            return
-        if branch_head(ref) is not None:
-            print("Branch exists again. Keeping its cache.")
-            return
-        # Keep the exact path retryable if removal is interrupted.
-        shutil.rmtree(target)
-    print("Removed deleted branch's DeepGEMM cache.")
 
 
 def main():

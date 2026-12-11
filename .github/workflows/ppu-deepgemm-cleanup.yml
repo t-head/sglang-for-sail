@@ -31,4 +31,4 @@ jobs:
         env:
           PPU_CI_K8S_CONFIG_SHA256: '08609857c83319190c9f01861e0714231bd787adf001bbe288760f22e25f0f14'
           PPU_CI_REF_TOKEN: ${{ github.token }}
-        run: python3 -I -B scripts/ci/ppu/cleanup_deepgemm_branch.py
+        run: python3 -I -B scripts/ci/ppu/deepgemm/cleanup_deepgemm_branch.py
