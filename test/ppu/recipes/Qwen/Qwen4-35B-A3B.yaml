@@ -149,7 +149,11 @@ notes: >-
   (105.84 GiB), which exceeds the 96 GiB (98304 MiB) of a single Zhenwu 810E
   card, so TP1 cannot load. The measured launch exported
   SGLANG_PPU_MNNVL_FABRIC_SUPPORTED=0 because Zhenwu 810E has no MNNVL fabric,
-  and this variant pins the same value to reproduce that environment. The
+  but the variable SGLang v1.0.0 actually reads is
+  SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED (environ.py, default True); the exported
+  legacy name has no consumer in the tree, so the measured run effectively ran
+  at the default. This variant pins SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED=0 so the
+  no-fabric board setting takes effect. The
   speculative flags are spelled out in the variant rather than selected through
   features.spec_decoding because both presets in this file are hardware-scoped
   to zhenwu_m890, so they are skipped for this variant and its baseline
