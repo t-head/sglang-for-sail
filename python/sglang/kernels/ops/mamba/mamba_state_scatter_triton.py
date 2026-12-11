@@ -141,6 +141,12 @@ def _num_sms(device_index: int) -> int:
     return get_device_core_count(device_index) or 132
 
 
+@functools.lru_cache(maxsize=None)
+def _is_tc01(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    return "ZW" in props.name and (props.major, props.minor) == (8, 0)
+
+
 def _launch_track_mamba_states(
     conv_states: torch.Tensor,
     ssm_states: torch.Tensor,
@@ -300,6 +306,70 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
+@triton.jit
+def _fused_mamba_state_scatter_contiguous_chunks_kernel(
+    src_ptr,
+    dst_ptr,
+    # Raw index arrays (before index_select)
+    dst_indices_raw_ptr,  # [total_requests] - state_indices_tensor
+    step_indices_raw_ptr,  # [total_requests] - last_correct_step_indices or mamba_steps_to_track
+    src_indices_raw_ptr,  # [total_requests] - verify scratch row for each request
+    elem_per_entry: tl.constexpr,
+    src_layer_stride,
+    src_req_stride,
+    src_step_stride,
+    dst_layer_stride,
+    dst_req_stride,
+    src_req_size,
+    src_step_size,
+    dst_req_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_req = tl.program_id(2)
+    pid_layer = tl.program_id(1).to(tl.int64)
+    pid_block = tl.program_id(0).to(tl.int64)
+
+    # Load step index to check validity (step >= 0 means valid)
+    step_idx = tl.load(step_indices_raw_ptr + pid_req).to(tl.int64)
+
+    # Early exit if this request is not valid (step < 0)
+    if step_idx < 0:
+        return
+
+    # Load destination index
+    dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
+
+    src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
+
+    # Bounds check to avoid illegal memory access (sequential early-return
+    # is safer than a combined & expression on some Triton backends).
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx < 0 or step_idx >= src_step_size:
+        return
+
+    # Compute base offsets
+    src_offset = (
+        pid_layer * src_layer_stride
+        + src_idx * src_req_stride
+        + step_idx * src_step_stride
+    )
+    dst_offset = pid_layer * dst_layer_stride + dst_idx * dst_req_stride
+
+    # Compute element range for this block
+    start = pid_block * BLOCK_SIZE
+    offsets = start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < elem_per_entry
+
+    # Load from source and store to destination.
+    # other=0.0 is required on some backends (e.g. PPU/HGGC) to avoid a
+    # device-side assert when masked-out lanes reference OOB addresses.
+    data = tl.load(src_ptr + src_offset + offsets, mask=mask, other=0.0)
+    tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
+
+
 def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Tensor:
     if src is None:
         src = torch.arange(steps.shape[0], dtype=torch.int32, device=steps.device)
@@ -391,10 +461,30 @@ def fused_mamba_state_scatter_with_mask(
     # Block size for copying elements
     BLOCK_SIZE = 1024
 
-    # Grid over all requests - invalid ones will early-exit in the kernel
-    grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
+    chunks = triton.cdiv(elem_per_entry, BLOCK_SIZE)
+    # Large TC01 scatters issue adjacent chunks of the same snapshot together.
+    # Keep the request-first order until there is a full wave of four-warp copy
+    # programs, and keep large request indices out of the restricted grid-Z axis.
+    device_index = dst.device.index or 0
+    contiguous_chunks = (
+        dst.is_cuda
+        and dst.dtype == torch.float32
+        and total_requests <= 65535
+        and _is_tc01(device_index)
+        and total_requests * num_layers * chunks >= 16 * _num_sms(device_index)
+    )
+    grid = (
+        (chunks, num_layers, total_requests)
+        if contiguous_chunks
+        else (total_requests, num_layers, chunks)
+    )
 
-    _fused_mamba_state_scatter_with_mask_kernel[grid](
+    kernel = (
+        _fused_mamba_state_scatter_contiguous_chunks_kernel
+        if contiguous_chunks
+        else _fused_mamba_state_scatter_with_mask_kernel
+    )
+    kernel[grid](
         src,
         dst,
         dst_indices_raw,
