@@ -222,5 +222,70 @@ def test_expected_m_bitexact(E, T, two_N, em_list, swiglu_limit) -> None:
             )
 
 
+@pytest.mark.parametrize(
+    "H,E,T,masked",
+    [
+        (640, 4, 17, [0, 1, 8, 17]),
+        (704, 4, 17, [0, 1, 8, 17]),
+        (680, 4, 17, [0, 1, 8, 17]),
+        (636, 1, 1, [1]),
+    ],
+)
+@pytest.mark.parametrize("swiglu_limit", [None, 8.0])
+def test_nonaligned_full_tiles_match_padded_reference(
+    H, E, T, masked, swiglu_limit
+) -> None:
+    from sglang.kernels.ops.activation.silu_mul_quant import (
+        silu_and_mul_masked_post_quant_mxfp4,
+    )
+
+    H_padded = 768
+    torch.manual_seed(H)
+    inp = torch.randn((E, T, 2 * H), dtype=torch.bfloat16, device="cuda")
+    masked_m = torch.tensor(masked, dtype=torch.int32, device="cuda")
+
+    padded = torch.zeros((E, T, 2 * H_padded), dtype=torch.bfloat16, device="cuda")
+    padded[..., :H] = inp[..., :H]
+    padded[..., H_padded : H_padded + H] = inp[..., H:]
+
+    output, output_scale = silu_and_mul_masked_post_quant_mxfp4(
+        inp, masked_m, swiglu_limit=swiglu_limit, expected_m=max(T // 2, 1)
+    )
+    expected, expected_scale = silu_and_mul_masked_post_quant_mxfp4(
+        padded, masked_m, swiglu_limit=swiglu_limit, expected_m=max(T // 2, 1)
+    )
+
+    for e, m in enumerate(masked_m.cpu().tolist()):
+        assert torch.equal(output[e, :m], expected[e, :m, : H // 2])
+        assert torch.equal(
+            output_scale[e, :, :m], expected_scale[e, : (H + 63) // 64, :m]
+        )
+
+
+@pytest.mark.parametrize("swiglu_limit", [None, 8.0])
+def test_unaligned_contiguous_storage_falls_back(swiglu_limit) -> None:
+    from sglang.kernels.ops.activation.silu_mul_quant import (
+        silu_and_mul_masked_post_quant_mxfp4,
+    )
+
+    E, T, H = 4, 17, 640
+    torch.manual_seed(640)
+    storage = torch.randn(E * T * 2 * H + 1, dtype=torch.bfloat16, device="cuda")
+    inp = storage[1:].view(E, T, 2 * H)
+    assert inp.is_contiguous() and inp.data_ptr() % 16 != 0
+    masked_m = torch.tensor([0, 1, T // 2, T], dtype=torch.int32, device="cuda")
+
+    output, output_scale = silu_and_mul_masked_post_quant_mxfp4(
+        inp, masked_m, swiglu_limit=swiglu_limit, expected_m=T // 2
+    )
+    expected, expected_scale = silu_and_mul_masked_post_quant_mxfp4(
+        inp.clone(), masked_m, swiglu_limit=swiglu_limit, expected_m=T // 2
+    )
+
+    for e, m in enumerate(masked_m.cpu().tolist()):
+        assert torch.equal(output[e, :m], expected[e, :m])
+        assert torch.equal(output_scale[e, :, :m], expected_scale[e, :, :m])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

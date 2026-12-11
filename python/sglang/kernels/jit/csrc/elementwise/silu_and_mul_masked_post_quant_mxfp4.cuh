@@ -151,13 +151,13 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
   const int lane_in_group = tid % kThreadsPerGroup;
   const int thread_n_offset = n_offset_elem + group_in_block * kGroupSize + lane_in_group * kElemPerThread;
 
-  const bool thread_valid = (thread_n_offset + kElemPerThread <= params.N);
-
   const int group_index_in_full = (n_offset_elem / kGroupSize) + group_in_block;
   const int scale_pair_idx = group_index_in_full >> 1;
   const int scale_lo_hi = group_index_in_full & 1;
 
   const __nv_bfloat16* in_e = params.input + expert_id * params.stride_input_e;
+  const bool use_cp_async = params.N % kElemPerThread == 0 && thread_n_offset + kElemPerThread <= params.N &&
+                            reinterpret_cast<uintptr_t>(in_e) % 16 == 0 && params.stride_input_t % kElemPerThread == 0;
   uint8_t* out_e = params.output + expert_id * params.stride_output_e;
   uint8_t* scl_e = params.output_scale + expert_id * params.stride_scale_e_bytes;
 
@@ -172,15 +172,23 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
         cp_async_16B(&smem_gate[stage][tid][0], gate_ptr);
         cp_async_16B(&smem_up[stage][tid][0], up_ptr);
       } else {
+        // Vector loads require both gate and up rows to retain 16-byte alignment.
+        if (use_cp_async) {
+          const __nv_bfloat16* gate_ptr = row_base + thread_n_offset;
+          const __nv_bfloat16* up_ptr = row_base + params.N + thread_n_offset;
+          cp_async_16B(&smem_gate[stage][tid][0], gate_ptr);
+          cp_async_16B(&smem_up[stage][tid][0], up_ptr);
+        } else {
 #pragma unroll
-        for (int i = 0; i < kElemPerThread; ++i) {
-          const int elem_idx = thread_n_offset + i;
-          if (elem_idx < params.N) {
-            smem_gate[stage][tid][i] = row_base[elem_idx];
-            smem_up[stage][tid][i] = row_base[params.N + elem_idx];
-          } else {
-            smem_gate[stage][tid][i] = __float2bfloat16_rn(0.0f);
-            smem_up[stage][tid][i] = __float2bfloat16_rn(0.0f);
+          for (int i = 0; i < kElemPerThread; ++i) {
+            const int elem_idx = thread_n_offset + i;
+            if (elem_idx < params.N) {
+              smem_gate[stage][tid][i] = row_base[elem_idx];
+              smem_up[stage][tid][i] = row_base[params.N + elem_idx];
+            } else {
+              smem_gate[stage][tid][i] = __float2bfloat16_rn(0.0f);
+              smem_up[stage][tid][i] = __float2bfloat16_rn(0.0f);
+            }
           }
         }
       }
