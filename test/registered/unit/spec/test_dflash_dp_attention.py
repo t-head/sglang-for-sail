@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -220,6 +220,88 @@ class TestDFlashDPMetadata(CustomTestCase):
                     torch.testing.assert_close(result.input_ids, ids)
                     self.assertTrue(result.needs_forward_metadata_init())
                     self.assertEqual(can_graph, graph_eligible)
+
+    def test_dspark_busy_verify_plans_once_in_the_runner(self):
+        from sglang.srt.speculative.dspark_components import dspark_verify
+
+        for graph_eligible in (False, True):
+            with self.subTest(graph_eligible=graph_eligible):
+                ids = torch.arange(4)
+                live_lens = torch.tensor([16])
+                saved_lens = torch.tensor([12])
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    seq_lens_cpu=live_lens,
+                    seq_lens_sum=16,
+                )
+                forward = ForwardBatch(
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    batch_size=1,
+                    input_ids=ids,
+                    req_pool_indices=torch.zeros(1, dtype=torch.long),
+                    seq_lens=live_lens,
+                    out_cache_loc=ids,
+                    seq_lens_sum=16,
+                    positions=ids,
+                )
+                spec = DFlashVerifyInput(
+                    draft_token=ids, positions=ids, draft_token_num=4
+                )
+                load_batch = Mock()
+                init_metadata = Mock()
+                runner = SimpleNamespace(
+                    decode_cuda_graph_runner=SimpleNamespace(
+                        can_run_graph=lambda batch: graph_eligible,
+                        load_batch=load_batch,
+                    ),
+                    attn_backend=SimpleNamespace(init_forward_metadata=init_metadata),
+                )
+                logits = object()
+
+                def forward_generation(
+                    *, batch, forward_batch, is_verify, skip_attn_backend_init=None
+                ):
+                    self.assertIsNone(batch)
+                    self.assertTrue(is_verify)
+                    self.assertIs(forward_batch, forward)
+                    self.assertIsNone(skip_attn_backend_init)
+                    self.assertTrue(forward_batch.needs_forward_metadata_init())
+                    load_batch.assert_not_called()
+                    init_metadata.assert_not_called()
+                    (load_batch if graph_eligible else init_metadata)(forward_batch)
+                    return SimpleNamespace(
+                        logits_output=logits, can_run_cuda_graph=graph_eligible
+                    )
+
+                executor = dspark_verify.TargetVerifyExecutor.__new__(
+                    dspark_verify.TargetVerifyExecutor
+                )
+                executor._target_is_dsv41 = False
+                executor.target_worker = SimpleNamespace(
+                    model_runner=runner, forward_batch_generation=forward_generation
+                )
+                with (
+                    patch.object(dspark_verify, "_is_npu", False),
+                    patch.object(dflash_info, "_is_npu", False),
+                    patch.object(ForwardBatch, "init_new", return_value=forward),
+                    patch(
+                        "sglang.srt.speculative.spec_utils.prepare_mamba_track_for_verify"
+                    ),
+                ):
+                    result = executor._forward_prepared_verify(
+                        batch=batch,
+                        verify_input=spec,
+                        seq_lens_cpu_backup=saved_lens,
+                        seq_lens_sum_backup=12,
+                    )
+                self.assertIs(batch.seq_lens_cpu, saved_lens)
+                self.assertEqual(batch.seq_lens_sum, 12)
+                self.assertIs(result.logits_output, logits)
+                self.assertEqual(result.can_run_cuda_graph, graph_eligible)
+                planned = load_batch if graph_eligible else init_metadata
+                other = init_metadata if graph_eligible else load_batch
+                planned.assert_called_once_with(forward)
+                other.assert_not_called()
 
 
 if __name__ == "__main__":
