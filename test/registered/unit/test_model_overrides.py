@@ -1648,6 +1648,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
 
         kimi_k3 = SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+        kimi_k31 = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
 
         def _view(**kw):
             defaults = dict(
@@ -1672,15 +1673,17 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         # FlashMLA decode means the cache is paged even though this pass still
         # sees page_size 1; off SAIL the FlashKDA backend is not an extra-buffer
         # backend, so the strategy still resolves to no_buffer.
-        self.assertFalse(
-            supports_mamba_cache_extra_buffer(
-                SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
+        with override_platform(is_sail=False):
+            for model in (kimi_k3, kimi_k31):
+                self.assertFalse(
+                    supports_mamba_cache_extra_buffer(
+                        SimpleNamespace(linear_attn_backend="flashkda"), model
+                    )
+                )
+            self.assertEqual(
+                _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
+                "no_buffer",
             )
-        )
-        self.assertEqual(
-            _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
-            "no_buffer",
-        )
         # The paging decision itself does not depend on the platform: the same
         # FlashMLA decode view gets the extra buffer on the triton backend.
         self.assertEqual(
@@ -1705,11 +1708,12 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     ),
                 )
             )
-            self.assertTrue(
-                supports_mamba_cache_extra_buffer(
-                    SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
+            for model in (kimi_k3, kimi_k31):
+                self.assertTrue(
+                    supports_mamba_cache_extra_buffer(
+                        SimpleNamespace(linear_attn_backend="flashkda"), model
+                    )
                 )
-            )
             self.assertEqual(
                 _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
                 "extra_buffer",

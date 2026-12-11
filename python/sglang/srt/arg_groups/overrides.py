@@ -468,10 +468,11 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
         return view.linear_attn_backend == "triton" or (
-            # SAIL's Kimi-K3 FlashKDA prefill writes tracked states through
+            # SAIL's Kimi FlashKDA prefill writes tracked states through
             # Triton, so its ping-pong snapshots stay valid there.
             get_platform().is_sail
-            and model_arch == "KimiK3ForConditionalGeneration"
+            and model_arch
+            in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
             and view.linear_attn_backend == "flashkda"
         )
     return False
