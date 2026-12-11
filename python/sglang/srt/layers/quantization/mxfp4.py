@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 from torch.nn.parameter import Parameter
@@ -464,20 +464,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self._mega_moe_mma_type = mega_moe_precision()
             self.use_deepgemm_mxfp4_w4a16_valu = False
             self.use_deepgemm_mxfp4_w4a16_mma = False
-        else:
+        elif _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                resolved_mxfp4_modes,
+            )
+
             (
+                self.use_deepgemm_mxfp4_w4a8,
                 self.use_deepgemm_mxfp4_w4a16_valu,
                 self.use_deepgemm_mxfp4_w4a16_mma,
-            ) = self._sail_w4a16_modes()
-        self.use_deepgemm_mxfp4_w4a8 = (
-            _is_sail
-            and self.use_deep_gemm
-            and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
-            and (get_moe_a2a_backend().is_none() or get_moe_a2a_backend().is_deepep())
-            and not (
-                self.use_deepgemm_mxfp4_w4a16_valu or self.use_deepgemm_mxfp4_w4a16_mma
-            )
-        )
+            ) = resolved_mxfp4_modes()
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
@@ -513,17 +509,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     "moe_runner_backend=flashinfer_mxfp4 requires SM90, SM100, "
                     "or SM120."
                 )
-
-    @staticmethod
-    def _sail_w4a16_modes() -> Tuple[bool, bool]:
-        """The W4A16 modes this platform resolved; both stay off elsewhere."""
-        if not _is_sail:
-            return False, False
-        from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-            resolved_w4a16_modes,
-        )
-
-        return resolved_w4a16_modes()
 
     @staticmethod
     def is_sail_deepgemm_moe_runner_backend_enabled() -> bool:

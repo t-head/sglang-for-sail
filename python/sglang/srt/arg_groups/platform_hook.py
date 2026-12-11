@@ -363,17 +363,12 @@ def handle_sail_backends(server_args: Any):
     if dsa_defaults:
         declare_resolution(server_args, "_handle_sail_backends", **dsa_defaults)
         logger.info("SAIL DSA decode defaults to flashmla_kv.")
-    # mega_moe_hook validates MegaMoE device and vendor API requirements.
-    valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
-    mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
     # The flags are not published yet, so hand the guard the values being
     # resolved. Its hardware half stays with the quant method: probing the device
     # or the DeepGEMM build here would fail before the model is even built.
-    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import validate_w4a16_modes
+    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import resolved_mxfp4_modes
 
-    validate_w4a16_modes(
-        valu_enabled,
-        mma_enabled,
+    resolved_mxfp4_modes(
         runner_backend=cfg.moe_runner_backend,
         a2a_backend=cfg.moe_a2a_backend,
         check_hardware=False,

@@ -168,6 +168,8 @@ class TestSailMxfp4(CustomTestCase):
             with (
                 self.subTest(sail=sail, backend=backend, enabled=enabled),
                 patch.object(mxfp4, "_is_sail", sail),
+                patch.object(sail_mxfp4, "get_device_sm", return_value=89),
+                patch.object(sail_mxfp4.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
                 get_flags().moe.override(
                     runner_backend=MoeRunnerBackend.DEEP_GEMM, a2a_backend=backend
                 ),
@@ -185,6 +187,46 @@ class TestSailMxfp4(CustomTestCase):
                 method = mxfp4.Mxfp4MoEMethod("experts")
                 self.assertEqual(method.use_deepgemm_mxfp4_w4a8, sail and enabled)
                 self.assertEqual(method.use_deep_gemm_w4a8, not sail)
+
+    def test_platform_validates_w4a8_combinations_before_hardware_init(self):
+        for runner, a2a, w4a16, auto_deepgemm, error in (
+            ("deep_gemm", "none", True, False, "mutually exclusive"),
+            ("deep_gemm", "mooncake", False, False, "none or deepep"),
+            ("marlin", "none", False, False, "requires --moe-runner-backend deep_gemm"),
+            ("auto", "none", False, False, "requires --moe-runner-backend deep_gemm"),
+            ("auto", "none", False, True, None),
+            ("auto", "deepep", False, False, None),
+            ("auto", "megamoe", False, False, None),
+        ):
+            seed = SimpleNamespace(moe_runner_backend=runner, moe_a2a_backend=a2a)
+            with (
+                self.subTest(
+                    runner=runner, a2a=a2a, w4a16=w4a16, auto_deepgemm=auto_deepgemm
+                ),
+                override_platform(is_sail=True),
+                envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(False),
+                envs.SGLANG_SAIL_DEEPGEMM_MOE.override(auto_deepgemm),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(True),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(w4a16),
+                patch(
+                    "sglang.srt.arg_groups.platform_hook.use_mla_backend",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.platform_hook.model_config_of",
+                    return_value=SimpleNamespace(hf_config={}),
+                ),
+                patch.object(
+                    sail_mxfp4,
+                    "get_device_sm",
+                    side_effect=AssertionError("startup validation probed hardware"),
+                ),
+            ):
+                if error is None:
+                    handle_sail_backends(seed)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_sail_backends(seed)
 
     def test_apply_routes_each_deep_gemm_flavor(self):
         """One DeepGEMM branch, three flavors: SAIL W4A16, SAIL FP4xFF4 and
@@ -315,16 +357,16 @@ class TestSailMxfp4(CustomTestCase):
             ),
         ):
             with self.assertRaisesRegex(ValueError, "mutually exclusive"):
-                sail_mxfp4.validate_w4a16_modes(True, True)
+                sail_mxfp4.validate_mxfp4_modes(True, True)
             for sm, mma in ((80, False), (89, True), (100, True)):
                 with (
                     self.subTest(sm=sm, mma=mma),
                     patch.object(sail_mxfp4, "get_device_sm", return_value=sm),
                 ):
-                    sail_mxfp4.validate_w4a16_modes(not mma, mma)
+                    sail_mxfp4.validate_mxfp4_modes(not mma, mma)
             with patch.object(sail_mxfp4, "get_device_sm", return_value=80):
                 with self.assertRaisesRegex(ValueError, "SM89"):
-                    sail_mxfp4.validate_w4a16_modes(False, True)
+                    sail_mxfp4.validate_mxfp4_modes(False, True)
 
     def test_megamoe_w4a16_uses_its_own_precision_not_regular_runner_guards(self):
         """Bypass regular runner guards but reject conflicting activation modes."""
@@ -333,7 +375,7 @@ class TestSailMxfp4(CustomTestCase):
                 self.subTest(backend=backend),
                 envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(True),
             ):
-                sail_mxfp4.validate_w4a16_modes(
+                sail_mxfp4.validate_mxfp4_modes(
                     True,
                     False,
                     runner_backend="auto",
@@ -345,9 +387,10 @@ class TestSailMxfp4(CustomTestCase):
                     envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(True),
                     self.assertRaisesRegex(ValueError, "mutually exclusive"),
                 ):
-                    sail_mxfp4.validate_w4a16_modes(
+                    sail_mxfp4.validate_mxfp4_modes(
                         True,
                         False,
+                        w4a8_enabled=True,
                         runner_backend="auto",
                         a2a_backend=backend,
                         check_hardware=False,
@@ -359,7 +402,7 @@ class TestSailMxfp4(CustomTestCase):
                 "Do not read the runtime backend without opt-in"
             ),
         ):
-            sail_mxfp4.validate_w4a16_modes(False, False, check_hardware=False)
+            sail_mxfp4.validate_mxfp4_modes(False, False, check_hardware=False)
 
     def test_mma_creates_direct_weights_without_bias(self):
         """64-alignment must not misuse Marlin's 128/256 padding or create an
