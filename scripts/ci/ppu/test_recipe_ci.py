@@ -12460,30 +12460,50 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
-    def test_deepgemm_publication_requires_trusted_source_and_passing_evidence(self):
-        # Even if a worker supplies an export, the trusted runner must decide
-        # whether that case can advance the protected snapshot.
-        for event, protected, same_sha, valid, expected_mode, publish in (
-            ("push", True, True, True, "refresh", True),
-            ("push", True, True, False, "refresh", False),
-            ("pull_request_target", True, True, True, "restore", False),
-            ("push", False, True, True, "restore", False),
-            ("push", True, False, True, "restore", False),
-            ("workflow_dispatch", False, True, True, "record", False),
-            ("workflow_dispatch", False, True, True, "refresh", False),
-            ("workflow_dispatch", False, True, False, "refresh", False),
-        ):
-            with (
-                self.subTest(
-                    event=event, mode=expected_mode, valid=valid, same_sha=same_sha
-                ),
-                tempfile.TemporaryDirectory() as tmp,
+    def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
+        from recipe_deepgemm_cache import keys, snapshot
+        from recipe_deepgemm_dispatch import branch_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scratch = root / "scratch"
+            scratch.mkdir(mode=0o700)
+            seeds = scratch / ".deepgemm-seeds-v2"
+            case = Path("a" * 64) / "ZW-M890P/8/glm-5.3"
+            shared = seeds / "protected" / case
+            topic = "topic/fix"
+            target = branch_dir(seeds / "dispatch", "refs/heads/" + topic) / case
+            sequence = itertools.count(1)
+
+            def run(
+                event,
+                mode,
+                restored,
+                used,
+                *,
+                branch=topic,
+                valid=True,
+                fork=False,
+                protected=False,
+                stale=False,
+                mismatched=False,
             ):
-                root = Path(tmp).resolve()
-                staging = root / "staging"
-                staging.mkdir(mode=0o700)
-                ws, _, tools, _, env, _ = self._setup_cluster_test_env(root, staging)
+                job = root / str(next(sequence))
+                staging = job / "staging"
+                staging.mkdir(mode=0o700, parents=True)
+                ws, _, tools, _, env, run_id = self._setup_cluster_test_env(
+                    job, staging
+                )
                 scripts = ws / "scripts/ci/ppu"
+                # Each run tests a distinct commit, including the PR fix.
+                subprocess.run(
+                    ["git", "commit", "-q", "--allow-empty", "-m", job.name],
+                    cwd=ws,
+                    check=True,
+                )
+                sha = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+                ).strip()
                 (scripts / "recipe_bundle.py").write_text("# verified separately\n")
                 (ws / "wheels").mkdir()
                 (ws / "wheels/recipe-manifest.json").write_text(
@@ -12491,47 +12511,53 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 )
                 (tools / "kubectl").write_text("#!/bin/sh\nexit 0\n")
                 (tools / "kubectl").chmod(0o755)
+                is_pr = event == "pull_request_target"
+                head = {
+                    "ref": branch,
+                    "sha": "f" * 40 if mismatched else sha,
+                    "repo": {"id": 22 if fork else 11},
+                }
+                event_path = job / "github-event.json"
+                event_path.write_text(
+                    json.dumps({"pull_request": {"head": head}} if is_pr else {})
+                )
                 env.update(
                     PPU_CI_SKIP_WHEEL_INSTALL="false",
+                    PPU_CI_SOURCE_SHA=sha,
+                    PPU_CI_K8S_HOST_SCRATCH_ROOT=str(scratch),
+                    PPU_CI_REF_TOKEN="test-read-only-token",
+                    GITHUB_RUN_ID=run_id + job.name,
                     GITHUB_EVENT_NAME=event,
-                    GITHUB_REF="refs/heads/release/v1.0.0",
-                    GITHUB_REF_PROTECTED=str(protected).lower(),
-                    GITHUB_SHA=env["PPU_CI_SOURCE_SHA"] if same_sha else "f" * 40,
+                    GITHUB_REPOSITORY_ID="11",
+                    GITHUB_EVENT_PATH=str(event_path),
+                    GITHUB_REF="refs/heads/" + ("release/v1.0.0" if is_pr else branch),
+                    GITHUB_REF_PROTECTED=str(protected or is_pr).lower(),
+                    GITHUB_SHA="f" * 40 if is_pr or mismatched else sha,
                 )
-                seeds = root / "scratch/.deepgemm-seeds-v2"
-                shared = seeds / "protected" / ("a" * 64) / "ZW-M890P/8/glm-5.3"
-
-                def add_kernel(cache, name):
-                    entry = cache / "cache" / name
-                    entry.mkdir(parents=True)
-                    (entry / "kernel.cu").write_text(name)
-                    (entry / "kernel.cubin").write_bytes(b"binary")
-
-                # Stub only the external GitHub branch lookup in this fixture.
+                # Stub only the remote ref lookup. A PR lookup must use the
+                # source branch and the tested SHA, independently of the base.
                 with (scripts / "recipe_deepgemm_dispatch.py").open("a") as stream:
                     stream.write(
-                        "\nbranch_head = lambda ref: os.environ['GITHUB_SHA']\n"
+                        f"\ndef branch_head(ref):\n"
+                        f"    assert ref == {'refs/heads/' + branch!r}\n"
+                        "    assert os.environ['PPU_CI_REF_TOKEN'] == 'test-read-only-token'\n"
+                        f"    return {('0' * 40 if stale else sha)!r}\n"
                     )
-                add_kernel(shared, "kernel.old")
-                from recipe_deepgemm_dispatch import branch_dir
-
-                branch = (
-                    branch_dir(seeds / "dispatch", env["GITHUB_REF"])
-                    / ("a" * 64)
-                    / "ZW-M890P/8/glm-5.3"
-                )
-                if event == "workflow_dispatch" and expected_mode == "refresh":
-                    add_kernel(branch, "kernel.old")
 
                 def simulate(outputs, worker, logs):
-                    self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], expected_mode)
-                    self.assertEqual(
-                        (ws / ".ppu-deepgemm-seed/cache/kernel.old").is_dir(),
-                        expected_mode != "record",
-                    )
-                    raw = next((root / "scratch").glob("cluster.*"))
-                    add_kernel(raw / "deepgemm-cache-export", "kernel.new")
-                    (raw / "deepgemm-cache-export/USED").write_text('["kernel.new"]')
+                    self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], mode)
+                    self.assertNotIn("PPU_CI_REF_TOKEN", worker)
+                    stage = ws / ".ppu-deepgemm-seed"
+                    self.assertEqual(keys(stage) if stage.exists() else set(), restored)
+                    raw = next(scratch.glob(f"cluster.{env['GITHUB_RUN_ID']}.1.*"))
+                    export = raw / "deepgemm-cache-export"
+                    export.mkdir()
+                    for key in used - restored:
+                        entry = export / "cache" / key
+                        entry.mkdir(parents=True)
+                        (entry / "kernel.cu").write_text(key)
+                        (entry / "kernel.cubin").write_bytes(b"binary")
+                    (export / "USED").write_text(json.dumps(sorted(used)))
                     (raw / "results").mkdir()
                     summary = dict(
                         outcome="pass",
@@ -12563,11 +12589,41 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 self.assertEqual(
                     fin.returncode, int(not valid), fin.stdout + fin.stderr
                 )
-                self.assertEqual((shared / "cache/kernel.new").exists(), publish)
-                self.assertEqual((shared / "cache/kernel.old").exists(), not publish)
-                if event == "workflow_dispatch":
-                    self.assertEqual((branch / "cache/kernel.new").exists(), valid)
-                    self.assertEqual((branch / "cache/kernel.old").exists(), not valid)
+
+            base = {"kernel.common", "kernel.base"}
+            first = {"kernel.common", "kernel.pr"}
+            fixed = {"kernel.common", "kernel.fix"}
+            pr = "pull_request_target"
+            manual = "workflow_dispatch"
+
+            run(manual, "record", set(), first, branch="topic/cold")
+            self.assertFalse(shared.exists())
+            run("push", "record", set(), base, protected=True)
+            self.assertEqual(snapshot(shared), base)
+            run(pr, "refresh", base, first, valid=False)
+            self.assertFalse(target.exists())
+            # A lock left by an interrupted first publication isn't a snapshot.
+            target.mkdir(parents=True)
+            (target / ".publish.lock").touch()
+            run(pr, "refresh", base, first)
+            self.assertEqual(keys(target), first)
+            run(pr, "refresh", first, fixed)
+            run(manual, "refresh", fixed, first)
+            run(pr, "refresh", first, first)
+            run(pr, "refresh", first, fixed, stale=True)
+            run(manual, "refresh", base, fixed, branch="topic/other")
+            run(pr, "refresh", fixed, set(), branch="topic/other")
+            run(manual, "refresh", set(), set(), branch="topic/other")
+            run(pr, "restore", base, fixed, fork=True)
+            run(pr, "restore", base, fixed, mismatched=True)
+            run("push", "restore", base, fixed)
+            run("push", "restore", base, fixed, protected=True, mismatched=True)
+            self.assertEqual(snapshot(target), first)
+            self.assertEqual(keys(shared), base)
+            run("push", "refresh", base, fixed, protected=True, valid=False)
+            self.assertEqual(snapshot(shared), base)
+            run("push", "refresh", base, fixed, protected=True)
+            self.assertEqual(snapshot(shared), fixed)
 
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,

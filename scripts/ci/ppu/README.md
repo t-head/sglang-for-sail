@@ -264,13 +264,18 @@ in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/`.
 Each worker gets a private copy. DeepGEMM checks each generated kernel key
 and compiles missing keys locally.
 
-| Run | Scope | Behavior |
+| Run | Restore from | Publish to on success |
 | --- | --- | --- |
-| PR | `protected` | Restore when available. Local additions expire with the Pod. |
-| Protected branch push testing the pushed SHA | `protected` | Keep only keys used by this successful case. |
-| Manual dispatch testing its own branch SHA | `dispatch/<hash-of-ref>` | Keep only keys used by this successful case. Delete the branch cache when the branch is removed. |
+| Protected push testing the pushed commit | `protected` | `protected` |
+| Approved same-repository PR or manual dispatch testing its own branch commit | Source branch's `dispatch/<hash-of-ref>`, falling back to `protected` on its first run | Source branch's `dispatch/<hash-of-ref>` |
+| Fork PR | `protected` | Worker-private cache only |
 
-For both kinds of publication, the Linux worker uses inotify to observe which restored
+When both snapshots are absent, the branch starts cold. Once it publishes,
+later manual runs and PR updates on that branch use its snapshot, including
+a committed empty snapshot. A PR uses its approved head repository, ref and
+commit. Different branches and forks with the same name have isolated writes.
+
+For each publication, the Linux worker uses inotify to observe which restored
 kernel binaries the recipe opens across all ranks. It exports the names of
 those hits and any new compilations, copying only the new source/binary pairs.
 A successful case can retire unused keys even when it compiled nothing. A
@@ -289,7 +294,7 @@ The default branch forwards GitHub branch deletion events to
 `ppu-deepgemm-cleanup.yml` on the release branch. The cleanup job hashes the
 full `refs/heads/...` name and removes only the matching dispatch directory
 across all images and models. It skips tags and branches that already exist
-again. Branch lookup errors stop cleanup. A dispatch publisher checks that
+again. Branch lookup errors stop cleanup. A branch publisher checks that
 the ref still points at its tested commit under the same lifecycle lock, so
 a late job cannot recreate a deleted branch's cache. This requires shared
 storage supporting cross-runner file locks and atomic rename.

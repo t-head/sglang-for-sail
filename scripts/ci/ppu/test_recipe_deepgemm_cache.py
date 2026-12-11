@@ -142,7 +142,13 @@ class DeepGemmSeedTest(unittest.TestCase):
             self.assertTrue(target.exists())
             branches.delete_branch(self.root, event)
             branches.delete_branch(self.root, event)
-            with patch.dict(os.environ, GITHUB_REF=ref, GITHUB_SHA="a" * 40):
+            with patch.dict(
+                os.environ,
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                GITHUB_REF=ref,
+                GITHUB_SHA="a" * 40,
+                PPU_CI_SOURCE_SHA="a" * 40,
+            ):
                 with self.assertRaises(ValueError):
                     dg.publish(
                         other / "image/board/8/model", target / "image/board/8/model"

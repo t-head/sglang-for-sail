@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 from contextlib import contextmanager
+from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -25,6 +26,29 @@ def branch_dir(dispatch, ref):
     if not ref.startswith("refs/heads/") or not ref.removeprefix("refs/heads/"):
         raise ValueError("expected full branch ref")
     return dispatch / hashlib.sha256(ref.encode()).hexdigest()
+
+
+def tested_branch():
+    """Return the same-repository branch whose exact commit the worker tests."""
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    tested_sha = os.environ["PPU_CI_SOURCE_SHA"]
+    if event == "workflow_dispatch":
+        ref = os.environ.get("GITHUB_REF", "")
+        if ref.startswith("refs/heads/") and os.environ.get("GITHUB_SHA") == tested_sha:
+            return ref
+    elif event == "pull_request_target":
+        # GITHUB_REF and GITHUB_SHA identify the base for this event.
+        with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
+            head = json.load(stream)["pull_request"]["head"]
+        repo_id = (head.get("repo") or {}).get("id")
+        if (
+            repo_id
+            and str(repo_id) == os.environ.get("GITHUB_REPOSITORY_ID")
+            and head["sha"] == tested_sha
+            and head["ref"]
+        ):
+            return "refs/heads/" + head["ref"]
+    return None
 
 
 def branch_head(ref):
@@ -52,15 +76,19 @@ def branch_guard(target, *, publishing):
         dispatch = directory.parent
         if dispatch.name != "dispatch" or dispatch.parent.name != ".deepgemm-seeds-v2":
             continue
-        ref = os.environ["GITHUB_REF"]
-        if directory != branch_dir(dispatch, ref) or dispatch.resolve() != dispatch:
+        ref = tested_branch()
+        if (
+            not ref
+            or directory != branch_dir(dispatch, ref)
+            or dispatch.resolve() != dispatch
+        ):
             raise ValueError("invalid branch cache destination")
         dispatch.mkdir(mode=0o700, parents=True, exist_ok=True)
         with lock(dispatch / ".branches.lock", exclusive=False):
             # A job already running when its branch was deleted must not
             # recreate the directory after cleanup.
-            if publishing and branch_head(ref) != os.environ["GITHUB_SHA"]:
-                raise ValueError("dispatch branch no longer points at this revision")
+            if publishing and branch_head(ref) != os.environ["PPU_CI_SOURCE_SHA"]:
+                raise ValueError("source branch no longer points at this revision")
             yield
         return
     yield
@@ -87,3 +115,11 @@ def delete_branch(root, event):
         # Keep the exact path retryable if removal is interrupted.
         shutil.rmtree(target)
     print("Removed deleted branch's DeepGEMM cache.")
+
+
+if __name__ == "__main__":
+    ref = tested_branch()
+    if ref:
+        print(branch_dir(Path("dispatch"), ref))
+    elif os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target":
+        print("protected")

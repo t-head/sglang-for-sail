@@ -5,7 +5,7 @@ umask 077
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export SCRIPT_DIR
-# Only the trusted dispatch publisher needs the read-only branch lookup token.
+# Only the trusted branch publisher needs the read-only branch lookup token.
 ref_lookup_token=${PPU_CI_REF_TOKEN:-}
 unset PPU_CI_REF_TOKEN
 subcmd=${1:-}
@@ -801,23 +801,30 @@ PY
           "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]; then
         seed_scope=""
         case "${GITHUB_EVENT_NAME:-}" in
-            push|pull_request_target) seed_scope=protected ;;
-            workflow_dispatch)
-                if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" &&
-                      "${GITHUB_REF:-}" == refs/heads/* ]]; then
-                    seed_scope="dispatch/$(printf '%s' "$GITHUB_REF" | sha256sum | cut -d ' ' -f 1)"
-                fi
+            push) seed_scope=protected ;;
+            workflow_dispatch|pull_request_target)
+                seed_scope=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_dispatch.py") || seed_scope=""
                 ;;
         esac
         if [[ -n "$seed_scope" ]]; then
             # Within a pinned runtime and board, DeepGEMM checks each JIT
             # artifact against the generated kernel and compiler signature.
-            seed_path="$root/.deepgemm-seeds-v2/$seed_scope/${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
+            seed_root="$root/.deepgemm-seeds-v2"
+            seed_case="${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
+            seed_target="$seed_root/$seed_scope/$seed_case"
+            seed_path="$seed_target"
+            # A failed first publish can leave only its lock. A committed empty
+            # snapshot has CURRENT, while legacy snapshots have a cache directory.
+            if [[ "$seed_scope" == dispatch/* && ! -L "$seed_target" &&
+                  ! -e "$seed_target/CURRENT" && ! -L "$seed_target/CURRENT" &&
+                  ! -e "$seed_target/cache" && ! -L "$seed_target/cache" ]]; then
+                seed_path="$seed_root/protected/$seed_case"
+            fi
             seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
             can_publish=false
-            if [[ "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] &&
-                { [[ "$seed_scope" == dispatch/* ]] ||
-                  [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true ]]; }; then
+            if [[ "$seed_scope" == dispatch/* ]] ||
+                [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true &&
+                   "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]]; then
                 can_publish=true
             fi
             if [[ ! -e "$seed_stage" && ! -L "$seed_stage" && ! -L "$seed_path" ]]; then
@@ -835,7 +842,7 @@ PY
                     PPU_CI_DEEPGEMM_SEED_MODE=record
                 fi
                 case "$PPU_CI_DEEPGEMM_SEED_MODE" in
-                    record|refresh) deepgemm_seed_publish="$seed_path" ;;
+                    record|refresh) deepgemm_seed_publish="$seed_target" ;;
                 esac
             fi
         fi
