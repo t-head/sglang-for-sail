@@ -19,13 +19,17 @@ register_ppu_ci(est_time=30, suite="extra-test-1-gpu-ppu")
 class TestFusedMarkov(CustomTestCase):
     def test_w2_add_rounds_bias_and_preserves_inputs(self):
         torch.manual_seed(7133)
-        for rows, vocab in ((3, 1153), (64, 129280)):
-            with self.subTest(rows=rows, vocab=vocab):
+        for rows, vocab, dtype in (
+            (3, 1153, torch.bfloat16),
+            (64, 129280, torch.bfloat16),
+            (64, 129280, torch.float32),
+        ):
+            with self.subTest(rows=rows, vocab=vocab, dtype=dtype):
                 x = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16) / 16
                 w = torch.randn(vocab, 256, device="cuda", dtype=torch.bfloat16) / 16
-                base = torch.randn(
-                    rows, 3 * vocab, device="cuda", dtype=torch.bfloat16
-                )[:, :vocab]
+                base = torch.randn(rows, 3 * vocab, device="cuda", dtype=dtype)[
+                    :, :vocab
+                ]
                 before = base.clone()
                 ref = base.float() + torch.nn.functional.linear(x, w).float()
                 got = markov_w2_accumulate(base, x, w)

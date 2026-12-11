@@ -15,6 +15,9 @@ from sglang.kernels.ops.speculative.dspark.compact_draft import (
     filter_markov_and_save_probs,
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.kernels.ops.speculative.dspark.draft_unsorted_candidates import (
+    _filter_unsorted_weights,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_npu, is_sail
 
@@ -89,24 +92,30 @@ def markov_sample_topk(
         assert corrected_logits.dtype == step_dtype
         corrected = corrected_logits
     k = min(force_topk, width)
-    if (
-        _is_sail
-        and corrected.is_cuda
-        and corrected.dtype == torch.float32
-        and k == 1024
-        and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get()
-    ):
-        # Markov filtering and sampling use score order on the shortlist.
-        values, indices = ppu_deepselect_topk(corrected, k, sorted=True)
-    else:
-        values, indices = torch.topk(corrected, k, dim=-1, sorted=True)
-    if (
+    compact_ppu = (
         _is_sail
         and compact_out is not None
         and corrected.is_cuda
         and corrected.dtype == torch.float32
         and k == 1024
-    ):
+    )
+    use_deepselect = (
+        _is_sail
+        and corrected.is_cuda
+        and corrected.dtype == torch.float32
+        and k == 1024
+        and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get()
+    )
+    unsorted = (
+        compact_ppu
+        and use_deepselect
+        and envs.SGLANG_DSPARK_PPU_UNSORTED_DRAFT_TOPK.get()
+    )
+    if use_deepselect:
+        values, indices = ppu_deepselect_topk(corrected, k, sorted=not unsorted)
+    else:
+        values, indices = torch.topk(corrected, k, dim=-1, sorted=True)
+    if compact_ppu:
         tokens = torch.empty((len(values),), device=values.device, dtype=torch.int64)
         _filter_and_sample_compact[(len(values),)](
             corrected,
@@ -128,6 +137,7 @@ def markov_sample_topk(
             step,
             k,
             triton.next_power_of_2(k),
+            UNSORTED=unsorted,
             num_warps=4,
         )
         return tokens
@@ -210,6 +220,7 @@ def _filter_and_sample_compact(
     STEP: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
+    UNSORTED: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     i = tl.arange(0, BLOCK)
@@ -252,43 +263,66 @@ def _filter_and_sample_compact(
         tl.store(Tokens + row, best_id.to(tl.int64))
     else:
         scaled = tl.div_rn(v, temp)
-        weights = tl.exp(scaled - tl.max(scaled, 0))
-        probs = tl.div_rn(weights, tl.sum(weights, 0))
-        cdf = tl.cumsum(probs, 0)
-        prev = tl.gather(cdf, tl.maximum(i - 1, 0), 0)
         request_k, request_p = tl.load(Ks + row), tl.load(Ps + row)
-        keep = valid & (
-            (i == 0)
-            | (
-                ((request_p >= 1.0) | (prev < request_p))
-                & ((request_k <= 0) | (i < request_k))
+        if UNSORTED:
+            _, _, q, _ = _filter_unsorted_weights(
+                scaled, request_p, request_k, i, K, BLOCK, DRAFT_RADIX4=True
             )
-        )
-        q = tl.where(keep, weights, 0.0)
-        q = tl.div_rn(q, tl.sum(q, 0))
+        else:
+            weights = tl.exp(scaled - tl.max(scaled, 0))
+            probs = tl.div_rn(weights, tl.sum(weights, 0))
+            cdf = tl.cumsum(probs, 0)
+            prev = tl.gather(cdf, tl.maximum(i - 1, 0), 0)
+            keep = valid & (
+                (i == 0)
+                | (
+                    ((request_p >= 1.0) | (prev < request_p))
+                    & ((request_k <= 0) | (i < request_k))
+                )
+            )
+            q = tl.where(keep, weights, 0.0)
+        total = tl.sum(q, 0)
         tl.store(OutIds + row * OS + i, ids, valid)
-        tl.store(OutProbs + row * OS + i, q, valid)
-        # Same shortlist-position Philox counters and Gumbel-max transform
-        # as MarkovSampleStep; no candidate sorting or RNG policy change.
-        quad = tl.arange(0, BLOCK // 4)
-        lane = tl.zeros([BLOCK // 4], tl.int64)
-        w0, w1, w2, w3 = tl.philox(
-            KEY,
-            quad.to(tl.uint32),
-            (lane + row).to(tl.uint32),
-            (lane + STEP).to(tl.uint32),
-            ((lane + tl.load(Offset)) & 0xFFFFFFFF).to(tl.uint32),
-            10,
-        )
-        bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
-        uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
-        noise = -libdevice.log1p(-uniform)
-        score = tl.where(keep, v, -float("inf")) / temp - tl.log(noise)
-        nan = valid & (score != score)
-        has_nan = tl.sum(nan.to(tl.int32), 0) > 0
-        maximum = tl.max(tl.where(valid & ~nan, score, -float("inf")), 0)
-        wins = tl.where(has_nan, nan, valid & (score == maximum))
-        slot = tl.min(tl.where(wins, i, 2147483647), 0)
+        tl.store(OutProbs + row * OS + i, tl.div_rn(q, total), valid)
+        if UNSORTED:
+            # One categorical draw over unsorted slots. Keep the existing
+            # row/step/replay Philox coordinates, but no per-slot Gumbel pass.
+            bits, _, _, _ = tl.philox(
+                KEY,
+                tl.full((), 0, tl.uint32),
+                row.to(tl.uint32),
+                tl.full((), STEP, tl.uint32),
+                (tl.load(Offset) & 0xFFFFFFFF).to(tl.uint32),
+                10,
+            )
+            draw = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            cdf = tl.cumsum(q, 0)
+            target = draw * total
+            support = valid & (q > 0.0)
+            slot = tl.min(tl.where(support & (cdf > target), i, 2147483647), 0)
+            # float32 rounding may put a draw exactly on the upper endpoint.
+            slot = tl.where(slot < K, slot, tl.max(tl.where(support, i, 0), 0))
+        else:
+            # Preserve the legacy shortlist-position Gumbel sampling exactly.
+            quad = tl.arange(0, BLOCK // 4)
+            lane = tl.zeros([BLOCK // 4], tl.int64)
+            w0, w1, w2, w3 = tl.philox(
+                KEY,
+                quad.to(tl.uint32),
+                (lane + row).to(tl.uint32),
+                (lane + STEP).to(tl.uint32),
+                ((lane + tl.load(Offset)) & 0xFFFFFFFF).to(tl.uint32),
+                10,
+            )
+            bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+            uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            noise = -libdevice.log1p(-uniform)
+            score = tl.where(keep, v, -float("inf")) / temp - tl.log(noise)
+            nan = valid & (score != score)
+            has_nan = tl.sum(nan.to(tl.int32), 0) > 0
+            maximum = tl.max(tl.where(valid & ~nan, score, -float("inf")), 0)
+            wins = tl.where(has_nan, nan, valid & (score == maximum))
+            slot = tl.min(tl.where(wins, i, 2147483647), 0)
         token = tl.sum(tl.where(i == slot, ids, 0), 0)
         tl.store(Tokens + row, token.to(tl.int64))
 

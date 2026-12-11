@@ -621,6 +621,8 @@ class Envs:
     SGLANG_DSPARK_FORCE_TOPK = EnvInt(0)
     # Use unsorted DeepSelect FP32 and a threshold sampler for PPU target Verify.
     SGLANG_DSPARK_PPU_UNSORTED_TOPK = EnvBool(False)
+    # Use unordered DeepSelect candidates only in the compact PPU Draft path.
+    SGLANG_DSPARK_PPU_UNSORTED_DRAFT_TOPK = EnvBool(False)
     # Carry the normalized Draft shortlist into forced Verify acceptance.
     SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS = EnvBool(False)
     # Use sorted PPU DeepSelect FP32 for forced Draft K1024 and returned Top-5.

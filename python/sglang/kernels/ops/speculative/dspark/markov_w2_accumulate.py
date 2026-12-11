@@ -59,7 +59,10 @@ def markov_w2_accumulate(base, embedding, weight):
     assert base.stride(1) == embedding.stride(1) == weight.stride(1) == 1
     # A separate output preserves base logits across Graph replay and consumers.
     out = torch.empty(base.shape, device=base.device, dtype=torch.float32)
-    _markov_w2_accumulate[(triton.cdiv(rows, 16), triton.cdiv(vocab, 128))](
+    # Reuse each W2 weight tile across all 64 rows in the full Draft bucket.
+    bm, bk = (64, 64) if rows == 64 else (16, 32)
+    launch = {"num_stages": 2} if rows == 64 else {}
+    _markov_w2_accumulate[(triton.cdiv(rows, bm), triton.cdiv(vocab, 128))](
         embedding,
         weight,
         base,
@@ -71,9 +74,10 @@ def markov_w2_accumulate(base, embedding, weight):
         base.stride(0),
         embedding.shape[1],
         True,
-        16,
+        bm,
         128,
-        32,
+        bk,
         num_warps=4,
+        **launch,
     )
     return out
