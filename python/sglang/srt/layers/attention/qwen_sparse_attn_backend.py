@@ -42,6 +42,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fp4_kv_gather_paged_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
+    resolve_qsa_physical_slots,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
@@ -1798,6 +1799,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         max_seqlen_q: int = 1,
         *,
         row_to_batch: Optional[torch.Tensor] = None,
+        use_fused_slot_mapping: bool = False,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
@@ -1830,9 +1832,30 @@ class QwenSparseAttnBackend(AttentionBackend):
                 flash_attn_with_kvcache=flash_attn_with_kvcache,
             ).reshape(rows, -1)
         # Logical token indices -> physical pool slots, one row per query row.
-        # Eager metadata owns the slot table; graph replay owns a persistent
-        # request-pool mapping instead. Reuse both paths' row-length mask.
-        slots = self._logical_to_physical(topk_indices, metadata).contiguous()
+        # Graph replay follows each query's sequence ID to its current request.
+        sequence_ids = metadata.token_to_batch_idx
+        if metadata.is_cuda_graph:
+            slot_table = metadata.req_to_token
+            req_pool_indices = metadata.row_req_pool_indices
+        else:
+            slot_table = metadata.token_slot_table
+            req_pool_indices = None
+        if (
+            use_fused_slot_mapping
+            and topk_indices.is_cuda
+            and slot_table is not None
+            and (not metadata.is_cuda_graph or req_pool_indices is not None)
+            and slot_table.shape[1] > 0
+        ):
+            slots = resolve_qsa_physical_slots(
+                topk_indices,
+                metadata.sequence_lengths,
+                sequence_ids,
+                slot_table,
+                req_pool_indices,
+            )
+        else:
+            slots = self._logical_to_physical(topk_indices, metadata).contiguous()
         total_slots, num_kv_heads, head_dim = k_buffer.shape
         output = flash_attn_with_kvcache(
             q=q.contiguous(),
@@ -1960,6 +1983,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     cu_seqlens_q,
                     max(extend_lens, default=1),
+                    use_fused_slot_mapping=(
+                        not metadata.is_cuda_graph
+                        and envs.SGLANG_SAIL_QSA_FA3_FUSED_SLOTS.get()
+                    ),
                 )
                 return self._pad_extend_output(output, num_output_rows)
         if not any(prefix_lens) and fp4_kv is None:
@@ -2575,6 +2602,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 cu_seqlens_q,
                 max_seqlen_q=1,
+                use_fused_slot_mapping=envs.SGLANG_SAIL_QSA_FA3_FUSED_SLOTS.get(),
             )
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
