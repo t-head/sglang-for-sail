@@ -623,7 +623,7 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == 2a1f24b694d4431ea3822f10d0a9ae3d7ece70b2 ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -790,6 +790,20 @@ PY
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
 
+    # NAS roots are read-only in worker Pods. Allow writes only to this task's scratch directory.
+    worker_artifact_host="$raw"
+    if [[ "$worker_artifact_host" == /mnt/wl_nas/* ]]; then
+        # Worker nodes use /wl_nas as the host path for both mount aliases.
+        worker_artifact_host="/wl_nas/${worker_artifact_host#/mnt/wl_nas/}"
+    fi
+    if [[ "$worker_artifact_host" != /* || "$worker_artifact_host" == *[:,$'\r\n']* ||
+          "$PPU_CI_WORKER_ARTIFACT_DIR" != /* || "$PPU_CI_WORKER_ARTIFACT_DIR" == *[:,$'\r\n']* ]]; then
+        phase runner_preflight
+        echo "::error::Invalid worker artifact mount path" >&3
+        exit 2
+    fi
+    export INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}${worker_artifact_host}:${PPU_CI_WORKER_ARTIFACT_DIR}:rw"
+
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
 import os
@@ -884,6 +898,7 @@ PY
         "${INPUT_HOST_VOLUMES:-}" \
         "$log_dir" \
         "$raw" \
+        "$worker_artifact_host" \
         "$root" \
         "$pod_root" \
         "$stage_root" \

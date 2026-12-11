@@ -78,7 +78,7 @@ from recipe_runner import (
 from recipe_select import cluster_width, select
 from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
-CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
+CI_INFRA_PIN = "2a1f24b694d4431ea3822f10d0a9ae3d7ece70b2"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
 
 
@@ -12465,6 +12465,109 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
+
+    def test_prepare_mounts_and_masks_worker_artifacts(self):
+        for tier, nas_alias in (
+            ("fast_sanity", False),
+            ("fast_sanity", True),
+            ("legacy", False),
+        ):
+            with (
+                self.subTest(tier=tier, nas_alias=nas_alias),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp).resolve()
+                ws, _, _, gh_out, env, _ = self._setup_cluster_test_env(
+                    root, root / "staging"
+                )
+                env["TIER"] = tier
+                if tier == "legacy":
+                    (ws / "wheels").mkdir()
+                    env.update(
+                        PPU_CI_SKIP_WHEEL_INSTALL="false",
+                        PPU_CI_RUNTIME_IMAGE="registry.example.com/ppu/worker:ci",
+                        PPU_CI_TARGET_MODEL_PATH=str(root / "target"),
+                        PPU_CI_EAGLE3_MODEL_PATH=str(root / "eagle3"),
+                        PPU_CI_DFLASH_MODEL_PATH=str(root / "dflash"),
+                        PPU_CI_EVAL_CACHE=str(root / "eval"),
+                    )
+                if nas_alias:
+                    # Substitute the runner's NAS path after opening the local launcher log.
+                    bash_env = root / "mock-nas-path.sh"
+                    bash_env.write_text(
+                        """trap '
+    if [[ -n "${raw:-}" && -f "$raw/launcher.log" ]]; then
+        raw="/mnt/wl_nas/test-scratch/${raw##*/}"
+        trap - DEBUG
+        unset BASH_ENV
+    fi
+' DEBUG
+""",
+                        encoding="utf-8",
+                    )
+                    env["BASH_ENV"] = str(bash_env)
+                    env["PPU_CI_K8S_PRIVATE_WORKER_ROOT"] = "/mnt/wl_nas/test-scratch"
+
+                prep = subprocess.run(
+                    ["bash", "scripts/ci/ppu/run_recipe_cluster.sh", "--prepare"],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                (local_raw,) = (root / "scratch").glob("cluster.*")
+                self.assertEqual(
+                    prep.returncode, 0, (local_raw / "launcher.log").read_text()
+                )
+                outputs = _parse_github_output(gh_out)
+                self.assertEqual(outputs["ready"], "true")
+                worker_root = env["PPU_CI_K8S_PRIVATE_WORKER_ROOT"]
+                pod_artifacts = f"{worker_root}/{local_raw.name}"
+                host_artifacts = (
+                    f"/wl_nas/test-scratch/{local_raw.name}"
+                    if nas_alias
+                    else str(local_raw)
+                )
+                worker_env = _parse_extra_env(outputs["extra_env"])
+                self.assertEqual(
+                    worker_env["PPU_CI_WORKER_ARTIFACT_DIR"], pod_artifacts
+                )
+                rw_mount = f"{host_artifacts}:{pod_artifacts}:rw"
+                volumes = rw_mount
+                masks = prep.stdout.splitlines()
+                if tier != "legacy":
+                    jit_root = env["PPU_CI_JIT_ROOT"]
+                    volumes = f"{jit_root}:/recipe-jit,{rw_mount}"
+                    self.assertIn(f"::add-mask::{jit_root}", masks)
+                self.assertEqual(outputs["host_volumes"], volumes)
+                for value in (volumes, host_artifacts, pod_artifacts):
+                    self.assertIn(f"::add-mask::{value}", masks)
+
+    def test_prepare_rejects_delimiters_in_worker_mount_paths(self):
+        for key in ("PPU_CI_K8S_HOST_SCRATCH_ROOT", "PPU_CI_K8S_PRIVATE_WORKER_ROOT"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ws, _, _, gh_out, env, _ = self._setup_cluster_test_env(
+                    root, root / "staging"
+                )
+                invalid = root / "invalid:mount"
+                invalid.mkdir(mode=0o700)
+                env[key] = str(invalid)
+                prep = subprocess.run(
+                    ["bash", "scripts/ci/ppu/run_recipe_cluster.sh", "--prepare"],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(prep.returncode, 2, prep.stdout + prep.stderr)
+                self.assertIn(
+                    "::error::Invalid worker artifact mount path", prep.stdout
+                )
+                self.assertNotIn(str(invalid), prep.stdout + prep.stderr)
+                self.assertFalse(_parse_github_output(gh_out))
 
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,
