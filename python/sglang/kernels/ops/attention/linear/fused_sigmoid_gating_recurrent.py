@@ -254,6 +254,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     USE_GDC: tl.constexpr = False,
     MATCH_CUTEDSL_DECODE: tl.constexpr = False,
     ROUND_STATE_TO_BF16: tl.constexpr = False,
+    # Match the input-dtype sigmoid materialized by packed GDN decode: round
+    # beta through b's dtype before the delta-rule update, so verify aligns
+    # with serial decode's precision boundary.
+    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -424,6 +428,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             b_beta = b_b
         else:
             b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+            if ROUND_BETA_TO_INPUT_DTYPE:
+                b_beta = b_beta.to(b.dtype.element_ty).to(tl.float32)
 
         # fused ring-write: stash this step's raw inputs + in-kernel gate/beta
         # into the per-slot ring for the commit fold to replay. Must sit here --
@@ -635,6 +641,9 @@ def fused_sigmoid_gating_delta_rule_update(
     # decays and updates through FMA, and a BF16 state pool is rounded after
     # every token.
     match_cutedsl_decode: bool = False,
+    # Match the input-dtype sigmoid materialized by packed GDN decode.
+    round_beta_to_input_dtype: bool = False,
+    round_state_to_bf16: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -756,9 +765,10 @@ def fused_sigmoid_gating_delta_rule_update(
     # writes BF16 after every token and reloads FP32 for the next recurrence;
     # its FP32 path has no such rounding boundary. Keep CuTe math parity and
     # state-persistence precision as separate compile-time choices.
-    round_state_to_bf16 = match_cutedsl_decode and (
-        initial_state_source is None or initial_state_source.dtype == torch.bfloat16
-    )
+    if match_cutedsl_decode:
+        round_state_to_bf16 = (
+            initial_state_source is None or initial_state_source.dtype == torch.bfloat16
+        )
 
     # Keep the full target layout/ReplaySSM guards. Older PLA builds require
     # FP32 state; unsupported state dtypes continue through the Triton path.
@@ -901,6 +911,7 @@ def fused_sigmoid_gating_delta_rule_update(
         SPLIT_N_HV_GRID=split_n_hv_grid,
         MATCH_CUTEDSL_DECODE=match_cutedsl_decode,
         ROUND_STATE_TO_BF16=round_state_to_bf16,
+        ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,

@@ -71,6 +71,7 @@ def attention_input_scope(
     for name in (
         "q_rope",
         "topk_indices",
+        "output_gate",
         "rel_bias",
         "q_descale",
         "head_gate",

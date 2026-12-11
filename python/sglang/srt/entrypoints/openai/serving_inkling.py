@@ -56,7 +56,7 @@ class InklingChatEncodingAdapter:
         self._default_reasoning_effort = get_default_reasoning_effort()
         load_tml_renderers()
         if tokenizer is not None:
-            _check_served_tokenizer(tokenizer)
+            check_served_tokenizer(tokenizer)
         parsers = {reasoning_parser, tool_call_parser} - {None}
         if "inkling" in parsers and parsers != {"inkling"}:
             # The token parser emits Inkling calls while constraints would come
@@ -322,6 +322,11 @@ def _check_served_tokenizer(tokenizer: Any) -> None:
             "The served tokenizer disagrees with tml-renderers' o200k_base_chat on "
             f"{', '.join(mismatched)}; Inkling prompts and outputs would be misencoded."
         )
+
+
+# Public alias for the tokenizer check, matching the upstream inkling adapter
+# surface that callers and tests patch under this name.
+check_served_tokenizer = _check_served_tokenizer
 
 
 def _pop_assistant_prefix(
