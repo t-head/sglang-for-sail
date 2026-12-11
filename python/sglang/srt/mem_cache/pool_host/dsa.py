@@ -454,6 +454,8 @@ class DSAIndexerPoolHost(HostKVCache):
                     None,
                     host_indices,
                     device_indices,
+                    # These are logical IDs from the precomputed binding,
+                    # including the full target-layer offset for packed MTP.
                     draft_layer_id,
                     io_backend,
                     is_draft=True,

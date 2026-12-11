@@ -1,5 +1,7 @@
 import inspect
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -15,6 +17,7 @@ from sglang.test.ci.ci_register import (
     register_cuda_ci,
     register_ppu_ci,
 )
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=9, suite="base-b-test-1-gpu-small-amd")
@@ -54,6 +57,86 @@ class TestDSAOffloadSignatures(unittest.TestCase):
             with self.subTest(method_name=method_name):
                 signature = inspect.signature(getattr(DSATokenToKVPool, method_name))
                 self.assertIn("mamba_indices", signature.parameters)
+
+
+class TestDSAPackedDraftLayers(CustomTestCase):
+    def test_sharded_target_and_draft_round_trip(self):
+        for target_layers in (tuple(range(20, 30)), (20, 22)):
+            with self.subTest(target_layers=target_layers):
+                target = SimpleNamespace(
+                    layer_num=78,
+                    layer_shard_enabled=True,
+                    index_k_with_scale_buffer=[
+                        torch.full((2, 8), i) for i in range(78)
+                    ],
+                )
+                drafts = tuple(
+                    SimpleNamespace(
+                        index_k_with_scale_buffer=[torch.full((2, 8), 100 + depth)]
+                    )
+                    for depth in range(2)
+                )
+                host = object.__new__(DSAIndexerPoolHost)
+                host.device_pool = target
+                host._layer_sharded = True
+                host._live_target_layers = list(target_layers)
+                host._draft_device_layer_ids = [
+                    target.layer_num + depth for depth in range(len(drafts))
+                ]
+                host._device_to_host_layer = {
+                    layer: row
+                    for row, layer in enumerate(
+                        [*target_layers, *host._draft_device_layer_ids]
+                    )
+                }
+                host.target_layer_num = len(target_layers)
+                host.packed_device_index_buffers = [
+                    target.index_k_with_scale_buffer[layer] for layer in target_layers
+                ] + [draft.index_k_with_scale_buffer[0] for draft in drafts]
+                host.layout = "layer_first"
+                host.indexer_page_stride_size = 64
+                host.index_k_with_scale_buffer = torch.zeros(
+                    (len(target_layers) + len(drafts), 2, 8), dtype=torch.int64
+                )
+                host._get_indexer_page_indices = lambda h, d: (h, d)
+
+                def transfer(
+                    *, src_layers, dst_layers, src_indices, dst_indices, **kwargs
+                ):
+                    for src, dst in zip(src_layers, dst_layers):
+                        dst[dst_indices] = src[src_indices]
+
+                indices = torch.tensor([0, 1])
+                with patch(
+                    "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_direct",
+                    transfer,
+                    create=True,
+                ):
+                    host.backup_from_device_all_layer(
+                        target, indices, indices, "direct"
+                    )
+                    expected = torch.stack(
+                        [
+                            target.index_k_with_scale_buffer[layer]
+                            for layer in target_layers
+                        ]
+                        + [draft.index_k_with_scale_buffer[0] for draft in drafts]
+                    )
+                    torch.testing.assert_close(host.index_k_with_scale_buffer, expected)
+                    for depth, draft in enumerate(drafts):
+                        draft.index_k_with_scale_buffer[0].zero_()
+                        host.load_to_device_per_layer(
+                            draft,
+                            indices,
+                            indices,
+                            target.layer_num + depth,
+                            "direct",
+                            is_draft=True,
+                        )
+                        torch.testing.assert_close(
+                            draft.index_k_with_scale_buffer[0],
+                            torch.full((2, 8), 100 + depth),
+                        )
 
 
 class TestDSAHiCacheTransfer(unittest.TestCase):
