@@ -1,0 +1,73 @@
+name: PPU Linux Build
+
+on:
+  push:
+    branches: [release/v1.0.0]
+  pull_request:
+    branches: [release/v1.0.0]
+  workflow_dispatch:
+
+env:
+  MAX_JOBS: "8"
+  SGL_KERNEL_COMPILE_THREADS: "8"
+  PYTORCH_SAIL_ARCH: "ppu_10;ppu_15"
+  SGL_KERNEL_USE_SAILIFY: "1"
+  SGLANG_BUILD_RUST_EXTS: "none"
+  SGLANG_IS_IN_CI: "1"
+
+jobs:
+  build:
+    name: Build cuda-free wheels
+    # PPU 构建机预装 PPU SDK、PPU 版 torch 和 Rust 工具链，工作目录已是目标分支源码
+    runs-on: self-hosted
+    timeout-minutes: 360
+    steps:
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install 'setuptools>=75' 'setuptools-scm>=8' \
+            'setuptools-rust>=1.10' wheel build ninja 'maturin>=1.7,<2.0'
+          python3 -m pip install --no-build-isolation --no-deps --force-reinstall \
+            'git+https://github.com/t-head/sailify.git@f401ecae76d7b4991d44920bde9edaac7e655fd8'
+
+      - name: Configure PPU environment
+        run: |
+          set +u
+          source "${PPU_SDK:?PPU_SDK must point to the preinstalled PPU SDK}/envsetup.sh" ppu
+          set -u
+          export PPU_HOME="$PPU_SDK" CUDA_HOME="$PPU_SDK" CUDA_PATH="$PPU_SDK"
+          export PATH="$PPU_SDK/bin:$PATH"
+          export LD_LIBRARY_PATH="$PPU_SDK/lib:${LD_LIBRARY_PATH:-}"
+          export LIBRARY_PATH="$PPU_SDK/lib:${LIBRARY_PATH:-}"
+          {
+            echo "PPU_HOME=$PPU_HOME"
+            echo "CUDA_HOME=$CUDA_HOME"
+            echo "CUDA_PATH=$CUDA_PATH"
+            echo "PATH=$PATH"
+            echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+            echo "LIBRARY_PATH=$LIBRARY_PATH"
+          } >> "$GITHUB_ENV"
+
+      - name: Build sglang wheel
+        run: |
+          cp python/pyproject_other.toml python/pyproject.toml
+          python3 -m build --wheel --no-isolation --outdir dist ./python
+
+      - name: Build sgl-kernel wheel
+        run: |
+          cd python/sglang/kernels/aot
+          cp pyproject_sail.toml pyproject.toml
+          python3 setup_sail.py bdist_wheel --dist-dir "$GITHUB_WORKSPACE/dist"
+
+      - name: Build sgl-router wheel
+        run: |
+          bash scripts/ci/utils/install_rustup.sh
+          cd sgl-router
+          PCRE2_SYS_STATIC=1 maturin build --release --locked --out "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-wheel-${{ github.run_number }}
+          path: dist/*.whl
+          if-no-files-found: error
