@@ -361,11 +361,15 @@ class GDNKernelDispatcher:
         verify_backend: LinearAttnKernelBackend,
         *,
         round_beta_to_input_dtype: bool = False,
+        match_packed_verify: bool = False,
         ssm_state_dtype: Optional[torch.dtype] = None,
     ):
         """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
-            round_beta_to_input_dtype=round_beta_to_input_dtype
+            round_beta_to_input_dtype=round_beta_to_input_dtype,
+            match_packed_verify=match_packed_verify
+            and decode_backend.is_triton()
+            and is_cuda(),
         )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
@@ -720,6 +724,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
     def _create_kernel_dispatcher(self, backends):
+        from sglang.srt.configs.model_config import is_qwen4_exp
+
         self._round_beta_to_input_dtype = (
             not is_cpu()
             and not is_npu()
@@ -735,6 +741,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            match_packed_verify=(
+                is_qwen4_exp(self._model_runner.model_config.hf_config)
+                and not get_exec().mamba.enable_linear_replayssm
+                and not get_exec().mamba.enable_linear_replayssm_spec
+            ),
             ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
         )
 
