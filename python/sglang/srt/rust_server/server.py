@@ -28,11 +28,13 @@ import orjson
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
+from sglang.srt.entrypoints.warmup import prefill_warmup_input_limit
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput, ShutdownReq
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
+    compute_num_reserved_tokens,
     msgpack_decode_explained,
 )
 from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
@@ -245,6 +247,7 @@ class RustServer:
         self._dropped_customized_info = 0
         # The `--warmups` thread, if any (see `rust_server.warmups`).
         self.warmup_thread: Optional[threading.Thread] = None
+        self._cold_prefill_input_limit: Optional[int] = None
         # Set on the scheduler loop's first `drain`, from when the listener's
         # requests are served; the warmups wait for it.
         self._scheduler_loop_started = threading.Event()
@@ -590,9 +593,22 @@ class RustServer:
                 instance.drain_state() & (DRAIN_DRAINING | DRAIN_CLOSED)
             ),
             on_failure=instance._fail_startup,
+            prefill_shape_limit=(
+                prefill_warmup_input_limit(
+                    scheduler.model_config.context_len,
+                    compute_num_reserved_tokens(),
+                    scheduler.max_req_input_len,
+                )
+                if "prefill_shapes" in warmup_names
+                else None
+            ),
+            cold_prefill_input_limit=lambda: instance._cold_prefill_input_limit,
         )
 
         return instance
+
+    def set_cold_prefill_input_limit(self, limit: int) -> None:
+        self._cold_prefill_input_limit = limit
 
     def _fail_startup(self, error: str) -> None:
         """Take the server down after a failed startup warmup, as Python's
