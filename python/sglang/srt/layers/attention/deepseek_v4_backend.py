@@ -4478,6 +4478,7 @@ class DeepseekV4AttnBackend(
                 else None
             ),
             row_shard=row_shard,
+            cp_active=is_cp_active(forward_batch),
         )
 
     def _indexer_row_shard(self, layer, *, num_rows: int) -> Optional[RowShard]:
