@@ -86,7 +86,9 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
         active.assert_not_called()
         default.assert_not_called()
 
-    def _run_dsa_extend(self, *, draft=True, boundary=False, sharing=False):
+    def _run_dsa_extend(
+        self, *, draft=True, boundary=False, sharing=False, draft_backend="dsa"
+    ):
         tokens, padded_tokens = 4001, 4032
         fb = ForwardBatch(
             forward_mode=ForwardMode.EXTEND,
@@ -103,7 +105,7 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
             global_num_tokens_cpu=[padded_tokens],
             dp_padding_mode=DpPaddingMode.MAX_LEN,
         )
-        backend = SimpleNamespace()
+        backend = SimpleNamespace(prefill_attention_backend_str=draft_backend)
 
         def plan(batch):
             # Exercise the real DSA row-selection and padding decisions at the
@@ -122,8 +124,12 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
             model.prepare_cp_inputs = (
                 GlmMoeDsaForCausalLMNextN.prepare_cp_inputs.__get__(model)
             )
+            model.cp_prefill_attention_backends = (
+                GlmMoeDsaForCausalLMNextN.cp_prefill_attention_backends
+            )
         mr = SimpleNamespace(
             is_draft_worker=draft,
+            prefill_attention_backend_str="dsa",
             attn_backend=backend,
             model=model,
             _extend_forward_kwargs=lambda *a: {},
@@ -143,6 +149,7 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 attn_cp_size=16,
                 enable_prefill_cp=True,
                 cp_strategy="interleave",
+                attention_backend="dsa",
                 device="cpu",
             ),
             get_parallel().override(
@@ -198,6 +205,25 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 torch.testing.assert_close(rows[: expected.numel()], expected)
                 self.assertEqual(rows[expected.numel() :].count_nonzero().item(), 0)
 
+    def test_glm_nextn_unsupported_draft_backend_keeps_full_rows(self):
+        """A draft with global query offsets must keep the full token batch."""
+        for sharing in (False, True):
+            with self.subTest(sharing=sharing):
+                # Target and cached runner names are DSA, but the installed
+                # draft-extend backend is Triton.
+                fb, backend, rows = self._run_dsa_extend(
+                    boundary=True, draft_backend="triton", sharing=sharing
+                )
+                self.assertTrue(fb.cp_disabled)
+                self.assertIsNone(fb.attn_cp_metadata)
+                self.assertFalse(backend.cp_active)
+                self.assertFalse(backend.interleave)
+                self.assertEqual(rows.shape[0], 4032)
+                torch.testing.assert_close(
+                    rows[:4001], torch.arange(1, 4002, dtype=rows.dtype)
+                )
+                self.assertEqual(rows[4001:].count_nonzero().item(), 0)
+
     def test_glm_nextn_prefill_shards_embeddings_and_target_states_together(self):
         """Long GLM drafts must use CP without mixing token rows.
 
@@ -219,10 +245,17 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 self.embed_tokens = torch.nn.Embedding.from_pretrained(embeddings)
 
             def forward(self, input_ids, positions, batch, input_embeds):
+                output = input_embeds + batch.spec_info.hidden_states
                 observations.append(
-                    (input_ids, positions, input_embeds, batch.spec_info.hidden_states)
+                    (
+                        input_ids,
+                        positions,
+                        input_embeds,
+                        batch.spec_info.hidden_states,
+                        output,
+                    )
                 )
-                return input_embeds + batch.spec_info.hidden_states
+                return output
 
         model = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
         torch.nn.Module.__init__(model)
@@ -231,7 +264,8 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
         model.lm_head = None
         model.logits_processor = lambda ids, hidden, head, batch, aux: (ids, hidden)
         runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
-        for rank in (0, 7):
+        for rank, provided_embeds in ((0, False), (7, False), (0, True), (7, True)):
+            input_embeds = embeddings + 10 if provided_embeds else embeddings
             fb = ForwardBatch(
                 forward_mode=ForwardMode.EXTEND,
                 batch_size=2,
@@ -247,7 +281,7 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 spec_info=SimpleNamespace(hidden_states=target_states),
             )
             with (
-                self.subTest(rank=rank),
+                self.subTest(rank=rank, provided_embeds=provided_embeds),
                 get_context().override_server_args(
                     tp_size=8,
                     attn_cp_size=8,
@@ -261,23 +295,30 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 patch.object(
                     er,
                     "cp_gather_after_forward",
-                    return_value=embeddings + target_states,
-                ),
+                    return_value=input_embeds + target_states,
+                ) as gather,
             ):
                 prepare_cp_forward(fb)
-                ids, hidden = er.EagerRunner._execute_extend_cp(runner, fb, {})
+                # The outer NextN forward accepts this kwarg; its body does not.
+                kwargs = {"pp_proxy_tensors": None}
+                if provided_embeds:
+                    kwargs["input_embeds"] = input_embeds
+                ids, hidden = er.EagerRunner._execute_extend_cp(runner, fb, kwargs)
                 local = observations[-1]
                 for actual, full in zip(
-                    local, (fb.input_ids, fb.positions, embeddings, target_states)
+                    local[:4], (fb.input_ids, fb.positions, input_embeds, target_states)
                 ):
                     expected = torch.zeros_like(actual)
                     rows = full[rank::8]
                     expected[: rows.shape[0]] = rows
                     torch.testing.assert_close(actual, expected)
                     self.assertEqual(actual.shape[0], 8)
+                gather.assert_called_once()
+                self.assertIs(gather.call_args.args[0], local[4])
+                self.assertIs(gather.call_args.args[1], fb)
                 self.assertIs(fb.spec_info.hidden_states, target_states)
                 self.assertIs(ids, fb.input_ids)
-                torch.testing.assert_close(hidden, embeddings + target_states)
+                torch.testing.assert_close(hidden, input_embeds + target_states)
 
 
 if __name__ == "__main__":
