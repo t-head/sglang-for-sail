@@ -484,11 +484,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
+        self._ppu_early_verify_b64 = (
+            envs.SGLANG_EXPERIMENT_PPU_DSV41_EARLY_VERIFY_B64.get()
+            and is_sail()
+            and target_is_dsv41
+            and get_parallel().attn_dp_enabled
+            and self._verify_planner.mode_value == "static"
+        )
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
             torch.cuda.Event()
-            if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
+            if (
+                self._ppu_early_verify_b64
+                or (
+                    envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+                    and self._verify_planner.mode_value == "static"
+                    and not get_parallel().attn_dp_enabled
+                )
+            )
             and torch.device(self.device).type == "cuda"
             else None
         )
@@ -760,10 +772,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                 deferred_draft_kv.disarm()
 
     def _maybe_build_draft_sampler(self):
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        verify_ids_out = None
+        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        if (
+            getattr(target_runner, "ppu_early_verify_b64", False)
+            and self.verify_num_draft_tokens == self.gamma + 1
+        ):
+            verify_ids_out = target_runner.dspark_verify_ids_output(
+                max_bs, self.verify_num_draft_tokens
+            )
+            if verify_ids_out is not None and self._target_tp_rank == 0:
+                logger.info(
+                    "DSpark Draft will write IDs into the private Verify input."
+                )
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
             gamma=self.gamma,
-            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+            max_bs=max_bs,
             device=self.device,
             tp_rank=self._target_tp_rank,
             noise=self._proposer.noise,
@@ -779,6 +805,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             force_topk=self._draft_force_topk,
             preselect_topk=self._draft_preselect_topk,
             compact_draft_probs=self._compact_draft_probs,
+            verify_ids_out=verify_ids_out,
         )
 
     def clear_cache_pool(self):
@@ -1023,7 +1050,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             positions=verify_window.positions_2d.reshape(-1),
             max_seq_len=(
                 int(seq_lens_cpu.max())
-                if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+                if not self._ppu_early_verify_b64
+                and seq_lens_cpu is not None
+                and seq_lens_cpu.numel() > 0
                 else None
             ),
             after=self._verify_inputs_ready,
@@ -1106,7 +1135,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
         )
-        if self._verify_inputs_ready is not None:
+        stage_verify_metadata = self._verify_inputs_ready is not None
+        if stage_verify_metadata and self._ppu_early_verify_b64:
+            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            stage_verify_metadata = (
+                coordination_plan is None
+                and target_runner is not None
+                and target_runner.want_ppu_full_b64_stage(batch)
+            )
+        if stage_verify_metadata:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
 
@@ -1145,7 +1182,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
-        if self._verify_inputs_ready is not None:
+        if stage_verify_metadata:
             self._stage_target_verify_metadata(
                 batch=batch,
                 verify_window=verify_window,

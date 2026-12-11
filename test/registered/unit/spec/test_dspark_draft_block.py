@@ -188,7 +188,7 @@ def _folded_draft_model():
     return model
 
 
-def _build(model, *, greedy_draft, factory=None, agree=None):
+def _build(model, *, greedy_draft, factory=None, agree=None, verify_ids_out=None):
     """maybe_build_draft_sampler, with factory as the megakernel's draft sampler."""
     with (
         patch.object(dspark_binding, "megakernel_draft_sampler", return_value=factory),
@@ -204,10 +204,28 @@ def _build(model, *, greedy_draft, factory=None, agree=None):
             noise=DraftNoise(key=3, offset=torch.zeros(1, dtype=torch.int64)),
             greedy_draft=greedy_draft,
             tp_sync="sync",
+            verify_ids_out=verify_ids_out,
         )
 
 
 class TestMegakernelDraftSampler(CustomTestCase):
+    def test_mid_fold_writes_verify_ids_into_the_supplied_view(self):
+        arena = torch.full((2 * BS, GAMMA + 1), -1, dtype=torch.int64)
+        ids = torch.arange(BS * GAMMA)
+        tokens = torch.full((BS, GAMMA), 11)
+        with (
+            ds.envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.override(True),
+            patch.object(ds, "draft_markov_block", return_value=(tokens, None)),
+        ):
+            sampler = _build(
+                _folded_draft_model(), greedy_draft=True, verify_ids_out=arena
+            )
+            self.assertIs(sampler.verify_ids, arena)
+            sampler(torch.ones(BS * GAMMA, HIDDEN), ids)
+        self.assertTrue(torch.equal(arena[:BS, 0], ids[::GAMMA]))
+        self.assertTrue(torch.equal(arena[:BS, 1:], tokens))
+        self.assertTrue(arena[BS:].eq(-1).all())
+
     def test_the_megakernel_step_runs_only_on_the_batch_sizes_every_rank_serves(self):
         """A served batch size runs the megakernel's step in place of the base
         logits and the Markov block, writing SGLang's buffers; every other size runs

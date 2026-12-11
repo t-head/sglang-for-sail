@@ -29,6 +29,7 @@ from sglang.srt.model_executor.runner.early_verify_metadata import (
     STAGED_SLOTS,
     EarlyVerifyMetadata,
     VerifyInputSources,
+    is_full_ppu_verify_b64,
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -38,6 +39,30 @@ register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 KEY = (2, "TARGET_VERIFY", "TARGET_VERIFY", DSV41_CANDIDATE_UNFILTERED)
 HEAD = object()  # the head's event the side stream waits for
+
+
+@pytest.mark.parametrize(
+    "local_bs,captured_bs,counts,expected",
+    [
+        (64, 64, [64] * 4, True),
+        (64, 64, [64, 64, 64, 0], False),
+        (64, 64, [64, 64, 63, 64], False),
+        (64, 64, [256] * 4, False),  # token counts are not raw request counts
+        (64, 64, [64], False),
+        (64, 64, None, False),
+        (64, 128, [64] * 4, False),
+        (63, 64, [64] * 4, False),
+    ],
+)
+def test_ppu_early_verify_requires_full_b64_on_every_dp_rank(
+    local_bs, captured_bs, counts, expected
+):
+    assert (
+        is_full_ppu_verify_b64(
+            local_bs=local_bs, captured_bs=captured_bs, dp_size=4, request_counts=counts
+        )
+        is expected
+    )
 
 
 def _registry(device) -> CudaGraphBufferRegistry:
