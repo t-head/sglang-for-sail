@@ -12569,6 +12569,161 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 self.assertNotIn(str(invalid), prep.stdout + prep.stderr)
                 self.assertFalse(_parse_github_output(gh_out))
 
+    def test_finalize_retains_pod_events_snapshot_and_purges_forged_raw(self):
+        from recipe_retention import RETENTION_SUBPATH
+
+        pod_uid = "11111111-2222-3333-4444-555555555555"
+        for outcome in ("failure", "success"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                staging = root / "staging"
+                staging.mkdir(mode=0o700)
+                ws, runner_temp, fake_bin, gh_out, env, run_id = (
+                    self._setup_cluster_test_env(root, staging)
+                )
+                job_name = f"sglang-recipe-events-{outcome}"
+                result = dict(fast_result(), model="glm-5.3")
+                if outcome == "success":
+                    shutil.copytree(
+                        REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes"
+                    )
+                    shutil.copytree(
+                        REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden"
+                    )
+                    (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                        "# stub\n", encoding="utf-8"
+                    )
+                    (ws / "wheels").mkdir(parents=True, exist_ok=True)
+                    (ws / "wheels/recipe-manifest.json").write_text(
+                        json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                        encoding="utf-8",
+                    )
+                    env = {**env, "PPU_CI_SKIP_WHEEL_INSTALL": "false"}
+                (fake_bin / "kubectl").write_text(
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "$*" == *"get pod "* ]]; then exit 1; fi\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                (fake_bin / "kubectl").chmod(0o755)
+                prep = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                outputs = _parse_github_output(gh_out)
+                log_dir = Path(outputs["log_dir"])
+                (raw_dir,) = (root / "scratch").glob("cluster.*")
+                job_log_dir = log_dir / job_name
+                job_log_dir.mkdir(parents=True, exist_ok=True)
+                pod_doc = {
+                    "kind": "Pod",
+                    "metadata": {"name": f"{job_name}-worker-0", "uid": pod_uid},
+                    "status": {
+                        "phase": "Succeeded" if outcome == "success" else "Pending",
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "image": env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                                "imageID": "docker-pullable://"
+                                + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                            }
+                        ],
+                    },
+                }
+                events_doc = [
+                    {
+                        "type": "Warning",
+                        "reason": "FailedScheduling",
+                        "message": "0/4 nodes are available: insufficient ppu",
+                        "involvedObject": {
+                            "kind": "Pod",
+                            "name": f"{job_name}-worker-0",
+                            "uid": pod_uid,
+                        },
+                    }
+                ]
+                (job_log_dir / "pod-status.json").write_text(
+                    json.dumps(pod_doc), encoding="utf-8"
+                )
+                (job_log_dir / "pod-status-worker-0.json").write_text(
+                    json.dumps(pod_doc), encoding="utf-8"
+                )
+                (job_log_dir / "pod-events.json").write_text(
+                    json.dumps(events_doc), encoding="utf-8"
+                )
+                # Pre-seed a worker-forged pod-events.json in $raw; finalize must purge it first.
+                (raw_dir / "pod-events.json").write_text(
+                    json.dumps([{"reason": "SpoofedByWorker"}]), encoding="utf-8"
+                )
+                if outcome == "success":
+                    results_dir = raw_dir / "results"
+                    results_dir.mkdir(mode=0o700, exist_ok=True)
+                    (results_dir / "summary.json").write_text(
+                        json.dumps(
+                            {
+                                "outcome": "pass",
+                                "parser_checked": True,
+                                "sse_verified": True,
+                                "cold_start_s": 3.0,
+                                "queue_s": 0,
+                                "layer_override": None,
+                                "config_digest": result["config_digest"],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                fin = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--finalize",
+                    ],
+                    cwd=ws,
+                    env={
+                        **env,
+                        "PREPARE_OUTCOME": "success",
+                        "CLUSTER_OUTCOME": outcome,
+                        "WORKFLOW_CANCELLED": "false",
+                        "CLUSTER_JOB_NAME": job_name,
+                        "CLUSTER_JOB_STATUS": "succeeded"
+                        if outcome == "success"
+                        else "failed",
+                        "CLUSTER_QUEUE_SECONDS": "12",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                expected_rc = 0 if outcome == "success" else 1
+                self.assertEqual(fin.returncode, expected_rc, fin.stdout + fin.stderr)
+                self.assertFalse(log_dir.exists())
+                archive_parent = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"]).joinpath(
+                    *RETENTION_SUBPATH, f"{run_id}-1"
+                )
+                archived_dirs = list(archive_parent.glob("*/fast_sanity/glm-5.3"))
+                self.assertEqual(len(archived_dirs), 1, list(archive_parent.rglob("*")))
+                arc = archived_dirs[0]
+                archived_status = json.loads(
+                    (arc / "pod-status.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(archived_status["metadata"]["uid"], pod_uid)
+                self.assertEqual(archived_status["status"]["phase"], pod_doc["status"]["phase"])
+                archived_events = json.loads(
+                    (arc / "pod-events.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(archived_events, events_doc)
+                self.assertEqual(archived_events[0]["reason"], "FailedScheduling")
+                self.assertEqual(archived_events[0]["involvedObject"]["uid"], pod_uid)
+
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,
     ):
@@ -14149,6 +14304,13 @@ exit 0
                 "metadata": {"name": f"{job_name}-worker-1"},
                 "status": {"phase": "Failed", "reason": "Error"},
             }
+            events_doc = [
+                {
+                    "type": "Warning",
+                    "reason": "FailedScheduling",
+                    "involvedObject": {"kind": "Pod", "name": f"{job_name}-worker-0", "uid": "uid-fallback-0"},
+                }
+            ]
             (log_dir / job_name / "pod-status.json").write_text(
                 json.dumps(snap0), encoding="utf-8"
             )
@@ -14157,6 +14319,9 @@ exit 0
             )
             (log_dir / job_name / "pod-status-worker-1.json").write_text(
                 json.dumps(snap1), encoding="utf-8"
+            )
+            (log_dir / job_name / "pod-events.json").write_text(
+                json.dumps(events_doc), encoding="utf-8"
             )
             (runner_temp / "ppu-cluster-context.json").unlink()
             clean = subprocess.run(
@@ -14188,8 +14353,16 @@ exit 0
                 ),
                 snap1,
             )
+            self.assertEqual(
+                json.loads((fb_dir / "pod-events.json").read_text(encoding="utf-8")),
+                events_doc,
+            )
             self.assertIn(
                 "worker terminated",
+                (fb_dir / "launcher.log").read_text(encoding="utf-8"),
+            )
+            self.assertNotIn(
+                "uid-fallback-0",
                 (fb_dir / "launcher.log").read_text(encoding="utf-8"),
             )
 
@@ -14206,6 +14379,7 @@ exit 0
             self.assertTrue((fb_dir / "pod-status.json").is_file())
             self.assertTrue((fb_dir / "pod-status-worker-0.json").is_file())
             self.assertTrue((fb_dir / "pod-status-worker-1.json").is_file())
+            self.assertTrue((fb_dir / "pod-events.json").is_file())
             self.assertTrue((fb_dir / "launcher.log").is_file())
 
         # Unnamed matrix jobs in same run_id/attempt must isolate _fallback keys and survive retry.

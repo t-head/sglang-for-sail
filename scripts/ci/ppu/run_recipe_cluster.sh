@@ -366,7 +366,7 @@ collect_pod_statuses() {
     local _stale_files=()
     local _f
     shopt -s nullglob
-    _stale_files=("$raw/pod-status.json" "$raw"/pod-status-worker-*.json)
+    _stale_files=("$raw/pod-status.json" "$raw"/pod-status-worker-*.json "$raw/pod-events.json")
     shopt -u nullglob
     for _f in "${_stale_files[@]}"; do
         if ! rm -f -- "$_f" || [[ -e "$_f" || -L "$_f" ]]; then
@@ -375,7 +375,7 @@ collect_pod_statuses() {
             return 1
         fi
     done
-    if [[ -e "$raw/pod-status.json" || -L "$raw/pod-status.json" ]] || compgen -G "$raw/pod-status-worker-*.json" >/dev/null; then
+    if [[ -e "$raw/pod-status.json" || -L "$raw/pod-status.json" || -e "$raw/pod-events.json" || -L "$raw/pod-events.json" ]] || compgen -G "$raw/pod-status-worker-*.json" >/dev/null; then
         POD_STATUS_COLLECTION_OK=false
         return 1
     fi
@@ -461,6 +461,11 @@ collect_pod_statuses() {
     elif [[ ! -s "$raw/pod-status.json" && -n "$job_log_dir" && -f "$job_log_dir/pod-status.json" && -s "$job_log_dir/pod-status.json" && ! -L "$job_log_dir/pod-status.json" ]]; then
         cp -- "$job_log_dir/pod-status.json" "$raw/pod-status.json" 2>/dev/null || true
         chmod 0600 "$raw/pod-status.json" 2>/dev/null || true
+    fi
+    if [[ -n "$job_log_dir" && -f "$job_log_dir/pod-events.json" && -s "$job_log_dir/pod-events.json" && ! -L "$job_log_dir/pod-events.json" ]] &&
+        jq -e 'type == "array" or .items != null' "$job_log_dir/pod-events.json" >/dev/null 2>&1; then
+        cp -- "$job_log_dir/pod-events.json" "$raw/pod-events.json" 2>/dev/null || true
+        chmod 0600 "$raw/pod-events.json" 2>/dev/null || true
     fi
 }
 
