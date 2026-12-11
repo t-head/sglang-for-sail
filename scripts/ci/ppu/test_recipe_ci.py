@@ -12470,11 +12470,11 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             scratch.mkdir(mode=0o700)
             seeds = scratch / ".deepgemm-seeds-v2"
             case = Path("a" * 64) / "ZW-M890P/8/glm-5.3"
-            release = "release/v1.0.0"
-            next_release = "release/v1.1.0"
+            release = "release/cache-test-a"
+            other_release = "release/cache-test-b"
             formal = seeds / "protected/branches"
             shared = branch_dir(formal, "refs/heads/" + release) / case
-            other_shared = branch_dir(formal, "refs/heads/" + next_release) / case
+            other_shared = branch_dir(formal, "refs/heads/" + other_release) / case
             legacy = seeds / "protected" / case
             legacy.mkdir(parents=True)
             (legacy / "CURRENT").write_text("kernel.legacy\n")
@@ -12650,19 +12650,26 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             run("push", "refresh", base, fixed, branch=release, protected=True)
             self.assertEqual(snapshot(shared), fixed)
             next_base = {"kernel.common", "kernel.next"}
-            run("push", "record", set(), next_base, branch=next_release, protected=True)
+            run(
+                "push", "record", set(), next_base, branch=other_release, protected=True
+            )
             self.assertEqual(snapshot(shared), fixed)
-            run(pr, "restore", next_base, fixed, base_branch=next_release, fork=True)
+            run(pr, "restore", next_base, fixed, base_branch=other_release, fork=True)
             run(
                 pr,
                 "refresh",
                 next_base,
                 first,
-                base_branch=next_release,
+                base_branch=other_release,
                 branch="topic/next",
             )
             run(
-                "push", "refresh", next_base, first, branch=next_release, protected=True
+                "push",
+                "refresh",
+                next_base,
+                first,
+                branch=other_release,
+                protected=True,
             )
             self.assertEqual(snapshot(other_shared), first)
             self.assertEqual(snapshot(shared), fixed)
