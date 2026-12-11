@@ -7,7 +7,9 @@ test/registered/ppu/test_dsv41_mega_mhc_ppu.py.
 
 import ast
 import functools
+import inspect
 import logging
+import re
 import runpy
 import subprocess
 import sys
@@ -127,10 +129,17 @@ def adapter_namespace():
             Tensor=Tensor,
             bfloat16="bf16",
             float32="fp32",
-            empty_like=lambda t: Tensor(t.shape, t.dtype, t.device),
+            float8_e4m3fn="fp8",
+            uint8="uint8",
+            uint16="uint16",
+            empty_like=lambda t, **kw: Tensor(
+                t.shape, kw.get("dtype", t.dtype), t.device
+            ),
             empty=lambda shape, **kw: Tensor(shape, kw["dtype"], kw["device"]),
         ),
         "functools": functools,
+        "inspect": inspect,
+        "re": re,
         "logger": logging.getLogger("test.mega_mhc"),
         "envs": ENV_NS["envs"],
         "ENABLE_JIT_DEEPGEMM": True,
@@ -160,9 +169,80 @@ def inputs(rows=65, hidden=5120):
     ]
 
 
+def new_wheel_mega_mhc(
+    *,
+    x,
+    residual,
+    shifted_prev_mix,
+    post_mix,
+    comb_res_mix,
+    fn,
+    mix_scales,
+    mix_bases,
+    hc_mult,
+    hc_norm_eps,
+    hc_pre_eps,
+    hc_post_scale,
+    sinkhorn_eps,
+    num_sinkhorn_iters,
+    rmsnorm_weight,
+    rmsnorm_eps,
+    rmsnorm_scale,
+    new_residual,
+    new_prev_mix,
+    new_post_mix,
+    new_comb_res_mix,
+    y_bf16=None,
+    y_fp8=None,
+    y_gemm_sf=None,
+    y_routed_sf=None,
+    y_shared_sf=None,
+    shared_sf_block_m=0,
+    y_token_sf=None,
+    y_fp4=None,
+    y_fp4_sf=None,
+):
+    """Strict copy of the DeepGEMM main ABI, so an extra keyword is a TypeError."""
+
+
+def old_wheel_mega_mhc(
+    *,
+    x,
+    residual,
+    shifted_prev_mix,
+    post_mix,
+    comb_res_mix,
+    fn,
+    mix_scales,
+    mix_bases,
+    hc_mult,
+    hc_norm_eps,
+    hc_pre_eps,
+    hc_post_scale,
+    sinkhorn_eps,
+    num_sinkhorn_iters,
+    rmsnorm_weight,
+    rmsnorm_eps,
+    rmsnorm_scale,
+    new_residual,
+    new_prev_mix,
+    new_post_mix,
+    new_comb_res_mix,
+    y_bf16=None,
+    y_fp8=None,
+    y_gemm_sf=None,
+    y_routed_sf=None,
+    y_shared_sf=None,
+    shared_sf_block_m=0,
+):
+    """Wheel before #293: no y_token_sf / y_fp4*; forwarding one must raise."""
+
+
 class MegaMHCFixture:
     def setUp(self):
         self.ns = adapter_namespace()
+        for cached in ("_mega_mhc_kernel", "mega_mhc_capabilities"):
+            self.ns[cached].cache_clear()
         self.backend = ModuleType("deep_gemm")
         self.backend.mega_mhc = Mock()
         self.invariant = ModuleType("sglang.srt.batch_invariant_ops")
@@ -230,7 +310,10 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
             self.assertFalse(self.ns["can_use_mega_mhc_decode"](self.batch))
 
     def test_env_default_is_sail_only_and_overridable(self):
-        env = ENV_NS["envs"].SGLANG_OPT_DSV41_MEGA_MHC_PREFILL
+        flags = (
+            ENV_NS["envs"].SGLANG_OPT_DSV41_MEGA_MHC_PREFILL,
+            ENV_NS["envs"].SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL,
+        )
         default = ENV_NS["_default_sail"]
         utils = ModuleType("sglang.srt.utils.device")
         with patch.dict(sys.modules, {utils.__name__: utils}):
@@ -238,8 +321,11 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
                 utils.is_sail = lambda: sail
                 default.cache_clear()
                 self.assertEqual(default(), sail)
-                with env.override(not sail):
-                    self.assertEqual(env.get(), not sail)
+                for flag in flags:
+                    with flag.override(not sail):
+                        self.assertEqual(flag.get(), not sail)
+                        flag.clear()
+                        self.assertEqual(flag.get(), sail)
             default.cache_clear()
         definitions = next(
             n
@@ -352,6 +438,134 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
             self.ns["try_mhc_mega_boundary"](*inputs(), 1e-6, 1e-6, 1e-6, 10)
         self.assertEqual(self.backend.mega_mhc.call_count, 1)
 
+    def _use_kernel(self, kernel):
+        self.backend.mega_mhc = kernel
+        for name in ("_mega_mhc_kernel", "mega_mhc_capabilities"):
+            self.ns[name].cache_clear()
+
+    def test_capability_probe_new_old_sm80_and_signature_failure(self):
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self._use_kernel(new_wheel_mega_mhc)
+            self.assertEqual(self.ns["mega_mhc_capabilities"](), (True, True))
+            self._use_kernel(old_wheel_mega_mhc)
+            self.assertEqual(self.ns["mega_mhc_capabilities"](), (False, False))
+            # 810E (SM80) and non-SAIL never expose FP8/FP4 outputs.
+            self.ns["get_device_sm"] = lambda: 80
+            self._use_kernel(new_wheel_mega_mhc)
+            self.assertEqual(self.ns["mega_mhc_capabilities"](), (False, False))
+            self.ns["get_device_sm"] = lambda: 89
+            self.ns["_is_sail"] = False
+            self._use_kernel(new_wheel_mega_mhc)
+            self.assertEqual(self.ns["mega_mhc_capabilities"](), (False, False))
+
+    def test_capability_probe_falls_back_to_docstring(self):
+        class DocKernel:
+            def __call__(self, **kwargs):
+                raise AssertionError("capability probe must not launch")
+
+        def raising_signature(_):
+            raise TypeError("no signature for builtin")
+
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self.ns["inspect"] = SimpleNamespace(signature=raising_signature)
+            DocKernel.__doc__ = (
+                "mega_mhc(..., y_token_sf: Optional[Tensor], y_fp4: ..., y_fp4_sf: ...)"
+            )
+            self._use_kernel(DocKernel())
+            self.assertEqual(
+                self.ns["mega_mhc_capabilities"](),
+                (True, True),
+            )
+            DocKernel.__doc__ = "mega_mhc(..., y_fp8: Optional[Tensor])"
+            self._use_kernel(DocKernel())
+            self.assertEqual(self.ns["mega_mhc_capabilities"](), (False, False))
+
+    def test_three_outputs_forwarded_and_old_wheel_declines(self):
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            calls = {}
+
+            def record(**kwargs):
+                calls.update(kwargs)
+
+            record.__signature__ = inspect.signature(new_wheel_mega_mhc)
+            self._use_kernel(record)
+            y_fp8 = Tensor((65, 5120), "fp8")
+            y_token_sf = Tensor((65, 1), "fp32")
+            y_fp4 = Tensor((65, 2560), "uint8")
+            y_fp4_sf = Tensor((65, 80), "uint16")
+            result = self.ns["try_mhc_mega_boundary"](
+                *inputs(),
+                1e-6,
+                1e-6,
+                1e-6,
+                10,
+                y_fp8=y_fp8,
+                y_token_sf=y_token_sf,
+                y_fp4=y_fp4,
+                y_fp4_sf=y_fp4_sf,
+            )
+            self.assertIsNotNone(result)
+            self.assertIs(calls["y_fp8"], y_fp8)
+            self.assertIs(calls["y_token_sf"], y_token_sf)
+            self.assertIs(calls["y_fp4"], y_fp4)
+            self.assertIs(calls["y_fp4_sf"], y_fp4_sf)
+            self.assertIs(calls["y_gemm_sf"], None)
+            # Old wheel: the guarded entry declines instead of forwarding the
+            # unsupported kwargs; the unguarded boundary would raise.
+            self._use_kernel(old_wheel_mega_mhc)
+            self.assertIsNone(
+                self.ns["try_mhc_mega_boundary"](
+                    *inputs(),
+                    1e-6,
+                    1e-6,
+                    1e-6,
+                    10,
+                    y_fp8=y_fp8,
+                    y_token_sf=y_token_sf,
+                )
+            )
+            with self.assertRaises(TypeError):
+                self.ns["mhc_mega_boundary"](
+                    *inputs(),
+                    1e-6,
+                    1e-6,
+                    1e-6,
+                    10,
+                    y_fp8=y_fp8,
+                    y_token_sf=y_token_sf,
+                )
+
+    def test_invalid_fp4_or_token_pairs_decline(self):
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self._use_kernel(new_wheel_mega_mhc)
+            y_fp8 = Tensor((65, 5120), "fp8")
+            y_token_sf = Tensor((65, 1), "fp32")
+            y_fp4 = Tensor((65, 2560), "uint8")
+            y_fp4_sf = Tensor((65, 80), "uint16")
+            cases = [
+                {"y_fp4": y_fp4},
+                {"y_fp4_sf": y_fp4_sf},
+                {"y_fp4": y_fp4, "y_fp4_sf": Tensor((65, 80), "uint8")},
+                {"y_fp8": y_fp8, "y_fp4": y_fp4, "y_fp4_sf": y_fp4_sf},
+                {"y_token_sf": y_token_sf},
+                {"y_fp8": y_fp8, "y_token_sf": Tensor((65, 2), "fp32")},
+            ]
+            for kwargs in cases:
+                with self.subTest(kwargs=sorted(kwargs)):
+                    self.assertIsNone(
+                        self.ns["try_mhc_mega_boundary"](
+                            *inputs(), 1e-6, 1e-6, 1e-6, 10, **kwargs
+                        )
+                    )
+
 
 class StructStub:
     """Supply msgspec's constructor only; HcState methods/fields come from production."""
@@ -387,7 +601,9 @@ def mhc_namespace(namespace):
     namespace.update(
         NamedTuple=NamedTuple,
         Tuple=Tuple,
+        PPU_MHC_SHARED_FP8_TAG="_ppu_mhc_shared_token_fp8",
         msgspec=SimpleNamespace(Struct=StructStub),
+        envs=ENV_NS["envs"],
         run_deferred_attn_stats_fork=lambda: None,
         get_forward=lambda: flags,
         get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
@@ -403,20 +619,26 @@ def mhc_namespace(namespace):
         # seam, so decline the MXFP8 pair and keep the normed rows in BF16.
         fused_mxfp8_rows=lambda rows: False,
         empty_deepgemm_mxfp8_pair=lambda *args: (None, None),
+        mega_mhc_capabilities=lambda: (False, False),
+        can_use_mega_mhc_token_fp8=lambda batch, rows: False,
+        padded_extend_real_tokens=lambda rows, batch: None,
     )
-    return load_definitions(
+    load_definitions(
         MHC,
         [
             "HcConfig",
             "HcSubLayer",
             "HcNormed",
             "HcQuantized",
+            "HcTokenFP8Input",
             "AttnOutput",
             "HcPending",
             "HcState",
             "HcNextBoundary",
             "make_boundary",
+            "accepts_shared_token_fp8",
             "combine",
+            "combine_attention",
             "_combine",
             "post",
             "mix_stats",
@@ -424,6 +646,10 @@ def mhc_namespace(namespace):
             "supports_sail_decode_stats",
             "use_stats_stream",
             "_compute_triplet",
+            "_mega_mhc_interleave_extend",
+            "_mega_mhc_megamoe_backend",
+            "_mega_mhc_in_prefill_graph_scope",
+            "_mega_mhc_cp_prefill_batch",
             "_can_use_mega_mhc",
             "_can_use_decode_post_combine",
             "_post_fusion",
@@ -432,6 +658,10 @@ def mhc_namespace(namespace):
         ],
         namespace,
     )
+    namespace["_mega_mhc_interleave_extend"] = lambda forward_batch: True
+    namespace["_mega_mhc_megamoe_backend"] = lambda: True
+    namespace["_mega_mhc_in_prefill_graph_scope"] = lambda: False
+    return namespace
 
 
 class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
@@ -615,7 +845,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 ("mult", 3),
             ):
                 cfg = self.cfg._replace(**{field: value})
-                self.assertFalse(self.ns["_can_use_mega_mhc"](cfg))
+                self.assertFalse(self.ns["_can_use_mega_mhc"](cfg, self.batch))
             with self.ns["get_forward"]().scoped(sp_active=True):
                 state = self.boundary()
                 self.assertIsNone(state.input)
@@ -630,6 +860,44 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 self.assertIsNone(state.input)
                 self.assertIsNone(state.stats)
         self.backend.mega_mhc.assert_not_called()
+
+    def test_cp_prefill_batch_reopens_mega_only_on_sail_interleave_megamoe(self):
+        cp_cfg = self.cfg._replace(cp_prefill=True)
+        env = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL
+        sail = lambda: SimpleNamespace(is_blackwell=False, is_sm90=False, is_sail=True)
+        self.ns["get_platform"] = sail
+        self.hc = self.hc._replace(cfg=cp_cfg)
+        self.next = self.next._replace(hc=self.hc)
+        self.ns["try_mhc_mega_boundary"] = Mock(
+            return_value=(
+                Tensor((65, 4, 5120)),
+                Tensor((65, 5120)),
+                tuple(Tensor((65, 4), "fp32") for _ in range(3)),
+            )
+        )
+        with self.env.override(True), env.override(True):
+            state = self.boundary()
+            self.assertTrue(self.ns["_can_use_mega_mhc"](cp_cfg, self.batch))
+            self.assertIsNotNone(state.input)
+            for disabled, enabled in (
+                ("_mega_mhc_interleave_extend", True),
+                ("_mega_mhc_megamoe_backend", True),
+                ("_mega_mhc_in_prefill_graph_scope", False),
+            ):
+                self.ns[disabled] = lambda *args: not enabled
+                self.assertFalse(self.ns["_can_use_mega_mhc"](cp_cfg, self.batch))
+                self.assertIsNone(self.boundary().input)
+                self.ns[disabled] = lambda *args: enabled
+            self.ns["get_platform"] = lambda: SimpleNamespace(
+                is_blackwell=False, is_sm90=False, is_sail=False
+            )
+            self.assertFalse(self.ns["_can_use_mega_mhc"](cp_cfg, self.batch))
+            self.assertIsNone(self.boundary().input)
+            self.assertFalse(self.ns["_mega_mhc_cp_prefill_batch"](None))
+        self.ns["get_platform"] = sail
+        with self.env.override(True), env.override(False):
+            self.assertFalse(self.ns["_can_use_mega_mhc"](cp_cfg, self.batch))
+            self.assertIsNone(self.boundary().input)
 
     def test_decline_preserves_pure_post_and_nvidia_combined_fallback(self):
         args = inputs()
@@ -711,6 +979,150 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.assertIsNone(missing.stats)
             self.assertEqual(missing.residual.shape, args[1].shape)
         self.assertEqual(self.kernels.mhc_post.call_count, 3)
+
+    def test_tail_narrows_token_fp8_pair_and_drops_mxfp8(self):
+        def take(tensor):
+            return Tensor((3, *tensor.shape[1:]), tensor.dtype, tensor.device)
+
+        values = Tensor((65, 5120), "fp8")
+        scale = Tensor((65, 1), "fp32")
+        pair = self.ns["HcTokenFP8Input"](values, scale, "bf16")
+        quantized = self.ns["HcState"](
+            Tensor((65, 4, 5120)),
+            None,
+            self.ns["HcQuantized"](Tensor((65, 5120)), pair),
+            None,
+        )
+        narrowed = quantized.take_rows(take)
+        self.assertIsInstance(narrowed.input.pair, self.ns["HcTokenFP8Input"])
+        self.assertEqual(narrowed.input.pair.values.shape, (3, 5120))
+        self.assertEqual(narrowed.input.pair.scale.shape, (3, 1))
+
+        mxfp8 = self.ns["HcState"](
+            Tensor((65, 4, 5120)),
+            None,
+            self.ns["HcQuantized"](Tensor((65, 5120)), (values, scale)),
+            None,
+        )
+        self.assertIsNone(mxfp8.take_rows(take).input)
+
+    def test_tail_drops_megamoe_and_shared_tags_with_normed_rows(self):
+        rows = Tensor((65, 5120))
+        rows.mega_tag = "mega"
+        rows.shared_tag = "shared"
+        state = self.ns["HcState"](
+            Tensor((65, 4, 5120)), None, self.ns["HcNormed"](rows), None
+        )
+        narrowed = state.take_rows(lambda t: Tensor((3, *t.shape[1:])))
+        self.assertEqual(narrowed.input.rows.shape, (3, 5120))
+        self.assertFalse(hasattr(narrowed.input.rows, "mega_tag"))
+        self.assertFalse(hasattr(narrowed.input.rows, "shared_tag"))
+
+    def _three_output_next(self, *, accepts_token, accepts_shared, mega_input):
+        self.ns["mega_mhc_capabilities"] = lambda: (True, True)
+        self.ns["can_use_mega_mhc_token_fp8"] = lambda batch, rows: True
+        self.ns["padded_extend_real_tokens"] = lambda rows, batch: None
+        return self.next._replace(
+            accepts_token_fp8=accepts_token,
+            accepts_shared_token_fp8=accepts_shared,
+            mega_moe_input=mega_input,
+        )
+
+    def test_post_fusion_writes_shared_token_fp8_and_routed_mxfp4_together(self):
+        with self.env.override(True):
+            from types import ModuleType
+
+            fake_mega = ModuleType("sglang.srt.layers.moe.mega_moe")
+
+            class MegaMoeFp4Input:
+                def __init__(self, buf, num_tokens, y_fp4, y_fp4_sf):
+                    self.buf, self.num_tokens = buf, num_tokens
+                    self.y_fp4, self.y_fp4_sf = y_fp4, y_fp4_sf
+
+                def mark(self, rows):
+                    setattr(
+                        rows, "_mega_moe_input_in_buffer", (self.buf, self.num_tokens)
+                    )
+
+            fake_mega.MegaMoeFp4Input = MegaMoeFp4Input
+            y_fp4 = Tensor((65, 2560), "uint8")
+            y_fp4_sf = Tensor((65, 80), "uint16")
+            buf = object()
+            self.next = self._three_output_next(
+                accepts_token=False,
+                accepts_shared=True,
+                mega_input=lambda y: MegaMoeFp4Input(buf, 65, y_fp4, y_fp4_sf),
+            )
+            updated = Tensor((65, 4, 5120))
+            normalized = Tensor((65, 5120))
+            stats = tuple(Tensor((65, 4), "fp32") for _ in range(3))
+            self.ns["try_mhc_mega_boundary"] = Mock(
+                return_value=(updated, normalized, stats)
+            )
+            with patch.dict(sys.modules, {fake_mega.__name__: fake_mega}):
+                state = self.boundary()
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIsNotNone(kwargs["y_token_sf"])
+            self.assertIs(kwargs["y_fp4"], y_fp4)
+            self.assertIs(kwargs["y_fp4_sf"], y_fp4_sf)
+            self.assertIsNone(kwargs["y_gemm_sf"])
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            self.assertEqual(
+                getattr(state.input.rows, "_mega_moe_input_in_buffer"), (buf, 65)
+            )
+            shared = getattr(state.input.rows, "_ppu_mhc_shared_token_fp8")
+            self.assertIs(shared.values, kwargs["y_fp8"])
+            self.assertIs(shared.scale, kwargs["y_token_sf"])
+
+    def test_post_fusion_token_fp8_feeds_attention_projection(self):
+        with self.env.override(True):
+            self.next = self._three_output_next(
+                accepts_token=True, accepts_shared=False, mega_input=None
+            )
+            normalized = Tensor((65, 5120))
+            self.ns["try_mhc_mega_boundary"] = Mock(
+                return_value=(
+                    Tensor((65, 4, 5120)),
+                    normalized,
+                    tuple(Tensor((65, 4), "fp32") for _ in range(3)),
+                )
+            )
+            state = self.boundary()
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIsNotNone(kwargs["y_token_sf"])
+            self.assertIsNone(kwargs["y_fp4"])
+            self.assertIsInstance(state.input, self.ns["HcQuantized"])
+            self.assertIsInstance(state.input.pair, self.ns["HcTokenFP8Input"])
+            self.assertIs(state.input.pair.values, kwargs["y_fp8"])
+
+    def test_post_fusion_old_wheel_and_partial_hit_keep_bf16(self):
+        with self.env.override(True):
+            from types import ModuleType
+
+            fake_mega = ModuleType("sglang.srt.layers.moe.mega_moe")
+            fake_mega.MegaMoeFp4Input = type("MegaMoeFp4Input", (), {})
+            self.ns["mega_mhc_capabilities"] = lambda: (False, False)
+            self.ns["can_use_mega_mhc_token_fp8"] = lambda batch, rows: True
+            self.ns["padded_extend_real_tokens"] = lambda rows, batch: None
+            self.next = self.next._replace(
+                accepts_shared_token_fp8=True,
+                mega_moe_input=lambda y: None,
+            )
+            normalized = Tensor((65, 5120))
+            self.ns["try_mhc_mega_boundary"] = Mock(
+                return_value=(
+                    Tensor((65, 4, 5120)),
+                    normalized,
+                    tuple(Tensor((65, 4), "fp32") for _ in range(3)),
+                )
+            )
+            with patch.dict(sys.modules, {fake_mega.__name__: fake_mega}):
+                state = self.boundary()
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIsNone(kwargs["y_token_sf"])
+            self.assertIsNone(kwargs["y_fp4"])
+            self.assertIs(state.input.rows, normalized)
+            self.assertFalse(hasattr(normalized, "_ppu_mhc_shared_token_fp8"))
 
     def test_tail_narrows_norm_and_stats_engram_drops_both(self):
         args = inputs()
