@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
 
@@ -656,9 +657,15 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
     def _run_boundary_attention(
         self, hidden_states, positions, forward_batch, quantized
     ):
-        return self.self_attn(
+        output = self.self_attn(
             positions, hidden_states, forward_batch, defer_all_reduce=True
         )
+        if self.stage_id == 0:
+            pending = getattr(forward_batch, "_ppu_dsv41_draft_initial_residual", None)
+            if pending is not None:
+                torch.cuda.current_stream().wait_stream(pending[0])
+                delattr(forward_batch, "_ppu_dsv41_draft_initial_residual")
+        return output
 
     def forward(self, positions, hidden_states, forward_batch):
         return super().forward(
@@ -955,14 +962,66 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     input_ids, positions, forward_batch, input_embeds
                 )
         finally:
+            if hasattr(forward_batch, "_ppu_dsv41_draft_initial_residual"):
+                pending = getattr(forward_batch, "_ppu_dsv41_draft_initial_residual")
+                torch.cuda.current_stream().wait_stream(pending[0])
+                delattr(forward_batch, "_ppu_dsv41_draft_initial_residual")
             residual_batch.clear(forward_batch)
 
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
-        if input_embeds is None:
-            input_embeds = self.forward_embed(input_ids)
-        elif input_embeds.dim() == 2:
-            input_embeds = self._expand_hc(input_embeds)
-        x = input_embeds
+        if (
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE", "1") == "1"
+            and _is_cuda and _is_sail and self.hc_pre_from_prev_sublayer
+            and self.hc_mult == 4 and self.alt_streams is not None
+            and input_ids.numel() == 192 and forward_batch.forward_mode.is_target_verify()
+            and get_is_capture_mode()
+            and (input_embeds is None or input_embeds.ndim == 2)
+        ):
+            embeds = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            first = self.stages[0]
+            main = torch.cuda.current_stream()
+            side = self.alt_streams[0]
+            side.wait_stream(main)
+            embeds.record_stream(side)
+            with torch.cuda.stream(side):
+                from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+                hc = first.attn_hc
+                if (
+                    embeds.is_contiguous() and embeds.dtype == torch.bfloat16
+                    and embeds.shape == (192, 5120) and hc is not None
+                    and hc.bf16_parts is not None and mhc.supports_sail_decode_stats()
+                    and get_platform().device_sm // 10 == 8
+                    and not is_batch_invariant_mode_enabled()
+                ):
+                    from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn_bf16x3
+
+                    # Same BF16×3, 64-slice dispatch as the PPU mHC stats hook.
+                    residual = torch.empty(
+                        (embeds.shape[0], self.hc_mult, embeds.shape[1]),
+                        dtype=embeds.dtype, device=embeds.device,
+                    )
+                    stats = hc_mix_stats_sinkhorn_bf16x3(
+                        embeds, hc.bf16_parts, hc.scale, hc.base, hc.cfg.sinkhorn_iters,
+                        hc.cfg.rms_eps, hc.cfg.eps, decode_grid=True, repeated_out=residual,
+                    )
+                else:
+                    residual = self._expand_hc(embeds)
+                    stats = mhc.mix_stats(
+                        hc, residual, forward_mode=forward_batch.forward_mode,
+                    )
+            residual.record_stream(main)
+            for tensor in stats:
+                tensor.record_stream(main)
+            normalized = first.input_layernorm(embeds)
+            x = mhc.HcState(residual, input=mhc.HcNormed(normalized), stats=stats)
+            setattr(forward_batch, "_ppu_dsv41_draft_initial_residual", (side,))
+        else:
+            if input_embeds is None:
+                input_embeds = self.forward_embed(input_ids)
+            elif input_embeds.dim() == 2:
+                input_embeds = self._expand_hc(input_embeds)
+            x = input_embeds
         pre = None
         if _is_cuda:
             residual_batch.start(forward_batch)
