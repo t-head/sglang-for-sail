@@ -7,12 +7,14 @@ import torch
 
 from sglang.srt.layers.attention.dsa import utils as dsa_utils
 from sglang.srt.layers.cp import base as cp_base
-from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.utils import is_cp_active, prepare_cp_forward
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import eager_runner as er
+from sglang.srt.models.deepseek_nextn import DeepseekModelNextN
+from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -117,7 +119,9 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
         backend.resolve_prefill_shared_read_ends = lambda _: None
         model = SimpleNamespace(forward=lambda *a, **kw: backend.rows)
         if boundary:
-            model.prepare_cp_inputs = lambda *a, **kw: None
+            model.prepare_cp_inputs = (
+                GlmMoeDsaForCausalLMNextN.prepare_cp_inputs.__get__(model)
+            )
         mr = SimpleNamespace(
             is_draft_worker=draft,
             attn_backend=backend,
@@ -193,6 +197,87 @@ class TestPPUDraftMetadataPadding(CustomTestCase):
                 expected = torch.arange(1, 4002, 16, dtype=rows.dtype)
                 torch.testing.assert_close(rows[: expected.numel()], expected)
                 self.assertEqual(rows[expected.numel() :].count_nonzero().item(), 0)
+
+    def test_glm_nextn_prefill_shards_embeddings_and_target_states_together(self):
+        """Long GLM drafts must use CP without mixing token rows.
+
+        Exercise the real model hook and runner boundary with ragged CP8 rows;
+        only the decoder and device collective are replaced with CPU stand-ins.
+        """
+        tokens, hidden_size = 17, 2
+        embeddings = (
+            torch.arange(tokens * hidden_size).reshape(tokens, hidden_size).float()
+        )
+        target_states = embeddings + 100
+        observations = []
+
+        class DraftBody(torch.nn.Module):
+            embed_input_ids = DeepseekModelNextN.embed_input_ids
+
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = torch.nn.Embedding.from_pretrained(embeddings)
+
+            def forward(self, input_ids, positions, batch, input_embeds):
+                observations.append(
+                    (input_ids, positions, input_embeds, batch.spec_info.hidden_states)
+                )
+                return input_embeds + batch.spec_info.hidden_states
+
+        model = GlmMoeDsaForCausalLMNextN.__new__(GlmMoeDsaForCausalLMNextN)
+        torch.nn.Module.__init__(model)
+        model.model = DraftBody()
+        model.pp_group = SimpleNamespace(is_last_rank=True)
+        model.lm_head = None
+        model.logits_processor = lambda ids, hidden, head, batch, aux: (ids, hidden)
+        runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+        for rank in (0, 7):
+            fb = ForwardBatch(
+                forward_mode=ForwardMode.EXTEND,
+                batch_size=2,
+                input_ids=torch.arange(tokens),
+                positions=torch.cat((torch.arange(9), torch.arange(8))),
+                req_pool_indices=torch.tensor([0, 1]),
+                seq_lens=torch.tensor([9, 8]),
+                seq_lens_sum=tokens,
+                out_cache_loc=torch.arange(tokens),
+                extend_seq_lens=torch.tensor([9, 8]),
+                extend_seq_lens_cpu=[9, 8],
+                extend_prefix_lens_cpu=[0, 0],
+                spec_info=SimpleNamespace(hidden_states=target_states),
+            )
+            with (
+                self.subTest(rank=rank),
+                get_context().override_server_args(
+                    tp_size=8,
+                    attn_cp_size=8,
+                    enable_prefill_cp=True,
+                    cp_strategy="interleave",
+                    device="cpu",
+                ),
+                get_parallel().override(attn_cp_rank=rank),
+                patch.object(cp_base, "_STRATEGY", None),
+                patch.object(er.torch.cuda, "current_stream", return_value=None),
+                patch.object(
+                    er,
+                    "cp_gather_after_forward",
+                    return_value=embeddings + target_states,
+                ),
+            ):
+                prepare_cp_forward(fb)
+                ids, hidden = er.EagerRunner._execute_extend_cp(runner, fb, {})
+                local = observations[-1]
+                for actual, full in zip(
+                    local, (fb.input_ids, fb.positions, embeddings, target_states)
+                ):
+                    expected = torch.zeros_like(actual)
+                    rows = full[rank::8]
+                    expected[: rows.shape[0]] = rows
+                    torch.testing.assert_close(actual, expected)
+                    self.assertEqual(actual.shape[0], 8)
+                self.assertIs(fb.spec_info.hidden_states, target_states)
+                self.assertIs(ids, fb.input_ids)
+                torch.testing.assert_close(hidden, embeddings + target_states)
 
 
 if __name__ == "__main__":

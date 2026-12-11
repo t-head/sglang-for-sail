@@ -1338,6 +1338,15 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
 
+    def prepare_cp_inputs(self, forward_batch, **kwargs):
+        # EAGLE prefill can contain a full prompt chunk. Let the runner shard
+        # token embeddings and spec_info.hidden_states together before NextN's
+        # norm/projection and decoder, then gather before logits processing.
+        input_embeds = self.model.embed_input_ids(
+            forward_batch.input_ids, forward_batch
+        )
+        return input_embeds, forward_batch.positions, {}
+
     @classmethod
     def _get_int8_nextn_mapper(cls, config):
         # Match the standalone/embedded layer index used by the weight loader.
