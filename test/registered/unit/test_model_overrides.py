@@ -898,6 +898,91 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         self.assertTrue(self._resolved(sa, "uses_mamba_radix_cache"))
 
+    def test_sm100_leaves_awq_gptq_quantization_to_the_loader(self):
+        # ModelConfig converts awq/gptq checkpoints to awq_marlin/gptq_marlin only
+        # when --quantization is unset or names a Marlin method; CUDA registers no
+        # plain gptq method.
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.layers.quantization.awq import AWQMarlinConfig
+        from sglang.srt.layers.quantization.gptq import GPTQMarlinConfig
+
+        checkpoints = {
+            "gptq": {
+                "quant_method": "gptq",
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "desc_act": False,
+            },
+            "awq": {
+                "quant_method": "awq",
+                "bits": 4,
+                "group_size": 128,
+                "zero_point": True,
+                "version": "gemm",
+            },
+        }
+        arches = (
+            ("Qwen3MoeForCausalLM", "qwen3_moe"),
+            ("Glm4MoeForCausalLM", "glm4_moe"),
+            ("DeepseekV3ForCausalLM", "deepseek_v3"),
+        )
+        for arch, model_type in arches:
+            for method, quant_cfg in checkpoints.items():
+                with self.subTest(arch=arch, method=method):
+                    # Marlin support is probed on the device; answer as a GPU would.
+                    with (
+                        override_platform(is_sm100=True, is_blackwell=True),
+                        patch.object(
+                            AWQMarlinConfig,
+                            "is_awq_marlin_compatible",
+                            side_effect=lambda cfg: cfg["quant_method"] == "awq",
+                        ),
+                        patch.object(
+                            GPTQMarlinConfig,
+                            "is_gptq_marlin_compatible",
+                            side_effect=lambda cfg: cfg["quant_method"] == "gptq",
+                        ),
+                    ):
+                        sa = self._construct(
+                            arch,
+                            model_type,
+                            config_extra={"quantization_config": quant_cfg},
+                        )
+                        self.assertIsNone(self._resolved(sa, "quantization"))
+                        self.assertEqual(
+                            ModelConfig.from_server_args(sa).quantization,
+                            f"{method}_marlin",
+                        )
+
+    def test_minimax_m3_leaves_awq_gptq_quantization_to_the_loader(self):
+        from sglang.srt.arg_groups.model_overrides.minimax_m3 import (
+            _minimax_m3_overrides,
+        )
+
+        for method in ("awq", "gptq"):
+            with (
+                self.subTest(method=method),
+                override_platform(is_cuda=True, is_hip=False, is_sm100=False),
+            ):
+                overrides = _minimax_m3_overrides(
+                    SimpleNamespace(
+                        quantization=None,
+                        _quantization_explicitly_unset=False,
+                        attention_backend=None,
+                        moe_runner_backend="auto",
+                        moe_a2a_backend="none",
+                        kv_cache_dtype="auto",
+                        page_size=None,
+                        ep_size=1,
+                    ),
+                    SimpleNamespace(
+                        architectures=["MiniMaxM3SparseForCausalLM"],
+                        quantization_config={"quant_method": method},
+                    ),
+                )
+                self.assertNotIn("quantization", overrides)
+
     def test_mistral_large3_forces_bfloat16(self):
         sa = self._construct("MistralLarge3ForCausalLM", "mistral")
         self.assertEqual(
@@ -985,8 +1070,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
 
     def test_qwen4_fp8_indexer_dtype_platform_gate(self):
-        """fp8_e4m3 needs CUDA SM90/SM100 and a compressed QSA indexer. The bf16
-        spellings never consult the platform."""
+        """fp8_e4m3 needs CUDA SM90/SM100/SM120 and a compressed QSA indexer.
+        The bf16 spellings never consult the platform."""
         qwen4 = ("Qwen4ExpForConditionalGeneration", "qwen4_exp")
         compressed = {
             "indexer_n_heads": 4,
@@ -1004,9 +1089,16 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             with self.assertRaisesRegex(ValueError, "compressed QSA indexer"):
                 self._construct(*qwen4, qsa_indexer_dtype="fp8_e4m3")
         with override_platform(
-            is_cuda=False, is_hip=True, is_sm90=False, is_sm100=False
+            is_cuda=True, is_sm90=False, is_sm100=False, is_sm120=True
         ):
-            with self.assertRaisesRegex(ValueError, "SM90/SM100"):
+            sa = self._construct(
+                *qwen4, config_extra=compressed, qsa_indexer_dtype="fp8_e4m3"
+            )
+            self.assertEqual(self._resolved(sa, "qsa_indexer_dtype"), "fp8_e4m3")
+        with override_platform(
+            is_cuda=False, is_hip=True, is_sm90=False, is_sm100=False, is_sm120=False
+        ):
+            with self.assertRaisesRegex(ValueError, "SM90/SM100/SM120"):
                 self._construct(
                     *qwen4, config_extra=compressed, qsa_indexer_dtype="fp8_e4m3"
                 )
@@ -3629,6 +3721,91 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 "extra_buffer",
             )
 
+    def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
+        from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
+            _qwen4_exp_overrides,
+        )
+
+        def kv_dtype(
+            source_model_type="qwen4_moe",
+            blackwell=True,
+            profile=object(),
+            quantization_config=None,
+            **kw,
+        ):
+            fields = dict(
+                disaggregation_mode="null",
+                disaggregation_transfer_backend="mooncake",
+                pp_size=1,
+                enable_unified_memory=False,
+                ple_offload_embedding=False,
+                enable_layernorm_sp=False,
+                moe_dense_tp_size=None,
+                attention_backend="triton",
+                qsa_indexer_dtype=None,
+                kv_cache_dtype="auto",
+                attn_cp_size=1,
+                enable_nvidia_megakernel=False,
+                enable_hierarchical_cache=False,
+                enable_lmcache=False,
+                prefill_only_disable_kv_cache=False,
+                dcp_size=1,
+                speculative_algorithm=None,
+                speculative_draft_kv_cache_dtype=None,
+            )
+            fields.update(kw)
+            hf_config = SimpleNamespace(
+                quantization_config=quantization_config,
+                text_config=SimpleNamespace(
+                    source_model_type=source_model_type, num_experts=None
+                ),
+            )
+            with (
+                override_platform(is_cuda=True, is_blackwell=blackwell, is_sm100=False),
+                patch(
+                    "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+                    return_value=profile,
+                ),
+            ):
+                return _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config).get(
+                    "kv_cache_dtype"
+                )
+
+        self.assertEqual(kv_dtype(), "fp4_e4m3_block16")
+        self.assertEqual(kv_dtype("qwen4"), "fp4_e4m3_block16")
+        self.assertIsNone(kv_dtype(None))
+        self.assertIsNone(kv_dtype(blackwell=False))
+        self.assertIsNone(kv_dtype(kv_cache_dtype="bfloat16"))
+        self.assertEqual(kv_dtype(speculative_algorithm="NEXTN"), "fp4_e4m3_block16")
+        self.assertEqual(
+            kv_dtype(speculative_draft_kv_cache_dtype="auto"), "fp4_e4m3_block16"
+        )
+        self.assertEqual(
+            kv_dtype(speculative_draft_kv_cache_dtype="fp4_e4m3_block16"),
+            "fp4_e4m3_block16",
+        )
+        self.assertIsNone(kv_dtype(profile=None))
+        self.assertIsNone(kv_dtype(quantization_config={"kv_cache_quant_algo": "FP8"}))
+        self.assertIsNone(
+            kv_dtype(
+                quantization_config={"quantization": {"kv_cache_quant_algo": "FP8"}}
+            )
+        )
+        self.assertIsNone(kv_dtype(speculative_draft_kv_cache_dtype="bfloat16"))
+        for feature in (
+            dict(attn_cp_size=2),
+            dict(enable_nvidia_megakernel=True),
+            dict(disaggregation_mode="prefill"),
+            dict(enable_hierarchical_cache=True),
+            dict(enable_lmcache=True),
+            dict(prefill_only_disable_kv_cache=True),
+            dict(dcp_size=2),
+        ):
+            with self.subTest(**feature):
+                self.assertIsNone(kv_dtype(**feature))
+        with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
+            kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
+
     def test_qwen3_5_hybrid_coupled_declaration(self):
         from sglang.srt.arg_groups.model_overrides.qwen3_5 import (
             _qwen3_5_hybrid_overrides,
@@ -4446,6 +4623,38 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         with override_platform(is_sm100=False):
             self.assertEqual(_qwen3_moe_family_overrides(None, None), {})
+
+    def test_qwen3_moe_family_covers_text_only_qwen3_5(self):
+        """Text-only Qwen3.5 checkpoints (Qwen3.8-2.4T-A95B ships as
+        Qwen3_5MoeForCausalLM) take the family's SM100 MoE runner rule, as their
+        multimodal siblings do. Under auto, ModelOpt NVFP4 MoE weights were
+        otherwise prepared for another runner than the kernel takes (#48108)."""
+        args = SimpleNamespace(
+            quantization="modelopt_mixed",
+            _quantization_explicitly_unset=False,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        )
+        for arch in ("Qwen3_5MoeForCausalLM", "Qwen3_5ForCausalLM"):
+            hf_config = SimpleNamespace(
+                architectures=[arch],
+                quantization_config={
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": {
+                        "model.layers.0.mlp.experts": {"quant_algo": "NVFP4"}
+                    },
+                },
+            )
+            with self.subTest(arch=arch), override_platform(is_sm100=True):
+                self.assertEqual(
+                    collect_model_override_declarations(arch, args, hf_config),
+                    [
+                        (
+                            "_qwen3_moe_family_overrides",
+                            {"moe_runner_backend": "flashinfer_trtllm"},
+                        )
+                    ],
+                )
 
     def test_qwen3_moe_family_mixed_precision_moe_runner(self):
         from sglang.srt.arg_groups.model_overrides.qwen3_moe import (
