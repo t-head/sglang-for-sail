@@ -36,6 +36,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
@@ -65,6 +66,12 @@ if _is_cuda:
             )
 
             return flash_attn_varlen_func_fa4(*args, **kwargs)
+        if ver == 3 and is_sail():
+            from sglang.srt.hardware_backend.sail.attention.flash_attention import (
+                flash_attn_varlen_func as flash_attn_varlen_func_sail,
+            )
+
+            return flash_attn_varlen_func_sail(*args, **kwargs)
         return flash_attn_varlen_func(*args, **kwargs)
 
 
