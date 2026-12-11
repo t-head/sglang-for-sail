@@ -861,6 +861,18 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         if not (get_platform().is_cuda or get_platform().is_hip):
             return
         if self.shared_experts is not None and get_moe_a2a_backend().is_none():
+            if any(
+                getattr(
+                    getattr(proj, "quant_method", None),
+                    "is_online_channelwise_fp8",
+                    False,
+                )
+                for proj in (
+                    self.shared_experts.gate_up_proj,
+                    self.shared_experts.down_proj,
+                )
+            ):
+                return
             mods = [
                 self.shared_experts.gate_up_proj,
                 self.gate,
@@ -2336,9 +2348,14 @@ class KimiK3DeltaAttention(nn.Module):
             # is above the token threshold.
             self._bfa_f_b_w = self.f_b_proj.weight
             return
-        if self.use_fused_input_projection and self._merge_scaled_bfa_weights():
+        merge_qkvg_into_bfa = self.use_fused_input_projection and not getattr(
+            getattr(self.fused_qkvg_proj, "quant_method", None),
+            "is_online_channelwise_fp8",
+            False,
+        )
+        if merge_qkvg_into_bfa and self._merge_scaled_bfa_weights():
             return
-        if self.use_fused_input_projection:
+        if merge_qkvg_into_bfa:
             mods = [self.fused_qkvg_proj, self.f_a_proj, self.b_proj]
             pad_rows_to = 16
         else:
@@ -2371,6 +2388,7 @@ class KimiK3DeltaAttention(nn.Module):
             )
             self._bfa_f_b_w = self.f_b_proj.weight
         self._bfa_fa_size, self._bfa_b_size = sizes[-2:]
+        self._bfa_includes_qkvg = merge_qkvg_into_bfa
         from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 
         if get_platform().device_sm == 103 and get_bf16_gemm_backend().is_cutedsl():
@@ -2684,7 +2702,7 @@ class KimiK3DeltaAttention(nn.Module):
                 n_fa, n_b = self._bfa_fa_size, self._bfa_b_size
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
-                if self.use_fused_input_projection:
+                if getattr(self, "_bfa_includes_qkvg", self.use_fused_input_projection):
                     fused_states = gemm(hidden_states, w)
                     qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                     f_a_end = qkvg_end + n_fa
@@ -3881,6 +3899,19 @@ class KimiK3LinearForCausalLM(nn.Module):
         self.model = KimiK3LinearModel(
             config, quant_config, prefix=maybe_prefix(prefix, "model")
         )
+        if get_platform().is_sail and envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            if self.model.kda_dwdp is not None:
+                raise ValueError(
+                    "Kimi online W8A8 (SGLANG_SAIL_KIMI_DENSE_W8A8=1) does not "
+                    "support --kda-dwdp-size (DWDP rotating weight slots)."
+                )
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+                sail_enable_kimi_dense_fp8,
+            )
+
+            sail_enable_kimi_dense_fp8(self.model.layers)
+            self._in_memory_weight_update_error = SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer
         self.pp_group = get_parallel().pp_group
