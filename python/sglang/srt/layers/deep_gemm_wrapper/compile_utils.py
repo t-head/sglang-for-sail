@@ -264,7 +264,7 @@ def _maybe_compile_deep_gemm_one_type_all(
 # Their generated kernels include K as a compile-time constant.
 @lru_cache(maxsize=1)
 def _run_ci_prenorm_probes():
-    for probe_k in (7168, 7680):
+    for probe_k in (8192, 8704):
         m, n = 13, 24
         weight = torch.zeros((n, probe_k), dtype=torch.float32, device="cuda")
         activation = torch.zeros((m, probe_k), dtype=torch.bfloat16, device="cuda")
