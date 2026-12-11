@@ -15,7 +15,7 @@ from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config, W8A8Fp8Linear
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestSailKimiK3KdaInproj(CustomTestCase):

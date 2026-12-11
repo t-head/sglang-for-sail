@@ -14,7 +14,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
 
 class TestSailDsaGraphVariants(CustomTestCase):
@@ -46,10 +46,14 @@ class TestSailDsaGraphVariants(CustomTestCase):
                 if is_sail:
                     self.assertIsNone(verify_graphs)
                 else:
-                    self.assertEqual(verify_graphs.capture_labels, (DSA_DENSE, DSA_SPARSE))
+                    self.assertEqual(
+                        verify_graphs.capture_labels, (DSA_DENSE, DSA_SPARSE)
+                    )
                     self.assertEqual(
                         verify_graphs.select(
-                            SimpleNamespace(seq_lens_cpu=None, seq_lens=torch.tensor([128]))
+                            SimpleNamespace(
+                                seq_lens_cpu=None, seq_lens=torch.tensor([128])
+                            )
                         ),
                         DSA_DENSE,
                     )

@@ -1,5 +1,4 @@
-"""W4A16 must reject incompatible backends before the weights are repacked, and
-must preserve the E8M0 format marker."""
+"""SAIL MXFP4 precision selection, weight packing, and dispatch contracts."""
 
 import unittest
 from contextlib import ExitStack
@@ -18,10 +17,10 @@ from sglang.srt.runtime_context import get_flags, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
-class TestSailMxfp4W4a16(CustomTestCase):
+class TestSailMxfp4(CustomTestCase):
     def setUp(self):
         super().setUp()
         stack = ExitStack()
@@ -74,6 +73,12 @@ class TestSailMxfp4W4a16(CustomTestCase):
                 "sglang.srt.arg_groups.platform_hook.use_mla_backend",
                 return_value=False,
             ),
+            patch(
+                "sglang.srt.arg_groups.platform_hook.model_config_of",
+                return_value=SimpleNamespace(
+                    hf_config={"architectures": ["LlamaForCausalLM"]}
+                ),
+            ),
         ):
             handle_sail_backends(seed)
             declare_resolution(seed, "test", moe_a2a_backend="deepep")
@@ -100,6 +105,12 @@ class TestSailMxfp4W4a16(CustomTestCase):
             patch(
                 "sglang.srt.arg_groups.platform_hook.use_mla_backend",
                 return_value=False,
+            ),
+            patch(
+                "sglang.srt.arg_groups.platform_hook.model_config_of",
+                return_value=SimpleNamespace(
+                    hf_config={"architectures": ["LlamaForCausalLM"]}
+                ),
             ),
             patch.object(
                 sail_mxfp4,

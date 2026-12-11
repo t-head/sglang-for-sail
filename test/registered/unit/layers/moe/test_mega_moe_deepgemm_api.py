@@ -40,7 +40,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_sail
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _draft_build():
@@ -1800,7 +1800,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     self.assertNotIn("activation", get_buffer.call_args.kwargs)
                 if ppu:
                     dispatch_args = deep_gemm.mega_moe_pre_dispatch.call_args.args
-                    self.assertEqual(dispatch_args[1].dtype, torch.int64)
+                    self.assertEqual(dispatch_args[1].dtype, torch.int32)
+                    if num_tokens:
+                        self.assertIs(dispatch_args[1], topk_output.topk_ids)
+                        self.assertIs(dispatch_args[2], topk_output.topk_weights)
                     for tensor in dispatch_args[:3]:
                         self.assertTrue(tensor.is_contiguous())
                     for actual, expected in zip(
