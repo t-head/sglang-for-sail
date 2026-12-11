@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -117,9 +118,30 @@ def delete_branch(root, event):
     print("Removed deleted branch's DeepGEMM cache.")
 
 
+def protected_scope():
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if event == "pull_request_target":
+        base = os.environ.get("GITHUB_BASE_REF")
+        ref = f"refs/heads/{base}" if base else ""
+    elif event == "push" or (
+        event == "workflow_dispatch"
+        and os.environ.get("GITHUB_REF_PROTECTED") == "true"
+    ):
+        ref = os.environ.get("GITHUB_REF", "")
+    else:
+        return None
+    if ref.startswith("refs/heads/") and ref != "refs/heads/":
+        return branch_dir(Path("protected/branches"), ref)
+    return None
+
+
 if __name__ == "__main__":
-    ref = tested_branch()
-    if ref:
-        print(branch_dir(Path("dispatch"), ref))
-    elif os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target":
-        print("protected")
+    scope = None
+    if sys.argv[1:] == ["--protected-scope"]:
+        scope = protected_scope()
+    elif ref := tested_branch():
+        scope = branch_dir(Path("dispatch"), ref)
+    elif os.environ.get("GITHUB_EVENT_NAME") in ("push", "pull_request_target"):
+        scope = protected_scope()
+    if scope is not None:
+        print(scope)

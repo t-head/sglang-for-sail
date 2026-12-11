@@ -12470,7 +12470,14 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             scratch.mkdir(mode=0o700)
             seeds = scratch / ".deepgemm-seeds-v2"
             case = Path("a" * 64) / "ZW-M890P/8/glm-5.3"
-            shared = seeds / "protected" / case
+            release = "release/v1.0.0"
+            next_release = "release/v1.1.0"
+            formal = seeds / "protected/branches"
+            shared = branch_dir(formal, "refs/heads/" + release) / case
+            other_shared = branch_dir(formal, "refs/heads/" + next_release) / case
+            legacy = seeds / "protected" / case
+            legacy.mkdir(parents=True)
+            (legacy / "CURRENT").write_text("kernel.legacy\n")
             topic = "topic/fix"
             target = branch_dir(seeds / "dispatch", "refs/heads/" + topic) / case
             sequence = itertools.count(1)
@@ -12482,6 +12489,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 used,
                 *,
                 branch=topic,
+                base_branch=release,
                 valid=True,
                 fork=False,
                 protected=False,
@@ -12530,7 +12538,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     GITHUB_EVENT_NAME=event,
                     GITHUB_REPOSITORY_ID="11",
                     GITHUB_EVENT_PATH=str(event_path),
-                    GITHUB_REF="refs/heads/" + ("release/v1.0.0" if is_pr else branch),
+                    GITHUB_BASE_REF=base_branch if is_pr else "",
+                    GITHUB_REF="refs/heads/" + (base_branch if is_pr else branch),
                     GITHUB_REF_PROTECTED=str(protected or is_pr).lower(),
                     GITHUB_SHA="f" * 40 if is_pr or mismatched else sha,
                 )
@@ -12598,7 +12607,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
 
             run(manual, "record", set(), first, branch="topic/cold")
             self.assertFalse(shared.exists())
-            run("push", "record", set(), base, protected=True)
+            run("push", "record", set(), base, branch=release, protected=True)
             self.assertEqual(snapshot(shared), base)
             run(pr, "refresh", base, first, valid=False)
             self.assertFalse(target.exists())
@@ -12611,19 +12620,53 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             run(manual, "refresh", fixed, first)
             run(pr, "refresh", first, first)
             run(pr, "refresh", first, fixed, stale=True)
-            run(manual, "refresh", base, fixed, branch="topic/other")
+            run(manual, "record", set(), fixed, branch="topic/other")
             run(pr, "refresh", fixed, set(), branch="topic/other")
             run(manual, "refresh", set(), set(), branch="topic/other")
             run(pr, "restore", base, fixed, fork=True)
             run(pr, "restore", base, fixed, mismatched=True)
-            run("push", "restore", base, fixed)
-            run("push", "restore", base, fixed, protected=True, mismatched=True)
+            run("push", "restore", base, fixed, branch=release)
+            run(
+                "push",
+                "restore",
+                base,
+                fixed,
+                branch=release,
+                protected=True,
+                mismatched=True,
+            )
             self.assertEqual(snapshot(target), first)
             self.assertEqual(keys(shared), base)
-            run("push", "refresh", base, fixed, protected=True, valid=False)
+            run(
+                "push",
+                "refresh",
+                base,
+                fixed,
+                branch=release,
+                protected=True,
+                valid=False,
+            )
             self.assertEqual(snapshot(shared), base)
-            run("push", "refresh", base, fixed, protected=True)
+            run("push", "refresh", base, fixed, branch=release, protected=True)
             self.assertEqual(snapshot(shared), fixed)
+            next_base = {"kernel.common", "kernel.next"}
+            run("push", "record", set(), next_base, branch=next_release, protected=True)
+            self.assertEqual(snapshot(shared), fixed)
+            run(pr, "restore", next_base, fixed, base_branch=next_release, fork=True)
+            run(
+                pr,
+                "refresh",
+                next_base,
+                first,
+                base_branch=next_release,
+                branch="topic/next",
+            )
+            run(
+                "push", "refresh", next_base, first, branch=next_release, protected=True
+            )
+            self.assertEqual(snapshot(other_shared), first)
+            self.assertEqual(snapshot(shared), fixed)
+            self.assertEqual(snapshot(legacy), {"kernel.legacy"})
 
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,

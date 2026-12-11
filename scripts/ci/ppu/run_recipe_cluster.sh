@@ -801,8 +801,7 @@ PY
           "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]; then
         seed_scope=""
         case "${GITHUB_EVENT_NAME:-}" in
-            push) seed_scope=protected ;;
-            workflow_dispatch|pull_request_target)
+            push|workflow_dispatch|pull_request_target)
                 seed_scope=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_dispatch.py") || seed_scope=""
                 ;;
         esac
@@ -818,7 +817,12 @@ PY
             if [[ "$seed_scope" == dispatch/* && ! -L "$seed_target" &&
                   ! -e "$seed_target/CURRENT" && ! -L "$seed_target/CURRENT" &&
                   ! -e "$seed_target/cache" && ! -L "$seed_target/cache" ]]; then
-                seed_path="$seed_root/protected/$seed_case"
+                protected_scope=$(python3 -I -B "$SCRIPT_DIR/recipe_deepgemm_dispatch.py" --protected-scope) || protected_scope=""
+                if [[ -n "$protected_scope" ]]; then
+                    seed_path="$seed_root/$protected_scope/$seed_case"
+                else
+                    seed_path=""
+                fi
             fi
             seed_stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
             can_publish=false
