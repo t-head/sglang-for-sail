@@ -2,6 +2,7 @@
 """Read-only inventory for the isolated three-run experiment."""
 
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -17,6 +18,11 @@ for key in sorted(keys):
         hashlib.sha256((directory / name).read_bytes()).hexdigest()
         for name in ("kernel.cu", "kernel.cubin")
     ]
+    if key.startswith("kernel.tf32_hc_prenorm_gemm."):
+        source = (directory / "kernel.cu").read_text()
+        shape_k = re.search(r"\bSHAPE_K\s*=\s*(\d+)", source)
+        if shape_k:
+            print("DG_PRENORM_KEY", label, shape_k.group(1), key)
     row = " ".join([key, *hashes])
     rows.append(row)
     if label != "published":

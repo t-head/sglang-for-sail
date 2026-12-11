@@ -5,7 +5,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum, auto
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -260,6 +260,24 @@ def _maybe_compile_deep_gemm_one_type_all(
             )
 
 
+# Experiment only: issue two real prenorm JIT specializations once on rank zero.
+# Their generated kernels include K as a compile-time constant.
+@lru_cache(maxsize=1)
+def _run_ci_prenorm_probes():
+    for probe_k in (7168, 7680):
+        m, n = 13, 24
+        weight = torch.zeros((n, probe_k), dtype=torch.float32, device="cuda")
+        activation = torch.zeros((m, probe_k), dtype=torch.bfloat16, device="cuda")
+        output = torch.zeros((1, m, n), dtype=torch.float32, device="cuda")
+        sqrsum = torch.zeros((1, m), dtype=torch.float32, device="cuda")
+        cache = Path(os.environ["DG_JIT_CACHE_DIR"]) / "cache"
+        before = {p.name for p in cache.glob("kernel.tf32_hc_prenorm_gemm.*")}
+        deep_gemm.tf32_hc_prenorm_gemm(activation, weight, output, sqrsum, num_splits=1)
+        torch.cuda.current_stream().synchronize()
+        after = {p.name for p in cache.glob("kernel.tf32_hc_prenorm_gemm.*")}
+        logger.warning("DG_PROBE n=%d k=%d created=%s", n, probe_k, sorted(after - before))
+
+
 # NOTE(alcanderian): get_num_sms should be change when 2-batch-overlap is introduced
 def _compile_deep_gemm_one_type_all(
     kernel_type: DeepGemmKernelType,
@@ -345,21 +363,13 @@ def _compile_deep_gemm_one_type_all(
 
         # TODO can use multi thread
         loop_start = time.monotonic_ns()
-        # Two fixed test specializations of GLM's native dense FP8 warmup.
-        probe_k_by_shape = {(12288, 4096): 4608, (4096, 8192): 8704}
+        if (
+            os.environ.get("MODEL_KEY") == "glm-5.3-tp4"
+            and _IS_FIRST_RANK_ON_NODE
+        ):
+            _run_ci_prenorm_probes()
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            if (
-                os.environ.get("MODEL_KEY") == "glm-5.3-flash"
-                and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
-                and num_groups == 1 and m == 64 and (n, k) in probe_k_by_shape
-            ):
-                probe_k = probe_k_by_shape[n, k]
-                root = os.path.join(os.environ["DG_JIT_CACHE_DIR"], "cache")
-                prior = set(os.listdir(root)) if os.path.isdir(root) else set()
-                _NormalWarmupExecutor_channel(m + 1, n, probe_k, num_groups).execute(m=m)
-                logger.warning("DG_PROBE n=%d k=%d created=%s", n, probe_k, sorted(set(os.listdir(root)) - prior))
-            else:
-                executor.execute(m=m)
+            executor.execute(m=m)
         logger.warning("DG_LOOP start=%d end=%d", loop_start, time.monotonic_ns())
         if has_compile_mode_api:
             deep_gemm.set_compile_mode(old_compile_mode)
