@@ -3,8 +3,6 @@ name: PPU Linux Build
 on:
   push:
     branches: [release/v1.0.0]
-  pull_request:
-    branches: [release/v1.0.0]
   workflow_dispatch:
 
 env:
@@ -22,6 +20,12 @@ jobs:
     runs-on: self-hosted
     timeout-minutes: 360
     steps:
+      - name: Checkout the triggering revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Install dependencies
         run: |
           python3 -m pip install --upgrade pip
