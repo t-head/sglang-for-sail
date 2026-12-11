@@ -220,9 +220,9 @@ def host_rows(
         )
     if num_slots > max_slots(rows):
         raise RuntimeError(
-            f"Paged experts: the disk tier plans at most {_MAX_TIER_SLOTS} GPU slots per "
+            f"Paged experts: the disk tier plans at most {max_slots(rows)} GPU slots per "
             f"layer, --paged-experts-num-resident gives {num_slots}; set it to at most "
-            f"{_MAX_TIER_SLOTS}"
+            f"{max_slots(rows)}"
         )
     _check_replayable()
     return rows

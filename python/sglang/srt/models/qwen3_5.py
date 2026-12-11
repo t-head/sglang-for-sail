@@ -246,13 +246,13 @@ def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
     every layer of either kind alike."""
     if config.model_type == "qwen4_exp_text":
-        return config.num_experts is not None
+        return getattr(config, "num_experts", None) is not None
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
 
 
 def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
     if config.model_type == "qwen4_exp_text":
-        return config.num_experts is None
+        return getattr(config, "num_experts", None) is None
     return config.model_type == "qwen3_5_text"
 
 
