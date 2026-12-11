@@ -16,6 +16,10 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.early_verify_metadata import (
+    PPU_VERIFY_WIDTH,
+    is_full_ppu_verify_b64,
+)
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -174,6 +178,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _ppu_fused_relay_b64 = False
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -482,6 +487,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        self._ppu_fused_relay_b64 = (
+            envs.SGLANG_EXPERIMENT_PPU_DSPARK_FUSED_RELAY_B64.get()
+            and is_sail()
+            and target_is_dsv41
+            and self._verify_planner.mode_value == "static"
+            and self.verify_num_draft_tokens == PPU_VERIFY_WIDTH
+            and get_parallel().attn_dp_enabled
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().pp_size == 1
+        )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
         self._ppu_early_verify_b64 = (
@@ -1416,8 +1431,34 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_seq_lens = accept.new_seq_lens
+        published_bonus = None
         if on_publish is not None:
-            if confidence is not None:
+            if (
+                self._ppu_fused_relay_b64
+                and relay is None
+                and not run_compact
+                and coordination_plan is None
+                and can_run_cuda_graph
+                and is_full_ppu_verify_b64(
+                    local_bs=bs,
+                    captured_bs=getattr(
+                        self.target_worker.model_runner.decode_cuda_graph_runner,
+                        "bs",
+                        0,
+                    ),
+                    dp_size=get_parallel().attn_dp_size,
+                    request_counts=batch.global_num_tokens,
+                )
+            ):
+                # Reuse the same int64 bonus in the eventual payload so the
+                # scheduler can prove its scatter is already covered by publish.
+                published_bonus = accept.bonus.to(dtype=torch.int64)
+                on_publish(
+                    accept.new_seq_lens,
+                    confidence=confidence,
+                    bonus_tokens=published_bonus,
+                )
+            elif confidence is not None:
                 on_publish(accept.new_seq_lens, confidence=confidence)
             else:
                 on_publish(accept.new_seq_lens)
@@ -1471,7 +1512,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus if published_bonus is None else published_bonus,
             new_seq_lens=accept.new_seq_lens,
         )
         if relay is not None:
