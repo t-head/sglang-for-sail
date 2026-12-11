@@ -15,6 +15,7 @@ from sglang.srt.speculative.dspark_components import dspark_draft_sampler as ds
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     DraftNoise,
+    _draft_step,
     sample_draft_block,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -56,6 +57,48 @@ def _step_logits_along(head, base, hidden, anchor, tokens):
 
 
 class TestSampleDraftBlock(CustomTestCase):
+    def test_compact_step_uses_corrected_projection_or_bias_fallback(self):
+        base = torch.zeros(2, 8)
+        corrected = torch.ones_like(base)
+        bias = torch.full_like(base, 2)
+        tokens = torch.zeros(2, dtype=torch.int64)
+        for result in (corrected, None):
+            with self.subTest(fused=result is not None):
+                head = SimpleNamespace(
+                    step_corrected_logits=Mock(return_value=result),
+                    step_bias=Mock(return_value=(bias, None)),
+                    vocab_shard=None,
+                    step_logits_dtype=lambda _: torch.float32,
+                )
+                with patch(
+                    "sglang.srt.speculative.dspark_components.dspark_draft.markov_sample_topk",
+                    return_value=tokens,
+                ) as sample:
+                    output, _ = _draft_step(
+                        head,
+                        tokens,
+                        base,
+                        hidden_states=None,
+                        state=None,
+                        temperatures=torch.ones(2),
+                        noise=DraftNoise(
+                            key=3, offset=torch.zeros(1, dtype=torch.int64)
+                        ),
+                        step=0,
+                        logits_out=None,
+                        sharded_accept=False,
+                        force_topk=4,
+                        top_ks=torch.full((2,), 4),
+                        top_ps=torch.ones(2),
+                        compact_out=SimpleNamespace(),
+                    )
+                self.assertIs(output, tokens)
+                self.assertIs(sample.call_args.kwargs["corrected_logits"], result)
+                self.assertIs(
+                    sample.call_args.kwargs["bias"], bias if result is None else None
+                )
+                self.assertEqual(head.step_bias.call_count, int(result is None))
+
     def test_greedy_rows_take_the_argmax_and_keep_their_logits(self):
         for head in (
             VanillaMarkov(vocab_size=VOCAB, markov_rank=RANK),
@@ -145,7 +188,7 @@ def _folded_draft_model():
     return model
 
 
-def _build(model, *, greedy_draft, factory=None, agree=None):
+def _build(model, *, greedy_draft, factory=None, agree=None, verify_ids_out=None):
     """maybe_build_draft_sampler, with factory as the megakernel's draft sampler."""
     with (
         patch.object(dspark_binding, "megakernel_draft_sampler", return_value=factory),
@@ -161,10 +204,28 @@ def _build(model, *, greedy_draft, factory=None, agree=None):
             noise=DraftNoise(key=3, offset=torch.zeros(1, dtype=torch.int64)),
             greedy_draft=greedy_draft,
             tp_sync="sync",
+            verify_ids_out=verify_ids_out,
         )
 
 
 class TestMegakernelDraftSampler(CustomTestCase):
+    def test_mid_fold_writes_verify_ids_into_the_supplied_view(self):
+        arena = torch.full((2 * BS, GAMMA + 1), -1, dtype=torch.int64)
+        ids = torch.arange(BS * GAMMA)
+        tokens = torch.full((BS, GAMMA), 11)
+        with (
+            ds.envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.override(True),
+            patch.object(ds, "draft_markov_block", return_value=(tokens, None)),
+        ):
+            sampler = _build(
+                _folded_draft_model(), greedy_draft=True, verify_ids_out=arena
+            )
+            self.assertIs(sampler.verify_ids, arena)
+            sampler(torch.ones(BS * GAMMA, HIDDEN), ids)
+        self.assertTrue(torch.equal(arena[:BS, 0], ids[::GAMMA]))
+        self.assertTrue(torch.equal(arena[:BS, 1:], tokens))
+        self.assertTrue(arena[BS:].eq(-1).all())
+
     def test_the_megakernel_step_runs_only_on_the_batch_sizes_every_rank_serves(self):
         """A served batch size runs the megakernel's step in place of the base
         logits and the Markov block, writing SGLang's buffers; every other size runs
@@ -220,6 +281,7 @@ class TestDraftParamsRestage(CustomTestCase):
         bs, another sampler) restages."""
 
         proposer = SimpleNamespace(
+            _force_topk=0,
             _staged_params_key=None,
             num_staged_params_skips=0,
             num_staged_params_calls=0,
@@ -249,6 +311,28 @@ class TestDraftParamsRestage(CustomTestCase):
         self.assertEqual([bs for bs, _ in staged], [4, 3, 2, 2, 2])
         self.assertEqual(proposer.num_staged_params_skips, 2)
         self.assertEqual(proposer.num_staged_params_calls, 7)
+
+    def test_top_p_rebinding_restages_an_opted_in_graph(self):
+        proposer = SimpleNamespace(
+            _force_topk=2,
+            _staged_params_key=None,
+            num_staged_params_skips=0,
+            num_staged_params_calls=0,
+        )
+        sampler = Mock()
+        info = SimpleNamespace(
+            temperatures=torch.ones(2), top_ks=torch.full((2,), 8), top_ps=torch.ones(2)
+        )
+        for _ in range(2):
+            DraftBlockProposer._stage_sampling_params(
+                proposer, sampler, bs=2, sampling_info=info
+            )
+        sampler.stage_sampling_params.assert_called_once()
+        info.top_ps = torch.tensor([0.7, 0.9])
+        DraftBlockProposer._stage_sampling_params(
+            proposer, sampler, bs=2, sampling_info=info
+        )
+        self.assertEqual(sampler.stage_sampling_params.call_count, 2)
 
 
 if __name__ == "__main__":

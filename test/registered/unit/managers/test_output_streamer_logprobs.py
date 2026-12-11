@@ -1,14 +1,26 @@
+import asyncio
+import pickle
 import unittest
 from array import array
 from types import SimpleNamespace
 
+import numpy as np
+
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.io_struct import RequestOutputStats
+from sglang.srt.managers.io_struct import (
+    GenerateReqInput,
+    RequestOutputStats,
+    msgpack_decode,
+    msgpack_encode,
+)
+from sglang.srt.managers.packed_output_logprobs import PackedTopLogprobHistory
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,
 )
+from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
@@ -73,6 +85,7 @@ class _FakeReq(FakeReq):
             output_token_logprobs_idx=[42],
             output_top_logprobs_val=[[(-0.5, 42)]],
             output_top_logprobs_idx=[[42]],
+            packed_output_top_logprobs=None,
             output_token_ids_logprobs_val=[[-0.5]],
             output_token_ids_logprobs_idx=[[42]],
         )
@@ -102,11 +115,89 @@ def _make_accumulator(
         build_request_stats=lambda req: _REQUEST_STATS,
         output_sink=output_sink,
         is_request_level_customized_info_key=lambda key: False,
-        current_weight_version=None,
+        current_weight_version="test",
     )
 
 
 class TestOutputStreamerLogprobs(unittest.TestCase):
+    def test_packed_top5_preserves_stream_and_full_output(self):
+        class OutputSide:
+            convert_logprob_style = TokenizerManager.convert_logprob_style
+            add_logprob_to_meta_info = TokenizerManager.add_logprob_to_meta_info
+            detokenize_logprob_tokens = TokenizerManager.detokenize_logprob_tokens
+            detokenize_top_logprobs_tokens = (
+                TokenizerManager.detokenize_top_logprobs_tokens
+            )
+
+        tokens = [42, 43, 44, 45, 46]
+        scores = -np.arange(1, 21, dtype=np.float32).reshape(4, 5) / 8
+        ids = np.arange(101, 121, dtype=np.int32).reshape(4, 5)
+        # Input width is 6 (another request asked for more). Narrow to 5;
+        # the last Verify token is past the stop and must not be emitted.
+        words = np.full((4, 13), -123, dtype=np.int32)
+        words[:, 1:6] = scores.view(np.int32)
+        words[:, 7:12] = ids
+
+        def run(packed, stream, roundtrip):
+            req = _FakeReq(is_retracted=False, max_new_tokens=4)
+            req.stream = stream
+            req.check_match_stop_str_prefix = lambda: False
+            req.logprob.output_token_logprobs_idx = tokens
+            req.logprob.output_token_logprobs_val = [-0.25] * len(tokens)
+            req.logprob.output_top_logprobs_val = [[-0.25] * 5] + (
+                [None] * 4 if packed else scores.tolist()
+            )
+            req.logprob.output_top_logprobs_idx = [[10] * 5] + (
+                [None] * 4 if packed else ids.tolist()
+            )
+            if packed:
+                history = PackedTopLogprobHistory(5)
+                history.append(1, words[:2], source_width=6)
+                history.append(3, words[2:], source_width=6)
+                req.logprob.packed_output_top_logprobs = history
+            obj = GenerateReqInput(
+                text="hello", return_logprob=True, top_logprobs_num=5, stream=stream
+            )
+            obj.normalize_batch_and_arguments()
+            state = ReqState(
+                out_list=[],
+                finished=False,
+                event=asyncio.Event(),
+                obj=obj,
+                time_stats=APIServerReqTimeStats(),
+            )
+            increments = []
+            for end in (3, 4) if stream else (4,):
+                req.output_ids = tokens[:end] if end < 4 else tokens
+                req.output_ids_through_stop = tokens[:end]
+                if end == 4:
+                    req.finished = lambda: True
+                    req.finished_reason = SimpleNamespace(
+                        to_json=lambda: {"type": "stop"}
+                    )
+                acc = _make_accumulator()
+                acc.accept(req=req)
+                recv = acc.to_payload(dp_rank=0, is_idle_batch=False)
+                self.assertEqual(recv.output_top_logprobs_packed is not None, packed)
+                recv = roundtrip(recv)
+                meta = {}
+                OutputSide().convert_logprob_style(
+                    meta, state, 5, None, False, recv, 0, end == 4
+                )
+                increments.append(list(meta["output_top_logprobs"]))
+            return increments
+
+        for roundtrip in (
+            lambda payload: msgpack_decode(msgpack_encode(payload)),
+            lambda payload: pickle.loads(pickle.dumps(payload)),
+        ):
+            full = run(False, False, roundtrip)
+            streamed = run(False, True, roundtrip)
+            self.assertEqual(streamed[-1], full[-1])
+            self.assertEqual(run(True, False, roundtrip), full)
+            self.assertEqual(run(True, True, roundtrip), streamed)
+            self.assertEqual(len(full[-1]), 4)
+
     def test_retracted_empty_output_does_not_advance_logprob_offset(self):
         req = _FakeReq(is_retracted=True, max_new_tokens=16)
         accumulator = _make_accumulator()

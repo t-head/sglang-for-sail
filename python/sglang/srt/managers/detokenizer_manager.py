@@ -452,6 +452,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             input_top_logprobs_flat_null_prefix=recv_obj.input_top_logprobs_flat_null_prefix,
             output_top_logprobs_val=recv_obj.output_top_logprobs_val,
             output_top_logprobs_idx=recv_obj.output_top_logprobs_idx,
+            output_top_logprobs_packed=recv_obj.output_top_logprobs_packed,
             input_token_ids_logprobs_val=recv_obj.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=recv_obj.input_token_ids_logprobs_idx,
             output_token_ids_logprobs_val=recv_obj.output_token_ids_logprobs_val,

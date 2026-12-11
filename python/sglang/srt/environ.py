@@ -626,6 +626,23 @@ class Envs:
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
+    # Limit the unsharded Markov draft vocabulary before request-level
+    # sampling. Zero preserves the regular full-vocab proposal distribution.
+    SGLANG_DSPARK_DRAFT_FORCE_TOPK = EnvInt(0)
+    # Restrict both DSpark draft and target sampling to a fixed candidate set.
+    SGLANG_DSPARK_FORCE_TOPK = EnvInt(0)
+    # Use unsorted DeepSelect FP32 and a threshold sampler for PPU target Verify.
+    SGLANG_DSPARK_PPU_UNSORTED_TOPK = EnvBool(False)
+    # Use unordered DeepSelect candidates only in the compact PPU Draft path.
+    SGLANG_DSPARK_PPU_UNSORTED_DRAFT_TOPK = EnvBool(False)
+    # Carry the normalized Draft shortlist into forced Verify acceptance.
+    SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS = EnvBool(False)
+    # Use sorted PPU DeepSelect FP32 for forced Draft K1024 and returned Top-5.
+    SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5 = EnvBool(False)
+    # Fuse Verify logprob Top-5 with vocabulary remapping (ties use slot order).
+    SGLANG_DSPARK_PPU_FUSED_LOGPROB_TOP5 = EnvBool(False)
+    SGLANG_EXPERIMENT_PACKED_TOP_LOGPROBS_OUTPUT = EnvBool(False)
+    SGLANG_DSPARK_DRAFT_PRESELECT_TOPK = EnvBool(False)
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
@@ -2323,6 +2340,9 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    SGLANG_EXPERIMENT_PPU_DSV41_EARLY_VERIFY_B64 = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_IDS_IN_PLACE = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSPARK_FUSED_RELAY_B64 = EnvBool(False)
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(

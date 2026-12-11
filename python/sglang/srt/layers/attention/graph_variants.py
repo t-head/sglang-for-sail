@@ -107,6 +107,7 @@ def create_attention_graph_variants(
 
 DSV41_CANDIDATE_FILTERED = "candidate_filtered"
 DSV41_CANDIDATE_UNFILTERED = "candidate_unfiltered"
+DSV41_PPU_EARLY_VERIFY_B64 = "ppu_early_verify_b64"
 # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY serves these target verify variants.
 DSV41_EARLY_VERIFY_VARIANTS = frozenset(
     {DSV41_CANDIDATE_UNFILTERED, DSV41_CANDIDATE_FILTERED}

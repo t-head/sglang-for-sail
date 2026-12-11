@@ -58,6 +58,7 @@ from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
+from sglang.srt.managers.packed_output_logprobs import PackedOutputTopLogprobs
 from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
     ReturnHiddenStatesMode,
@@ -1920,6 +1921,9 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_val_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
+    # By request, compact Decode rows to fill into the corresponding nested
+    # output_top_logprobs_val/idx placeholders in the output process.
+    output_top_logprobs_packed: Optional[List[Optional[PackedOutputTopLogprobs]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2005,6 +2009,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_val_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
+    output_top_logprobs_packed: Optional[List[Optional[PackedOutputTopLogprobs]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

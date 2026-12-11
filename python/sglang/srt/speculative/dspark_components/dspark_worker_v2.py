@@ -2,7 +2,6 @@ import logging
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
-
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
@@ -17,6 +16,10 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.early_verify_metadata import (
+    PPU_VERIFY_WIDTH,
+    is_full_ppu_verify_b64,
+)
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -57,6 +60,9 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
+)
+from sglang.srt.speculative.dspark_components.dspark_force_topk import (
+    write_forced_spec_logprobs,
 )
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
@@ -106,7 +112,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -172,6 +178,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _ppu_fused_relay_b64 = False
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -374,6 +381,70 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
+        self._draft_force_topk = envs.SGLANG_DSPARK_DRAFT_FORCE_TOPK.get()
+        self._force_topk = envs.SGLANG_DSPARK_FORCE_TOPK.get()
+        if envs.SGLANG_DSPARK_PPU_UNSORTED_TOPK.get() and self._force_topk != 1024:
+            raise ValueError(
+                "SGLANG_DSPARK_PPU_UNSORTED_TOPK requires SGLANG_DSPARK_FORCE_TOPK=1024."
+            )
+        if self._force_topk:
+            if (
+                self._force_topk < 0
+                or not is_sail()
+                or read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                or get_spec().speculative_use_block_verification
+            ):
+                raise ValueError(
+                    "SGLANG_DSPARK_FORCE_TOPK requires a positive k, SAIL, "
+                    "and static chain verification."
+                )
+            if self._draft_force_topk not in (0, self._force_topk):
+                raise ValueError("Draft and target force-top-k must match.")
+            self._draft_force_topk = self._force_topk
+        self._draft_preselect_topk = envs.SGLANG_DSPARK_DRAFT_PRESELECT_TOPK.get()
+        self._compact_draft_probs = envs.SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS.get()
+        if self._compact_draft_probs and (
+            self._force_topk != 1024 or self._draft_preselect_topk
+        ):
+            raise ValueError(
+                "SGLANG_DSPARK_PPU_COMPACT_DRAFT_PROBS requires "
+                "SGLANG_DSPARK_FORCE_TOPK=1024 and preselection disabled."
+            )
+        if self._draft_force_topk < 0:
+            raise ValueError("SGLANG_DSPARK_DRAFT_FORCE_TOPK must be nonnegative.")
+        if self._draft_force_topk and (
+            markov_head is None
+            or markov_head.vocab_shard is not None
+            or self._greedy_draft
+            or envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get()
+            or self._acceptance_estimator is not None
+            or (self._simulate_acc_len > 0 and envs.SGLANG_SIMULATE_ACC_GREEDY.get())
+        ):
+            raise ValueError(
+                "SGLANG_DSPARK_DRAFT_FORCE_TOPK requires an unsharded Markov sampler "
+                "without greedy-only draft, INT8 walk, an online acceptance estimator, "
+                "or simulated greedy acceptance."
+            )
+        if self._draft_preselect_topk:
+            from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+
+            if (
+                not is_sail()
+                or not 0 < self._draft_force_topk <= 2048
+                or not isinstance(markov_head, DSparkV4MarkovHead)
+                or not markov_head._is_dsv41
+                or not markov_head._opt_markov_w2_bf16
+                or markov_head.markov_w2.weight.shape != (129280, 256)
+                or markov_head.markov_w2.weight.dtype != torch.bfloat16
+                or not markov_head.markov_w2.weight.is_contiguous()
+                or envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
+                or get_spec().speculative_dspark_lm_head_dtype is not None
+            ):
+                raise ValueError(
+                    "SGLANG_DSPARK_DRAFT_PRESELECT_TOPK requires a rank-local PPU "
+                    "DSV4.1 BF16 Markov head (129280 vocabulary, rank 256), BF16 "
+                    "draft logits and SGLANG_DSPARK_DRAFT_FORCE_TOPK in [1, 2048]."
+                )
         self._sharded_accept = (
             is_hip()
             and not self._greedy_draft
@@ -401,6 +472,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             sharded_accept=self._sharded_accept,
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
             acceptance_estimator=self._acceptance_estimator,
+            force_topk=self._draft_force_topk,
+            preselect_topk=self._draft_preselect_topk,
+            compact_draft_probs=self._compact_draft_probs,
         )
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
@@ -413,13 +487,35 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        self._ppu_fused_relay_b64 = (
+            envs.SGLANG_EXPERIMENT_PPU_DSPARK_FUSED_RELAY_B64.get()
+            and is_sail()
+            and target_is_dsv41
+            and self._verify_planner.mode_value == "static"
+            and self.verify_num_draft_tokens == PPU_VERIFY_WIDTH
+            and get_parallel().attn_dp_enabled
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().pp_size == 1
+        )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
+        self._ppu_early_verify_b64 = (
+            envs.SGLANG_EXPERIMENT_PPU_DSV41_EARLY_VERIFY_B64.get()
+            and is_sail()
+            and target_is_dsv41
+            and get_parallel().attn_dp_enabled
+            and self._verify_planner.mode_value == "static"
+        )
         self._verify_inputs_ready: Optional[torch.cuda.Event] = (
             torch.cuda.Event()
-            if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
+            if (
+                self._ppu_early_verify_b64
+                or (
+                    envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
+                    and self._verify_planner.mode_value == "static"
+                    and not get_parallel().attn_dp_enabled
+                )
+            )
             and torch.device(self.device).type == "cuda"
             else None
         )
@@ -691,10 +787,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                 deferred_draft_kv.disarm()
 
     def _maybe_build_draft_sampler(self):
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        verify_ids_out = None
+        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        if (
+            getattr(target_runner, "ppu_early_verify_b64", False)
+            and self.verify_num_draft_tokens == self.gamma + 1
+        ):
+            verify_ids_out = target_runner.dspark_verify_ids_output(
+                max_bs, self.verify_num_draft_tokens
+            )
+            if verify_ids_out is not None and self._target_tp_rank == 0:
+                logger.info(
+                    "DSpark Draft will write IDs into the private Verify input."
+                )
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
             gamma=self.gamma,
-            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+            max_bs=max_bs,
             device=self.device,
             tp_rank=self._target_tp_rank,
             noise=self._proposer.noise,
@@ -707,6 +817,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
+            force_topk=self._draft_force_topk,
+            preselect_topk=self._draft_preselect_topk,
+            compact_draft_probs=self._compact_draft_probs,
+            verify_ids_out=verify_ids_out,
         )
 
     def clear_cache_pool(self):
@@ -951,7 +1065,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             positions=verify_window.positions_2d.reshape(-1),
             max_seq_len=(
                 int(seq_lens_cpu.max())
-                if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+                if not self._ppu_early_verify_b64
+                and seq_lens_cpu is not None
+                and seq_lens_cpu.numel() > 0
                 else None
             ),
             after=self._verify_inputs_ready,
@@ -1034,7 +1150,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
         )
-        if self._verify_inputs_ready is not None:
+        stage_verify_metadata = self._verify_inputs_ready is not None
+        if stage_verify_metadata and self._ppu_early_verify_b64:
+            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            stage_verify_metadata = (
+                coordination_plan is None
+                and target_runner is not None
+                and target_runner.want_ppu_full_b64_stage(batch)
+            )
+        if stage_verify_metadata:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
 
@@ -1073,7 +1197,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
-        if self._verify_inputs_ready is not None:
+        if stage_verify_metadata:
             self._stage_target_verify_metadata(
                 batch=batch,
                 verify_window=verify_window,
@@ -1241,6 +1365,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                force_topk=self._force_topk,
             )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
@@ -1284,20 +1409,56 @@ class DSparkWorkerV2(BaseSpecWorker):
                 commit_lens=accept.commit_lens,
             )
         if batch.return_logprob:
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                accept.out_tokens.reshape(-1),
-                chain_stride=self.verify_num_draft_tokens,
-            )
+            if accept.forced_target is not None:
+                write_forced_spec_logprobs(
+                    accept.forced_target,
+                    batch,
+                    logits_output,
+                    accept.out_tokens,
+                    # PP relays the legacy logprob fields in its wire protocol.
+                    pack_output=get_parallel().pp_size == 1,
+                )
+            else:
+                compute_spec_logprobs(
+                    batch,
+                    logits_output,
+                    accept.out_tokens.reshape(-1),
+                    chain_stride=self.verify_num_draft_tokens,
+                )
 
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
         )
         if relay is not None:
             relay.published_seq_lens = accept.new_seq_lens
+        published_bonus = None
         if on_publish is not None:
-            if confidence is not None:
+            if (
+                self._ppu_fused_relay_b64
+                and relay is None
+                and not run_compact
+                and coordination_plan is None
+                and can_run_cuda_graph
+                and is_full_ppu_verify_b64(
+                    local_bs=bs,
+                    captured_bs=getattr(
+                        self.target_worker.model_runner.decode_cuda_graph_runner,
+                        "bs",
+                        0,
+                    ),
+                    dp_size=get_parallel().attn_dp_size,
+                    request_counts=batch.global_num_tokens,
+                )
+            ):
+                # Reuse the same int64 bonus in the eventual payload so the
+                # scheduler can prove its scatter is already covered by publish.
+                published_bonus = accept.bonus.to(dtype=torch.int64)
+                on_publish(
+                    accept.new_seq_lens,
+                    confidence=confidence,
+                    bonus_tokens=published_bonus,
+                )
+            elif confidence is not None:
                 on_publish(accept.new_seq_lens, confidence=confidence)
             else:
                 on_publish(accept.new_seq_lens)
@@ -1351,7 +1512,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus if published_bonus is None else published_bonus,
             new_seq_lens=accept.new_seq_lens,
         )
         if relay is not None:
@@ -1412,6 +1573,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         """An all-sampled static step the sampling-accept region reproduces exactly."""
         return (
             self._sampling_accept_graph is not None
+            and not self._force_topk
             and proposal_folded
             and self._verify_planner.mode_value == "static"
             and sampling_info is not None
