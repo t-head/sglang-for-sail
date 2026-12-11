@@ -600,6 +600,49 @@ def _small_heads_prefill_enabled(
     )
 
 
+def _can_use_sail_native_small_head_sparse_mla(
+    q_all: torch.Tensor,
+    kv_dtype: torch.dtype,
+    v_head_dim: int,
+    device_capability: Optional[Tuple[int, int]],
+    kv_last_stride: int = 1,
+) -> bool:
+    """Whether Sail SM89 FlashMLA sparse attention should run natively without 64-head padding.
+
+    In Sail's ``flash_mla_cuda`` library on ZW-M890P (SM89, SDK 2.2.1), BF16
+    sparse MLA (``head_dim in (512, 576)``, ``v_head_dim == 512``) dispatches
+    across three compiled ``kBlockM`` kernel templates:
+      - ``kBlockM=16`` (4 warps, ``kNWarps=1``): used for ``1 <= num_heads <= 16``,
+        outperforming 64-head padding (1.05x-1.19x across B=1..1024 including
+        avoided Q/sink pad and output slice copies).
+      - ``kBlockM=32`` (8 warps, ``kNWarps=1``): used for ``17 <= num_heads <= 32``,
+        which lacks N-dimension warp splitting and runs 10%-16% slower than
+        ``kBlockM=64`` (16 warps, ``kNWarps=2``).
+
+    Accordingly, ``num_heads > 16`` retains 64-head padding until ``flash_mla``
+    optimizes its ``kBlockM=32`` (or predicated ``kBlockM=64``) dispatch.
+    """
+    if not (
+        _is_sail
+        and device_capability == (8, 9)
+        and envs.SGLANG_OPT_SAIL_FLASHMLA_SMALL_HEADS.get()
+    ):
+        return False
+    if q_all.dim() != 3:
+        return False
+    num_tokens, num_heads, head_dim = q_all.shape
+    return (
+        num_tokens > 0
+        and 1 <= num_heads <= 16
+        and head_dim in (512, 576)
+        and v_head_dim == 512
+        and q_all.dtype == torch.bfloat16
+        and kv_dtype == torch.bfloat16
+        and q_all.is_contiguous()
+        and kv_last_stride == 1
+    )
+
+
 def _validate_flashmla_sparse_q8_backend(
     *,
     prefill_impl: str,
@@ -3127,8 +3170,10 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if q_all is None and q_rope is not None:
+                q_all = _adjacent_absorbed_q(q_nope, q_rope)
+                if q_all is None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
                 return self._forward_sail_flashmla_sparse_q8_decode(
                     q_all=q_all,
@@ -3142,16 +3187,31 @@ class DeepseekSparseAttnBackend(
                     attn_sink=attn_sink,
                 )
 
-            # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
-            # its padding contract independently of the community helper's
-            # architecture-specific padding.
+            # The PPU sparse FlashMLA kernel defaults to 64 query heads, except
+            # when Sail SM89 natively runs small heads (1 <= H <= 16) without
+            # padding (in which case _forward_flashmla_sparse validates final KV
+            # dtype/stride and pads to 64 if needed).
+            skip_sail_pre_pad = (
+                _is_sail
+                and dsa_impl == "flashmla_sparse"
+                and _can_use_sail_native_small_head_sparse_mla(
+                    q_all=q_all,
+                    kv_dtype=torch.bfloat16,
+                    v_head_dim=layer.v_head_dim,
+                    device_capability=getattr(self, "device_capability", None),
+                )
+            )
             if (
                 _is_sail
                 and not self.kimi_k31
                 and dsa_impl != "flashmla_sparse_q8"
+                and not skip_sail_pre_pad
                 and layer.tp_q_head_num % self.flashmla_padding != 0
             ):
-                assert self.flashmla_padding % layer.tp_q_head_num == 0
+                assert (
+                    self.flashmla_padding % layer.tp_q_head_num == 0
+                    or 0 < layer.tp_q_head_num < self.flashmla_padding
+                )
                 print_info_once(
                     f"padding num_heads to {self.flashmla_padding} due to sparse attn kernel requirement"
                 )
@@ -3269,7 +3329,7 @@ class DeepseekSparseAttnBackend(
                     attn_sink=attn_sink,
                 )
             if _is_sail:
-                return self._forward_flashmla_sparse(
+                out = self._forward_flashmla_sparse(
                     q_all=q_all,
                     kv_cache=kv_cache,
                     page_table_1=page_table_1,
@@ -3277,7 +3337,12 @@ class DeepseekSparseAttnBackend(
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
-                )[:, : layer.tp_q_head_num, :]
+                )
+                return (
+                    out
+                    if out.shape[1] == layer.tp_q_head_num
+                    else out[:, : layer.tp_q_head_num, :]
+                )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3489,8 +3554,10 @@ class DeepseekSparseAttnBackend(
             )
 
         if dsa_impl == "flashmla_sparse":
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if q_all is None and q_rope is not None:
+                q_all = _adjacent_absorbed_q(q_nope, q_rope)
+                if q_all is None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3722,13 +3789,23 @@ class DeepseekSparseAttnBackend(
                 (num_heads + required_padding - 1) // required_padding
             ) * required_padding
 
-        need_padding = num_heads % required_padding != 0
+        sail_native_small_heads = (
+            _is_sail
+            and _can_use_sail_native_small_head_sparse_mla(
+                q_all=q_all,
+                kv_dtype=kv_cache.dtype,
+                v_head_dim=v_head_dim,
+                device_capability=getattr(self, "device_capability", None),
+                kv_last_stride=kv_cache.stride(-1),
+            )
+        )
+        need_padding = num_heads % required_padding != 0 and not sail_native_small_heads
 
         if need_padding:
             assert (
                 use_small_heads
                 or required_padding % num_heads == 0
-                or (_is_sail and self.kimi_k31 and num_heads < required_padding)
+                or (_is_sail and 0 < num_heads < required_padding)
             ), (
                 f"num_heads {num_heads} cannot be padded to {required_padding}. "
                 f"TP size may be too large for this model."
