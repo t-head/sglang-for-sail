@@ -1121,6 +1121,13 @@ class DefaultModelLoader(BaseModelLoader):
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
         for module, quant_method in _modules_with_quant_method(model):
+            if (
+                isinstance(quant_method, QuantizeMethodBase)
+                and getattr(quant_method, "postprocess_on_host_if_staged", None)
+                and quant_method.postprocess_on_host_if_staged(module, target_device)
+                is True
+            ):
+                continue
             # When quant methods need to process weights after loading
             # (for repacking, quantizing, etc), they expect parameters
             # to be on the global target device. This scope is for the
@@ -1138,6 +1145,11 @@ class DefaultModelLoader(BaseModelLoader):
         for module, quant_method in _modules_with_quant_method(model):
             # AMX packing and the MXFP4 backend wrappers are duck-typed and cannot restore
             if isinstance(quant_method, QuantizeMethodBase):
+                if (
+                    getattr(quant_method, "is_reload_staged_on_host", None)
+                    and quant_method.is_reload_staged_on_host(module) is True
+                ):
+                    continue
                 with device_loading_context(module, target_device):
                     quant_method.restore_weights_before_loading(module)
 
@@ -1660,6 +1672,12 @@ class ShardedStateLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                sail_reject_kimi_w8a8_loader,
+            )
+
+            sail_reject_kimi_w8a8_loader(model_config, "sharded_state")
         from safetensors.torch import safe_open
 
         local_model_path = self._prepare_weights(
@@ -1872,6 +1890,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                sail_kimi_presharded_shard_config_entries,
+            )
+
+            shard_config.update(sail_kimi_presharded_shard_config_entries(model_config))
         a2a_backend = get_moe_a2a_backend()
         if get_moe_runner_backend().is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
@@ -3225,6 +3249,12 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                sail_reject_kimi_w8a8_loader,
+            )
+
+            sail_reject_kimi_w8a8_loader(model_config, "remote_instance")
         logger.info("Loading weights from remote instance ...")
         load_config = self.load_config
 

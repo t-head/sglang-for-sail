@@ -2787,6 +2787,13 @@ class Envs:
     # `apply()`, so unsetting it only rolls back eager calls; those captured
     # graphs need recapture or a process restart.
     SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
+    # Online channel-wise FP8 W8A8 for eligible BF16 dense projections in the
+    # Kimi-K3/K3.1 text decoder on SAIL/PPU (requires SM >= 89, JIT DeepGEMM,
+    # and non-deterministic inference). Intended for long-context prefill
+    # throughput and weight-memory-bound deployments (~8.8 GB/card saved,
+    # -11.7% 64K prefill TTFT); small-M decode-only workloads may see higher
+    # TPOT than BF16.
+    SGLANG_SAIL_KIMI_DENSE_W8A8 = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 MoE weights into the INT4 layout consumed by the PPU
     # DeepGEMM W4A16 kernel. This is distinct from native MXFP4 W4A4.

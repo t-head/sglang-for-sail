@@ -322,6 +322,14 @@ class WeightCacheDaemon:
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                sail_reject_kimi_w8a8_ipc,
+            )
+
+            sail_reject_kimi_w8a8_ipc(model_config, where="daemon")
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
