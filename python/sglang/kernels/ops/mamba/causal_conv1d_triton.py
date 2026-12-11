@@ -781,6 +781,7 @@ def _causal_conv1d_update_kernel(
     USE_GDC: tl.constexpr = False,
     DEDUP_CONV_WINDOW: tl.constexpr = False,
     NP2_WINDOW_COLS: tl.constexpr = 1,
+    UPDATE_CONV_STATE: tl.constexpr = True,
 ):
     # ruff: noqa: E501
     if USE_GDC:
@@ -899,7 +900,10 @@ def _causal_conv1d_update_kernel(
         conv_state_base + (idx_tokens * stride_conv_state_tok)[:, None]
     )  # [BLOCK_M, BLOCK_N]
     mask = (idx_tokens < state_len)[:, None] & (idx_feats < dim)[None, :]
-    tl.store(conv_state_ptrs_target, new_conv_state, mask)
+    # An indirect input can alias an intermediate output window. Acceptance
+    # selects that window; an in-place rolling store must not overwrite it.
+    if UPDATE_CONV_STATE:
+        tl.store(conv_state_ptrs_target, new_conv_state, mask)
 
     # STEP 3: init accumulator
     if HAS_BIAS:
@@ -1179,6 +1183,7 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    skip_state_update: bool = False,
 ):
     """
     x: (batch, dim) or (batch, dim, seqlen)
@@ -1208,6 +1213,8 @@ def causal_conv1d_update(
         assert cache_seqlens is None  # not implemented yet - ok for vLLM
         assert pad_slot_id is not None
         assert x.stride(1) == 1
+    if skip_state_update and intermediate_conv_window is None:
+        raise ValueError("Skipping conv state updates requires intermediate windows")
     if isinstance(activation, bool):
         activation = "silu" if activation is True else None
     elif activation is not None:
@@ -1380,6 +1387,7 @@ def causal_conv1d_update(
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=256,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
+        UPDATE_CONV_STATE=not skip_state_update,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
         DEDUP_CONV_WINDOW=dedup_conv_window,
         NP2_WINDOW_COLS=(

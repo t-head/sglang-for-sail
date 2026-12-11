@@ -78,7 +78,7 @@ class EaglePostVerifyGraphs:
         )
         if key is None:
             return None
-        return self._graphs.run(
+        outputs = self._graphs.run(
             key=key,
             inputs=_post_verify_inputs(
                 batch, verify_input, self._verify_state_slots(batch)
@@ -88,6 +88,16 @@ class EaglePostVerifyGraphs:
             ),
             sim_max_len=verify_input.max_tree_depth,
         )
+        pool = getattr(self._target_worker.model_runner, "req_to_token_pool", None)
+        if (
+            getattr(pool, "mamba_slot_indirection", False)
+            and self._graphs._commit_pending
+        ):
+            # Allocation can reuse a finished request row before the delayed
+            # side-stream commit. Its generation publication must follow that
+            # commit, or the commit must observe the new generation and skip it.
+            pool.mamba_mapping_dependency = self._graphs._commit_done
+        return outputs
 
     def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
         """The verify forward's state slots, which the mamba commit writes; None
@@ -244,6 +254,9 @@ class EaglePostVerifyGraphs:
                 staged["state_slots"],
                 staged.get("track_state_slots"),
                 staged.get("ring_rows"),
+                staged.get("intermediate_rows"),
+                staged.get("ple_state_slots"),
+                staged.get("state_generations"),
             )
         commit_mamba_states_after_verify(
             self._target_worker,
@@ -516,4 +529,10 @@ def _post_verify_inputs(
             inputs["track_state_slots"] = state_slots.track
         if state_slots.ring is not None:
             inputs["ring_rows"] = state_slots.ring
+        if state_slots.intermediate is not None:
+            inputs["intermediate_rows"] = state_slots.intermediate
+        if state_slots.ple is not None:
+            inputs["ple_state_slots"] = state_slots.ple
+        if state_slots.generation is not None:
+            inputs["state_generations"] = state_slots.generation
     return inputs

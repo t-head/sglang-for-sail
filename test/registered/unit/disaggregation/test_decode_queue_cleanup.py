@@ -432,6 +432,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue.req_to_token_pool = MagicMock()
         queue.req_to_token_pool.available_size.return_value = 4
         queue.req_to_token_pool.holds_state_slots = False
+        queue.req_to_token_pool.mamba_slot_indirection = False
         queue.req_to_token_pool.req_to_token = torch.arange(32).reshape(4, 8)
 
         def pre_alloc(req, *args):
