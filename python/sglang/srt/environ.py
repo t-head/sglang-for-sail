@@ -2323,6 +2323,8 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    SGLANG_EXPERIMENT_PPU_DSV41_EARLY_VERIFY_B64 = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_IDS_IN_PLACE = EnvBool(False)
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(
