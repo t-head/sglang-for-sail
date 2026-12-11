@@ -31,7 +31,6 @@ model:
     - extra_buffer
     - --mamba-ssm-dtype
     - bfloat16
-    - --enable-linear-replayssm-spec
     - --trust-remote-code
   base_env:
     HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
@@ -51,6 +50,7 @@ features:
           - "1"
           - --speculative-num-draft-tokens
           - "4"
+          - --enable-linear-replayssm-spec
 variants:
   default:
     precision: fp8
@@ -80,6 +80,7 @@ variants:
       - "1"
       - --speculative-num-draft-tokens
       - "4"
+      - --enable-linear-replayssm-spec
       - --max-running-requests
       - "256"
       - --cuda-graph-max-bs-decode
