@@ -1,0 +1,13 @@
+name: Clean deleted PPU branch caches
+
+# GitHub requires the delete workflow to exist on the default branch.
+on:
+  delete:
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    if: github.repository == 't-head/sglang-for-sail' && github.event.ref_type == 'branch'
+    uses: ./.github/workflows/ppu-deepgemm-cleanup.yml

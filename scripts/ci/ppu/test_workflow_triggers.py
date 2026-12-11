@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
+import hashlib
 import json
+import os
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "deepgemm"))
+import cleanup_deepgemm_branch as branch_cleanup
+import recipe_deepgemm_dispatch as branch_dispatch
 
 ROOT = Path(__file__).resolve().parents[3]
 BRANCHES = {"release-v0523": "release/v0.5.23", "release-v100": "release/v1.0.0"}
@@ -62,6 +71,92 @@ class TestWorkflowTriggers(unittest.TestCase):
             nightly["workflow_dispatch"]["inputs"],
             "target_ref model_filter image_tag image_digest skip_wheel_build wheel_artifact_run_id".split(),
         )
+
+    def test_branch_delete_delegates_to_same_commit_cleanup(self):
+        path = ROOT / ".github/workflows/ppu-deepgemm-delete.yml"
+        workflow = yaml.load(path.read_text(), Loader=WorkflowLoader)
+        self.assertEqual(set(workflow["on"]), {"delete"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        cleanup = workflow["jobs"]["cleanup"]
+        self.assertIn("github.event.ref_type == 'branch'", cleanup["if"])
+        self.assertEqual(
+            cleanup["uses"],
+            "./.github/workflows/ppu-deepgemm-cleanup.yml",
+        )
+        self.assertNotIn("secrets", cleanup)
+        workflow = yaml.load(
+            (ROOT / cleanup["uses"]).read_text(), Loader=WorkflowLoader
+        )
+        self.assertEqual(set(workflow["on"]), {"workflow_call"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        steps = workflow["jobs"]["cleanup"]["steps"]
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(steps[1]["with"]["repository"], "t-head/ci-infra")
+        self.assertEqual(
+            steps[-1]["run"],
+            "python3 -I -B scripts/ci/ppu/deepgemm/cleanup_deepgemm_branch.py",
+        )
+
+    def test_cleanup_resolves_scratch_and_removes_only_deleted_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            stage_script = root / ".ppu-infra/cluster-run/scripts/stage-source.sh"
+            stage_script.parent.mkdir(parents=True)
+            stage_script.write_text(
+                f'STAGE_TARBALL="{root}/staging/${{GITHUB_RUN_ID}}-bundle.tar.gz"\n'
+            )
+            config = root / "staging" / branch_cleanup.CONFIG_NAME
+            scratch = config / "output/retained"
+            scratch.mkdir(parents=True, mode=0o700)
+            config.chmod(0o700)
+            archive = root / "evidence"
+            payload = json.dumps(
+                {"settings": {"PPU_CI_PRIVATE_RESULTS_ROOT": str(archive)}}
+            ).encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            (config / f"config.{digest}.json").write_bytes(payload)
+            (config / f"config.{digest}.json").chmod(0o600)
+
+            scope = hashlib.sha256(b"refs/heads/topic/deleted").hexdigest()
+            cache = scratch / ".deepgemm-seeds-v2"
+            deleted = cache / "dispatch" / scope
+            other_scope = hashlib.sha256(b"refs/heads/topic/other").hexdigest()
+            other = cache / "dispatch" / other_scope
+            protected = cache / "protected"
+            archived_copy = archive / ".deepgemm-seeds-v2/dispatch" / scope
+            for path in (deleted, other, protected, archived_copy):
+                (path / "image/board/4/model").mkdir(parents=True)
+
+            event = root / "delete.json"
+            event.write_text(json.dumps({"ref_type": "branch", "ref": "topic/deleted"}))
+            env = {
+                "GITHUB_EVENT_NAME": "delete",
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_WORKSPACE": str(root),
+                "PPU_CI_K8S_CONFIG_SHA256": digest,
+                "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+            }
+            with (
+                patch.dict(os.environ, env),
+                patch.object(
+                    branch_cleanup.subprocess,
+                    "check_output",
+                    return_value=branch_cleanup.BACKEND_SHA.encode(),
+                ),
+                patch.object(
+                    branch_dispatch, "branch_head", return_value="live"
+                ) as head,
+            ):
+                branch_cleanup.main()
+                self.assertTrue(deleted.is_dir())
+                head.assert_called_once_with("refs/heads/topic/deleted")
+                head.return_value = None
+                branch_cleanup.main()
+                branch_cleanup.main()
+
+            self.assertFalse(deleted.exists())
+            for path in (other, protected, archived_copy):
+                self.assertTrue(path.is_dir())
 
     def test_live_workflow_events_and_delegation(self):
         self.assert_events(
