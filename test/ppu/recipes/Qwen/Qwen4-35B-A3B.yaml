@@ -88,7 +88,7 @@ variants:
       - --cuda-graph-backend-prefill
       - disabled
     extra_env:
-      SGLANG_PPU_MNNVL_FABRIC_SUPPORTED: "0"
+      SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED: "0"
 presets:
   decode:
     hardware: zhenwu_m890
