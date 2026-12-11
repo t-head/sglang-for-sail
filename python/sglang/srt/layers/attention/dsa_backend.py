@@ -348,7 +348,9 @@ def _adjacent_absorbed_q(
 
 
 def _flashmla_kv_padded_heads(num_heads: int) -> int:
-    """Use native head counts when the installed SM100 kernel supports them."""
+    """Use native Q heads on SAIL and when the installed SM100 kernel supports them."""
+    if _is_sail:
+        return num_heads
     if _is_cuda and get_platform().is_sm100 and 1 <= num_heads <= 128:
         from sglang.kernels.ops.attention import flash_mla_interface
 
