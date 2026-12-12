@@ -16,6 +16,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import get_device_sm, is_cuda, is_sail
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,30 @@ def _mega_mhc_supported() -> bool:
     return _mega_mhc_kernel() is not None
 
 
+@functools.cache
+def _supports_token_fp8_binding() -> bool:
+    # pybind11 exposes keyword names in the callable's signature. Older wheels
+    # lack y_token_sf; do not discover support by attempting a kernel launch.
+    kernel = _mega_mhc_kernel()
+    signature = getattr(kernel, "__doc__", None) or ""
+    return "y_token_sf:" in signature
+
+
+def can_use_mega_mhc_token_fp8(forward_batch, rows: int) -> bool:
+    return (
+        rows > 0
+        and forward_batch is not None
+        and get_platform().is_sail
+        and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()
+        and get_device_sm() >= 89
+        and (
+            can_use_mega_mhc_prefill(forward_batch)
+            or can_use_mega_mhc_decode(forward_batch)
+        )
+        and _supports_token_fp8_binding()
+    )
+
+
 def mhc_mega_boundary(
     x,
     residual,
@@ -92,6 +117,7 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    y_token_sf=None,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -114,6 +140,10 @@ def mhc_mega_boundary(
     next_comb = torch.empty_like(comb)
     y_routed_sf = y_shared_sf = None
     shared_sf_block_m = 0
+    token_fp8_kwargs = {}
+    if y_token_sf is not None:
+        assert y_fp8 is not None and y_gemm_sf is None and moe_input is None
+        token_fp8_kwargs = {"y_token_sf": y_token_sf}
     if moe_input is not None:
         assert y_fp8 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
@@ -147,6 +177,7 @@ def mhc_mega_boundary(
         y_routed_sf=y_routed_sf,
         y_shared_sf=y_shared_sf,
         shared_sf_block_m=shared_sf_block_m,
+        **token_fp8_kwargs,
     )
     return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
 
@@ -168,6 +199,7 @@ def try_mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    y_token_sf=None,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -199,6 +231,22 @@ def try_mhc_mega_boundary(
         return None
     if not _mega_mhc_supported():
         return None
+    if y_token_sf is not None:
+        if (
+            y_fp8 is None
+            or y_gemm_sf is not None
+            or moe_input is not None
+            or not _supports_token_fp8_binding()
+            or y_fp8.shape != (rows, hidden)
+            or y_fp8.dtype != torch.float8_e4m3fn
+            or y_fp8.device != x.device
+            or not y_fp8.is_contiguous()
+            or y_token_sf.shape not in ((rows, 1), (rows,))
+            or y_token_sf.dtype != torch.float32
+            or y_token_sf.device != x.device
+            or not y_token_sf.is_contiguous()
+        ):
+            return None
     return mhc_mega_boundary(
         x,
         residual,
@@ -216,4 +264,5 @@ def try_mhc_mega_boundary(
         y_fp8=y_fp8,
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
+        y_token_sf=y_token_sf,
     )
