@@ -53,6 +53,10 @@ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     pcg_dsa_indexer_prefill_split,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.indexer_request_sharding import (
+    IndexerRequestShardMetadata,
+    map_logical_topk_to_physical,
+)
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
@@ -1911,6 +1915,149 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             logits.scatter_(dim=1, index=local_idxs, value=float("inf"))
         return logits
 
+    def _get_verify_projection_shard(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: Optional[BaseIndexerMetadata],
+        x,
+        q_lora,
+        *,
+        in_piecewise_or_breakable_cuda_graph: bool = False,
+    ) -> Optional[IndexerRequestShardMetadata]:
+        shard = getattr(metadata, "indexer_request_shard", None)
+        if (
+            shard is not None
+            and self.use_fp4
+            and self.skip_rope
+            and not self.use_dsa_indexer_fusion
+            and not in_piecewise_or_breakable_cuda_graph
+            and not getattr(metadata, "force_unfused_topk", False)
+            and forward_batch.forward_mode.is_target_verify()
+            and isinstance(x, torch.Tensor)
+            and isinstance(q_lora, torch.Tensor)
+            and x.shape[0] >= shard.query_end
+            and q_lora.shape[0] >= shard.query_end
+            and forward_batch.attn_cp_metadata is None
+            and not getattr(self.wq_b, "set_lora", False)
+            and not getattr(self.weights_proj, "set_lora", False)
+        ):
+            return shard
+        return None
+
+    @staticmethod
+    def _select_local_logical_topk(
+        logits: torch.Tensor,
+        local_lengths: torch.Tensor,
+        local_page_table: torch.Tensor,
+        topk: int,
+        page_size: int,
+    ) -> torch.Tensor:
+        num_q = logits.shape[0]
+        logical_topk = logits.new_full((num_q, topk), -1, dtype=torch.int32)
+        if num_q == 0:
+            return logical_topk
+        if logits.dtype == torch.bfloat16:
+            from sglang.kernels.ops.attention import dsv4 as dsv4_topk
+
+            row_starts = torch.zeros(num_q, dtype=torch.int32, device=logits.device)
+            row_ends = local_lengths.to(torch.int32)
+            scratch_page_indices = logits.new_full((num_q, topk), -1, dtype=torch.int32)
+            dsv4_topk.top_k_per_row_prefill_bf16(
+                logits,
+                row_starts,
+                row_ends,
+                local_page_table.contiguous(),
+                scratch_page_indices,
+                page_size,
+                out_raw_indices=logical_topk,
+            )
+            return logical_topk
+
+        from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+
+        topk_transform_paged(
+            logits.to(torch.float32),
+            local_lengths.to(torch.int32),
+            None,
+            logical_topk,
+            page_size,
+        )
+        return logical_topk
+
+    def _get_topk_paged_tp_sharded(
+        self,
+        q_fp8: Tuple[torch.Tensor, torch.Tensor],
+        kv_cache_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        block_tables: torch.Tensor,
+        shard: IndexerRequestShardMetadata,
+        *,
+        full_query_rows: Optional[int] = None,
+        max_seq_len: int,
+        page_size: int = 64,
+    ) -> torch.Tensor:
+        """Request-sharded FP4 SAIL VERIFY indexer; return full-batch physical slots.
+
+        Index-K writes cover all queries on every rank. Each attention-TP rank
+        scores and selects logical TopK only for its assigned request slice,
+        all-gathers logical positions across attn_tp_group, and maps through
+        its own local compact page table.
+        """
+        group = get_parallel().attn_tp_group
+        assert group.world_size == shard.tp_size
+        assert group.rank_in_group == shard.tp_rank
+        q_offset = shard.full_batch_size * shard.next_n
+        start, end = shard.query_start, shard.query_end
+        local_q = end - start
+        if full_query_rows is None:
+            full_query_rows = q_fp8[0].shape[0]
+            assert full_query_rows >= q_offset and weights.shape[0] >= q_offset
+            q_fp8 = (q_fp8[0][start:end], q_fp8[1][start:end])
+            weights = weights[start:end]
+        else:
+            assert full_query_rows >= q_offset
+            if weights.shape[0] != local_q:
+                assert weights.shape[0] >= q_offset
+                weights = weights[start:end]
+        assert block_tables.shape[0] >= q_offset
+        assert q_fp8[0].shape[0] == q_fp8[1].shape[0] == weights.shape[0] == local_q
+
+        row_q, row_weights, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
+        q_for_call = (row_q[0].unsqueeze(1), row_q[1].unsqueeze(1))
+        local_lengths = shard.ctx_lens_2d.reshape(-1)
+        local_page_table = block_tables[start:end]
+        logits = self._get_paged_mqa_logits_dispatch(
+            q_for_call,
+            kv_cache_fp8,
+            row_weights,
+            shard.ctx_lens_2d.reshape(-1, 1),
+            local_page_table,
+            shard.schedule_metadata,
+            max_seq_len,
+            clean_logits=False,
+            indices=shard.request_indices,
+        )
+        self._mask_init_and_local_tokens(logits, local_lengths)
+        local_logical_topk = self._select_local_logical_topk(
+            logits, local_lengths, local_page_table, self.index_topk, page_size
+        )
+        logical_topk = local_logical_topk.new_empty((q_offset, self.index_topk))
+        group.all_gather_into_tensor(logical_topk, local_logical_topk)
+        topk_result = map_logical_topk_to_physical(
+            logical_topk, block_tables[:q_offset], page_size
+        )
+        if full_query_rows > q_offset:
+            topk_result = torch.cat(
+                [
+                    topk_result,
+                    topk_result.new_full(
+                        (full_query_rows - q_offset, self.index_topk), -1
+                    ),
+                ],
+                dim=0,
+            )
+        return topk_result
+
     def _get_topk_paged(
         self,
         forward_batch: ForwardBatch,
@@ -1918,6 +2065,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         q_fp8: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
+        *,
+        full_query_rows: Optional[int] = None,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -2087,6 +2236,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )  # fmt: skip
             if topk_result is not None:
                 return topk_result
+
+        request_shard = getattr(metadata, "indexer_request_shard", None)
+        if request_shard is not None:
+            assert (
+                is_sail()
+                and self.use_fp4
+                and not self.bf16_indexer
+                and not metadata.force_unfused_topk
+                and page_size == 64
+                and dcp_size == 1
+                and B == request_shard.full_batch_size
+                and next_n == request_shard.next_n
+                and q_offset == B * next_n
+            ), (
+                "SAIL DSA verify request sharding requires FP4 SAIL paged MQA and fused TopK"
+            )
+            return self._get_topk_paged_tp_sharded(
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                block_tables,
+                request_shard,
+                full_query_rows=full_query_rows,
+                max_seq_len=max_seq_len,
+                page_size=page_size,
+            )
+        assert full_query_rows is None, "local Q projections require a request shard"
 
         # SM100 DeepGEMM paged MQA requires batch_size <= num_sms; chunk larger batches.
         # Exception: with DCP-sharded index K, the unchunked call is bitwise equal to
@@ -3527,6 +3703,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_proj_lora = not self.use_dsa_indexer_fusion and getattr(
             self.weights_proj, "set_lora", False
         )
+        full_query_rows = None
 
         if (
             self._aiter_fused_fp8_active(forward_batch)
@@ -3644,6 +3821,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             else:
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
         else:
+            gate_input = x
+            projection_shard = self._get_verify_projection_shard(
+                forward_batch,
+                metadata,
+                x,
+                q_lora,
+                in_piecewise_or_breakable_cuda_graph=in_piecewise_or_breakable_cuda_graph,
+            )
+            if projection_shard is not None:
+                full_query_rows = q_lora.shape[0]
+                rows = slice(projection_shard.query_start, projection_shard.query_end)
+                q_lora = q_lora[rows]
+                gate_input = x[rows]
             query, key, weights_raw = self._get_q_k_bf16(
                 q_lora,
                 x,
@@ -3756,7 +3946,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 else:
                     x_for_gate = x_q.to(torch.bfloat16)
             else:
-                x_for_gate = x
+                x_for_gate = gate_input
 
             if in_piecewise_or_breakable_cuda_graph:
                 if self.use_fp4:
@@ -3853,7 +4043,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             if use_paged_topk:
                 topk_result = self._get_topk_paged(
-                    forward_batch, layer_id, q_fp8, weights, metadata
+                    forward_batch,
+                    layer_id,
+                    q_fp8,
+                    weights,
+                    metadata,
+                    full_query_rows=full_query_rows,
                 )
             else:
                 if (
@@ -3931,5 +4126,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
         else:
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")
-        topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
+        if getattr(metadata, "indexer_request_shard", None) is None:
+            topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
         return maybe_capture_indexer_topk(layer_id, topk_result)

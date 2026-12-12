@@ -13,6 +13,9 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.layers.attention.dsa.indexer_request_sharding import (
+    IndexerRequestShardMetadata,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
@@ -108,6 +111,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     # (see DSATopKBackend); unsharded batches take it either way
     packed_extend_topk: bool = False
     indexer_page_table: Optional[torch.Tensor] = None
+    indexer_request_shard: Optional[IndexerRequestShardMetadata] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.attn_metadata.cache_seqlens_int32
