@@ -54,8 +54,16 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    layer_shard_size: int = 1
+    layer_shard_rank: int = 0
+    attn_tp_rank: Optional[int] = None
 
     def __post_init__(self):
+        if (
+            self.layer_shard_size < 1
+            or not 0 <= self.layer_shard_rank < self.layer_shard_size
+        ):
+            raise ValueError("Invalid layer shard size or rank for HiCache storage.")
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
             raise ValueError("Invalid DCP size or rank for HiCache storage.")
         if self.dcp_size == 1:
@@ -93,6 +101,24 @@ class HiCacheStorageConfig:
         if self.unified_suffixes is not None and self.attn_cp_rank != 0:
             return False
         return not self.is_rank_replicated or self.tp_rank == self.dcp_rank
+
+    @property
+    def is_layer_shard_writer(self) -> bool:
+        """Select one writer per layer-shard owner.
+
+        With DSA LayerSplit, each CP rank owns a distinct layer slice and must
+        write its own Mooncake shard. When multiple attention-TP replicas share
+        the same CP rank (e.g., TP8/CP4), only the first attention-TP replica
+        per DCP shard writes to avoid duplicate uploads to identical shard keys.
+        """
+        if self.unified_suffixes is not None and self.attn_cp_rank != 0:
+            return False
+        if not self.is_rank_replicated:
+            return True
+        if self.attn_tp_rank is not None:
+            return self.attn_tp_rank == self.dcp_rank
+        replica_group = max(1, self.tp_size // self.layer_shard_size)
+        return (self.tp_rank % replica_group) == self.dcp_rank
 
 
 @dataclass

@@ -1317,8 +1317,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             for index in indices[:: self.logical_page_size]
         ]
         if self.layout == "layer_first":
+            active_layer_ids = self._active_host_layer_ids()
             for index in page_starts:
-                for layer_id in range(self.layer_num):
+                for layer_id in active_layer_ids:
                     k_ptr = (
                         kv_buffer_data_ptr
                         + index * self.kv_cache_dim * self.dtype.itemsize
@@ -1344,6 +1345,13 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
         return ptr_list, element_size_list
+
+    def _active_host_layer_ids(self):
+        if getattr(self, "_layer_shard_enabled", False) and hasattr(
+            self, "_host_layer_by_controller"
+        ):
+            return tuple(sorted(set(self._host_layer_by_controller.values())))
+        return range(self.layer_num)
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
         """Return True if per-page strides are multiples of *page_size_bytes*.
