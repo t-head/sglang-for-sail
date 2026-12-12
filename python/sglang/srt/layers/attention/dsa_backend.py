@@ -3741,14 +3741,23 @@ class DeepseekSparseAttnBackend(
         else:
             q_input = q_all
 
+        # The kernel requires attn_sink to be (h_q), i.e. as wide as the q
+        # actually handed to it. That q may already have been padded by the
+        # caller (PPU prefill pads to flashmla_padding before entering here, so
+        # `need_padding` is False while the rank-local learnable sink is still
+        # short), hence the comparison against the final q head count instead
+        # of `need_padding`. A sink wider than q is left untouched: PPU slices
+        # the full per-model sink per TP rank itself.
         sink_input = attn_sink
-        if need_padding and attn_sink is not None:
-            key = (attn_sink.data_ptr(), required_padding)
+        if attn_sink is not None and attn_sink.shape[0] < q_input.shape[1]:
+            padded_heads = q_input.shape[1]
+            sink_heads = attn_sink.shape[0]
+            key = (attn_sink.data_ptr(), padded_heads)
             sink_input = self._sink_pad_cache.get(key)
             if sink_input is None:
-                sink_input = attn_sink.new_zeros(required_padding)
+                sink_input = attn_sink.new_zeros(padded_heads)
                 self._sink_pad_cache[key] = sink_input
-            sink_input[:num_heads].copy_(attn_sink)
+            sink_input[:sink_heads].copy_(attn_sink)
 
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
         # PPU int8: kpool tail tokens can break the 128 alignment of topk_indices,
