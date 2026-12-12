@@ -96,8 +96,8 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
 def _jit_topk_bf16_small_module():
     args = make_cpp_args(is_arch_support_pdl())
     # The Pass-2 sink-bin removal is validated on the SAIL PPU only; this flag
-    # keeps the original formulation on every NVIDIA/other build (SM90/SM100
-    # included, where the sink bin is the tuned path).
+    # keeps the original formulation on all non-SAIL builds, where the sink
+    # bin remains the tuned path.
     flags = ["-DSGL_DSV4_INDEXER_TOPK_TAIL_SAIL"] if get_platform().is_sail else []
     return load_jit(
         make_name("topk_bf16_small"),
