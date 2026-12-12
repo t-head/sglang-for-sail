@@ -27,7 +27,7 @@ CANDIDATE_BLOCK_SIZE = 8  # positions per block; DeepGEMM accepts 8 or 16
 def _jit_candidate_block_table_module():
     args = make_cpp_args(is_arch_support_pdl())
     # The ACU-tuned presorted mapping is validated on the SAIL PPU only; this
-    # flag keeps it out of every NVIDIA/other build (SM90/SM100 included).
+    # flag keeps it out of all non-SAIL builds.
     flags = ["-DSGL_DSV4_INDEXER_TOPK_TAIL_SAIL"] if get_platform().is_sail else []
     return load_jit(
         make_name("candidate_block_table"),
