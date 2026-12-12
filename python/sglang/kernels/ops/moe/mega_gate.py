@@ -20,6 +20,7 @@ def bf16_mega_gate(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    scoring_func: str = "sqrtsoftplus",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import deep_gemm
 
@@ -40,7 +41,7 @@ def bf16_mega_gate(
         num_shared_experts=0,
         routed_scaling_factor=routed_scaling_factor,
         ep_rank=ep_rank,
-        scoring_func="sqrtsoftplus",
+        scoring_func=scoring_func,
         mask=valid_token_mask,
         bias=bias,
         image_bias=image_bias,

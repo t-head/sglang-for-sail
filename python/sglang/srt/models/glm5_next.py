@@ -1747,26 +1747,29 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
-        with get_attn_tp_context().maybe_input_scattered(forward_batch):
-            if input_embeds is not None and not forward_batch.contains_mm_inputs():
-                # Preserve input_embeds / replace_embeds supplied by the runner.
-                # The MM routine otherwise performs a fresh token lookup.
-                hidden_states = self.model(
-                    input_ids=input_ids,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    input_embeds=input_embeds,
-                    pp_proxy_tensors=pp_proxy_tensors,
-                )
-            else:
-                hidden_states = general_mm_embed_routine(
-                    input_ids=input_ids,
-                    forward_batch=forward_batch,
-                    language_model=self.model,
-                    multimodal_model=self,
-                    positions=positions,
-                    pp_proxy_tensors=pp_proxy_tensors,
-                )
+        from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
+
+        with mega_gate_forward_scope(forward_batch):
+            with get_attn_tp_context().maybe_input_scattered(forward_batch):
+                if input_embeds is not None and not forward_batch.contains_mm_inputs():
+                    # Preserve input_embeds / replace_embeds supplied by the runner.
+                    # The MM routine otherwise performs a fresh token lookup.
+                    hidden_states = self.model(
+                        input_ids=input_ids,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        input_embeds=input_embeds,
+                        pp_proxy_tensors=pp_proxy_tensors,
+                    )
+                else:
+                    hidden_states = general_mm_embed_routine(
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        language_model=self.model,
+                        multimodal_model=self,
+                        positions=positions,
+                        pp_proxy_tensors=pp_proxy_tensors,
+                    )
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
