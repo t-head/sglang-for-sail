@@ -22,8 +22,8 @@ namespace sglang {
 
 /// Pass-2 without the sink bin is validated only on the SAIL PPU (ZW-M890P,
 /// sm89). load_jit injects SGL_DSV4_INDEXER_TOPK_TAIL_SAIL only when
-/// get_platform().is_sail, so NVIDIA SM90/SM100 (where the original sink-bin
-/// formulation was tuned) and every other target keep the original code.
+/// get_platform().is_sail, so all non-SAIL targets keep the original
+/// sink-bin formulation.
 #if defined(SGL_DSV4_INDEXER_TOPK_TAIL_SAIL) && SGL_CUDA_ARCH >= 890
 #define SGL_DSV4_INDEXER_SAIL_FAST_PATH 1
 #endif
