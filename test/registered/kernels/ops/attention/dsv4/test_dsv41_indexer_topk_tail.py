@@ -15,8 +15,8 @@ handle short rows / duplicates / all ``-inf``, and replay under a CUDA graph.
 The ACU-tuned kernels (zero-smem ``sort_blocks_presorted`` and the Pass-2
 sink-bin removal) are validated only on the SAIL PPU (sm89): their sources are
 gated by ``defined(SGL_DSV4_INDEXER_TOPK_TAIL_SAIL) && SGL_CUDA_ARCH >= 890``,
-and the JIT injects that macro only when ``get_platform().is_sail``. NVIDIA
-SM90/SM100 and every other target therefore keep the original counting sort and
+and the JIT injects that macro only when ``get_platform().is_sail``. All
+non-SAIL targets therefore keep the original counting sort and
 sink-bin formulation unchanged. The contract tests below pin the macro gate,
 the loader flag injection and the runtime dispatch.
 """
@@ -42,7 +42,7 @@ from sglang.kernels.ops.attention.dsv4.topk import (
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 
 # The isolation contract (non-SAIL dispatch assertions and the JIT comparisons)
-# must run on NVIDIA too, so register the H100 and B200 kernel-unit suites
+# must run on non-SAIL platforms too, so register the CUDA kernel-unit suites
 # alongside the PPU suite.
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -403,7 +403,7 @@ def test_sail_sm89_macro_gate_contract():
 )
 def test_sail_platform_gate_and_dispatch():
     """Only the SAIL PPU requests the presorted/wheel path. On every other
-    platform (NVIDIA SM90/SM100 included) both backends report False, so the
+    platform both backends report False, so the
     original kernels run even if a wheel happens to be present."""
     from sglang.kernels.ops.attention import deep_select
     from sglang.kernels.ops.attention.dsv4.topk import _bf16_sparse_page_topk_backend
