@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -312,6 +313,22 @@ def _apply_q_row_plan(
                 ]
             )
     return q, indices
+
+
+def _apply_positions_row_plan(plan: _RowPlan, positions: torch.Tensor) -> torch.Tensor:
+    """Reorder RoPE positions with the same live-row plan as q/indices.
+
+    The fused mega decode ropes Q per row, so positions must follow the identical
+    row reordering _apply_q_row_plan applies to q/indices; otherwise rope reads
+    positions by the original row order and misaligns even after q/indices are
+    fixed. Pad rows attend no keys (-1 indices), so their position value is
+    irrelevant (zero-filled, mirroring the q/indices padding).
+    """
+    if plan.q_pad_rows:
+        return positions[: plan.live_rows]
+    if plan.meta_pad_rows:
+        return torch.cat([positions, positions.new_zeros(plan.meta_pad_rows)])
+    return positions
 
 
 def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.Tensor:
@@ -1086,6 +1103,65 @@ class DeepseekSparseAttnBackend(
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        # GLM DSA MegaAttention: default-off fused kernel path,
+        # gated to GLM DSA archs (GlmMoeDsa / Glm5Next DSA) on SAIL SM89 in the
+        # supported envelope. Every other model/config keeps the stock path.
+        from sglang.srt.layers.attention.glm_dsa_mega import (
+            is_glm_dsa_mega_arch,
+            mega_supported_impls,
+            mega_supported_shape,
+        )
+
+        self._glm_mega_active = is_glm_dsa_mega_arch(
+            hf_config
+        ) and mega_supported_shape(
+            num_heads=self.num_q_heads,
+            head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            page_size=self.physical_page_size,
+            is_sail=_is_sail,
+            device_sm=get_platform().device_sm,
+            dcp_size=self.attn_dcp_size,
+            attn_cp_size=get_parallel().attn_cp_size,
+            index_kpool=self.dsa_index_kpool,
+            hisparse=self.hisparse_coordinator is not None,
+            speculative=bool(self.speculative_num_draft_tokens),
+            kv_cache_dtype=self.kv_cache_dtype,
+        )
+        # Non-q8 family fused option: mega (bf16 compute) replaces ONLY the
+        # bf16 sparse prefill impl; the q8 family (native E4M3 compute) keeps
+        # the stock path entirely, prefill AND decode, via this single flag.
+        # The fused decode lives in the flashmla_kv decode path and reads
+        # tiled fp8_ds_mla KV rows. The model-side RAW-q_pe gate
+        # (_glm_mega_q_raw) reads the same _glm_mega_active flag plus the same
+        # per-batch prefill domain predicate, so the decision points never
+        # diverge; any other --dsa-*-backend or non-tiled/bf16 KV keeps stock.
+        if self._glm_mega_active and not mega_supported_impls(
+            prefill_impl=self.dsa_prefill_impl,
+            decode_impl=self.dsa_decode_impl,
+            kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+        ):
+            self._glm_mega_active = False
+        if self._glm_mega_active:
+            logger.info(
+                "GLM DSA MegaAttention active: non-q8 family fused option "
+                "(prefill impl=%s, decode impl=%s, envelope passed).",
+                self.dsa_prefill_impl,
+                self.dsa_decode_impl,
+            )
+        elif envs.SGLANG_GLM_DSA_MEGA_ATTN.get() and is_glm_dsa_mega_arch(hf_config):
+            logger.info(
+                "GLM DSA MegaAttention switch on but envelope/impl gate failed; "
+                "keeping the configured stock path (prefill=%s decode=%s).",
+                self.dsa_prefill_impl,
+                self.dsa_decode_impl,
+            )
+        if self._glm_mega_active and self.qk_rope_head_dim == 0:
+            # Flash NoPE D512: the fused decode reads the 528-byte V4.1 row.
+            pool = model_runner.token_to_kv_pool
+            if hasattr(pool, "glm_mega_nope_v41"):
+                pool.glm_mega_nope_v41 = True
         self._sail_q8_q_graph_buf: Optional[torch.Tensor] = None
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
@@ -3244,6 +3320,55 @@ class DeepseekSparseAttnBackend(
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
+            # GLM DSA MegaAttention: fused option of the NON-Q8 (bf16) family
+            # only, dispatched before the configured sparse impl. q8 keeps the
+            # stock path (mega is bf16 compute; the impl gate above already
+            # clears _glm_mega_active for q8 configs). Only batches inside the
+            # short-q x long-kv prefill domain go fused; everything else falls
+            # through to the configured impl, which needs ROPED q (the
+            # model-side RAW-q gate evaluates the same domain predicate with
+            # the same q row count, so the two never diverge).
+            if (
+                self._glm_mega_active
+                and phase == "prefill"
+                and dsa_impl == "flashmla_sparse"
+            ):
+                from sglang.srt.layers.attention.glm_dsa_mega import (
+                    mega_prefill_domain,
+                )
+
+                if topk_transform_method == TopkTransformMethod.RAGGED and (
+                    mega_prefill_domain(forward_batch, num_q_tokens=q_all.shape[0])
+                ):
+                    if envs.SGLANG_GLM_DSA_MEGA_ATTN_FRAME_LOG.get():
+                        logger.info(
+                            "GLM_MEGA_PREFILL_HIT layer=%s tokens=%s mode=%s impl=%s",
+                            layer.layer_id,
+                            q_all.shape[0],
+                            forward_batch.forward_mode.name,
+                            dsa_impl,
+                        )
+                    # Fused prefill (Q-RoPE + attn + cast). q_all carries RAW
+                    # q_pe; the kernel ropes Q internally.
+                    return self._forward_glm_mega_prefill(
+                        q_all=q_all,
+                        kv_cache=kv_cache,
+                        page_table_1=page_table_1,
+                        sm_scale=layer.scaling,
+                        # A-line2: row-plan + int32 narrow once per step
+                        positions=self._glm_mega_step_positions(forward_batch, None),
+                        cos_sin_cache=cos_sin_cache,
+                        topk_length=metadata.dsa_cache_seqlens_int32,
+                        attn_sink=attn_sink,
+                    )[:, : layer.tp_q_head_num, :]
+                if envs.SGLANG_GLM_DSA_MEGA_ATTN_FRAME_LOG.get():
+                    logger.info(
+                        "GLM_MEGA_PREFILL_FALLBACK layer=%s tokens=%s mode=%s impl=%s",
+                        layer.layer_id,
+                        q_all.shape[0],
+                        forward_batch.forward_mode.name,
+                        dsa_impl,
+                    )
             if dsa_impl == "triton_sparse_mla":
                 return self._forward_triton_sparse_mla(
                     q_all=q_all,
@@ -3334,6 +3459,7 @@ class DeepseekSparseAttnBackend(
                 forward_batch=forward_batch,
                 dcp_partial=self.dsa_shards_index_k
                 and forward_batch.forward_mode.is_target_verify(),
+                cos_sin_cache=cos_sin_cache,
             )
         elif dsa_impl == "fa3":
             return self._forward_fa3(
@@ -3525,8 +3651,20 @@ class DeepseekSparseAttnBackend(
                 attn_sink=attn_sink,
             )
         elif dsa_impl == "flashmla_kv":
+            # A-line3 fix (decode-only): fold the mega pack permutation into the
+            # q assembly only when the interleave was actually materialized.
+            # ``_flashmla_kv_q_fold`` reports that via its tuple return: the
+            # in-place pad buffer (``_flashmla_kv_pad_q_in_place``) is gated on
+            # a different model family and is OFF on this config, so the old
+            # 23c74cb assumption (fallback still "packed") handed the kernel an
+            # unpack head-padded buffer with q_packed=True and corrupted
+            # decode. Any False/natural case keeps today's exact chain.
+            fold_pack = False
             if q_rope is not None:
-                q_all = self._flashmla_kv_q(q_nope, q_rope)
+                if self._glm_mega_active and not self.dsa_shards_index_k:
+                    q_all, fold_pack = self._flashmla_kv_q_fold(q_nope, q_rope)
+                else:
+                    q_all = self._flashmla_kv_q(q_nope, q_rope)
             return self._forward_flashmla_kv(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3538,6 +3676,8 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 forward_batch=forward_batch,
                 dcp_partial=self.dsa_shards_index_k,
+                cos_sin_cache=cos_sin_cache,
+                q_packed=fold_pack,
             )
         elif dsa_impl == "tilelang":
             # Cat-skip (HIP-only): when caller passes q_rope=None on HIP, q_all
@@ -3805,6 +3945,208 @@ class DeepseekSparseAttnBackend(
             o = o[:, :num_heads, :]
 
         return o
+
+    def _glm_mega_cos_sin(
+        self, cos_sin_cache: Optional[torch.Tensor], device: torch.device
+    ) -> torch.Tensor:
+        """RoPE table for the fused kernel: model cache for GLM5.3 (non-neox
+        interleaved), identity (cos=1,sin=0) for Flash NoPE so the kernel's
+        Q-RoPE / output inverse-RoPE are no-ops."""
+        if self.qk_rope_head_dim == 0:
+            cache = getattr(self, "_glm_mega_identity_cache", None)
+            if cache is None or cache.device != device:
+                from sglang.srt.layers.attention.glm_dsa_mega import (
+                    identity_cos_sin_cache,
+                )
+
+                cache = identity_cos_sin_cache(self.max_context_len, device=device)
+                self._glm_mega_identity_cache = cache
+            return cache
+        assert cos_sin_cache is not None, (
+            "GLM DSA MegaAttention needs cos_sin_cache from the model rotary path"
+        )
+        return cos_sin_cache
+
+    @staticmethod
+    def _glm_mega_pad_topk(page_table_1: torch.Tensor) -> torch.Tensor:
+        """Pad the top-k index width to 128 with -1 (D576 H64 needs %128, H8
+        %64); -1 entries are masked by the kernel."""
+        width = page_table_1.shape[-1]
+        if width % 128 == 0:
+            return page_table_1
+        new_width = ((width + 127) // 128) * 128
+        padding = torch.full(
+            (page_table_1.shape[0], new_width - width),
+            -1,
+            dtype=page_table_1.dtype,
+            device=page_table_1.device,
+        )
+        return torch.cat([page_table_1, padding], dim=-1)
+
+    def _glm_mega_step_positions(
+        self, forward_batch: ForwardBatch, plan: Optional[_RowPlan]
+    ) -> torch.Tensor:
+        """Live-row planned, int32 RoPE positions computed at most ONCE per step.
+
+        A-line optimization 2: positions and the live-row plan are constant
+        across the 78 layers of one forward pass, so the first fused call does
+        the row-plan + int64->int32 narrow and caches it on the forward_batch;
+        the remaining layers reuse the same buffer. The narrow is value-exact
+        for in-range positions, so every kernel sees exactly the rows the old
+        per-layer cast produced.
+
+        Capture safety (two locks; review defect fix). The decode graph runner
+        warms up twice on the SAME forward_batch and captures without touching
+        positions in between, so a key-only cache would let the capture pass
+        return the warmup buffer without recording the cast in the graph
+        (replay would then read it stale forever). Lock 1:
+        ``on_after_cuda_graph_warmup`` drops the warm-up cache, so the capture
+        pass misses. Lock 2 (for any runner that skips the hook): an entry
+        remembers whether it was created during capture, and a capture-pass
+        read never consumes an entry made outside capture. The first capture
+        miss records the cast in-graph; layers 2..78 reuse that recorded
+        buffer, so every replay rewrites it -- never a Python-time stale value.
+
+        Eager safety: the cache key carries the source data_ptr, its
+        _version (bumped by in-place updates), the full live-row plan
+        (live_rows, q_pad_rows, meta_pad_rows) and the device, so any changed
+        input forces a recompute.
+        """
+        src = forward_batch.positions
+        key = (
+            src.data_ptr(),
+            getattr(src, "_version", 0),
+            None if plan is None else plan.live_rows,
+            None if plan is None else plan.q_pad_rows,
+            None if plan is None else plan.meta_pad_rows,
+            src.device.index,
+        )
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        hit = getattr(forward_batch, "_glm_mega_positions_i32", None)
+        if hit is not None and hit[0] == key and (hit[2] or not capturing):
+            return hit[1]
+        planned = src if plan is None else _apply_positions_row_plan(plan, src)
+        out = planned if planned.dtype == torch.int32 else planned.to(torch.int32)
+        try:
+            forward_batch._glm_mega_positions_i32 = (key, out, capturing)
+            # Remember the host so the graph runner's post-warmup hook can
+            # drop exactly this batch's cache before capture.
+            self._glm_mega_positions_host = weakref.ref(forward_batch)
+        except Exception:
+            # A batch object that rejects attributes just loses the cache; the
+            # per-layer recompute stays correct.
+            pass
+        return out
+
+    def on_after_cuda_graph_warmup(self):
+        """Drop per-step state that the graph warm-up passes advanced.
+
+        Base hook (base_attn_backend.py) fires between the eager warm-up and
+        the actual capture on the same forward_batch
+        (decode_cuda_graph_runner.py:1577). Clearing the positions cache here
+        forces the first fused call of the capture pass to recompute, so the
+        int32 cast is recorded inside the graph and every replay rewrites the
+        captured buffer; without it the fused kernel would read the warm-up
+        buffer forever (stale RoPE positions).
+        """
+        ref = getattr(self, "_glm_mega_positions_host", None)
+        if ref is None:
+            return
+        batch = ref()
+        if batch is not None:
+            try:
+                batch._glm_mega_positions_i32 = None
+            except Exception:
+                pass
+        self._glm_mega_positions_host = None
+
+    def _forward_glm_mega_prefill(
+        self,
+        *,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        positions: torch.Tensor,
+        cos_sin_cache: Optional[torch.Tensor],
+        topk_length: Optional[torch.Tensor],
+        attn_sink: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Fused D576/D512 prefill -> [T, q_heads, 512] bf16 latent for w_vc."""
+        from sglang.kernels.ops.attention import flash_mla_interface
+        from sglang.srt.layers.attention.glm_dsa_mega import (
+            pack_mega_query,
+            unpermute_mega_output_fused,
+        )
+
+        q_heads = q_all.shape[1]
+        indices = self._glm_mega_pad_topk(page_table_1).unsqueeze(1)
+        sink = attn_sink
+        if attn_sink is not None and attn_sink.shape[0] != q_heads:
+            sink = attn_sink.new_zeros(q_heads)
+            sink[: attn_sink.shape[0]] = attn_sink
+        if topk_length is not None and topk_length.shape[0] != q_all.shape[0]:
+            topk_length = None
+        out_fp8, out_sf, _, _ = flash_mla_interface.flash_mla_mega_prefill(
+            pack_mega_query(q_all),
+            kv_cache,
+            indices,
+            positions.to(torch.int32),
+            self._glm_mega_cos_sin(cos_sin_cache, q_all.device),
+            sm_scale,
+            attn_sink=sink,
+            topk_length=topk_length,
+        )
+        return unpermute_mega_output_fused(out_fp8, out_sf, q_heads)
+
+    def _forward_glm_mega_decode(
+        self,
+        *,
+        q_input: torch.Tensor,
+        kv_cache: torch.Tensor,
+        indices: torch.Tensor,
+        sm_scale: float,
+        num_heads: int,
+        positions: torch.Tensor,
+        cos_sin_cache: Optional[torch.Tensor],
+        topk_length: Optional[torch.Tensor],
+        q_packed: bool = False,
+    ) -> torch.Tensor:
+        """Fused D576/D512 decode -> [T, 1, num_heads, 512] bf16 latent.
+
+        q_packed: the assembly reported the mega tile-interleaved layout as
+        materialized (A-line3 ``_flashmla_kv_q_fold``); values are bit-identical
+        to pack_mega_query(natural), so the runtime pack is skipped.
+        """
+        from sglang.kernels.ops.attention import flash_mla_interface
+        from sglang.srt.layers.attention.glm_dsa_mega import (
+            pack_mega_query,
+            unpermute_mega_output_fused,
+        )
+
+        q = q_input.squeeze(1)  # [T, Hpad, d_qk]
+        idx = self._glm_mega_pad_topk(indices.squeeze(1))  # [T, topk]
+        bf16_output = envs.SGLANG_GLM_DSA_MEGA_BF16_OUTPUT.get()
+        out, out_sf, _ = flash_mla_interface.flash_mla_mega_decode(
+            q if q_packed else pack_mega_query(q),
+            kv_cache,
+            idx,
+            positions.to(torch.int32),
+            self._glm_mega_cos_sin(cos_sin_cache, q.device),
+            sm_scale,
+            topk_length=topk_length,
+            bf16_output=bf16_output,
+        )
+        if bf16_output:
+            # Prototype b2: BF16 native output is already logical [T, Hpad, 512]
+            # (out_sf is None); the un-permute/dequant bridge is removed entirely
+            # and the latent feeds w_vc/o_proj directly after the head slice.
+            o = out
+        else:
+            o = unpermute_mega_output_fused(out, out_sf, q.shape[1])  # [T, Hpad, 512]
+        return o[:, :num_heads, :].unsqueeze(1)
 
     def q8kv8_born_fp8_q_eligible(
         self, forward_batch: ForwardBatch, num_heads: int
@@ -4297,6 +4639,72 @@ class DeepseekSparseAttnBackend(
             skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
         )
 
+    def _flashmla_kv_q_fold(
+        self, q_nope: torch.Tensor, q_rope: torch.Tensor
+    ) -> Tuple[torch.Tensor, bool]:
+        """Assemble q directly in the mega tile-interleaved layout (A-line3).
+
+        Returns ``(packed_q, True)`` when the interleave was materialized, or
+        ``(natural_q, False)`` so the fused decode performs pack_mega_query
+        exactly as before. The False contract is load-bearing: with
+        q_packed=True the decode skips packing, so an unpadded/natural or
+        aliased source must come back flagged False or the kernel reads a
+        misstated layout (the 23c74cb corruption).
+        """
+        num_tokens, num_heads, _ = q_nope.shape
+        target = _flashmla_kv_padded_heads(num_heads)
+        d_qk = self.kv_lora_rank + self.qk_rope_head_dim
+        tiles = d_qk // 16
+        nope_tiles = self.kv_lora_rank // 16
+        if not (
+            q_nope.dtype == torch.bfloat16
+            and q_rope.shape[-1] == self.qk_rope_head_dim
+            and d_qk % 16 == 0
+            and q_rope.shape[1] == num_heads
+        ):
+            return self._flashmla_kv_q(q_nope, q_rope), False
+        try:
+            src_nope = q_nope.view(num_tokens, num_heads, nope_tiles, 16).permute(
+                0, 2, 1, 3
+            )
+            src_rope = q_rope.view(
+                num_tokens, num_heads, tiles - nope_tiles, 16
+            ).permute(0, 2, 1, 3)
+        except RuntimeError:
+            # Non-viewable (odd-stride) sources: keep today's chain.
+            return self._flashmla_kv_q(q_nope, q_rope), False
+        if self._flashmla_kv_pad_q_in_place:
+            out = self._zero_padded_q(
+                self._flashmla_kv_q_pad_graph,
+                self._flashmla_kv_q_pad_eager,
+                (num_tokens, target, d_qk),
+                q_nope.dtype,
+                q_nope.device,
+            )
+            if (
+                q_nope.data_ptr() == out.data_ptr()
+                and q_rope.data_ptr()
+                == out.data_ptr() + self.kv_lora_rank * q_nope.element_size()
+                and q_nope.stride() == out.stride()
+                and q_rope.stride() == out.stride()
+            ):
+                # alt_stream pre-packed natural q into this very buffer: the
+                # strided fold writes over its own source below — overlap is
+                # undefined. Hand back the natural view and pack at kernel time.
+                return out, False
+        else:
+            # Fresh zeroed buffer: pad heads stay zero (kernel folds tiles
+            # across H=target, padded heads included).
+            out = torch.zeros(
+                (num_tokens, target, d_qk),
+                dtype=q_nope.dtype,
+                device=q_nope.device,
+            )
+        dst = out.view(num_tokens, tiles, target, 16)
+        dst[:, :nope_tiles, :num_heads].copy_(src_nope)
+        dst[:, nope_tiles:, :num_heads].copy_(src_rope)
+        return out, True
+
     def _flashmla_kv_q(
         self, q_nope: torch.Tensor, q_rope: torch.Tensor
     ) -> torch.Tensor:
@@ -4375,9 +4783,15 @@ class DeepseekSparseAttnBackend(
         page_table_1,
         forward_batch: ForwardBatch,
         dcp_partial: bool = False,
+        cos_sin_cache: Optional[torch.Tensor] = None,
+        q_packed: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # dcp_partial: DCP decode, q gathered from the group attends over this
         # rank's KV shard; returns (o, lse) for the merge instead of o.
+        # q_packed: True only when the decode dispatcher's _flashmla_kv_q_fold
+        # reported the mega tile-interleaved layout as materialized (A-line3);
+        # False/natural assemblies keep the runtime pack. The fused branch must
+        # never pack a False tensor nor skip a True one.
         cache_seqlens = metadata.dsa_cache_seqlens_int32
         assert metadata.flashmla_metadata is not None
 
@@ -4440,6 +4854,42 @@ class DeepseekSparseAttnBackend(
         indices = page_table_1.unsqueeze(1)
         if not (_is_sail and self.dsa_index_kpool > 1 and not dcp_partial):
             assert indices.shape[-1] == self.dsa_index_topk
+        if self._glm_mega_active and not dcp_partial:
+            # GLM DSA MegaAttention fused decode (Q-RoPE + paged attn + cast).
+            # Decode is always mega inside the envelope (main benefit domain);
+            # the prefill domain gate never applies here, so decode-graph
+            # capture/replay is unaffected by per-batch prefill switching.
+            if envs.SGLANG_GLM_DSA_MEGA_ATTN_FRAME_LOG.get():
+                logger.info(
+                    "GLM_MEGA_DECODE_HIT layer=%s rows=%s",
+                    layer.layer_id,
+                    q_input.shape[0],
+                )
+            # q_input carries RAW q_pe; the kernel ropes Q internally. Apply the
+            # stock live-row plan to q/indices AND positions before the fused
+            # decode, then restore live rows on the output: under DP / decode-graph
+            # batch padding q rows can exceed metadata rows, and feeding them
+            # unreconciled misaligns real rows' indices. positions must follow the
+            # same row reordering or rope reads positions by the original row order.
+            plan = _plan_live_rows(
+                q_input.shape[0], cache_seqlens.shape[0], forward_batch
+            )
+            q_input, indices = _apply_q_row_plan(plan, q_input, indices)
+            # A-line2: row plan + int32 narrow computed once per step, cached on
+            # the batch (identical values to the old per-layer cast+plan chain).
+            positions = self._glm_mega_step_positions(forward_batch, plan)
+            o = self._forward_glm_mega_decode(
+                q_input=q_input,
+                kv_cache=kv_cache,
+                indices=indices,
+                sm_scale=sm_scale,
+                num_heads=num_q_heads,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                topk_length=topk_length,
+                q_packed=q_packed,
+            )
+            return _restore_live_rows(o, plan)
         if dcp_partial:
             tile_scheduler_metadata = self._dcp_flashmla_sched_meta(
                 q_input, indices, topk_length
