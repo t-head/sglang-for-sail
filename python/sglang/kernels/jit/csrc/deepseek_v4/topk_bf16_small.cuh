@@ -20,7 +20,7 @@
 
 namespace sglang {
 
-/// Pass-2 without the sink bin is validated only on the SAIL PPU (ZW-M890P,
+/// Pass-2 without the sink bin is validated only on the SAIL PPU (890,
 /// sm89). load_jit injects SGL_DSV4_INDEXER_TOPK_TAIL_SAIL only when
 /// get_platform().is_sail, so all non-SAIL targets keep the original
 /// sink-bin formulation.
