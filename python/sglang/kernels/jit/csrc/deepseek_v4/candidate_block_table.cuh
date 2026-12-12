@@ -18,8 +18,8 @@ namespace sglang {
 
 /// The ACU-tuned pre-sorted mapping path is validated only on the SAIL PPU
 /// (ZW-M890P, sm89). load_jit injects SGL_DSV4_INDEXER_TOPK_TAIL_SAIL only when
-/// get_platform().is_sail, so NVIDIA SM90/SM100 and every other target compile
-/// the original counting sort unchanged.
+/// get_platform().is_sail, so all non-SAIL targets compile the original
+/// counting sort unchanged.
 #if defined(SGL_DSV4_INDEXER_TOPK_TAIL_SAIL) && SGL_CUDA_ARCH >= 890
 #define SGL_DSV4_INDEXER_SAIL_FAST_PATH 1
 #endif
