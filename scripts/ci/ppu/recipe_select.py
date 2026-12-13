@@ -323,6 +323,9 @@ def select(
                 {
                     **_matrix_entry(key, nodes, width, board_hw),
                     "board": BOARD_BY_HARDWARE[board_hw],
+                    "light_perf_case_ids": " ".join(
+                        case["id"] for case in settings["cases"]
+                    ),
                 }
             )
         return {"include": include}
