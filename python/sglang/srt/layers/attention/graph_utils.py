@@ -147,6 +147,7 @@ def _new_attention_output(
 # Per-row attention inputs beside Q, K and V that the tc-piecewise op schema
 # cannot carry. The padded paths narrow them with the rows they belong to.
 _PER_ROW_EXTRA_KWARGS = (
+    "output_gate",
     "head_gate",
     "rel_bias",
     "q_descale",
