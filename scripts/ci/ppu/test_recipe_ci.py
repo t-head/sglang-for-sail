@@ -338,9 +338,20 @@ class TestLightPerf(unittest.TestCase):
                 for step in job["steps"]
                 if step.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
             )
-            self.assertIn("env.TIER == 'light_perf'", component["if"])
-            self.assertNotIn("matrix.model", component["if"])
+            self.assertEqual(
+                component["if"], "env.TIER == 'fast_sanity' || env.TIER == 'light_perf'"
+            )
             self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
+            finalize = next(
+                step for step in job["steps"] if step.get("id") == "finalize"
+            )
+            self.assertEqual(
+                " ".join(finalize["env"]["PPU_CI_REF_TOKEN"].split()),
+                "${{ (github.event_name == 'workflow_dispatch' || "
+                "(github.event_name == 'pull_request_target' && "
+                "github.event.pull_request.head.repo.id == github.event.repository.id)) "
+                "&& github.token || '' }}",
+            )
         self.assertIn("model_filter", dispatch)
         self.assertEqual(
             {entry["model"] for entry in select("light_perf", "")["include"]},
