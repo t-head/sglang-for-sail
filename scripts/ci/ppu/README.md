@@ -39,8 +39,10 @@ In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
 select the workflow branch, and set `tier` to `cpu_unit_test` or
 `ppu_unit_test`. The CPU suite starts 16 shards on hosted Linux runners.
 PPU CI starts four single-card shards on each board. Both boards use
-`extra-test-1-gpu-ppu` and the same file partitioning. Tests with chip
-requirements use their existing device checks to skip unsupported cases.
+`extra-test-1-gpu-ppu`. For sharding, 810E assigns 900 seconds to the DFlash
+sanity test to account for its Top-K prewarm. The 890P shards use the registered
+450-second estimate that the test runner also prints in the per-file log.
+Tests with chip requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
 on manual runs. Raw logs are kept in the private results archive under
 `unit_test`. Use `target_ref` to test
@@ -88,6 +90,8 @@ PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-pp
   --auto-partition-id 0 --auto-partition-size 4
 ```
 
+To reproduce the 810E partition, add
+`--partition-model-file scripts/ci/ppu/unit_test_estimates_810e.json` to the PPU command.
 Run CPU partition IDs 0 through 15 and PPU partition IDs 0 through 3 for full suite
 coverage. For 890P hardware coverage in the indexer API tests, set
 `SGLANG_TEST_INDEXER_GPU=1`.

@@ -23,11 +23,15 @@ if [[ ! "$shard" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( shard >= shard_count )); then
 fi
 
 export SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
+partition_args=(--auto-partition-id "$shard" --auto-partition-size "$shard_count")
+if [[ "$backend" == ppu && "${PPU_CI_BOARD:-}" == OAM-810E ]]; then
+    partition_args+=(--partition-model-file scripts/ci/ppu/unit_test_estimates_810e.json)
+fi
 log=$(mktemp)
 trap 'rm -f -- "$log"' EXIT
 status=0
 python3 -B test/run_suite.py --hw "$backend" --suite "$suite" \
-    --auto-partition-id "$shard" --auto-partition-size "$shard_count" --continue-on-error \
+    "${partition_args[@]}" --continue-on-error \
     2>&1 | tee "$log" || status=$?
 # The suite runner can succeed when a shard selects no files.
 if (( status == 0 )); then
