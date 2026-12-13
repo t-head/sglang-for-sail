@@ -367,9 +367,14 @@ class TestLightPerf(unittest.TestCase):
         cpu_jobs = cpu_workflow["jobs"]
         self.assertEqual(set(cpu_workflow["on"]), {"workflow_call"})
         self.assertEqual(cpu_jobs["cpu-unit-approval"]["with"]["label"], "run-ci-ppu")
+        cpu_shard = cpu_jobs["cpu-unit-shard"]
         self.assertEqual(
-            cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"],
-            [str(shard) for shard in range(10)],
+            cpu_shard["strategy"]["matrix"]["shard"],
+            [str(shard) for shard in range(16)],
+        )
+        self.assertEqual(
+            cpu_shard["steps"][-1]["env"]["UNIT_TEST_SHARD_COUNT"],
+            "${{ strategy.job-total }}",
         )
         pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(),
