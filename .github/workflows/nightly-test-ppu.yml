@@ -936,7 +936,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'light_perf'
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
@@ -993,6 +993,10 @@ jobs:
         id: finalize
         if: always() && steps.prepare.outcome != 'skipped'
         env:
+          PPU_CI_REF_TOKEN: >-
+            ${{ (github.event_name == 'workflow_dispatch' ||
+                 (github.event_name == 'pull_request_target' &&
+                  github.event.pull_request.head.repo.id == github.event.repository.id)) && github.token || '' }}
           WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
