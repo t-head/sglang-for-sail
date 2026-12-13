@@ -98,37 +98,42 @@ deepgemm_worker_run test-policy fast_sanity
         else:
             self.assertFalse(export.exists())
 
-    def test_light_perf_worker_and_snapshot_are_isolated_from_fast_sanity(self):
+    def test_light_perf_cases_record_restore_and_publish_independently(self):
         component = Path(__file__).resolve().parent
         ref = "refs/heads/release/test"
         scope = branches.branch_dir(
             self.shared / ".deepgemm-seeds-v2/protected/branches", ref
         )
-        case = Path("a" * 64) / "ZW-M890P/8/glm-5.3-flash"
-        fast = scope / case
-        prefill = scope / "light_perf/prefill" / case
+        model = Path("a" * 64) / "OAM-810E/1/qwen3.8-27b-810e"
+        fast, perf = scope / model, scope / "light_perf" / model
         kernel(fast, "fast")
         benchmark = self.root / "bench.py"
         benchmark.write_text(
             """import os, sys
 from pathlib import Path
-cache = Path(os.environ["DG_JIT_CACHE_DIR"]) / "cache"
-assert os.environ["DG_CACHE_DIR"] == os.environ["SGLANG_DG_CACHE_DIR"] == str(cache.parent)
-assert not (cache / "kernel.fast").exists()
-entry = cache / "kernel.prefill"
-if sys.argv[1] == "refresh":
+case, expected_mode = sys.argv[1:]
+assert os.environ["PPU_CI_DEEPGEMM_SEED_MODE"] == expected_mode
+cache = Path(os.environ["DG_JIT_CACHE_DIR"])
+assert os.environ["DG_CACHE_DIR"] == os.environ["SGLANG_DG_CACHE_DIR"] == str(cache)
+entry = cache / "cache" / ("kernel." + case)
+if expected_mode == "refresh":
+    assert set((cache / "cache").iterdir()) == {entry}
     assert (entry / "kernel.cubin").read_bytes() == b"compiled"
 else:
-    assert not entry.exists()
+    assert not list((cache / "cache").glob("kernel.*"))
     entry.mkdir(parents=True)
-    (entry / "kernel.cu").write_text("prefill")
+    (entry / "kernel.cu").write_text(case)
     (entry / "kernel.cubin").write_bytes(b"compiled")
 """
         )
 
-        def run(job, expected_mode, *, model="glm-5.3-flash", status=0):
+        def run(job, case_modes, *, status=0, evidence=None):
             workspace = self.root / job
             workspace.mkdir()
+            passed = dict.fromkeys(case_modes, True) if evidence is None else evidence
+            (workspace / "public-candidate.json").write_text(
+                json.dumps({"case_status": passed})
+            )
             env = {
                 **os.environ,
                 "PATH": os.pathsep.join(
@@ -144,10 +149,12 @@ else:
                 "GITHUB_SHA": "b" * 40,
                 "PPU_CI_SOURCE_SHA": "b" * 40,
                 "EXPECTED_IMAGE_DIGEST": "sha256:" + "a" * 64,
-                "PPU_CI_BOARD": "ZW-M890P",
-                "RECIPE_PPU_COUNT": "8",
+                "PPU_CI_BOARD": "OAM-810E",
+                "RECIPE_PPU_COUNT": "1",
                 "RECIPE_NNODES": "1",
-                "MODEL_KEY": model,
+                "MODEL_KEY": "qwen3.8-27b-810e",
+                "TIER": "light_perf",
+                "PPU_CI_LIGHT_PERF_CASE_IDS": " ".join(case_modes),
             }
             result = subprocess.run(
                 [
@@ -158,18 +165,20 @@ exec 3>&1
 source "$1/runner.sh"
 export PPU_CI_DEEPGEMM_SEED_MODE="" deepgemm_seed_publish=""
 deepgemm_prepare light_perf "$2"
-[[ "$PPU_CI_DEEPGEMM_SEED_MODE" == "$3" ]]
-if [[ -n "$3" ]]; then
-    bash "$GITHUB_WORKSPACE/.ppu-deepgemm-runtime/worker.sh" python3 "$4" "$3"
-    deepgemm_finalize "$5" "$PPU_CI_ARTIFACT_DIR" ""
-fi
+[[ "$PPU_CI_DEEPGEMM_SEED_MODE" == per_case ]]
+bench=$3; rc=$4; shift 4
+for id in $PPU_CI_LIGHT_PERF_CASE_IDS; do
+    bash "$GITHUB_WORKSPACE/.ppu-deepgemm-runtime/worker.sh" "$id" python3 "$bench" "$id" "$1"
+    shift
+done
+deepgemm_finalize "$rc" "$PPU_CI_ARTIFACT_DIR" ""
 """,
                     "run",
                     str(component),
                     str(self.shared),
-                    expected_mode,
                     str(benchmark),
                     str(status),
+                    *case_modes.values(),
                 ],
                 cwd=workspace,
                 env=env,
@@ -178,18 +187,23 @@ fi
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        run("other-model", "", model="glm-5.3")
-        run("decode-failed", "record", status=1)
-        self.assertFalse(prefill.exists())
-        run("cold", "record")
+        run("failed", {"prefill": "record", "decode": "record"}, status=1)
+        self.assertFalse(perf.exists())
+        run(
+            "cold",
+            {"prefill": "record", "decode": "record"},
+            evidence={"prefill": True},
+        )
+        self.assertFalse((perf / "decode").exists())
         if sys.platform != "linux":
-            # Without inotify the worker must leave shared storage alone.
-            self.assertFalse(prefill.exists())
-            kernel(prefill, "prefill", b"compiled")
-        else:
-            self.assertEqual(dg.snapshot(prefill), {"kernel.prefill"})
-        run("hot", "refresh")
-        self.assertEqual(dg.snapshot(prefill), {"kernel.prefill"})
+            self.assertFalse(perf.exists())  # No inotify trace on macOS.
+            kernel(perf / "prefill", "prefill", b"compiled")
+        run("mixed", {"prefill": "refresh", "decode": "record"})
+        if sys.platform != "linux":
+            kernel(perf / "decode", "decode", b"compiled")
+        run("hot", {"prefill": "refresh", "decode": "refresh"})
+        for case_id in ("prefill", "decode"):
+            self.assertEqual(dg.snapshot(perf / case_id), {"kernel." + case_id})
         self.assertEqual(dg.keys(fast), {"kernel.fast"})
         self.assertFalse(list(self.root.glob("sglang-recipe-deepgemm.*")))
 
