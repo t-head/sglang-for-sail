@@ -2396,16 +2396,27 @@ class DeepseekV4AttnBackend(
                 )
             )
         else:
-            seq_lens = seq_lens + self.speculative_num_draft_tokens
             num_q_tokens = num_draft_tokens * bs
-            seq_lens_casual, req_pool_indices_repeated = (
-                self.expand_extend_with_same_length(
-                    bs=bs,
-                    qo_len=num_draft_tokens,
-                    seq_lens=seq_lens,
-                    req_pool_indices=req_pool_indices,
+            if self._can_expand_uniform(seq_lens, req_pool_indices, bs):
+                from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+                    expand_uniform_rows,
                 )
-            )
+
+                seq_lens_casual, req_pool_indices_repeated, seq_lens = (
+                    expand_uniform_rows(
+                        seq_lens, req_pool_indices, num_draft_tokens, verify=True
+                    )
+                )
+            else:
+                seq_lens = seq_lens + num_draft_tokens
+                seq_lens_casual, req_pool_indices_repeated = (
+                    self.expand_extend_with_same_length(
+                        bs=bs,
+                        qo_len=num_draft_tokens,
+                        seq_lens=seq_lens,
+                        req_pool_indices=req_pool_indices,
+                    )
+                )
             # Attention-TP padding may add a partial verify block. Use the same
             # dummy rows as ragged/prefill expansion, keeping num_q_tokens logical
             # so compressors do not consume the padding as real request tokens.
@@ -2431,7 +2442,10 @@ class DeepseekV4AttnBackend(
             num_groups=bs,
         )
         indexer_request_indices = req_pool_indices_repeated
-        if is_sail():
+        if is_sail() and (
+            indexer_request_indices.numel() > num_q_tokens
+            or indexer_request_indices.dtype != torch.int64
+        ):
             row_ids = torch.arange(
                 indexer_request_indices.numel(), device=indexer_request_indices.device
             )
@@ -5106,6 +5120,19 @@ class DeepseekV4AttnBackend(
         )
         return result.seq_lens_casual, result.req_pool_indices_repeated
 
+    @staticmethod
+    def _can_expand_uniform(seq_lens, req_pool_indices, bs):
+        return (
+            is_sail()
+            and bs > 0
+            and seq_lens.is_cuda
+            and req_pool_indices.device == seq_lens.device
+            and seq_lens.shape == req_pool_indices.shape == (bs,)
+            and seq_lens.dtype in (torch.int32, torch.int64)
+            and seq_lens.is_contiguous()
+            and req_pool_indices.is_contiguous()
+        )
+
     def expand_extend_with_same_length(
         self,
         *,
@@ -5114,6 +5141,15 @@ class DeepseekV4AttnBackend(
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
     ):
+        if self._can_expand_uniform(seq_lens, req_pool_indices, bs) and qo_len > 0:
+            from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+                expand_uniform_rows,
+            )
+
+            causal, repeated, _ = expand_uniform_rows(
+                seq_lens, req_pool_indices, qo_len, verify=False
+            )
+            return causal, repeated
         seq_lens_casual = seq_lens[:, None] + torch.arange(
             -qo_len + 1, 1, **self.cuda_int32_kwargs
         )

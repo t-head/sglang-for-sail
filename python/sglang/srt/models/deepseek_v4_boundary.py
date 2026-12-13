@@ -182,12 +182,22 @@ class HcReadCall(HcRead):
     @property
     def next_boundary(self):
         if not self.layer.boundary_mhc_fusions:
-            if self.attention or not getattr(self.layer, "ppu_draft_moe_boundary", False):
+            if not getattr(self.layer, "ppu_draft_moe_boundary", False):
                 return None
             if not get_moe_a2a_backend().is_megamoe() or not mhc.can_use_mega_mhc_decode(
                 self.batch
             ):
                 return None
+            if self.attention:
+                # DSPARK consumes normalized BF16 and reuses the attention
+                # coefficients computed by the preceding stage's FFN post.
+                if self.layer.stage_id == 0 or self.layer.engram is not None:
+                    return None
+                return mhc.make_boundary(
+                    self.layer.input_layernorm,
+                    accepts_mxfp8=False,
+                    hc=self.layer.attn_hc,
+                )
         if self.attention and self.layer.engram is not None:
             return None
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc

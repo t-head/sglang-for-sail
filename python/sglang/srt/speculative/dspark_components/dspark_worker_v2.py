@@ -101,6 +101,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.common import async_h2d
 
@@ -295,8 +296,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             length=self.verify_num_draft_tokens, device=self.device
         )
         # Verify-window positions, cache locs and the draft anchor column in one launch.
-        self._prepare_inputs_once = (
-            envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE.get()
+        prepare_once = envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE
+        self._prepare_inputs_once = prepare_once.get() or (
+            not prepare_once.is_set()
+            and is_sail()
+            and target_model_type(self.target_worker) == "deepseek_v41"
         )
         self.num_folded_verify_ids_steps = 0
         self.num_relayed_in_graph_steps = 0

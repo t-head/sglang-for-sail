@@ -22,6 +22,7 @@ def _rmsnorm_mxfp8_kernel(
     EPS: tl.constexpr,
     BLOCK: tl.constexpr,
     GROUPS: tl.constexpr,
+    PPU_PACKED: tl.constexpr,
 ):
     row = tl.program_id(0)
     if row < M:
@@ -31,7 +32,10 @@ def _rmsnorm_mxfp8_kernel(
         inv = tl.rsqrt(tl.sum(v * v, 0) / K + EPS)
         y = (v * inv * weight).to(tl.bfloat16)
         tl.store(Y + row * K + h, y, h < K)
-        mxfp8_epilogue(y, row, Q, S, K, BLOCK, GROUPS, 0, GROUPS)
+        # The PPU Block32 quantizer floors the amax even for zero groups.
+        mxfp8_epilogue(
+            y, row, Q, S, K, BLOCK, GROUPS, 0, GROUPS, 1e-10 if PPU_PACKED else 0.0
+        )
     else:
         # Padding scale entries are disjoint from the live rows above.
         last = (tl.cdiv(M, 128) - 1) * 128
@@ -41,7 +45,7 @@ def _rmsnorm_mxfp8_kernel(
 
 
 def rmsnorm_mxfp8(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor, weight: torch.Tensor, eps: float, *, ppu_packed: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """RMSNorm returning ``(y_bf16, y_q, y_sf)`` with the same MXFP8 epilogue."""
     m, k = x.shape
@@ -64,7 +68,12 @@ def rmsnorm_mxfp8(
         EPS=eps,
         BLOCK=triton.next_power_of_2(k),
         GROUPS=k // 32,
+        PPU_PACKED=ppu_packed,
         num_warps=8,
         enable_fp_fusion=False,
     )
+    if ppu_packed:
+        # PPU SFA and FlashInfer use the same byte permutation. Reinterpret
+        # four consecutive UE8M0 bytes as one word without another launch.
+        s = s.view(torch.int32).view(-1, k // 128)
     return y, q, s

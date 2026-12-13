@@ -1126,7 +1126,7 @@ class Envs:
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
     SGLANG_OPT_USE_FUSED_QK_NORM_ROPE = EnvBool(True)
     # PPU: produce the wq_b input quant inside the q_a RMSNorm launch instead
-    # of running a separate per-token quant kernel on its bf16 output. The
+    # of running separate per-token or Block32 quant on its bf16 output. The
     # fused launch saves one pass over the activation, but its variance
     # reduction does not match flashinfer's kernel bit for bit (~1e-6 of the
     # bf16 rows differ by one ulp), which the DSA indexer's top-k can amplify
@@ -1997,6 +1997,7 @@ class Envs:
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
+    # Enabled for PPU V4.1 when unset. Set to 0 to use the separate launches.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)
     # DSpark folded draft: the draft graph's tail writes [anchor | draft tokens]
     # into the sampler's own buffer, so the step skips its eager concat.

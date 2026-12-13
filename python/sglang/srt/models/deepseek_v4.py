@@ -1475,6 +1475,14 @@ class MqaAttentionBase(nn.Module):
                 yield
 
 
+_WqBInput = (
+    torch.Tensor
+    | Mxfp8SwizzledInput
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.dtype]
+)
+
+
 class MQALayer(MqaAttentionBase):
     is_dsv41: bool = False
     use_mega_attention: bool = False
@@ -1974,7 +1982,7 @@ class MQALayer(MqaAttentionBase):
 
     def _normalize_q_lora(
         self, q: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+    ) -> Tuple[torch.Tensor, _WqBInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
@@ -2012,20 +2020,33 @@ class MQALayer(MqaAttentionBase):
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
                 )
                 return y, (quant, scale, torch.bfloat16)
+        # Both backends consume the same swizzle. PPU Block32 needs packed
+        # int32 scales, while FlashInfer takes a flat UE8M0 byte array.
+        ppu_packed = (
+            _is_sail
+            and envs.SGLANG_OPT_FUSED_Q_A_RMSNORM_QUANT.get()
+            and get_platform().is_sm90
+            and getattr(self.wq_b, "weight_scale_inv_ppu_packed", None) is not None
+            and self.q_norm.weight.is_contiguous()
+        )
         if (
-            _is_cuda
-            and self.is_dsv41
-            and get_platform().is_blackwell
+            self.is_dsv41
+            and (ppu_packed or (_is_cuda and get_platform().is_blackwell))
             and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
             and q.ndim == 2
             and q.shape[0] > 0
             and q.shape[1] == 1280
             and q.stride(1) == 1
-            and getattr(method, "mxfp8_dense_backend", None)
-            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
             and (
-                getattr(method, "use_mxfp8", False)
-                or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+                ppu_packed
+                or (
+                    getattr(method, "mxfp8_dense_backend", None)
+                    == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+                    and (
+                        getattr(method, "use_mxfp8", False)
+                        or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+                    )
+                )
             )
         ):
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -2038,8 +2059,13 @@ class MQALayer(MqaAttentionBase):
                 from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 
                 y, quant, scale = rmsnorm_mxfp8(
-                    q, self.q_norm.weight, self.q_norm.variance_epsilon
+                    q,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    ppu_packed=ppu_packed,
                 )
+                if ppu_packed:
+                    return y, (quant, scale)
                 return y, Mxfp8SwizzledInput(quant, scale)
         q = self.q_norm(q)
         return q, q
@@ -2048,7 +2074,7 @@ class MQALayer(MqaAttentionBase):
         self,
         x: torch.Tensor,
         qkv_a: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+    ) -> Tuple[torch.Tensor, _WqBInput]:
         if qkv_a is not None:
             q = qkv_a[..., : self.q_lora_rank]
         else:
@@ -2057,7 +2083,7 @@ class MQALayer(MqaAttentionBase):
 
     def _compute_q_b(
         self,
-        q: torch.Tensor,
+        q: _WqBInput,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
         *,

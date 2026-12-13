@@ -627,8 +627,8 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            # Fuse only the intra-stage attention -> FFN handoff. Draft
-            # attention does not consume target-side quantized inputs.
+            # Keep target-specific quantization and collective fusions off.
+            # The PPU draft path requests BF16 at the next stage's attention.
             boundary_mhc_fusions=False,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
@@ -641,6 +641,7 @@ class DSparkV4StageMixin:
             and config.model_type == "deepseek_v41"
         )
         self.stage_id = stage_id
+        self._fuse_next_stage = self.ppu_draft_moe_boundary and stage_id + 1 < num_stages
         self.dim = config.hidden_size
 
         if stage_id == 0:
@@ -705,7 +706,7 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=False,
+            allow_cross_layer_fusion=self._fuse_next_stage,
         )
 
 
@@ -924,7 +925,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             wkv_linears=[stage.self_attn.wkv for stage in self.stages],
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
             allow_strided_output=(
-                get_platform().is_blackwell
+                (get_platform().is_blackwell or (_is_sail and get_platform().is_sm90))
                 and not is_unified_kv_triton()
                 and not pool.uniform_fp8
             ),

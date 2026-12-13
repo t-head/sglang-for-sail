@@ -29,6 +29,152 @@ from sglang.test.test_utils import CustomTestCase
 
 
 class TestDSV41MegaPrefill(CustomTestCase):
+    def test_wqb_packed_norm(self):
+        from flashinfer.norm import rmsnorm
+
+        from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+        from sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa import (
+            sglang_per_token_group_quant_fp8_packed_ue8m0 as quant,
+        )
+
+        torch.manual_seed(42)
+        w = torch.randn(1280, device="cuda", dtype=torch.bfloat16)
+        for m in (1, 24, 127, 128, 129):
+            x = torch.randn((m, 1792), device="cuda", dtype=w.dtype)[:, :1280]
+            x[0, :32] = 0
+            y, q, sf = rmsnorm_mxfp8(x, w, 1e-6, ppu_packed=True)
+            torch.testing.assert_close(y, rmsnorm(x, w, 1e-6), rtol=0.008, atol=1e-6)
+            ref_q, ref_sf = quant(y)
+            self.assertTrue(torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8)))
+            self.assertTrue(torch.equal(sf, ref_sf))
+
+    def test_wqb_packed_dispatch(self):
+        from sglang.srt.models import deepseek_v4 as v4
+
+        layer = v4.MQALayer.__new__(v4.MQALayer)
+        torch.nn.Module.__init__(layer)
+        layer.is_dsv41 = True
+        layer.wq_b = SimpleNamespace(
+            quant_method=SimpleNamespace(), weight_scale_inv_ppu_packed=True
+        )
+        layer.q_norm = torch.nn.RMSNorm(
+            1280, eps=1e-6, device="cuda", dtype=torch.bfloat16
+        )
+        layer.q_norm.variance_epsilon = 1e-6
+        x = torch.randn((24, 1792), device="cuda", dtype=torch.bfloat16)[:, :1280]
+        with (
+            patch("sglang.srt.runtime_context.get_exec") as ctx,
+            patch(
+                "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                return_value=False,
+            ),
+            v4.envs.SGLANG_OPT_FUSED_Q_A_RMSNORM_QUANT.override(True),
+        ):
+            cfg = ctx.return_value.deterministic
+            cfg.enable_deterministic_inference = False
+            y, (q, sf) = layer._normalize_q_lora(x)
+            self.assertEqual(y.dtype, torch.bfloat16)
+            self.assertEqual(q.dtype, torch.float8_e4m3fn)
+            self.assertEqual(sf.dtype, torch.int32)
+            self.assertEqual(sf.shape, (128, 10))
+            with v4.envs.SGLANG_OPT_FUSED_Q_A_RMSNORM_QUANT.override(False):
+                y, fallback = layer._normalize_q_lora(x)
+                self.assertIs(y, fallback)
+            cfg.enable_deterministic_inference = True
+            y, fallback = layer._normalize_q_lora(x)
+            self.assertIs(y, fallback)
+            cfg.enable_deterministic_inference = False
+            layer.wq_b.weight_scale_inv_ppu_packed = None
+            y, fallback = layer._normalize_q_lora(x)
+            self.assertIs(y, fallback)
+
+    def test_dspark_uniform_rows(self):
+        from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+            expand_uniform_rows,
+        )
+
+        for bs, width in ((1, 5), (4, 6), (43, 6), (64, 5)):
+            ids = torch.arange(bs, device="cuda").flip(0)
+            for dtype in (torch.int32, torch.int64):
+                lens = ids.to(dtype) + 128
+                for verify in (False, True):
+                    causal, repeated, ends = expand_uniform_rows(
+                        lens, ids, width, verify=verify
+                    )
+                    expected = lens + width if verify else lens
+                    offsets = torch.arange(1 - width, 1, device="cuda", dtype=dtype)
+                    torch.testing.assert_close(
+                        causal, (expected[:, None] + offsets).flatten()
+                    )
+                    torch.testing.assert_close(repeated, ids.repeat_interleave(width))
+                    if verify:
+                        torch.testing.assert_close(ends, expected)
+                    else:
+                        self.assertIsNone(ends)
+
+    def test_dspark_finalize_tokens(self):
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+            finalize_accept_lens,
+        )
+        from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
+            build_out_tokens,
+            finalize_and_build_tokens,
+        )
+
+        ids = torch.arange(64, device="cuda")
+        correct, bonus, trim = ids.int() % 6, ids + 1000, ids % 2
+        for pad in (0, 1):
+            draft = torch.arange(64 * (5 + pad), device="cuda").view(64, -1)[:, pad:]
+            prefix = ids + 1024 if pad else ids.int() + 1024
+            actual = finalize_and_build_tokens(draft, correct, bonus, prefix, trim)
+            ref = finalize_accept_lens(
+                correct_len=correct, cap_trim_lens=trim, prefix_lens=prefix
+            )
+            tokens = build_out_tokens(
+                draft_tokens=draft,
+                correct_len=correct,
+                bonus=bonus,
+                verify_num_draft_tokens=6,
+                gamma=5,
+            )
+            torch.testing.assert_close(
+                actual, (ref.commit_lens, ref.new_seq_lens, ref.cap_trim_lens, tokens)
+            )
+
+    def test_dspark_stack_packed_scales(self):
+        import deep_gemm
+
+        from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
+            _build_stacked_wkv_weight,
+        )
+
+        def pack(sf):
+            return deep_gemm.transform_sf_into_required_layout(
+                sf, sf.shape[0] * 32, 5120, (1, 32, 32), is_sfa=False
+            )
+
+        method = SimpleNamespace(
+            block_quant=True,
+            w8a8_block_fp8_linear=True,
+            quant_config=SimpleNamespace(weight_block_size=[32, 32]),
+        )
+        scales = [
+            torch.exp2(torch.randint(-8, 8, (16, 160), device="cuda").float())
+            for _ in range(3)
+        ]
+        layers = [
+            SimpleNamespace(
+                quant_method=method,
+                weight=torch.empty(
+                    (512, 5120), device="cuda", dtype=torch.float8_e4m3fn
+                ),
+                weight_scale_inv_ppu_packed=pack(sf),
+            )
+            for sf in scales
+        ]
+        stacked = _build_stacked_wkv_weight(wkv_linears=layers)
+        torch.testing.assert_close(stacked.fp8_scale, pack(torch.cat(scales)))
+
     def test_wo_a_switch(self):
         from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
             supports_mxfp8_einsum,
