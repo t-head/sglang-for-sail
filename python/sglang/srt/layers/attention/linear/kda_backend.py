@@ -9,6 +9,8 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
     gather_verify_output,
     pad_verify_input,
+)
+from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     ragged_verify_dense_scatter_indices as ragged_verify_dense_scatter_indices,
 )
 from sglang.srt.environ import envs
@@ -29,8 +31,14 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_sail, logger
-from sglang.srt.utils.common import get_pla_op, is_gfx95_supported, rank0_log
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_sail
+from sglang.srt.utils.common import (
+    get_cuda_graph_max_batch_size,
+    get_pla_op,
+    is_gfx95_supported,
+    print_info_once,
+    rank0_log,
+)
 
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
 # Only causal_conv1d_update needs platform-specific overrides for decode.
@@ -44,7 +52,7 @@ elif is_cpu():
     causal_conv1d_update = causal_conv1d_update_cpu
 
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -521,6 +529,23 @@ class KDAKernelDispatcher:
         return result, None
 
 
+def _probe_pla_kda_mtp():
+    """Probe optional TC03 KDA MTP verify helpers via `get_pla_op` and warm up `_C`."""
+    onorm_fn = get_pla_op("pla.decode.kda", "fuse_kda_mtp_verify_onorm_out")
+    varlen_fn = get_pla_op("pla.decode.kda", "fuse_kda_mtp_varlen_verify_out")
+    if (
+        onorm_fn is not None
+        and get_pla_op("pla.decode._C", "kda_onorm_verify_forward") is None
+    ):
+        onorm_fn = None
+    if (
+        varlen_fn is not None
+        and get_pla_op("pla.decode._C", "kda_varlen_verify_tc03") is None
+    ):
+        varlen_fn = None
+    return onorm_fn, varlen_fn
+
+
 class KDAAttnBackend(MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
 
@@ -537,6 +562,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
     prefill_graph_metadata: Optional[KDAPrefillGraphMetadata] = None
+
+    # Class-level defaults keep __new__-constructed test fixtures valid.
+    _pla_kda_onorm_verify = None
+    _pla_kda_varlen_verify = None
+    _pla_kda_onorm_graph_max_bs: int = 0
+    _pla_kda_onorm_graph_verify_steps: int = 0
+    _pla_kda_onorm_in_graph: bool = False
+    _pla_kda_onorm_in_capture: bool = False
+    _pla_kda_onorm_ws_counters: Optional[torch.Tensor] = None
+    _pla_kda_onorm_ws_sums: Optional[torch.Tensor] = None
+    _pla_kda_onorm_warmup_slots: Optional[torch.Tensor] = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -612,6 +648,28 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.int32,
                 device=model_runner.device,
             )
+        self._pla_kda_onorm_verify, self._pla_kda_varlen_verify = _probe_pla_kda_mtp()
+        self._pla_kda_onorm_graph_max_bs = 0
+        self._pla_kda_onorm_graph_verify_steps = 0
+        self._pla_kda_onorm_in_graph = False
+        self._pla_kda_onorm_in_capture = False
+        self._pla_kda_onorm_ws_counters = None
+        self._pla_kda_onorm_ws_sums = None
+        self._pla_kda_onorm_warmup_slots = None
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        self._pla_kda_onorm_graph_max_bs = max(self._pla_kda_onorm_graph_max_bs, max_bs)
+        self._pla_kda_onorm_graph_verify_steps = max_num_tokens // max_bs
+
+    def init_forward_metadata_out_graph(
+        self,
+        forward_batch: ForwardBatch,
+        in_capture: bool = False,
+    ):
+        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        self._pla_kda_onorm_in_graph = True
+        self._pla_kda_onorm_in_capture = bool(in_capture)
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
@@ -790,6 +848,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
+        self._pla_kda_onorm_in_graph = False
+        self._pla_kda_onorm_in_capture = False
         super().init_forward_metadata(forward_batch)
         if self.forward_metadata.has_mamba_track_mask:
             if self.forward_metadata.mamba_track_mask_indices is None:
@@ -1029,7 +1089,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         pla_recurrent = (
             ssm_states.dtype == torch.float32
             and replayssm_write_pos is None
-            and get_pla_op("pla.decode", "fused_sigmoid_gating_delta_rule_forward_k_last")
+            and get_pla_op(
+                "pla.decode", "fused_sigmoid_gating_delta_rule_forward_k_last"
+            )
             is not None
         )
         if (
@@ -1413,6 +1475,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
         conv_kwargs = {}
         verify_out = None
+        pla_varlen_eligible = False
+        supports_verify_out = False
         if ragged_layout is None:
             physical_num_tokens = seq_len
             # Derive logical token count via host-side arithmetic to avoid
@@ -1421,6 +1485,31 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # draft_token_num), so logical = floor(physical / draft) * draft.
             batch_size = seq_len // draft_token_num
             conv_state_indices = cache_indices[:batch_size]
+            logical_num_tokens = batch_size * draft_token_num
+            fused_onorm_out = self._try_pla_kda_mtp_verify_onorm(
+                layer=layer,
+                forward_batch=forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                draft_token_num=draft_token_num,
+                batch_size=batch_size,
+                physical_num_tokens=physical_num_tokens,
+                logical_num_tokens=logical_num_tokens,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                intermediate_state_cache=intermediate_state_cache,
+                intermediate_conv_window_cache=intermediate_conv_window_cache,
+                query_start_loc=query_start_loc,
+                cache_indices=conv_state_indices,
+                intermediate_state_indices=intermediate_state_indices[:batch_size],
+                retrieve_next_token=retrieve_next_token,
+                retrieve_next_sibling=retrieve_next_sibling,
+                retrieve_parent_token=retrieve_parent_token,
+                replayssm_on=replayssm_on,
+            )
+            if fused_onorm_out is not None:
+                return fused_onorm_out
             # Fused chain-verify fast path: one kernel replaces the transpose-copy +
             # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
             # retrieve_* are None there; the tree path and any unsupported shape keep
@@ -1476,7 +1565,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     lower_bound=layer.lower_bound,
                     **ring_kwargs,
                 )
-            logical_num_tokens = batch_size * draft_token_num
             if logical_num_tokens < physical_num_tokens:
                 mixed_qkv = mixed_qkv[:logical_num_tokens]
                 a = a[:, :logical_num_tokens] if a.ndim >= 3 else a[:logical_num_tokens]
@@ -1494,7 +1582,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                         mixed_qkv, memory_format=torch.contiguous_format
                     ),
                 )
-                if (
+                common_packed_verify_ok = (
                     not ring_kwargs
                     and retrieve_next_token is None
                     and retrieve_next_sibling is None
@@ -1502,11 +1590,23 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     and ssm_states.dtype == torch.float32
                     and intermediate_state_cache is not None
                     and intermediate_state_cache.dtype == torch.float32
-                    and getattr(
+                )
+                supports_verify_out = bool(
+                    getattr(
                         self.kernel_dispatcher.verify_kernel,
                         "supports_target_verify_out",
                         False,
                     )
+                )
+                pla_varlen_eligible = (
+                    common_packed_verify_ok
+                    and self._pla_kda_varlen_verify is not None
+                    and draft_token_num == 8
+                    and self.accept_lens_pool is None
+                    and layer.lower_bound is not None
+                )
+                if common_packed_verify_ok and (
+                    supports_verify_out or pla_varlen_eligible
                 ):
                     verify_out = mixed_qkv.new_empty(
                         (1, seq_len, layer.num_v_heads, layer.head_v_dim)
@@ -1534,6 +1634,23 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
         if packed_conv:
             mixed_qkv = mixed_qkv_processed
+            if pla_varlen_eligible and verify_out is not None:
+                if self._try_pla_kda_mtp_varlen_verify(
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_state_cache=intermediate_state_cache,
+                    intermediate_state_indices=intermediate_state_indices,
+                    draft_token_num=draft_token_num,
+                    out=verify_out[0],
+                ):
+                    return verify_out
+                if not supports_verify_out:
+                    verify_out = None
         else:
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).reshape(
                 batch_size * draft_token_num, -1
@@ -1600,6 +1717,261 @@ class KDAAttnBackend(MambaAttnBackendBase):
             core_attn_out = torch.cat((core_attn_out, pad), dim=1)
 
         return core_attn_out
+
+    @staticmethod
+    def _get_kda_verify_onorm_params(layer: RadixLinearAttention):
+        fused_static = getattr(layer, "_k3_fused_decode_args", None)
+        if fused_static is not None and len(fused_static) >= 7:
+            return fused_static[5], fused_static[6]
+        verify_args = getattr(layer, "_k3_verify_onorm_args", None)
+        if verify_args is not None and len(verify_args) >= 2:
+            return verify_args[0], verify_args[1]
+        return None
+
+    def _try_pla_kda_mtp_verify_onorm(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        draft_token_num: int,
+        batch_size: int,
+        physical_num_tokens: int,
+        logical_num_tokens: int,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_state_cache: Optional[torch.Tensor],
+        intermediate_conv_window_cache: torch.Tensor,
+        query_start_loc: Optional[torch.Tensor],
+        cache_indices: torch.Tensor,
+        intermediate_state_indices: torch.Tensor,
+        retrieve_next_token: Optional[torch.Tensor],
+        retrieve_next_sibling: Optional[torch.Tensor],
+        retrieve_parent_token: Optional[torch.Tensor],
+        replayssm_on: bool,
+    ) -> Optional[torch.Tensor]:
+        if (
+            self._pla_kda_onorm_verify is None
+            or replayssm_on
+            or intermediate_state_cache is None
+            or self.accept_lens_pool is not None
+            or draft_token_num not in (3, 4, 5)
+            or batch_size <= 0
+            or retrieve_next_token is not None
+            or retrieve_next_sibling is not None
+            or retrieve_parent_token is not None
+            or layer.bias is not None
+            or layer.lower_bound is None
+            or layer.conv_weights is None
+            or (layer.head_q_dim, layer.head_k_dim, layer.head_v_dim) != (128, 128, 128)
+            or not (layer.num_q_heads == layer.num_k_heads == layer.num_v_heads)
+        ):
+            return None
+        onorm_gate = getattr(layer, "_k3_onorm_gate", None)
+        onorm_params = self._get_kda_verify_onorm_params(layer)
+        if onorm_gate is None or onorm_params is None:
+            return None
+        onorm_weight, norm_eps = onorm_params
+
+        if self._pla_kda_onorm_in_graph:
+            if (
+                logical_num_tokens != physical_num_tokens
+                or self.cached_cuda_graph_verify_query_start_loc is None
+                or self._pla_kda_onorm_graph_verify_steps != draft_token_num
+                or batch_size > self._pla_kda_onorm_graph_max_bs
+                or self.cached_cuda_graph_verify_query_start_loc.numel()
+                < batch_size + 1
+            ):
+                return None
+            # Equal-length graph replays always use constant uniform offsets;
+            # padded rows are skipped by slot < 0 without mutating state.
+            cu_seqlens = self.cached_cuda_graph_verify_query_start_loc[: batch_size + 1]
+        else:
+            if (
+                batch_size != forward_batch.batch_size
+                or getattr(forward_batch, "_original_batch_size", None)
+                not in (None, forward_batch.batch_size)
+                or getattr(forward_batch, "_original_forward_mode", None)
+                == ForwardMode.IDLE
+                or getattr(forward_batch, "num_padding", 0)
+                or query_start_loc is None
+                or query_start_loc.numel() < batch_size + 1
+            ):
+                return None
+            cu_seqlens = query_start_loc[: batch_size + 1]
+
+        num_heads = layer.num_v_heads
+        capturing = torch.cuda.is_current_stream_capturing()
+        capacity = max(
+            batch_size,
+            self._pla_kda_onorm_graph_max_bs,
+            get_cuda_graph_max_batch_size(self.req_to_token_pool.size),
+        )
+        if (
+            self._pla_kda_onorm_ws_counters is None
+            or self._pla_kda_onorm_ws_sums is None
+        ):
+            if capturing:
+                return None
+            self._pla_kda_onorm_ws_counters = torch.zeros(
+                capacity * num_heads * 32,
+                dtype=torch.int32,
+                device=mixed_qkv.device,
+            )
+            self._pla_kda_onorm_ws_sums = torch.empty(
+                capacity * num_heads * 64,
+                dtype=torch.float32,
+                device=mixed_qkv.device,
+            )
+        ws_counters = self._pla_kda_onorm_ws_counters
+        ws_sums = self._pla_kda_onorm_ws_sums
+        # Live captured graphs keep pointers into the persistent workspaces.
+        if (
+            ws_counters.device != mixed_qkv.device
+            or ws_sums.device != mixed_qkv.device
+            or ws_counters.numel() < batch_size * num_heads * 32
+            or ws_sums.numel() < batch_size * num_heads * 64
+        ):
+            return None
+
+        slots = cache_indices
+        if self._pla_kda_onorm_in_capture and not capturing:
+            if self._pla_kda_onorm_warmup_slots is None:
+                self._pla_kda_onorm_warmup_slots = torch.full(
+                    (capacity,), -1, dtype=torch.int32, device=mixed_qkv.device
+                )
+            if (
+                self._pla_kda_onorm_warmup_slots.device != mixed_qkv.device
+                or self._pla_kda_onorm_warmup_slots.numel() < batch_size
+            ):
+                return None
+            slots = self._pla_kda_onorm_warmup_slots[:batch_size]
+
+        if logical_num_tokens < physical_num_tokens:
+            qkv_in = mixed_qkv[:logical_num_tokens]
+            a_in = a[:, :logical_num_tokens] if a.ndim >= 3 else a[:logical_num_tokens]
+            b_in = b[:, :logical_num_tokens] if b.ndim >= 3 else b[:logical_num_tokens]
+            gate_in = (
+                onorm_gate[:logical_num_tokens]
+                if onorm_gate.ndim == 2
+                else onorm_gate[:, :logical_num_tokens]
+            )
+        else:
+            qkv_in = mixed_qkv
+            a_in = a
+            b_in = b
+            gate_in = onorm_gate
+
+        cu_seqlens = (
+            cu_seqlens
+            if cu_seqlens.dtype == torch.int32
+            else cu_seqlens.to(torch.int32)
+        )
+        slots = slots if slots.dtype == torch.int32 else slots.to(torch.int32)
+        rows = (
+            intermediate_state_indices
+            if intermediate_state_indices.dtype == torch.int32
+            else intermediate_state_indices.to(torch.int32)
+        )
+        out = qkv_in.new_empty((1, logical_num_tokens, num_heads, layer.head_v_dim))
+        launched = self._pla_kda_onorm_verify(
+            steps=draft_token_num,
+            varlen=False,
+            mixed_qkv=qkv_in,
+            conv_filter=layer.conv_weights,
+            conv_state=conv_states,
+            conv_window=intermediate_conv_window_cache,
+            a=a_in,
+            b=b_in,
+            A_log=layer.A_log.reshape(-1),
+            dt_bias=layer.dt_bias.reshape(-1),
+            ssm_state=ssm_states,
+            ssm_scratch=intermediate_state_cache,
+            cu_seqlens=cu_seqlens,
+            slots=slots,
+            rows=rows,
+            onorm_gate=gate_in,
+            onorm_weight=onorm_weight,
+            out=out,
+            lower_bound=float(layer.lower_bound),
+            norm_eps=float(norm_eps),
+            workspace_counters=ws_counters,
+            workspace_sums=ws_sums,
+        )
+        if not launched:
+            return None
+        self._log_pla_dispatch(
+            "fuse_kda_mtp_verify_onorm_out", self._pla_kda_onorm_in_capture, capturing
+        )
+        layer._k3_onorm_consumed = True
+        if logical_num_tokens < physical_num_tokens:
+            pad = out.new_zeros(
+                (1, physical_num_tokens - logical_num_tokens) + tuple(out.shape[2:])
+            )
+            out = torch.cat((out, pad), dim=1)
+        return out
+
+    def _try_pla_kda_mtp_varlen_verify(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_state_cache: torch.Tensor,
+        intermediate_state_indices: torch.Tensor,
+        draft_token_num: int,
+        out: torch.Tensor,
+    ) -> bool:
+        if self._pla_kda_varlen_verify is None or layer.lower_bound is None:
+            return False
+        slots = (
+            cache_indices
+            if cache_indices.dtype == torch.int32
+            else cache_indices.to(torch.int32)
+        )
+        cu_seqlens = (
+            query_start_loc
+            if query_start_loc.dtype == torch.int32
+            else query_start_loc.to(torch.int32)
+        )
+        rows = (
+            intermediate_state_indices
+            if intermediate_state_indices.dtype == torch.int32
+            else intermediate_state_indices.to(torch.int32)
+        )
+        launched = bool(
+            self._pla_kda_varlen_verify(
+                varlen=True,
+                steps=draft_token_num,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log.reshape(-1),
+                dt_bias=layer.dt_bias.reshape(-1),
+                ssm_state=ssm_states,
+                slots=slots,
+                cu_seqlens=cu_seqlens,
+                ssm_scratch=intermediate_state_cache,
+                rows=rows,
+                out=out,
+                scale=layer.head_k_dim**-0.5,
+                lower_bound=float(layer.lower_bound),
+                use_qk_l2norm=True,
+            )
+        )
+        if launched:
+            self._log_pla_dispatch(
+                "fuse_kda_mtp_varlen_verify_out",
+                self._pla_kda_onorm_in_capture,
+                torch.cuda.is_current_stream_capturing(),
+            )
+        return launched
 
     def _can_run_fused_chain_verify(
         self,
@@ -1862,9 +2234,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         replayssm_rawv: Optional[torch.Tensor],
     ) -> bool:
         """Check the fused dense KDA verify contract for PLA or CuTe DSL."""
-        use_pla = get_pla_op(
-            "pla.decode.kda_mtp_sglang", "fused_kda_decode_mtp_dspark"
-        ) is not None
+        use_pla = (
+            get_pla_op("pla.decode.kda_mtp_sglang", "fused_kda_decode_mtp_dspark")
+            is not None
+        )
         if not use_pla:
             if (
                 not self.kernel_dispatcher.verify_backend.is_nv_cutedsl()
@@ -2047,11 +2420,20 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # The kernel owns all 128 output channels and can fold gated RMSNorm
         # into the recurrence.
         onorm_gate = getattr(layer, "_k3_onorm_gate", None)
-        fused_static = getattr(layer, "_k3_fused_decode_args", None)
-        apply_onorm = onorm_gate is not None and fused_static is not None
+        onorm_params = KDAAttnBackend._get_kda_verify_onorm_params(layer)
+        # Older PLA wrappers accept onorm_* keywords but raise when any is
+        # non-null. Probe the actual ReplaySSM binding before launching Verify.
+        apply_onorm = (
+            onorm_gate is not None
+            and onorm_params is not None
+            and (
+                not use_pla
+                or get_pla_op("pla.decode.kda_mtp_sglang", "_verify_dspark_onorm")
+                is not None
+            )
+        )
         if apply_onorm:
-            onorm_weight = fused_static[5]
-            onorm_eps = fused_static[6]
+            onorm_weight, onorm_eps = onorm_params
             onorm_gate = onorm_gate.reshape(1, seq_len, h, layer.head_v_dim)
         else:
             onorm_weight = None
@@ -2092,7 +2474,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             onorm_eps=onorm_eps,
         )
         if use_pla:
-            logger.info_once(
+            print_info_once(
                 "USE PPU SAIL CUDA PLA kernel: fused_kda_decode_mtp_dspark (direct layout)"
             )
         if apply_onorm:

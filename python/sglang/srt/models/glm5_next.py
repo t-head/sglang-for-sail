@@ -601,14 +601,24 @@ class Glm5NextLinearAttention(nn.Module):
     def _prepare_sail_fused_decode(self) -> None:
         if not is_sail() or self.head_dim != 128 or self.conv_size != 4:
             return
-        from sglang.kernels.ops.attention import kda_fused_decode
-
-        if self.local_num_heads not in kda_fused_decode.sail_supported_heads():
-            return
         layer = self.attn
         weight = layer.conv_weights
         seg = self.local_num_heads * self.head_dim
         if weight.shape != (3 * seg, 4) or weight.dtype != torch.float32:
+            return
+
+        # Keep a persistent output-norm weight view for target-verify kernels,
+        # which support any local head count across reloads and graph capture.
+        old_verify = getattr(layer, "_k3_verify_onorm_args", None)
+        onorm_weight = bind_or_assign(
+            None if old_verify is None else old_verify[0],
+            self.o_norm.weight.detach().float().contiguous(),
+        )
+        layer._k3_verify_onorm_args = (onorm_weight, float(self.o_norm.eps))
+
+        from sglang.kernels.ops.attention import kda_fused_decode
+
+        if self.local_num_heads not in kda_fused_decode.sail_supported_heads():
             return
 
         # Captured graphs keep the packed weight and norm buffers across reloads.
@@ -703,8 +713,15 @@ class Glm5NextLinearAttention(nn.Module):
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
 
-        offer_onorm = forward_batch.forward_mode.is_decode() and (
-            getattr(self.attn, "_k3_fused_decode_args", None) is not None
+        offer_onorm = (
+            forward_batch.forward_mode.is_decode()
+            and getattr(self.attn, "_k3_fused_decode_args", None) is not None
+        ) or (
+            forward_batch.forward_mode.is_target_verify()
+            and (
+                getattr(self.attn, "_k3_fused_decode_args", None) is not None
+                or getattr(self.attn, "_k3_verify_onorm_args", None) is not None
+            )
         )
         if offer_onorm:
             self.attn._k3_onorm_gate = g_proj_states

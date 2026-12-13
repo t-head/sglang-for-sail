@@ -45,7 +45,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_exec, get_memory, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_pin_memory_available, is_sail
+from sglang.srt.utils import is_pin_memory_available, is_sail, print_info_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.verify_mask import VerifyMask
@@ -69,6 +69,15 @@ class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
     reuse_prefill_initial_state_mask: bool = False
 
+    @staticmethod
+    def _log_pla_dispatch(kernel: str, in_capture: bool, capturing: bool) -> None:
+        if capturing:
+            print_info_once(f"PLA graph capture: {kernel}")
+        elif in_capture:
+            print_info_once(f"PLA warmup: {kernel}")
+        else:
+            print_info_once(f"USE PPU SAIL CUDA PLA kernel: {kernel} [eager]")
+
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
         if server_args.enable_mis and not cls.supports_mis:
@@ -82,6 +91,11 @@ class MambaAttnBackendBase(AttentionBackend):
     # by KDAAttnBackend where `_can_fuse_accept_state` holds. None everywhere
     # else — update_mamba_state_after_mtp_verify keys the fused branch on it.
     accept_lens_pool: Optional[torch.Tensor] = None
+    _gdn_mega_graph_max_bs: int = 0
+    _gdn_mega_graph_max_steps: int = 1
+    _gdn_mega_output: Optional[torch.Tensor] = None
+    _gdn_mega_readers: Optional[torch.Tensor] = None
+    _gdn_mega_warmup_slots: Optional[torch.Tensor] = None
 
     # Most sequences the prefill graph tables hold (larger batches replay no
     # graph); set at init by backends whose supports_prefill_graph_extend holds.
@@ -123,6 +137,11 @@ class MambaAttnBackendBase(AttentionBackend):
         self.retrieve_parent_token_list = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
+        self._gdn_mega_graph_max_bs = 0
+        self._gdn_mega_graph_max_steps = 1
+        self._gdn_mega_output = None
+        self._gdn_mega_readers = None
+        self._gdn_mega_warmup_slots = None
         self.conv_states_shape: tuple[int, int] = None
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
@@ -635,6 +654,12 @@ class MambaAttnBackendBase(AttentionBackend):
             f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         )
         draft_token_num = max_num_tokens // max_bs
+        # GDN scratch is allocated lazily at the configured maxima in warmup.
+        # Recapture reuses its storage instead of retaining per-shape bundles.
+        self._gdn_mega_graph_max_bs = max(self._gdn_mega_graph_max_bs, max_bs)
+        self._gdn_mega_graph_max_steps = max(
+            self._gdn_mega_graph_max_steps, draft_token_num
+        )
         # Per-bs static write-cursor / force-flush buffers, captured by pointer +
         # refreshed in-place each replay; sized like state_indices_list. None when off.
         self.replayssm_write_pos_list = [] if self._replayssm_enabled() else None
