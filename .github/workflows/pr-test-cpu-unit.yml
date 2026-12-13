@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,10 +65,21 @@ jobs:
           UV_SYSTEM_PYTHON: '1'
           SGLANG_BUILD_RUST_EXTS: ${{ steps.multimodal.outputs.prebuilt == 'true' && 'none' || 'multimodal' }}
         run: uv pip install -e 'python[dev]' PyYAML --index-strategy unsafe-best-match --prerelease allow --torch-backend cpu
+      # The approved test revision can predate support for shard IDs 10–15.
+      - name: Fetch the suite launcher matching the workflow
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .cpu-unit-workflow
+          sparse-checkout: scripts/ci/ppu/run_unit_suite.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Run registered CPU tests
         env:
           UNIT_TEST_SHARD: ${{ matrix.shard }}
-        run: bash scripts/ci/ppu/run_unit_suite.sh cpu "$UNIT_TEST_SHARD"
+          UNIT_TEST_SHARD_COUNT: ${{ strategy.job-total }}
+        run: bash .cpu-unit-workflow/scripts/ci/ppu/run_unit_suite.sh cpu "$UNIT_TEST_SHARD" "$GITHUB_STEP_SUMMARY" "$UNIT_TEST_SHARD_COUNT"
 
   cpu-unit-finish:
     if: always()
