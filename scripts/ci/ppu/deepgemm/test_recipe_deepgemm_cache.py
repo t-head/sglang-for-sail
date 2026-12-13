@@ -98,6 +98,101 @@ deepgemm_worker_run test-policy fast_sanity
         else:
             self.assertFalse(export.exists())
 
+    def test_light_perf_worker_and_snapshot_are_isolated_from_fast_sanity(self):
+        component = Path(__file__).resolve().parent
+        ref = "refs/heads/release/test"
+        scope = branches.branch_dir(
+            self.shared / ".deepgemm-seeds-v2/protected/branches", ref
+        )
+        case = Path("a" * 64) / "ZW-M890P/8/glm-5.3-flash"
+        fast = scope / case
+        prefill = scope / "light_perf/prefill" / case
+        kernel(fast, "fast")
+        benchmark = self.root / "bench.py"
+        benchmark.write_text(
+            """import os, sys
+from pathlib import Path
+cache = Path(os.environ["DG_JIT_CACHE_DIR"]) / "cache"
+assert os.environ["DG_CACHE_DIR"] == os.environ["SGLANG_DG_CACHE_DIR"] == str(cache.parent)
+assert not (cache / "kernel.fast").exists()
+entry = cache / "kernel.prefill"
+if sys.argv[1] == "refresh":
+    assert (entry / "kernel.cubin").read_bytes() == b"compiled"
+else:
+    assert not entry.exists()
+    entry.mkdir(parents=True)
+    (entry / "kernel.cu").write_text("prefill")
+    (entry / "kernel.cubin").write_bytes(b"compiled")
+"""
+        )
+
+        def run(job, expected_mode, *, model="glm-5.3-flash", status=0):
+            workspace = self.root / job
+            workspace.mkdir()
+            env = {
+                **os.environ,
+                "PATH": os.pathsep.join(
+                    [str(Path(sys.executable).parent), os.environ["PATH"]]
+                ),
+                "TMPDIR": str(self.root),
+                "GITHUB_WORKSPACE": str(workspace),
+                "PPU_CI_RECIPE_SOURCE_DIR": str(workspace),
+                "PPU_CI_ARTIFACT_DIR": str(workspace),
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": ref,
+                "GITHUB_REF_PROTECTED": "true",
+                "GITHUB_SHA": "b" * 40,
+                "PPU_CI_SOURCE_SHA": "b" * 40,
+                "EXPECTED_IMAGE_DIGEST": "sha256:" + "a" * 64,
+                "PPU_CI_BOARD": "ZW-M890P",
+                "RECIPE_PPU_COUNT": "8",
+                "RECIPE_NNODES": "1",
+                "MODEL_KEY": model,
+            }
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-euc",
+                    """
+exec 3>&1
+source "$1/runner.sh"
+export PPU_CI_DEEPGEMM_SEED_MODE="" deepgemm_seed_publish=""
+deepgemm_prepare light_perf "$2"
+[[ "$PPU_CI_DEEPGEMM_SEED_MODE" == "$3" ]]
+if [[ -n "$3" ]]; then
+    bash "$GITHUB_WORKSPACE/.ppu-deepgemm-runtime/worker.sh" python3 "$4" "$3"
+    deepgemm_finalize "$5" "$PPU_CI_ARTIFACT_DIR" ""
+fi
+""",
+                    "run",
+                    str(component),
+                    str(self.shared),
+                    expected_mode,
+                    str(benchmark),
+                    str(status),
+                ],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        run("other-model", "", model="glm-5.3")
+        run("decode-failed", "record", status=1)
+        self.assertFalse(prefill.exists())
+        run("cold", "record")
+        if sys.platform != "linux":
+            # Without inotify the worker must leave shared storage alone.
+            self.assertFalse(prefill.exists())
+            kernel(prefill, "prefill", b"compiled")
+        else:
+            self.assertEqual(dg.snapshot(prefill), {"kernel.prefill"})
+        run("hot", "refresh")
+        self.assertEqual(dg.snapshot(prefill), {"kernel.prefill"})
+        self.assertEqual(dg.keys(fast), {"kernel.fast"})
+        self.assertFalse(list(self.root.glob("sglang-recipe-deepgemm.*")))
+
     def test_current_snapshot_replaces_one_key_and_reclaims_files(self):
         for name in ("keep", "old"):
             kernel(self.shared, name)
