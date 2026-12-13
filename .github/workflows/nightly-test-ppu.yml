@@ -576,6 +576,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
@@ -665,7 +666,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || (env.TIER == 'light_perf' && matrix.model == 'glm-5.3-flash')
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
@@ -833,6 +834,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
@@ -921,6 +923,16 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Fetch DeepGEMM cache component from the default branch
+        if: env.TIER == 'light_perf'
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-trusted-ci/.deepgemm-ci
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -938,6 +950,11 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          trusted="$RUNNER_TEMP/ppu-trusted-ci"
+          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
+          if [[ -d "$component" ]]; then
+            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action

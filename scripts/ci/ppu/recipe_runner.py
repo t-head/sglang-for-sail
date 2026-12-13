@@ -2138,11 +2138,9 @@ def run_light_perf(policy_path, assets_map, queue_s):
         ]
         if config["benchmark_engine"] == "one_batch_server":
             argv.extend(["--dataset-name", "random-ids"])
-        if case_id == "glm_5_3_flash_mxfp4_fp8_tp_prefill" and os.environ.get(
-            "PPU_CI_DEEPGEMM_SEED_MODE"
-        ):
+        if os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case":
             worker = REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"
-            argv = ["bash", str(worker), *argv]
+            argv = ["bash", str(worker), case_id, *argv]
         try:
             with log_path.open("wb") as log:
                 process = subprocess.Popen(

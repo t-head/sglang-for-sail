@@ -257,7 +257,7 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
-### DeepGEMM snapshots for single-node Fast Sanity and GLM-5.3-Flash Light Perf prefill
+### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 
 The cache component is maintained on `sail_ci_cd` under
 `scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
@@ -268,10 +268,11 @@ pushes publish only for their own ref.
 
 With a pinned runtime digest, the runner looks under its private scratch root
 in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/` for Fast Sanity.
-GLM-5.3-Flash Light Perf uses `light_perf/prefill/` between `<scope>/` and
-`<digest>/`. Only the prefill benchmark gets that private copy. Decode runs
-with the usual JIT directories. Publication requires the full Light Perf job
-to pass, including both throughput checks.
+For Light Perf the path is
+`.deepgemm-seeds-v2/<scope>/light_perf/<digest>/<board>/<card-count>/<model>/<case-id>/`.
+The planner takes the case IDs from the model policy. Each prefill and decode
+benchmark gets its own private cache and export. After the full job passes,
+the runner refreshes each case's snapshot from its own observed keys.
 Each worker gets a private copy. DeepGEMM checks each generated kernel key
 and compiles missing keys locally.
 

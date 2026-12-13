@@ -200,7 +200,16 @@ class TestLightPerf(unittest.TestCase):
     def test_glm_light_perf_uses_single_node_tp8(self):
         self.assertEqual(
             select("light_perf", "glm-5.3"),
-            {"include": [{"model": "glm-5.3", "ppu_count": 8, "board": "ZW-M890P"}]},
+            {
+                "include": [
+                    {
+                        "model": "glm-5.3",
+                        "ppu_count": 8,
+                        "board": "ZW-M890P",
+                        "light_perf_case_ids": "glm_5_3_mxfp4_fp8_tp_prefill glm_5_3_mxfp4_fp8_tp_decode",
+                    }
+                ]
+            },
         )
 
     def test_multi_node_light_perf_worker_args(self):
@@ -276,7 +285,12 @@ class TestLightPerf(unittest.TestCase):
             select("light_perf", "qwen3.8-27b"),
             {
                 "include": [
-                    {"model": "qwen3.8-27b", "ppu_count": 2, "board": "ZW-M890P"}
+                    {
+                        "model": "qwen3.8-27b",
+                        "ppu_count": 2,
+                        "board": "ZW-M890P",
+                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp2_prefill qwen3_8_27b_bf16_tp2_decode",
+                    }
                 ]
             },
         )
@@ -284,7 +298,12 @@ class TestLightPerf(unittest.TestCase):
             select("light_perf", "qwen3.8-27b-810e"),
             {
                 "include": [
-                    {"model": "qwen3.8-27b-810e", "ppu_count": 1, "board": "OAM-810E"}
+                    {
+                        "model": "qwen3.8-27b-810e",
+                        "ppu_count": 1,
+                        "board": "OAM-810E",
+                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill qwen3_8_27b_bf16_tp1_decode",
+                    }
                 ]
             },
         )
@@ -308,6 +327,20 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(dispatch["tier"]["type"], "choice")
         self.assertEqual(dispatch["tier"]["default"], "model_sanity")
         self.assertIn("light_perf", dispatch["tier"]["options"])
+        for name in ("recipe-sanity", "recipe-sanity-810e"):
+            job = nightly["jobs"][name]
+            self.assertEqual(
+                job["env"]["PPU_CI_LIGHT_PERF_CASE_IDS"],
+                "${{ matrix.light_perf_case_ids }}",
+            )
+            component = next(
+                step
+                for step in job["steps"]
+                if step.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
+            )
+            self.assertIn("env.TIER == 'light_perf'", component["if"])
+            self.assertNotIn("matrix.model", component["if"])
+            self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
         self.assertIn("model_filter", dispatch)
         self.assertEqual(
             {entry["model"] for entry in select("light_perf", "")["include"]},
@@ -655,36 +688,69 @@ class TestLightPerf(unittest.TestCase):
                     run_light_perf(policy, assets, 0)
                 launch.assert_not_called()
 
-    def test_glm_flash_runs_prefill_and_decode_with_case_scoped_cache(self):
-        policy = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
+    def test_every_light_perf_case_uses_its_planned_cache_id(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            assets = root / "assets.json"
-            assets.write_text(json.dumps({"glm-5.3-flash-mxfp4": directory}))
-            for mode in ("", "record", "refresh", "restore"):
-                with (
-                    self.subTest(mode=mode),
-                    patch("recipe_runner.RESULTS", root),
-                    patch.dict(os.environ, {"PPU_CI_DEEPGEMM_SEED_MODE": mode}),
-                    patch("recipe_runner.subprocess.Popen") as launch,
-                    patch("recipe_runner._stop_process_group"),
-                    patch(
-                        "recipe_runner.check_one_batch_results", return_value=(True, [])
-                    ),
-                ):
-                    launch.return_value.wait.return_value = 0
-                    summary = run_light_perf(policy, assets, 0)
-                    self.assertEqual(summary["outcome"], "pass")
-                    prefill, decode = [call.args[0] for call in launch.call_args_list]
-                    for argv, kind in [(prefill, "prefill"), (decode, "decode")]:
-                        case_id = argv[argv.index("--run-name") + 1]
-                        self.assertEqual(case_id, f"glm_5_3_flash_mxfp4_fp8_tp_{kind}")
-                        self.assertIn(case_id, summary["cases"])
-                        wrapped = argv[:2] == [
-                            "bash",
-                            str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
-                        ]
-                        self.assertEqual(wrapped, bool(mode) and kind == "prefill")
+            for job in select("light_perf")["include"]:
+                policy = DEFAULT_POLICY_ROOT / "models" / (job["model"] + ".yaml")
+                doc = _load_yaml(policy)
+                cases = [case["id"] for case in doc["tiers"]["light_perf"]["cases"]]
+                self.assertEqual(job["light_perf_case_ids"].split(), cases)
+                assets = root / "assets.json"
+                paths = {}
+                for case_id in cases:
+                    config = resolve_recipe(
+                        REPO_ROOT / doc["recipe"],
+                        policy_path=policy,
+                        tier="light_perf",
+                        case_id=case_id,
+                    )
+                    paths.update(dict.fromkeys(config["assets"].values(), directory))
+                assets.write_text(json.dumps(paths))
+                for mode in ("", "per_case"):
+                    with (
+                        self.subTest(model=job["model"], mode=mode),
+                        patch("recipe_runner.RESULTS", root),
+                        patch.dict(
+                            os.environ,
+                            {
+                                "PPU_CI_DEEPGEMM_SEED_MODE": mode,
+                                "RECIPE_PPU_COUNT": str(job["ppu_count"]),
+                            },
+                        ),
+                        patch("recipe_runner.subprocess.Popen") as launch,
+                        patch("recipe_runner._stop_process_group"),
+                        patch(
+                            "recipe_runner.check_one_batch_results",
+                            return_value=(True, []),
+                        ),
+                    ):
+                        launch.return_value.wait.return_value = 0
+                        summary = run_light_perf(policy, assets, 0)
+                        self.assertEqual(list(summary["cases"]), cases)
+                        self.assertEqual(launch.call_count, len(cases))
+                        for case_id, call in zip(cases, launch.call_args_list):
+                            argv = call.args[0]
+                            self.assertEqual(
+                                argv[argv.index("--run-name") + 1], case_id
+                            )
+                            if mode:
+                                self.assertEqual(
+                                    argv[:3],
+                                    [
+                                        "bash",
+                                        str(
+                                            REPO_ROOT
+                                            / ".ppu-deepgemm-runtime/worker.sh"
+                                        ),
+                                        case_id,
+                                    ],
+                                )
+                            else:
+                                self.assertNotIn(
+                                    str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
+                                    argv,
+                                )
 
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
