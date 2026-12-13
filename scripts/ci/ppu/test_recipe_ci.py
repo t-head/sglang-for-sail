@@ -4365,7 +4365,7 @@ exit 1
         strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
         self.assertEqual(
             strategy["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
+            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
@@ -4374,7 +4374,7 @@ exit 1
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
-            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
+            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
