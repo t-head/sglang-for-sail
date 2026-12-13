@@ -3765,6 +3765,23 @@ class DeepseekSparseAttnBackend(
         )
 
         cache_seqlens = metadata.dsa_cache_seqlens_int32
+        # PPU paged sparse decode requires packed FP8 rows. BF16 slots are
+        # already indexed by physical token, as in sparse prefill. Keep the
+        # original precision and let the BF16 kernel handle KPool tails.
+        if (
+            _is_sail
+            and not dcp_partial
+            and kv_cache.dtype == torch.bfloat16
+            and not self._flashmla_decode_compute_fp8
+        ):
+            return self._forward_flashmla_sparse(
+                q_all=q_all[:, : layer.tp_q_head_num, :],
+                kv_cache=kv_cache.view(-1, 1, layer.head_dim),
+                v_head_dim=v_head_dim,
+                page_table_1=page_table_1,
+                sm_scale=sm_scale,
+                topk_length=cache_seqlens,
+            )
         assert metadata.flashmla_metadata is not None
 
         # TODO the 2nd dim is seq_len_q, need to be >1 when MTP
