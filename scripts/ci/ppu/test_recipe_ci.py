@@ -366,7 +366,10 @@ class TestLightPerf(unittest.TestCase):
                 finalize["env"]["PPU_CI_REF_TOKEN"],
             )
             self.assertNotIn("matrix.model", component["if"])
-            self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
+            self.assertEqual(
+                component["with"]["ref"],
+                "refs/heads/codex/ppu-deepgemm-delete-dispatch",
+            )
         self.assertIn("model_filter", dispatch)
         self.assertEqual(
             {entry["model"] for entry in select("light_perf", "")["include"]},

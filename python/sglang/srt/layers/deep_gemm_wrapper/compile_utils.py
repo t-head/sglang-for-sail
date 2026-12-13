@@ -271,6 +271,7 @@ def _compile_deep_gemm_one_type_all(
 ) -> None:
     # Symmetric memory allocation performs a collective operation across all the GPUs.
     # Temporary disable symmetric memory during compilation since it only runs on the first rank.
+    start_ns = time.time_ns()
     saved_context = disable_symmetric_memory_context()
     try:
         if kernel_type in [
@@ -356,6 +357,10 @@ def _compile_deep_gemm_one_type_all(
     finally:
         # Restore symmetric memory context
         restore_symmetric_memory_context(saved_context)
+        print(
+            f"PPU_CI_DEEPGEMM_WARMUP {start_ns} {time.time_ns()} {kernel_type.name}",
+            flush=True,
+        )
 
 
 def check_and_skip_execute(func):
@@ -1090,6 +1095,7 @@ def pp_parallel_deep_gemm_warmup(runner) -> None:
     # (the decode runner's max_bs is too small for n_sms*block_m).
     dummy_buffers = runner._alloc_dummy_decode_buffers(max(batch_sizes))
 
+    start_ns = time.time_ns()
     t0 = time.perf_counter()
     with torch.inference_mode():
         for bs in batch_sizes:
@@ -1106,6 +1112,7 @@ def pp_parallel_deep_gemm_warmup(runner) -> None:
                     buffers=dummy_buffers,
                 )
 
+    print(f"PPU_CI_DEEPGEMM_WARMUP {start_ns} {time.time_ns()} pp_parallel", flush=True)
     logger.info(
         "PP-parallel DeepGEMM warmup done in %.2fs (pp_rank=%d).",
         time.perf_counter() - t0,
