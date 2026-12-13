@@ -158,7 +158,7 @@ if torch.cuda.get_device_capability() == (8, 0) and torch.cuda.device_count() >=
 PY
 if [[ "${2:-}" == unit_test ]]; then
     case "${PPU_CI_BOARD:?}:$MODEL_KEY" in
-        ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
+        ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
         *) exit 2 ;;
     esac
     phase model_cache_check
@@ -196,7 +196,12 @@ PY
     export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"
     phase unit_test
     mkdir -p "$artifact_dir/results"
-    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
+    # Workflows predating the shard-count handoff dispatch only shards 0 and 1.
+    shard_count=2
+    if [[ -f unit-test-deps/ppu_unit_shard_count ]]; then
+        read -r shard_count < unit-test-deps/ppu_unit_shard_count
+    fi
+    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json" "$shard_count"
     exit 0
 fi
 # The wrapper adds only the checked-in executor directory to the isolated path.
