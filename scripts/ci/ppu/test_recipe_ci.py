@@ -655,6 +655,37 @@ class TestLightPerf(unittest.TestCase):
                     run_light_perf(policy, assets, 0)
                 launch.assert_not_called()
 
+    def test_glm_flash_runs_prefill_and_decode_with_case_scoped_cache(self):
+        policy = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            assets = root / "assets.json"
+            assets.write_text(json.dumps({"glm-5.3-flash-mxfp4": directory}))
+            for mode in ("", "record", "refresh", "restore"):
+                with (
+                    self.subTest(mode=mode),
+                    patch("recipe_runner.RESULTS", root),
+                    patch.dict(os.environ, {"PPU_CI_DEEPGEMM_SEED_MODE": mode}),
+                    patch("recipe_runner.subprocess.Popen") as launch,
+                    patch("recipe_runner._stop_process_group"),
+                    patch(
+                        "recipe_runner.check_one_batch_results", return_value=(True, [])
+                    ),
+                ):
+                    launch.return_value.wait.return_value = 0
+                    summary = run_light_perf(policy, assets, 0)
+                    self.assertEqual(summary["outcome"], "pass")
+                    prefill, decode = [call.args[0] for call in launch.call_args_list]
+                    for argv, kind in [(prefill, "prefill"), (decode, "decode")]:
+                        case_id = argv[argv.index("--run-name") + 1]
+                        self.assertEqual(case_id, f"glm_5_3_flash_mxfp4_fp8_tp_{kind}")
+                        self.assertIn(case_id, summary["cases"])
+                        wrapped = argv[:2] == [
+                            "bash",
+                            str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
+                        ]
+                        self.assertEqual(wrapped, bool(mode) and kind == "prefill")
+
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
         with tempfile.TemporaryDirectory() as directory:

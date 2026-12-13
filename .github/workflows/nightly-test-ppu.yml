@@ -665,7 +665,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity'
+        if: env.TIER == 'fast_sanity' || (env.TIER == 'light_perf' && matrix.model == 'glm-5.3-flash')
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
