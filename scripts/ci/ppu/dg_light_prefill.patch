@@ -1,0 +1,18 @@
+--- a/runner.sh
++++ b/runner.sh
+@@ -8,5 +8,6 @@
+     local seed_scope seed_root seed_case seed_target seed_path seed_stage
+     local protected_scope can_publish
+-    if [[ "$mode" == fast_sanity && "$RECIPE_NNODES" == 1 &&
++    if [[ "$mode" == fast_sanity || ( "$mode" == light_perf && "$MODEL_KEY" == glm-5.3-flash ) ]] &&
++        [[ "$RECIPE_NNODES" == 1 &&
+           "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
+           "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ &&
+@@ -23,4 +24,7 @@
+             seed_root="$root/.deepgemm-seeds-v2"
+             seed_case="${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
++            if [[ "$mode" == light_perf ]]; then
++                seed_case="light_perf/prefill/$seed_case"
++            fi
+             seed_target="$seed_root/$seed_scope/$seed_case"
+             seed_path="$seed_target"

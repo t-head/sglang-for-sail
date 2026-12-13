@@ -2055,6 +2055,11 @@ def run_light_perf(policy_path, assets_map, queue_s):
     recipe = REPO_ROOT / policy["recipe"]
     settings = policy["tiers"]["light_perf"]
     cases = settings["cases"]
+    selected_case = os.environ.get("PPU_CI_LIGHT_PERF_CASE")
+    if selected_case:
+        cases = [case for case in cases if case["id"] == selected_case]
+        if len(cases) != 1:
+            raise ValueError(f"unknown Light Perf case: {selected_case}")
     snapshot_revision = None
     if assets_map is None:
         phase("model_cache_check")
@@ -2138,6 +2143,7 @@ def run_light_perf(policy_path, assets_map, queue_s):
         ]
         if config["benchmark_engine"] == "one_batch_server":
             argv.extend(["--dataset-name", "random-ids"])
+        started = time.monotonic()
         try:
             with log_path.open("wb") as log:
                 process = subprocess.Popen(
@@ -2156,6 +2162,8 @@ def run_light_perf(policy_path, assets_map, queue_s):
         finally:
             if multi_node:
                 leader_done.touch()
+        if selected_case:
+            print(f"DG_PREFILL case={case_id} process_s={time.monotonic() - started:.3f}")
         if multi_node:
             wait_for_light_perf_marker(peer_done, 45)
         passed, measurements = check_one_batch_results(
