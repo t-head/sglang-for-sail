@@ -38,7 +38,7 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
 select the workflow branch, and set `tier` to `cpu_unit_test` or
 `ppu_unit_test`. The CPU suite starts ten shards on hosted Linux runners.
-PPU CI starts two single-card shards on each board. Both boards use
+PPU CI starts four single-card shards on each board. Both boards use
 `extra-test-1-gpu-ppu` and the same file partitioning. Tests with chip
 requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
@@ -85,10 +85,10 @@ runtime.
 PYTHONPATH=python python3 test/run_suite.py --hw cpu --suite base-a-test-cpu \
   --auto-partition-id 0 --auto-partition-size 10
 PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-ppu \
-  --auto-partition-id 0 --auto-partition-size 2
+  --auto-partition-id 0 --auto-partition-size 4
 ```
 
-Run CPU partition IDs 0 through 9 and PPU partition IDs 0 and 1 for full suite
+Run CPU partition IDs 0 through 9 and PPU partition IDs 0 through 3 for full suite
 coverage. For 890P hardware coverage in the indexer API tests, set
 `SGLANG_TEST_INDEXER_GPU=1`.
 For W4A8 coverage with a compatible DeepGEMM build, set
