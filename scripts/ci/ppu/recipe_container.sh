@@ -29,6 +29,18 @@ fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
+seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
+if [[ "${2:-}" == fast_sanity && -n "$seed_mode" ]]; then
+    cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
+    cleanup_dirs+=("$cache_work")
+    candidate_cache="$cache_work/deepgemm"
+    if [[ "$seed_mode" == record ]] ||
+        python3 -I -B "$source_dir/scripts/ci/ppu/recipe_deepgemm_cache.py" \
+            "$source_dir/.ppu-deepgemm-seed" "$candidate_cache"; then
+        export SGLANG_DG_CACHE_DIR="$candidate_cache"
+        export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+    fi
+fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
 cd "$source_dir"
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
@@ -208,3 +220,7 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+if [[ "${2:-}" == fast_sanity && "$seed_mode" == record ]]; then
+    python3 -I -B scripts/ci/ppu/recipe_deepgemm_cache.py \
+        "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
+fi
