@@ -584,7 +584,7 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'fast_sanity' && 8 || 4 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
@@ -822,7 +822,7 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
