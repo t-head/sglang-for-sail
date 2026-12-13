@@ -293,7 +293,18 @@ jobs:
               echo "::error::The target revision must contain the PPU unit-test runner" >&2
               exit 1
             fi
-            all_models='{"include":[{"model":"ppu-unit-0","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-1","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-810e-0","ppu_count":1,"board":"OAM-810E"},{"model":"ppu-unit-810e-1","ppu_count":1,"board":"OAM-810E"}]}'
+            # Older target revisions run two shards per board.
+            shard_count=2
+            if [[ -f scripts/ci/ppu/ppu_unit_shard_count ]]; then
+              read -r shard_count < scripts/ci/ppu/ppu_unit_shard_count
+            fi
+            [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
+            all_models=$(jq -cn --argjson count "$shard_count" '{include: [
+              ("ZW-M890P", "OAM-810E") as $board | range($count) as $shard |
+              (if $board == "OAM-810E" then "ppu-unit-810e" else "ppu-unit" end) as $prefix |
+              {model: "\($prefix)-\($shard)", ppu_count: 1, board: $board}
+            ]}')
+            echo "ppu_unit_shard_count=$shard_count" >> "$GITHUB_OUTPUT"
             case "$EFFECTIVE_HARDWARE" in
               zhenwu_m890) all_models=$(jq -c '.include |= map(select(.board == "ZW-M890P"))' <<< "$all_models") ;;
               zhenwu_810e) all_models=$(jq -c '.include |= map(select(.board == "OAM-810E"))' <<< "$all_models") ;;
@@ -448,6 +459,7 @@ jobs:
         if: env.TIER == 'unit_test'
         run: |
           python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps pytest tabulate
+          echo "${{ steps.plan.outputs.ppu_unit_shard_count }}" > unit-test-deps/ppu_unit_shard_count
       - name: Upload offline test dependencies
         if: env.TIER == 'unit_test'
         id: unit-test-deps
@@ -810,7 +822,7 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'fast_sanity' && 4 || 2 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
