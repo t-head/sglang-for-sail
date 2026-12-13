@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Sourced by the Fast Sanity worker before initializing the model.
+# Sourced by Fast Sanity or executed around one Light Perf benchmark.
 _deepgemm_component=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 deepgemm_worker_prepare() {
@@ -37,3 +37,14 @@ deepgemm_worker_run() {
             "$DG_JIT_CACHE_DIR" "$artifact_dir/deepgemm-cache-export" || true
     fi
 }
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+    source_dir=${PPU_CI_RECIPE_SOURCE_DIR:-/source}
+    artifact_dir=${PPU_CI_ARTIFACT_DIR:-/artifacts}
+    cleanup_dirs=()
+    trap 'if (( ${#cleanup_dirs[@]} )); then rm -rf -- "${cleanup_dirs[@]}"; fi' EXIT
+    deepgemm_worker_prepare
+    mkdir -p -- "$DG_JIT_CACHE_DIR"
+    deepgemm_worker_run -- "$@"
+fi

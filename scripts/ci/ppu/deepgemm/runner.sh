@@ -1,13 +1,20 @@
-#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Sourced by the trusted Fast Sanity runner.
+# Sourced by the trusted Recipe runner.
 _deepgemm_component=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 deepgemm_prepare() {
     local mode=$1 root=$2
     local seed_scope seed_root seed_case seed_target seed_path seed_stage
-    local protected_scope can_publish
-    if [[ "$mode" == fast_sanity && "$RECIPE_NNODES" == 1 &&
+    local protected_scope can_publish tier_path=""
+    case "$mode" in
+        fast_sanity) ;;
+        light_perf)
+            [[ "$MODEL_KEY" == glm-5.3-flash ]] || return 0
+            tier_path="light_perf/prefill/"
+            ;;
+        *) return 0 ;;
+    esac
+    if [[ "$RECIPE_NNODES" == 1 &&
           "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
           "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ &&
           "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ && "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]]; then
@@ -21,7 +28,7 @@ deepgemm_prepare() {
             # Within a pinned runtime and board, DeepGEMM checks each JIT
             # artifact against the generated kernel and compiler signature.
             seed_root="$root/.deepgemm-seeds-v2"
-            seed_case="${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
+            seed_case="$tier_path${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
             seed_target="$seed_root/$seed_scope/$seed_case"
             seed_path="$seed_target"
             # A failed first publish can leave only its lock. A committed empty
@@ -79,7 +86,7 @@ deepgemm_finalize() {
         if ! PPU_CI_REF_TOKEN="$ref_lookup_token" python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
             --publish --baseline "$GITHUB_WORKSPACE/.ppu-deepgemm-seed" \
             "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" >&3; then
-            echo 'DeepGEMM seed publication unavailable. Fast Sanity passed.' >&3
+            echo 'DeepGEMM seed publication unavailable. Recipe passed.' >&3
         fi
     fi
 }
