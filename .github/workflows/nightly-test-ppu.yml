@@ -664,12 +664,15 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity'
+      - name: Fetch pinned DeepGEMM cache component
+        if: >-
+          env.TIER == 'fast_sanity' ||
+          (github.event_name == 'workflow_dispatch' && env.TIER == 'light_perf' &&
+           inputs.model_filter == 'glm-5.3-flash' && matrix.model == 'glm-5.3-flash')
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: 21d2098489e4f039b69906a1adb859acb5d9d355
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -694,6 +697,10 @@ jobs:
           trusted="$RUNNER_TEMP/ppu-trusted-ci"
           component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
           if [[ -d "$component" ]]; then
+            if [[ "$TIER" == light_perf ]]; then
+              git -C "$trusted/.deepgemm-ci" -c safe.directory="$trusted/.deepgemm-ci" apply \
+                --directory=scripts/ci/ppu/deepgemm "$trusted/scripts/ci/ppu/dg_light_prefill.patch"
+            fi
             mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
           fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"

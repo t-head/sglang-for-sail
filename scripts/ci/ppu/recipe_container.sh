@@ -29,7 +29,10 @@ fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
-if [[ "${2:-}" == fast_sanity && -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
+if [[ -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" && ( "${2:-}" == fast_sanity || "${2:-}" == light_perf ) ]]; then
+    if [[ "${2:-}" == light_perf && "$MODEL_KEY" == glm-5.3-flash ]]; then
+        export PPU_CI_LIGHT_PERF_CASE=glm_5_3_flash_mxfp4_fp8_tp_prefill
+    fi
     source "$source_dir/.ppu-deepgemm-runtime/worker.sh"
     deepgemm_worker_prepare
 fi
@@ -204,7 +207,11 @@ PY
     exit 0
 fi
 if declare -F deepgemm_worker_run >/dev/null; then
+    export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
+    echo "DG_MODE $PPU_CI_DEEPGEMM_SEED_MODE"
+    python3 -I -B scripts/ci/ppu/dg_probe_inventory.py before "$DG_JIT_CACHE_DIR"
     deepgemm_worker_run "$@"
+    python3 -I -B scripts/ci/ppu/dg_probe_inventory.py after "$DG_JIT_CACHE_DIR"
 else
     # The wrapper adds only the checked-in executor directory to the isolated path.
     python3 -I -B - "$@" <<'PY'

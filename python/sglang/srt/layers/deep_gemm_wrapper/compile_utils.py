@@ -5,7 +5,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum, auto
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -260,6 +260,24 @@ def _maybe_compile_deep_gemm_one_type_all(
             )
 
 
+# Experiment only: issue two real prenorm JIT specializations once on rank zero.
+# Their generated kernels include K as a compile-time constant.
+@lru_cache(maxsize=1)
+def _run_ci_prenorm_probes():
+    for probe_k in (8192, 8704):
+        m, n = 13, 24
+        weight = torch.zeros((n, probe_k), dtype=torch.float32, device="cuda")
+        activation = torch.zeros((m, probe_k), dtype=torch.bfloat16, device="cuda")
+        output = torch.zeros((1, m, n), dtype=torch.float32, device="cuda")
+        sqrsum = torch.zeros((1, m), dtype=torch.float32, device="cuda")
+        cache = Path(os.environ["DG_JIT_CACHE_DIR"]) / "cache"
+        before = {p.name for p in cache.glob("kernel.tf32_hc_prenorm_gemm.*")}
+        deep_gemm.tf32_hc_prenorm_gemm(activation, weight, output, sqrsum, num_splits=1)
+        torch.cuda.current_stream().synchronize()
+        after = {p.name for p in cache.glob("kernel.tf32_hc_prenorm_gemm.*")}
+        logger.warning("DG_PROBE n=%d k=%d created=%s", n, probe_k, sorted(after - before))
+
+
 # NOTE(alcanderian): get_num_sms should be change when 2-batch-overlap is introduced
 def _compile_deep_gemm_one_type_all(
     kernel_type: DeepGemmKernelType,
@@ -344,8 +362,15 @@ def _compile_deep_gemm_one_type_all(
             deep_gemm.set_compile_mode(1)
 
         # TODO can use multi thread
+        loop_start = time.monotonic_ns()
+        if (
+            os.environ.get("MODEL_KEY") == "glm-5.3-tp4"
+            and _IS_FIRST_RANK_ON_NODE
+        ):
+            _run_ci_prenorm_probes()
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
             executor.execute(m=m)
+        logger.warning("DG_LOOP start=%d end=%d", loop_start, time.monotonic_ns())
         if has_compile_mode_api:
             deep_gemm.set_compile_mode(old_compile_mode)
 
