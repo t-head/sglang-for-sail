@@ -3315,8 +3315,8 @@ class ClusterTransportTest(unittest.TestCase):
             ("deepseek-v4.1-flash", 8, False),
             ("qwen3.8-27b", 2, False),
             ("qwen3.8-flash-next-tp4", 4, False),
-            ("ppu-unit-0", 1, False),
-            ("ppu-unit-810e-0", 1, False),
+            ("ppu-unit-2", 1, False),
+            ("ppu-unit-810e-3", 1, False),
             ("glm-5.3", 8, True),
         ):
             with (
@@ -3324,7 +3324,7 @@ class ClusterTransportTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as temp,
             ):
                 tier = "unit_test" if model.startswith("ppu-unit-") else "fast_sanity"
-                board = "OAM-810E" if model == "ppu-unit-810e-0" else "ZW-M890P"
+                board = "OAM-810E" if model.startswith("ppu-unit-810e-") else "ZW-M890P"
                 result = dict(fast_result(), model=model, tier=tier)
                 if board == "OAM-810E":
                     result["board"] = board
@@ -4369,7 +4369,7 @@ exit 1
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 4 || 2 }}",
+            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
@@ -12076,16 +12076,27 @@ const policy = req('./ppu_approval.cjs');
         self.assertIn("require hardware_filter", bad_proc.stderr)
 
         for hardware, expected_boards in (
-            ("", ["ZW-M890P", "ZW-M890P", "OAM-810E", "OAM-810E"]),
-            ("zhenwu_m890", ["ZW-M890P", "ZW-M890P"]),
-            ("zhenwu_810e", ["OAM-810E", "OAM-810E"]),
+            ("", ["ZW-M890P", "OAM-810E"]),
+            ("zhenwu_m890", ["ZW-M890P"]),
+            ("zhenwu_810e", ["OAM-810E"]),
         ):
             with self.subTest(unit_test_hardware=hardware):
                 proc, output = exec_plan(hardware, tier="unit_test")
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 unit_jobs = json.loads(output["all_models"])["include"]
-                self.assertEqual([job["board"] for job in unit_jobs], expected_boards)
-                self.assertTrue(all(job["ppu_count"] == 1 for job in unit_jobs))
+                self.assertEqual(output["ppu_unit_shard_count"], "4")
+                prefixes = {"ZW-M890P": "ppu-unit", "OAM-810E": "ppu-unit-810e"}
+                self.assertCountEqual(
+                    [
+                        (job["board"], job["model"], job["ppu_count"])
+                        for job in unit_jobs
+                    ],
+                    [
+                        (board, f"{prefixes[board]}-{shard}", 1)
+                        for board in expected_boards
+                        for shard in range(4)
+                    ],
+                )
 
         # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
         nightly_refs = (
