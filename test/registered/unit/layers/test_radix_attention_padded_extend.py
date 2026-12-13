@@ -113,6 +113,18 @@ class TestPaddedExtendAttention(CustomTestCase):
         torch.testing.assert_close(output[:5], torch.ones(5, 6))
         self.assertEqual(tuple(lse.shape), (8, 2))
 
+    def test_qsa_output_gate_follows_real_query_rows(self):
+        gate = torch.zeros(8, 2)
+        with radix_attention.attention_input_scope(
+            _batch(ForwardMode.EXTEND, 5),
+            torch.zeros(8, 2),
+            5,
+            5,
+            {"output_gate": gate},
+        ) as kwargs:
+            self.assertEqual(tuple(kwargs["output_gate"].shape), (5, 2))
+            self.assertEqual(kwargs["output_gate"].data_ptr(), gate.data_ptr())
+
     def test_a_sparse_indexer_takes_the_rows_it_indexes(self):
         with patch.object(
             radix_attention, "get_attn_backend", return_value=_IndexerBackend()
