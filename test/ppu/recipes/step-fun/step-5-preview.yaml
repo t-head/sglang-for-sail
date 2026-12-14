@@ -5,6 +5,8 @@ ppu:
   assets:
     model: step-5-preview-mxfp4-fp8
     tokenizer: step-5-preview-mxfp4-fp8
+  # The public block-FP8 checkpoint is incompatible with both launch modes.
+  require_assets_map: true
   hf_model_id: stepfun-ai/Step-5-Preview
   golden_model_key: step_5_preview_mxfp4_fp8
   served_name: step-5-preview-mxfp4-fp8

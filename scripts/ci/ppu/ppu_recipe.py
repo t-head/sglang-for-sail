@@ -2434,6 +2434,7 @@ def _resolve_recipe_from_doc(
     port: int = 9985,
     served_model_name: str | None = None,
     include_runner_flags: bool = True,
+    static_only: bool = True,
 ) -> dict[str, Any]:
     """Resolve an already structurally validated recipe dict (+ optional policy dict)."""
     ppu_blk = recipe["ppu"]
@@ -2679,6 +2680,18 @@ def _resolve_recipe_from_doc(
     bound_hf_model_id = var_blk.get("hf_model_id") or ppu_blk.get("hf_model_id")
     hf_model_id = eff_identity["hf_model_id"]
     resolved_model = assets_map.get(asset_name, hf_model_id)
+    if ppu_blk.get("require_assets_map"):
+        if static_only:
+            resolved_model = f"<{asset_name}>"
+        elif (
+            asset_name not in assets_map
+            or not resolved_model.strip()
+            or posixpath.normpath(resolved_model.strip()) == hf_model_id
+        ):
+            raise ValidationError(
+                f"{recipe_label}: --assets-map must bind {asset_name} "
+                "to a variant-specific checkpoint"
+            )
     resolved_tokenizer = assets_map.get(eff_assets["tokenizer"], resolved_model)
     effective_served_name = served_model_name or eff_identity["served_name"]
     golden_model_key = eff_identity["golden_model_key"]
@@ -3085,6 +3098,7 @@ def resolve_recipe(
     host: str = "127.0.0.1",
     port: int = 9985,
     served_model_name: str | None = None,
+    _static_only: bool = False,
 ) -> dict[str, Any]:
     """Resolve recipe + optional policy tier into effective SGLang argv, env, and digest."""
     if case_id is not None and tier != "light_perf":
@@ -3177,6 +3191,7 @@ def resolve_recipe(
         host=host,
         port=port,
         served_model_name=served_model_name,
+        static_only=_static_only,
     )
     if tier != "light_perf" and resolved["preset"] in {"pd_prefill", "pd_decode"}:
         peer_preset = (
@@ -3196,6 +3211,7 @@ def resolve_recipe(
             host=host,
             port=port,
             served_model_name=served_model_name,
+            static_only=_static_only,
         )
         prefill_res, decode_res = (
             (resolved, peer_resolved)
@@ -3448,6 +3464,7 @@ def validate_serving_recipe_structure(
             "framework",
             "visibility",
             "upstream_schema",
+            "require_assets_map",
             "assets",
             "hf_model_id",
             "golden_model_key",
@@ -3459,6 +3476,8 @@ def validate_serving_recipe_structure(
         required={"framework", "visibility", "assets", "topology"},
         context=f"{context}.ppu",
     )
+    if type(ppu.get("require_assets_map", False)) is not bool:
+        raise ValidationError(f"{context}.ppu.require_assets_map must be a bool")
     if ppu["framework"] not in {"vllm", "sglang"}:
         raise ValidationError(f"{context}.ppu.framework invalid: {ppu['framework']!r}")
     if ppu["visibility"] not in {"public", "internal_restricted"}:
@@ -4640,6 +4659,7 @@ def validate_policy_structure(
                     variant=policy_variant,
                     hardware=policy["hardware"],
                     preset=fs.get("preset"),
+                    _static_only=True,
                     cache=fs.get("cache"),
                     tier="fast_sanity",
                 )
@@ -4696,6 +4716,7 @@ def validate_policy_structure(
                         variant=policy_variant,
                         hardware=policy["hardware"],
                         preset=stage.get("preset"),
+                        _static_only=True,
                         cache=stage.get("cache"),
                         tier="model_sanity",
                     )
@@ -5161,6 +5182,7 @@ def validate_paths(
             ):
                 resolved_fast = resolve_recipe(
                     REPO_ROOT / doc["recipe"],
+                    _static_only=True,
                     policy_path=path,
                     tier="fast_sanity",
                 )
@@ -5497,7 +5519,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         pol_doc = _load_yaml(policy_path)
         recipe_rel = Path(pol_doc["recipe"]).as_posix()
         resolved = resolve_recipe(
-            REPO_ROOT / recipe_rel, policy_path=policy_path, tier="fast_sanity"
+            REPO_ROOT / recipe_rel,
+            policy_path=policy_path,
+            tier="fast_sanity",
+            _static_only=True,
         )
         gate_key = (
             recipe_rel,
@@ -5532,7 +5557,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         pol_doc = _load_yaml(policy_path)
         recipe_rel = Path(pol_doc["recipe"]).as_posix()
         resolved = resolve_recipe(
-            REPO_ROOT / recipe_rel, policy_path=policy_path, tier="model_sanity"
+            REPO_ROOT / recipe_rel,
+            policy_path=policy_path,
+            tier="model_sanity",
+            _static_only=True,
         )
         gate_key = (
             recipe_rel,

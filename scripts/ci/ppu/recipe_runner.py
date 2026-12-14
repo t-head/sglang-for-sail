@@ -2179,11 +2179,15 @@ def run_light_perf(policy_path, assets_map, queue_s):
     }
 
 
-def run(policy_path, tier, queue_s):
+def run(policy_path, tier, queue_s, assets_map=None):
     policy = _load_yaml(policy_path)
     recipe = REPO_ROOT / policy["recipe"]
     assets = RESULTS.parent / "assets.json"
-    effective = resolve_recipe(recipe, policy_path=policy_path, tier=tier)
+    if assets_map is not None and not _load_yaml(recipe)["ppu"].get("require_assets_map"):
+        raise ValueError("--assets-map requires an opted-in recipe outside light_perf")
+    effective = resolve_recipe(
+        recipe, policy_path=policy_path, tier=tier, assets_map_path=assets_map
+    )
     eff_topo = effective["topology"]
     pd_perf = tier == "e2e_perf"
     expected_nnodes = int(
@@ -2259,7 +2263,12 @@ def run(policy_path, tier, queue_s):
         if tier == "model_sanity"
         else 1800
     )
-    if revision is None and not uses_cache_ref and not pd_perf:
+    if assets_map is not None:
+        if expected_nnodes != 1 or pd_perf:
+            raise ValueError("--assets-map requires single-node sanity execution")
+        model_path = effective["resolved_model"]
+        assets = assets_map
+    elif revision is None and not uses_cache_ref and not pd_perf:
         recipe_doc = _load_yaml(recipe)
         default_hf_id = recipe_doc.get("ppu", {}).get("hf_model_id") or recipe_doc.get(
             "model", {}
@@ -2287,7 +2296,8 @@ def run(policy_path, tier, queue_s):
                 else {}
             ),
         )
-    assets.write_text(json.dumps({effective["assets"]["model"]: model_path}))
+    if assets_map is None:
+        assets.write_text(json.dumps({effective["assets"]["model"]: model_path}))
 
     resolve = dict(
         policy_path=policy_path,
@@ -2295,7 +2305,7 @@ def run(policy_path, tier, queue_s):
         assets_map_path=assets,
         served_model_name=MODEL,
     )
-    if uses_cache_ref or pd_perf:
+    if assets_map is None and (uses_cache_ref or pd_perf):
         resolve["cache_revision"] = snapshot_revision
     config = resolve_recipe(recipe, **resolve)
     if (
@@ -2460,11 +2470,9 @@ def main():
     parser.add_argument(
         "--assets-map",
         type=Path,
-        help="Local assets for light_perf (default: offline cache)",
+        help="Local assets for light_perf or single-node recipes requiring a map",
     )
     args = parser.parse_args()
-    if args.assets_map is not None and args.tier != "light_perf":
-        parser.error("--assets-map is only supported for light_perf")
     if (
         args.tier == "light_perf"
         and args.assets_map is None
@@ -2476,7 +2484,7 @@ def main():
     if args.tier == "light_perf":
         result = run_light_perf(args.policy, args.assets_map, args.queue_s)
     else:
-        result = run(args.policy, args.tier, args.queue_s)
+        result = run(args.policy, args.tier, args.queue_s, args.assets_map)
     node_rank = int(
         os.environ.get("PPU_CI_NODE_RANK", os.environ.get("NODE_RANK", "0"))
     )
