@@ -36,30 +36,46 @@ def link_kernel(source, target, key):
 
 
 def decode(cache, prefill, command):
-    borrowed = {
-        key for key in keys(prefill) - keys(cache) if link_kernel(prefill, cache, key)
-    }
-    if not borrowed:
+    prefill_keys = keys(prefill)
+    offered = prefill_keys - keys(cache)
+    marker = os.environ.get("PPU_CI_DEEPGEMM_INCOMPLETE")
+    # Older publishing workers cannot suppress an export after a lost trace.
+    if not offered or (os.environ.get("PPU_CI_DEEPGEMM_HITS") and not marker):
         return subprocess.call(command)
 
-    # The outer worker already watches the decode snapshot. Watch the prefill
-    # inodes separately so only borrowed kernels opened by decode become new
-    # entries in its export. Never count them as hits on the previous run.
-    with tempfile.TemporaryDirectory() as tmp:
-        hits = Path(tmp) / "hits.json"
-        trace = io.StringIO()
-        with contextlib.redirect_stdout(trace), track_usage(prefill, hits):
-            status = subprocess.call(command)
-        if hits.exists():
-            used = read_keys(hits) & borrowed
-            print(
-                f"DeepGEMM prefill offered_keys={len(borrowed)} used_keys={len(used)}"
-            )
-        else:
-            print(trace.getvalue(), end="")
-            used = set()
-    for key in borrowed - used:
-        shutil.rmtree(cache / "cache" / key)
+    # Disable this case's export until its borrowed-kernel accounting is complete.
+    if marker:
+        try:
+            Path(marker).touch(exist_ok=False)
+        except OSError:
+            print("DeepGEMM could not mark usage incomplete. Skipping prefill reuse.")
+            return subprocess.call(command)
+    borrowed = {key for key in offered if link_kernel(prefill, cache, key)}
+    if borrowed:
+        with tempfile.TemporaryDirectory() as tmp:
+            hits = Path(tmp) / "hits.json"
+            trace = io.StringIO()
+            with contextlib.redirect_stdout(trace), track_usage(prefill, hits):
+                status = subprocess.call(command)
+            try:
+                observed = read_keys(hits)
+                if not observed <= prefill_keys:
+                    raise ValueError("unknown prefill kernel in usage report")
+                used = observed & borrowed
+            except (OSError, ValueError):
+                print(trace.getvalue(), end="")
+                print("DeepGEMM borrowed-kernel usage report missing or invalid.")
+                return status
+        print(f"DeepGEMM prefill offered_keys={len(borrowed)} used_keys={len(used)}")
+        for key in borrowed - used:
+            shutil.rmtree(cache / "cache" / key)
+    else:
+        status = subprocess.call(command)
+    if marker:
+        try:
+            Path(marker).unlink()
+        except OSError:
+            print("DeepGEMM could not clear the incomplete usage marker.")
     return status
 
 
