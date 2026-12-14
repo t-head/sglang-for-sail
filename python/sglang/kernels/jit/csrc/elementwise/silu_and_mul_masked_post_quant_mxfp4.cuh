@@ -43,6 +43,8 @@ struct alignas(16) SiluMulMxfp4Params {
   int32_t N;         // actual H (may not be multiple of kBlockN)
   int32_t N_padded;  // ceil to kBlockN (for grid sizing)
   float swiglu_limit;
+  float gemm1_alpha;
+  float gemm1_clamp_limit;
 };
 
 __device__ __forceinline__ uint32_t
@@ -62,9 +64,29 @@ pack_4xe2m1x2(float q0, float q1, float q2, float q3, float q4, float q5, float 
   return packed;
 }
 
-template <bool kApplySwigluLimit>
-__device__ __forceinline__ __nv_bfloat162
-silu_and_mul(__nv_bfloat162 gate, __nv_bfloat162 up, float swiglu_limit, float* fp32_prod = nullptr) {
+template <bool kApplySwigluLimit, bool kApplyGemm1Alpha>
+__device__ __forceinline__ __nv_bfloat162 silu_and_mul(
+    __nv_bfloat162 gate,
+    __nv_bfloat162 up,
+    float swiglu_limit,
+    float gemm1_alpha,
+    float gemm1_clamp_limit,
+    float* fp32_prod = nullptr) {
+  if constexpr (kApplyGemm1Alpha) {
+    // Compute OAI in FP32 and round once to BF16 before MXFP4 quantization.
+    const float g0 = fminf(__bfloat162float(__low2bfloat16(gate)), gemm1_clamp_limit);
+    const float g1 = fminf(__bfloat162float(__high2bfloat16(gate)), gemm1_clamp_limit);
+    const float u0 = fminf(fmaxf(__bfloat162float(__low2bfloat16(up)), -gemm1_clamp_limit), gemm1_clamp_limit);
+    const float u1 = fminf(fmaxf(__bfloat162float(__high2bfloat16(up)), -gemm1_clamp_limit), gemm1_clamp_limit);
+    const __nv_bfloat162 result = __floats2bfloat162_rn(
+        g0 * __ppu_sgmdf(g0 * gemm1_alpha) * (u0 + 1.0f), g1 * __ppu_sgmdf(g1 * gemm1_alpha) * (u1 + 1.0f));
+    if (fp32_prod) {
+      // Both absmax and scale multiplication consume the BF16-rounded values.
+      fp32_prod[0] = __bfloat162float(__low2bfloat16(result));
+      fp32_prod[1] = __bfloat162float(__high2bfloat16(result));
+    }
+    return result;
+  }
   if constexpr (kApplySwigluLimit) {
     // clamp in bf16 to match upstream sglang / DeepGEMM
     const __nv_bfloat16 lim = __float2bfloat16_rn(swiglu_limit);
@@ -124,7 +146,7 @@ __device__ __forceinline__ void cp_async_wait_group() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-template <int kBlockN, bool kApplySwigluLimit, int kStages, bool kSwizzle, bool kIsFullBlock>
+template <int kBlockN, bool kApplySwigluLimit, int kStages, bool kSwizzle, bool kIsFullBlock, bool kApplyGemm1Alpha>
 __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_masked_post_quant_mxfp4_kernel(
     const SiluMulMxfp4Params __grid_constant__ params) {
   constexpr int kThreadsPerBlock = kBlockN / kElemPerThread;
@@ -222,18 +244,25 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
 
     float local_absmax;
     float fp32_prods[kPairsPerThread][2];
-    if constexpr (kApplySwigluLimit) {
+    if constexpr (kApplySwigluLimit || kApplyGemm1Alpha) {
       local_absmax = 0.0f;
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
-        prod_pairs[i] = silu_and_mul<kApplySwigluLimit>(gate_pairs[i], up_pairs[i], params.swiglu_limit, fp32_prods[i]);
+        prod_pairs[i] = silu_and_mul<kApplySwigluLimit, kApplyGemm1Alpha>(
+            gate_pairs[i],
+            up_pairs[i],
+            params.swiglu_limit,
+            params.gemm1_alpha,
+            params.gemm1_clamp_limit,
+            fp32_prods[i]);
         local_absmax = fmaxf(local_absmax, fmaxf(fabsf(fp32_prods[i][0]), fabsf(fp32_prods[i][1])));
       }
     } else {
       __nv_bfloat162 absmax_v2 = __float2bfloat162_rn(0.0f);
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
-        prod_pairs[i] = silu_and_mul<kApplySwigluLimit>(gate_pairs[i], up_pairs[i], params.swiglu_limit);
+        prod_pairs[i] = silu_and_mul<kApplySwigluLimit, kApplyGemm1Alpha>(
+            gate_pairs[i], up_pairs[i], params.swiglu_limit, params.gemm1_alpha, params.gemm1_clamp_limit);
         absmax_v2 = __hmax2(absmax_v2, __habs2(prod_pairs[i]));
       }
       local_absmax = fmaxf(__bfloat162float(__low2bfloat16(absmax_v2)), __bfloat162float(__high2bfloat16(absmax_v2)));
@@ -246,7 +275,7 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
     e8m0_scale(local_absmax, quant_scale, scale_byte);
 
     float q[kElemPerThread];
-    if constexpr (kApplySwigluLimit) {
+    if constexpr (kApplySwigluLimit || kApplyGemm1Alpha) {
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
         q[2 * i] = fp32_prods[i][0] * quant_scale;
@@ -305,8 +334,9 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
   }
 }
 
-template <int kBlockN, bool kApplySwigluLimit>
+template <int kBlockN, bool kApplySwigluLimit, bool kApplyGemm1Alpha>
 struct SiluMulMxfp4EP {
+  static_assert(!(kApplySwigluLimit && kApplyGemm1Alpha), "OAI and swiglu_limit are mutually exclusive");
   static constexpr int kStages = 2;
   static constexpr bool kSwizzle = true;
 
@@ -316,7 +346,9 @@ struct SiluMulMxfp4EP {
       const tvm::ffi::TensorView output_scale,
       const tvm::ffi::TensorView masked_m,
       double swiglu_limit,
-      int64_t max_masked_m) {
+      int64_t max_masked_m,
+      double gemm1_alpha,
+      double gemm1_clamp_limit) {
     using namespace host;
 
     const int E = static_cast<int>(input.size(0));
@@ -353,15 +385,31 @@ struct SiluMulMxfp4EP {
         .N = N,
         .N_padded = N_padded,
         .swiglu_limit = static_cast<float>(swiglu_limit),
+        .gemm1_alpha = static_cast<float>(gemm1_alpha),
+        .gemm1_clamp_limit = static_cast<float>(gemm1_clamp_limit),
     };
 
     auto device = input.device();
     if (N == N_padded) {
       LaunchKernel(grid, kBlockN / kElemPerThread, device)(
-          silu_and_mul_masked_post_quant_mxfp4_kernel<kBlockN, kApplySwigluLimit, kStages, kSwizzle, true>, params);
+          silu_and_mul_masked_post_quant_mxfp4_kernel<
+              kBlockN,
+              kApplySwigluLimit,
+              kStages,
+              kSwizzle,
+              true,
+              kApplyGemm1Alpha>,
+          params);
     } else {
       LaunchKernel(grid, kBlockN / kElemPerThread, device)(
-          silu_and_mul_masked_post_quant_mxfp4_kernel<kBlockN, kApplySwigluLimit, kStages, kSwizzle, false>, params);
+          silu_and_mul_masked_post_quant_mxfp4_kernel<
+              kBlockN,
+              kApplySwigluLimit,
+              kStages,
+              kSwizzle,
+              false,
+              kApplyGemm1Alpha>,
+          params);
     }
   }
 };
