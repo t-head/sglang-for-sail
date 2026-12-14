@@ -953,6 +953,7 @@ def _real_indexer_topk(check, backends, batch, layer_id, query, weights):
         tp_split_min_rows=None,
         sm_count=torch.cuda.get_device_properties(check.device).multi_processor_count,
         _pad_heads_for_deep_gemm=dsa_indexer.Indexer._pad_heads_for_deep_gemm,
+        _can_use_zero_copy_v2_ragged_topk=dsa_indexer.Indexer._can_use_zero_copy_v2_ragged_topk,
     )
     for name in (
         "_with_real_sm_count",

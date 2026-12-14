@@ -1024,10 +1024,13 @@ class TestIndexerGPU(unittest.TestCase):
     def test_dsa_ragged_relative_topk_with_chunk_and_padding(self):
         from contextlib import nullcontext
 
+        from sglang.srt.environ import envs
+
         q, kv, weights, reference = self.inputs(True)
         device = q[0].device
         namespace = {
             "torch": torch,
+            "envs": envs,
             "TYPE_CHECKING": False,
             "_is_hip": False,
             "_is_xpu": False,
@@ -1042,6 +1045,9 @@ class TestIndexerGPU(unittest.TestCase):
         }
         path = ATTENTION / "dsa/dsa_indexer.py"
         ragged = load_symbol(path, "_get_topk_ragged", namespace)
+        zero_copy_topk = load_symbol(
+            path, "_can_use_zero_copy_v2_ragged_topk", namespace
+        )
         dispatch = load_symbol(path, "_get_mqa_logits_dispatch", namespace)
         wrapper = load_symbol(path, "_mqa_logits", namespace)
         pad_heads = load_symbol(path, "_pad_heads_for_deep_gemm", namespace)
@@ -1070,9 +1076,11 @@ class TestIndexerGPU(unittest.TestCase):
             _with_real_sm_count=nullcontext,
         )
         model._pad_heads_for_deep_gemm = pad_heads
+        model._can_use_zero_copy_v2_ragged_topk = zero_copy_topk
         model._get_mqa_logits_dispatch = MethodType(dispatch, model)
         model._mqa_logits = MethodType(wrapper, model)
         metadata = SimpleNamespace(
+            force_unfused_topk=False,
             topk_transform_method="ragged",
             topk_backend=SimpleNamespace(is_sgl_kernel=lambda: True),
             get_logical_page_table=lambda: torch.zeros(
@@ -1087,7 +1095,8 @@ class TestIndexerGPU(unittest.TestCase):
         )
 
         def transform(logits, topk, *, ks, ke_offset, **kwargs):
-            self.assertTrue(bool((ks == 0).all()))
+            if ks is not None:
+                self.assertTrue(bool((ks == 0).all()))
             offset = kwargs.get("topk_indices_offset_override")
             offset = starts if offset is None else offset
             return select(cast_logits(logits), ke_offset, topk, offset, ks)
