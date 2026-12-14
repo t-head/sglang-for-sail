@@ -21,6 +21,10 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.attention.step5 import is_ppu_device
+from sglang.kernels.ops.attention.step5.attention_810e import (
+    allocate_splits,
+    is_810e,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -162,6 +166,8 @@ def allocate_step5_decode_native_partial(rows: int, heads: int, dim: int, device
     count at or above its direct threshold with an empty tensor of the same
     rank, so the leading extent follows the split capacity rather than ``rows``.
     """
+    if rows > 0 and heads in (4, 8, 16) and dim == 192 and is_810e(device):
+        return allocate_splits(rows, heads, device)
     if (
         heads not in (8, 16)
         or dim != 192
