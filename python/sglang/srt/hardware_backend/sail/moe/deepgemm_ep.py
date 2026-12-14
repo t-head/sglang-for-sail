@@ -16,6 +16,7 @@ dispatch methods are forked here as well; the shared runner keeps the upstream
 """
 
 import logging
+import math
 from typing import Optional
 
 import torch
@@ -1230,11 +1231,39 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
     ) -> torch.Tensor:
-        assert self.config.gemm1_alpha is None or self.config.activation == "situ", (
-            "oai-swiglu is not supported on the masked mxfp4 path; "
-            "use --deepep-mode normal or another MoE runner. "
-            "SiTU uses its dedicated beta activation path."
+        use_oai = (
+            self.config.gemm1_alpha is not None and self.config.activation != "situ"
         )
+        if use_oai:
+            if not _is_sail:
+                raise NotImplementedError(
+                    "masked MXFP4 OAI is only supported on SAIL; use "
+                    "--deepep-mode normal, or disable the deep_gemm MoE runner."
+                )
+            if self.config.gate_up_interleaved:
+                raise NotImplementedError(
+                    "masked MXFP4 OAI only supports the [gate | up] layout."
+                )
+            if self.config.gemm1_clamp_limit is None or self.swiglu_limit is not None:
+                raise ValueError(
+                    "OAI requires gemm1_clamp_limit and cannot be combined with swiglu_limit."
+                )
+            if not (self.config.gemm1_clamp_limit >= 0):
+                raise ValueError("OAI requires a non-negative gemm1_clamp_limit.")
+            if not math.isfinite(self.config.gemm1_alpha):
+                raise ValueError("OAI requires a finite gemm1_alpha.")
+            # The fused kernel's OAI branch hardcodes (up + 1).
+            if self.config.gemm1_beta not in (None, 1.0):
+                raise ValueError(
+                    "masked MXFP4 OAI only supports gemm1_beta=None or 1.0."
+                )
+        elif (
+            _is_sail
+            and self.config.activation != "situ"
+            and self.config.gemm1_clamp_limit is not None
+        ):
+            raise ValueError("masked MXFP4 gemm1_clamp_limit requires gemm1_alpha.")
+
         from sglang.kernels.ops.activation.silu_mul_quant import (
             silu_and_mul_masked_post_quant_mxfp4,
         )
@@ -1298,6 +1327,8 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 masked_m,
                 swiglu_limit=swiglu_limit_arg,
                 expected_m=expected_m,
+                gemm1_alpha=self.config.gemm1_alpha,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
             )
         del gateup_output
 
