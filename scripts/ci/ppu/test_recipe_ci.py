@@ -788,6 +788,10 @@ class TestLightPerf(unittest.TestCase):
                                 argv[argv.index("--run-name") + 1], case_id
                             )
                             if mode:
+                                self.assertEqual(argv[7], case_id.rsplit("_", 1)[-1])
+                                self.assertEqual(
+                                    argv[8], launch.call_args_list[0].args[0][8]
+                                )
                                 self.assertEqual(
                                     argv[:3],
                                     [
@@ -804,6 +808,83 @@ class TestLightPerf(unittest.TestCase):
                                     str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
                                     argv,
                                 )
+
+    def test_decode_borrows_only_missing_prefill_kernels_and_exports_only_hits(self):
+        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not component or not (Path(component) / "worker.sh").is_file():
+            self.skipTest("DeepGEMM component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runtime = root / ".ppu-deepgemm-runtime"
+            shutil.copytree(component, runtime)
+            stage = root / ".ppu-deepgemm-seed"
+            publishing = sys.platform == "linux"
+            for case, mode in (
+                ("prefill", "record" if publishing else "private"),
+                ("decode", "refresh" if publishing else "restore"),
+            ):
+                (stage / case).mkdir(parents=True)
+                (stage / case / "MODE").write_text(mode + "\n")
+            restored = stage / "decode/cache/kernel.shared"
+            restored.mkdir(parents=True)
+            (restored / "kernel.cu").write_text("source")
+            (restored / "kernel.cubin").write_text("decode")
+
+            def run_case(case, code):
+                return subprocess.check_output(
+                    [
+                        "bash",
+                        str(runtime / "worker.sh"),
+                        case,
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"),
+                        case,
+                        str(root / "handoff"),
+                        sys.executable,
+                        "-c",
+                        "import os, pathlib\n"
+                        "cache = pathlib.Path(os.environ['DG_JIT_CACHE_DIR']) / 'cache'\n"
+                        + code,
+                    ],
+                    cwd=root,
+                    env={
+                        **os.environ,
+                        "PPU_CI_RECIPE_SOURCE_DIR": str(root),
+                        "PPU_CI_ARTIFACT_DIR": str(root),
+                        "TMPDIR": str(root),
+                    },
+                    text=True,
+                )
+
+            run_case(
+                "prefill",
+                """
+for name in ("shared", "needed", "unused"):
+    path = cache / ("kernel." + name)
+    path.mkdir(parents=True)
+    (path / "kernel.cu").write_text("source")
+    (path / "kernel.cubin").write_text("prefill")
+""",
+            )
+            output = run_case(
+                "decode",
+                """
+assert (cache / "kernel.shared/kernel.cubin").read_text() == "decode"
+assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
+""",
+            )
+            if publishing:
+                self.assertIn("prefill offered_keys=2 used_keys=1", output)
+                exported = root / "deepgemm-cache-export/decode"
+                self.assertEqual(
+                    json.loads((exported / "USED").read_text()),
+                    ["kernel.needed", "kernel.shared"],
+                )
+                self.assertEqual(
+                    [p.name for p in (exported / "cache").iterdir()], ["kernel.needed"]
+                )
 
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
