@@ -807,6 +807,34 @@ class TestLightPerf(unittest.TestCase):
                                     argv,
                                 )
 
+    def _run_deepgemm_case(self, root, artifacts, case, code):
+        return subprocess.check_output(
+            [
+                "bash",
+                str(root / ".ppu-deepgemm-runtime/worker.sh"),
+                case,
+                sys.executable,
+                "-I",
+                "-B",
+                str(REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"),
+                case,
+                str(root / "handoff"),
+                sys.executable,
+                "-c",
+                "import os, pathlib\n"
+                "cache = pathlib.Path(os.environ['DG_JIT_CACHE_DIR']) / 'cache'\n"
+                + code,
+            ],
+            cwd=root,
+            env={
+                **os.environ,
+                "PPU_CI_RECIPE_SOURCE_DIR": str(root),
+                "PPU_CI_ARTIFACT_DIR": str(artifacts),
+                "TMPDIR": str(root),
+            },
+            text=True,
+        )
+
     def test_decode_borrows_only_missing_prefill_kernels_and_exports_only_hits(self):
         component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
         if not component or not (Path(component) / "worker.sh").is_file():
@@ -828,35 +856,9 @@ class TestLightPerf(unittest.TestCase):
             (restored / "kernel.cu").write_text("source")
             (restored / "kernel.cubin").write_text("decode")
 
-            def run_case(case, code):
-                return subprocess.check_output(
-                    [
-                        "bash",
-                        str(runtime / "worker.sh"),
-                        case,
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        str(REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"),
-                        case,
-                        str(root / "handoff"),
-                        sys.executable,
-                        "-c",
-                        "import os, pathlib\n"
-                        "cache = pathlib.Path(os.environ['DG_JIT_CACHE_DIR']) / 'cache'\n"
-                        + code,
-                    ],
-                    cwd=root,
-                    env={
-                        **os.environ,
-                        "PPU_CI_RECIPE_SOURCE_DIR": str(root),
-                        "PPU_CI_ARTIFACT_DIR": str(root),
-                        "TMPDIR": str(root),
-                    },
-                    text=True,
-                )
-
-            run_case(
+            self._run_deepgemm_case(
+                root,
+                root,
                 "prefill",
                 """
 for name in ("shared", "needed", "unused"):
@@ -866,7 +868,9 @@ for name in ("shared", "needed", "unused"):
     (path / "kernel.cubin").write_text("prefill")
 """,
             )
-            output = run_case(
+            output = self._run_deepgemm_case(
+                root,
+                root,
                 "decode",
                 """
 assert (cache / "kernel.shared/kernel.cubin").read_text() == "decode"
@@ -883,6 +887,102 @@ assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
                 self.assertEqual(
                     [p.name for p in (exported / "cache").iterdir()], ["kernel.needed"]
                 )
+
+    def test_incomplete_decode_report_preserves_snapshot_and_benchmark_status(self):
+        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not component or not (Path(component) / "worker.sh").is_file():
+            self.skipTest("DeepGEMM component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runtime = root / ".ppu-deepgemm-runtime"
+            shutil.copytree(component, runtime)
+            # Keep the outer worker's trace valid. Vary just the borrowed-kernel report.
+            (runtime / "recipe_deepgemm_usage.py").write_text(
+                """from contextlib import contextmanager
+from pathlib import Path
+import os
+@contextmanager
+def track_usage(cache, output):
+    try:
+        yield
+    finally:
+        if str(output) == os.environ["PPU_CI_DEEPGEMM_HITS"]:
+            output.write_text("[]")
+        else:
+            report = Path(os.environ["PPU_CI_ARTIFACT_DIR"]) / "trace.json"
+            if report.exists():
+                output.write_bytes(report.read_bytes())
+"""
+            )
+            shared = root / "snapshots/decode"
+            for directory in (
+                shared / "cache/kernel.old",
+                root / "handoff/cache/kernel.borrowed",
+            ):
+                directory.mkdir(parents=True)
+                (directory / "kernel.cu").write_text("source")
+                (directory / "kernel.cubin").write_text("binary")
+            current = shared / "CURRENT"
+            current.write_text("kernel.old\n")
+            stage = root / ".ppu-deepgemm-seed/decode"
+            shutil.copytree(shared, stage)
+            (stage / "MODE").write_text("refresh\n")
+            for name, report, status in (
+                ("missing", None, 0),
+                ("corrupt", b"invalid JSON", 0),
+                ("unknown-key", b'["kernel.unknown"]', 0),
+                ("failed-benchmark", None, 23),
+                ("empty", b"[]", 0),
+            ):
+                with self.subTest(name=name):
+                    artifacts = root / name
+                    artifacts.mkdir()
+                    if report is not None:
+                        (artifacts / "trace.json").write_bytes(report)
+                    code = 'assert (cache / "kernel.borrowed/kernel.cubin").read_text() == "binary"'
+                    if name == "empty":
+                        code = (
+                            'assert (cache / "kernel.borrowed/kernel.cubin").exists()'
+                        )
+                    code += f"\nraise SystemExit({status})"
+                    if status:
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            self._run_deepgemm_case(root, artifacts, "decode", code)
+                        self.assertEqual(error.exception.returncode, status)
+                    else:
+                        self._run_deepgemm_case(root, artifacts, "decode", code)
+                    export = artifacts / "deepgemm-cache-export/decode"
+                    self.assertEqual(export.exists(), name == "empty")
+                    (artifacts / "public-candidate.json").write_text(
+                        json.dumps({"case_status": {"decode": status == 0}})
+                    )
+                    subprocess.run(
+                        [
+                            "bash",
+                            "-euc",
+                            """
+exec 3>&1
+source "$1/runner.sh"
+GITHUB_WORKSPACE=$PWD TIER=light_perf PPU_CI_LIGHT_PERF_CASE_IDS=decode
+deepgemm_seed_publish=$2
+deepgemm_finalize "$3" "$4" ""
+""",
+                            "test",
+                            component,
+                            shared.parent,
+                            str(status),
+                            artifacts,
+                        ],
+                        cwd=root,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        current.read_bytes(),
+                        b"" if name == "empty" else b"kernel.old\n",
+                    )
+                    self.assertEqual(
+                        (shared / "cache/kernel.old").exists(), name != "empty"
+                    )
 
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
