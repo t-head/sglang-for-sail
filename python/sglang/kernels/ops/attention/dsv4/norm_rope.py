@@ -8,6 +8,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.utils import is_hip, is_xpu
 
 from .kv_layout import KVLayout
@@ -55,11 +56,15 @@ def _jit_main_q_norm_rope_module(
     head_dim: int,
     rope_dim: int,
     apply_norm: bool,
+    write_fp8: bool = False,
 ):
     """Main MLA path Q kernel: rmsnorm-self + RoPE, warp per (token, head)."""
-    args = make_cpp_args(dtype, head_dim, rope_dim, apply_norm, is_arch_support_pdl())
+    extra = (True,) if write_fp8 else ()
+    args = make_cpp_args(
+        dtype, head_dim, rope_dim, apply_norm, is_arch_support_pdl(), *extra
+    )
     return load_jit(
-        make_name("main_q_norm_rope"),
+        make_name("main_q_rope_fp8" if write_fp8 else "main_q_norm_rope"),
         *args,
         cuda_files=["deepseek_v4/main_norm_rope.cuh"],
         cuda_wrappers=[
@@ -216,18 +221,35 @@ def fused_q_norm_rope(
     eps: Optional[float],
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
+    *,
+    allow_direct_fp8: bool = False,
 ) -> None:
-    # Reuse the BF16 kernel and preserve its rounding before FP8 conversion.
-    # Keep the temporary separate from q_input: callers may reuse the input.
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    head_dim = q_input.shape[-1]
+    rope_dim = freqs_real.shape[-1]
     fp8_output = q_output if q_output.dtype == torch.float8_e4m3fn else None
     if fp8_output is not None:
         assert q_input.dtype == torch.bfloat16
         assert q_output.shape == q_input.shape
         assert q_output.device == q_input.device
+        if (
+            allow_direct_fp8
+            and eps is None
+            and head_dim == 512
+            and rope_dim == 64
+            and q_output.is_contiguous()
+            and q_output.data_ptr() % 8 == 0
+            and q_input.is_cuda
+            and is_sail_runtime()
+            and torch.cuda.get_device_capability(q_input.device) == (8, 9)
+        ):
+            module = _jit_main_q_norm_rope_module(
+                q_input.dtype, head_dim, rope_dim, False, write_fp8=True
+            )
+            module.forward(q_input, q_output, freqs_real, positions, 0.0)
+            return
+        # Keep the temporary separate from q_input: callers may reuse the input.
         q_output = torch.empty_like(q_input)
-    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
-    head_dim = q_input.shape[-1]
-    rope_dim = freqs_real.shape[-1]
     if _is_xpu:
         assert eps is not None
         fused_q_norm_rope_xpu(q_input, q_output, freqs_real, positions, eps)
