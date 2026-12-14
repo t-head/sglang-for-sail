@@ -2105,9 +2105,16 @@ def run_light_perf(policy_path, assets_map, queue_s):
                 "light_perf requires local model and tokenizer directories"
             )
 
+    # Keep prefill kernels on this worker until the paired decode has finished.
+    with tempfile.TemporaryDirectory(prefix="sglang-prefill-") as handoff:
+        return _run_light_perf_cases(cases, plans, queue_s, Path(handoff).resolve())
+
+
+def _run_light_perf_cases(cases, plans, queue_s, handoff):
     output_dir = Path(tempfile.mkdtemp(prefix="one-batch-", dir=RESULTS.resolve()))
     results = {}
-    for case, config in zip(cases, plans):
+    prefill = None
+    for index, (case, config) in enumerate(zip(cases, plans)):
         case_id = case["id"]
         worker_args, node_rank = light_perf_worker_args(config, os.environ)
         env = {**os.environ, **config["server_env"]}
@@ -2140,6 +2147,24 @@ def run_light_perf(policy_path, assets_map, queue_s):
             argv.extend(["--dataset-name", "random-ids"])
         if os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case":
             worker = REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"
+            bridge = REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"
+            is_prefill = case["threshold"]["metric"] in (
+                "prefill_throughput",
+                "input_throughput",
+            )
+            if is_prefill:
+                prefill = handoff / str(index)
+            if prefill is not None:
+                role = "prefill" if is_prefill else "decode"
+                argv = [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(bridge),
+                    role,
+                    str(prefill),
+                    *argv,
+                ]
             argv = ["bash", str(worker), case_id, *argv]
         try:
             with log_path.open("wb") as log:
@@ -2164,6 +2189,8 @@ def run_light_perf(policy_path, assets_map, queue_s):
         passed, measurements = check_one_batch_results(
             output, case, engine=config["benchmark_engine"]
         )
+        if not passed:
+            prefill = None
         results[case_id] = {
             "passed": passed,
             "config_digest": config["config_digest"],
