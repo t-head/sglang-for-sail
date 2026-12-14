@@ -699,7 +699,7 @@ def fused_sigmoid_gating_delta_rule_update(
 
     # SAIL PLA CUDA kernel supports lower_bound (KDA safe gate); only ReplaySSM ring needs Triton fallback
     #
-    # aone 87036227 (ROOT CAUSE, 3rd round): the SAIL mega kernel reads the SSM
+    # the SAIL mega kernel reads the SSM
     # state through hard-typed float pointers -- launch_ppu_mega_cfg<T, ...> in
     # pla/decode/_C.so takes `float const*` for the state while q/k/v/a/b stay
     # `void const*` (dtype-templated). The state is therefore Float32-ONLY.
@@ -724,14 +724,14 @@ def fused_sigmoid_gating_delta_rule_update(
             f"USE PPU SAIL CUDA PLA kernel: fused_sigmoid_gating_delta_rule_forward_k_last"
         )
 
-        # aone 87036227: SAIL PLA 内核仅在 is_kda=True 时接受非 None 的 lower_bound；
+        # SAIL PLA 内核仅在 is_kda=True 时接受非 None 的 lower_bound；
         # GDN(is_kda=False)必须传 None，否则内核 host 端抛
         # RuntimeError: lower_bound is only supported for KDA（传 0.0 也会触发）。
         kda_lower_bound = (
             (lower_bound if lower_bound is not None else 0.0) if is_kda else None
         )
 
-        # aone 87036227 (2nd round REVERTED): pla's host-side check_dt_bias_dtype
+        # pla's host-side check_dt_bias_dtype
         # requires dt_bias to be q's dtype on EVERY path except KDA MTP verify, which
         # reads it as float32. The rule is compiled verbatim into pla/decode/_C.so:
         #   "dt_bias must be <dtype> here (is_kda=N, mtp_verify=N): only KDA MTP
