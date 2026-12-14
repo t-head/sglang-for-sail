@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only regression checks for performance routing through Recipe CI."""
 
+import fnmatch
 import json
 import os
 import re
@@ -201,7 +202,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         cls.nightly = workflow("nightly-test-ppu.yml")
         cls.pr = workflow("pr-test-ppu.yml")
 
-    def caller_needs(self, context):
+    def caller_needs(self, context, *, filter_outputs=None):
         jobs = self.pr["jobs"]
         needs = {name: {"result": "skipped", "outputs": {}} for name in jobs}
         validation = run_step(jobs["lane-validation"]["steps"][0], context)
@@ -216,7 +217,13 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 }
         if job_enabled(jobs["check-changes"], context, needs):
             check_context = job_context(jobs["check-changes"], context, needs)
-            check_context["steps"] = {"filter": {"outputs": {"ppu": "true"}}}
+            check_context["steps"] = {
+                "filter": {
+                    "outputs": filter_outputs
+                    if filter_outputs is not None
+                    else {"ppu": "true"}
+                }
+            }
             needs["check-changes"] = {
                 "result": "success",
                 "outputs": {
@@ -369,6 +376,40 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         == 0,
                         lane == "e2e-perf",
                     )
+
+    def test_release_push_checks_only_changes_in_that_push(self):
+        jobs = self.pr["jobs"]
+        inputs = step(jobs["check-changes"], "filter")["with"]
+        filters = yaml.safe_load(inputs["filters"])
+        release = "refs/heads/release/v1.0.0"
+        for path, ref, protected, expected in (
+            ("sgl-kernel/csrc/example.cu", release, True, True),
+            ("python/sglang/srt/model_executor/model_runner.py", release, True, True),
+            ("README.md", release, True, False),
+            ("sgl-kernel/csrc/example.cu", release, False, False),
+            ("sgl-kernel/csrc/example.cu", "refs/heads/main", True, False),
+        ):
+            with self.subTest(path=path, ref=ref, protected=protected):
+                context = caller_context(event="push")
+                context["github"].update(ref=ref, ref_protected=protected)
+                before = "b" * 40
+                context["github"]["event"]["before"] = before
+                pinned = ref == release and protected
+                self.assertEqual(
+                    rendered(inputs["base"], context), before if pinned else ""
+                )
+                self.assertEqual(
+                    rendered(inputs["ref"], context), SHA if pinned else ""
+                )
+                outputs = {
+                    name: str(
+                        any(fnmatch.fnmatchcase(path, pat) for pat in patterns)
+                    ).lower()
+                    for name, patterns in filters.items()
+                }
+                needs = self.caller_needs(context, filter_outputs=outputs)
+                for job in ("ppu-fast-sanity", "ppu-light-perf"):
+                    self.assertEqual(job_enabled(jobs[job], context, needs), expected)
 
     def test_light_perf_push_routing_and_required_result(self):
         caller = self.pr["jobs"]["ppu-light-perf"]
