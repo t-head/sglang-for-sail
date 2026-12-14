@@ -121,7 +121,11 @@ def delete_branch(root, event):
 def protected_scope():
     event = os.environ.get("GITHUB_EVENT_NAME")
     if event == "pull_request_target":
-        base = os.environ.get("GITHUB_BASE_REF")
+        # Older callers only provide the event base. An explicitly empty gate
+        # output means the protected snapshot could not be identified.
+        base = os.environ.get(
+            "PPU_CI_PR_TARGET_BRANCH", os.environ.get("GITHUB_BASE_REF")
+        )
         ref = f"refs/heads/{base}" if base else ""
     elif event == "push" or (
         event == "workflow_dispatch"
