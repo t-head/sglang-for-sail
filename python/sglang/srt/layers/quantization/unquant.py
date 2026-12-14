@@ -1119,6 +1119,22 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
+def try_ppu_engram_wkv_bf16(
+    layer: torch.nn.Module, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Use the default SAIL BF16 GEMM for an eligible Engram WKV projection."""
+    if (
+        _PPU_BF16_DENSE_DEVICE_SM == 89
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+        and _is_k_major_bf16_dense(x, layer.weight, layer.bias)
+    ):
+        return _ppu_bf16_dense_linear(x, layer.weight)
+    return None
+
+
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
