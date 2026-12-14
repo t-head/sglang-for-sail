@@ -68,6 +68,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import try_ppu_engram_wkv_bf16
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1858,7 +1859,15 @@ class Engram(nn.Module):
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
             return x
-        kv, _ = self.wkv(emb.flatten(-2))
+        wkv_input = emb.flatten(-2)
+        kv = None
+        if (
+            envs.SGLANG_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.get()
+            and not torch.compiler.is_compiling()
+        ):
+            kv = try_ppu_engram_wkv_bf16(self.wkv, wkv_input)
+        if kv is None:
+            kv, _ = self.wkv(wkv_input)
         image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
