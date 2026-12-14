@@ -3252,10 +3252,9 @@ class DeepseekV4AttnBackend(
         cp_sparse_prefill = (
             cp_active
             and (
-                (self.is_dsv41 and get_platform().is_sm90)
+                (self.is_dsv41 and get_platform().is_sm90 and not self.mega_attn)
                 or (is_sail() and can_dsa_prefill_cp_interleave(forward_batch))
             )
-            and not self.mega_attn
             and self.token_to_kv_pool.request_window is None
             and isinstance(
                 forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
