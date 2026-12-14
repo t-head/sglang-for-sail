@@ -19,7 +19,7 @@ _SCORING_FUNC_MAP = {
 }
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["M"])
 def _router_triton_kernel(
     scores_ptr,  # [M, N] raw logits, fp32/fp16/bf16 (upcast to fp32 on load)
     bias_ptr,  # [N]    fp32/fp16/bf16 (upcast to fp32 on load)

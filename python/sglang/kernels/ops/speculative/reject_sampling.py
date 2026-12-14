@@ -678,6 +678,7 @@ def chain_speculative_sampling_triton(
     deterministic,  # not used
     *,
     block_verification: bool = False,
+    warmup_both: bool = False,
 ):
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
@@ -707,7 +708,10 @@ def chain_speculative_sampling_triton(
             block_v=block_v,
             num_warps=num_warps,
         ):
-            return
+            # Warmup uses private one-hot inputs on the same stream. Also
+            # prepare the classic kernel used by batches that fill the SMs.
+            if not warmup_both:
+                return
 
     grid = (batch_size,)
     speculative_sampling_classic_kernel[grid](
