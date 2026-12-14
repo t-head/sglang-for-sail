@@ -20,6 +20,75 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
+def test_native_prefill_workspace_dtype_invalidates_compressed_head():
+    """Exercise routing and reuse independently of the Native Mega callable."""
+    backend_instance = object.__new__(backend.DeepseekV4AttnBackend)
+    backend_instance.native_fp8 = True
+    backend_instance.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(torch.device("cpu"))
+    backend_instance._forward_mega_prefill = lambda **kwargs: kwargs["kv"]
+    extra = torch.full((1, 1, WORKSPACE_DIM), 2, dtype=torch.bfloat16)
+    swa = torch.full_like(extra, 3)
+    token_ids = torch.zeros(1, dtype=torch.int32)
+    indices = torch.zeros((1, 2), dtype=torch.int32)
+    lengths = torch.full((1,), 2, dtype=torch.int32)
+    layout = [backend.KVLayout.UNIFORM_FP8]
+    pool = NS(
+        get_swa_key_layout=lambda: layout[0],
+        get_swa_key_buffer_radix=lambda _: swa,
+        get_extra_key_layout=lambda _: layout[0],
+        get_extra_key_buffer=lambda _: extra,
+        get_extra_key_page_size=lambda _: 1,
+    )
+    backend_instance.forward_metadata = NS(
+        sparse_prefill_cache=NS(
+            swa_token_ids=token_ids,
+            swa_page_size=1,
+            layer_inputs=lambda *_: (token_ids, indices, lengths),
+        )
+    )
+    metadata = NS(positions=torch.zeros(1, dtype=torch.int32))
+    parallel = NS(attn_dp_size=8, moe_ep_size=8, attn_tp_size=1, attn_cp_size=1)
+    q = torch.empty((1, 1, 1, WORKSPACE_DIM), dtype=torch.bfloat16)
+    sources = []
+
+    def dequant(src, ids, *, out, **kwargs):
+        sources.append("swa" if src is swa else "extra")
+        out.copy_(src.index_select(0, ids.long()).to(out.dtype))
+
+    expected = torch.tensor([2.0, 3.0])
+    with (
+        patch.object(backend, "_is_sail", True),
+        patch.object(backend, "get_parallel", return_value=parallel),
+        patch.object(backend, "is_cp_active", return_value=False),
+        patch.object(backend, "dequantize_k_cache_paged_dsv4", side_effect=dequant),
+    ):
+        for fmt, dtype, expected_sources in (
+            (backend.KVLayout.UNIFORM_FP8, torch.float8_e4m3fn, ["extra", "swa"]),
+            (backend.KVLayout.UNIFORM_FP8, torch.float8_e4m3fn, ["swa"]),
+            (backend.KVLayout.V41, torch.bfloat16, ["extra", "swa"]),
+            (backend.KVLayout.UNIFORM_FP8, torch.float8_e4m3fn, ["extra", "swa"]),
+        ):
+            layout[0] = fmt
+            sources.clear()
+            workspace = backend_instance._forward_prefill_sparse(
+                q, 0, 1, NS(), pool, metadata, torch.zeros(1), cos_sin_cache=torch.zeros(1)
+            )
+            assert workspace.dtype == dtype
+            assert torch.equal(workspace.float()[:, 0, 0], expected)
+            assert sources == expected_sources
+
+        # The format stays uniform FP8; unsupported topology alone must
+        # select BF16 and must not reuse the previous E4M3 compressed rows.
+        parallel.attn_dp_size = 4
+        sources.clear()
+        workspace = backend_instance._forward_prefill_sparse(
+            q, 0, 1, NS(), pool, metadata, torch.zeros(1), cos_sin_cache=torch.zeros(1)
+        )
+        assert workspace.dtype == torch.bfloat16
+        assert torch.equal(workspace.float()[:, 0, 0], expected)
+        assert sources == ["extra", "swa"]
+
+
 def test_shared_compressed_dequant_lifetime():
     device = "cuda"
     obj = object.__new__(backend.DeepseekV4AttnBackend)
