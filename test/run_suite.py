@@ -30,6 +30,9 @@ HW_MAPPING = {
     "mlu": HWBackend.MLU,
 }
 
+PPU_UNIT_SUITE = "extra-test-1-gpu-ppu"
+PPU_810E_UNIT_SUITE = "extra-test-1-gpu-ppu-810e"
+
 # Per-commit test suites. On a PR, NVIDIA and AMD base suites run with `run-ci`;
 # their extra-* suites and every other hardware's suites also need that
 # hardware's `run-ci-<hw>-extra` label (scripts/ci/opt_in_ci_tiers.json).
@@ -137,7 +140,8 @@ PER_COMMIT_SUITES = {
         "extra-e2e-test-mps",
     ],
     HWBackend.PPU: [
-        "extra-test-1-gpu-ppu",
+        PPU_UNIT_SUITE,
+        PPU_810E_UNIT_SUITE,
         "extra-test-2-gpu-ppu-sm80",
     ],
     HWBackend.MLU: [

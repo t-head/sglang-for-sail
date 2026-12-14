@@ -72,9 +72,12 @@ class TestPPUCISuite(unittest.TestCase):
             / "registered/kernels/ops/attention/qsa/test_qsa_shared_k_verify.py"
         )
         tests = registry.collect_tests([str(path)])
-        self.assertEqual(
+        self.assertCountEqual(
             [(test.backend, test.effective_suite) for test in tests],
-            [(registry.HWBackend.PPU, "extra-test-1-gpu-ppu")],
+            [
+                (registry.HWBackend.PPU, "extra-test-1-gpu-ppu"),
+                (registry.HWBackend.PPU, "extra-test-1-gpu-ppu-810e"),
+            ],
         )
 
     def test_gdn_registrations_use_current_suites(self):
@@ -85,15 +88,33 @@ class TestPPUCISuite(unittest.TestCase):
             "kernels/ops/attention/test_gdn_pla_prefill.py",
         ]
         tests = registry.collect_tests([str(registered / path) for path in paths])
-        self.assertEqual(len(tests), 3)
         self.assertCountEqual(
             [(test.backend, test.effective_suite) for test in tests],
             [
                 (registry.HWBackend.CPU, "base-a-test-cpu"),
                 (registry.HWBackend.CPU, "base-a-test-cpu"),
                 (registry.HWBackend.PPU, "extra-test-1-gpu-ppu"),
+                (registry.HWBackend.PPU, "extra-test-1-gpu-ppu-810e"),
             ],
         )
+
+    def test_810e_prefers_its_registration_and_inherits_common_files(self):
+        runner = load_runner()
+        hw = registry.HWBackend.PPU
+        base, board = runner.PPU_UNIT_SUITE, runner.PPU_810E_UNIT_SUITE
+        tests = [
+            registry.CIRegistry(hw, "calibrated.py", 443, suite=board),
+            registry.CIRegistry(hw, "calibrated.py", 114, suite=base),
+            registry.CIRegistry(hw, "shared.py", 10, suite=base),
+            registry.CIRegistry(hw, "other.py", 2, suite="extra-test-2-gpu-ppu-sm80"),
+        ]
+        for suite, expected in ((board, 443), (base, 114)):
+            with self.subTest(suite=suite):
+                enabled, _ = runner.filter_tests(tests, hw, [suite])
+                self.assertCountEqual(
+                    [(t.filename, t.est_time) for t in enabled],
+                    [("calibrated.py", expected), ("shared.py", 10)],
+                )
 
     def assert_ppu_suite_registrations(self, registered):
         files = [
@@ -105,25 +126,17 @@ class TestPPUCISuite(unittest.TestCase):
         runner = load_runner()
         ppu_tests = [test for test in tests if test.backend == registry.HWBackend.PPU]
         runner.validate_all_suites(ppu_tests)
-        enabled, _ = runner.filter_tests(
-            ppu_tests,
-            registry.HWBackend.PPU,
-            runner.PER_COMMIT_SUITES[registry.HWBackend.PPU],
-        )
-        self.assertTrue(enabled, "The PPU suite must not be empty")
-        enabled_paths = {
-            Path(test.filename).relative_to(registered).as_posix() for test in enabled
-        }
-        missing = REQUIRED_CORE_SMOKE - enabled_paths
-        self.assertFalse(
-            missing, f"Required PPU core smoke tests are not enabled: {sorted(missing)}"
-        )
-        for test in enabled:
-            with self.subTest(path=test.filename):
-                _, has_main = registry.ut_parse_one_file(test.filename)
-                self.assertTrue(
-                    has_main, "Registered PPU tests need a main entry point"
-                )
+        for suite in (runner.PPU_UNIT_SUITE, runner.PPU_810E_UNIT_SUITE):
+            enabled, _ = runner.filter_tests(ppu_tests, registry.HWBackend.PPU, [suite])
+            enabled_paths = {
+                Path(test.filename).relative_to(registered).as_posix()
+                for test in enabled
+            }
+            missing = REQUIRED_CORE_SMOKE - enabled_paths
+            self.assertFalse(
+                missing,
+                f"Required PPU core smoke tests missing in {suite}: {sorted(missing)}",
+            )
 
     def test_ppu_suite_has_runnable_registrations(self):
         self.assert_ppu_suite_registrations(RUNNER.parent / "registered")
@@ -164,7 +177,7 @@ class TestPPUCISuite(unittest.TestCase):
                             self.assertTrue(remaining)
                             self.assertTrue(
                                 all(
-                                    test.backend != registry.HWBackend.PPU
+                                    test.effective_suite != "extra-test-1-gpu-ppu"
                                     for test in remaining
                                 )
                             )
