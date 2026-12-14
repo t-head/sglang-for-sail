@@ -40,7 +40,8 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b
 # backend-specific: the gfx950 builds of the V4.1 row quantizers, the dequant NaN
 # canonicalization and the query rope in the K launch exist only on HIP
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
-register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=131.5, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=217, suite="extra-test-1-gpu-ppu-810e")
 
 V41_LAYOUTS = (
     KVLayout.V41,
