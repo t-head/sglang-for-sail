@@ -94,6 +94,44 @@ class TestMegaWoA(CustomTestCase):
                 with self.assertRaises(ValueError):
                     prepare_sail_wo_a(weight, self.scale, 2, 4)
 
+    def test_ordinary_wo_a_uses_current_checkpoint_storage(self):
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+        method = object.__new__(W8A8Fp8LinearMethod)
+        method.quantization_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+        layer = SimpleNamespace(
+            wo_a_fp8=True,
+            n_local_heads=64,
+            n_local_groups=8,
+            o_lora_rank=1,
+            head_dim=512,
+            wo_a=SimpleNamespace(
+                quant_method=method, weight=self.weight.t(), weight_scale=self.scale
+            ),
+            wo_b=SimpleNamespace(deepgemm_mxfp8_input=False),
+        )
+
+        get_views = deepseek_v4.MQALayer._get_mega_q8_ordinary_wo_a
+        for raw_weight in (self.weight, self.weight.view(torch.uint8).clone().view(self.weight.dtype)):
+            layer.wo_a.weight = raw_weight.t()
+            weight, scale, recipe = get_views(layer, raw_weight.device)
+            self.assertEqual(weight.data_ptr(), raw_weight.data_ptr())
+            self.assertEqual(scale.data_ptr(), self.scale.data_ptr())
+            self.assertTrue(torch.equal(weight.view(torch.uint8).view(8, 4096),
+                                        raw_weight.view(torch.uint8)))
+            self.assertEqual(recipe, (1, 1, 4096))
+
+        layer.wo_a.weight = layer.wo_a.weight.contiguous()
+        self.assertIsNone(get_views(layer, self.weight.device))
+        layer.wo_a.weight = self.weight.t()
+
+        for attr in ("quant_method", "weight", "weight_scale"):
+            with self.subTest(absent=attr):
+                value = getattr(layer.wo_a, attr)
+                delattr(layer.wo_a, attr)
+                self.assertIsNone(get_views(layer, self.weight.device))
+                setattr(layer.wo_a, attr, value)
+
     def test_setup_reload_preserves_graph_buffer_addresses(self):
         layer = SimpleNamespace(
             use_mega_attention=True,

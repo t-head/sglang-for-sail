@@ -851,6 +851,18 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.sail_mega_q8_prefill",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.mega_q8_prefill:flash_mla_mega_q8_prefill",
+        # SAIL uses the CUDA interface. The backend additionally checks
+        # is_sail, d_v=512 and the quantized FlashMLA wheel at startup.
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
         op="attention.sail_deep_select_ragged",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.dsa.deep_select:topk_transform_ragged",

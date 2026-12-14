@@ -267,13 +267,15 @@ def pack_query_reference(q, padded_heads):
 class _MegaQueryLayer:
     head_dim = 512
     mega_wq_b_permuted = False
+    mega_q8_prefill = False
     _forward_mega = MQALayer._forward_mega
 
     def __init__(self):
         self.packed = []
 
     def _mega_core(
-        self, q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=False
+        self, q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=False,
+        mega_q_head_major=False,
     ):
         self.packed.append(q.clone())
         return q
@@ -303,7 +305,9 @@ def poison_allocator(rows, padded_heads):
 
 
 def forward(layer, backend, q, padded_heads, mode=ForwardMode.DECODE):
-    forward_batch = SimpleNamespace(forward_mode=mode)
+    forward_batch = SimpleNamespace(
+        forward_mode=mode, _original_forward_mode=None, tbo_parent_token_range=None
+    )
     return layer._forward_mega(q, padded_heads, None, forward_batch, backend)
 
 

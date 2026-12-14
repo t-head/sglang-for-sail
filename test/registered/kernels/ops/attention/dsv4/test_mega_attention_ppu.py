@@ -150,7 +150,117 @@ class TestMegaAttentionPpu(CustomTestCase):
         )
         return out_fp8, out_sf
 
+    def test_q8_projection_partial_reload(self):
+        from sglang.srt.models import deepseek_v4 as model
+        from sglang.srt.layers.quantization.w8a8_fp8 import (
+            W8A8Fp8Config,
+            W8A8Fp8LinearMethod,
+        )
+
+        method = W8A8Fp8LinearMethod(W8A8Fp8Config(is_checkpoint_fp8_serialized=True))
+        config = SimpleNamespace(dsv4_prefill_backend=model.DSV4_MEGA_Q8_PREFILL_BACKEND)
+        rows = HEADS * HEAD_DIM
+        for mode in ("prefill", "decode"):
+            linear = torch.nn.Module()
+            linear.quant_method = method
+            linear.weight = torch.nn.Parameter(
+                torch.zeros(rows, 16, device="cuda", dtype=torch.float8_e4m3fn),
+                requires_grad=False,
+            )
+            linear.weight_scale = torch.nn.Parameter(
+                torch.ones(rows, 1, device="cuda"), requires_grad=False
+            )
+            layer = SimpleNamespace(
+                use_mega_attention=True, n_local_heads=HEADS, head_dim=HEAD_DIM,
+                n_local_groups=GROUPS, q_lora_rank=16, o_lora_rank=1, wq_b=linear,
+                mega_wo_a=None, mega_q8_prefill=False, mega_wq_b_permuted=False,
+                wo_a=SimpleNamespace(weight=torch.ones(GROUPS, 4096, device="cuda",
+                                                       dtype=torch.bfloat16)),
+                _wq_b_uses_flashinfer_mxfp8=lambda: False,
+            )
+            layer._wq_b_is_ppu_per_channel_fp8 = lambda: model.MQALayer._wq_b_is_ppu_per_channel_fp8(layer)
+            with (
+                patch.object(model, "get_exec", return_value=SimpleNamespace(kernel=config)),
+                patch.object(model, "get_disagg", return_value=SimpleNamespace(disaggregation_mode=mode)),
+            ):
+                model.MQALayer.setup_mega_attention(layer)
+                method.process_weights_after_loading(linear)
+                self.assertEqual(linear.weight.shape, (16, rows))
+                model.MQALayer.setup_mega_attention(layer)
+                self.assertEqual(layer.mega_q8_prefill, mode == "prefill")
+                self.assertEqual(layer.mega_wq_b_permuted, mode == "decode")
+
+    def test_q8_prefill_projected_outputs(self):
+        from flash_mla import flash_mla_sparse_quantized_fwd
+        from sglang.kernels.ops.attention.dsv4.mega_q8_prefill import (
+            OrdinaryQ8PrefillOutput,
+            flash_mla_mega_q8_prefill,
+        )
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+        )
+
+        q, kv, indices, lens, positions, sink = _make_attention_inputs(SWA_WINDOW, 17)
+        # Padded positions use the identity rotation.
+        positions[::17] = 0
+        freq = self.freqs_cis[positions.cpu().long()]
+        for heads in (64, 128):
+            groups = heads // 8
+            query = q.repeat(1, heads // HEADS, 1)
+            args = dict(kv=kv, indices=indices, topk_length=lens,
+                        attn_sink=sink.repeat(heads // HEADS), sm_scale=self.scale)
+            rotated = _rope_cpu(query.cpu().float(), freq, False).bfloat16().cuda()
+            ref, _, _ = flash_mla_sparse_quantized_fwd(
+                q=rotated, quantization=None, d_v=HEAD_DIM, compute_aux=False, **args
+            )
+            reference = _rope_cpu(ref.float().cpu(), freq, True).reshape(TOKENS, groups, -1)
+            weights = torch.randn(groups, 32, 4096, generator=torch.Generator().manual_seed(91))
+            expected = torch.einsum("tgd,grd->tgr", reference, weights)
+            for ordinary in (True, False):
+                with self.subTest(heads=heads, ordinary=ordinary):
+                    output = flash_mla_mega_q8_prefill(
+                        q=query.clone(), positions=positions, cos_sin_cache=self.cos_sin,
+                        ordinary_output_layout=ordinary, **args
+                    )
+                    plain = ordinary and heads == 64
+                    self.assertEqual(isinstance(output, OrdinaryQ8PrefillOutput), plain)
+                    values, scales = output
+                    projected = torch.einsum(
+                        "tgd,grd->tgr", values.float().cpu() * scales.cpu(),
+                        weights if plain else interleave_output_columns(weights)
+                    )
+                    self.assertGreater(_cos(projected, expected), MIN_COS)
+                    self.assertLess(_rel(projected, expected), MAX_REL_ONE_FP8)
+
+    def test_full_graph_keeps_native_mega(self):
+        from sglang.srt.models import deepseek_v4 as model
+
+        modes = []
+        layer = SimpleNamespace(
+            mega_wq_b_permuted=False,
+            mega_q8_prefill=True,
+            _mega_core=lambda *a, **kw: modes.append(kw["mega_q_head_major"]),
+        )
+        batch = SimpleNamespace(
+            forward_mode=model.ForwardMode.EXTEND,
+            _original_forward_mode=None,
+            tbo_parent_token_range=None,
+        )
+        q = torch.zeros((2, HEADS, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+        backend = SimpleNamespace(packed_query_buffer=lambda **kw: torch.empty_like(q))
+        with (
+            patch.object(model, "is_cp_active", return_value=False),
+            patch.object(model, "get_is_capture_mode", return_value=False),
+            patch.object(model, "is_in_tc_piecewise_cuda_graph", return_value=False),
+            patch.object(model, "is_in_breakable_cuda_graph", return_value=False),
+            patch.object(model, "get_tc_piecewise_forward_context") as context,
+        ):
+            for context.return_value in (None, SimpleNamespace(full_graph=True)):
+                model.MQALayer._forward_mega(layer, q, HEADS, None, batch, backend)
+        self.assertEqual(modes, [True, False])
+
     def test_wq_b_row_permutation(self):
+        from sglang.srt.environ import envs
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
             interleave_query_rows,
         )
@@ -193,6 +303,48 @@ class TestMegaAttentionPpu(CustomTestCase):
         expected = expected.transpose(1, 2).reshape(-1, out_rows)
         self.assertGreater(_cos(actual, expected), MIN_COS)
         self.assertLess(_rel(actual, expected), MAX_REL_ONE_FP8)
+
+    def test_q8_ordinary_output_jit_matches_separate_kernels(self):
+        from sglang.kernels.ops.attention.dsv4.mega_q8_prefill import (
+            _jit_mega_q8_ordinary_output_module,
+        )
+        from sglang.kernels.ops.attention.dsv4.norm_rope import fused_rope_inplace
+        from sglang.kernels.ops.attention.dsv4.rope import (
+            precompute_cos_sin_table,
+            precompute_freqs_cis,
+        )
+        from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+        rows = 17
+        generator = torch.Generator().manual_seed(471121)
+        data = (torch.randn(rows, HEADS, HEAD_DIM, generator=generator) * 0.08).bfloat16()
+        data[0, :8].zero_()
+        data[0, 0, 0] = 0.03125
+        data[0, 0, -64] = 0.00099945068359375
+        data[0, 0, -63] = 0.00159454345703125
+        data[0, 8:16].zero_()
+        data[0, 8, 0] = -3e-13
+        data[0, 16:24].zero_()
+        data = data.cuda()
+        positions = torch.arange(1, rows + 1, device="cuda")
+        rope_args = (ROPE_DIM, 128, 0, 10000, 1.0, 32, 1)
+        freqs = precompute_freqs_cis(*rope_args).cuda()
+        table = precompute_cos_sin_table(*rope_args).cuda()
+
+        reference = data.clone()
+        fused_rope_inplace(reference[..., -ROPE_DIM:], None, freqs, positions, inverse=True)
+        fp8, scale = sglang_per_token_quant_fp8(reference.reshape(rows * GROUPS, -1))
+        result = torch.empty_like(fp8.reshape(rows, GROUPS, -1))
+        result_scale = torch.empty_like(scale.reshape(rows, GROUPS, 1))
+        _jit_mega_q8_ordinary_output_module().quantize_output(
+            data, positions.to(torch.int32), table, result, result_scale
+        )
+        self.assertTrue(
+            torch.equal(fp8.view(torch.uint8), result.view_as(fp8).view(torch.uint8))
+        )
+        self.assertTrue(
+            torch.equal(scale.view(torch.int32), result_scale.view_as(scale).view(torch.int32))
+        )
 
     def test_attention_output(self):
         for kind, topk in LAYER_KINDS:
