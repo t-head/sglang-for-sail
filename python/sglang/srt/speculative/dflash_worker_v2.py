@@ -660,6 +660,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker = None
             self.draft_model_runner = None
             self.draft_model = None
+            self._info_dumper = None
             return
         # The earlier stages returned above: the load must join no all-rank collective.
         load_group = get_pp_stage_load_group()
@@ -1004,6 +1005,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._verify_planner.set_forced_budget_frac(frac)
 
     def dump_info_records(self) -> Optional[dict]:
+        if self._info_dumper is None:
+            return None
         dumped = self._info_dumper.dump()
         if dumped is not None:
             dumped["simulate_acc_len"] = (
@@ -1012,7 +1015,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         return dumped
 
     def clear_info_records(self) -> None:
-        self._info_dumper.clear()
+        if self._info_dumper is not None:
+            self._info_dumper.clear()
 
     def _prepare_megakernel_sampled_accept(self):
         target_lp = self._target_logits_processor
