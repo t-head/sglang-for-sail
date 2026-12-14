@@ -287,6 +287,15 @@ class DeepseekV41Indexer(nn.Module):
         """freqs per token, or the whole table with positions (gathered inside the
         fused RoPE launch)."""
         q, _ = self.wq_b(q_lora)
+        return self.rope_queries(q, freqs, positions)
+
+    def rope_queries(
+        self,
+        q: torch.Tensor,
+        freqs: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Apply the same indexer RoPE to a pre-projected BF16 Q."""
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         if self.use_int8:
             return rope_tail(

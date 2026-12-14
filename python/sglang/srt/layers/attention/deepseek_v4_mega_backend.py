@@ -8,7 +8,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
+from sglang.srt.layers.attention.deepseek_v4_backend import (
+    DSV4AttnMetadata,
+    DeepseekV4AttnBackend,
+)
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_disagg, get_exec, max_prefill_buffer_tokens
@@ -173,6 +176,50 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             return False
         gather_tokens = int(forward_batch.seq_lens_cpu.sum()) // compress_ratio
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
+
+    def native_q_projection_positions(
+        self, batch, layer_id, ratio, rows, *, fused_qkv=False
+    ):
+        # Use the exact int32 position table the consumer uses, including graph
+        # padding. Fused QKV shares this table with the KV store only for
+        # fixed-width Verify, where live positions are prefix_len + block offset.
+        if (
+            batch is None
+            or not batch.forward_mode.is_target_verify()
+            or rows != (256 if fused_qkv else 1024)
+            or (fused_qkv and batch.ragged_verify_layout is not None)
+            or not getattr(self, "native_fp8", False)
+            or self.trtllm_attn
+            or self.is_dspark_draft
+            or ratio not in (0, 1, 2)
+        ):
+            return None
+        core = getattr(self.forward_metadata, "core_attn_metadata", None)
+        if not isinstance(core, DSV4AttnMetadata) or core.positions is None:
+            return None
+        pos = core.positions
+        if pos.shape != (rows,) or pos.dtype != torch.int32 or not pos.is_contiguous():
+            return None
+        pool = self.token_to_kv_pool
+        main = pool.get_swa_key_buffer_radix(layer_id)
+        if pool.get_swa_key_bytes_per_token() != HEAD_DIM or main.stride() != (
+            pool.get_swa_key_page_size() * HEAD_DIM,
+            1,
+        ):
+            return None
+        width = (core.swa_page_indices.shape[-1] + 63) // 64
+        if ratio:
+            extra = pool.get_extra_key_buffer(layer_id)
+            ids = core.sparse_page_indices(ratio)
+            if (
+                ids is None
+                or pool.get_extra_key_bytes_per_token(layer_id) != HEAD_DIM
+                or extra.stride()
+                != (pool.get_extra_key_page_size(layer_id) * HEAD_DIM, 1)
+            ):
+                return None
+            width += (ids.shape[-1] + 63) // 64
+        return pos if width <= 12 else None
 
     def _forward_mega_decode(
         self,
