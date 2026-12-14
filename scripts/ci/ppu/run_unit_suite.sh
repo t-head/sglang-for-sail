@@ -13,7 +13,7 @@ case "$backend" in
     ppu)
         suite=extra-test-1-gpu-ppu
         shard_count=${4:-$(<"$(dirname -- "$0")/ppu_unit_shard_count")}
-        [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
+        [[ "$shard_count" =~ ^(2|4|8)$ ]] || exit 2
         ;;
     *) exit 2 ;;
 esac
