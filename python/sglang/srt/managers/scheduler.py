@@ -72,6 +72,10 @@ from torch.distributed import barrier
 if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
+    from sglang.srt.managers.scheduler_components.decode_benchmark import (
+        DecodeBenchmarkConfig,
+        SchedulerDecodeBenchmark,
+    )
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 try:
@@ -517,6 +521,7 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    decode_benchmark: Optional["SchedulerDecodeBenchmark"] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -2354,6 +2359,8 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+            if self.decode_benchmark is not None:
+                local_reqs.extend(self.decode_benchmark.poll())
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
@@ -7128,6 +7135,8 @@ def run_scheduler_process(
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
+    *,
+    decode_benchmark_config: Optional["DecodeBenchmarkConfig"] = None,
 ):
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
@@ -7168,6 +7177,7 @@ def run_scheduler_process(
 
     # Create a scheduler and run the event loop
     scheduler = None
+    benchmark = None
     hit_exception = False
     try:
         scheduler = Scheduler(server_args, port_args)
@@ -7177,6 +7187,19 @@ def run_scheduler_process(
 
         # Build host mirror for EPLB async expert weight updates
         scheduler.tp_worker.model_runner.build_eplb_async_host_mirror()
+
+        if decode_benchmark_config is not None:
+            from sglang.srt.managers.scheduler_components.decode_benchmark import (
+                SchedulerDecodeBenchmark,
+            )
+
+            benchmark = SchedulerDecodeBenchmark(
+                scheduler, decode_benchmark_config, get_parallel().attn_dp_rank
+            )
+            scheduler.decode_benchmark = benchmark
+            scheduler.metrics_reporter.decode_benchmark = benchmark
+            scheduler.output_streamer.decode_benchmark = benchmark
+            benchmark.emit("ready")
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
@@ -7210,6 +7233,10 @@ def run_scheduler_process(
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()
+            if benchmark is not None:
+                benchmark.close()
+                if scheduler.gracefully_exit and not hit_exception:
+                    benchmark.emit("exited")
 
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
     if hit_exception:

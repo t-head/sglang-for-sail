@@ -52,6 +52,9 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.decode_benchmark import (
+        SchedulerDecodeBenchmark,
+    )
     from sglang.srt.managers.utils import EmbeddingBatchResult
 
 
@@ -234,6 +237,7 @@ class SchedulerMetricsReporter:
     metrics_collector: Optional[SchedulerMetricsCollector]
     num_retracted_reqs: int = 0
     num_paused_reqs: int = 0
+    decode_benchmark: Optional[SchedulerDecodeBenchmark] = None
 
     def __post_init__(self) -> None:
         self.enable_metrics = self.metrics_collector_context.enable_metrics
@@ -933,7 +937,8 @@ class SchedulerMetricsReporter:
         ):
             return
 
-        gap_latency = time.perf_counter() - self.last_decode_stats_tic
+        step_start = self.last_decode_stats_tic
+        gap_latency = time.perf_counter() - step_start
         self.last_decode_stats_tic = time.perf_counter()
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
 
@@ -947,6 +952,8 @@ class SchedulerMetricsReporter:
             self.step_time_dict[num_running_reqs].append(
                 gap_latency / self.decode_log_interval
             )
+        if self.decode_benchmark is not None:
+            self.decode_benchmark.record_step(batch, step_start, gap_latency)
 
         batch_iter = (
             batch.forward_iter

@@ -52,6 +52,9 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.scheduler_components.decode_benchmark import (
+        SchedulerDecodeBenchmark,
+    )
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
@@ -104,6 +107,7 @@ class SchedulerOutputStreamer:
     # Set when the scheduler first defers a response; see deferred_output.
     defer_outputs: bool = False
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    decode_benchmark: Optional[SchedulerDecodeBenchmark] = None
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
     enable_metrics: bool = field(init=False)
@@ -310,6 +314,8 @@ class SchedulerOutputStreamer:
             if req.finished() and req.finished_output:
                 continue
 
+            if self.decode_benchmark is not None:
+                self.decode_benchmark.record_warm_completion(req)
             acc.accept(req=req)
             self._maybe_log_time_stats(req=req)
 
@@ -336,7 +342,9 @@ class SchedulerOutputStreamer:
             is_idle_batch=is_idle_batch,
         )
         if payload is not None:
-            if self.output_sink is OutputSink.RUST:
+            if self.decode_benchmark is not None:
+                self.decode_benchmark.consume_output(payload)
+            elif self.output_sink is OutputSink.RUST:
                 self.rust_server.push_generation(
                     payload,
                     acc.decode_latencies,
