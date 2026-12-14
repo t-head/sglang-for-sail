@@ -8,14 +8,16 @@ as a per-token x per-channel FP8 einsum.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.utils.device import is_sail
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import get_device_sm, is_sail
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
 HEADS, HEAD_DIM, ROPE_DIM = 64, 512, 64
 GROUPS, O_LORA_RANK, Q_LORA_RANK = 8, 1024, 1280
@@ -103,8 +105,8 @@ def _make_attention_inputs(topk: int, seed: int):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and is_sail(),
-    "PPU MegaAttention (FLASHMLA_FUSED_OUTPUT_CHANNELWISE=1 build)",
+    torch.cuda.is_available() and is_sail() and get_device_sm() == 89,
+    "MegaAttention requires SAIL SM89 with per-token FP32 output scales",
 )
 class TestMegaAttentionPpu(CustomTestCase):
     @classmethod
@@ -152,10 +154,15 @@ class TestMegaAttentionPpu(CustomTestCase):
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
             interleave_query_rows,
         )
+        from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+        from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
         from sglang.srt.layers.quantization.w8a8_fp8 import (
             W8A8Fp8Config,
             W8A8Fp8LinearMethod,
         )
+
+        if not ENABLE_JIT_DEEPGEMM:
+            self.skipTest("PPU channelwise FP8 projection requires DeepGEMM")
 
         torch.manual_seed(0)
         out_rows = HEADS * HEAD_DIM
@@ -173,7 +180,12 @@ class TestMegaAttentionPpu(CustomTestCase):
         for param in (layer.weight, layer.weight_scale):
             param.data.copy_(interleave_query_rows(param.data, HEADS))
         method.process_weights_after_loading(layer)
-        actual = method.apply(layer, x).float().cpu()
+        # Use the PPU channelwise FP8 path and JIT only the shape under test.
+        with (
+            envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", False),
+        ):
+            actual = method.apply(layer, x).float().cpu()
 
         w_cpu = weight.float().cpu() * scale.cpu()
         expected = (x.float().cpu() @ w_cpu.T).view(-1, HEADS, 32, 16)
@@ -188,9 +200,17 @@ class TestMegaAttentionPpu(CustomTestCase):
                 q, kv, indices, lens, positions, sink = _make_attention_inputs(
                     topk, seed=1
                 )
+                original_kv = kv.clone()
                 out_fp8, out_sf = self._mega_attention(
                     q, kv, indices, lens, positions, sink
                 )
+                # CP prefill can reuse this BF16 compressed prefix across layers.
+                self.assertTrue(
+                    torch.equal(kv.view(torch.int16), original_kv.view(torch.int16))
+                )
+                self.assertEqual(out_fp8.dtype, torch.float8_e4m3fn)
+                self.assertEqual(out_sf.dtype, torch.float32)
+                self.assertEqual(out_sf.shape, (TOKENS, GROUPS, 1))
                 # Dequantize, then undo the [16 tiles][8 heads][32] column order.
                 actual = (out_fp8.float() * out_sf).cpu()
                 actual = (
@@ -203,6 +223,207 @@ class TestMegaAttentionPpu(CustomTestCase):
                 )
                 self.assertGreater(_cos(actual, expected), MIN_COS)
                 self.assertLess(_rel(actual, expected), MAX_REL_ONE_FP8)
+
+    def test_interleave_cp_sparse_prefill_matches_paged_attention(self):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.srt.layers.attention import deepseek_v4_backend as backend
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            DeepseekV4MegaAttnBackend,
+            pack_query,
+        )
+        from sglang.srt.layers.attention.dsa import utils as dsa_utils
+        from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+            SparsePrefillKVBuffer,
+        )
+        from sglang.srt.layers.cp import utils as cp_utils
+        from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
+
+        device = torch.device("cuda")
+        gen = torch.Generator(device=device).manual_seed(17)
+        int32 = dict(device=device, dtype=torch.int32)
+        page_size = 256
+        cp_size, cp_rank = 8, 2
+        strategy = InterleaveCPStrategy(cp_size)
+        seq_lens, extend_lens = [267, 145], [35, 29]
+        num_tokens = sum(extend_lens)
+        req_ids = torch.arange(len(seq_lens), **int32)
+        # The global chunk crosses a request boundary and a KV page boundary.
+        # Both requests have a cached prefix, and physical pages are noncontiguous.
+        pages = torch.tensor([[3, 1], [4, 2]], **int32)
+        req_to_token = (
+            pages[:, :, None] * page_size + torch.arange(page_size, **int32)
+        ).flatten(1)
+        row_requests = req_ids.repeat_interleave(torch.tensor(extend_lens, **int32))[
+            cp_rank::cp_size
+        ].contiguous()
+        positions = torch.cat(
+            [
+                torch.arange(length - extend, length, **int32)
+                for length, extend in zip(seq_lens, extend_lens, strict=True)
+            ]
+        )[cp_rank::cp_size].contiguous()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=strategy.build_metadata(num_tokens, seq_lens, extend_lens),
+            input_ids=torch.zeros(num_tokens, **int32),
+            seq_lens_cpu=torch.tensor(seq_lens),
+            seq_lens=torch.tensor(seq_lens, **int32),
+            extend_seq_lens_cpu=extend_lens,
+            extend_seq_lens=torch.tensor(extend_lens, **int32),
+            req_pool_indices=req_ids,
+        )
+        swa_layout, extra_layout = KVLayout.V41_NEW, KVLayout.V41_FP4_NEW
+        swa_mapping = torch.arange(5 * page_size, device=device)
+
+        def kv_pages(size, layout, quantize):
+            keys = (
+                torch.randn(
+                    5,
+                    size,
+                    HEAD_DIM,
+                    device=device,
+                    generator=gen,
+                    dtype=torch.bfloat16,
+                )
+                / 4
+            )
+            return tq.interleave_pages(
+                quantize(keys), size, layout.data_bytes, layout.scale_bytes
+            )
+
+        # Layers 2 and 3 each share compressed storage with an earlier layer.
+        # Each layer has its own SWA and indexer output.
+        extra = {
+            ratio: kv_pages(
+                page_size // ratio, extra_layout, tq.quantize_k_cache_v41_fp4
+            )
+            for ratio in (1, 2)
+        }
+        swa = [
+            kv_pages(page_size, swa_layout, tq.quantize_k_cache_v41) for _ in range(4)
+        ]
+        pool = Mock(spec=backend.DeepSeekV4TokenToKVPool, request_window=None)
+        pool.full_to_swa_index_mapping = swa_mapping
+        pool.get_swa_key_buffer_radix.side_effect = swa.__getitem__
+        pool.get_swa_key_page_size.return_value = page_size
+        pool.get_swa_key_bytes_per_token.return_value = swa_layout.bytes_per_token
+        pool.get_swa_key_layout.return_value = swa_layout
+        pool.get_extra_key_buffer.side_effect = lambda layer: extra[1 + layer % 2]
+        pool.get_extra_key_page_size.side_effect = lambda layer: (
+            page_size // (1 + layer % 2)
+        )
+        pool.get_extra_key_bytes_per_token.return_value = extra_layout.bytes_per_token
+        pool.get_extra_key_layout.return_value = extra_layout
+        pool.source_layer_of.side_effect = lambda layer: layer % 2
+
+        core = backend.DSV4AttnMetadata(
+            page_size=page_size,
+            page_table=pages[row_requests.long()],
+            raw_out_loc=req_to_token[row_requests.long(), positions.long()],
+            cuda_int32_kwargs=int32,
+            seq_lens_casual=positions + 1,
+            positions_casual=positions,
+            swa_page_indices=backend.BuildCausalSwaPageIndices.execute(
+                req_to_token=req_to_token,
+                full_to_swa_mapping=swa_mapping,
+                req_pool_indices_repeated=row_requests,
+                seq_lens_casual=positions + 1,
+                swa_window=SWA_WINDOW,
+                page_index_aligned_size=64,
+            ),
+            swa_topk_lengths=torch.full_like(positions, SWA_WINDOW),
+            index_topk=INDEX_TOPK,
+            present_ratios=(1, 2),
+            low_ratios=(1, 2),
+        )
+
+        class MegaBackend(DeepseekV4MegaAttnBackend):
+            def __init__(self):
+                self.mtp_enabled = self.trtllm_attn = False
+                self.is_dsv41 = self._swa_interleaved = True
+                self.is_dspark_draft = False
+                self.dsv4_prefill_backend = "auto"
+
+        obj = MegaBackend()
+        obj.softmax_scale = self.scale
+        obj.req_to_token = req_to_token
+        obj.token_to_kv_pool = pool
+        obj.forward_metadata = backend.DSV4Metadata(core, indexer_metadata=None)
+        obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(device)
+        obj.shared_compressed_prefill_workspaces = {
+            ratio: SparsePrefillKVBuffer(device) for ratio in extra
+        }
+        q = pack_query(
+            torch.randn(
+                positions.numel(),
+                HEADS,
+                HEAD_DIM,
+                device=device,
+                generator=gen,
+                dtype=torch.bfloat16,
+            )
+            / 4,
+            HEADS,
+        )
+        sink = torch.zeros(HEADS, device=device)
+        parallel = SimpleNamespace(
+            attn_cp_rank=cp_rank, attn_cp_size=cp_size, attn_tp_size=1
+        )
+        compressed_positions = torch.arange(INDEX_TOPK, **int32)
+        with (
+            patch.object(cp_utils, "get_cp_strategy", return_value=strategy),
+            patch.object(dsa_utils, "is_dsa_prefill_cp_interleave", return_value=True),
+            patch.object(backend, "get_parallel", return_value=parallel),
+            patch.object(
+                backend,
+                "dequantize_k_cache_paged_dsv4",
+                wraps=backend.dequantize_k_cache_paged_dsv4,
+            ) as gather,
+            envs.SGLANG_DSV4_Q8KV8_PREFILL.override(False),
+        ):
+            for layer_id, ratio in enumerate((1, 2, 1, 2)):
+                with self.subTest(layer=layer_id, ratio=ratio):
+                    # Shift the consumer's top-k to ensure indices are rebuilt
+                    # while its source layer's compressed KV is reused.
+                    raw = compressed_positions[None, :] + layer_id
+                    lengths = (positions + 1) // ratio - layer_id
+                    valid = compressed_positions[None, :] < lengths[:, None]
+                    slots = (
+                        req_to_token[
+                            row_requests.long()[:, None],
+                            (raw * ratio).clamp_max(req_to_token.shape[1] - 1).long(),
+                        ]
+                        // ratio
+                    )
+                    core.set_sparse_topk(
+                        ratio,
+                        page_indices=slots.masked_fill(~valid, -1),
+                        topk_lengths=lengths,
+                        raw_indices=raw.expand_as(valid).masked_fill(~valid, -1),
+                    )
+                    args = dict(
+                        q=q,
+                        k=None,
+                        v=None,
+                        layer=SimpleNamespace(layer_id=layer_id),
+                        forward_batch=batch,
+                        compress_ratio=ratio,
+                        save_kv_cache=False,
+                        attn_sink=sink,
+                        cos_sin_cache=self.cos_sin,
+                    )
+                    gather.reset_mock()
+                    with envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(True):
+                        sparse, sparse_scale = obj.forward(**args)
+                    self.assertEqual(gather.call_count, 2 if layer_id < 2 else 1)
+                    with envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False):
+                        paged, paged_scale = obj.forward(**args)
+                    actual = (sparse.float() * sparse_scale).cpu()
+                    expected = (paged.float() * paged_scale).cpu()
+                    self.assertGreater(_cos(actual, expected), MIN_COS)
+                    self.assertLess(_rel(actual, expected), MAX_REL_ONE_FP8)
 
     def test_wo_a_projection(self):
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
