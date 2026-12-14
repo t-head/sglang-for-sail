@@ -203,7 +203,7 @@ PY
     # Workflows predating the shard-count handoff dispatch only shards 0 and 1.
     shard_count=2
     if [[ -f unit-test-deps/ppu_unit_shard_count ]]; then
-        read -r shard_count < unit-test-deps/ppu_unit_shard_count
+        shard_count=$(<unit-test-deps/ppu_unit_shard_count)
     fi
     bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json" "$shard_count"
     exit 0
