@@ -37,7 +37,7 @@ from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_ppu_ci(est_time={"890P": 127.5, "810E": 170}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 127.5, "sm80": 170}, suite="extra-test-1-gpu-ppu")
 
 EPS = 1e-6
 INT8_MAX = 127

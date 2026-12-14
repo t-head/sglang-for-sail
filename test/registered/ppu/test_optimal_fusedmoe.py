@@ -4,7 +4,7 @@ import triton
 from sglang.srt.layers.moe.fused_moe_triton.fused_valu_moe import diverse_experts
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time={"890P": 13.5, "810E": 22}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 13.5, "sm80": 22}, suite="extra-test-1-gpu-ppu")
 
 
 # @torch.compile(options={"triton.cudagraphs": True}, fullgraph=True)

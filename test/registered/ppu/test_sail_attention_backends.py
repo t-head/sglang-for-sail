@@ -15,7 +15,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_ppu_ci(est_time={"890P": 362, "810E": 591.5}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 362, "sm80": 591.5}, suite="extra-test-1-gpu-ppu")
 
 
 class SailModelMixin(BasicAPIContractMixin, BasicDecodeCorrectnessMixin):

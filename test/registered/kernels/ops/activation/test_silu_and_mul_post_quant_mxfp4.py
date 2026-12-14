@@ -8,7 +8,7 @@ import torch
 from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time={"890P": 37.5, "810E": 6}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 37.5, "sm80": 6}, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(not is_sail(), reason="PPU-only kernel")
 _REQUIRES_MXFP4_CONVERSION = pytest.mark.skipif(
