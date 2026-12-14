@@ -10,9 +10,10 @@ deepgemm_worker_prepare() {
     unset PPU_CI_DEEPGEMM_HITS
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
     if [[ -n "$seed_mode" ]]; then
-        cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX")
+        cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX") || return 1
         cleanup_dirs+=("$cache_work")
         candidate_cache="$cache_work/deepgemm"
+        mkdir -m 700 -- "$candidate_cache" || return 1
         if [[ "$seed_mode" == record || "$seed_mode" == private ]] ||
             python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
                 "$seed_stage" "$candidate_cache"; then
@@ -29,7 +30,7 @@ deepgemm_worker_prepare() {
 }
 
 deepgemm_worker_run() {
-    python3 -I -B "$_deepgemm_component/worker.py" "$@"
+    python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
     if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
         local export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
         if [[ "$seed_mode" == refresh ]]; then
@@ -52,6 +53,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     [[ "$case_id" =~ ^[a-z0-9][a-z0-9_-]{0,127}$ ]] || exit 2
     read -r PPU_CI_DEEPGEMM_SEED_MODE < "$source_dir/.ppu-deepgemm-seed/$case_id/MODE" || exec "$@"
     deepgemm_worker_prepare "$case_id"
-    mkdir -p -- "$DG_JIT_CACHE_DIR"
+    if [[ -z "$seed_mode" && -n "${DG_JIT_CACHE_DIR:-}" ]]; then
+        mkdir -p -- "$DG_JIT_CACHE_DIR"
+    fi
     deepgemm_worker_run -- "$@"
 fi

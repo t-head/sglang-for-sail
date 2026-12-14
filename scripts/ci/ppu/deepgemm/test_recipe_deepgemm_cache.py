@@ -30,6 +30,173 @@ class DeepGemmSeedTest(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.shared = self.root / "shared"
 
+    def test_protected_scope_uses_approved_target_for_prs(self):
+        protected = Path("protected/branches")
+        with patch.dict(
+            os.environ,
+            {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_BASE_REF": "parent"},
+            clear=True,
+        ):
+            self.assertEqual(
+                branches.protected_scope(),
+                branches.branch_dir(protected, "refs/heads/parent"),
+            )
+            os.environ["PPU_CI_PR_TARGET_BRANCH"] = "release/test"
+            self.assertEqual(
+                branches.protected_scope(),
+                branches.branch_dir(protected, "refs/heads/release/test"),
+            )
+            os.environ["PPU_CI_PR_TARGET_BRANCH"] = ""
+            self.assertIsNone(branches.protected_scope())
+
+    def test_runner_skips_occupied_reserved_paths(self):
+        runner = Path(__file__).resolve().with_name("runner.sh")
+        for name in (".ppu-deepgemm-seed", ".ppu-deepgemm-runtime"):
+            for kind in ("file", "directory", "dangling"):
+                with self.subTest(name=name, kind=kind):
+                    workspace = self.root / (name + "-" + kind)
+                    workspace.mkdir()
+                    path = workspace / name
+                    if kind == "file":
+                        path.touch()
+                    elif kind == "directory":
+                        path.mkdir()
+                    else:
+                        path.symlink_to(workspace / "missing")
+                    for tier in ("fast_sanity", "light_perf"):
+                        subprocess.run(
+                            [
+                                "bash",
+                                "-euc",
+                                """
+exec 3>&1
+source "$1"
+PPU_CI_DEEPGEMM_SEED_MODE="" deepgemm_seed_publish=""
+if deepgemm_prepare "$2" "$3"; then
+    [[ -z "$PPU_CI_DEEPGEMM_SEED_MODE" && -z "$deepgemm_seed_publish" ]]
+else
+    exit 1
+fi
+""",
+                                "test",
+                                runner,
+                                tier,
+                                self.shared,
+                            ],
+                            env={
+                                **os.environ,
+                                "GITHUB_WORKSPACE": str(workspace),
+                                "GITHUB_EVENT_NAME": "push",
+                                "GITHUB_REF": "refs/heads/release/test",
+                                "GITHUB_REF_PROTECTED": "true",
+                                "GITHUB_SHA": "b" * 40,
+                                "PPU_CI_SOURCE_SHA": "b" * 40,
+                                "EXPECTED_IMAGE_DIGEST": "sha256:" + "a" * 64,
+                                "RECIPE_NNODES": "1",
+                                "RECIPE_PPU_COUNT": "1",
+                                "PPU_CI_BOARD": "OAM-810E",
+                                "MODEL_KEY": "test",
+                                "PPU_CI_LIGHT_PERF_CASE_IDS": "prefill",
+                            },
+                            check=True,
+                        )
+                    self.assertEqual(list(workspace.iterdir()), [path])
+                    if kind == "directory":
+                        self.assertEqual(list(path.iterdir()), [])
+                    self.assertFalse(self.shared.exists())
+
+    def test_fast_sanity_cold_cache_and_recipe_exit_status(self):
+        worker = Path(__file__).resolve().with_name("worker.sh")
+        for status in (0, 17):
+            with self.subTest(status=status):
+                artifacts = self.root / str(status)
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-euc",
+                        """
+source "$1"
+source_dir=$PWD artifact_dir=$2 cleanup_dirs=()
+trap 'rm -rf -- "${cleanup_dirs[@]}"' EXIT
+deepgemm_worker_prepare
+[[ -d "$DG_JIT_CACHE_DIR" ]]
+if deepgemm_worker_run -- bash -c '
+    cd "$DG_JIT_CACHE_DIR" && mkdir -p cache/kernel.new &&
+    echo src > cache/kernel.new/kernel.cu && echo bin > cache/kernel.new/kernel.cubin || exit 1
+    exit "$1"
+' test "$3"; then exit 0; else exit $?; fi
+""",
+                        "test",
+                        worker,
+                        artifacts,
+                        str(status),
+                    ],
+                    cwd=self.root,
+                    env={
+                        **os.environ,
+                        "TMPDIR": str(self.root),
+                        "PPU_CI_DEEPGEMM_SEED_MODE": "record",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    result.returncode, status, result.stdout + result.stderr
+                )
+                if status:
+                    self.assertFalse(artifacts.exists())
+                elif sys.platform == "linux":
+                    export = artifacts / "deepgemm-cache-export"
+                    self.assertEqual(dg.read_keys(export / "USED"), {"kernel.new"})
+                    self.assertEqual(dg.keys(export), {"kernel.new"})
+                self.assertFalse(list(self.root.glob("sglang-recipe-deepgemm.*")))
+
+    def test_light_perf_failed_restore_runs_benchmark_and_cleans_up(self):
+        worker = Path(__file__).resolve().with_name("worker.sh")
+        stage = self.root / ".ppu-deepgemm-seed/prefill"
+        stage.mkdir(parents=True)
+        (stage / "MODE").write_text("refresh\n")
+        (stage / "CURRENT").write_text("kernel.missing\n")
+        for inherited in (False, True):
+            with self.subTest(inherited=inherited):
+                marker = self.root / str(inherited)
+                fallback = self.root / "fallback"
+                env = {
+                    **os.environ,
+                    "TMPDIR": str(self.root),
+                    "PPU_CI_RECIPE_SOURCE_DIR": str(self.root),
+                    "PPU_CI_ARTIFACT_DIR": str(self.root),
+                }
+                if inherited:
+                    env["DG_JIT_CACHE_DIR"] = str(fallback)
+                else:
+                    env.pop("DG_JIT_CACHE_DIR", None)
+                result = subprocess.run(
+                    [
+                        "bash",
+                        worker,
+                        "prefill",
+                        "bash",
+                        "-euc",
+                        """
+[[ -z "${PPU_CI_DEEPGEMM_HITS:-}" && "${DG_JIT_CACHE_DIR:-}" == "$2" ]]
+[[ -z "$2" || -d "$2" ]]
+touch "$1"
+exit 19
+""",
+                        "test",
+                        marker,
+                        str(fallback) if inherited else "",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 19, result.stdout + result.stderr)
+                self.assertTrue(marker.exists())
+                self.assertFalse((self.root / "deepgemm-cache-export").exists())
+                self.assertFalse(list(self.root.glob("sglang-recipe-deepgemm.*")))
+
     def test_worker_hook_runs_recipe_with_private_cache(self):
         source = self.root / "source"
         executor = source / "scripts/ci/ppu"

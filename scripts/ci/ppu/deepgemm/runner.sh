@@ -25,7 +25,7 @@ _deepgemm_snapshot_mode() {
 deepgemm_prepare() {
     local mode=$1 root=$2
     local scope base_scope="" case_path target fallback="" stage worker_component
-    local can_publish=false case_id case_mode
+    local can_publish=false case_id case_mode seed_mode publish=""
     local -a case_ids
     [[ "$mode" == fast_sanity || "$mode" == light_perf ]] || return 0
     [[ "$RECIPE_NNODES" == 1 && "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
@@ -42,7 +42,9 @@ deepgemm_prepare() {
     fi
     case_path="${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
     stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
-    [[ ! -e "$stage" && ! -L "$stage" ]] || return 0
+    worker_component="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+    [[ ! -e "$stage" && ! -L "$stage" &&
+       ! -e "$worker_component" && ! -L "$worker_component" ]] || return 0
     if [[ "$mode" == light_perf ]]; then
         # The planner supplies the policy's case IDs. Validate them before using them as paths.
         [[ "${PPU_CI_LIGHT_PERF_CASE_IDS:-}" =~ ^[a-z0-9][a-z0-9_-]{0,127}([\ ][a-z0-9][a-z0-9_-]{0,127})*$ ]] || return 0
@@ -54,26 +56,26 @@ deepgemm_prepare() {
         fallback="$root/.deepgemm-seeds-v2/$base_scope/$case_path"
     fi
     if [[ "$mode" == light_perf ]]; then
-        mkdir -m 700 -- "$stage"
+        mkdir -m 700 -- "$stage" || return 1
         for case_id in "${case_ids[@]}"; do
             echo "DeepGEMM preparing case=$case_id" >&3
             case_mode=$(_deepgemm_snapshot_mode "$target/$case_id" "${fallback:+$fallback/$case_id}" "$stage/$case_id" "$can_publish")
-            mkdir -p -- "$stage/$case_id"
-            printf '%s\n' "${case_mode:-private}" > "$stage/$case_id/MODE"
+            mkdir -p -- "$stage/$case_id" || return 1
+            printf '%s\n' "${case_mode:-private}" > "$stage/$case_id/MODE" || return 1
         done
-        PPU_CI_DEEPGEMM_SEED_MODE=per_case
-        if [[ "$can_publish" == true ]]; then deepgemm_seed_publish=$target; fi
+        seed_mode=per_case
+        if [[ "$can_publish" == true ]]; then publish=$target; fi
     else
-        PPU_CI_DEEPGEMM_SEED_MODE=$(_deepgemm_snapshot_mode "$target" "$fallback" "$stage" "$can_publish")
-        case "$PPU_CI_DEEPGEMM_SEED_MODE" in
-            record|refresh) deepgemm_seed_publish=$target ;;
+        seed_mode=$(_deepgemm_snapshot_mode "$target" "$fallback" "$stage" "$can_publish")
+        case "$seed_mode" in
+            record|refresh) publish=$target ;;
         esac
     fi
-    if [[ -n "$PPU_CI_DEEPGEMM_SEED_MODE" ]]; then
-        # The candidate cannot supply or redirect this reserved worker path.
-        worker_component="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
-        mkdir -m 700 -- "$worker_component"
-        cp -- "$_deepgemm_component"/{worker.sh,worker.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/"
+    if [[ -n "$seed_mode" ]]; then
+        mkdir -m 700 -- "$worker_component" || return 1
+        cp -- "$_deepgemm_component"/{worker.sh,worker.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
+        PPU_CI_DEEPGEMM_SEED_MODE=$seed_mode
+        deepgemm_seed_publish=$publish
     fi
 }
 
