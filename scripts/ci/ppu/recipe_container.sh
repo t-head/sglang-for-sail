@@ -29,6 +29,10 @@ fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
+if [[ "${2:-}" == fast_sanity && -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
+    source "$source_dir/.ppu-deepgemm-runtime/worker.sh"
+    deepgemm_worker_prepare
+fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
 cd "$source_dir"
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
@@ -199,8 +203,11 @@ PY
     bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
     exit 0
 fi
-# The wrapper adds only the checked-in executor directory to the isolated path.
-python3 -I -B - "$@" <<'PY'
+if declare -F deepgemm_worker_run >/dev/null; then
+    deepgemm_worker_run "$@"
+else
+    # The wrapper adds only the checked-in executor directory to the isolated path.
+    python3 -I -B - "$@" <<'PY'
 import runpy
 import sys
 from pathlib import Path
@@ -208,3 +215,4 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+fi
