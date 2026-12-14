@@ -24,9 +24,10 @@ fi
 
 export SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 partition_args=(--auto-partition-id "$shard" --auto-partition-size "$shard_count")
-if [[ "$backend" == ppu && "${PPU_CI_BOARD:-}" == OAM-810E ]]; then
-    partition_args+=(--partition-model-file scripts/ci/ppu/unit_test_estimates_810e.json)
-fi
+case "$backend:${PPU_CI_BOARD:-}" in
+    ppu:OAM-810E) partition_args+=(--partition-model-file scripts/ci/ppu/unit_test_estimates_810e.json) ;;
+    ppu:ZW-M890P) partition_args+=(--partition-model-file scripts/ci/ppu/unit_test_estimates_890p.json) ;;
+esac
 log=$(mktemp)
 trap 'rm -f -- "$log"' EXIT
 status=0
