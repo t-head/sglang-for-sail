@@ -3,8 +3,6 @@
 Copyright (c) Ant Financial Service Group and its affiliates.
 """
 
-# See seg_la.LICENSE for the FLOOD license notice.
-
 from dataclasses import dataclass
 from typing import Optional
 
