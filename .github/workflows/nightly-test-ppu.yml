@@ -129,6 +129,7 @@ jobs:
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
+       (inputs.tier == 'light_perf' && github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/')) ||
        github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request_target') &&
       (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' || inputs.tier == 'e2e_perf' ||
        github.event.action != 'labeled' ||
