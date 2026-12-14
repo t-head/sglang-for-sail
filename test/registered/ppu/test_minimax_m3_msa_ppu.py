@@ -12,8 +12,7 @@ import torch
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=22, suite="extra-test-1-gpu-ppu-810e")
+register_ppu_ci(est_time={"890P": 15, "810E": 22}, suite="extra-test-1-gpu-ppu")
 
 try:
     from sglang.kernels.ops.attention.minimax_sparse.msa_ppu_metadata import (

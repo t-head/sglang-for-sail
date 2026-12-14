@@ -8,6 +8,14 @@ from typing import Dict, List, Optional
 
 import tabulate
 
+if os.environ.get("PPU_CI_SKIP_WHEEL_INSTALL") == "true":
+    # The prebuilt runtime can predate the registration syntax in this checkout.
+    import sglang.test.ci
+
+    sglang.test.ci.__path__.insert(
+        0, os.path.join(os.path.dirname(__file__), "../python/sglang/test/ci")
+    )
+
 from sglang.test.ci.ci_register import (
     CIRegistry,
     HWBackend,
@@ -28,9 +36,6 @@ HW_MAPPING = {
     "ppu": HWBackend.PPU,
     "mlu": HWBackend.MLU,
 }
-
-PPU_UNIT_SUITE = "extra-test-1-gpu-ppu"
-PPU_810E_UNIT_SUITE = "extra-test-1-gpu-ppu-810e"
 
 # Per-commit test suites. On a PR, NVIDIA and AMD base suites run with `run-ci`;
 # their extra-* suites and every other hardware's suites also need that
@@ -141,8 +146,7 @@ PER_COMMIT_SUITES = {
         "extra-e2e-test-mps",
     ],
     HWBackend.PPU: [
-        PPU_UNIT_SUITE,
-        PPU_810E_UNIT_SUITE,
+        "extra-test-1-gpu-ppu",
         "extra-test-2-gpu-ppu-sm80",
     ],
     HWBackend.MLU: [
@@ -302,21 +306,6 @@ def filter_tests(
     # matched tests are unioned so a single runner can partition several
     # suites as one balanced pool (e.g. base-b + base-c on a Xeon SPR box).
     suite_set = set(suites)
-    if hw == HWBackend.PPU and PPU_810E_UNIT_SUITE in suite_set:
-        # Use the common registration only for files without an 810E registration.
-        suite_set.add(PPU_UNIT_SUITE)
-        board_files = {
-            t.filename
-            for t in ci_tests
-            if t.backend == hw
-            and t.effective_suite == PPU_810E_UNIT_SUITE
-            and t.nightly == nightly
-        }
-        ci_tests = [
-            t
-            for t in ci_tests
-            if t.effective_suite != PPU_UNIT_SUITE or t.filename not in board_files
-        ]
     ci_tests = [
         t
         for t in ci_tests

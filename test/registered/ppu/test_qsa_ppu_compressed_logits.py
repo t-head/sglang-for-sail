@@ -18,8 +18,7 @@ from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 # Re-enable after resolving the pointwise mismatch against quantized FP64.
-register_ppu_ci(est_time=40.5, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu-810e")
+register_ppu_ci(est_time={"890P": 40.5, "810E": 15}, suite="extra-test-1-gpu-ppu")
 
 
 @pytest.mark.parametrize("legacy", [False, True])
