@@ -9703,7 +9703,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 cleanup_run,
             )
         multi = workflow["jobs"]["recipe-sanity-multinode"]
-        self.assertEqual(multi["runs-on"], "${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}")
+        self.assertEqual(multi["runs-on"], "k8s-runner-group-cpu-thead")
         self.assertEqual(str(multi["strategy"]["max-parallel"]), "1")
         self.assertIn("pr-gate-multinode", multi["needs"])
         self.assertIn("always() && !cancelled()", multi["if"])

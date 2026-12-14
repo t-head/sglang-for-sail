@@ -376,9 +376,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
                     jobs["pr-gate"]["uses"], "./.github/workflows/ppu-approval.yml"
                 )
                 for job in cluster_jobs:
-                    self.assertEqual(
-                        jobs[job]["runs-on"], "${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}"
-                    )
+                    self.assertEqual(jobs[job]["runs-on"], "k8s-runner-group-cpu-thead")
         approval = yaml.load(
             (RUNNER.parent.parent / ".github/workflows/ppu-approval.yml").read_text(),
             Loader=yaml.BaseLoader,
@@ -507,7 +505,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
 
     def test_sanity_runs_on_every_ppu_generation_with_private_retention(self):
         sanity = self.jobs["ppu-legacy-sanity"]
-        self.assertEqual(sanity["runs-on"], "${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}")
+        self.assertEqual(sanity["runs-on"], "k8s-runner-group-cpu-thead")
         self.assertIs(sanity["strategy"]["fail-fast"], False)
         self.assertEqual(
             sanity["strategy"]["matrix"]["board"], ["ZW-M890P", "OAM-810E"]
