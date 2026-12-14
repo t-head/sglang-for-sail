@@ -1234,8 +1234,12 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     continue
 
-                req.output_ids.append(next_token_id)
-                if req.grammar is not None:
+                early_kv_sent = getattr(req, "_pp_early_kv_sent", False)
+                if not early_kv_sent:
+                    req.output_ids.append(next_token_id)
+                if req.grammar is not None and not getattr(
+                    req, "_pp_early_grammar_accepted", False
+                ):
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -1256,7 +1260,8 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                self.checkpoint_disagg_prefill(req)
+                if not getattr(req, "_pp_early_checkpointed", False):
+                    self.checkpoint_disagg_prefill(req)
                 move(
                     [req],
                     self.disagg_prefill_transfer_queue,
@@ -1298,9 +1303,10 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
-                if not req.pending_bootstrap:
+                if not req.pending_bootstrap and not early_kv_sent:
                     self.send_kv_chunk(req, last_chunk=True)
-                req.time_stats.set_prefill_transfer_queue_entry_time()
+                if not early_kv_sent:
+                    req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
                 # being chunked reqs' prefill is not finished
