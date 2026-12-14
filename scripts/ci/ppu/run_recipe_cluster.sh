@@ -643,7 +643,7 @@ PY
             fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
-                    ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
+                    ZW-M890P:ppu-unit-[0-7]|OAM-810E:ppu-unit-810e-[0-7]) ;;
                     *) exit 2 ;;
                 esac
                 [[ "${RECIPE_PPU_COUNT:?}" == 1 && "$RECIPE_NNODES" == 1 &&
