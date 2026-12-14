@@ -905,7 +905,8 @@ class Glm5NextDecoderLayer(nn.Module):
             and out_norm_eps is not None
             and platform.is_ppu
             and platform.device_sm == 89
-            and (parallel.attn_cp_size, parallel.attn_dp_size) in ((4, 1), (8, 1), (1, 8))
+            and (parallel.attn_cp_size, parallel.attn_dp_size)
+            in ((4, 1), (8, 1), (1, 8))
             and not get_exec().deterministic.enable_deterministic_inference
         ):
             from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
