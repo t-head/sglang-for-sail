@@ -711,7 +711,7 @@ def validate(payload):
         payload["schema"] != "ppu-sanity/v1"
         or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", payload["model"])
         or not (
-            re.fullmatch(r"ppu-unit-(?:810e-)?[0-7]", payload["model"])
+            re.fullmatch(r"ppu-unit-(?:810e-)?[0-3]", payload["model"])
             if tier == "unit_test"
             else policy_path.is_file()
         )

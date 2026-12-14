@@ -298,7 +298,7 @@ jobs:
             if [[ -f scripts/ci/ppu/ppu_unit_shard_count ]]; then
               read -r shard_count < scripts/ci/ppu/ppu_unit_shard_count
             fi
-            [[ "$shard_count" =~ ^(2|4|8)$ ]] || exit 2
+            [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
             all_models=$(jq -cn --argjson count "$shard_count" '{include: [
               ("ZW-M890P", "OAM-810E") as $board | range($count) as $shard |
               (if $board == "OAM-810E" then "ppu-unit-810e" else "ppu-unit" end) as $prefix |
@@ -584,7 +584,7 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 8 || 4 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
@@ -842,7 +842,7 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'ppu_unit_test' && 8 || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 4 || 2 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
