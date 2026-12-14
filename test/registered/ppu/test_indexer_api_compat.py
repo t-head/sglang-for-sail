@@ -12,7 +12,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time={"890P": 2, "810E": 3}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 2, "sm80": 3}, suite="extra-test-1-gpu-ppu")
 
 ROOT = Path(__file__).resolve().parents[3]
 ATTENTION = ROOT / "python/sglang/srt/layers/attention"
