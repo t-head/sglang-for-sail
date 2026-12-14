@@ -824,6 +824,13 @@ class DataParallelController:
                 "max_req_input_len": self.max_req_input_len,
                 "startup_time": self.startup_time,
             }
+            cold_limits = [
+                info["cold_prefill_input_limit"]
+                for info in self._scheduler_init_infos
+                if "cold_prefill_input_limit" in info
+            ]
+            if cold_limits:
+                init_info["cold_prefill_input_limit"] = min(cold_limits)
             layout = merge_l3_layouts(
                 [
                     info.get("hicache_object_layout")

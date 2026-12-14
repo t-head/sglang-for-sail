@@ -2102,6 +2102,11 @@ class Scheduler(
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
+        elif any(
+            name.strip() == "prefill_shapes"
+            for name in (get_serving().warmups or "").split(",")
+        ):
+            result_dict["cold_prefill_input_limit"] = self.get_cold_prefill_input_limit()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
 
         if get_serving().grpc_port is not None:
@@ -2133,6 +2138,13 @@ class Scheduler(
 
         The event loop blocks until shutdown.
         """
+        if self.rust_server is not None and any(
+            name.strip() == "prefill_shapes"
+            for name in (get_serving().warmups or "").split(",")
+        ):
+            self.rust_server.set_cold_prefill_input_limit(
+                self.get_cold_prefill_input_limit()
+            )
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
@@ -3098,6 +3110,29 @@ class Scheduler(
                 context_max_new_tokens,
             ),
         )
+        max_new_tokens = self._max_new_tokens_for_kv(
+            input_len,
+            max_new_tokens,
+            allow_cached_prefill=(
+                self.disaggregation_mode == DisaggregationMode.NULL
+                and self.tree_cache.supports_prefix_sharing()
+            ),
+        )
+        if max_new_tokens is None or (wants_generation and max_new_tokens == 0):
+            req.set_finish_with_abort(
+                f"Request prompt exceeds the KV memory budget: input_len={input_len}."
+            )
+            max_new_tokens = 0
+
+        req.sampling_params.max_new_tokens = max(0, max_new_tokens)
+        # Clipping above can push max_new_tokens below min_new_tokens, which
+        # would suppress EOS for the whole generation. Restore the invariant.
+        if req.sampling_params.min_new_tokens > req.sampling_params.max_new_tokens:
+            req.sampling_params.min_new_tokens = req.sampling_params.max_new_tokens
+
+    def _max_new_tokens_for_kv(
+        self, input_len: int, max_new_tokens: int, *, allow_cached_prefill: bool = False
+    ) -> int | None:
         # PrefillAdder reserves one page per shard; the allocator reserves one.
         # Subtract the other N - 1 pages to keep queue admission schedulable.
         token_capacity = (
@@ -3117,7 +3152,7 @@ class Scheduler(
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
-        max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
+        return self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_len,
             max_new_tokens,
             token_capacity=token_capacity,
@@ -3129,18 +3164,22 @@ class Scheduler(
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
+            allow_cached_prefill=allow_cached_prefill,
         )
-        if max_new_tokens is None or (wants_generation and max_new_tokens == 0):
-            req.set_finish_with_abort(
-                f"Request prompt exceeds the KV memory budget: input_len={input_len}."
-            )
-            max_new_tokens = 0
 
-        req.sampling_params.max_new_tokens = max(0, max_new_tokens)
-        # Clipping above can push max_new_tokens below min_new_tokens, which
-        # would suppress EOS for the whole generation. Restore the invariant.
-        if req.sampling_params.min_new_tokens > req.sampling_params.max_new_tokens:
-            req.sampling_params.min_new_tokens = req.sampling_params.max_new_tokens
+    def get_cold_prefill_input_limit(self) -> int:
+        """Largest warmup prompt that fits the empty KV pools."""
+        # PrefillAdder prices one generated or PD handoff token. That token
+        # is sampled but never forwarded, so only the prompt uses context.
+        output_tokens = 1
+        low, high = 0, max(0, min(self.max_req_input_len, self.max_req_len))
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self._max_new_tokens_for_kv(mid, output_tokens) == output_tokens:
+                low = mid
+            else:
+                high = mid - 1
+        return low
 
     def _process_and_broadcast_mm_inputs(
         self,
@@ -3664,9 +3703,6 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-        # initialize before returning
-        self.init_req_max_new_tokens(req)
-
         # Validate prompt length
         error_msg = validate_input_length(
             req,
@@ -3674,9 +3710,10 @@ class Scheduler(
             False,
         )
         if error_msg:
-            req.set_finish_with_abort(error_msg)
-            self._add_request_to_queue(req)
+            self._reject_bad_request(req, error_msg)
             return
+
+        self.init_req_max_new_tokens(req)
 
         if not recv_req.return_logprob and recv_req.logprob_start_len != -1:
             # When return_logprob is False, logprob_start_len should be ignored
@@ -4178,7 +4215,7 @@ class Scheduler(
             get_serving().allow_auto_truncate,
         )
         if error_msg:
-            self._add_request_to_queue(req)
+            self._reject_bad_request(req, error_msg)
             return
 
         # Copy more attributes
