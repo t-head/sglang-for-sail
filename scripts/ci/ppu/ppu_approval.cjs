@@ -69,6 +69,7 @@ async function approvedPullRequest(github, context, label, ref) {
   const labels = new Set(pr.labels.map(item => item.name));
   if (pr.state !== "open" || pr.draft || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
+      (Object.hasOwn(eventPR, "stack") && pr.stack?.base?.ref !== eventPR.stack?.base?.ref) ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id ||
       !labels.has(label) ||
       (label === "run-ci-cpu-unit" && !labels.has("run-ci"))) return DENIED;
@@ -115,7 +116,8 @@ async function approvedPullRequest(github, context, label, ref) {
   if (label === "run-ci-ppu" && !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
     return DENIED;
   }
-  return {approved: true, sha: pr.head.sha};
+  const targetBranch = pr.stack != null ? (pr.stack.base?.ref || "") : pr.base.ref;
+  return {approved: true, sha: pr.head.sha, targetBranch};
 }
 
 async function approvedTargetBranch(github, repo, branch) {

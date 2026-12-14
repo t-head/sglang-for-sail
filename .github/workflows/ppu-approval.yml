@@ -17,6 +17,9 @@ on:
         value: ${{ jobs.approval.outputs.approved }}
       sha:
         value: ${{ jobs.approval.outputs.sha }}
+      target_branch:
+        description: Effective PR target (the release root for a stacked PR)
+        value: ${{ jobs.approval.outputs.target_branch }}
 permissions:
   contents: read
   pull-requests: read
@@ -26,6 +29,7 @@ jobs:
     outputs:
       approved: ${{ steps.policy.outputs.result }}
       sha: ${{ steps.policy.outputs.sha }}
+      target_branch: ${{ steps.policy.outputs.target_branch }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,4 +58,5 @@ jobs:
               allowedDispatchBots: process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || '',
             });
             core.setOutput('sha', res.sha);
+            core.setOutput('target_branch', res.targetBranch || '');
             return res.approved;

@@ -345,8 +345,16 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(dispatch["tier"]["type"], "choice")
         self.assertEqual(dispatch["tier"]["default"], "model_sanity")
         self.assertIn("light_perf", dispatch["tier"]["options"])
+        self.assertEqual(
+            nightly["jobs"]["plan"]["outputs"]["pr-target-branch"],
+            "${{ needs.pr-gate.outputs.target_branch }}",
+        )
         for name in ("recipe-sanity", "recipe-sanity-810e"):
             job = nightly["jobs"][name]
+            self.assertEqual(
+                job["env"]["PPU_CI_PR_TARGET_BRANCH"],
+                "${{ needs.plan.outputs.pr-target-branch }}",
+            )
             self.assertEqual(
                 job["env"]["PPU_CI_LIGHT_PERF_CASE_IDS"],
                 "${{ matrix.light_perf_case_ids }}",
@@ -12704,6 +12712,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 *,
                 branch=topic,
                 base_branch=release,
+                target_branch=None,
                 valid=True,
                 fork=False,
                 protected=False,
@@ -12759,6 +12768,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     GITHUB_REF_PROTECTED=str(protected or is_pr).lower(),
                     GITHUB_SHA="f" * 40 if is_pr or mismatched else sha,
                 )
+                if target_branch is not None:
+                    env["PPU_CI_PR_TARGET_BRANCH"] = target_branch
                 # Stub only the remote ref lookup. A PR lookup must use the
                 # source branch and the tested SHA, independently of the base.
                 with (scripts / "deepgemm/recipe_deepgemm_dispatch.py").open(
@@ -12845,7 +12856,14 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             # A lock left by an interrupted first publication isn't a snapshot.
             target.mkdir(parents=True)
             (target / ".publish.lock").touch()
-            run(pr, "refresh", base, first)
+            run(
+                pr,
+                "refresh",
+                base,
+                first,
+                base_branch="topic/parent",
+                target_branch=release,
+            )
             self.assertEqual(keys(target), first)
             run(pr, "refresh", first, fixed)
             run(manual, "refresh", fixed, first)
@@ -12854,7 +12872,15 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             run(manual, "record", set(), fixed, branch="topic/other")
             run(pr, "refresh", fixed, set(), branch="topic/other")
             run(manual, "refresh", set(), set(), branch="topic/other")
-            run(pr, "restore", base, fixed, fork=True)
+            run(
+                pr,
+                "restore",
+                base,
+                fixed,
+                fork=True,
+                base_branch="topic/parent",
+                target_branch=release,
+            )
             run(pr, "restore", base, fixed, mismatched=True)
             run("push", "restore", base, fixed, branch=release)
             run(
