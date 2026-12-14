@@ -914,6 +914,12 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # Opt-in: when SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX is enabled on
+    # non-staging, non-overlap prefill with cache-owned HiCache load-backs, record
+    # an H2D completion event on the L2 transfer stream so Mooncake/RDMA workers
+    # can early-send host-loaded prefix pages up to cache_protected_len in parallel
+    # with the suffix GPU forward instead of waiting until forward completion.
+    SGLANG_DISAGG_PREFILL_EARLY_SEND_HICACHE_PREFIX = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
