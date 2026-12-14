@@ -864,9 +864,11 @@ def handle_eplb_and_dispatch(server_args: Any):
     # sum their partial outputs, so the pick has to agree across ranks.
     needs_rank_invariant_dispatch = resolved_view(server_args).moe_a2a_backend == "none"
 
-    if (cfg.enable_eplb or (cfg.init_expert_location != "trivial")) and (
-        cfg.ep_dispatch_algorithm is None
-    ):
+    if (
+        cfg.enable_eplb
+        or (cfg.init_expert_location != "trivial")
+        or (cfg.ep_num_redundant_experts or 0) > 0
+    ) and (cfg.ep_dispatch_algorithm is None):
         declare_resolution(
             server_args,
             "_handle_eplb_and_dispatch",

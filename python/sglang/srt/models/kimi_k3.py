@@ -93,6 +93,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
+    filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -160,7 +161,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import LazyValue, is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.common import BumpAllocator, get_bool_env_var
 from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
@@ -566,13 +567,13 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         shared_comm_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
-        # K3 allocates one weight slot per logical expert. Online relocation
-        # and extra replicas require a separate weight-layout implementation.
-        if get_exec().moe.enable_eplb or get_exec().moe.ep_num_redundant_experts:
+        moe_cfg = get_exec().moe
+        if moe_cfg.enable_eplb_async:
             raise ValueError(
-                "Kimi-K3 supports initial expert placement without online EPLB "
-                "or redundant experts."
+                "Kimi-K3 does not support --enable-eplb-async yet because fused "
+                "MoE front routing skips TopK's async EPLB layer-ownership handshake."
             )
+        self.num_redundant_experts = moe_cfg.ep_num_redundant_experts or 0
         hidden_size = config.hidden_size
         moe_intermediate_size = config.moe_intermediate_size
         moe_renormalize = config.moe_renormalize
@@ -622,7 +623,10 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
         self.experts = get_moe_impl_class(moe_quant_config)(
-            num_experts=getattr(config, "n_routed_experts", config.num_experts),
+            num_experts=(
+                getattr(config, "n_routed_experts", config.num_experts)
+                + self.num_redundant_experts
+            ),
             top_k=config.num_experts_per_token,
             hidden_size=self.moe_hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -641,6 +645,20 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             ),
             prefix=add_prefix("experts", prefix),
         )
+        if moe_cfg.enable_eplb:
+            quant_method = getattr(self.experts, "quant_method", None)
+            if getattr(quant_method, "use_deepgemm_mxfp4_w4a8", False) or (
+                getattr(quant_method, "_mega_moe_mma_type", None) == "fp8xmxfp4"
+            ):
+                raise ValueError(
+                    "Kimi-K3 online EPLB is not supported with PPU MXFP4 W4A8 "
+                    "because per-rank inverse scales cannot be relocated per expert."
+                )
+            if getattr(quant_method, "use_aiter_moe", False):
+                raise ValueError(
+                    "Kimi-K3 online EPLB is not supported with AITER MXFP4 "
+                    "because its packed 2D scales are not expert-major."
+                )
 
         self.topk = TopK(
             top_k=config.num_experts_per_token,
@@ -676,6 +694,16 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
+        if self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED and (
+            moe_cfg.enable_eplb
+            or self.num_redundant_experts > 0
+            or moe_cfg.init_expert_location != "trivial"
+        ):
+            raise ValueError(
+                "Kimi-K3 expert placement remapping is incompatible with "
+                "logits-only bypassed TopK routing; select a runner backend "
+                "that consumes materialized top-k IDs."
+            )
 
         # MegaMoE (deep_gemm fused a2a+GEMM over the EP symm buffer) replaces
         # the routed experts call below. K3 routes ALL batches through it when
@@ -971,6 +999,16 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             and _SHARDED_FRONT_MIN_TOKENS <= num_tokens <= _SHARDED_FRONT_MAX_TOKENS
             and k3_ar_fusion.moe_front_all_gather_fits(num_tokens, shard[1])
         )
+
+    def get_moe_weights(self):
+        return [
+            x.detach()[: self.experts.num_local_experts]
+            for name, x in self.experts.named_parameters()
+            if name not in ["correction_bias"]
+            and filter_moe_weight_param_global_expert(
+                name, x, self.experts.num_local_experts
+            )
+        ]
 
     def _mega_moe_buffer(self):
         from sglang.srt.layers.moe.mega_moe import (
@@ -3896,6 +3934,13 @@ class KimiK3LinearForCausalLM(nn.Module):
             self.lm_head = PPMissingLayer()
         logit_scale = getattr(config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(config=config, logit_scale=logit_scale)
+        self._routed_experts_weights_of_layer = LazyValue(
+            lambda: {
+                layer_id: self.model.layers[layer_id].mlp.get_moe_weights()
+                for layer_id in range(self.model.start_layer, self.model.end_layer)
+                if isinstance(self.model.layers[layer_id].mlp, KimiK3MoE)
+            }
+        )
         self.capture_aux_hidden_states = False
 
     def get_input_embeddings(self):
@@ -4229,6 +4274,10 @@ class KimiK3LinearForCausalLM(nn.Module):
             f"e.g. {missing[:4]}"
         )
 
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self._routed_experts_weights_of_layer.value
+
     def post_load_weights(self):
         # Also invoked by loader post-load hooks (DummyModelLoader,
         # ShardedStateLoader, remote-instance flows -- none of which call
@@ -4373,6 +4422,10 @@ class KimiK3LinearForCausalLM(nn.Module):
 
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self.language_model.routed_experts_weights_of_layer
 
     @staticmethod
     def get_model_config_for_expert_location(config):
