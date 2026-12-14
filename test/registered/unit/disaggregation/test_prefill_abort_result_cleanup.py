@@ -5,11 +5,16 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.scheduler_components.output_streamer import (
+    SchedulerOutputStreamer,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -20,9 +25,10 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
@@ -179,6 +185,92 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         pytest.raises(RuntimeError, match="device failure"),
     ):
         scheduler._send_kv_chunk(req, last_chunk=True)
+
+
+class TestPP0Handoff(CustomTestCase):
+    def _handoff(self, *, on_send=None):
+        scheduler = _Scheduler()
+        scheduler.send_kv_chunk.side_effect = on_send
+        outputs = []
+        scheduler.output_streamer = SchedulerOutputStreamer(
+            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
+            tree_cache=None,
+            server_args=SimpleNamespace(enable_lmcache=False),
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+        )
+        req = Req("handoff", "", array("q", [1]), SamplingParams())
+        req.bootstrap_host = "localhost"
+        req.disagg_kv_sender = Mock()
+        req.extend_end = 1
+        move([req], scheduler.prefill_launched_reqs)
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        return scheduler, req, outputs
+
+    def test_handoff_does_not_retire_or_mask_peer_failure(self):
+        for failed in (False, True):
+            with (
+                self.subTest(failed=failed),
+                published_topology(pp_size=2),
+                envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.override(True),
+            ):
+                scheduler, req, outputs = self._handoff()
+                self.assertEqual(len(outputs), 1)
+                self.assertEqual(
+                    outputs[0].finished_reasons, [FINISH_LENGTH(0).to_json()]
+                )
+                self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
+                self.assertFalse(req.finished())
+                self.assertTrue(req.finished_output)
+                self.assertFalse(req.time_stats.completion_time)
+
+                scheduler.scheduler_stage_metrics = None
+                scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
+                scheduler.metrics_reporter.enable_metrics = False
+                scheduler._release_mm_inputs = Mock()
+                scheduler.request_retirer = Mock()
+                with patch(
+                    "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+                    return_value=[KVPoll.Success],
+                ):
+                    done = scheduler.process_disagg_prefill_transfer_queue(
+                        {req.rid: failed}
+                    )
+                self.assertEqual(done, [req])
+                self.assertIsInstance(
+                    req.finished_reason, FINISH_ABORT if failed else FINISH_LENGTH
+                )
+                self.assertGreater(req.time_stats.completion_time, 0)
+                self.assertEqual(len(outputs), 1)
+
+    def test_send_abort_never_acknowledged_as_success(self):
+        def abort(req, *, last_chunk):
+            req.finish_outside_step(FINISH_ABORT("metadata error"))
+
+        with (
+            published_topology(pp_size=2),
+            envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.override(True),
+        ):
+            _, req, outputs = self._handoff(on_send=abort)
+            self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+            self.assertFalse(req.finished_output)
+            self.assertEqual(outputs, [])
+
+    def test_ordinary_responses_wait_for_consensus(self):
+        for enabled, size, rank in ((False, 2, 0), (True, 1, 0), (True, 2, 1)):
+            with (
+                self.subTest(enabled=enabled, size=size, rank=rank),
+                published_topology(pp_size=size, ranks={"world_rank": rank}),
+                envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.override(enabled),
+            ):
+                scheduler, req, outputs = self._handoff()
+                self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
+                self.assertFalse(req.finished_output)
+                self.assertEqual(outputs, [])
 
 
 class TestPrefillCompleteResult(CustomTestCase):

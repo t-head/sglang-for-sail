@@ -1118,6 +1118,41 @@ class SchedulerDisaggregationPrefillMixin:
             raise RuntimeError("Prefill result copy must be submitted before polling")
         return state == 2
 
+    @staticmethod
+    def _can_ack_prefill_handoff(req: Req) -> bool:
+        return (
+            not req.pending_bootstrap
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+            and not req.finished()
+            and req.to_finish is None
+            and not req.finished_output
+            and req.finished_len is None
+            and not req.defer_output
+            and req.beam_group is None
+            and not req.return_logprob
+            and not req.return_hidden_states
+            and not req.return_routed_experts
+            and not req.return_indexer_topk
+            and not req.return_sampling_mask
+        )
+
+    def _ack_prefill_handoffs(self: Scheduler, reqs: List[Req]) -> None:
+        """Unblock a gateway waiting for PP0 without retiring the transfers.
+
+        Only the output stream sees a terminal response. Keep its finished_output
+        marker for deduplication, but let PP consensus decide success or failure,
+        completion time and KV release. A late failure cannot change the HTTP
+        response, so the gateway must also observe the decode result.
+        """
+        try:
+            for req in reqs:
+                req.finish_outside_step(FINISH_LENGTH(length=0))
+            self.output_streamer.stream_output(reqs, False)
+        finally:
+            for req in reqs:
+                req.finished_reason = None
+                req.finished_len = None
+
     def process_batch_result_disagg_prefill(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1159,6 +1194,14 @@ class SchedulerDisaggregationPrefillMixin:
 
         logprob_pt = 0
         aborted_reqs: List[Req] = []
+        early_handoffs = (
+            []
+            if envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.get()
+            and get_parallel().pp_size > 1
+            and get_parallel().pp_rank == 0
+            and get_disagg().disaggregation_decode_allocation_policy == "early"
+            else None
+        )
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1301,6 +1344,8 @@ class SchedulerDisaggregationPrefillMixin:
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
+                if early_handoffs is not None and self._can_ack_prefill_handoff(req):
+                    early_handoffs.append(req)
 
             else:
                 # being chunked reqs' prefill is not finished
@@ -1355,6 +1400,9 @@ class SchedulerDisaggregationPrefillMixin:
                 auxiliary_output,
                 auxiliary_output_starts,
             )
+
+        if early_handoffs:
+            self._ack_prefill_handoffs(early_handoffs)
 
         if aborted_reqs:
             self.output_streamer.stream_output(
