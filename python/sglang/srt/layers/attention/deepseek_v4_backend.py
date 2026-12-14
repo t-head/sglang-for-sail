@@ -4578,6 +4578,9 @@ class DeepseekV4AttnBackend(
 
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    compress_ratio=compress_ratio,
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),
@@ -4657,12 +4660,16 @@ class DeepseekV4AttnBackend(
                 else:
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
-                if self.is_dsv41 and (
-                    not self._swa_interleaved
-                    or _flashmla_v41_splits_kv(
-                        swa_page_indices,
-                        extra_indices,
-                        self._flashmla_split_kv_min_topk,
+                if (
+                    self.is_dsv41
+                    and not token_to_kv_pool.uniform_fp8
+                    and (
+                        not self._swa_interleaved
+                        or _flashmla_v41_splits_kv(
+                            swa_page_indices,
+                            extra_indices,
+                            self._flashmla_split_kv_min_topk,
+                        )
                     )
                 ):
                     _maybe_precompute_flashmla_sched_meta(
