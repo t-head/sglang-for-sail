@@ -5058,7 +5058,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                 )
         else:
             self.lm_head = PPMissingLayer()
-        # Work around the PPU Torch symmetric-memory rendezvous race (Aone 88947144).
+        # Work around the PPU Torch symmetric-memory rendezvous race.
         self.logits_processor = LogitsProcessor(
             config,
             enable_multimem_all_gather=not (
