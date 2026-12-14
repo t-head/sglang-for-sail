@@ -233,7 +233,7 @@ gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
 
 ## Provision the cluster runner
 
-Cluster jobs use the T-Head CPU orchestration runner label `k8s-runner-group-cpu-thead`. PR jobs require revision-specific approval before reaching the cluster runner.
+Cluster jobs use the configured PPU orchestration runner. PR jobs require revision-specific approval before reaching the cluster runner.
 
 For pre-merge validation, dispatch `pr-test-ppu.yml` on a same-repository maintainer branch with `preflight_only=true`. This runs the Linux selftests and the private configuration checks via the direct and reusable workflows. A cross-branch caller can request `tier: cluster_preflight` from the same reusable workflow.
 
@@ -247,7 +247,7 @@ The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests 
 | `PPU_CI_GSM8K_PATH` | Offline EvalScope GSM8K dataset directory |
 | `PPU_CI_JIT_ROOT` | Node-local persistent JIT cache root |
 | `PPU_CI_K8S_STAGE_ROOT` | Cluster Run's shared source staging directory in the CPU runner view |
-| `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view; Recipe runs are archived under `sglang/logs/sglang-for-sail/<run_id>-<attempt>/<source_sha_12>/<tier>/<model_key>` |
+| `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view. |
 | `PPU_CI_K8S_PRIVATE_WORKER_ROOT` | Worker view of the task-scoped private scratch directory (`PPU_CI_K8S_HOST_SCRATCH_ROOT`) |
 | `PPU_CI_K8S_RUNTIME_DIGEST` | Optional manifest reference for the designated release runtime tag |
 | `PPU_CI_RUNTIME_IMAGE` | Existing single-device test image |
