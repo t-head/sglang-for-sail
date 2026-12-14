@@ -172,7 +172,7 @@ append_cluster_logs_to_raw() {
             [[ -f "$f" && ! -L "$f" ]] || continue
             base=$(basename -- "$f")
             case "$base" in
-                pod-status*.json|summary.json|launcher.log|.*) continue ;;
+                pod-status*.json|pod-events.json|summary.json|launcher.log|.*) continue ;;
             esac
             if ! {
                 printf '\n=== [cluster-run:%s] ===\n' "$base"
@@ -210,7 +210,7 @@ for root, dirs, files in os.walk(p, followlinks=False):
             st = fp.lstat()
             if not stat.S_ISREG(st.st_mode):
                 continue
-            if fnmatch.fnmatch(fn, "pod-status*.json") or st.st_size > 0:
+            if fnmatch.fnmatch(fn, "pod-status*.json") or fn == "pod-events.json" or st.st_size > 0:
                 raise SystemExit(0)
         except OSError:
             pass
@@ -355,6 +355,9 @@ with tempfile.TemporaryDirectory(prefix=".fallback-", dir=parent) as tmp_str:
         for p in sorted(raw_dir.glob("pod-status*.json")):
             if safe_reg(p) and not os.path.lexists(tmp_dest / p.name):
                 copy_safe(p, tmp_dest / p.name)
+        raw_events = raw_dir / "pod-events.json"
+        if safe_reg(raw_events) and not os.path.lexists(tmp_dest / "pod-events.json"):
+            copy_safe(raw_events, tmp_dest / "pod-events.json")
 
     if safe_dir(log_dir):
         assert log_dir is not None
@@ -383,7 +386,7 @@ with tempfile.TemporaryDirectory(prefix=".fallback-", dir=parent) as tmp_str:
         launcher_changed = False
         for _, fp, rel_posix in log_entries:
             fn = fp.name
-            if fnmatch.fnmatch(fn, "pod-status*.json"):
+            if fnmatch.fnmatch(fn, "pod-status*.json") or fn == "pod-events.json":
                 copy_safe(fp, tmp_dest / fn)
                 expected_snaps[fn] = fp
             elif fn == "summary.json":

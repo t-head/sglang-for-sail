@@ -17,6 +17,7 @@ OPTIONAL_FILES = (
     "scheduler-env",
     "scheduler-summary",
     "pod-status.json",
+    "pod-events.json",
     "ownership.log",
     "image-pull.log",
     "ppu-memory-before.log",

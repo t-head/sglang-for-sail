@@ -289,7 +289,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 2a1f24b694d4431ea3822f10d0a9ae3d7ece70b2
           path: .ppu-infra
           persist-credentials: false
       - name: Verify the private staging configuration
@@ -400,7 +400,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 2a1f24b694d4431ea3822f10d0a9ae3d7ece70b2
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -424,7 +424,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@2a1f24b694d4431ea3822f10d0a9ae3d7ece70b2
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
