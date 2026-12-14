@@ -54,7 +54,7 @@ class TestPPUCISuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test_case.py"
             path.write_text(
-                f'register_ppu_ci(est_time={{"890P": 114, "810E": 443}}, suite="{suite}")\n'
+                f'register_ppu_ci(est_time={{"sm89": 114, "sm80": 443}}, suite="{suite}")\n'
                 f'register_cpu_ci(17, "base-a-test-cpu")\n'
             )
             for board, expected in (("", 114), ("ZW-M890P", 114), ("OAM-810E", 443)):
@@ -72,7 +72,7 @@ class TestPPUCISuite(unittest.TestCase):
                 self.assertEqual(
                     registry.ut_parse_one_file(str(path))[0][0].est_time, 15
                 )
-            for value in ('{"890P": 114}', '{"890P": 114, "810E": duration}'):
+            for value in ('{"sm89": 114}', '{"sm89": 114, "sm80": duration}'):
                 path.write_text(f'register_ppu_ci({value}, "{suite}")\n')
                 with (
                     self.subTest(value=value),

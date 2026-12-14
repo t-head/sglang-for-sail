@@ -22,7 +22,7 @@ from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time={"890P": 21, "810E": 99.5}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 21, "sm80": 99.5}, suite="extra-test-1-gpu-ppu")
 
 # (M, N, K): decode-sized, prefill-sized and the lm-head-like wide N.
 _SHAPES = ((16, 8192, 4096), (2048, 8192, 4096), (256, 32768, 4096))

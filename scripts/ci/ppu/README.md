@@ -41,8 +41,9 @@ select the workflow branch, and set `tier` to `cpu_unit_test` or
 PPU CI starts four single-card shards on each board. Both boards use
 `extra-test-1-gpu-ppu`. In a test file's `register_ppu_ci` call, use a single
 `est_time` in seconds when the boards share an estimate, or a mapping such as
-`est_time={"890P": 114, "810E": 443}` when their timings differ. The worker
-uses its board's value for partitioning and prints it in the per-file log.
+`est_time={"sm89": 114, "sm80": 443}` when their timings differ. The worker
+uses `sm89` on 890P and `sm80` on 810E for partitioning and logs the selected
+estimate for each file.
 Tests with chip requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
 on manual runs. Raw logs are kept in the private results archive under
