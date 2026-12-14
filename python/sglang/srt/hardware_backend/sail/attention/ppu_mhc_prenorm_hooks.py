@@ -24,6 +24,15 @@ def _sail_prenorm_supported() -> bool:
     return platform.is_sail and platform.device_sm // 10 == 8
 
 
+def _sail_single_call_supported() -> bool:
+    """The single-call FP32-weight ABI is enabled on SAIL device_sm >= 89."""
+    from sglang.kernels.ops.layernorm.mhc import (
+        sail_single_call_prenorm_supported,
+    )
+
+    return sail_single_call_prenorm_supported()
+
+
 def _build_tf32_parts(layer) -> None:
     from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 
@@ -32,6 +41,12 @@ def _build_tf32_parts(layer) -> None:
     import deep_gemm
 
     if not callable(getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)):
+        return
+    if _sail_single_call_supported():
+        # The PPU kernel takes the FP32 weight and rounds it to TF32 in-kernel,
+        # so one call covers both the projection and the square sums.
+        layer._hc_attn_tf32_parts = layer.hc_attn_fn.data
+        layer._hc_ffn_tf32_parts = layer.hc_ffn_fn.data
         return
     from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
 
