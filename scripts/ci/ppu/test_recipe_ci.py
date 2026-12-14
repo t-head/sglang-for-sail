@@ -461,10 +461,6 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(
             light_perf_call["with"], {**ppu_call["with"], "tier": "light_perf"}
         )
-        self.assertEqual(
-            light_perf_call["if"],
-            ppu_call["if"].replace("run_unit_tests", "run_light_perf"),
-        )
         pr_dispatch = pr_workflow["on"]["workflow_dispatch"]["inputs"]
         for key in ("type", "default"):
             self.assertEqual(
@@ -474,12 +470,6 @@ class TestLightPerf(unittest.TestCase):
         finish = pr_jobs["pr-test-ppu-finish"]
         self.assertIn("ppu-light-perf", finish["needs"])
         finish_env = finish["steps"][0]["env"]
-        self.assertEqual(
-            finish_env["REQUIRE_LIGHT_PERF"],
-            finish_env["REQUIRE_UNIT_TESTS"].replace(
-                "run_unit_tests", "run_light_perf"
-            ),
-        )
         self.assertEqual(
             finish_env["CPU_UNIT_RESULT"], "${{ needs.cpu-unit-test.outputs.result }}"
         )

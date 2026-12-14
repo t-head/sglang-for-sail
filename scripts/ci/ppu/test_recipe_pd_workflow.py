@@ -370,6 +370,39 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         lane == "e2e-perf",
                     )
 
+    def test_light_perf_push_routing_and_required_result(self):
+        caller = self.pr["jobs"]["ppu-light-perf"]
+        gate = self.nightly["jobs"]["pr-gate"]
+        finish = "pr-test-ppu-finish"
+        for ref, protected, expected in (
+            ("refs/heads/release/v1.0.0", True, True),
+            ("refs/heads/release/v1.0.0", False, False),
+            ("refs/heads/main", True, False),
+            ("refs/heads/topic/test", True, False),
+            ("refs/tags/release/v1.0.0", True, False),
+        ):
+            with self.subTest(ref=ref, protected=protected):
+                context = caller_context(event="push")
+                context["github"].update(ref=ref, ref_protected=protected)
+                needs = self.caller_needs(context)
+                self.assertEqual(job_enabled(caller, context, needs), expected)
+                self.assertEqual(needs["ppu-unit-test"]["result"], "skipped")
+                for tier, enabled in (
+                    ("light_perf", expected),
+                    ("ppu_unit_test", False),
+                ):
+                    nested = {**context, "inputs": {"tier": tier}}
+                    self.assertEqual(job_enabled(gate, nested, {}), enabled)
+                self.assertEqual(
+                    self.finish_result(finish, context, needs).returncode, 0
+                )
+                needs["ppu-light-perf"] = {"result": "skipped", "outputs": {}}
+                self.assertEqual(
+                    self.finish_result(finish, context, needs).returncode != 0, expected
+                )
+                needs["pr-gate"]["outputs"]["approved"] = "false"
+                self.assertFalse(job_enabled(caller, context, needs))
+
     def test_single_perf_owner_shares_build_and_preserves_sanity(self):
         jobs = self.pr["jobs"]
         perf = jobs["ppu-e2e-perf"]
