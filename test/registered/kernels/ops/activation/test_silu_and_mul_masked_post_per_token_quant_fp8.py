@@ -8,8 +8,7 @@ import torch
 from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time=32, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=47, suite="extra-test-1-gpu-ppu-810e")
+register_ppu_ci(est_time={"890P": 32, "810E": 47}, suite="extra-test-1-gpu-ppu")
 
 pytestmark = [
     pytest.mark.skipif(not is_sail(), reason="SAIL-only kernel"),

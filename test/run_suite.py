@@ -6,6 +6,14 @@ from typing import List
 
 import tabulate
 
+if os.environ.get("PPU_CI_SKIP_WHEEL_INSTALL") == "true":
+    # The prebuilt runtime can predate the registration syntax in this checkout.
+    import sglang.test.ci
+
+    sglang.test.ci.__path__.insert(
+        0, os.path.join(os.path.dirname(__file__), "../python/sglang/test/ci")
+    )
+
 from sglang.test.ci.ci_register import (
     CIRegistry,
     HWBackend,
@@ -29,9 +37,6 @@ HW_MAPPING = {
     "ppu": HWBackend.PPU,
     "mlu": HWBackend.MLU,
 }
-
-PPU_UNIT_SUITE = "extra-test-1-gpu-ppu"
-PPU_810E_UNIT_SUITE = "extra-test-1-gpu-ppu-810e"
 
 # Per-commit test suites. On a PR, NVIDIA and AMD base suites run with `run-ci`;
 # their extra-* suites and every other hardware's suites also need that
@@ -140,8 +145,7 @@ PER_COMMIT_SUITES = {
         "extra-e2e-test-mps",
     ],
     HWBackend.PPU: [
-        PPU_UNIT_SUITE,
-        PPU_810E_UNIT_SUITE,
+        "extra-test-1-gpu-ppu",
         "extra-test-2-gpu-ppu-sm80",
     ],
     HWBackend.MLU: [
