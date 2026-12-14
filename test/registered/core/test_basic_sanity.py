@@ -26,7 +26,8 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=116, stage="base-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=160, suite="base-a-test-1-gpu-small-amd")
-register_ppu_ci(est_time=500, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=214.5, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=271.5, suite="extra-test-1-gpu-ppu-810e")
 
 
 class TestBasicSanity(
