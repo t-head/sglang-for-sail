@@ -91,13 +91,6 @@ hardware-specific quantized precisions:
   effective runtime resolution (including `--assets-map`) without colliding with `default`,
   top-level `ppu`, or any sibling variant unless explicitly opted in via `allow_shared_fields`
   so each checkpoint resolves cleanly without duplicating recipe files.
-- Set `ppu.require_assets_map: true` when the public family checkpoint cannot
-  serve the declared quantizations. Static catalog validation needs no weights.
-  For Step-5-Preview, pass `--assets-map FILE` to `ppu_recipe.py resolve` or
-  the single-node sanity or light_perf runner. Map `step-5-preview-mxfp4-fp8`
-  to the MXFP4-FP8 checkpoint and `step-5-preview-fp8-channel` to the
-  channelwise compressed-tensors checkpoint in YAML or JSON. Only the selected
-  key is required. Each checkpoint supplies its own tokenizer.
 - Every preset must match at least one compatible variant by hardware (and optional
   `variants:` allowlist). Cross-binding a `zhenwu_m890` preset/policy to an `int8`
   variant or a `zhenwu_810e` preset/policy to an `mxfp4`/`fp8` variant is rejected.

@@ -5330,52 +5330,6 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ]
                 self.assertEqual(admitted, [{"model": "glm-5.3-tp16", "ppu_count": 16}])
 
-    def test_step5_requires_variant_checkpoint_before_cache_lookup(self):
-        recipe = REPO_ROOT / "test/ppu/recipes/step-fun/step-5-preview.yaml"
-        policy = _load_yaml(REPO_ROOT / "test/ppu/policy/models/glm-5.3.yaml")
-        policy.update(
-            recipe=recipe.relative_to(REPO_ROOT).as_posix(),
-            model_id="stepfun-ai/Step-5-Preview",
-            tiers={"fast_sanity": policy["tiers"]["fast_sanity"]},
-        )
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.dict(os.environ, {"PPU_CI_HF_CACHE_ROOT": tmp}, clear=True),
-            patch("recipe_runner._resolve_gang_snapshot") as snapshot,
-            patch("recipe_runner.server") as server_mock,
-            patch("recipe_runner.probes"),
-        ):
-            policy_path = Path(tmp) / "policy.yaml"
-            assets = Path(tmp) / "assets.yaml"
-            for variant, asset in (
-                ("default", "step-5-preview-mxfp4-fp8"),
-                ("fp8_channel", "step-5-preview-fp8-channel"),
-            ):
-                policy["variant"] = variant
-                policy_path.write_text(yaml.safe_dump(policy))
-                with self.assertRaisesRegex(ValidationError, asset):
-                    run(policy_path, "fast_sanity", 0)
-                for mapping in ({"other": tmp}, {asset: policy["model_id"]}):
-                    assets.write_text(yaml.safe_dump(mapping))
-                    with self.assertRaises(ValidationError):
-                        resolve_recipe(recipe, variant=variant, assets_map_path=assets)
-
-                checkpoint = str(Path(tmp) / asset)
-                assets.write_text(yaml.safe_dump({asset: checkpoint}))
-                for preset in (None, "prefill", "decode"):
-                    config = resolve_recipe(
-                        recipe, variant=variant, preset=preset, assets_map_path=assets
-                    )
-                    self.assertEqual(config["resolved_model"], checkpoint)
-                    self.assertEqual(config["resolved_tokenizer"], checkpoint)
-                server_mock.side_effect = RuntimeError("reached launch")
-                with self.assertRaisesRegex(RuntimeError, "reached launch"):
-                    run(policy_path, "fast_sanity", 0, assets)
-                self.assertEqual(
-                    server_mock.call_args.args[0]["resolved_model"], checkpoint
-                )
-            snapshot.assert_not_called()
-
     def test_runner_binds_effective_variant_checkpoint_assets_and_revision(self):
         rev_mxfp4 = "a" * 40
         rev_fp8 = "b" * 40
