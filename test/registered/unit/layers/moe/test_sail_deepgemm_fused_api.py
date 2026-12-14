@@ -80,7 +80,12 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                 )
             )
         # A None payload makes any early entry into GEMM/allocator fail at once.
-        with self.assertRaisesRegex(AssertionError, "masked mxfp4"):
+        with (
+            patch.object(ep_module, "_is_sail", False),
+            self.assertRaisesRegex(
+                NotImplementedError, "masked MXFP4 OAI is only supported on SAIL"
+            ),
+        ):
             runner._run_masked_fp4_gemm(None, None, {})
         with (
             patch.object(kernels, "_is_sail", True),
