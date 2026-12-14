@@ -21,8 +21,7 @@ from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=36.5, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=59, suite="extra-test-1-gpu-ppu-810e")
+register_ppu_ci(est_time={"890P": 36.5, "810E": 59}, suite="extra-test-1-gpu-ppu")
 
 
 def _copy_prim_func(n: int):
