@@ -46,7 +46,7 @@ from sglang.kernels.ops.attention.step5.sparse_metadata import (
 )
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time=450, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"890P": 129.5, "810E": 402.5}, suite="extra-test-1-gpu-ppu")
 
 DEV = "cuda"
 TOPK = 512

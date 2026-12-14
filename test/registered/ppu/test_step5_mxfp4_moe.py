@@ -22,7 +22,7 @@ from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=210, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"890P": 201, "810E": 20}, suite="extra-test-1-gpu-ppu")
 
 
 @unittest.skipUnless(

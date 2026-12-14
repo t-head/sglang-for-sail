@@ -1,7 +1,0 @@
-{
-  "est": {
-    "extra-test-1-gpu-ppu": {
-      "test/registered/core/test_basic_sanity_dflash.py": 900
-    }
-  }
-}
