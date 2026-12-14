@@ -12,6 +12,9 @@ case "$backend" in
         ;;
     ppu)
         suite=extra-test-1-gpu-ppu
+        if [[ "${PPU_CI_BOARD:-}" == OAM-810E ]]; then
+            suite=extra-test-1-gpu-ppu-810e
+        fi
         shard_count=${4:-$(<"$(dirname -- "$0")/ppu_unit_shard_count")}
         [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
         ;;
@@ -23,16 +26,11 @@ if [[ ! "$shard" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( shard >= shard_count )); then
 fi
 
 export SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
-partition_args=(--auto-partition-id "$shard" --auto-partition-size "$shard_count")
-case "$backend:${PPU_CI_BOARD:-}" in
-    ppu:OAM-810E) partition_args+=(--partition-model-file scripts/ci/ppu/unit_test_estimates_810e.json) ;;
-    ppu:ZW-M890P) partition_args+=(--partition-model-file scripts/ci/ppu/unit_test_estimates_890p.json) ;;
-esac
 log=$(mktemp)
 trap 'rm -f -- "$log"' EXIT
 status=0
 python3 -B test/run_suite.py --hw "$backend" --suite "$suite" \
-    "${partition_args[@]}" --continue-on-error \
+    --auto-partition-id "$shard" --auto-partition-size "$shard_count" --continue-on-error \
     2>&1 | tee "$log" || status=$?
 # The suite runner can succeed when a shard selects no files.
 if (( status == 0 )); then

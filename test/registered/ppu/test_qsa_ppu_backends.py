@@ -21,10 +21,8 @@ from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 # Re-enable after resolving the BF16 accuracy mismatch for shape (3, 7, 128).
-register_ppu_ci(
-    est_time=120,
-    suite="extra-test-1-gpu-ppu",
-)
+register_ppu_ci(est_time=82.5, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=15.5, suite="extra-test-1-gpu-ppu-810e")
 
 
 @pytest.fixture(autouse=True)
