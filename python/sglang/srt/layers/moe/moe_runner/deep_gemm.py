@@ -864,10 +864,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 down_input = (gate * up).to(torch.bfloat16)
                 del gateup_output
 
+                use_col_major_down_scale = _is_sail and not running_state.get(
+                    "deepep_v2_expanded", False
+                )
                 down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
                     down_input,
                     scale_block_size,
-                    column_major_scales=False,
+                    column_major_scales=use_col_major_down_scale,
                     scale_tma_aligned=False,
                     scale_ue8m0=False,
                 )
@@ -884,10 +887,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del gateup_output
 
+            use_col_major_down_scale = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or (
+                _is_sail and not running_state.get("deepep_v2_expanded", False)
+            )
             down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
                 down_input,
                 scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                column_major_scales=use_col_major_down_scale,
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
@@ -895,17 +901,33 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         elif self.silu_clamp is not None:
             down_input = self.silu_clamp(gateup_output.view(-1, N))
             del gateup_output
-            down_input_fp8, down_input_scale = per_token_group_quant(
-                down_input,
-                group_size=scale_block_size,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-            )
+            if (
+                _is_sail
+                and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and not running_state.get("deepep_v2_expanded", False)
+            ):
+                down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
+                    down_input,
+                    scale_block_size,
+                    column_major_scales=True,
+                    scale_tma_aligned=False,
+                    scale_ue8m0=False,
+                )
+            else:
+                down_input_fp8, down_input_scale = per_token_group_quant(
+                    down_input,
+                    group_size=scale_block_size,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
             del down_input
         elif self.use_swizzle or self.config.silu_mul_keep_fp32:
             swiglu_limit_arg: Optional[float] = self.swiglu_limit
             use_contig_swizzle = self.use_swizzle and not running_state.get(
                 "deepep_v2_disable_contig_swizzle", False
+            )
+            use_col_major_down_scale = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or (
+                _is_sail and not running_state.get("deepep_v2_expanded", False)
             )
 
             down_input_fp8 = torch.empty(
@@ -917,7 +939,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 x_shape=(all_tokens, N // 2),
                 device=gateup_output.device,
                 group_size=scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                column_major_scales=use_col_major_down_scale,
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
@@ -927,7 +949,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 output_scale=down_input_scale,
                 quant_group_size=scale_block_size,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                transposed=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                transposed=use_col_major_down_scale,
                 swiglu_limit=swiglu_limit_arg,
                 swizzle=use_contig_swizzle,
             )
@@ -964,10 +986,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
             del gateup_output
 
+            use_col_major_down_scale = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or (
+                _is_sail and not running_state.get("deepep_v2_expanded", False)
+            )
             down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
                 down_input,
                 scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                column_major_scales=use_col_major_down_scale,
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )

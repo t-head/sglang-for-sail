@@ -427,24 +427,42 @@ class DeepseekV2MLP(nn.Module):
                 down_output,
             )
             return down_output
-        # Fast path: fused silu+clamp+fp8_quant+deepgemm when conditions met.
+        # Fast path: fused silu(+clamp)+fp8_quant+deepgemm when conditions met.
         # Only valid when down_proj does NOT need an all-reduce and its weights
-        # are fp8 (uint8 storage with weight_scale_inv).
+        # use 128x128 blockwise fp8 scales (weight_scale_inv).
+        _down_weight = getattr(self.down_proj, "weight", None)
+        _down_block_size = getattr(
+            getattr(self.down_proj, "quant_method", None), "weight_block_size", None
+        )
         if (
-            self.swiglu_limit is not None
-            and self.allow_fused_down
-            and getattr(self.down_proj, "weight", None) is not None
-            and self.down_proj.weight.dtype == torch.uint8
+            self.allow_fused_down
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.shape[0] > 0
+            and gate_up.shape[-1] % 512 == 0
+            and gate_up.shape[-1] <= 16384
+            and _down_weight is not None
             and hasattr(self.down_proj, "weight_scale_inv")
+            and (
+                (self.swiglu_limit is not None and _down_weight.dtype == torch.uint8)
+                or (
+                    _is_sail
+                    and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                    and _down_weight.dtype in (torch.uint8, torch.float8_e4m3fn)
+                    and _down_block_size == [128, 128]
+                    and self.down_proj.weight_scale_inv.ndim == 2
+                )
+            )
         ):
             M, N = gate_up.shape
             down_input_fp8 = gate_up.new_empty((M, N // 2), dtype=torch.float8_e4m3fn)
             scale_block_size = 128
+            use_col_major = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or _is_sail
             down_input_scale = create_per_token_group_quant_fp8_output_scale(
                 x_shape=(M, N // 2),
                 device=gate_up.device,
                 group_size=scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                column_major_scales=use_col_major,
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
@@ -454,8 +472,10 @@ class DeepseekV2MLP(nn.Module):
                 output_scale=down_input_scale,
                 quant_group_size=scale_block_size,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                transposed=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                swiglu_limit=float(self.swiglu_limit),
+                transposed=use_col_major,
+                swiglu_limit=(
+                    float(self.swiglu_limit) if self.swiglu_limit is not None else None
+                ),
             )
             down_output = gate_up.new_empty(
                 (M, self.down_proj.output_size), dtype=torch.bfloat16
