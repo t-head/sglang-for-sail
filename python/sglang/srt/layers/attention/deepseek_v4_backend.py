@@ -127,6 +127,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     get_server_return_hidden_states_mode,
@@ -1549,6 +1554,15 @@ class DeepseekV4AttnBackend(
         ] = None
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(self.device)
+        self._unit_e4m3_gather = (
+            self.is_dsv41
+            and self.dsv4_prefill_backend == "flashmla_sparse_q8"
+            and use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+            and not model_runner.is_draft_worker
+            and self.head_dim_v == 512
+            and _q8kv8_ppu_supported()
+            and "M890P" in torch.cuda.get_device_name(self.device)
+        )
         # Keep CP low-ratio prefixes intact across interleaved ratio/SWA layers.
         self.shared_compressed_prefill_workspaces = {
             ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
@@ -4921,12 +4935,49 @@ class DeepseekV4AttnBackend(
 
         # Resolve the workspace + indices for this ratio, then dequant
         # SWA + compressed regions directly into the workspace (no torch.cat).
+        swa_layout = token_to_kv_pool.get_swa_key_layout()
+        # Only hand E4M3 to an actual quantized consumer, never to native Mega.
+        unit_e4m3 = (
+            getattr(self, "_unit_e4m3_gather", False)
+            and cos_sin_cache is None
+            and not use_cutedsl_h16
+            and q_flat.shape[0] > 0
+            and q_flat.shape[1:] == (64, 512)
+            and q_flat.dtype == torch.bfloat16
+            and q_flat.is_contiguous()
+            and swa_layout is KVLayout.V41_NEW
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch._original_forward_mode in (None, ForwardMode.EXTEND)
+            and forward_batch.tbo_parent_token_range is None
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+            and not is_in_breakable_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+            and use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+            and (
+                (
+                    compress_ratio in (1, 2)
+                    and is_cp_active(forward_batch)
+                    and get_parallel().attn_dp_size == 1
+                    and get_spec().speculative_algorithm is None
+                    and forward_batch._original_forward_mode is None
+                )
+                or (
+                    compress_ratio in (0, 1, 2)
+                    and envs.SGLANG_OPT_DSV41_DP_Q8_KV_GATHER.get()
+                    and get_parallel().attn_dp_size > 1
+                    and get_parallel().attn_cp_size == get_parallel().attn_tp_size == 1
+                )
+            )
+        )
         compressed_slice = None
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
+            workspace = self.sparse_prefill_kv_buffer.get(
+                cache.swa_token_ids.shape[0],
+                dtype=torch.float8_e4m3fn if unit_e4m3 else torch.bfloat16,
+            )
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
             swa_slice = workspace
@@ -4942,10 +4993,16 @@ class DeepseekV4AttnBackend(
                 )
             n_compressed = flat_token_ids.shape[0]
             reuse_compressed = compress_ratio in (1, 2) and is_cp_active(forward_batch)
+            unit_e4m3 = (
+                unit_e4m3
+                and n_compressed > 0
+                and token_to_kv_pool.get_extra_key_layout(layer_id) is KVLayout.V41_FP4_NEW
+            )
+            dtype = torch.float8_e4m3fn if unit_e4m3 else torch.bfloat16
             if reuse_compressed:
                 workspace = self.shared_compressed_prefill_workspaces[
                     compress_ratio
-                ].get(n_compressed + cache.swa_token_ids.shape[0])
+                ].get(n_compressed + cache.swa_token_ids.shape[0], dtype=dtype)
                 compressed_slice = workspace[:n_compressed]
             else:
                 workspace, compressed_filled = (
@@ -4956,9 +5013,12 @@ class DeepseekV4AttnBackend(
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        dtype=dtype,
                     )
                 )
-                if not compressed_filled:
+                if not compressed_filled or (
+                    unit_e4m3 and layer_id == token_to_kv_pool.source_layer_of(layer_id)
+                ):
                     compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
 
@@ -4966,7 +5026,7 @@ class DeepseekV4AttnBackend(
             source_key = None
             if reuse_compressed:
                 source_layer = token_to_kv_pool.source_layer_of(layer_id)
-                source_key = (source_layer, workspace.data_ptr())
+                source_key = (source_layer, workspace.data_ptr(), workspace.dtype)
                 gather = cache.compressed[compress_ratio]
             # A source layer may have just updated its cache in place. Consumer
             # layers only reuse the compressed prefix; their top-k and SWA stay live.
@@ -4981,6 +5041,7 @@ class DeepseekV4AttnBackend(
                     page_size=extra_page_size,
                     out=compressed_slice,
                     layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                    unit_e4m3=unit_e4m3,
                 )
                 if source_key is not None:
                     gather.dequantized_source = source_key
@@ -4989,7 +5050,8 @@ class DeepseekV4AttnBackend(
             cache.swa_token_ids,
             page_size=cache.swa_page_size,
             out=swa_slice,
-            layout=token_to_kv_pool.get_swa_key_layout(),
+            layout=swa_layout,
+            unit_e4m3=unit_e4m3,
         )
         kv = workspace
 
@@ -5023,8 +5085,8 @@ class DeepseekV4AttnBackend(
             use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
             and _q8kv8_ppu_supported()
         ):
-            # flash_mla quantizes this BF16 gather to E4M3 inside the kernel
-            # (saturating RN), so the persistent cache is left untouched.
+            # Eligible gathers already supply E4M3; otherwise FlashMLA
+            # converts the BF16 workspace. Neither path changes the KV cache.
             from flash_mla import flash_mla_sparse_quantized_fwd
 
             if not getattr(self, "_q8kv8_sparse_prefill_log_emitted", False):
