@@ -233,7 +233,7 @@ gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
 
 ## Provision the cluster runner
 
-Cluster jobs use the configured PPU orchestration runner. PR jobs require revision-specific approval before reaching the cluster runner.
+Cluster jobs use the T-Head CPU orchestration runner label `k8s-runner-group-cpu-thead`. PR jobs require revision-specific approval before reaching the cluster runner.
 
 For pre-merge validation, dispatch `pr-test-ppu.yml` on a same-repository maintainer branch with `preflight_only=true`. This runs the Linux selftests and the private configuration checks via the direct and reusable workflows. A cross-branch caller can request `tier: cluster_preflight` from the same reusable workflow.
 
