@@ -680,12 +680,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
+      - name: Fetch DeepGEMM cache component from PR 825
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: refs/heads/codex/ppu-deepgemm-delete-dispatch
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -939,12 +939,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
+      - name: Fetch DeepGEMM cache component from PR 825
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: refs/heads/codex/ppu-deepgemm-delete-dispatch
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false

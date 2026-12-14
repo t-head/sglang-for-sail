@@ -250,14 +250,20 @@ def _maybe_compile_deep_gemm_one_type_all(
         )
 
         with _local_rank_compile_lock(kernel_type, n, k, num_groups):
-            _compile_deep_gemm_one_type_all(
-                kernel_type=kernel_type,
-                n=n,
-                k=k,
-                num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
-                **executor_kwargs,
-            )
+            window = nullcontext()
+            if os.environ.get("PPU_CI_TRACE_KERNEL_REFRESH") == "1":
+                from .ci_refresh_trace import trace
+
+                window = trace("warmup", kernel_type.name, n, k)
+            with window:
+                _compile_deep_gemm_one_type_all(
+                    kernel_type=kernel_type,
+                    n=n,
+                    k=k,
+                    num_groups=num_groups,
+                    m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
+                    **executor_kwargs,
+                )
 
 
 # NOTE(alcanderian): get_num_sms should be change when 2-batch-overlap is introduced
@@ -271,6 +277,7 @@ def _compile_deep_gemm_one_type_all(
 ) -> None:
     # Symmetric memory allocation performs a collective operation across all the GPUs.
     # Temporary disable symmetric memory during compilation since it only runs on the first rank.
+    start_ns = time.time_ns()
     saved_context = disable_symmetric_memory_context()
     try:
         if kernel_type in [
@@ -343,9 +350,22 @@ def _compile_deep_gemm_one_type_all(
             old_compile_mode = deep_gemm.get_compile_mode()
             deep_gemm.set_compile_mode(1)
 
-        # TODO can use multi thread
+        # Only change the two native M=64 FP8 warmup dispatches on the
+        # validation model. The dimensions also occur in the round-two logs.
+        block_scaled_probe = (
+            os.environ.get("PPU_CI_TRACE_KERNEL_REFRESH") == "1"
+            and os.environ.get("MODEL_KEY") == "glm-5.3-flash"
+            and kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_CHANNEL
+            and (n, k, num_groups) in ((2048, 4096, 1), (3072, 4096, 1))
+        )
         for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            executor.execute(m=m)
+            if block_scaled_probe and m == 64:
+                from .ci_refresh_trace import trace
+
+                with trace("specialization", "block_fp8_m64", n, k):
+                    _NormalWarmupExecutor(m + 1, n, k, num_groups).execute(m)
+            else:
+                executor.execute(m=m)
         if has_compile_mode_api:
             deep_gemm.set_compile_mode(old_compile_mode)
 
@@ -356,6 +376,10 @@ def _compile_deep_gemm_one_type_all(
     finally:
         # Restore symmetric memory context
         restore_symmetric_memory_context(saved_context)
+        print(
+            f"PPU_CI_DEEPGEMM_WARMUP {start_ns} {time.time_ns()} {kernel_type.name}",
+            flush=True,
+        )
 
 
 def check_and_skip_execute(func):
@@ -1090,6 +1114,7 @@ def pp_parallel_deep_gemm_warmup(runner) -> None:
     # (the decode runner's max_bs is too small for n_sms*block_m).
     dummy_buffers = runner._alloc_dummy_decode_buffers(max(batch_sizes))
 
+    start_ns = time.time_ns()
     t0 = time.perf_counter()
     with torch.inference_mode():
         for bs in batch_sizes:
@@ -1106,6 +1131,7 @@ def pp_parallel_deep_gemm_warmup(runner) -> None:
                     buffers=dummy_buffers,
                 )
 
+    print(f"PPU_CI_DEEPGEMM_WARMUP {start_ns} {time.time_ns()} pp_parallel", flush=True)
     logger.info(
         "PP-parallel DeepGEMM warmup done in %.2fs (pp_rank=%d).",
         time.perf_counter() - t0,

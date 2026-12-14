@@ -797,7 +797,13 @@ PY
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
-        deepgemm_prepare "$mode" "$root"
+        # Continue from the snapshots published by validation runs #4593/#4596.
+        if [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
+              "${GITHUB_REF:-}" == refs/heads/codex/ppu-838-deepgemm-cold-warm ]]; then
+            MODEL_KEY="${MODEL_KEY}-a74cd9d17f96e65735c7a0ccd67ecf29dc1e10d2" deepgemm_prepare "$mode" "$root"
+        else
+            deepgemm_prepare "$mode" "$root"
+        fi
     fi
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
