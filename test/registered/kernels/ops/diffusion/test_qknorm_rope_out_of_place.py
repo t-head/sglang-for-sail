@@ -18,7 +18,7 @@ from sglang.test.ci.ci_register import (
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
-register_ppu_ci(est_time={"890P": 139.5, "810E": 6}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 139.5, "sm80": 6}, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
     is_sail() and get_device_sm() != 89,

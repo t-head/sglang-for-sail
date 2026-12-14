@@ -166,7 +166,7 @@ if torch.cuda.get_device_capability() == (8, 0) and torch.cuda.device_count() >=
 PY
 if [[ "${2:-}" == unit_test ]]; then
     case "${PPU_CI_BOARD:?}:$MODEL_KEY" in
-        ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
+        ZW-M890P:ppu-unit-[0-7]|OAM-810E:ppu-unit-810e-[0-7]) ;;
         *) exit 2 ;;
     esac
     phase model_cache_check

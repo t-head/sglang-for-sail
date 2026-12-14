@@ -38,11 +38,12 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
 select the workflow branch, and set `tier` to `cpu_unit_test` or
 `ppu_unit_test`. The CPU suite starts 16 shards on hosted Linux runners.
-PPU CI starts four single-card shards on each board. Both boards use
+PPU CI runs up to eight single-card shards concurrently on each board. Both boards use
 `extra-test-1-gpu-ppu`. In a test file's `register_ppu_ci` call, use a single
 `est_time` in seconds when the boards share an estimate, or a mapping such as
-`est_time={"890P": 114, "810E": 443}` when their timings differ. The worker
-uses its board's value for partitioning and prints it in the per-file log.
+`est_time={"sm89": 114, "sm80": 443}` when their timings differ. The worker
+uses `sm89` on 890P and `sm80` on 810E for partitioning and logs the selected
+estimate for each file.
 Tests with chip requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
 on manual runs. Raw logs are kept in the private results archive under
@@ -88,12 +89,12 @@ runtime.
 PYTHONPATH=python python3 test/run_suite.py --hw cpu --suite base-a-test-cpu \
   --auto-partition-id 0 --auto-partition-size 16
 PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-ppu \
-  --auto-partition-id 0 --auto-partition-size 4
+  --auto-partition-id 0 --auto-partition-size 8
 ```
 
 For 810E, set `PPU_CI_BOARD=OAM-810E` when running the same PPU command.
 The default estimate is for 890P.
-Run CPU partition IDs 0 through 15 and PPU partition IDs 0 through 3 for full suite
+Run CPU partition IDs 0 through 15 and PPU partition IDs 0 through 7 for full suite
 coverage. For 890P hardware coverage in the indexer API tests, set
 `SGLANG_TEST_INDEXER_GPU=1`.
 For W4A8 coverage with a compatible DeepGEMM build, set

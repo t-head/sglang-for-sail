@@ -165,7 +165,7 @@ def register_ppu_ci(
     stage: Optional[str] = None,
     runner_config: Optional[str] = None,
 ):
-    """Estimated seconds for both boards, or a literal mapping for 890P and 810E."""
+    """Estimated seconds shared across PPUs, or a literal mapping for sm89 and sm80."""
     return None
 
 
@@ -231,12 +231,12 @@ class RegistryVisitor(ast.NodeVisitor):
                 and isinstance(value, ast.Constant)
                 and type(value.value) in (int, float)
             }
-            if len(node.keys) != 2 or estimates.keys() != {"890P", "810E"}:
+            if len(node.keys) != 2 or estimates.keys() != {"sm89", "sm80"}:
                 raise ValueError(
-                    f"{self.filename}: PPU est_time needs numeric literals for 890P and 810E"
+                    f"{self.filename}: PPU est_time needs numeric literals for sm89 and sm80"
                 )
             return estimates[
-                "810E" if os.environ.get("PPU_CI_BOARD") == "OAM-810E" else "890P"
+                "sm80" if os.environ.get("PPU_CI_BOARD") == "OAM-810E" else "sm89"
             ]
         return _UNSET
 

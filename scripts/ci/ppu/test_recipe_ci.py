@@ -3509,8 +3509,8 @@ class ClusterTransportTest(unittest.TestCase):
             ("deepseek-v4.1-flash", 8, False),
             ("qwen3.8-27b", 2, False),
             ("qwen3.8-flash-next-tp4", 4, False),
-            ("ppu-unit-2", 1, False),
-            ("ppu-unit-810e-3", 1, False),
+            ("ppu-unit-7", 1, False),
+            ("ppu-unit-810e-7", 1, False),
             ("glm-5.3", 8, True),
         ):
             with (
@@ -4554,7 +4554,7 @@ exit 1
         strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
         self.assertEqual(
             strategy["max-parallel"],
-            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
+            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 8 || 4 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
@@ -4563,7 +4563,7 @@ exit 1
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
-            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
+            "${{ inputs.tier == 'ppu_unit_test' && 8 || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 4 || 2 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
@@ -12278,7 +12278,7 @@ const policy = req('./ppu_approval.cjs');
                 proc, output = exec_plan(hardware, tier="unit_test")
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 unit_jobs = json.loads(output["all_models"])["include"]
-                self.assertEqual(output["ppu_unit_shard_count"], "4")
+                self.assertEqual(output["ppu_unit_shard_count"], "8")
                 prefixes = {"ZW-M890P": "ppu-unit", "OAM-810E": "ppu-unit-810e"}
                 self.assertCountEqual(
                     [
@@ -12288,7 +12288,7 @@ const policy = req('./ppu_approval.cjs');
                     [
                         (board, f"{prefixes[board]}-{shard}", 1)
                         for board in expected_boards
-                        for shard in range(4)
+                        for shard in range(8)
                     ],
                 )
 
