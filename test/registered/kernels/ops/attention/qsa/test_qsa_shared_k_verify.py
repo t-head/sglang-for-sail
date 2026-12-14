@@ -10,8 +10,7 @@ from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 # backend-specific: PPU SM89 shared-K TileLang dispatch does not run in NVIDIA CI.
-register_ppu_ci(est_time=87, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=129, suite="extra-test-1-gpu-ppu-810e")
+register_ppu_ci(est_time={"890P": 87, "810E": 129}, suite="extra-test-1-gpu-ppu")
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
 
