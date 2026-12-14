@@ -70,6 +70,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         block_size=8,
         cp=1,
         prefill=True,
+        cp_prefill=None,
         int8=False,
         index_n_heads=None,
         index_head_dim=None,
@@ -83,6 +84,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         dense.DenseBlocksBackend = Mock()
         sparse = ModuleType(package + ".sparse_table")
         sparse.SparseTableBackend = Mock()
+        sparse.ContextParallelSparseCandidates = cp_prefill
         runtime = ModuleType("sglang.srt.runtime_context")
         runtime.get_parallel = lambda: SimpleNamespace(attn_cp_size=cp)
         quant = ModuleType("sglang.srt.layers.attention.dsv4.indexer_quant")
@@ -294,14 +296,31 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         self.assertEqual(result, (dense.return_value, dense.return_value))
         constructor.assert_not_called()
 
-    def test_cp_and_torch_prefill_keep_dense_prefill_sparse_decode(self):
+    def test_cp_and_torch_prefill_candidate_dispatch(self):
         for sm, int8 in ((89, False), (80, True)):
             for cp, prefill in ((2, True), (1, False)):
                 with self.subTest(sm=sm, int8=int8, cp=cp, prefill=prefill):
+                    cp_prefill = Mock()
                     result, sparse, dense = self.factory(
-                        sail=True, sm=sm, int8=int8, cp=cp, prefill=prefill
+                        sail=True,
+                        sm=sm,
+                        int8=int8,
+                        cp=cp,
+                        prefill=prefill,
+                        cp_prefill=cp_prefill,
                     )
-                    self.assertEqual(result, (dense.return_value, sparse.return_value))
+                    if sm == 89 and cp > 1 and prefill:
+                        cp_prefill.assert_called_once_with(
+                            dense.return_value, sparse.return_value
+                        )
+                        self.assertEqual(
+                            result, (cp_prefill.return_value, sparse.return_value)
+                        )
+                    else:
+                        cp_prefill.assert_not_called()
+                        self.assertEqual(
+                            result, (dense.return_value, sparse.return_value)
+                        )
 
     def test_sm89_int8_format_keeps_dense_for_both_phases(self):
         result, sparse, dense = self.factory(sail=True, sm=89, int8=True)
@@ -1252,6 +1271,216 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         consume_prefill(backend, prefill_inputs, published)
         get_prefill.assert_called_once()
         self.assertEqual(get_prefill.call_args.kwargs, {"weights_dtype": "bf16"})
+
+
+class TestCPSparseTable(unittest.TestCase):
+    def setUp(self):
+        from itertools import accumulate
+
+        import msgspec
+        import torch
+
+        self.torch = torch
+        self.dense = Mock(topk_blocks=2)
+        self.pool = Mock()
+        self.pool.get_index_k_page_size.return_value = 16
+        self.capture = Mock(return_value=False)
+        self.build_schedule = Mock(return_value=None)
+        self.budget = Mock(return_value=4 << 30)
+        ns = dict(
+            torch=torch,
+            msgspec=msgspec,
+            accumulate=accumulate,
+            CANDIDATE_BLOCK_SIZE=8,
+            ceil_align=lambda n, a: -(-n // a) * a,
+            async_h2d=torch.tensor,
+            _deep_gemm_score_budget_bytes=self.budget,
+            build_sparse_indexer_schedule=self.build_schedule,
+            get_index_k_cache=Mock(),
+            candidate_row_lens=lambda lens, n: (None, (n - 1) * 8 + (lens - 1) % 8 + 1),
+        )
+        path = LAYERS / "attention/dsv4/v41_indexer"
+        for file, names in (
+            ("types", {"CandidateMetadata"}),
+            ("scoring", {"DeepGEMMPrefillData"}),
+            (
+                "dense_blocks",
+                {
+                    "BlockIds",
+                    "DenseBlocksBackend",
+                    "_consume_prefill_blocks",
+                    "_consume_tile_blocks",
+                    "_requests_in_tile",
+                },
+            ),
+            (
+                "sparse_table",
+                {
+                    "_SparseTable",
+                    "_SparsePrefillTable",
+                    "_ContextParallelSparseTable",
+                    "_cp_index_page_table",
+                    "_row_pair_ids",
+                    "_build_prefill_table",
+                    "_select_cp_prefill_positions",
+                    "ContextParallelSparseCandidates",
+                },
+            ),
+        ):
+            source = path / (file + ".py")
+            nodes = ast.parse(source.read_text()).body
+            module = ast.parse("from __future__ import annotations")
+            module.body.extend(n for n in nodes if getattr(n, "name", None) in names)
+            exec(compile(module, str(source), "exec"), ns)
+        for name, value in (
+            ("Event", Mock()),
+            ("current_stream", Mock()),
+            ("is_current_stream_capturing", self.capture),
+        ):
+            self.enterContext(patch.object(torch.cuda, name, value))
+        self.ns = ns
+        self.wrapper = ns["ContextParallelSparseCandidates"](
+            self.dense, SimpleNamespace(token_to_kv_pool=self.pool)
+        )
+        self.blocks = ns["BlockIds"](
+            torch.tensor([[2, 0], [0, 2], [2, 1]], dtype=torch.int32), [1, 2]
+        )
+        self.dense.publish_prefill.return_value = self.blocks
+        slots = [*range(80, 96), *range(16, 19), *range(48, 64), *range(112, 117)]
+        self.inputs = SimpleNamespace(
+            req_rows=None,
+            row_shard=None,
+            seq_lens_cpu=[38, 42],
+            compress_ratio=2,
+            k_slots=torch.tensor(slots),
+            positions=torch.tensor([37, 33, 41]),
+            indexer=SimpleNamespace(index_topk=4),
+            layer_id=1,
+            reset_outputs=Mock(),
+            out_raw_indices=torch.empty(3, 4, dtype=torch.int32),
+            out_page_indices=torch.empty(3, 4, dtype=torch.int32),
+        )
+
+    def test_fallback_before_page_table(self):
+        with patch.dict(self.ns, _cp_index_page_table=Mock()) as ns:
+            self.capture.return_value = True
+            self.assertIs(self.wrapper.publish_prefill(self.inputs), self.blocks)
+            self.capture.return_value = False
+            for fields in (
+                dict(seq_lens_cpu=None),
+                dict(seq_lens_cpu=[16, 16]),
+                dict(seq_lens_cpu=[38, 44]),
+                dict(req_rows=[1, 2]),
+                dict(row_shard=object()),
+            ):
+                with self.subTest(fields=fields), patch.multiple(self.inputs, **fields):
+                    self.assertIs(
+                        self.wrapper.publish_prefill(self.inputs), self.blocks
+                    )
+            with patch.object(self.blocks, "rows_per_request", None):
+                self.assertIs(self.wrapper.publish_prefill(self.inputs), self.blocks)
+            rows = 1 << 18
+            self.inputs.compress_ratio = 1
+            self.inputs.seq_lens_cpu = [1 << 20]
+            self.inputs.k_slots = self.torch.empty(1 << 20, device="meta")
+            self.inputs.positions = self.torch.empty(rows, device="meta")
+            self.blocks.rows_per_request = [rows]
+            self.blocks.blocks = self.torch.empty((rows, 128), device="meta")
+            ns["_cp_index_page_table"].side_effect = AssertionError("8 GiB table")
+            self.dense.topk_blocks = 128
+            self.pool.get_index_k_page_size.return_value = 128
+            self.assertIs(self.wrapper.publish_prefill(self.inputs), self.blocks)
+            ns["_cp_index_page_table"].assert_not_called()
+            self.build_schedule.assert_not_called()
+
+    def test_cp_page_map_and_dense_order(self):
+        torch = self.torch
+        inputs = self.inputs
+
+        def sort_blocks(blocks, lengths, pages, page_size):
+            blocks.copy_(blocks.sort(dim=1).values)
+            return pages.gather(1, blocks.long() // 2) * 2 + blocks % 2
+
+        self.ns["sort_candidate_blocks"] = sort_blocks
+        # 4096 B of aligned scores, 96 B of unpadded scores, 24 B page table.
+        self.budget.return_value = 4215
+        with self.subTest(budget=4215):
+            self.assertIs(self.wrapper.publish_prefill(inputs), self.blocks)
+            self.build_schedule.assert_not_called()
+        self.budget.return_value = 4216
+        result = self.wrapper.publish_prefill(inputs)
+        self.assertEqual(result.table.page_table.tolist(), [[5, 1], [3, 7], [3, 7]])
+        self.assertEqual(result.table.phys_blocks.tolist(), [[10, 2], [6, 14], [7, 14]])
+        self.assertEqual(result.table.valid_lens.tolist(), [11, 9, 13])
+        self.ns["get_deep_gemm_prefill_data"] = Mock(
+            side_effect=AssertionError("ratio mismatch reached sparse scoring")
+        )
+        with patch.object(inputs, "compress_ratio", 1):
+            self.wrapper.consume_prefill(inputs, result)
+            self.dense.consume_prefill.assert_called_once_with(inputs, self.blocks)
+            inputs.reset_outputs.assert_not_called()
+
+        ns = self.ns
+        ops = ROOT / "python/sglang/kernels/ops/attention/dsv4/candidate_blocks.py"
+        ns.update(F=torch.nn.functional, FLAT_LOGITS_WIDTH_ALIGN=64)
+        for name in ("candidate_topk", "topk_among_blocks"):
+            load_function(ops, name, ns)
+
+        def write_slots(raw, starts, slots, out):
+            out.copy_(torch.where(raw < 0, -1, slots[raw + starts[:, None]]))
+
+        data = ns["DeepGEMMPrefillData"](
+            k_slots=inputs.k_slots,
+            request_starts=torch.tensor([0, 19, 19], dtype=torch.int32),
+            lens_per_request=[19, 21],
+            rows_per_request=[1, 2],
+            compress_lens=result.table.compress_lens,
+            q_fp4=torch.empty((3, 1, 64), dtype=torch.int8),
+            q_sf=None,
+            weights=torch.ones(3),
+        )
+        ns.update(
+            get_deep_gemm_prefill_data=Mock(return_value=data),
+            get_low_ratio_index_k=Mock(),
+            flat_selection_slots=write_slots,
+        )
+        dense = ns["DenseBlocksBackend"](
+            token_to_kv_pool=self.pool,
+            req_to_token=None,
+            candidate_topk_blocks=2,
+            candidate_block_size=8,
+            use_deep_gemm_publish=True,
+            use_deep_gemm_consume=True,
+        )
+        # Share physical scores, not logical columns. Use the real unordered
+        # TopK in both paths, including ties and fewer valid keys than k.
+        slots = result.table.phys_blocks[:, :, None] * 8 + torch.arange(8)
+        for mod, k in ((1, 4), (7, 4), (128, 16)):
+            with self.subTest(mod=mod, k=k):
+                scores = (torch.arange(128) % mod).to(torch.bfloat16)
+                logits = torch.full((3, 64), torch.inf, dtype=torch.bfloat16)
+                for i, (start, n) in enumerate(((0, 19), (19, 21), (19, 21))):
+                    logits[i, :n] = scores[inputs.k_slots[start : start + n]]
+                ns["score_tiles"] = Mock(
+                    return_value=[(slice(0, 2), logits[:2]), (slice(2, 3), logits[2:])]
+                )
+                ns["_prefill_table_logits"] = Mock(
+                    return_value=scores[slots.flatten(1)]
+                )
+                inputs.indexer.index_topk = k
+                inputs.out_raw_indices = torch.full((3, k), -2, dtype=torch.int32)
+                inputs.out_page_indices = torch.full_like(inputs.out_raw_indices, -2)
+                dense.consume_prefill(inputs, self.blocks)
+                raw = inputs.out_raw_indices.clone()
+                pages = inputs.out_page_indices.clone()
+                inputs.out_raw_indices.fill_(-3)
+                inputs.out_page_indices.fill_(-3)
+                self.wrapper.consume_prefill(inputs, result)
+                self.assertTrue(torch.equal(inputs.out_raw_indices, raw))
+                self.assertTrue(torch.equal(inputs.out_page_indices, pages))
+                expected = result.table.valid_lens.clamp_max(k)
+                self.assertEqual((raw >= 0).sum(1).tolist(), expected.tolist())
+                self.assertTrue(torch.equal(pages < 0, raw < 0))
 
 
 if __name__ == "__main__":
