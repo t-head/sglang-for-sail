@@ -269,8 +269,6 @@ export const config = {
   },
 
   dockerImages: {
-    m890: "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/inference-xpu-pytorch:kimi-k3.1-pro-sglang0.5.22-cuda13.0-pytorch2.13.0-20261103",
-    "810e": "egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/inference-xpu-pytorch:kimi-k3.1-pro-sglang0.5.22-cuda13.0-pytorch2.13.0-20261103",
     b300:  "lmsysorg/sglang:dev-kimi-k31-pro",
     gb300: "lmsysorg/sglang:dev-kimi-k31-pro",
     // Placeholders until a recipe for the platform is collected.
@@ -1660,13 +1658,13 @@ export const config = {
 
   multiNodeHints: {
     m890: [
-      "Run inside the PPU image listed under Install SGLang with the SAIL environment configured.",
+      "Run this command inside a SAIL container on each worker node. See Install SGLang for setup.",
       "2P1D: two independent 2-node prefill workers and one 4-node decode worker (8 cards/node, 64 total).",
       "Use a separate head-node IP and node-rank sequence for each worker; register both prefill heads with the router.",
       "Set the PPU socket interface (NCCL / Gloo), M890 NCCL HCA names, GID index and RDMA devices in Env / placeholders to match each node; use comma-separated RDMA device names.",
     ],
     "810e": [
-      "Run inside the PPU image listed under Install SGLang with the SAIL environment configured.",
+      "Run this command inside a SAIL container on each worker node. See Install SGLang for setup.",
       "1P1D: one 4-node prefill worker and one 2-node decode worker (16 cards/node, 96 total).",
       "Use a separate head-node IP and node-rank sequence for each worker.",
       "Set the PPU socket interface (NCCL / Gloo) in Env / placeholders to match each node.",
