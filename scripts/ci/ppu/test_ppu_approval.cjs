@@ -131,6 +131,15 @@ test("CPU unit approval still requires run-ci and run-ci-cpu-unit", async () => 
   assert.equal(await approved(f), false);
 });
 
+test("approved PR cache target uses the live stack root even when the event omits it", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "feature/parent";
+  f.pr.stack = {base: {ref: "release/v1.0.0"}};
+  assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: "release/v1.0.0"});
+  f.context.payload.pull_request.stack = {base: {ref: "release/other"}};
+  assert.equal(await approved(f), false);
+});
+
 test("release Fast Sanity authorizes only a fresh, unedited maintainer comment", async () => {
   const f = fixture();
   f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
@@ -519,18 +528,18 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
 
   // Dedicated fresh run-ci-ppu-multinode label from a maintainer approves the PR SHA.
   const multi = fixture("run-ci-ppu-multinode");
-  assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head});
+  assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head, targetBranch: base});
 });
 
 test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
   for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-ppu-e2e-perf"]) {
     const single = fixture(label);
     single.pr.labels = [{name: label}];
-    assert.deepEqual(await approved.resolve(single), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve(single), {approved: true, sha: head, targetBranch: base});
 
     const dual = fixture(label);
     dual.pr.labels = [{name: "run-ci"}, {name: label}];
-    assert.deepEqual(await approved.resolve(dual), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve(dual), {approved: true, sha: head, targetBranch: base});
 
     const runCiOnly = fixture(label);
     runCiOnly.pr.labels = [{name: "run-ci"}];
@@ -545,7 +554,7 @@ test("performance workload label alone binds fresh current-head approval for eve
     f.context.payload.pull_request.labels = structuredClone(f.pr.labels);
     f.context.payload.action = action;
     f.context.payload.label = {name: f.label};
-    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: base});
     assert.equal(await approved({...f, label: "run-ci-ppu-multinode"}), false);
     assert.equal(await approved({...f, label: "run-ci-ppu"}), false);
     assert.equal(await approved({...f, ref: other}), false);
@@ -628,12 +637,12 @@ test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give 
       {event: "labeled", label: {name: firstLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:01:00Z"},
       {event: "labeled", label: {name: secondLabel}, actor: {login: "maintainer"}, created_at: "2026-11-20T10:02:00Z"},
     );
-    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head, targetBranch: base});
     assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
 
     // 2) Both labels appear in webhook snapshot simultaneously (first event still defers second label).
     firstOverlap.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
-    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...firstOverlap, label: firstLabel}), {approved: true, sha: head, targetBranch: base});
     assert.deepEqual(await approved.resolve({...firstOverlap, label: secondLabel}), {approved: false, sha: ""});
 
     // 3) Second label event approves both labels and owns multi-node scheduling.
@@ -643,8 +652,8 @@ test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give 
     secondEvent.context.payload.pull_request.labels = [{name: firstLabel}, {name: secondLabel}];
     secondEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
     secondEvent.timeline.splice(0, secondEvent.timeline.length, ...firstOverlap.timeline);
-    assert.deepEqual(await approved.resolve({...secondEvent, label: firstLabel}), {approved: true, sha: head});
-    assert.deepEqual(await approved.resolve({...secondEvent, label: secondLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...secondEvent, label: firstLabel}), {approved: true, sha: head, targetBranch: base});
+    assert.deepEqual(await approved.resolve({...secondEvent, label: secondLabel}), {approved: true, sha: head, targetBranch: base});
 
     // 4) Non-paired synchronize / run-ci notifications preserve dual-label approval.
     const syncEvent = fixture(firstLabel);
@@ -652,7 +661,7 @@ test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give 
     delete syncEvent.context.payload.label;
     syncEvent.pr.labels = [{name: firstLabel}, {name: secondLabel}];
     syncEvent.timeline.splice(0, syncEvent.timeline.length, ...firstOverlap.timeline);
-    assert.deepEqual(await approved.resolve({...syncEvent, label: firstLabel}), {approved: true, sha: head});
-    assert.deepEqual(await approved.resolve({...syncEvent, label: secondLabel}), {approved: true, sha: head});
+    assert.deepEqual(await approved.resolve({...syncEvent, label: firstLabel}), {approved: true, sha: head, targetBranch: base});
+    assert.deepEqual(await approved.resolve({...syncEvent, label: secondLabel}), {approved: true, sha: head, targetBranch: base});
   }
 });

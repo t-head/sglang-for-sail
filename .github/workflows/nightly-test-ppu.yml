@@ -193,6 +193,7 @@ jobs:
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
+      pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
       has-single-node: ${{ steps.plan.outputs.has_single_node }}
@@ -589,6 +590,7 @@ jobs:
     env:
       MODEL_KEY: ${{ matrix.model }}
       PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
+      PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
@@ -847,6 +849,7 @@ jobs:
     env:
       MODEL_KEY: ${{ matrix.model }}
       PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
+      PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
