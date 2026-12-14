@@ -35,6 +35,10 @@ if [[ "${2:-}" == fast_sanity && -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
 fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
 cd "$source_dir"
+if [[ ( "${2:-}" == fast_sanity || "${2:-}" == light_perf ) &&
+      -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
+    export PPU_CI_RECIPE_SOURCE_DIR="$source_dir" PPU_CI_TRACE_KERNEL_REFRESH=1
+fi
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
 [[ "$skip_wheel_install" == true || "$skip_wheel_install" == false ]] || exit 2
 checker=scripts/ci/ppu/check_dependencies.py
@@ -220,4 +224,8 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+fi
+if [[ "${PPU_CI_TRACE_KERNEL_REFRESH:-}" == 1 ]]; then
+    python3 -I -B python/sglang/srt/layers/deep_gemm_wrapper/ci_refresh_trace.py \
+        "$source_dir/.ppu-deepgemm-seed" "$artifact_dir/deepgemm-cache-export" "$2"
 fi
