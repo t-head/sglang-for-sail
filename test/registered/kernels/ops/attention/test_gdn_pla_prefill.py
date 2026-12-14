@@ -16,7 +16,8 @@ from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=180, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=42.5, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=10, suite="extra-test-1-gpu-ppu-810e")
 
 
 def data(lengths=(65, 37), hq=4, hv=16):

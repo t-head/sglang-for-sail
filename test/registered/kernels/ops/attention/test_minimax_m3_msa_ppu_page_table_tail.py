@@ -19,7 +19,8 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_ppu import (
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=109, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=189, suite="extra-test-1-gpu-ppu-810e")
 
 PAGE = 128
 HEAD_DIM = 128
