@@ -797,7 +797,14 @@ PY
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
-        deepgemm_prepare "$mode" "$root"
+        # Give each validation commit its own cold/warm pair without clearing
+        # earlier snapshots. The scope still belongs to the tested branch.
+        if [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
+              "${GITHUB_REF:-}" == refs/heads/codex/ppu-838-deepgemm-cold-warm ]]; then
+            MODEL_KEY="${MODEL_KEY}-${PPU_CI_SOURCE_SHA}" deepgemm_prepare "$mode" "$root"
+        else
+            deepgemm_prepare "$mode" "$root"
+        fi
     fi
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
