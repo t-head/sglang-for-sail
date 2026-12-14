@@ -28,6 +28,11 @@ class WorkflowLoader(yaml.BaseLoader):
         return mapping
 
 
+def workflow_event_names(workflow):
+    events = workflow["on"]
+    return {events} if isinstance(events, str) else set(events)
+
+
 class TestWorkflowTriggers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -75,7 +80,7 @@ class TestWorkflowTriggers(unittest.TestCase):
     def test_branch_delete_delegates_to_same_commit_cleanup(self):
         path = ROOT / ".github/workflows/ppu-deepgemm-delete.yml"
         workflow = yaml.load(path.read_text(), Loader=WorkflowLoader)
-        self.assertEqual(set(workflow["on"]), {"delete"})
+        self.assertEqual(workflow_event_names(workflow), {"delete"})
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         cleanup = workflow["jobs"]["cleanup"]
         self.assertIn("github.event.ref_type == 'branch'", cleanup["if"])
@@ -87,7 +92,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         workflow = yaml.load(
             (ROOT / cleanup["uses"]).read_text(), Loader=WorkflowLoader
         )
-        self.assertEqual(set(workflow["on"]), {"workflow_call"})
+        self.assertEqual(workflow_event_names(workflow), {"workflow_call"})
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         steps = workflow["jobs"]["cleanup"]["steps"]
         self.assertEqual(steps[0]["with"]["ref"], "${{ github.sha }}")
