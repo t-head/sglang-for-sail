@@ -126,7 +126,7 @@ jobs:
       result: ${{ steps.check.outcome }}
     needs: pr-gate
     if: inputs.tier == 'cluster_preflight' && needs.pr-gate.outputs.approved == 'true'
-    runs-on: ${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}
+    runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 5
@@ -385,7 +385,7 @@ jobs:
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
-    runs-on: ${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}
+    runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 135 || 360 }}
@@ -493,7 +493,7 @@ jobs:
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
         needs.ppu-build.result == 'skipped'))
-    runs-on: ${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}
+    runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 135 || 360 }}

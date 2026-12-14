@@ -197,7 +197,7 @@ jobs:
     name: ppu-cluster-config
     needs: [check-changes, ppu-ci-selftest]
     if: github.repository == 't-head/sglang-for-sail' && needs.check-changes.outputs.ppu == 'true'
-    runs-on: ${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}
+    runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 5
@@ -289,7 +289,7 @@ jobs:
       fail-fast: false
       matrix:
         board: [ZW-M890P, OAM-810E]
-    runs-on: ${{ vars.PPU_CI_ORCHESTRATION_RUNNER }}
+    runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 60
