@@ -7,7 +7,7 @@ deepgemm_worker_prepare() {
     local cache_work candidate_cache
     seed_stage="$source_dir/.ppu-deepgemm-seed${1:+/$1}"
     cache_export="$artifact_dir/deepgemm-cache-export${1:+/$1}"
-    unset PPU_CI_DEEPGEMM_HITS
+    unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
     if [[ -n "$seed_mode" ]]; then
         cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX") || return 1
@@ -19,6 +19,7 @@ deepgemm_worker_prepare() {
                 "$seed_stage" "$candidate_cache"; then
             if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
                 export PPU_CI_DEEPGEMM_HITS="$cache_work/hits.json"
+                export PPU_CI_DEEPGEMM_INCOMPLETE="$cache_work/usage-incomplete"
             fi
             export SGLANG_DG_CACHE_DIR="$candidate_cache"
             export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
@@ -32,6 +33,10 @@ deepgemm_worker_prepare() {
 deepgemm_worker_run() {
     python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
     if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
+        if [[ -e "$PPU_CI_DEEPGEMM_INCOMPLETE" ]]; then
+            echo 'DeepGEMM case usage incomplete. Skipping cache export.'
+            return 0
+        fi
         local export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
         if [[ "$seed_mode" == refresh ]]; then
             export_args+=(--baseline "$seed_stage")

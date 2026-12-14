@@ -291,10 +291,12 @@ else:
     entry.mkdir(parents=True)
     (entry / "kernel.cu").write_text(case)
     (entry / "kernel.cubin").write_bytes(b"compiled")
+if case == os.environ.get("INCOMPLETE_CASE"):
+    Path(os.environ["PPU_CI_DEEPGEMM_INCOMPLETE"]).touch()
 """
         )
 
-        def run(job, case_modes, *, status=0, evidence=None):
+        def run(job, case_modes, *, status=0, evidence=None, incomplete=""):
             workspace = self.root / job
             workspace.mkdir()
             passed = dict.fromkeys(case_modes, True) if evidence is None else evidence
@@ -322,6 +324,7 @@ else:
                 "MODEL_KEY": "qwen3.8-27b-810e",
                 "TIER": "light_perf",
                 "PPU_CI_LIGHT_PERF_CASE_IDS": " ".join(case_modes),
+                "INCOMPLETE_CASE": incomplete,
             }
             result = subprocess.run(
                 [
@@ -353,6 +356,7 @@ deepgemm_finalize "$rc" "$PPU_CI_ARTIFACT_DIR" ""
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return workspace
 
         run("failed", {"prefill": "record", "decode": "record"}, status=1)
         self.assertFalse(perf.exists())
@@ -369,6 +373,12 @@ deepgemm_finalize "$rc" "$PPU_CI_ARTIFACT_DIR" ""
         if sys.platform != "linux":
             kernel(perf / "decode", "decode", b"compiled")
         run("hot", {"prefill": "refresh", "decode": "refresh"})
+        partial = run(
+            "partial", {"prefill": "refresh", "decode": "refresh"}, incomplete="decode"
+        )
+        self.assertFalse((partial / "deepgemm-cache-export/decode").exists())
+        if sys.platform == "linux":
+            self.assertTrue((partial / "deepgemm-cache-export/prefill/USED").is_file())
         for case_id in ("prefill", "decode"):
             self.assertEqual(dg.snapshot(perf / case_id), {"kernel." + case_id})
         self.assertEqual(dg.keys(fast), {"kernel.fast"})
