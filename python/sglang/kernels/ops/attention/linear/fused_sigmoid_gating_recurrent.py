@@ -711,9 +711,8 @@ def fused_sigmoid_gating_delta_rule_update(
             f"USE PPU SAIL CUDA PLA kernel: fused_sigmoid_gating_delta_rule_forward_k_last"
         )
 
-        # SAIL PLA 内核仅在 is_kda=True 时接受非 None 的 lower_bound；
-        # GDN(is_kda=False)必须传 None，否则内核 host 端抛
-        # RuntimeError: lower_bound is only supported for KDA（传 0.0 也会触发）。
+        # The SAIL PLA kernel accepts a non-None lower_bound only for KDA.
+        # GDN must pass None because even 0.0 triggers a host-side error.
         kda_lower_bound = (
             (lower_bound if lower_bound is not None else 0.0) if is_kda else None
         )
