@@ -688,13 +688,15 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         k_cache = MagicMock()
         get_cache = Mock(return_value=k_cache)
         prefill_logits = Mock(return_value=MagicMock())
+        captured_topk = Mock(return_value=False)
         topk_sparse = Mock()
         ns = {
             "CANDIDATE_BLOCK_SIZE": 8,
             "quantize_index_q": Mock(),
             "get_index_k_cache": get_cache,
             "_prefill_table_logits": prefill_logits,
-            "topk_transform_sparse": topk_sparse,
+            "_try_captured_sparse_topk": captured_topk,
+            "_run_sparse_topk": topk_sparse,
             "torch": MagicMock(),
         }
         tree = ast.parse(sparse_path.read_text())
@@ -750,7 +752,21 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         prefill_logits.assert_called_once_with(
             published, q_int8, None, folded_w, k_cache
         )
+        captured_topk.assert_called_once_with(
+            prefill_logits.return_value,
+            published.valid_lens,
+            published.blocks,
+            published.phys_blocks,
+            out_raw[:4, :64],
+            out_page[:4, :64],
+        )
         self.assertEqual(topk_sparse.call_count, 2)
+
+        captured_topk.return_value = True
+        topk_sparse.reset_mock()
+        with patch.dict(sys.modules, {int8_module.__name__: int8_module}):
+            ns["consume_prefill_captured"](backend, inputs, published)
+        topk_sparse.assert_not_called()
 
     def test_int8_torch_prefill_accepts_the_gathered_k_tuple(self):
         """gather_int8_index_k returns (k, scales); the row-chunk budget must not
@@ -1276,7 +1292,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
             "get_index_k_cache": Mock(return_value="k_cache"),
             "select_prefill_table": Mock(),
             "sparse_logits": Mock(return_value="logits"),
-            "topk_transform_sparse": Mock(),
+            "_run_sparse_topk": Mock(),
         }
         consume_decode = load_sparse_method("consume_decode", sparse_ns)
         consume_prefill = load_sparse_method("consume_prefill", sparse_ns)
