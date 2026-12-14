@@ -27,8 +27,7 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=106, stage="base-a", runner_config="1-gpu-small")
 # backend-specific: SAIL DFLASH verification kernels, decode graphs, and sampling masks.
-register_ppu_ci(est_time=450, suite="extra-test-1-gpu-ppu")
-register_ppu_ci(est_time=900, suite="extra-test-1-gpu-ppu-810e")
+register_ppu_ci(est_time={"890P": 450, "810E": 900}, suite="extra-test-1-gpu-ppu")
 
 
 class TestBasicSanityDFlash(
