@@ -53,6 +53,21 @@ class TestEnvField(unittest.TestCase):
         self.assertTrue(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
 
+    def test_override_restores_environment_after_error(self):
+        field = envs.SGLANG_TEST_RETRACT
+        for is_set, initial in ((False, False), (True, True), (True, None)):
+            with self.subTest(is_set=is_set, initial=initial):
+                field.clear()
+                if is_set:
+                    field.set(initial)
+                raw_value = os.getenv("SGLANG_TEST_RETRACT")
+                with self.assertRaisesRegex(RuntimeError, "scope failed"):
+                    with field.override(initial is None):
+                        raise RuntimeError("scope failed")
+                self.assertEqual(field.is_set(), is_set)
+                self.assertIs(field.get(), initial)
+                self.assertEqual(os.getenv("SGLANG_TEST_RETRACT"), raw_value)
+
     def test_override_with_exit_stack(self):
         envs.SGLANG_TEST_RETRACT.set(None)
         exit_stack = ExitStack()
