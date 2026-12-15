@@ -672,19 +672,9 @@ PY
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
-                    [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
-                    if [[ "$forward_exec_timeout" == true ]]; then
-                        if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
-                            phase runner_preflight
-                            echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
-                            exit 2
-                        fi
-                        INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
-                    else
-                        INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=""
-                    fi
+                elif [[ "$mode" == model_sanity ]]; then
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
                 fi
             else
                 [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
@@ -694,19 +684,24 @@ PY
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
-                    [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
-                    if [[ "$forward_exec_timeout" == true ]]; then
-                        if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
-                            phase runner_preflight
-                            echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
-                            exit 2
-                        fi
-                        INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
-                    else
-                        INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=""
+                elif [[ "$mode" == model_sanity ]]; then
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
+                fi
+            fi
+            if [[ "$mode" == fast_sanity || "$mode" == model_sanity ]]; then
+                [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+                if [[ "$forward_exec_timeout" == true ]]; then
+                    if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
+                        phase runner_preflight
+                        echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
+                        exit 2
                     fi
+                    INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
+                else
+                    INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=""
                 fi
             fi
             if [[ "$mode" == e2e_perf ]]; then
@@ -780,7 +775,9 @@ PY
         exec_s=$(( EXEC_TIMEOUT_MINUTES * 60 ))
         queue_limit_m=${QUEUE_TIMEOUT_MINUTES:-}
         if [[ -n "$queue_limit_m" ]]; then
-            export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash -c 'if [[ \"\${PPU_DEADLINE:-}\" =~ ^[0-9]+\$ ]] && (( PPU_DEADLINE - \$(date +%s) < ${exec_s} )); then [[ -n \"\${PPU_CI_WORKER_ARTIFACT_DIR:-}\" ]] && printf \"cluster_submit\\n\" > \"\${PPU_CI_WORKER_ARTIFACT_DIR}/worker-phase.txt\" 2>/dev/null || true; echo \"::error::Fast sanity queue time exceeded ${queue_limit_m}m budget; aborting before truncated execution\" >&2; exit 124; fi; exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh'"
+            queue_label="Fast sanity"
+            [[ "$mode" == fast_sanity ]] || queue_label="Model sanity"
+            export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash -c 'if [[ \"\${PPU_DEADLINE:-}\" =~ ^[0-9]+\$ ]] && (( PPU_DEADLINE - \$(date +%s) < ${exec_s} )); then [[ -n \"\${PPU_CI_WORKER_ARTIFACT_DIR:-}\" ]] && printf \"cluster_submit\\n\" > \"\${PPU_CI_WORKER_ARTIFACT_DIR}/worker-phase.txt\" 2>/dev/null || true; echo \"::error::${queue_label} queue time exceeded ${queue_limit_m}m budget; aborting before truncated execution\" >&2; exit 124; fi; exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh'"
         else
             export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
         fi
