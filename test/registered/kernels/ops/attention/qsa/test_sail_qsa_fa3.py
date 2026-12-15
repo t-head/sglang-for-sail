@@ -6,8 +6,11 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.sail.attention.qwen_sparse_attn_backend import (
+    SailQwenSparseAttnBackend,
+)
+from sglang.srt.layers.attention.attention_registry import create_qsa_backend
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-    QwenSparseAttnBackend,
     QwenSparseAttnMetadata,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -28,7 +31,8 @@ class TestSailQSAKernel(CustomTestCase):
             layer_id=0, tp_q_head_num=6, head_dim=256, scaling=1 / 16
         )
         with envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.override(True):
-            self.backend = QwenSparseAttnBackend()
+            self.backend = create_qsa_backend(None)
+        self.assertIsInstance(self.backend, SailQwenSparseAttnBackend)
         self.assertIsNotNone(self.backend._sail_qsa)
         self.assertIsNotNone(
             self.backend._sail_qsa._fa3, "Requires QSA-enabled SAIL FA3"

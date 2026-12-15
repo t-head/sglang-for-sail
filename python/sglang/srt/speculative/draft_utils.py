@@ -173,13 +173,11 @@ class DraftBackendFactory:
         backend.decode_attention_backend_str = "qsa"
 
     def _create_qwen_qsa_draft_extend_backend(self):
-        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-            QwenSparseAttnBackend,
-        )
+        from sglang.srt.layers.attention.attention_registry import create_qsa_backend
 
         # The draft is full-attention only: give it a QSA backend of its own
         # instead of the hybrid wrapper whose linear side has no draft layers.
-        backend = QwenSparseAttnBackend(self.draft_model_runner)
+        backend = create_qsa_backend(self.draft_model_runner)
         self._stamp_qsa(backend)
         return backend
 

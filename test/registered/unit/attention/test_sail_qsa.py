@@ -8,8 +8,16 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.attention import qsa
-from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend
+from sglang.srt.hardware_backend.sail.attention.qwen_sparse_attn_backend import (
+    SailQwenSparseAttnBackend,
+)
+from sglang.srt.layers.attention import attention_registry
 from sglang.srt.layers.attention.qsa import mqa
+from sglang.srt.layers.attention.qsa.config import QSAProfile
+from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QwenSparseAttnBackend,
+)
+from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -65,14 +73,42 @@ class TestSailFA3QSA(CustomTestCase):
             self.assertIs(resolve(), native)
 
     def test_opt_in_is_sail_only(self):
-        for enabled, sail in ((False, True), (True, False)):
+        for sail, enabled in ((False, True), (True, False), (True, True)):
             with (
                 self.subTest(enabled=enabled, sail=sail),
                 envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.override(enabled),
-                patch.object(backend, "is_sail", return_value=sail),
-                patch.object(qsa, "_resolve_fa3_qsa", side_effect=AssertionError),
+                patch.object(attention_registry, "_is_sail", sail),
+                patch.object(qsa, "_resolve_fa3_qsa") as resolve,
             ):
-                self.assertIsNone(backend.QwenSparseAttnBackend()._sail_qsa)
+                backend = attention_registry.create_qsa_backend(None)
+                if not sail:
+                    self.assertIs(type(backend), QwenSparseAttnBackend)
+                else:
+                    self.assertIsInstance(backend, SailQwenSparseAttnBackend)
+                    self.assertEqual(backend._sail_qsa is not None, enabled)
+                if not (sail and enabled):
+                    resolve.assert_not_called()
+
+    def test_draft_extend_and_decode_use_sail_backend(self):
+        factory = DraftBackendFactory(
+            SimpleNamespace(draft_attention_backend=None),
+            topk=1,
+            speculative_num_steps=3,
+            qsa_profile=QSAProfile(
+                n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+            ),
+        )
+        with (
+            patch.object(attention_registry, "_is_sail", True),
+            envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.override(True),
+            patch.object(qsa, "_resolve_fa3_qsa"),
+        ):
+            extend = factory.create_draft_extend_backend()
+            decode = factory.create_decode_backend()
+        self.assertEqual(len(decode.attn_backends), 2)
+        for backend in [extend, *decode.attn_backends]:
+            self.assertIsInstance(backend, SailQwenSparseAttnBackend)
+            self.assertIsInstance(backend._sail_qsa, qsa.SailFA3QSA)
 
     def test_sparse_slots_and_fallback(self):
         native = Mock(side_effect=lambda **kw: kw["q"])
