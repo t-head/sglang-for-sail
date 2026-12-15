@@ -36,6 +36,11 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.qsa_tilelang import (
+    forward_paged_tilelang_qsa,
+    forward_tilelang_qsa_sparse,
+    tilelang_qsa_supported,
+)
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -459,6 +464,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._mtp_shared_sparse_indices = None
         self._trtllm_workspace = None
         self._trtllm_counters = {}
+        self._tilelang_graph_split_workspace = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1943,9 +1949,50 @@ class QwenSparseAttnBackend(AttentionBackend):
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
-        # Guarded SAIL FA3 dispatch for ordinary (non-CP) prefill / chunked
-        # extend. Raw FP4 caches bypass it: the FA3 path reads the BF16/FP16
-        # pool directly, while FP4 rows are reconstructed via fp4_kv below.
+        # Guarded SAIL TileLang / FA3 dispatch for ordinary (non-CP) prefill /
+        # chunked extend. Raw FP4 caches bypass both: they read the BF16/FP16
+        # or FP8 pool directly, while FP4 rows are reconstructed via fp4_kv below.
+        if (
+            fp4_kv is None
+            and save_kv_cache
+            and envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.get()
+        ):
+            pool = self.token_to_kv_pool
+            k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
+            if tilelang_qsa_supported(
+                q,
+                layer,
+                k_buffer,
+                v_buffer,
+                has_kv_shard_pool=self._kv_shard_pool is not None,
+            ):
+                metadata = self._resolve_metadata(forward_batch)
+                if (
+                    not metadata.is_cuda_graph
+                    and metadata.row_req_pool_indices is not None
+                    and self.req_to_token is not None
+                    and metadata.token_to_batch_idx.numel() >= num_valid_rows
+                ):
+                    prefill_qpr = (
+                        max(1, sum(extend_lens) // len(extend_lens))
+                        if extend_lens
+                        else 1
+                    )
+                    output = forward_tilelang_qsa_sparse(
+                        q,
+                        k_buffer,
+                        v_buffer,
+                        layer,
+                        topk_indices,
+                        metadata.token_to_batch_idx[:num_valid_rows],
+                        metadata.row_req_pool_indices,
+                        self.req_to_token,
+                        queries_per_req=prefill_qpr,
+                        seq_lens=metadata.sequence_lengths,
+                        tag="prefill",
+                    )
+                    if output is not None:
+                        return self._pad_extend_output(output, num_output_rows)
         if fp4_kv is None and envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get():
             pool = self.token_to_kv_pool
             k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
@@ -2109,17 +2156,60 @@ class QwenSparseAttnBackend(AttentionBackend):
             num_local_rows = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
         q = q[:num_local_rows].contiguous()
         indices = topk_indices[:num_local_rows].to(torch.int32).contiguous()
+        use_tilelang = envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.get()
+        use_fa3 = envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get()
         if (
             interleaved
             and save_kv_cache
             and q.is_cuda
             and is_sail()
             and self._kv_shard_pool is None
-            and envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get()
+            and (use_tilelang or use_fa3)
         ):
             pool = self.token_to_kv_pool
             k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
-            if self._fa3_qsa_supported(
+            if use_tilelang and tilelang_qsa_supported(
+                q,
+                layer,
+                k_buffer,
+                v_buffer,
+                has_kv_shard_pool=self._kv_shard_pool is not None,
+            ):
+                req_pool = metadata.row_req_pool_indices
+                if req_pool is None or self.req_to_token is None:
+                    print_warning_once(
+                        "SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN missing the "
+                        "request slot mapping; falling back."
+                    )
+                else:
+                    row_to_batch = cp_shard_hidden_states(
+                        metadata.token_to_batch_idx, forward_batch
+                    )[:num_local_rows].contiguous()
+                    cp_qpr = (
+                        max(1, num_local_rows // max(int(meta.bs), 1))
+                        if num_local_rows > 0
+                        else 1
+                    )
+                    output = forward_tilelang_qsa_sparse(
+                        q,
+                        k_buffer,
+                        v_buffer,
+                        layer,
+                        indices,
+                        row_to_batch,
+                        req_pool,
+                        self.req_to_token,
+                        queries_per_req=cp_qpr,
+                        seq_lens=metadata.sequence_lengths,
+                        tag="cp_prefill",
+                    )
+                    if output is not None:
+                        if pending is not None:
+                            get_stream("qsa_cp_kv").wait_stream(
+                                torch.cuda.current_stream()
+                            )
+                        return self._pad_extend_output(output, num_output_rows)
+            if use_fa3 and self._fa3_qsa_supported(
                 q, layer, k_buffer, v_buffer, compact_slots=True
             ):
                 row_to_batch = cp_shard_hidden_states(
@@ -2557,6 +2647,33 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if fp4_kv is None:
+            tilelang_graph_ws = None
+            if (
+                metadata.is_cuda_graph
+                and envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.get()
+            ):
+                if self._tilelang_graph_split_workspace is None:
+                    from sglang.kernels.ops.attention.qsa.tilelang.op import (
+                        SplitWorkspace,
+                    )
+
+                    self._tilelang_graph_split_workspace = SplitWorkspace()
+                tilelang_graph_ws = self._tilelang_graph_split_workspace
+            output = forward_paged_tilelang_qsa(
+                q,
+                k_buffer,
+                v_buffer,
+                layer,
+                forward_batch,
+                metadata,
+                topk_indices,
+                req_to_token_table=self.req_to_token,
+                has_kv_shard_pool=self._kv_shard_pool is not None,
+                split_workspace=tilelang_graph_ws,
+            )
+            if output is not None:
+                return output
         if self._fa3_qsa_supported(q, layer, k_buffer, v_buffer):
             if metadata.is_cuda_graph:
                 cu_seqlens_q = metadata.fa2_cu_seqlens_q

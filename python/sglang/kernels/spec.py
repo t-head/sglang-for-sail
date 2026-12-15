@@ -40,6 +40,7 @@ class KernelBackend(str, Enum):
     TORCH = "torch"  # pure-torch reference (forward_native)
     TORCH_COMPILE = "torch_compile"  # torch.compile(forward_native)
     TRITON = "triton"
+    TILELANG = "tilelang"
     JIT = "jit"  # sglang.kernels.jit (nvcc / hipcc)
     AOT = "aot"  # sgl_kernel wheel (CUDA / ROCm builds)
     CUTE_DSL = "cute_dsl"
@@ -77,6 +78,7 @@ class PlatformInfo(msgspec.Struct, frozen=True):
     device_type: str = "cpu"  # "cuda", "hip", "cpu", ...
     cuda_arch_major: Optional[int] = None
     cuda_arch_minor: Optional[int] = None
+    cuda_device_name: Optional[str] = None
 
     @property
     def device(self) -> DeviceType:
@@ -132,10 +134,15 @@ class PlatformInfo(msgspec.Struct, frozen=True):
                 return cls(device_type="musa")
             if torch.cuda.is_available():
                 major, minor = torch.cuda.get_device_capability()
+                get_properties = getattr(torch.cuda, "get_device_properties", None)
+                properties = (
+                    get_properties(None) if get_properties is not None else None
+                )
                 return cls(
                     device_type="cuda",
                     cuda_arch_major=major,
                     cuda_arch_minor=minor,
+                    cuda_device_name=getattr(properties, "name", None),
                 )
         except Exception:
             pass
@@ -167,6 +174,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     device: DeviceType
     min_cuda_arch: Optional[Tuple[int, int]] = None
     max_cuda_arch: Optional[Tuple[int, int]] = None
+    cuda_name_contains: Optional[str] = None
 
     # Common device-only shortcuts, assigned after the class body (they are
     # instances of the class itself). ClassVar keeps them out of msgspec fields.
@@ -181,12 +189,23 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
         cls,
         min_sm: Optional[Tuple[int, int]] = None,
         max_sm: Optional[Tuple[int, int]] = None,
+        *,
+        name_contains: Optional[str] = None,
     ) -> CapabilityRequirement:
         """A CUDA requirement bounded to an SM-arch window (inclusive)."""
-        return cls(device=DeviceType.CUDA, min_cuda_arch=min_sm, max_cuda_arch=max_sm)
+        return cls(
+            device=DeviceType.CUDA,
+            min_cuda_arch=min_sm,
+            max_cuda_arch=max_sm,
+            cuda_name_contains=name_contains,
+        )
 
     def is_satisfied_by(self, platform: PlatformInfo) -> bool:
         if self.device != platform.device:
+            return False
+        if self.cuda_name_contains is not None and self.cuda_name_contains not in (
+            platform.cuda_device_name or ""
+        ):
             return False
         if self.device == DeviceType.CUDA and platform.cuda_arch_major is not None:
             arch = (platform.cuda_arch_major, platform.cuda_arch_minor or 0)

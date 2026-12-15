@@ -841,6 +841,22 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        # Shared by Prefill (CP and non-CP) and Decode / TARGET_VERIFY / DRAFT_EXTEND_V2.
+        op="attention.sparse_qsa_tilelang",
+        backend=KernelBackend.TILELANG,
+        target="sglang.kernels.ops.attention.qsa.tilelang.op:sparse_qsa_tilelang",
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), name_contains="ZW"
+                )
+            }
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qsa_fp8_avg_mqa_prefill",
         backend=KernelBackend.DEEPGEMM,
         target="sglang.kernels.ops.attention.qsa.deep_gemm_avg:deep_gemm_fp8_avg_mqa_prefill",

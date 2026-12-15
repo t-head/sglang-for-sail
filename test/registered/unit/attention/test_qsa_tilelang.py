@@ -1,0 +1,524 @@
+"""CPU unit tests for TileLang QSA heuristics, contract checks, and runtime glue."""
+
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from sglang.kernels.ops.attention.qsa.tilelang.common import MAX_SLOTS
+from sglang.kernels.ops.attention.qsa.tilelang.heuristics import (
+    get_optimal_configs,
+    get_prepare_configs,
+)
+from sglang.kernels.ops.attention.qsa.tilelang.op import check_tilelang_qsa_support
+from sglang.srt.layers.attention.qsa import qsa_tilelang
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _fake_cuda_tensor(
+    shape: tuple[int, ...],
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    contiguous: bool = True,
+    device: str = "cuda:0",
+):
+    return NS(
+        is_cuda=True,
+        ndim=len(shape),
+        shape=shape,
+        dtype=dtype,
+        device=device,
+        is_contiguous=lambda: contiguous,
+    )
+
+
+def _fake_mode(kind: str):
+    return NS(
+        is_target_verify=lambda: kind == "target_verify",
+        is_draft_extend_v2=lambda: kind == "draft_extend",
+    )
+
+
+class TestQSATileLang(CustomTestCase):
+    def test_prepare_configs_satisfy_kernel_constraints(self):
+        for batches in (1, 4, 32):
+            for block_q in (1, 2, 4, 5, 8):
+                for num_queries in (1, 32, 64, 512, 8192, 16384):
+                    with self.subTest(
+                        batches=batches, block_q=block_q, num_queries=num_queries
+                    ):
+                        threads, buckets = get_prepare_configs(
+                            batches, block_q, num_queries
+                        )
+                        self.assertTrue(32 <= threads <= 1024 and threads % 32 == 0)
+                        self.assertTrue(buckets >= threads and buckets % threads == 0)
+                        self.assertEqual(buckets & (buckets - 1), 0)
+
+    def test_attention_heuristics_satisfy_kernel_constraints(self):
+        for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            fp8 = kv_dtype == torch.float8_e4m3fn
+            elem_bytes = 1 if fp8 else 2
+            mma_k = 32 // elem_bytes
+            mma_n_pv = 32 // elem_bytes
+            head_dims = (128, 256, 384, 512) if fp8 else (64, 128, 192, 256, 384, 512)
+            for head_dim in head_dims:
+                for num_kv_heads in (1, 2, 4):
+                    for q_per_kv in (4, 6, 8, 12, 16, 32):
+                        for num_queries in (1, 4, 16, 64, 256, 512, 4096, 16384):
+                            for queries_per_req in (None, 1, 3, 4):
+                                cfg = get_optimal_configs(
+                                    num_kv_heads * q_per_kv,
+                                    num_kv_heads,
+                                    num_queries,
+                                    kv_dtype,
+                                    queries_per_req=queries_per_req,
+                                    head_dim=head_dim,
+                                )
+                                qk_m_warps = (cfg.block_q * q_per_kv + 15) // 16
+                                block_m = qk_m_warps * 16
+
+                                self.assertTrue(1 <= cfg.block_q <= 16)
+                                self.assertTrue(
+                                    cfg.block_q < 16 or block_m == cfg.block_q * q_per_kv
+                                )
+                                self.assertTrue(1 <= cfg.stages <= 4)
+                                self.assertIn(cfg.num_splits, (1, 2, 4, 8, 16, 32))
+                                self.assertTrue(
+                                    cfg.block_n > 0
+                                    and cfg.block_n % 16 == 0
+                                    and cfg.block_n % mma_k == 0
+                                )
+                                self.assertEqual(cfg.threads % (qk_m_warps * 32), 0)
+                                qk_n_warps = cfg.threads // (qk_m_warps * 32)
+                                self.assertEqual(cfg.block_n % (qk_n_warps * 16), 0)
+                                if qk_n_warps > 1:
+                                    self.assertEqual((cfg.block_n * elem_bytes) % 64, 0)
+                                    num_warps = cfg.threads // 32
+                                    has_pv_split = any(
+                                        num_warps % n_pv == 0
+                                        and head_dim % n_pv == 0
+                                        and qk_m_warps % (num_warps // n_pv) == 0
+                                        and (head_dim // n_pv) % mma_n_pv == 0
+                                        for n_pv in range(num_warps, 0, -1)
+                                    )
+                                    self.assertTrue(
+                                        has_pv_split,
+                                        f"no PV split for kv_dtype={kv_dtype} "
+                                        f"head_dim={head_dim} qk_m_warps={qk_m_warps} "
+                                        f"threads={cfg.threads}",
+                                    )
+
+    def test_check_tilelang_qsa_support_contract(self):
+        q_bf16 = _fake_cuda_tensor((8, 16, 256), torch.bfloat16)
+        k_bf16 = _fake_cuda_tensor((1024, 2, 256), torch.bfloat16)
+        v_bf16 = _fake_cuda_tensor((1024, 2, 256), torch.bfloat16)
+        k_fp8 = _fake_cuda_tensor((1024, 2, 256), torch.float8_e4m3fn)
+        v_fp8 = _fake_cuda_tensor((1024, 2, 256), torch.float8_e4m3fn)
+
+        with patch(
+            "sglang.kernels.ops.attention.qsa.tilelang.op.is_available",
+            return_value=True,
+        ):
+            self.assertEqual(
+                check_tilelang_qsa_support(q_bf16, k_bf16, v_bf16), (True, None)
+            )
+            self.assertEqual(
+                check_tilelang_qsa_support(q_bf16, k_fp8, v_fp8), (True, None)
+            )
+
+            bad_k = _fake_cuda_tensor(
+                (1024, 2, 256), torch.bfloat16, contiguous=False
+            )
+            ok, reason = check_tilelang_qsa_support(q_bf16, bad_k, v_bf16)
+            self.assertFalse(ok)
+            self.assertIn("contiguous", reason)
+
+            q_64 = _fake_cuda_tensor((8, 16, 64), torch.bfloat16)
+            k_64_bf16 = _fake_cuda_tensor((1024, 2, 64), torch.bfloat16)
+            k_64_fp8 = _fake_cuda_tensor((1024, 2, 64), torch.float8_e4m3fn)
+            self.assertEqual(
+                check_tilelang_qsa_support(q_64, k_64_bf16, k_64_bf16), (True, None)
+            )
+            ok, reason = check_tilelang_qsa_support(q_64, k_64_fp8, k_64_fp8)
+            self.assertFalse(ok)
+            self.assertIn("128", reason)
+
+            q_64h = _fake_cuda_tensor((8, 64, 256), torch.bfloat16)
+            k_1h = _fake_cuda_tensor((1024, 1, 256), torch.bfloat16)
+            ok, reason = check_tilelang_qsa_support(q_64h, k_1h, k_1h)
+            self.assertFalse(ok)
+            self.assertIn("32", reason)
+
+            k_large = _fake_cuda_tensor((8_000_000, 2, 256), torch.float8_e4m3fn)
+            self.assertEqual(
+                check_tilelang_qsa_support(q_bf16, k_large, k_large), (True, None)
+            )
+            k_max = _fake_cuda_tensor((MAX_SLOTS, 2, 256), torch.bfloat16)
+            self.assertEqual(
+                check_tilelang_qsa_support(q_bf16, k_max, k_max), (True, None)
+            )
+            k_huge = _fake_cuda_tensor((MAX_SLOTS + 1, 2, 256), torch.bfloat16)
+            ok, reason = check_tilelang_qsa_support(q_bf16, k_huge, k_huge)
+            self.assertFalse(ok)
+            self.assertIn(str(MAX_SLOTS), reason)
+
+        with patch(
+            "sglang.kernels.ops.attention.qsa.tilelang.op.is_available",
+            return_value=False,
+        ):
+            ok, reason = check_tilelang_qsa_support(q_bf16, k_bf16, v_bf16)
+            self.assertFalse(ok)
+            self.assertIn("PPU1.5", reason)
+            self.assertEqual(
+                check_tilelang_qsa_support(
+                    q_bf16, k_bf16, v_bf16, check_backend=False
+                ),
+                (True, None),
+            )
+
+    def test_runtime_tilelang_qsa_gate(self):
+        q = _fake_cuda_tensor((4, 16, 256), torch.bfloat16)
+        k = _fake_cuda_tensor((1024, 2, 256), torch.bfloat16)
+        layer = NS(tp_q_head_num=16, head_dim=256)
+
+        with patch.dict(os.environ, {"SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN": "0"}):
+            self.assertFalse(qsa_tilelang.tilelang_qsa_supported(q, layer, k, k))
+
+        with (
+            patch.dict(os.environ, {"SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN": "1"}),
+            patch.object(qsa_tilelang, "is_sail", return_value=True),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op.is_available",
+                return_value=True,
+            ),
+        ):
+            self.assertTrue(qsa_tilelang.tilelang_qsa_supported(q, layer, k, k))
+            self.assertFalse(
+                qsa_tilelang.tilelang_qsa_supported(
+                    q, layer, k, k, has_kv_shard_pool=True
+                )
+            )
+            bad_layer = NS(tp_q_head_num=8, head_dim=256)
+            self.assertFalse(qsa_tilelang.tilelang_qsa_supported(q, bad_layer, k, k))
+
+    def test_decode_and_verify_heuristic_levers(self):
+        # Lever 1: pure single-query decode uses block_q=1 for FP8 and BF16.
+        for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            for num_queries in (1, 4, 8, 16, 32, 48, 64, 128, 256):
+                cfg = get_optimal_configs(
+                    24, 2, num_queries, kv_dtype, queries_per_req=1
+                )
+                self.assertEqual(cfg.block_q, 1)
+
+        # Lever 3: FP8 verify uses block_q=1 at low concurrency (kvq<=64),
+        # block_q=2 + stages=2 at kvq=256 (q=128) and kvq=384 (q=192).
+        cfg_q4 = get_optimal_configs(24, 2, 4, torch.float8_e4m3fn, queries_per_req=4)
+        self.assertEqual((cfg_q4.block_q, cfg_q4.threads, cfg_q4.stages, cfg_q4.num_splits), (1, 256, 3, 4))
+        cfg_q16 = get_optimal_configs(24, 2, 16, torch.float8_e4m3fn, queries_per_req=4)
+        self.assertEqual((cfg_q16.block_q, cfg_q16.threads, cfg_q16.stages, cfg_q16.num_splits), (1, 256, 3, 1))
+        cfg_q32 = get_optimal_configs(24, 2, 32, torch.float8_e4m3fn, queries_per_req=4)
+        self.assertEqual((cfg_q32.block_q, cfg_q32.block_n, cfg_q32.threads, cfg_q32.stages), (1, 64, 128, 3))
+        cfg_q128 = get_optimal_configs(24, 2, 128, torch.float8_e4m3fn, queries_per_req=4)
+        self.assertEqual((cfg_q128.block_q, cfg_q128.block_n, cfg_q128.threads, cfg_q128.stages), (2, 64, 128, 2))
+        cfg_q192 = get_optimal_configs(24, 2, 192, torch.float8_e4m3fn, queries_per_req=4)
+        self.assertEqual((cfg_q192.block_q, cfg_q192.block_n, cfg_q192.threads, cfg_q192.stages), (2, 64, 256, 2))
+
+    def test_resolve_paged_tilelang_qsa_args(self):
+        req_pool = torch.zeros(4, dtype=torch.int32)
+        eager_table = torch.zeros((4, 16), dtype=torch.int32)
+        graph_table = torch.ones((4, 16), dtype=torch.int32)
+        cases = [
+            ("decode", False, NS(draft_token_num=1), None, 1, "decode"),
+            ("decode", True, NS(draft_token_num=1), None, 1, "decode-graph"),
+            ("target_verify", False, NS(draft_token_num=4), None, 4, "target_verify"),
+            ("target_verify", True, NS(draft_token_num=3), None, 3, "target_verify-graph"),
+            ("draft_extend", True, NS(num_tokens_per_req=4), None, 4, "draft_extend-graph"),
+            ("draft_extend", False, NS(num_tokens_per_req=-1, extend_seq_lens_cpu=[4, 4]), [2, 2], 4, "draft_extend"),
+            ("draft_extend", False, NS(num_tokens_per_req=-1), [3, 3, 3], 3, "draft_extend"),
+            ("draft_extend", False, NS(draft_token_num=4), None, 1, "draft_extend"),
+        ]
+        for mode_kind, is_graph, spec_info, extend_lens, expected_qpr, expected_tag in cases:
+            with self.subTest(
+                mode_kind=mode_kind,
+                is_graph=is_graph,
+                expected_qpr=expected_qpr,
+            ):
+                batch = NS(
+                    forward_mode=_fake_mode(mode_kind),
+                    spec_info=spec_info,
+                    extend_seq_lens_cpu=extend_lens,
+                )
+                meta = NS(
+                    is_cuda_graph=is_graph,
+                    req_to_token=graph_table if is_graph else None,
+                    row_req_pool_indices=req_pool,
+                )
+                resolved = qsa_tilelang.resolve_paged_tilelang_qsa_args(
+                    batch, meta, eager_table
+                )
+                self.assertIsNotNone(resolved)
+                got_pool, got_table, got_qpr, got_tag = resolved
+                self.assertIs(got_pool, req_pool)
+                self.assertIs(got_table, graph_table if is_graph else eager_table)
+                self.assertEqual(got_qpr, expected_qpr)
+                self.assertEqual(got_tag, expected_tag)
+
+    def test_resolve_paged_missing_mapping_behavior(self):
+        batch = NS(forward_mode=_fake_mode("decode"), spec_info=None)
+        eager_meta = NS(
+            is_cuda_graph=False, req_to_token=None, row_req_pool_indices=None
+        )
+        self.assertIsNone(
+            qsa_tilelang.resolve_paged_tilelang_qsa_args(batch, eager_meta, None)
+        )
+
+        graph_meta = NS(
+            is_cuda_graph=True, req_to_token=None, row_req_pool_indices=None
+        )
+        with self.assertRaisesRegex(RuntimeError, "live request-to-token mapping"):
+            qsa_tilelang.resolve_paged_tilelang_qsa_args(batch, graph_meta, None)
+
+    def test_forward_compile_fallback(self):
+        q = torch.zeros((4, 24, 256), dtype=torch.bfloat16)
+        k = torch.zeros((1024, 2, 256), dtype=torch.float8_e4m3fn)
+        v = torch.zeros((1024, 2, 256), dtype=torch.float8_e4m3fn)
+        indices = torch.zeros((4, 2051), dtype=torch.int32)
+        t2b = torch.zeros((4,), dtype=torch.int32)
+        req_pool = torch.zeros((1,), dtype=torch.int32)
+        req_to_token = torch.zeros((4, 64), dtype=torch.int32)
+        layer = NS(scaling=0.0625)
+
+        # Empty FP8 input always returns BF16 zeros.
+        q_empty = torch.zeros((0, 24, 256), dtype=torch.float8_e4m3fn)
+        idx_empty = torch.zeros((0, 2051), dtype=torch.int32)
+        empty_out = qsa_tilelang.forward_tilelang_qsa_sparse(
+            q_empty, k, v, layer, idx_empty, t2b[:0], req_pool, req_to_token, tag="t"
+        )
+        self.assertIsNotNone(empty_out)
+        self.assertEqual(empty_out.dtype, torch.bfloat16)
+        self.assertEqual(tuple(empty_out.shape), (0, 24 * 256))
+
+        # Compile-time AssertionError inside sparse_qsa_attention falls back cleanly
+        # without launching prepare_indices.
+        prep_calls = []
+
+        with (
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op._get_ppu_backend",
+                return_value=({"kind": "ppu", "arch": "ppu_15"}, object()),
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op._validate_sparse_qsa_inputs",
+                return_value=None,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel.sparse_qsa_attention",
+                side_effect=AssertionError("simulated pv_m_warps assert"),
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.prepare_indices.prepare_indices",
+                side_effect=lambda *a, **kw: prep_calls.append(1),
+            ),
+        ):
+            out = qsa_tilelang.forward_tilelang_qsa_sparse(
+                q, k, v, layer, indices, t2b, req_pool, req_to_token, tag="t"
+            )
+        self.assertIsNone(out)
+        self.assertEqual(len(prep_calls), 0)
+
+        # OOM during compile must propagate (not be swallowed).
+        with (
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op._get_ppu_backend",
+                return_value=({"kind": "ppu", "arch": "ppu_15"}, object()),
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op._validate_sparse_qsa_inputs",
+                return_value=None,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel.sparse_qsa_attention",
+                side_effect=torch.cuda.OutOfMemoryError("oom"),
+            ),
+        ):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                qsa_tilelang.forward_tilelang_qsa_sparse(
+                    q, k, v, layer, indices, t2b, req_pool, req_to_token, tag="t"
+                )
+
+        # Post-compile execution RuntimeError must propagate (not be swallowed).
+        with (
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op._get_ppu_backend",
+                return_value=({"kind": "ppu", "arch": "ppu_15"}, object()),
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op._validate_sparse_qsa_inputs",
+                return_value=None,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel.sparse_qsa_attention",
+                return_value=lambda *a, **kw: None,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.prepare_indices.prepare_indices",
+                side_effect=RuntimeError("post-launch cuda error"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "post-launch cuda error"):
+                qsa_tilelang.forward_tilelang_qsa_sparse(
+                    q, k, v, layer, indices, t2b, req_pool, req_to_token, tag="t"
+                )
+
+    def test_infer_queries_per_req_unequal_short_prefill(self):
+        from sglang.kernels.ops.attention.qsa.tilelang.op import _infer_queries_per_req
+
+        self.assertEqual(_infer_queries_per_req(201, 2, None), 100)
+        self.assertEqual(_infer_queries_per_req(4, 4, None), 1)
+        self.assertEqual(_infer_queries_per_req(16, 4, None), 4)
+        self.assertIsNone(_infer_queries_per_req(1024, 2, None))
+
+    def test_split_workspace_in_op_and_exports(self):
+        import ast
+        from pathlib import Path
+
+        from sglang.kernels.ops.attention.qsa import tilelang as tl_pkg
+        from sglang.kernels.ops.attention.qsa.tilelang import op
+
+        self.assertIs(tl_pkg.split_buffers, op.split_buffers)
+        self.assertIs(tl_pkg.SplitWorkspace, op.SplitWorkspace)
+        self.assertIs(tl_pkg.get_split_workspace, op.get_split_workspace)
+        self.assertIs(tl_pkg.clear_split_workspaces, op.clear_split_workspaces)
+
+        kernel_path = Path(op.__file__).with_name("attention_kernel.py")
+        tree = ast.parse(kernel_path.read_text())
+        top_defs = {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        self.assertEqual(top_defs, {"sparse_qsa_attention"})
+
+        self.assertEqual(
+            op.split_buffers(8, 24, 2, 256, 1, 1, torch.device("cpu")),
+            (None, None, None, None),
+        )
+        p_max, p_sum, p_acc, counters = op.split_buffers(
+            4, 24, 2, 256, 2, 4, torch.device("cpu")
+        )
+        self.assertEqual(tuple(p_max.shape), (2, 2, 4, 24))
+        self.assertEqual(tuple(p_sum.shape), (2, 2, 4, 24))
+        self.assertEqual(tuple(p_acc.shape), (2, 2, 4, 24, 256))
+        self.assertEqual(tuple(counters.shape), (2, 2))
+        self.assertEqual(int(counters.sum().item()), 0)
+
+        with self.assertRaises(ValueError):
+            op.split_buffers(4, 24, 2, 256, 2, 3, torch.device("cpu"))
+
+        op.clear_split_workspaces()
+        try:
+            with (
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.current_stream", return_value=NS(cuda_stream=1234)),
+                patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            ):
+                ws1 = op.get_split_workspace(
+                    4, 24, 2, 256, 2, 4, torch.device("cpu")
+                )
+                ws2 = op.get_split_workspace(
+                    2, 24, 2, 256, 2, 4, torch.device("cpu")
+                )
+                self.assertEqual(ws1[0].data_ptr(), ws2[0].data_ptr())
+                self.assertEqual(tuple(ws2[0].shape), (1, 2, 4, 24))
+                self.assertEqual(
+                    op.get_split_workspace(
+                        4, 24, 2, 256, 2, 1, torch.device("cpu")
+                    ),
+                    (None, None, None, None),
+                )
+            with (
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.current_stream", return_value=NS(cuda_stream=1234)),
+                patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            ):
+                # Even when the eager cache on the same stream already fits, capture
+                # must return graph-private buffers so later growth/clear/cross-stream
+                # replay cannot invalidate or race with captured graph addresses.
+                ws_cap_same = op.get_split_workspace(
+                    2, 24, 2, 256, 2, 4, torch.device("cpu")
+                )
+                self.assertEqual(tuple(ws_cap_same[0].shape), (1, 2, 4, 24))
+                for cap_t, eager_t in zip(ws_cap_same, ws1):
+                    self.assertNotEqual(cap_t.data_ptr(), eager_t.data_ptr())
+            with (
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.current_stream", return_value=NS(cuda_stream=5678)),
+                patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            ):
+                ws_cap = op.get_split_workspace(
+                    4, 24, 2, 256, 2, 4, torch.device("cpu")
+                )
+                self.assertEqual(tuple(ws_cap[0].shape), (2, 2, 4, 24))
+                self.assertNotIn((0, 5678), op._SPLIT_WORKSPACES)
+        finally:
+            op.clear_split_workspaces()
+
+        # Caller-owned SplitWorkspace: reuses pre-warmed buffers during capture,
+        # retains superseded buffers on growth, and is unaffected by clear_split_workspaces().
+        ws_owner = op.SplitWorkspace(min_stat_elems=16, min_cnt_elems=4)
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            g1 = ws_owner.get(2, 24, 2, 256, 1, 2, torch.device("cpu"))
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            g1_cap = ws_owner.get(2, 24, 2, 256, 1, 2, torch.device("cpu"))
+            self.assertEqual(g1_cap[0].data_ptr(), g1[0].data_ptr())
+            # Uncached overflow during capture falls back to graph-private buffers.
+            g_overflow = ws_owner.get(8, 24, 2, 256, 1, 8, torch.device("cpu"))
+            self.assertNotEqual(g_overflow[0].data_ptr(), g1[0].data_ptr())
+            self.assertEqual(len(ws_owner._retained), 0)
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            g2 = ws_owner.get(8, 24, 2, 256, 1, 8, torch.device("cpu"))
+            self.assertNotEqual(g2[0].data_ptr(), g1[0].data_ptr())
+            self.assertEqual(len(ws_owner._retained), 1)
+            self.assertEqual(ws_owner._retained[0][0].data_ptr(), g1[0].data_ptr())
+        op.clear_split_workspaces()
+        self.assertIsNotNone(ws_owner._current)
+        self.assertEqual(len(ws_owner._retained), 1)
+
+    def test_kernel_registration_and_capabilities(self):
+        import sglang.kernels as K
+        from sglang.kernels import KernelBackend, PlatformInfo
+
+        spec = K.select_kernel(
+            "attention.sparse_qsa_tilelang", backend=KernelBackend.TILELANG
+        )
+        self.assertEqual(
+            spec.target,
+            "sglang.kernels.ops.attention.qsa.tilelang.op:sparse_qsa_tilelang",
+        )
+        zw_sm89 = PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=9,
+            cuda_device_name="ZW-M890P",
+        )
+        nv_sm89 = PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=9,
+            cuda_device_name="NVIDIA L40S",
+        )
+        cpu = PlatformInfo(device_type="cpu")
+        self.assertTrue(K.capabilities_satisfied(spec.capabilities, zw_sm89))
+        self.assertFalse(K.capabilities_satisfied(spec.capabilities, nv_sm89))
+        self.assertFalse(K.capabilities_satisfied(spec.capabilities, cpu))
+
+
+if __name__ == "__main__":
+    unittest.main()

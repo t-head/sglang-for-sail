@@ -2816,6 +2816,13 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # QSA (Qwen sparse attention) TileLang multi-query sparse-attention compute:
+    # route eligible prefill (interleave CP and non-CP extend) and decode /
+    # speculative-paged (DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2) attention
+    # through the PPU TileLang multi-query kernel (prepare_indices plus
+    # sparse_qsa_attention) instead of FA3 / Triton / packed-FA2.
+    # Checked before SGLANG_SAIL_QSA_FA3_SPARSE_ATTN when enabled.
+    SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)
