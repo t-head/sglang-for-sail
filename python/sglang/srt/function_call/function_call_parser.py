@@ -61,6 +61,7 @@ from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
 )
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
+from sglang.srt.function_call.xingchen_detector import XingchenDetector
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ class FunctionCallParser:
         "mistral": MistralDetector,
         "muse": MuseGlimmerDetector,
         "poolside_v1": PoolsideV1Detector,
+        "xingchen": XingchenDetector,
         "pythonic": PythonicDetector,
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
