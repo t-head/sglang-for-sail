@@ -18,6 +18,9 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -384,6 +387,65 @@ def mega_moe_buffer_kimi(moe):
         mma_type=_mega_moe_mma_type(moe.experts),
         activation="situ",
     )
+
+
+def can_overlap_kimi_ep_front(moe) -> bool:
+    return (
+        moe.use_latent_moe
+        and moe.routed_expert_down_proj is not None
+        and not is_in_breakable_cuda_graph()
+    )
+
+
+def kimi_routing_tensors(moe, topk_output):
+    if moe._use_mega_moe:
+        return topk_output.topk_weights, topk_output.topk_ids
+    return topk_output
+
+
+class KimiSharedExpertComm:
+    """Overlap shared-expert TP collectives with the routed front and tail."""
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self.stream = stream
+
+    @classmethod
+    def create_if_supported(cls, moe, stream):
+        if (
+            moe._use_mega_moe
+            and moe._sbo_shared_overlap
+            and moe._shared_experts_tp_comm
+            and moe.use_latent_moe
+            and stream is not None
+        ):
+            return cls(stream)
+        return None
+
+    def can_overlap(self, moe, hidden_states, shared_on_stream) -> bool:
+        return (
+            not shared_on_stream
+            and moe._shared_experts_tp_comm
+            and not moe._shared_serial
+            and hidden_states.shape[0] != 0
+            and not is_in_breakable_cuda_graph()
+        )
+
+    def gather(self, moe, hidden_states):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            gathered = moe._gather_shared_expert_inputs(hidden_states)
+            return gathered, self.stream.record_event()
+
+    def reduce_scatter(self, moe, shared_output, hidden_states):
+        # Follow the shared MLP on its stream and wait for MegaMoE on main.
+        moe.alt_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(moe.alt_stream):
+            output = moe._reduce_scatter_shared_experts(shared_output, hidden_states)
+            return output, moe.alt_stream.record_event()
+
+    def wait_for_consumer(self):
+        # Keep the gathered input alive until main has joined the shared MLP.
+        self.stream.wait_stream(torch.cuda.current_stream())
 
 
 def forward_mega_experts_kimi(
