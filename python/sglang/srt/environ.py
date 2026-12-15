@@ -2370,6 +2370,8 @@ class Envs:
     SGLANG_DSV4_Q8KV8_PREFILL = EnvBool(False)
     # SAIL DSV4 indexer controls.
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
+    # Opt into the SAIL-only compiler mode for BF16 prefill TopK.
+    SGLANG_DSA_TOPK_NO_SIMT = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
