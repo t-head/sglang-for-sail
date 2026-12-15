@@ -325,11 +325,26 @@ def _disable_sail_unsupported_mhc_paths() -> None:
 def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k3
     from sglang.srt.hardware_backend.sail.kernels.kda import configure_pla
 
     configure_pla()
     _disable_sail_unsupported_mhc_paths()
+
+    cfg = resolving_view(server_args)
+    if is_kimi_k3(model_config_of(server_args).hf_config):
+        # Override explicit opt-ins to Kimi's fused paths that SAIL cannot run.
+        for field in (
+            envs.SGLANG_K3_AR_FUSION,
+            envs.SGLANG_K3_SP_COLLECTIVE,
+            envs.SGLANG_K3_SP_ATTN_RES,
+            envs.SGLANG_K3_FUSED_FRONT,
+        ):
+            if field.is_set() and field.get():
+                logger.warning(
+                    "%s is not supported on SAIL Kimi and will be disabled.", field.name
+                )
+            field.set(False)
 
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
@@ -344,7 +359,6 @@ def handle_sail_backends(server_args: Any):
     if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
 
-    cfg = resolving_view(server_args)
     from sglang.srt.hardware_backend.sail.attention import dsa_decode_backend_defaults
 
     dsa_defaults = dsa_decode_backend_defaults(
