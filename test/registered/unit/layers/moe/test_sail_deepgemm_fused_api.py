@@ -5,6 +5,7 @@ import inspect
 import sys
 import unittest
 from contextlib import ExitStack, nullcontext
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ from sglang.srt.hardware_backend.sail.deep_gemm.kernel_types import (
 )
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 class TestDeepGemmMaskedActivationContract(CustomTestCase):
@@ -243,7 +244,8 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                             sys.modules,
                             {
                                 "deep_gemm": SimpleNamespace(
-                                    preprocess_mxfp4_scales=lambda x: x
+                                    QuantMode=SimpleNamespace(MXFP4="mxfp4"),
+                                    preprocess_mxfp4_scales=lambda x: x,
                                 ),
                             },
                         )
@@ -306,6 +308,18 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                 )
                 runner.swiglu_limit = None
                 counts = torch.tensor([1, 2], dtype=torch.int32)
+                native_silu = alpha is None and variant in ("bf16", "w4a16")
+                native_launches = []
+
+                def activation_masked(
+                    mode, quant_mode, x, masked_m, *, expected_m, swiglu_limit
+                ):
+                    self.assertEqual((mode, quant_mode), ("silu", "bf16"))
+                    self.assertIs(masked_m, counts)
+                    self.assertEqual(expected_m, 1)
+                    self.assertIsNone(swiglu_limit)
+                    native_launches.append(mode)
+                    return x.new_full((*x.shape[:-1], x.shape[-1] // 2), 2)
 
                 class LaunchBoundary:
                     def __getitem__(self, grid):
@@ -351,6 +365,15 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                             False
                         )
                     )
+                    if native_silu:
+                        vendor = SimpleNamespace(
+                            ActivationMode=SimpleNamespace(SILU="silu"),
+                            QuantMode=SimpleNamespace(BF16="bf16"),
+                            activation_and_mul_masked=activation_masked,
+                        )
+                        stack.enter_context(
+                            patch.dict(sys.modules, {"deep_gemm": vendor})
+                        )
                     kernel_module, kernel = (
                         (kernels, "_silu_and_mul_post_quant_kernel_sail")
                         if variant in ("channel", "int8")
@@ -379,19 +402,22 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                     state["meta_overlap_args"],
                     {} if variant == "w4a16" else {"block_m": 16, "threshold": 1},
                 )
-                self.assertEqual(len(launches), 1)
-                grid, kw = launches[0]
-                self.assertEqual(
-                    grid, (1 if variant in ("channel", "int8") else 2, 64, 2)
-                )
-                self.assertEqual(kw["GEMM1_ALPHA"], alpha or 0.0)
-                self.assertEqual(kw["GEMM1_CLAMP_LIMIT"], 7.0)
+                if native_silu:
+                    self.assertEqual(native_launches, ["silu"])
+                    self.assertEqual(launches, [])
+                else:
+                    self.assertEqual(len(launches), 1)
+                    grid, kw = launches[0]
+                    self.assertEqual(
+                        grid, (1 if variant in ("channel", "int8") else 2, 64, 2)
+                    )
+                    self.assertEqual(kw["GEMM1_ALPHA"], alpha or 0.0)
+                    self.assertEqual(kw["GEMM1_CLAMP_LIMIT"], 7.0)
 
     def test_masked_bf16_situ_never_falls_through_to_oai_swiglu(self):
         """SiTU reuses gemm1_alpha as beta, so the forked masked bf16 path must
         reach the SiTU kernel instead of the oai-swiglu branch of
         ``silu_and_mul_masked_fwd``."""
-        from sglang.kernels.ops import activation as activation_ops
         from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_module
         from sglang.srt.layers.moe.moe_runner import deep_gemm as runner_module
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -416,9 +442,19 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                 out.copy_(lhs[..., : out.shape[-1]])
             return None
 
-        def situ_masked(gateup, down, masked_m, beta, linear_beta, top_k, expected_m):
-            situ_calls.append((beta, linear_beta, top_k, expected_m))
-            down.fill_(3)
+        def situ_masked(
+            mode, quant_mode, gateup, masked_m, *, beta, linear_beta, expected_m
+        ):
+            self.assertEqual((mode, quant_mode), ("situ", "bf16"))
+            self.assertIs(masked_m, counts)
+            situ_calls.append((beta, linear_beta, expected_m))
+            return gateup.new_full((*gateup.shape[:-1], gateup.shape[-1] // 2), 3)
+
+        vendor = SimpleNamespace(
+            ActivationMode=SimpleNamespace(SITU="situ"),
+            QuantMode=SimpleNamespace(BF16="bf16"),
+            activation_and_mul_masked=situ_masked,
+        )
 
         def oai(*args, **kw):
             raise AssertionError("masked bf16 SiTU must not run oai-swiglu")
@@ -442,9 +478,7 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                     gemm,
                 )
             )
-            stack.enter_context(
-                patch.object(activation_ops, "situ_and_mul_masked", situ_masked)
-            )
+            stack.enter_context(patch.dict(sys.modules, {"deep_gemm": vendor}))
             stack.enter_context(patch.object(ep_module, "silu_and_mul_masked_fwd", oai))
             payload = runner_module.DeepGemmRunnerInput(
                 torch.empty((2, 3, 64), dtype=torch.bfloat16),
@@ -460,7 +494,7 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
             result = runner.run(payload, quant, state).hidden_states
 
         torch.testing.assert_close(result, torch.full_like(result, 3))
-        self.assertEqual(situ_calls, [(4.0, 6.0, 1, 1)])
+        self.assertEqual(situ_calls, [(4.0, 6.0, 1)])
 
     def test_blockwise_masked_fp8_keeps_upstream_dispatch_but_sail_entrypoint(self):
         """Blockwise FP8 masked runs the shared ``_run_masked_gemm`` yet must land
@@ -1020,7 +1054,6 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
     def test_w4a16_runner_outputs_preserve_mask_and_mma_width(self):
         """Run the real contiguous/masked flow, replacing the GPU GEMM/activation with
         CPU numerics only at the boundary."""
-        from sglang.kernels.ops import activation
         from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_module
         from sglang.srt.layers.moe.moe_runner import deep_gemm as runner_module
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -1072,13 +1105,28 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                 )
                 return out
 
-            def masked_situ(x, out, mask, beta, linear_beta, topk, expected_m):
+            def activate(mode, quant_mode, x, *, beta, linear_beta):
+                self.assertEqual((mode, quant_mode), ("situ", "bf16"))
+                out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+                return situ(x, out, beta, linear_beta)
+
+            def masked_situ(
+                mode, quant_mode, x, mask, *, beta, linear_beta, expected_m
+            ):
+                self.assertEqual((mode, quant_mode), ("situ", "bf16"))
                 self.assertIs(mask, counts)
                 self.assertEqual(expected_m, 1)
-                out.fill_(42)
+                out = x.new_full((*x.shape[:-1], x.shape[-1] // 2), 42)
                 for expert, count in enumerate(mask.tolist()):
                     situ(x[expert, :count], out[expert, :count], beta, linear_beta)
                 return out
+
+            vendor = SimpleNamespace(
+                ActivationMode=SimpleNamespace(SITU="situ"),
+                QuantMode=SimpleNamespace(BF16="bf16"),
+                activation_and_mul=activate,
+                activation_and_mul_masked=masked_situ,
+            )
 
             with (
                 self.subTest(variant=variant),
@@ -1095,8 +1143,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                     "grouped_gemm_nt_bf16i4bf16_masked",
                     gemm,
                 ),
-                patch.object(activation, "situ_and_mul", situ),
-                patch.object(activation, "situ_and_mul_masked", masked_situ),
+                patch.dict(sys.modules, {"deep_gemm": vendor}),
             ):
                 contig = runner_module.DeepGemmRunnerInput(
                     torch.ones((3, 64), dtype=torch.bfloat16),
@@ -1244,11 +1291,95 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                 torch.testing.assert_close(source, torch.ones_like(source))
                 self.assertEqual(stages, ["fused1" if fused else "nopad1", "nopad2"])
 
+    def test_w4a4_tp_passes_native_activation_and_scales_to_gemm2(self):
+        """Both TP layouts must preserve the native MXFP4 values and MN-major scales."""
+        from sglang.kernels.ops.quantization import sail_mxfp4
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        ids = torch.zeros((2, 1), dtype=torch.int32)
+        counts = torch.tensor([2], dtype=torch.int32)
+        experts = ids.flatten()
+        inverse = torch.arange(2, dtype=torch.int32)
+        x = torch.zeros((2, 128), dtype=torch.bfloat16)
+        packed = torch.zeros((2, 64), dtype=torch.uint8)
+        scales = torch.ones((2, 2), dtype=torch.uint16)
+        down = torch.full((2, 128), 0x22, dtype=torch.uint8)
+        down_scales = torch.arange(8).to(torch.uint16).view(4, 2).t()
+        w1 = torch.empty((1, 512, 64), dtype=torch.uint8)
+        w2 = torch.empty((1, 128, 128), dtype=torch.uint8)
+
+        def activate(mode, quant_mode, gateup, **kwargs):
+            self.assertEqual((mode, quant_mode), (activation, "mxfp4"))
+            self.assertEqual(gateup.shape, (2, 512))
+            if mode == "situ":
+                self.assertEqual(kwargs, {"beta": 3.0, "linear_beta": 17.0})
+            else:
+                self.assertEqual(kwargs, {"swiglu_limit": 7.0})
+            return down, down_scales
+
+        vendor = SimpleNamespace(
+            ActivationMode=SimpleNamespace(SITU="situ", SILU="silu"),
+            QuantMode=SimpleNamespace(MXFP4="mxfp4"),
+            activation_and_mul=activate,
+        )
+        for fused, activation in product((False, True), ("situ", "silu")):
+            with (
+                self.subTest(fused=fused, activation=activation),
+                envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(fused),
+                patch.dict(sys.modules, {"deep_gemm": vendor}),
+                patch.object(
+                    sail_mxfp4, "downcast_to_mxfp4", return_value=(packed, scales)
+                ) as quantize,
+                patch.object(
+                    tp,
+                    "deepgemm_moe_permute",
+                    return_value=(
+                        packed,
+                        scales,
+                        experts,
+                        inverse.view_as(ids),
+                        counts,
+                    ),
+                ),
+                patch.object(
+                    tp,
+                    "grouped_gemm_nt_f4f4bf16_fused",
+                    return_value=(counts, inverse, experts),
+                ),
+                patch.object(tp, "grouped_gemm_nt_f4f4bf16_nopad") as nopad,
+                patch.object(tp, "ep_gather"),
+            ):
+                tp.deep_moe_impl_fused(
+                    x,
+                    w1,
+                    w2,
+                    scales,
+                    scales,
+                    torch.ones_like(ids, dtype=torch.float32),
+                    ids,
+                    runner_config=MoeRunnerConfig(
+                        activation=activation,
+                        gemm1_alpha=3.0 if activation == "situ" else None,
+                        gemm1_clamp_limit=17.0 if activation == "situ" else None,
+                        swiglu_limit=7.0 if activation == "silu" else None,
+                    ),
+                    use_mxfp4=True,
+                    block_shape=[0, 16],
+                )
+                quantize.assert_called_once_with(x, axis=1, enable_fused_moe=fused)
+                self.assertEqual(nopad.call_count, 1 if fused else 2)
+                self.assertIs(nopad.call_args.args[0], down)
+                self.assertIs(nopad.call_args.args[1], down_scales)
+                self.assertIs(nopad.call_args.args[2], w2)
+
     def test_w4a16_tp_fused_and_nopad_preserve_weighted_output(self):
         """GEMM2 of the real TP runner must stay nopad and reuse the inverse routing
         of GEMM1."""
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
         source = torch.full((2, 64), 0.01, dtype=torch.bfloat16)
         source[1].fill_(0.02)
@@ -1269,18 +1400,26 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             kw["output_index"].copy_(inverse)
             kw["expert_start_loc"].copy_(torch.tensor([0, 2], dtype=torch.int32))
 
-        def situ(x, out, beta, linear_beta):
-            if out is None:
-                out = torch.empty((*x.shape[:-1], x.shape[-1] // 2), dtype=x.dtype)
+        def activate(mode, quant_mode, x, **kwargs):
+            self.assertEqual((mode, quant_mode), (activation, "bf16"))
             gate, up = x.float().chunk(2, -1)
-            out.copy_(
-                beta
-                * torch.tanh(gate / beta)
+            if mode == "silu":
+                self.assertEqual(kwargs, {"swiglu_limit": None})
+                return (torch.nn.functional.silu(gate) * up).bfloat16()
+            self.assertEqual(kwargs, {"beta": 4.0, "linear_beta": 25.0})
+            return (
+                4.0
+                * torch.tanh(gate / 4.0)
                 * torch.sigmoid(gate)
-                * linear_beta
-                * torch.tanh(up / linear_beta)
-            )
-            return out
+                * 25.0
+                * torch.tanh(up / 25.0)
+            ).bfloat16()
+
+        vendor = SimpleNamespace(
+            ActivationMode=SimpleNamespace(SITU="situ", SILU="silu"),
+            QuantMode=SimpleNamespace(BF16="bf16"),
+            activation_and_mul=activate,
+        )
 
         def gather(**kw):
             restored = kw["input_tensor"][kw["input_index"].long()]
@@ -1297,7 +1436,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             w2 = torch.empty((2, 64, 128) if mma else (2, 16, 128), dtype=w1.dtype)
             s1 = torch.empty((2, 8, 128) if mma else (2, 2, 512), dtype=torch.uint8)
             s2 = torch.empty((2, 1, 512) if mma else (2, 8, 64), dtype=torch.uint8)
-            for fused in (False, True):
+            for fused, activation in product((False, True), ("situ", "silu")):
                 stages = []
 
                 def gemm1(lhs, result):
@@ -1328,13 +1467,13 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
 
                 actual = torch.empty_like(source)
                 with (
-                    self.subTest(mma=mma, fused=fused),
+                    self.subTest(mma=mma, fused=fused, activation=activation),
                     envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(fused),
                     patch.object(tp, "count_expert_num_tokens", count),
                     patch.object(tp, "ep_scatter_sail", scatter),
                     patch.object(tp, "grouped_gemm_nt_bf16i4bf16_fused", fused_gemm),
                     patch.object(tp, "grouped_gemm_nt_bf16i4bf16_nopad", nopad),
-                    patch.object(tp, "situ_and_mul", situ),
+                    patch.dict(sys.modules, {"deep_gemm": vendor}),
                     patch.object(tp, "ep_gather", gather),
                 ):
                     tp.deep_moe_impl_fused(
@@ -1346,32 +1485,41 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                         weights,
                         ids,
                         use_mxfp4_w4a16=True,
-                        gemm1_alpha=4.0,
-                        gemm1_limit=25.0,
-                        activation="situ",
+                        runner_config=MoeRunnerConfig(
+                            activation=activation,
+                            gemm1_alpha=4.0 if activation == "situ" else None,
+                            gemm1_clamp_limit=25.0 if activation == "situ" else None,
+                        ),
                         routed_scaling_factor=0.5,
                         out_hidden_states=actual,
                     )
-                # Compute independently over unpermuted token/expert pairs;
-                # both GEMMs round at the BF16 output.
-                projected = (
-                    (source.float().sum(-1, keepdim=True) * (ids + 1))
-                    .to(torch.bfloat16)
-                    .float()
-                )
-                activated = (
-                    4.0
-                    * torch.tanh(projected / 4.0)
-                    * torch.sigmoid(projected)
-                    * 25.0
-                    * torch.tanh(projected / 25.0)
-                ).to(torch.bfloat16)
-                down = (activated.float() * (ids + 1)).to(torch.bfloat16)
-                expected = (down * weights).sum(1, keepdim=True) * 0.5
-                torch.testing.assert_close(
-                    actual, expected.to(torch.bfloat16).expand(2, 64)
-                )
-                self.assertEqual(stages, ["fused1" if fused else "nopad1", "nopad2"])
+                    # Compute independently over unpermuted token/expert pairs;
+                    # both GEMMs round at the BF16 output.
+                    projected = (
+                        (source.float().sum(-1, keepdim=True) * (ids + 1))
+                        .to(torch.bfloat16)
+                        .float()
+                    )
+                    if activation == "situ":
+                        activated = (
+                            4.0
+                            * torch.tanh(projected / 4.0)
+                            * torch.sigmoid(projected)
+                            * 25.0
+                            * torch.tanh(projected / 25.0)
+                        ).bfloat16()
+                    else:
+                        activated = (
+                            projected.square() * torch.sigmoid(projected)
+                        ).bfloat16()
+                    down = (activated.float() * (ids + 1)).to(torch.bfloat16)
+                    expected = (down * weights).sum(1, keepdim=True) * 0.5
+                    torch.testing.assert_close(
+                        actual, expected.to(torch.bfloat16).expand(2, 64)
+                    )
+                    self.assertEqual(
+                        stages, ["fused1" if fused else "nopad1", "nopad2"]
+                    )
 
     def test_deepep_ll_handoff_preserves_mask_and_state(self):
         """LL is already a masked layout, so BF16 W4A16 must not be requantized and
@@ -1420,9 +1568,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             )
 
     def test_w4a4_situ_runner_preserves_mn_major_scale_views(self):
-        """The physical scale of the SiTU producer must still be an MN-major view for
-        GEMM2 after t/permute."""
-        from sglang.kernels.ops import activation
+        """GEMM2 must consume the MN-major scale view returned by DeepGEMM SiTU."""
         from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_module
         from sglang.srt.layers.moe.moe_runner import deep_gemm as runner_module
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -1442,20 +1588,28 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
         counts = torch.tensor([1, 2], dtype=torch.int32)
         produced_scales = []
 
-        def produce(x, output, scale, beta, linear_beta):
+        def produce(mode, quant_mode, x, *, beta, linear_beta):
+            self.assertEqual((mode, quant_mode), ("situ", "mxfp4"))
             self.assertEqual((beta, linear_beta), (4.0, None))
-            self.assertEqual(output.shape[-1], 128)
-            self.assertEqual(scale.dtype, torch.uint16)
-            output.fill_(0x22)
-            scale.copy_(
-                torch.arange(scale.numel()).reshape(scale.shape).to(torch.uint16)
-            )
-            produced_scales.append(scale)
+            self.assertEqual(x.shape[-1], 512)
+            output = x.new_full((*x.shape[:-1], 128), 0x22, dtype=torch.uint8)
+            physical = torch.arange(x.numel() // 128).to(torch.uint16)
+            physical = physical.view(*x.shape[:-2], 4, x.shape[-2])
+            produced_scales.append(physical)
+            return output, physical.transpose(-1, -2)
 
-        def produce_masked(x, output, scale, mask, beta, linear_beta, topk, expected_m):
+        def produce_masked(mode, quant_mode, x, mask, *, beta, linear_beta, expected_m):
             self.assertIs(mask, counts)
-            self.assertEqual((topk, expected_m), (2, 1))
-            produce(x, output, scale, beta, linear_beta)
+            self.assertEqual(expected_m, 1)
+            return produce(mode, quant_mode, x, beta=beta, linear_beta=linear_beta)
+
+        vendor = SimpleNamespace(
+            ActivationMode=SimpleNamespace(SITU="situ"),
+            QuantMode=SimpleNamespace(MXFP4="mxfp4"),
+            preprocess_mxfp4_scales=lambda x: x,
+            activation_and_mul=produce,
+            activation_and_mul_masked=produce_masked,
+        )
 
         def gemm(lhs, rhs, bias, out, *metadata, **kw):
             if rhs[0] is quant.w13_weight:
@@ -1463,7 +1617,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             else:
                 q, scale = lhs
                 physical = produced_scales[-1]
-                expected = physical.permute(0, 2, 1) if out.ndim == 3 else physical.t()
+                expected = physical.transpose(-1, -2)
                 self.assertEqual(scale.stride(), expected.stride())
                 self.assertEqual(scale.data_ptr(), physical.data_ptr())
                 torch.testing.assert_close(scale, expected)
@@ -1475,16 +1629,9 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             patch.object(runner_module, "dispose_tensor"),
             patch.object(ep_module, "_is_sail", True),
             patch.object(ep_module, "dispose_tensor"),
-            patch.dict(
-                sys.modules,
-                {"deep_gemm": SimpleNamespace(preprocess_mxfp4_scales=lambda x: x)},
-            ),
+            patch.dict(sys.modules, {"deep_gemm": vendor}),
             patch.object(sail_entrypoint, "grouped_gemm_nt_f4f4bf16_nopad", gemm),
             patch.object(sail_entrypoint, "grouped_gemm_nt_f4f4bf16_masked", gemm),
-            patch.object(activation, "situ_and_mul_post_quant_mxfp4", produce),
-            patch.object(
-                activation, "situ_and_mul_masked_post_quant_mxfp4", produce_masked
-            ),
         ):
             for masked in (False, True):
                 shape = (2, 3, 32) if masked else (3, 32)
