@@ -63,6 +63,8 @@ class TestPPUCISuite(CustomTestCase):
                 "core/test_basic_sanity.py",
                 "radix_cache/test_radix_attention.py",
                 "ppu/test_sail_attention_backends.py",
+                "e2e/models/test_qwen_sail_qsa.py",
+                "kernels/ops/attention/qsa/test_sail_qsa_fa3.py",
                 "e2e/moe/test_sail_deepgemm_fused_moe.py",
                 "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
                 "kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py",

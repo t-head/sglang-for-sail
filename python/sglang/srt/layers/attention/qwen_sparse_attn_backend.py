@@ -70,6 +70,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sail,
     is_sm90_supported,
     is_sm100_supported,
     is_sm120,
@@ -422,6 +423,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
+    _sail_qsa = None
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
@@ -433,6 +435,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         # an extend reads the prefix from the shard scratch, which is planned
         # from host lengths.
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
+        if (
+            self._kv_shard_pool is None
+            and envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get()
+            and is_sail()
+        ):
+            from sglang.srt.hardware_backend.sail.attention.qsa import SailFA3QSA
+
+            self._sail_qsa = SailFA3QSA()
         if self._kv_shard_pool is not None:
             self.needs_cpu_seq_lens = True
         self.device = getattr(runner, "device", None)
@@ -1885,6 +1895,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        fp4_kv = self._fp4_kv(layer.layer_id)
+        if fp4_kv is not None and not save_kv_cache:
+            raise NotImplementedError("FP4 QSA KV is read back from the cache")
+        if (
+            self._sail_qsa is not None
+            and save_kv_cache
+            and fp4_kv is None
+            and metadata is not None
+        ):
+            kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            output = self._sail_qsa(
+                q,
+                kv.key(),
+                kv.value(),
+                layer.scaling,
+                metadata,
+                topk_indices,
+                prefill=True,
+            )
+            if output is not None:
+                return self._pad_extend_output(output, num_output_rows)
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
         sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
         prefix_lens = [
@@ -1894,9 +1925,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
-        fp4_kv = self._fp4_kv(layer.layer_id)
-        if fp4_kv is not None and not save_kv_cache:
-            raise NotImplementedError("FP4 QSA KV is read back from the cache")
         if not any(prefix_lens) and fp4_kv is None:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
@@ -2138,7 +2166,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _pad_extend_output(output: torch.Tensor, num_rows: int) -> torch.Tensor:
-        output = output.reshape(output.shape[0], -1)
+        output = output.flatten(1)
         if output.shape[0] == num_rows:
             return output
         if output.shape[0] > num_rows:
@@ -2532,6 +2560,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if self._sail_qsa is not None and kv_scales is None:
+            output = self._sail_qsa(
+                q, k_buffer, v_buffer, layer.scaling, metadata, topk_indices
+            )
+            if output is not None:
+                return output
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")

@@ -358,6 +358,8 @@ class Envs:
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
+    # Opt in to the SAIL FA3 per-query slot table for QSA with BF16/FP16 KV.
+    SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
