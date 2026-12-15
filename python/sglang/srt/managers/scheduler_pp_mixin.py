@@ -1434,12 +1434,20 @@ class SchedulerPPMixin:
         """Overlap disaggregated prefill RDMA KV transfer with cur_batch forward.
 
         On the last PP stage, synchronizes the stashed prior microbatch output
-        event, optionally advances grammar state, establishes the prefix-cache
-        checkpoint boundary (when the target batch is processed later in the
-        same loop iteration), and enqueues the final KV chunk + first token.
-        On earlier PP stages, synchronizes the previous microbatch's forward
-        event and enqueues a non-final KV chunk reserving at least the final
-        page so KV pages stream out while the current microbatch runs on GPU.
+        event, optionally advances grammar state, and enqueues the final KV
+        chunk + first token. On earlier PP stages, synchronizes the previous
+        microbatch's forward event and enqueues a non-final KV chunk reserving
+        at least the final page so KV pages stream out while the current
+        microbatch runs on GPU.
+
+        Prefix-cache checkpointing intentionally stays in
+        ``process_batch_result_disagg_prefill`` rather than running here:
+        ``_pp_run_early_kv_send`` executes on the legacy default stream while
+        ``cur_batch`` runs on ``self.forward_stream``, and calling
+        ``checkpoint_disagg_prefill`` triggers synchronous ``device_indices.cpu()``
+        under HiCache ``write_through`` + ``page_first_direct`` as well as Mamba
+        state copies, implicitly serializing this overlap path behind
+        ``cur_batch``.
         """
         if (
             get_disagg().disaggregation_decode_allocation_policy
@@ -1447,9 +1455,6 @@ class SchedulerPPMixin:
         ):
             self._pp_last_rank_early_send_pending = None
             return
-
-        next_mb_id = (mb_id + 1) % self.pp_loop_size
-        next_target = self.mbs[next_mb_id]
 
         if self.pp_group.is_last_rank:
             pending = self._pp_last_rank_early_send_pending
@@ -1471,12 +1476,6 @@ class SchedulerPPMixin:
                 or "next_token_ids" not in pp_outputs_to_send.tensors
             ):
                 return
-            # Only checkpoint early when target is the microbatch processed later
-            # in this same loop iteration so cross-stage radix-cache and capacity
-            # states stay aligned. Otherwise, only early-send requests whose
-            # deferred checkpoint cannot deduplicate/free in-flight source pages.
-            can_early_checkpoint = target is next_target
-            prefix_sharing = self.tree_cache.supports_prefix_sharing()
             allow_grammar = envs.SGLANG_PP2_EARLY_SEND_GRAMMAR.get()
             eligible = [
                 i
@@ -1495,13 +1494,6 @@ class SchedulerPPMixin:
                 and not getattr(req, "_pp_early_kv_sent", False)
                 and req.disagg_kv_sender is not None
                 and req.metadata_buffer_index >= 0
-                and (
-                    can_early_checkpoint
-                    or not prefix_sharing
-                    or req.skip_radix_cache_insert
-                    or req.kv.cache_protected_len
-                    >= min(req.extend_end, len(req.origin_input_ids))
-                )
             ]
             if not eligible:
                 return
@@ -1522,11 +1514,6 @@ class SchedulerPPMixin:
                 req.output_ids.append(next_token_id)
                 if req.grammar is not None:
                     req.grammar.finished = req.finished()
-                if can_early_checkpoint and not getattr(
-                    req, "_pp_early_checkpointed", False
-                ):
-                    self.checkpoint_disagg_prefill(req)
-                    req._pp_early_checkpointed = True
                 req.hidden_states_tensor = None
                 req.output_dsa_topk_indices = None
                 self.send_kv_chunk(req, last_chunk=True)
@@ -1544,7 +1531,6 @@ class SchedulerPPMixin:
                 or prev_target.forward_mode.is_idle()
             ):
                 return
-            can_early_checkpoint = prev_target is next_target
             eligible = [
                 req
                 for req in prev_target.reqs
@@ -1562,16 +1548,6 @@ class SchedulerPPMixin:
             prev_meta.forward_done.synchronize()
             page_size = self.token_to_kv_pool_allocator.page_size
             for req in eligible:
-                # Checkpoint before sending when prev_target is processed later
-                # in this same iteration (keeps cross-stage cache/capacity parity)
-                # and no grammar accept_token error can abort before checkpoint.
-                if (
-                    can_early_checkpoint
-                    and req.grammar is None
-                    and not getattr(req, "_pp_early_checkpointed", False)
-                ):
-                    self.checkpoint_disagg_prefill(req)
-                    req._pp_early_checkpointed = True
                 # Reserve at least the final page for process_batch_result_disagg_prefill
                 # so CommonKVSender._prepare_send_indices() never sees curr_idx ==
                 # num_kv_indices on a non-final chunk (which would finalize transfer

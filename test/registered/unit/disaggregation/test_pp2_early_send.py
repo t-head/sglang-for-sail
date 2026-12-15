@@ -199,7 +199,7 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
                 sched._pp_last_rank_early_send_pending, (batch, ev, pp_out)
             )
 
-    def test_non_last_early_send_checkpoints_reserves_final_page_and_skips_cancelled(
+    def test_non_last_early_send_reserves_final_page_without_early_checkpoint_and_skips_cancelled(
         self,
     ):
         sched = _PPDisaggScheduler(
@@ -251,17 +251,17 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
         ):
             sched._pp_run_early_kv_send(mb_id=1)
             fwd_event.synchronize.assert_called_once()
+            # Must NOT checkpoint inside _pp_run_early_kv_send (avoids stream-0
+            # write-through D2H / Mamba copy stalling behind cur_batch).
+            sched.checkpoint_disagg_prefill.assert_not_called()
             self.assertEqual(
                 events,
                 [
-                    ("checkpoint", "aligned"),
                     ("send", "aligned", {"last_chunk": False, "end_idx": 64}),
-                    ("checkpoint", "one_page"),
                 ],
             )
-            self.assertTrue(getattr(page_aligned, "_pp_early_checkpointed", False))
             self.assertTrue(getattr(page_aligned, "_pp_non_last_early_data_sent", False))
-            self.assertFalse(getattr(cancelled, "_pp_early_checkpointed", False))
+            self.assertTrue(getattr(one_page, "_pp_non_last_early_data_sent", False))
             self.assertFalse(getattr(cancelled, "_pp_non_last_early_data_sent", False))
 
             # Verify CommonKVSender._prepare_send_indices treats the reserved
@@ -289,15 +289,14 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
             sched._pp_run_early_kv_send(mb_id=1)
             self.assertEqual(sched.send_kv_chunk.call_count, 1)
 
-            # Deferred result processing must not re-checkpoint already-checkpointed reqs.
-            sched.checkpoint_disagg_prefill.reset_mock()
+            # Standard result processing checkpoints once per request.
             batch_no_chunk, result_no_chunk = _make_batch_and_result(
                 [page_aligned, one_page], [1, 2]
             )
             sched.process_batch_result_disagg_prefill(batch_no_chunk, result_no_chunk)
-            sched.checkpoint_disagg_prefill.assert_not_called()
+            self.assertEqual(sched.checkpoint_disagg_prefill.call_count, 2)
 
-    def test_pp1_early_send_checkpoints_before_send_grammar_and_fallback(self):
+    def test_pp1_early_send_defers_checkpoint_and_handles_grammar_fallback(self):
         sched = _PPDisaggScheduler(is_first_rank=False, is_last_rank=True, pp_size=2)
         events = []
         sched.checkpoint_disagg_prefill.side_effect = lambda req: events.append(
@@ -349,14 +348,13 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
             ev.synchronize.assert_called_once()
             self.assertIsNone(sched._pp_last_rank_early_send_pending)
 
-            # Checkpoint MUST run before send for every early-sent request, and
-            # bad_grammar / cancelled reqs must neither checkpoint nor send.
+            # Early send must NOT call checkpoint_disagg_prefill during forward
+            # overlap; bad_grammar / cancelled reqs must not send early.
+            sched.checkpoint_disagg_prefill.assert_not_called()
             self.assertEqual(
                 events,
                 [
-                    ("checkpoint", "plain"),
                     ("send", "plain", True),
-                    ("checkpoint", "good_g"),
                     ("send", "good_g", True),
                 ],
             )
@@ -379,7 +377,7 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
             self.assertEqual(req_cancelled.output_ids, [])
             good_grammar.accept_token.assert_called_once_with(20)
             self.assertEqual(bad_grammar.accept_token.call_count, 2)
-            # Neither checkpoint nor send_kv_chunk is duplicated for early-sent reqs.
+            # Checkpoints run once in process_batch_result; send_kv_chunk is not duplicated.
             self.assertEqual(sched.checkpoint_disagg_prefill.call_count, 2)
             self.assertEqual(sched.send_kv_chunk.call_count, 2)
             self.assertEqual(req_plain.time_stats.transfer_queue_entry, 1)
@@ -417,47 +415,82 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
         sched.send_kv_chunk.assert_not_called()
         sched.checkpoint_disagg_prefill.assert_not_called()
 
-    def test_pp_multi_stage_guards_unprotected_prefix_without_early_checkpoint(self):
-        # pp_size=4 -> target (mb 3) is NOT next_target (mb 1), so early
-        # checkpointing is disallowed to keep cross-stage cache/capacity parity.
-        # Unprotected reqs must be skipped so deferred checkpoint cannot free
-        # in-flight RDMA pages; protected / skip_radix_cache_insert reqs proceed.
-        sched = _PPDisaggScheduler(
-            is_first_rank=False,
-            is_last_rank=True,
-            pp_size=4,
+    def test_pp2_async_depth_1_early_send_overlaps_without_checkpoint_stall(self):
+        # pp_size=2, pp_async_batch_depth=1 -> pp_loop_size=3.
+        # At mb_id=1: prev_mb_id=0, next_first_rank_mb_id=(1+2)%3=0, next_mb_id=2.
+        # Both PP0 and PP1 early-send mbs[0] WITHOUT calling checkpoint_disagg_prefill
+        # inside _pp_run_early_kv_send (avoiding stream-0 sync behind cur_batch).
+        def _make_reqs():
+            grammar = SimpleNamespace(accept_token=Mock(), finished=False)
+            return [
+                _FakeReq("normal", prompt_len=192),
+                _FakeReq("grammar", prompt_len=192, grammar=grammar),
+                _FakeReq("hidden", prompt_len=192, return_hidden_states=True),
+            ]
+
+        pp0_reqs = _make_reqs()
+        pp1_reqs = _make_reqs()
+        pp0_batch, _ = _make_batch_and_result(pp0_reqs, [11, 22, 33])
+        pp1_batch, _ = _make_batch_and_result(pp1_reqs, [11, 22, 33])
+
+        pp0 = _PPDisaggScheduler(
+            is_first_rank=True,
+            is_last_rank=False,
+            pp_size=2,
+            pp_async_batch_depth=1,
             supports_prefix_sharing=True,
         )
-        unprotected = _FakeReq("unprotected", prompt_len=128)
-        skip_insert = _FakeReq(
-            "skip_insert", prompt_len=128, skip_radix_cache_insert=True
+        pp0.mbs[0] = pp0_batch
+        pp0.mb_metadata[0] = SimpleNamespace(forward_done=Mock())
+
+        pp1 = _PPDisaggScheduler(
+            is_first_rank=False,
+            is_last_rank=True,
+            pp_size=2,
+            pp_async_batch_depth=1,
+            supports_prefix_sharing=True,
         )
-        protected = _FakeReq(
-            "protected",
-            prompt_len=128,
-            kv=SimpleNamespace(cache_protected_len=128),
-        )
-        batch, _ = _make_batch_and_result(
-            [unprotected, skip_insert, protected], [11, 22, 33]
-        )
-        sched.mbs[3] = batch
-        sched._pp_last_rank_early_send_pending = (
-            batch,
+        pp1.mbs[0] = pp1_batch
+        pp1._pp_last_rank_early_send_pending = (
+            pp1_batch,
             Mock(),
             SimpleNamespace(tensors={"next_token_ids": torch.tensor([11, 22, 33])}),
         )
-        with patch(
-            "sglang.srt.managers.scheduler_pp_mixin.get_disagg",
-            return_value=SimpleNamespace(
-                disaggregation_decode_allocation_policy="early"
+
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_pp_mixin.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_allocation_policy="early"
+                ),
             ),
+            envs.SGLANG_PP2_EARLY_SEND_GRAMMAR.override(True),
         ):
-            sched._pp_run_early_kv_send(mb_id=0)
-        sched.checkpoint_disagg_prefill.assert_not_called()
-        self.assertEqual(sched.send_kv_chunk.call_count, 2)
-        sent_rids = [call.args[0].rid for call in sched.send_kv_chunk.call_args_list]
-        self.assertEqual(sent_rids, ["skip_insert", "protected"])
-        self.assertFalse(getattr(unprotected, "_pp_early_kv_sent", False))
+            pp0._pp_run_early_kv_send(mb_id=1)
+            pp1._pp_run_early_kv_send(mb_id=1)
+
+        # Neither stage checkpoints inside _pp_run_early_kv_send.
+        pp0.checkpoint_disagg_prefill.assert_not_called()
+        pp1.checkpoint_disagg_prefill.assert_not_called()
+
+        # PP1 early-sends final chunk for normal + grammar (hidden skipped).
+        self.assertEqual(pp1.send_kv_chunk.call_count, 2)
+        pp1_sent_rids = [c.args[0].rid for c in pp1.send_kv_chunk.call_args_list]
+        self.assertEqual(pp1_sent_rids, ["normal", "grammar"])
+        self.assertTrue(pp1_reqs[0]._pp_early_kv_sent)
+        self.assertTrue(pp1_reqs[1]._pp_early_kv_sent)
+        self.assertFalse(getattr(pp1_reqs[2], "_pp_early_kv_sent", False))
+        self.assertEqual(pp1_reqs[0].output_ids, [11])
+        self.assertEqual(pp1_reqs[1].output_ids, [22])
+        pp1_reqs[1].grammar.accept_token.assert_called_once_with(22)
+
+        # PP0 sends non-final chunk reserving the final page (192 -> 128).
+        pp0_send_by_rid = {
+            c.args[0].rid: c.kwargs for c in pp0.send_kv_chunk.call_args_list
+        }
+        self.assertEqual(
+            pp0_send_by_rid["normal"], {"last_chunk": False, "end_idx": 128}
+        )
 
     def test_pp1_skips_grammar_when_grammar_flag_disabled(self):
         sched = _PPDisaggScheduler(is_first_rank=False, is_last_rank=True)

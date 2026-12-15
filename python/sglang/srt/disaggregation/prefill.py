@@ -1260,8 +1260,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                if not getattr(req, "_pp_early_checkpointed", False):
-                    self.checkpoint_disagg_prefill(req)
+                self.checkpoint_disagg_prefill(req)
                 move(
                     [req],
                     self.disagg_prefill_transfer_queue,
