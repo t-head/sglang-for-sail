@@ -313,11 +313,13 @@ class Mxfp4Config(QuantizationConfig):
         ignored_layers: Optional[list[str]] = None,
         is_checkpoint_mxfp4_serialized: bool = False,
         fp8_channelwise_layers: Optional[list[str]] = None,
+        packed_modules_mapping: Optional[dict[str, list[str]]] = None,
     ):
         super().__init__()
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.ignored_layers = ignored_layers
         self.fp8_channelwise_layers = fp8_channelwise_layers
+        self.packed_modules_mapping = packed_modules_mapping or {}
 
     @classmethod
     def from_config(cls, config):
@@ -349,6 +351,9 @@ class Mxfp4Config(QuantizationConfig):
                 fp8_channelwise_layers=cls.get_from_keys_or(
                     config, ["fp8_channelwise_layers"], None
                 ),
+                packed_modules_mapping=cls.get_from_keys_or(
+                    config, ["packed_modules_mapping"], None
+                ),
             )
         return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
 
@@ -371,13 +376,24 @@ class Mxfp4Config(QuantizationConfig):
     def is_static_cfg(self):
         return self.is_checkpoint_mxfp4_serialized
 
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if self.ignored_layers:
+            self.ignored_layers = hf_to_sglang_mapper.apply_list(self.ignored_layers)
+        if self.fp8_channelwise_layers:
+            self.fp8_channelwise_layers = hf_to_sglang_mapper.apply_list(
+                self.fp8_channelwise_layers
+            )
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
 
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedFusedMoEMethod,
+            UnquantizedLinearMethod,
+        )
 
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
@@ -410,6 +426,12 @@ class Mxfp4Config(QuantizationConfig):
             else:
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
+            if self.ignored_layers and is_layer_skipped(
+                prefix=prefix,
+                ignored_layers=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedFusedMoEMethod()
             if self.is_checkpoint_mxfp4_serialized:
                 return Mxfp4MoEMethod(prefix=prefix)
             elif _is_hip:
@@ -417,7 +439,7 @@ class Mxfp4Config(QuantizationConfig):
             else:
                 return Mxfp4OnlineMoEMethod(prefix=prefix)
         else:
-            if self.is_checkpoint_mxfp4_serialized:
+            if self.is_checkpoint_mxfp4_serialized and not _is_sail:
                 raise NotImplementedError("Mxfp4 attention layer is not implemented")
         return None
 

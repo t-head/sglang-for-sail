@@ -29,7 +29,11 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+from sglang.kernels.ops.layernorm.mhc_mega import (
+    can_use_mega_mhc_decode,
+    can_use_mega_mhc_prefill,
+    try_mhc_mega_boundary,
+)
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
 )
@@ -51,6 +55,7 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     deepgemm_pair_takes_flashinfer,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
@@ -338,7 +343,16 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
-    return decode_like and (
+    if not decode_like:
+        return False
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.mhc import (
+            supports_sail_decode_stats,
+        )
+
+        if supports_sail_decode_stats() and is_in_prefill_graph_scope():
+            return False
+    return (
         not get_platform().is_sm90
         or x.shape[0] == 1
         or (forward_batch.forward_mode.is_decode() and 1 < x.shape[0] <= 64)
@@ -346,15 +360,19 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
 
 
 def mix_stats(
-    hc: HcSubLayer, x: torch.Tensor, stats_stream: Optional[torch.cuda.Stream] = None
+    hc: HcSubLayer,
+    x: torch.Tensor,
+    stats_stream: Optional[torch.cuda.Stream] = None,
+    *,
+    forward_mode: Optional[ForwardMode] = None,
 ) -> HcTriplet:
     """Predict the triplet on the caller's stream or the stats stream."""
     if stats_stream is None:
-        return _mix_stats_impl(hc, x)
+        return _mix_stats_impl(hc, x, forward_mode=forward_mode)
     main_stream = torch.cuda.current_stream()
     x.record_stream(stats_stream)
     with torch.cuda.stream(stats_stream):
-        coefficients = _mix_stats_impl(hc, x)
+        coefficients = _mix_stats_impl(hc, x, forward_mode=forward_mode)
     for coefficient in coefficients:
         coefficient.record_stream(main_stream)
     return coefficients
@@ -382,7 +400,15 @@ def mix_stats_from_state(
     return mix_stats(hc, residual, stats_stream)
 
 
-def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
+def _mix_stats_impl(
+    hc: HcSubLayer, x: torch.Tensor, *, forward_mode: Optional[ForwardMode] = None
+) -> HcTriplet:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.mhc import try_sail_mix_stats
+
+        sail_result = try_sail_mix_stats(hc, x, forward_mode=forward_mode)
+        if sail_result is not None:
+            return sail_result
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats,
         hc_mix_stats_sinkhorn,
@@ -766,30 +792,44 @@ def _compute_triplet(
     residual: torch.Tensor,
     stats_stream: Optional[torch.cuda.Stream],
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcTriplet:
     """Issue the triplet (on the side stream, beside the sublayer) and join before
     the post reads it."""
     run_deferred_attn_stats_fork()
-    if precomputed is not None:
-        return precomputed
-    coefficients = mix_stats(hc, residual, stats_stream)
+    coefficients = precomputed
+    if coefficients is None:
+        coefficients = mix_stats(
+            hc,
+            residual,
+            stats_stream,
+            forward_mode=(
+                forward_batch.forward_mode if forward_batch is not None else None
+            ),
+        )
     if stats_stream is not None:
+        # Join a stream already forked by the read even when reusing coefficients.
         torch.cuda.current_stream().wait_stream(stats_stream)
     return coefficients
 
 
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
-    """Opt-in single-pass Mega-mHC prefill.
+    """Opt-in single-pass Mega-mHC.
 
-    SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
-    aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
-    Context-parallel prefill is unsupported on both.
+    SM100 and SAIL SM80+ use DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120)
+    uses aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
+    Context-parallel prefill and sequence-parallel activations are unsupported.
     """
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
+    if cfg.cp_prefill or get_forward().sp_active:
         return False
     if _is_hip:
-        return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
-    return get_platform().is_sm100
+        return (
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
+            and _is_gfx95_supported
+            and cfg.mult == 4
+            and cfg.hidden == 5120
+        )
+    return cfg.pre_from_prev and cfg.mult == 4
 
 
 def _run_flydsl_mega_mhc(
@@ -895,6 +935,7 @@ def _post_fusion(
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -905,46 +946,69 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
         and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
     ):
         if _is_hip:
-            return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
-        next_hc = next.hc
-        y_fp8 = y_sf = moe_input = None
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
-            y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
-                *y.shape,
-                y.device,
-                flashinfer=deepgemm_pair_takes_flashinfer(),
+            if next.extend:
+                return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
+        elif (
+            next.hc.cfg.pre_from_prev
+            and next.hc.cfg.mult == cfg.mult
+            and next.hc.cfg.hidden == cfg.hidden
+            and not next.hc.cfg.cp_prefill
+            and (
+                (
+                    forward_batch is not None
+                    and (
+                        (next.extend and can_use_mega_mhc_prefill(forward_batch))
+                        or can_use_mega_mhc_decode(forward_batch)
+                    )
+                )
+                or (
+                    forward_batch is None
+                    and next.extend
+                    and envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
+                    and get_platform().is_sm100
+                )
             )
-        elif next.mega_moe_input is not None:
-            moe_input = next.mega_moe_input(y)
-        updated, normalized, stats = mhc_mega_boundary(
-            y,
-            residual,
-            pre,
-            post_mix,
-            comb,
-            next_hc.fn,
-            next_hc.scale,
-            next_hc.base,
-            next_hc.norm.weight,
-            next_hc.cfg.rms_eps,
-            next_hc.cfg.eps,
-            next_hc.norm.variance_epsilon,
-            next_hc.cfg.sinkhorn_iters,
-            y_fp8=y_fp8,
-            y_gemm_sf=y_sf,
-            moe_input=None if moe_input is None else moe_input.views(),
-        )
-        if y_fp8 is not None:
-            pair = deepgemm_mxfp8_linear_input(y_fp8, y_sf)
-            return HcState(updated, pre, HcQuantized(normalized, pair), stats)
-        if moe_input is not None:
-            moe_input.mark(normalized)
-        return HcState(updated, pre, HcNormed(normalized), stats)
+        ):
+            next_hc = next.hc
+            y_fp8 = y_sf = moe_input = None
+            if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
+                y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
+                    *y.shape,
+                    y.device,
+                    flashinfer=deepgemm_pair_takes_flashinfer(),
+                )
+            elif next.mega_moe_input is not None:
+                moe_input = next.mega_moe_input(y)
+            result = try_mhc_mega_boundary(
+                y,
+                residual,
+                pre,
+                post_mix,
+                comb,
+                next_hc.fn,
+                next_hc.scale,
+                next_hc.base,
+                next_hc.norm.weight,
+                next_hc.cfg.rms_eps,
+                next_hc.cfg.eps,
+                next_hc.norm.variance_epsilon,
+                next_hc.cfg.sinkhorn_iters,
+                y_fp8=y_fp8,
+                y_gemm_sf=y_sf,
+                moe_input=None if moe_input is None else moe_input.views(),
+            )
+            if result is not None:
+                updated, normalized, stats = result
+                if y_fp8 is not None:
+                    pair = deepgemm_mxfp8_linear_input(y_fp8, y_sf)
+                    return HcState(updated, pre, HcQuantized(normalized, pair), stats)
+                if moe_input is not None:
+                    moe_input.mark(normalized)
+                return HcState(updated, pre, HcNormed(normalized), stats)
     if (
         next is not None
         and next.norm_fusable
@@ -1009,13 +1073,16 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
     so the type is the ground truth."""
     if isinstance(out, AttnOutput):
         assert next is not None
-        pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        pre, post_mix, comb = _compute_triplet(
+            hc, residual, stats_stream, precomputed, forward_batch
+        )
         _, updated, normalized = ar_fusion.all_reduce_mhc_post_combine_norm(
             world_size=world_size,
             partial=out.partial,
@@ -1027,8 +1094,10 @@ def run_attn_post(
             eps=next.norm.variance_epsilon,
         )
         return HcState(updated, pre, HcNormed(normalized))
-    coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    coefficients = _compute_triplet(
+        hc, residual, stats_stream, precomputed, forward_batch
+    )
+    return _post_fusion(hc, out, residual, coefficients, next, forward_batch)
 
 
 def run_moe_post(
@@ -1040,6 +1109,7 @@ def run_moe_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -1056,7 +1126,9 @@ def run_moe_post(
         # [T x top_k (padded)] view and overstates the plane load by ~6x.
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)
     ):
-        pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        pre, post_mix, comb = _compute_triplet(
+            hc, residual, stats_stream, precomputed, forward_batch
+        )
         args = dict(
             world_size=world_size,
             gemm2_out=out.routed.gemm2_out,
@@ -1101,5 +1173,7 @@ def run_moe_post(
             and should_add_replicated_moe_output()
         ):
             out += pieces.shared
-    coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    coefficients = _compute_triplet(
+        hc, residual, stats_stream, precomputed, forward_batch
+    )
+    return _post_fusion(hc, out, residual, coefficients, next, forward_batch)

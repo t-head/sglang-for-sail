@@ -186,7 +186,14 @@ class W8A8Int8LinearMethod(LinearMethodBase):
                 x.dtype,
                 True,  # is_vnni
             )
-        x_q, x_scale = per_token_quant_int8(x)
+        if isinstance(x, tuple):
+            # Pre-quantized activation from a fused RMSNorm+int8 quant kernel:
+            # x = (int8_input, per_token_input_scale[, orig_dtype]).
+            x_q, x_scale = x[0], x[1]
+            out_dtype = x[2] if len(x) > 2 else torch.bfloat16
+        else:
+            x_q, x_scale = per_token_quant_int8(x)
+            out_dtype = x.dtype
 
         x_q_2d = x_q.view(-1, x_q.shape[-1])
         x_scale_2d = x_scale.view(-1, x_scale.shape[-1])
@@ -210,14 +217,14 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             gemm_nt_i8i8bf16(
                 x_q_2d, x_scale_2d, layer.weight.t(), layer.weight_scale, out
             )
-            return out.to(x.dtype).view(output_shape)
+            return out.to(out_dtype).view(output_shape)
 
         output = int8_scaled_mm(
             x_q_2d,
             layer.weight,
             x_scale_2d,
             layer.weight_scale,
-            out_dtype=x.dtype,
+            out_dtype=out_dtype,
             bias=bias,
         )
 

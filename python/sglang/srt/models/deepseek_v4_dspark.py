@@ -53,6 +53,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
@@ -87,9 +88,11 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     parse_dspark_draft_config,
 )
 from sglang.srt.utils import is_gfx1250_supported, is_npu
+from sglang.srt.utils.device import is_sail
 
 logger = logging.getLogger(__name__)
 
+_is_sail = is_sail()
 _PAD_NUM_HEADS = 64
 
 _is_npu = is_npu()
@@ -136,6 +139,11 @@ class DSparkAttention(MqaAttentionBase):
             wo_b_reduce_results=True,
             rope_original_seq_len=0,
         )
+        # wo_b defaults to an all-TP-group reduce; when attn_tp < tp (prefill CP
+        # with attn_cp > 1, or DP attention) o is only sharded over attn_tp, so the
+        # reduce must run over the attn_tp group or it wrongly sums the CP/DP replicas.
+        if self.attn_tp_size < get_parallel().tp_size:
+            self.wo_b.use_dp_attention_reduce = True
         assert self.compress_ratio == 0, (
             "DSpark draft attention requires compress_ratio == 0."
         )
@@ -300,7 +308,11 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        elif self.n_local_heads < _PAD_NUM_HEADS and not self._is_npu_arch22:
+        elif (
+            not _is_sail
+            and self.n_local_heads < _PAD_NUM_HEADS
+            and not self._is_npu_arch22
+        ):
             q_padded = hidden_states.new_empty(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
@@ -334,8 +346,12 @@ class DSparkAttention(MqaAttentionBase):
 
         if q_padded is not None:
             q = q_padded
-        attn_sink = self._local_attn_sink(
-            self.n_local_heads if self._is_npu_arch22 else None
+        attn_sink = (
+            self.attn_sink
+            if _is_sail
+            else self._local_attn_sink(
+                self.n_local_heads if self._is_npu_arch22 else None
+            )
         )
 
         o = attn_backend.forward(
@@ -762,6 +778,22 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
         return DeepseekV4ForCausalLM.num_fusable_shared_experts(hf_config)
+
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_prefix={"mtp.": "stages."},
+        orig_to_new_substr={
+            "attn": "self_attn",
+            "ffn": "mlp",
+        },
+        orig_to_new_suffix={
+            "w1": "gate_proj",
+            "w2": "down_proj",
+            "w3": "up_proj",
+        },
+    )
 
     def __init__(
         self,
@@ -1249,6 +1281,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             return None
         mapped_rest = mapped_rest.replace(".gate.bias", ".gate.e_score_correction_bias")
         mapped_rest = mapped_rest.replace(".scale", ".weight_scale_inv")
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                map_sail_dspark_weight_name,
+            )
+
+            mapped_rest = map_sail_dspark_weight_name(mapped_rest, self.quant_config)
         return f"stages.{stage_id}.{mapped_rest}"
 
 

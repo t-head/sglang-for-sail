@@ -87,10 +87,12 @@ from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
     cp_materialize_global_token_order,
+    cp_shard_hidden_states,
     is_cp_active,
 )
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
+    attn_cp_all_gather_into_tensor,
     attn_tp_all_reduce,
     dp_attn_tp_shard,
     dp_gather_replicate,
@@ -203,6 +205,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_hip,
     _is_npu,
+    _is_sail,
     _is_xpu,
     is_wint4afp8_or_wint4a16_config,
 )
@@ -311,7 +314,15 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale) takes 128x128
     block scales, and on ROCm V4.1's 32x32 where _hip allows it; any other layout
     dequantizes wo_a to bf16 at load."""
-    if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
+    if not _FP8_WO_A_GEMM:
+        return False
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+            wo_a_fp8_gemm_enabled_sail,
+        )
+
+        return wo_a_fp8_gemm_enabled_sail(quant_config)
+    if not isinstance(quant_config, Fp8Config):
         return False
     block = quant_config.weight_block_size
     return block == [128, 128] or (
@@ -373,12 +384,15 @@ def _flashinfer_hc_pre(
     num_tokens, hc_mult, hidden_size = x.shape
     hc_hidden_size = hc_mult * hidden_size
     mix_dim = hc_fn.shape[0]  # hc_mult * (2 + hc_mult) == 24
-    n_splits = _flashinfer_mhc_pre_num_splits(num_tokens, hc_hidden_size)
+    n_splits = (
+        1 if _is_sail else _flashinfer_mhc_pre_num_splits(num_tokens, hc_hidden_size)
+    )
 
-    dot_mix = torch.empty(
+    alloc_buffer = torch.zeros if _is_sail else torch.empty
+    dot_mix = alloc_buffer(
         (n_splits, num_tokens, mix_dim), dtype=torch.float32, device=x.device
     )
-    sqrsum = torch.empty((n_splits, num_tokens), dtype=torch.float32, device=x.device)
+    sqrsum = alloc_buffer((n_splits, num_tokens), dtype=torch.float32, device=x.device)
     tf32_hc_prenorm_gemm(
         x.reshape(num_tokens, hc_hidden_size), hc_fn, dot_mix, sqrsum, n_splits
     )
@@ -1109,6 +1123,7 @@ class MqaAttentionBase(nn.Module):
             wo_a_quant_config = quant_config
         else:
             wo_a_quant_config = None
+        self.quant_config = quant_config
 
         self.fuse_wqa_wkv = fuse
         self.wo_a_fp8 = fp8
@@ -1157,7 +1172,13 @@ class MqaAttentionBase(nn.Module):
             parallel_group="attn_tp",
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
         )
-        if quantize_wo_a:
+        if quantize_wo_a and (
+            not _is_sail
+            or (
+                isinstance(quant_config, Fp8Config)
+                and quant_config.weight_block_size is not None
+            )
+        ):
             assert hasattr(self.wo_a, "weight_scale_inv"), (
                 "FP8 quant_config must create weight_scale_inv"
             )
@@ -1167,7 +1188,7 @@ class MqaAttentionBase(nn.Module):
             self.wo_a._dsv4_npu_arch35_mxfp8_wo_a = True
             self.wo_a._dsv4_num_groups = self.n_local_groups
             self.wo_a._dsv4_o_lora_rank = self.o_lora_rank
-        elif fp8:
+        elif fp8 and hasattr(self.wo_a, "weight_scale_inv"):
             self.wo_a.weight_scale_inv.format_ue8m0 = _FP8_WO_A_UE8M0
             # wo_a is quantized but never *applied* through its quant method:
             # the absorb GEMM in forward() reads .weight / .weight_scale_inv and
@@ -1179,6 +1200,10 @@ class MqaAttentionBase(nn.Module):
             # in place (same shape, dtype and strides) and makes this GEMM
             # return noise.
             self.wo_a.keep_plain_weight_layout = True
+        elif fp8 and _is_sail:
+            assert hasattr(self.wo_a, "weight_scale"), (
+                "FP8 quant_config must create weight_scale"
+            )
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
             self.hidden_size,
@@ -1259,6 +1284,11 @@ class MqaAttentionBase(nn.Module):
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
         if self.attn_tp_size == 1:
+            return self.n_local_heads
+
+        if _is_sail:
+            # PPU FlashMLA accepts the native per-rank query width; padding to
+            # 64 heads would mismatch the backend's PPU attn_sink slice.
             return self.n_local_heads
 
         if _is_npu and self.is_dsv41:
@@ -1392,6 +1422,14 @@ class MqaAttentionBase(nn.Module):
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                try_sail_normalize_q_lora,
+            )
+
+            sail_out = try_sail_normalize_q_lora(self, q)
+            if sail_out is not None:
+                return sail_out
         method = self.wq_b.quant_method
         if (
             _is_cuda
@@ -1602,7 +1640,7 @@ class MQALayer(MqaAttentionBase):
 
         self.use_mega_attention = (
             self.is_dsv41
-            and _is_cuda
+            and (_is_cuda or _is_sail)
             and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
         )
         self.mega_cos_sin_cache = None
@@ -1613,8 +1651,9 @@ class MQALayer(MqaAttentionBase):
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
+        self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
-        if self.use_mega_attention:
+        if self.use_mega_attention and not _is_sail:
             self.wo_b.deepgemm_mxfp8_input = (
                 self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
             )
@@ -1657,6 +1696,13 @@ class MQALayer(MqaAttentionBase):
 
     def setup_mega_attention(self) -> None:
         if not self.use_mega_attention:
+            return
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                setup_sail_mega_attention,
+            )
+
+            setup_sail_mega_attention(self)
             return
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
             interleave_output_columns,
@@ -1786,11 +1832,13 @@ class MQALayer(MqaAttentionBase):
                 o_fp8,
                 o_s,
                 *self.mega_wo_a,
-                recipe=(1, 1, 32),
+                recipe=self.mega_wo_a_recipe,
                 out=(y.view(rows, groups, -1), y_sf),
             )
             return deepgemm_mxfp8_linear_input(y, y_sf)
-        return _fp8_wo_a_einsum(o_fp8, o_s, *self.mega_wo_a, recipe=(1, 1, 32), out=out)
+        return _fp8_wo_a_einsum(
+            o_fp8, o_s, *self.mega_wo_a, recipe=self.mega_wo_a_recipe, out=out
+        )
 
     def _get_npu_rope_position_cache(
         self,
@@ -2922,7 +2970,9 @@ class MQALayer(MqaAttentionBase):
                     q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
-        attn_sink = self._local_attn_sink(kernel_num_heads)
+        attn_sink = (
+            self._local_attn_sink(kernel_num_heads) if not _is_sail else self.attn_sink
+        )
 
         q_rope_freqs = None
         if enable_multi_stream:
@@ -3162,7 +3212,13 @@ class MQALayer(MqaAttentionBase):
 
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
-            if fuse_rope_wo_a:
+            if self.wo_a_fp8 and _is_sail:
+                from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                    run_sail_wo_a_einsum,
+                )
+
+                o = run_sail_wo_a_einsum(self, o)
+            elif fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
                 out = fused_rope_wo_a_bf16(
                     o,
@@ -3539,6 +3595,12 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         )
         if self.hc_pre_from_prev_sublayer:
             self._init_hyper_connections()
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.mhc import (
+                refresh_sail_mhc_norm_weight_cache,
+            )
+
+            refresh_sail_mhc_norm_weight_cache(self)
         # The fuse gates and boundaries snapshot load-time facts; weight updates
         # re-run this, so drop them and re-resolve on the next forward.
         self.__dict__.pop("_can_fuse_attn_mhc", None)
@@ -3692,11 +3754,18 @@ class DeepseekV4DecoderLayerBase(nn.Module):
 
             m, k = x_flat.shape
             mix_hc = hc_fn.size(0)
-            d_out = torch.empty((m, mix_hc), dtype=torch.float, device=x.device)
-            s_out = torch.empty((m,), dtype=torch.float, device=x.device)
-            tf32_hc_prenorm_gemm(
-                x_flat, hc_fn.float().contiguous(), d_out, s_out, num_splits=None
-            )
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                    sail_tf32_hc_prenorm_gemm_single,
+                )
+
+                d_out, s_out = sail_tf32_hc_prenorm_gemm_single(x_flat, hc_fn)
+            else:
+                d_out = torch.empty((m, mix_hc), dtype=torch.float, device=x.device)
+                s_out = torch.empty((m,), dtype=torch.float, device=x.device)
+                tf32_hc_prenorm_gemm(
+                    x_flat, hc_fn.float().contiguous(), d_out, s_out, num_splits=None
+                )
             rsqrt = torch.rsqrt(s_out / k + self.rms_norm_eps)
             mixes = (d_out * rsqrt.unsqueeze(1)).unsqueeze(1)
         else:
@@ -4001,6 +4070,20 @@ DeepseekV4DecoderLayer = (
 )
 
 
+def _tail_cp_routing_ids(
+    *, local_input_ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Routing IDs for a CP tail; ``local_input_ids`` already follows its rows."""
+    if get_moe_a2a_backend().is_none():
+        cp_size = get_parallel().attn_cp_size
+        gathered = local_input_ids.new_empty(
+            (local_input_ids.shape[0] * cp_size, *local_input_ids.shape[1:])
+        )
+        attn_cp_all_gather_into_tensor(gathered, local_input_ids)
+        return local_input_ids, gathered
+    return local_input_ids, local_input_ids
+
+
 class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
@@ -4063,10 +4146,21 @@ class DeepseekV4Model(nn.Module):
         )
         # One shared stream for all layers; every sublayer joins it before
         # reusing its residual.
+        sail_decode_stats = False
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.mhc import (
+                supports_sail_decode_stats,
+            )
+
+            sail_decode_stats = supports_sail_decode_stats()
         self.hc_stats_stream = (
             device_module.Stream()
             if _is_cuda
-            and (get_platform().is_blackwell or get_platform().is_sm90)
+            and (
+                get_platform().is_blackwell
+                or get_platform().is_sm90
+                or sail_decode_stats
+            )
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and config.hc_pre_from_prev_sublayer
             else None
@@ -4297,18 +4391,26 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        complete_input_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
+        if complete_input_ids is None:
+            complete_input_ids = forward_batch.input_ids
+        local_input_ids = (
+            cp_shard_hidden_states(complete_input_ids, forward_batch)
+            if cp_extend
+            else input_ids
+        )
         if self.engram_hasher is not None:
             if cp_extend:
                 # N-gram hashing needs each token's predecessors, so hash the
                 # whole prompt before selecting this CP rank's interleaved rows.
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
-                global_input_ids = forward_batch.input_ids[:total]
+                global_input_ids = complete_input_ids[:total]
                 if is_in_breakable_cuda_graph():
                     hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
                     bcg_deepseek_v4_engram_hash_ids(
@@ -4461,11 +4563,19 @@ class DeepseekV4Model(nn.Module):
                 state = state.take_rows(tail.rows)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
-                input_ids = tail.rows(input_ids)
-                if not (
-                    get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none()
-                ):
-                    input_ids_global = tail.rows(input_ids_global)
+                local_input_ids = tail.rows(local_input_ids)
+                if tail.cp_metadata is not None:
+                    input_ids, input_ids_global = _tail_cp_routing_ids(
+                        local_input_ids=local_input_ids
+                    )
+                else:
+                    input_ids = tail.rows(input_ids)
+                    local_input_ids = input_ids
+                    if not (
+                        get_parallel().attn_dp_size > 1
+                        and self.moe_a2a_backend.is_none()
+                    ):
+                        input_ids_global = tail.rows(input_ids_global)
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
@@ -4526,7 +4636,7 @@ class DeepseekV4Model(nn.Module):
                         state.residual,
                         hash_ids[:, engram.layer_hash_index],
                         forward_batch,
-                        input_ids=input_ids,
+                        input_ids=local_input_ids,
                         cp_all_tokens=cp_extend,
                         gate_basis=gate_basis,
                     )
@@ -4769,6 +4879,17 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor],
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        complete_input_ids = forward_batch.input_ids
+        config = getattr(self, "config", None)
+        if (
+            config is not None
+            and getattr(config, "model_type", None) == "deepseek_v41"
+            and getattr(config, "vision_n_layers", 0) > 0
+            and not getattr(config, "language_model_only", False)
+        ):
+            complete_input_ids = complete_input_ids.masked_fill(
+                complete_input_ids >= MM_PAD_SHIFT_VALUE, config.image_token_id
+            )
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
@@ -4855,6 +4976,7 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                complete_input_ids=complete_input_ids,
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4991,16 +5113,26 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
+    return (
+        backend.is_none() or backend.is_deepep() or (_is_cuda and backend.is_megamoe())
+    )
 
 
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    if envs.SGLANG_OPT_FUSE_WQA_WKV.get():
+        packed_modules_mapping["wqkv_a"] = ["wq_a", "wkv"]
+    hf_to_sglang_mapper = _QUARK_CKPT_TO_SGLANG_MAPPER
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
+        if _is_sail:
+            return cls.hf_to_sglang_mapper
         # The loader hands this mapper to every quant config; other formats were
         # written against different names, so only Quark checkpoints get it.
         return _QUARK_CKPT_TO_SGLANG_MAPPER if _is_quark_checkpoint(config) else None
@@ -5083,7 +5215,16 @@ class DeepseekV4ForCausalLM(
                 )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config)
+        disable_multimem = False
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                should_disable_multimem_logits,
+            )
+
+            disable_multimem = should_disable_multimem_logits()
+        self.logits_processor = LogitsProcessor(
+            config, enable_multimem_all_gather=not disable_multimem
+        )
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
 
@@ -5100,6 +5241,14 @@ class DeepseekV4ForCausalLM(
         # Expose start_layer/end_layer for model_runner PP support
         self.start_layer = self.model.start_layer
         self.end_layer = self.model.end_layer
+
+        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        if self.dsa_enable_prefill_cp:
+            self.cp_rank = get_parallel().attn_cp_rank
+            self.cp_size = get_parallel().attn_cp_size
+        else:
+            self.cp_rank = None
+            self.cp_size = None
 
         # update_weights_from_disk/_tensor/_distributed re-enter load_weights
         # mid-serving (RL refit sends many partial batches); the prewarm and
@@ -5245,6 +5394,16 @@ class DeepseekV4ForCausalLM(
                 "routed experts, so they cannot be fused into the quantized "
                 "routed-expert path."
             )
+        if (
+            hf_config.model_type == "deepseek_v41"
+            and hf_config.vision_n_layers > 0
+            and not getattr(hf_config, "language_model_only", False)
+            and get_moe_a2a_backend().is_deepep()
+        ):
+            return (
+                "V4.1 vision routing with DeepEP requires separate shared experts; "
+                "per-rank fused shared slots are not supported."
+            )
         if get_parallel().moe_ep_size > 1 and not uses_per_rank_fused_shared_slots():
             return (
                 "Expert parallelism keeps only a slice of the routed experts on "
@@ -5284,6 +5443,17 @@ class DeepseekV4ForCausalLM(
         logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
         logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
         return CPLogitsInputs(tail.rows(input_ids), logits_metadata, tail.token_indices)
+
+    def prepare_cp_inputs(self, forward_batch, **kwargs):
+        """Pass full-sequence language inputs to the runner's CP boundary."""
+        input_embeds = kwargs.pop("input_embeds", None)
+        if input_embeds is None:
+            # A vocab-parallel embedding all-reduces row-wise across TP ranks, which
+            # is only valid when every rank embeds the same ids. CP shards the rows
+            # instead, so embed the full sequence here (identical on all ranks) and
+            # let the runner shard the embeddings, never the ids.
+            input_embeds = self.get_input_embeddings()(forward_batch.input_ids)
+        return input_embeds, forward_batch.positions, kwargs
 
     def prepare_language_model_inputs(
         self,
@@ -5347,7 +5517,7 @@ class DeepseekV4ForCausalLM(
             return get_attn_backend().tail_forward_metadata.late_layer_tail
         return None
 
-    def postprocess_cp_output(self, hidden_states, forward_batch):
+    def postprocess_cp_output(self, hidden_states, forward_batch, *, input_ids=None):
         """Gather the model's output layout before logits and DSpark KV injection."""
         tail = self._get_dspark_prefill_tail(forward_batch)
         full_cp_metadata = forward_batch.attn_cp_metadata
@@ -5374,7 +5544,9 @@ class DeepseekV4ForCausalLM(
         if self.capture_aux_hidden_states:
             hidden_states = hidden_states, aux_hidden_states
         return self._postprocess_output(
-            hidden_states, forward_batch.input_ids, forward_batch
+            hidden_states,
+            forward_batch.input_ids if input_ids is None else input_ids,
+            forward_batch,
         )
 
     def _postprocess_output(self, hidden_states, input_ids, forward_batch):
@@ -5568,11 +5740,18 @@ class DeepseekV4ForCausalLM(
         logger.info("Loaded ModelSlim Engram gate rotation from %s", path)
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
-        if self.wo_a_fp8:
+        # PPU keeps wo_a weight scales in the correct layout already; skip setup.
+        if self.wo_a_fp8 and not _is_sail:
             self._setup_fp8_wo_a_scales(is_nextn)
 
         for module in self.modules():
             if isinstance(module, MQALayer):
+                if _is_sail:
+                    from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+                        refresh_sail_wo_a_channel_einsum_args,
+                    )
+
+                    refresh_sail_wo_a_channel_einsum_args(module)
                 module.setup_mega_attention()
 
         if is_nextn:
@@ -5769,12 +5948,16 @@ class DeepseekV4ForCausalLM(
                     (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a)
                     and name.endswith(".wo_a.weight")
                     and loaded_weight.dtype != torch.float8_e4m3fn
+                    and not (_is_sail and loaded_weight.dtype == torch.int8)
                 ):
                     raise ValueError(
                         f"FP8 wo_a is enabled but {name} has "
                         f"dtype {loaded_weight.dtype}, expected "
-                        "torch.float8_e4m3fn. This checkpoint does not provide "
-                        "a supported fp8-quantized wo_a."
+                        "torch.float8_e4m3fn"
+                        + (" or torch.int8 (PPU)" if _is_sail else "")
+                        + ". This checkpoint does not provide "
+                        "a supported fp8-quantized wo_a; rerun with "
+                        "SGLANG_OPT_FP8_WO_A_GEMM=0."
                     )
                 try:
                     use_async_loading = should_async_load(loaded_weight)
@@ -5783,6 +5966,7 @@ class DeepseekV4ForCausalLM(
                         name,
                         is_nextn=is_nextn,
                         num_hidden_layers=self.config.num_hidden_layers,
+                        quant_config=self.quant_config,
                     )
                     if _is_npu:
                         name = name.replace("weight_packed", "weight")
@@ -5976,8 +6160,10 @@ class DeepseekV4ForCausalLM(
                                 in params_dict
                                 and (
                                     name.endswith(".wq_a.weight")
+                                    or name.endswith(".wq_a.weight_scale")
                                     or name.endswith(".wq_a.weight_scale_inv")
                                     or name.endswith(".wkv.weight")
+                                    or name.endswith(".wkv.weight_scale")
                                     or name.endswith(".wkv.weight_scale_inv")
                                     or name.endswith(".wq_a.qweight")
                                     or name.endswith(".wkv.qweight")
@@ -6117,15 +6303,16 @@ EntryClass = [DeepseekV4ForCausalLM]
 def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     from einops import rearrange
 
-    assert weight.dtype == torch.float8_e4m3fn, (
-        f"expected fp8_e4m3fn, got {weight.dtype}"
-    )
+    assert weight.dtype in (
+        torch.float8_e4m3fn,
+        torch.int8,
+    ), f"expected fp8_e4m3fn or int8, got {weight.dtype}"
     assert scale.dtype in (
         torch.float8_e8m0fnu,
         torch.float32,
     ), f"expected fp8_e8m0fnu or float32, got {scale.dtype}"
 
-    # Block size is per-checkpoint: V4 128x128, V4.1 32x32.
+    # Block size is per-checkpoint: V4 128x128, V4.1 32x32, channelwise NxK.
     bn = weight.shape[0] // scale.shape[0]
     bk = weight.shape[1] // scale.shape[1]
     weight_f32 = rearrange(
@@ -6148,7 +6335,6 @@ def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending: dict[str, dict[str, torch.Tensor]] = {}
-    saw_wo_a_scale = False
     emitted = False
 
     for name, tensor in weights:
@@ -6164,9 +6350,16 @@ def _dequant_fp8_wo_a_streaming(
                 bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
             continue
 
-        if name.endswith(".wo_a.scale"):
-            saw_wo_a_scale = True
-            prefix = name[: -len(".scale")]
+        scale_suffix = next(
+            (
+                suffix
+                for suffix in (".scale", ".weight_scale", ".weight_scale_inv")
+                if name.endswith(".wo_a" + suffix)
+            ),
+            None,
+        )
+        if scale_suffix is not None:
+            prefix = name[: -len(scale_suffix)]
             bucket = pending.setdefault(prefix, {})
             weight = bucket.pop("weight", None)
             if weight is not None:
@@ -6180,13 +6373,16 @@ def _dequant_fp8_wo_a_streaming(
         yield name, tensor
 
     if emitted:
-        logger.info("Finished streaming dequant fp8 wo_a")
+        logger.info("Finished streaming dequant FP8/INT8 wo_a to BF16")
     for prefix, bucket in pending.items():
         if "weight" in bucket:
-            assert not saw_wo_a_scale, f"{prefix}.scale is missing"
+            if bucket["weight"].dtype in (torch.int8, torch.float8_e4m3fn):
+                raise ValueError(
+                    f"{prefix}: quantized wo_a weight is missing its scale"
+                )
             yield prefix + ".weight", bucket["weight"]
         if "scale" in bucket:
-            yield prefix + ".scale", bucket["scale"]
+            raise ValueError(f"{prefix}: wo_a scale is missing its weight")
 
 
 def _dequant_fp8_wo_a(

@@ -7,6 +7,7 @@ def remap_weight_name_to_dpsk_hf_format(
     name: str,
     is_nextn: bool = False,
     num_hidden_layers: Optional[int] = None,
+    quant_config=None,
 ) -> str:
     if name.startswith("vision."):
         return name.replace(".attn.wqkv.", ".attn.qkv_proj.").replace(
@@ -70,5 +71,14 @@ def remap_weight_name_to_dpsk_hf_format(
     name = name.replace(".w3.", ".up_proj.")
     if "mlp" in name and name.endswith(".scale"):
         name = name.removesuffix(".scale") + ".weight_scale_inv"
+
+    from sglang.srt.utils.device import is_sail
+
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.dsv4.model_ops import (
+            map_sail_weight_name,
+        )
+
+        name = map_sail_weight_name(name, quant_config)
 
     return name
