@@ -6,9 +6,6 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.activation import silu_and_mul, situ_and_mul
-from sglang.kernels.ops.activation.silu_mul_quant import (
-    silu_and_mul_post_quant_mxfp4,
-)
 from sglang.kernels.ops.moe.ep_moe_kernels import ep_gather, ep_scatter_sail
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.environ import envs
@@ -20,6 +17,7 @@ from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
     grouped_gemm_nt_f8f8bf16_fused,
     grouped_gemm_nt_i8i8bf16_fused,
 )
+from sglang.srt.hardware_backend.sail.moe.activations import deepgemm_activation_and_mul
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
@@ -450,6 +448,7 @@ def deep_moe_impl_fused(
     w2_scale: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    runner_config: MoeRunnerConfig,
     routed_scaling_factor: Optional[float] = None,
     per_channel_quant: bool = False,
     block_shape: Optional[List[int]] = None,
@@ -460,11 +459,6 @@ def deep_moe_impl_fused(
     use_mxfp4_w4a16: bool = False,
     b1: Optional[torch.Tensor] = None,
     b2: Optional[torch.Tensor] = None,
-    gemm1_alpha: Optional[float] = None,
-    gemm1_limit: Optional[float] = None,
-    swiglu_limit: Optional[float] = None,
-    activation: str = "silu",
-    gate_up_interleaved: bool = True,
     out_hidden_states: Optional[torch.Tensor] = None,
 ):
     block_align = 1
@@ -627,13 +621,22 @@ def deep_moe_impl_fused(
     if use_w4a16 and not use_fused_path:
         del a
 
-    if (
-        activation != "situ"
-        and gemm1_alpha is None
-        and gemm1_limit is None
-        and use_mxfp4
+    activation = runner_config.activation
+    gemm1_alpha = runner_config.gemm1_alpha
+    gemm1_limit = runner_config.gemm1_clamp_limit
+    swiglu_limit = runner_config.swiglu_limit
+
+    if (use_mxfp4 or use_w4a16) and (
+        activation == "situ" or (gemm1_alpha is None and gemm1_limit is None)
     ):
-        a, a_scale = silu_and_mul_post_quant_mxfp4(out1, swiglu_limit=swiglu_limit)
+        if use_mxfp4:
+            from deep_gemm import QuantMode
+
+            a, a_scale = deepgemm_activation_and_mul(
+                out1, runner_config, QuantMode.MXFP4
+            )
+        else:
+            a = deepgemm_activation_and_mul(out1, runner_config)
     else:
         if activation == "situ":
             out2 = situ_and_mul(
@@ -645,7 +648,7 @@ def deep_moe_impl_fused(
         elif gemm1_alpha is not None:
             swiglu_alpha_limit = (
                 swiglu_with_alpha_and_limit
-                if gate_up_interleaved
+                if runner_config.gate_up_interleaved
                 else swiglu_no_interleaved_with_alpha_and_limit
             )
             out2 = swiglu_alpha_limit(
@@ -774,6 +777,7 @@ def fused_experts_none_to_deep_gemm(
         w2_scale=w2_scale,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        runner_config=moe_runner_config,
         routed_scaling_factor=routed_scaling_factor,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
@@ -784,11 +788,6 @@ def fused_experts_none_to_deep_gemm(
         use_mxfp4_w4a16=use_mxfp4_w4a16,
         b1=b1,
         b2=b2,
-        gemm1_alpha=moe_runner_config.gemm1_alpha,
-        gemm1_limit=moe_runner_config.gemm1_clamp_limit,
-        swiglu_limit=moe_runner_config.swiglu_limit,
-        activation=moe_runner_config.activation,
-        gate_up_interleaved=moe_runner_config.gate_up_interleaved,
         out_hidden_states=output,
     )
 
