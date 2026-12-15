@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "model": "kimi_k31_pro_mxfp4",
+  "chip": "890p",
+  "checkpoint": "moonshotai/Kimi-K3.1-Pro",
+  "checkpoint_tail": "moonshotai/Kimi-K3.1-Pro",
+  "benchmark": "gsm8k",
+  "evalscope_version": "",
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": ["main"],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 16,
+    "nnodes": 2,
+    "tensor_parallel_size": 8,
+    "pipeline_parallel_size": 2,
+    "expert_parallel_size": 8,
+    "attention_context_parallel_size": 8,
+    "enable_expert_parallel": true,
+    "gpu_memory_utilization": 0.98,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "max_tokens": 32768,
+    "temperature": 1,
+    "top_p": 0.95,
+    "n": 1
+  },
+  "score": 0.981,
+  "score_num": 1294,
+  "tolerance": {"mode": "band", "abs": 0.02},
+  "measured_at": null,
+  "baseline_origin": "User-provided GSM8K golden 98.1% for moonshotai/Kimi-K3.1-Pro on Zhenwu 890P"
+}

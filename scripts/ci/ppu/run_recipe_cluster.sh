@@ -665,7 +665,10 @@ PY
                     echo "multi-node host access is not authorized for this run" >&2
                     exit 2
                 fi
-                [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
+                case "$PPU_CI_BOARD:${RECIPE_PPU_COUNT:?}" in
+                    ZW-M890P:8|OAM-810E:16) ;;
+                    *) exit 2 ;;
+                esac
                 INPUT_NNODES=$RECIPE_NNODES
                 mkdir -p "$raw/ranks/barrier"
                 for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do

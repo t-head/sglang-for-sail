@@ -1213,9 +1213,20 @@ class SGLangNotificationTest(unittest.TestCase):
                     "success", 1, 789, 46
                 )
             }
+            import recipe_publish as rp_mod
+
+            real_contract = rp_mod._policy_contract
+
+            def baseline_contract(policy_path):
+                contract = real_contract(policy_path)
+                if policy_path.stem == model:
+                    return {**contract, "expected_golden_score": None}
+                return contract
+
             with (
                 patch.dict("os.environ", environment, clear=True),
                 patch.object(nightly, "run_jobs", return_value=(jobs, 46)),
+                patch.object(rp_mod, "_policy_contract", side_effect=baseline_contract),
             ):
                 report = nightly.collect(root)
                 self.assertEqual(report["results"][0]["status"], "pass")

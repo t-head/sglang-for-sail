@@ -1,0 +1,40 @@
+{
+  "schema_version": 2,
+  "model": "deepseek_v41_flash_w8a8",
+  "chip": "810e",
+  "checkpoint": "T-HEAD/DeepSeek-V4.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8",
+  "checkpoint_tail": "T-HEAD/DeepSeek-V4.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8",
+  "benchmark": "gsm8k",
+  "evalscope_version": "",
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": ["main"],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 16,
+    "tensor_parallel_size": 16,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": false,
+    "gpu_memory_utilization": null,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "max_tokens": 256000,
+    "temperature": 1,
+    "top_p": 0.95,
+    "n": 1,
+    "extra_body": {
+      "chat_template_kwargs": {"thinking": true},
+      "reasoning_effort": "high"
+    }
+  },
+  "score": 0.9735,
+  "score_num": 1284,
+  "tolerance": {"mode": "band", "abs": 0.02},
+  "measured_at": null,
+  "baseline_origin": "User-provided GSM8K golden 97.35% for DeepSeek-V4.1-Flash W8A8+Engram-MXFP8 on Zhenwu 810E"
+}

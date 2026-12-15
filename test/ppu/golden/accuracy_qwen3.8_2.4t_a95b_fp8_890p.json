@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "model": "qwen3.8_2.4t_a95b_fp8",
+  "chip": "890p",
+  "checkpoint": "Qwen/Qwen3.8-2.4T-A95B-FP8",
+  "checkpoint_tail": "Qwen/Qwen3.8-2.4T-A95B-FP8",
+  "benchmark": "gsm8k",
+  "evalscope_version": "",
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": ["main"],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 32,
+    "nnodes": 4,
+    "tensor_parallel_size": 32,
+    "attention_data_parallel_size": 2,
+    "expert_parallel_size": 32,
+    "enable_expert_parallel": true,
+    "gpu_memory_utilization": 0.8,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 10240,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "score": 0.978,
+  "score_num": 1290,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": null,
+  "baseline_origin": "Reuses Qwen3.8-2.4T-A95B mxfp4 golden: ModelScope T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken model card SGLang GSM8K 97.8%"
+}

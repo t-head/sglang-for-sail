@@ -141,15 +141,17 @@ runners. Promotion follows three tiers:
      width in `{1, 4, 8, 16}`), and the target `hf_model_id` snapshot is confirmed
      present in the runner offline HF cache; and
    - The preset covers a distinct operator, parallelism, or feature execution path.
-   The single-node CI selector (`scripts/ci/ppu/recipe_select.py`) automatically skips
-   `nodes > 1`, `pd_disagg`, and oversized policies exceeding the per-board runner
-   limit (`8` on `zhenwu_m890`, `16` on `zhenwu_810e`), while failing fast if any
-   unrunnable slug is explicitly requested in `--model-filter`. Because the shared
-   `OAM-810E` pool has only two machines, general PRs run at most three `pr_default: true`
-   representative `zhenwu_810e` `fast_sanity` policies (covering `W8A8 MoE`, `W4A8`, and
-   `BF16`), while PRs that modify a model's recipe, policy, or golden automatically expand
-   that model's `zhenwu_810e` `fast_sanity` job (`pr_default: false`). Keep
-   `multi_node_ep` / `pd_disagg` static-only until multi-node / PD K8s CI is onboarded.
+   The CI selector (`scripts/ci/ppu/recipe_select.py`) automatically skips `pd_disagg` and
+   oversized policies exceeding the per-board runner limit (`8` on `zhenwu_m890`, `16` on
+   `zhenwu_810e`), while failing fast if any unrunnable slug is explicitly requested in
+   `--model-filter`. `multi_node` / `multi_node_ep` policies are supported in Nightly
+   `model_sanity` with hardware-specific per-node widths (`2x8` on `zhenwu_m890`, `2x16` on
+   `zhenwu_810e`) and are excluded from PR `fast_sanity`. Because the shared `OAM-810E` pool
+   has only two machines, general PRs run at most three `pr_default: true` representative
+   `zhenwu_810e` `fast_sanity` policies (covering `W8A8 MoE`, `W4A8`, and `BF16`), while PRs
+   that modify a model's recipe, policy, or golden automatically expand that model's
+   `zhenwu_810e` `fast_sanity` job (`pr_default: false`). Keep `pd_disagg` static-only on
+   the `e2e_perf` / PD performance channel until PD K8s CI is onboarded to Nightly.
 3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
    Maintain one full-dataset GSM8K + microbench `model_sanity` policy per ready mainline
    checkpoint (with a reviewed golden under `test/ppu/golden/`; `OAM-810E` policies without

@@ -34,6 +34,10 @@ BOARD_BY_HARDWARE: dict[str, str] = {
     "zhenwu_m890": "ZW-M890P",
     "zhenwu_810e": "OAM-810E",
 }
+MULTI_NODE_WIDTHS_BY_HARDWARE: dict[str, int] = {
+    "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
+}
 SINGLE_NODE_CLUSTER_WIDTHS = frozenset({2, 4, 8})
 ALL_CLUSTER_WIDTHS = frozenset({1, 2, 4, 8, 16})
 
@@ -156,10 +160,17 @@ def cluster_topology(
             )
         return (1, devices_per_node)
     if (
-        (
-            kind in {"multi_node", "multi_node_ep"}
-            or (tier == "e2e_perf" and kind == "pd_disagg" and "pd_config" in resolved)
-        )
+        kind in {"multi_node", "multi_node_ep"}
+        and type(nodes) is int
+        and nodes >= 2
+        and devices_per_node == MULTI_NODE_WIDTHS_BY_HARDWARE.get(hw)
+        and nodes * devices_per_node == total_width
+    ):
+        return (nodes, devices_per_node)
+    if (
+        tier == "e2e_perf"
+        and kind == "pd_disagg"
+        and "pd_config" in resolved
         and type(nodes) is int
         and nodes >= 2
         and devices_per_node == 8
@@ -350,10 +361,7 @@ def select(
             resolved = resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
             topo = resolved["topology"]
             res_hw = resolved["hardware"]
-            if topo["kind"] == "pd_disagg" or (
-                topo["kind"] == "multi_node_ep"
-                and (hardware is not None or topology == "single_node")
-            ):
+            if topo["kind"] == "pd_disagg":
                 raise ValueError(
                     f"recipe policy {key!r} requires topology {topo['kind']!r} "
                     f"(nodes={topo['nodes']}), which is not runnable on single-node CI"
@@ -361,7 +369,7 @@ def select(
             if (
                 hardware is not None
                 and topo["nodes"] > 1
-                and topo["kind"] != "multi_node"
+                and topo["kind"] not in {"multi_node", "multi_node_ep"}
             ):
                 raise ValueError(
                     f"recipe policy {key!r} requires topology {topo['kind']!r} "
@@ -421,7 +429,7 @@ def select(
         if topo["kind"] == "pd_disagg":
             continue
         if topo["nodes"] > 1:
-            if topo["kind"] != "multi_node":
+            if topo["kind"] not in {"multi_node", "multi_node_ep"}:
                 continue
             if tier == "fast_sanity" or topology == "single_node":
                 continue

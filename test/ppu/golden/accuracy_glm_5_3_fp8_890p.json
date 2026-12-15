@@ -1,0 +1,35 @@
+{
+  "schema_version": 2,
+  "model": "glm_5_3_fp8",
+  "chip": "890p",
+  "checkpoint": "zai-org/GLM-5.3",
+  "checkpoint_tail": "zai-org/GLM-5.3",
+  "benchmark": "gsm8k",
+  "evalscope_version": "",
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": ["main"],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "tensor_parallel_size": 8,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": false,
+    "gpu_memory_utilization": null,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "max_tokens": 10240
+  },
+  "score": 0.978,
+  "score_num": 1290,
+  "tolerance": {"mode": "band", "abs": 0.02},
+  "measured_at": null,
+  "baseline_origin": "ModelScope T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken model card: SGLang baseline zai-org/GLM-5.3 GSM8K 97.8%"
+}

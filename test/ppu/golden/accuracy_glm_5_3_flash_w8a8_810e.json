@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "model": "glm_5_3_flash_w8a8",
+  "chip": "810e",
+  "checkpoint": "T-HEAD/GLM-5.3-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+  "checkpoint_tail": "T-HEAD/GLM-5.3-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+  "benchmark": "gsm8k",
+  "evalscope_version": "",
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": ["main"],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "tensor_parallel_size": 8,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": false,
+    "gpu_memory_utilization": null,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "max_tokens": 32768,
+    "temperature": 1,
+    "top_p": 0.95,
+    "n": 1
+  },
+  "score": 0.974,
+  "score_num": 1285,
+  "tolerance": {"mode": "band", "abs": 0.02},
+  "measured_at": null,
+  "baseline_origin": "ModelScope T-HEAD/GLM-5.3-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken model card: SGLang GSM8K 97.4% (this checkpoint)"
+}
