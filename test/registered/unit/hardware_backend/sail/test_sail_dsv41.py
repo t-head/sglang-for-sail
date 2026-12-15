@@ -335,5 +335,34 @@ class TestSailDsv4MegaCpDispatch(CustomTestCase):
             attention_registry.create_dsv4_backend(SimpleNamespace())
 
 
+class TestSailDsv4Quantization(CustomTestCase):
+    def test_fp8_config_selects_mxfp4_moe_method_on_sail(self):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization import fp8 as fp8_mod
+        from sglang.srt.layers.quantization import mxfp4 as mxfp4_mod
+
+        cfg = fp8_mod.Fp8Config(is_checkpoint_fp8_serialized=True)
+        cfg.is_fp4_experts = True
+
+        class _FakeFusedMoE(FusedMoE):
+            def __init__(self):
+                pass
+
+        with (
+            mock.patch.object(fp8_mod, "_is_sail", True),
+            mock.patch.object(fp8_mod, "Fp8MoEMethod", return_value="fp8_method"),
+            mock.patch.object(
+                mxfp4_mod,
+                "Mxfp4MoEMethod",
+                return_value="sail_mxfp4_method",
+            ) as mock_ctor,
+        ):
+            method = cfg.get_quant_method(
+                _FakeFusedMoE(), prefix="model.layers.0.mlp.experts"
+            )
+        self.assertEqual(method, "sail_mxfp4_method")
+        mock_ctor.assert_called_once_with(prefix="model.layers.0.mlp.experts")
+
+
 if __name__ == "__main__":
     unittest.main()
