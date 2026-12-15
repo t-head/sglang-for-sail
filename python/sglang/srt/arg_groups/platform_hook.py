@@ -331,6 +331,15 @@ def handle_sail_backends(server_args: Any):
     configure_pla()
     _disable_sail_unsupported_mhc_paths()
 
+    # Override explicit opt-ins to Kimi's fused paths that SAIL cannot run.
+    for field in (
+        envs.SGLANG_K3_AR_FUSION,
+        envs.SGLANG_K3_SP_COLLECTIVE,
+        envs.SGLANG_K3_SP_ATTN_RES,
+        envs.SGLANG_K3_FUSED_FRONT,
+    ):
+        field.set(False)
+
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
     if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
