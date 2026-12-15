@@ -211,6 +211,7 @@ def fast_prefill_plan(
     max_q_len: int,
     max_kv_len: int,
     uniform_verify_width: Optional[int] = None,
+    uniform_q_len: int = 0,
 ) -> None:
     """Sync-free ``BatchPrefillWithPagedKVCacheWrapper.plan`` for the EAGLE
     draft-extend or uniform-width verify CUDA graph (FlashInfer fa2 only).
@@ -218,8 +219,9 @@ def fast_prefill_plan(
     Upstream plan() always does qo/paged_kv/last_page_len ``.to("cpu")`` to build
     its host scheduling metadata, a blocking D2H that drains the GPU queue every
     replay. The caller passes host-known qo/kv layout in, so we call the underlying
-    ``_cached_module.plan`` directly with no readback; the ``_plan_info`` produced
-    is identical to plan()'s.
+    ``_cached_module.plan`` directly with no readback. The default plan matches
+    FlashInfer's Python wrapper, and the qualified Draft Graph4 passes the
+    live per-request query count explicitly.
     """
     assert self.is_cuda_graph_enabled, "fast_prefill_plan is cuda-graph only"
     assert getattr(self, "_backend", None) == "fa2", (
@@ -311,7 +313,7 @@ def fast_prefill_plan(
         fixed_split_size if fixed_split_size is not None else -1,
         False,  # disable_split_kv
         0,  # num_colocated_ctas
-        0,  # uniform_q_len
+        uniform_q_len,
     ]
     self._plan_info = self._cached_module.plan(*args)
 
@@ -741,6 +743,8 @@ class FlashInferAttnBackend(AttentionBackend):
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
+        *,
+        verify_wrappers: list | None = None,
     ):
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
@@ -785,7 +789,11 @@ class FlashInferAttnBackend(AttentionBackend):
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
                 seq_lens_sum,
                 prefix_lens=None,
-                prefill_wrappers=self.prefill_cuda_graph_metadata[bs],
+                prefill_wrappers=(
+                    verify_wrappers
+                    if verify_wrappers is not None
+                    else self.prefill_cuda_graph_metadata[bs]
+                ),
                 use_ragged=False,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=spec_info,
@@ -2387,6 +2395,8 @@ class FlashInferIndicesUpdaterPrefill:
             )
             if eagle_verify:
                 paged_plan_kwargs["uniform_verify_width"] = num_tokens_per_req
+            if getattr(wrapper_paged, "_sglang_use_uniform_q_len", False):
+                paged_plan_kwargs["uniform_q_len"] = num_tokens_per_req
 
         if window_left >= 0:
             # selects the module with the per-element window mask compiled in
