@@ -625,13 +625,11 @@ jobs:
     if: >-
       always() && !cancelled() && github.repository == 't-head/sglang-for-sail' &&
       (inputs.tier || 'model_sanity') == 'model_sanity' &&
-      ((github.event_name == 'schedule' && startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/')) ||
+      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/') &&
+      (github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && inputs.model_filter == '' &&
         needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' &&
-        needs.plan.result == 'success' &&
-        (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/') ||
-         (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/') &&
-          contains(fromJSON('["release/v0.5.23"]'), github.ref_name)))))
+        needs.plan.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
