@@ -22,7 +22,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.utils import is_hip, is_sm120_supported, is_xpu
+from sglang.srt.utils import is_hip, is_sail, is_sm120_supported, is_xpu
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +86,16 @@ def plan_indexer_row_chunks(
     if sm120_row_cap is not None and num_rows > sm120_row_cap:
         rows_per_chunk = sm120_row_cap
     if budget_bytes is not None:
+        effective_cols = num_cols
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+                sail_mqa_logits_num_cols,
+            )
+
+            effective_cols = sail_mqa_logits_num_cols(num_cols)
         need_chunk, budget_bytes = mqa_logits_should_chunk(
             num_rows=num_rows,
-            num_cols=num_cols,
+            num_cols=effective_cols,
             get_budget_bytes=lambda: budget_bytes,
             rocm=is_hip(),
         )
@@ -193,6 +200,10 @@ class PagedIndexerMetadata:
     rows_per_request: int = 1
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
+    q_fp8_shape: Optional[torch.Size] = None
+    q_dtype: Optional[torch.dtype] = None
+    request_indices: Optional[torch.Tensor] = None
+    build_paged_mqa_logits_metadata: bool = True
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     # The request of each query row of a chunk (all rows if unchunked) when the
@@ -212,8 +223,17 @@ class PagedIndexerMetadata:
     )
 
     def __post_init__(self):
-        if (
-            is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+                sail_build_paged_indexer_metadata,
+            )
+
+            sail_build_paged_indexer_metadata(self)
+        elif (
+            is_hip()
+            or is_xpu()
+            or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+            or not self.build_paged_mqa_logits_metadata
         ) and not self.force_deep_gemm_metadata:
             self.deep_gemm_metadata = None
         else:
@@ -333,8 +353,15 @@ class PagedIndexerMetadata:
         """
         if self.use_prefill_cuda_graph or not self.compressed_seq_lens.is_cuda:
             return None
+        effective_cols = self.max_compressed_seq_len
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+                sail_mqa_logits_num_cols,
+            )
+
+            effective_cols = sail_mqa_logits_num_cols(effective_cols)
         if not mqa_logits_needs_budget_check(
-            num_rows=num_rows, num_cols=self.max_compressed_seq_len
+            num_rows=num_rows, num_cols=effective_cols
         ):
             return None
         if (
@@ -394,7 +421,7 @@ class PagedIndexerMetadata:
                 "deep_gemm_indices",
             ]
             assign_fields = ["nonpaged_plan"]
-        copy_fields += ["topk_metadata"]
+        copy_fields += ["topk_metadata", "request_indices"]
         assign_fields += [
             "rows_per_chunk",
             "mqa_logits_budget_bytes",
@@ -412,6 +439,9 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "build_paged_mqa_logits_metadata",
+                "q_fp8_shape",
+                "q_dtype",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,

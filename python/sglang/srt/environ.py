@@ -26,6 +26,17 @@ def _default_hip() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _default_sail() -> bool:
+    """Keep environ stdlib-only until a SAIL-dependent default is read."""
+    try:
+        from sglang.srt.utils.device import is_sail
+
+        return is_sail()
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+
 _NON_UTF8_PREFIX = "base64:"
 
 
@@ -2365,6 +2376,10 @@ class Envs:
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # DeepSeek-V4.1 eager prefill indexer top-k: select through the two-level
+    # candidate structure (block maxima, then only the kept blocks) instead of a
+    # full-width pass. Auto-enabled on SAIL; 0 restores the dense top-k for A/B.
+    SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(_default_sail)
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
     # Registered so the value reaches DP scheduler processes.
     SGLANG_DSV4_Q8KV8_PREFILL = EnvBool(False)
