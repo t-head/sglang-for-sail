@@ -1095,6 +1095,39 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.assertIsInstance(state.input.pair, self.ns["HcTokenFP8Input"])
             self.assertIs(state.input.pair.values, kwargs["y_fp8"])
 
+    def test_post_fusion_token_fp8_declines_when_extend_rows_are_trimmed(self):
+        with self.env.override(True):
+            self.next = self._three_output_next(
+                accepts_token=True, accepts_shared=False, mega_input=None
+            )
+            normalized = Tensor((65, 5120))
+            self.ns["try_mhc_mega_boundary"] = Mock(
+                return_value=(
+                    Tensor((65, 4, 5120)),
+                    normalized,
+                    tuple(Tensor((65, 4), "fp32") for _ in range(3)),
+                )
+            )
+            # TP-padded extend runs attention on its real-row prefix only, so a
+            # full-row token-FP8 pair would go unread.
+            self.ns["padded_extend_real_tokens"] = lambda rows, batch: rows - 8
+            state = self.boundary()
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIsNone(kwargs["y_token_sf"])
+            self.assertIsNone(kwargs["y_fp8"])
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            self.assertIs(state.input.rows, normalized)
+
+            # Without trimming the same boundary emits the token-FP8 pair.
+            self.ns["padded_extend_real_tokens"] = lambda rows, batch: None
+            state = self.boundary()
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIsNotNone(kwargs["y_token_sf"])
+            self.assertIsNotNone(kwargs["y_fp8"])
+            self.assertIsInstance(state.input, self.ns["HcQuantized"])
+            self.assertIsInstance(state.input.pair, self.ns["HcTokenFP8Input"])
+            self.assertIs(state.input.pair.values, kwargs["y_fp8"])
+
     def test_post_fusion_old_wheel_and_partial_hit_keep_bf16(self):
         with self.env.override(True):
             from types import ModuleType
