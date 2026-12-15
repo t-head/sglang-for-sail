@@ -17,6 +17,7 @@ from sglang.srt.hardware_backend.sail.dsv4 import config as sail_dsv4_config
 from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail_deep_select
 from sglang.srt.hardware_backend.sail.dsv4 import indexer as sail_dsv4_indexer
 from sglang.srt.hardware_backend.sail.dsv4 import kv_layout as sail_kv_layout
+from sglang.srt.hardware_backend.sail.dsv4 import mhc as sail_dsv4_mhc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -362,6 +363,65 @@ class TestSailDsv4Quantization(CustomTestCase):
             )
         self.assertEqual(method, "sail_mxfp4_method")
         mock_ctor.assert_called_once_with(prefix="model.layers.0.mlp.experts")
+
+
+class TestSailDsv4Mhc(CustomTestCase):
+    def test_sail_mhc_gates(self):
+        with override_platform(is_sail=True, device_sm=89):
+            self.assertTrue(sail_dsv4_mhc.supports_sail_decode_stats())
+            self.assertTrue(sail_dsv4_mhc.sail_prenorm_supported())
+        with override_platform(is_sail=True, device_sm=80):
+            self.assertFalse(sail_dsv4_mhc.supports_sail_decode_stats())
+            self.assertTrue(sail_dsv4_mhc.sail_prenorm_supported())
+        with override_platform(is_sail=False, device_sm=90):
+            self.assertFalse(sail_dsv4_mhc.supports_sail_decode_stats())
+            self.assertFalse(sail_dsv4_mhc.sail_prenorm_supported())
+
+    def test_sail_mega_mhc_mode_gates(self):
+        extend_batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        decode_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        with (
+            mock.patch.object(
+                sail_dsv4_mhc, "is_sail_mega_mhc_supported", return_value=True
+            ),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True),
+        ):
+            self.assertTrue(sail_dsv4_mhc.can_use_sail_mega_mhc_prefill(extend_batch))
+            self.assertFalse(sail_dsv4_mhc.can_use_sail_mega_mhc_prefill(decode_batch))
+            self.assertTrue(sail_dsv4_mhc.can_use_sail_mega_mhc_decode(decode_batch))
+            self.assertFalse(sail_dsv4_mhc.can_use_sail_mega_mhc_decode(extend_batch))
+
+    def test_deep_gemm_tf32_hc_prenorm_uses_single_split_on_sail(self):
+        from sglang.srt.layers.deep_gemm_wrapper import entrypoint as dg_ep
+
+        fake_dg = ModuleType("deep_gemm")
+        captured = {}
+
+        def _fake_tf32(a, b, out, sqrsum, num_splits=None):
+            captured["num_splits"] = num_splits
+
+        fake_dg.tf32_hc_prenorm_gemm = _fake_tf32
+        with (
+            mock.patch.object(dg_ep, "deep_gemm", fake_dg),
+            mock.patch.object(dg_ep, "_is_sail", True),
+        ):
+            dg_ep.tf32_hc_prenorm_gemm(
+                torch.zeros(4, 16),
+                torch.zeros(16, 4),
+                torch.zeros(4, 4),
+                torch.zeros(4),
+                None,
+            )
+            self.assertEqual(captured["num_splits"], 1)
+            with self.assertRaises(ValueError):
+                dg_ep.tf32_hc_prenorm_gemm(
+                    torch.zeros(4, 16),
+                    torch.zeros(16, 4),
+                    torch.zeros(4, 4),
+                    torch.zeros(4),
+                    4,
+                )
 
 
 if __name__ == "__main__":

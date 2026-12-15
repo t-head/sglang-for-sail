@@ -2374,8 +2374,10 @@ class Envs:
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
-    # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
-    SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # flydsl_mega_mhc (ROCm/aiter#6179); auto-enabled on SAIL SM80+ when supported.
+    SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
+    # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
+    SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
     # DeepSeek-V4.1 eager prefill indexer top-k: select through the two-level
     # candidate structure (block maxima, then only the kept blocks) instead of a
     # full-width pass. Auto-enabled on SAIL; 0 restores the dense top-k for A/B.

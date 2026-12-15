@@ -645,3 +645,30 @@ def grouped_gemm_nt_f4f4bf16_fused(
             aligned_num_m_blocks,
             configs,
         )
+
+
+def tf32_hc_prenorm_gemm(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    out: torch.Tensor,
+    sqrsum: torch.Tensor,
+    num_splits: Optional[int],
+    *,
+    deep_gemm_mod=None,
+):
+    """Run SAIL DeepGEMM TF32 HC prenorm GEMM (single-split contract)."""
+    dg = deep_gemm if deep_gemm_mod is None else deep_gemm_mod
+    if not callable(getattr(dg, "tf32_hc_prenorm_gemm", None)):
+        raise NotImplementedError(
+            "Installed SAIL DeepGEMM does not expose tf32_hc_prenorm_gemm; "
+            "please use the existing TileLang/PyTorch MHC path."
+        )
+    # SAIL DeepGEMM tf32_hc_prenorm_gemm asserts d.sizes() == {1, m, n} or {m, n}.
+    if (num_splits is not None and num_splits != 1) or (
+        out.ndim == 3 and out.shape[0] != 1
+    ):
+        raise ValueError(
+            f"SAIL DeepGEMM tf32_hc_prenorm_gemm only supports num_splits=1 "
+            f"(got num_splits={num_splits}, out.shape={tuple(out.shape)})."
+        )
+    dg.tf32_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=1)
