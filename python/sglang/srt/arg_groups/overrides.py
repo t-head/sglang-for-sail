@@ -1515,6 +1515,36 @@ def _ppu_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
             and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_kv"
         ):
             return {}
+        # Sparse FlashMLA prefill + FlashMLA KV decode is supported: the
+        # sparse kernel consumes bf16 while the framework dequantizes the fp8
+        # prefix KV in front of it (dequantize_k_cache_paged_dsa) and the pool
+        # stays fp8-written, so do not force this back to compute-dtype KV.
+        # Four restrictions keep the exemption to validated shapes:
+        #  * both phases really run DSA (a non-DSA phase would reach kernels
+        #    that assert the fp8 DSA store is off);
+        #  * device_sm == 89 (above it the k-pool tail route maps sm_10x to
+        #    trtllm and sm_9x to fa3, unvalidated for fp8-stored pools);
+        #  * --enable-mixed-chunk off (non-EXTEND batches stay on PAGED top-k,
+        #    so the fp8 prefix dequant never runs);
+        #  * --enable-hisparse off (its whitelist is keyed on the KV dtype and
+        #    runs after this pass).
+        # flashmla_sparse_q8 casts q/KV per call onto a bf16 or fp8_e4m3 pool
+        # by design (see _validate_flashmla_sparse_q8_backend) and shares this
+        # path, so it is exempt too (the 0.5.21 fp8 KV + q8 shape). PD-mux
+        # prefill runs SPLIT_PREFILL batches that bypass the RAGGED dequant
+        # path and stays out; the packed-fp8 kernels only support a 64-wide
+        # rope layout, so other qk_rope_head_dim values keep the bf16 fallback.
+        if (
+            get_platform().device_sm == 89
+            and attention_backends_of(view) == ("dsa", "dsa")
+            and not getattr(view, "enable_mixed_chunk", False)
+            and not getattr(view, "enable_hisparse", False)
+            and not getattr(view, "enable_pdmux", False)
+            and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+            and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
+            and view.dsa_decode_backend == "flashmla_kv"
+        ):
+            return {}
 
     incompatible = []
     if view.decode_attention_backend == "flashmla":
