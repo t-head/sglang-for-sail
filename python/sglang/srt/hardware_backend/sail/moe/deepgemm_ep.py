@@ -16,6 +16,7 @@ dispatch methods are forked here as well; the shared runner keeps the upstream
 """
 
 import logging
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -50,6 +51,11 @@ from sglang.srt.utils import dispose_tensor, is_sail
 logger = logging.getLogger(__name__)
 
 _is_sail = is_sail()
+
+
+@dataclass(kw_only=True)
+class SailDeepGemmW4A8QuantInfo(DeepGemmMoeQuantInfo):
+    inv_scales: tuple[float, float]
 
 
 class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
@@ -108,6 +114,12 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         running_state: dict,
         hooks: Optional[object] = None,
     ) -> DeepGemmRunnerOutput:
+        if isinstance(quant_info, SailDeepGemmW4A8QuantInfo):
+            return DeepGemmRunnerOutput(
+                hidden_states=self._run_w4a8_gemm(
+                    runner_input, quant_info, running_state
+                )
+            )
         family = self._sail_quant_family(runner_input, quant_info)
         if family is None:
             return super().run(runner_input, quant_info, running_state, hooks)
@@ -126,6 +138,59 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         with deep_gemm_wrapper.contiguous_layout_alignment_scope(alignment):
             hidden_states = gemm(runner_input, quant_info, running_state)
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
+
+    def _run_w4a8_gemm(
+        self,
+        runner_input: DeepGemmRunnerInput,
+        quant_info: SailDeepGemmW4A8QuantInfo,
+        running_state: dict,
+    ) -> torch.Tensor:
+        import deep_gemm
+
+        x = runner_input.hidden_states
+        scales = runner_input.hidden_states_scale
+        assert x.dtype == torch.float8_e4m3fn
+        assert scales is not None and scales.dtype == torch.float32
+        assert scales.shape == (*x.shape[:-1], 1)
+        if x.numel() == 0:
+            return x.new_empty(x.shape, dtype=torch.bfloat16)
+
+        if runner_input.use_masked_gemm:
+            gemm = deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_masked
+            layout = (runner_input.masked_m, runner_input.expected_m)
+        else:
+            gemm = deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_nopad
+            layout = (runner_input.m_indices, running_state.get("m_rows"))
+
+        gateup = x.new_empty(
+            (*x.shape[:-1], quant_info.w13_weight.size(1)), dtype=torch.bfloat16
+        )
+        gemm(
+            (x, scales.contiguous()),
+            (quant_info.w13_weight, quant_info.w13_scale),
+            gateup,
+            *layout,
+            inv_scale=quant_info.inv_scales[0],
+        )
+        down, down_scales = deepgemm_activation_and_mul(
+            gateup,
+            self.config,
+            deep_gemm.QuantMode.FP8_CHANNEL,
+            masked_m=runner_input.masked_m if runner_input.use_masked_gemm else None,
+            expected_m=runner_input.expected_m,
+        )
+        down_k_pad = quant_info.w2_weight.shape[-1] * 2 - down.shape[-1]
+        if down_k_pad:
+            down = torch.nn.functional.pad(down, (0, down_k_pad))
+        output = x.new_empty(x.shape, dtype=torch.bfloat16)
+        gemm(
+            (down, down_scales),
+            (quant_info.w2_weight, quant_info.w2_scale),
+            output,
+            *layout,
+            inv_scale=quant_info.inv_scales[1],
+        )
+        return output
 
     def _grouped_gemm_nt_f8f8bf16_masked(self, *args, **kwargs):
         """Route the shared blockwise masked FP8 GEMM to the SAIL wrapper.

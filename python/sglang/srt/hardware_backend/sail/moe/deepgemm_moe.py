@@ -14,10 +14,13 @@ from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
     grouped_gemm_nt_bf16bf16bf16_fused,
     grouped_gemm_nt_bf16i4bf16_fused,
     grouped_gemm_nt_f4f4bf16_fused,
+    grouped_gemm_nt_f8f4bf16_fused,
+    grouped_gemm_nt_f8f4bf16_nopad,
     grouped_gemm_nt_f8f8bf16_fused,
     grouped_gemm_nt_i8i8bf16_fused,
 )
 from sglang.srt.hardware_backend.sail.moe.activations import deepgemm_activation_and_mul
+from sglang.srt.hardware_backend.sail.moe.deepgemm_ep import SailDeepGemmW4A8QuantInfo
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
@@ -460,6 +463,7 @@ def deep_moe_impl_fused(
     b1: Optional[torch.Tensor] = None,
     b2: Optional[torch.Tensor] = None,
     out_hidden_states: Optional[torch.Tensor] = None,
+    w4a8_inv_scales: Optional[Tuple[float, float]] = None,
 ):
     block_align = 1
 
@@ -492,7 +496,14 @@ def deep_moe_impl_fused(
     # Only the FP8 block-wise path produces a column-major activation scale.
     act_scale_col_major = False
 
-    if use_int8:
+    if w4a8_inv_scales is not None:
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        hidden_states, hidden_states_scale = sglang_per_token_quant_fp8(hidden_states)
+        block_k = K
+    elif use_int8:
         assert per_channel_quant and block_shape is None, (
             "int8 quantization only supports per-channel quant."
         )
@@ -540,7 +551,19 @@ def deep_moe_impl_fused(
     )
 
     if use_fused_path:
-        if use_int8:
+        if w4a8_inv_scales is not None:
+            num_recv_tokens_per_expert, inv_perm, expert_ids = (
+                grouped_gemm_nt_f8f4bf16_fused(
+                    hidden_states,
+                    hidden_states_scale,
+                    w1,
+                    w1_scale,
+                    out1,
+                    topk_ids,
+                    inv_scale=w4a8_inv_scales[0],
+                )
+            )
+        elif use_int8:
             num_recv_tokens_per_expert, inv_perm, expert_ids = (
                 grouped_gemm_nt_i8i8bf16_fused(
                     hidden_states, hidden_states_scale, w1, w1_scale, out1, topk_ids
@@ -590,7 +613,18 @@ def deep_moe_impl_fused(
         )
         assert a.size(0) == num_tokens_padded
 
-        if use_int8:
+        if w4a8_inv_scales is not None:
+            grouped_gemm_nt_f8f4bf16_nopad(
+                a,
+                a_scale,
+                w1,
+                w1_scale,
+                out1,
+                expert_ids,
+                num_recv_tokens_per_expert,
+                inv_scale=w4a8_inv_scales[0],
+            )
+        elif use_int8:
             grouped_gemm_nt_i8i8bf16_nopad(
                 a, a_scale, w1, w1_scale, out1, expert_ids, num_recv_tokens_per_expert
             )
@@ -626,7 +660,16 @@ def deep_moe_impl_fused(
     gemm1_limit = runner_config.gemm1_clamp_limit
     swiglu_limit = runner_config.swiglu_limit
 
-    if (use_mxfp4 or use_w4a16) and (
+    if w4a8_inv_scales is not None:
+        import deep_gemm
+
+        a, a_scale = deepgemm_activation_and_mul(
+            out1, runner_config, deep_gemm.QuantMode.FP8_CHANNEL
+        )
+        down_k_pad = w2.shape[-1] * 2 - a.shape[-1]
+        if down_k_pad:
+            a = F.pad(a, (0, down_k_pad))
+    elif (use_mxfp4 or use_w4a16) and (
         activation == "situ" or (gemm1_alpha is None and gemm1_limit is None)
     ):
         if use_mxfp4:
@@ -690,7 +733,18 @@ def deep_moe_impl_fused(
         (num_tokens_padded, K), device=hidden_states.device, dtype=torch.bfloat16
     )
 
-    if use_int8:
+    if w4a8_inv_scales is not None:
+        grouped_gemm_nt_f8f4bf16_nopad(
+            a,
+            a_scale,
+            w2,
+            w2_scale,
+            out3,
+            expert_ids,
+            num_recv_tokens_per_expert,
+            inv_scale=w4a8_inv_scales[1],
+        )
+    elif use_int8:
         grouped_gemm_nt_i8i8bf16_nopad(
             a, a_scale, w2, w2_scale, out3, expert_ids, num_recv_tokens_per_expert
         )
@@ -789,6 +843,11 @@ def fused_experts_none_to_deep_gemm(
         b1=b1,
         b2=b2,
         out_hidden_states=output,
+        w4a8_inv_scales=(
+            quant_info.inv_scales
+            if isinstance(quant_info, SailDeepGemmW4A8QuantInfo)
+            else None
+        ),
     )
 
     return StandardCombineInput(hidden_states=output)
