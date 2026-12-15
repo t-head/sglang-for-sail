@@ -8,9 +8,10 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_sail
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 
 _IDX_SENTINEL = tl.constexpr(2147483647)
@@ -285,11 +286,12 @@ def commit_kv_proj_fused(
             )
     elif stacked.fp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
+        weight_scale = stacked.fp8_scale.contiguous() if _is_sail else stacked.fp8_scale
         kv_all = quant_method.w8a8_block_fp8_linear(
             input=main_x,
             weight=stacked.weight,
             block_size=quant_method.quant_config.weight_block_size,
-            weight_scale=stacked.fp8_scale,
+            weight_scale=weight_scale,
             input_scale=None,
             bias=None,
         )
@@ -357,7 +359,10 @@ def _dequant_supported(linear: torch.nn.Module) -> bool:
         (out_dim + block - 1) // block,
         (in_dim + block - 1) // block,
     )
-    return tuple(linear.weight_scale_inv.shape) == expected_scale_shape
+    scale = getattr(linear, "weight_scale_inv", None)
+    if scale is None:
+        return False
+    return tuple(scale.shape) == expected_scale_shape
 
 
 def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bool:

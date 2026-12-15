@@ -18,6 +18,7 @@ from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail_deep_selec
 from sglang.srt.hardware_backend.sail.dsv4 import indexer as sail_dsv4_indexer
 from sglang.srt.hardware_backend.sail.dsv4 import kv_layout as sail_kv_layout
 from sglang.srt.hardware_backend.sail.dsv4 import mhc as sail_dsv4_mhc
+from sglang.srt.hardware_backend.sail.dsv4 import model_ops as sail_model_ops
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -422,6 +423,129 @@ class TestSailDsv4Mhc(CustomTestCase):
                     torch.zeros(4),
                     4,
                 )
+
+
+class TestSailDsv4ModelOps(CustomTestCase):
+    def test_prepare_sail_mega_wo_a_handles_transposed_fp8(self):
+        groups, rank, dim = 2, 4, 4096
+        w_row = torch.ones(groups * rank, dim, dtype=torch.bfloat16).to(
+            torch.float8_e4m3fn
+        )
+        scale = torch.arange(groups * rank, dtype=torch.float32)
+
+        out_w, out_s = sail_model_ops.prepare_sail_mega_wo_a(w_row, scale, groups, rank)
+        self.assertEqual(out_w.shape, (groups, rank, dim))
+        self.assertEqual(out_s.shape, (groups, rank, 1))
+
+        # Transposed layout [D, G*R] produced by channelwise processor.
+        w_t = w_row.t().contiguous()
+        out_wt, out_st = sail_model_ops.prepare_sail_mega_wo_a(w_t, scale, groups, rank)
+        self.assertTrue(torch.equal(out_w.view(torch.uint8), out_wt.view(torch.uint8)))
+        self.assertTrue(torch.equal(out_s, out_st))
+
+    def test_sail_weight_name_mapping(self):
+        self.assertEqual(
+            sail_model_ops.map_sail_weight_name(
+                "model.layers.0.self_attn.wq_b.weight_scale_inv", None
+            ),
+            "model.layers.0.self_attn.wq_b.weight_scale_inv",
+        )
+        w8_cfg = SimpleNamespace(get_name=lambda: "w8a8_fp8")
+        self.assertEqual(
+            sail_model_ops.map_sail_weight_name(
+                "model.layers.0.self_attn.wq_b.weight_scale_inv", w8_cfg
+            ),
+            "model.layers.0.self_attn.wq_b.weight_scale",
+        )
+        self.assertEqual(
+            sail_model_ops.map_sail_dspark_weight_name(
+                "model.layers.0.mlp.gate_proj.weight_scale_inv", w8_cfg
+            ),
+            "model.layers.0.mlp.gate_proj.weight_scale",
+        )
+
+    def test_hf_to_sglang_mapper_gating_and_boundaries(self):
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        self.assertFalse(hasattr(DeepseekV4ForCausalLM, "hf_to_sglang_mapper"))
+        self.assertFalse(hasattr(DeepseekV4ForCausalLMDSpark, "hf_to_sglang_mapper"))
+
+        mxfp4_cfg = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+        ct_float_cfg = SimpleNamespace(
+            quantization_config={
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+            }
+        )
+        unquant_cfg = SimpleNamespace(quantization_config=None)
+
+        with override_platform(is_sail=False, device_sm=90):
+            self.assertIsNone(DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(mxfp4_cfg))
+            self.assertIsNone(
+                DeepseekV4ForCausalLMDSpark.get_hf_to_sglang_mapper(mxfp4_cfg)
+            )
+            self.assertIsNone(
+                DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(ct_float_cfg)
+            )
+
+        with override_platform(is_sail=True, device_sm=89):
+            self.assertIsNone(
+                DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(ct_float_cfg)
+            )
+            self.assertIsNone(
+                DeepseekV4ForCausalLMDSpark.get_hf_to_sglang_mapper(ct_float_cfg)
+            )
+            self.assertIsNone(
+                DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(unquant_cfg)
+            )
+            self.assertIsNone(
+                DeepseekV4ForCausalLMDSpark.get_hf_to_sglang_mapper(unquant_cfg)
+            )
+
+            main_mapper = DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(mxfp4_cfg)
+            self.assertIsNotNone(main_mapper)
+            self.assertEqual(
+                main_mapper.apply_list(
+                    [
+                        "layers.14.attn.wkv",
+                        "layers.14.ffn.shared_experts.w1",
+                        "re:.*self_attn.*",
+                    ]
+                ),
+                [
+                    "model.layers.14.self_attn.wkv",
+                    "model.layers.14.mlp.shared_experts.gate_proj",
+                    "re:.*self_attn.*",
+                ],
+            )
+
+            dspark_mapper = DeepseekV4ForCausalLMDSpark.get_hf_to_sglang_mapper(
+                mxfp4_cfg
+            )
+            self.assertIsNotNone(dspark_mapper)
+            self.assertEqual(
+                dspark_mapper.apply_list(
+                    [
+                        "mtp.0.attn.wkv",
+                        "mtp.0.ffn.shared_experts.w1",
+                        "stages.0.self_attn.wq_a",
+                        "mtp.0.attn_norm",
+                        "mtp.0.hc_attn_fn",
+                        "mtp.0.ffn_norm",
+                        "re:.*attn.*",
+                    ]
+                ),
+                [
+                    "stages.0.self_attn.wkv",
+                    "stages.0.mlp.shared_experts.gate_proj",
+                    "stages.0.self_attn.wq_a",
+                    "stages.0.attn_norm",
+                    "stages.0.hc_attn_fn",
+                    "stages.0.ffn_norm",
+                    "re:.*attn.*",
+                ],
+            )
 
 
 if __name__ == "__main__":
