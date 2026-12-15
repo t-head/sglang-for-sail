@@ -159,3 +159,121 @@ def test_paged_bf16_respects_dsv4_topk_flag(ppu, bf16_topk):
         bf16_kernel.assert_not_called()
         kernels.fast_topk_transform_fused.assert_called_once()
         assert kernels.fast_topk_transform_fused.call_args.kwargs["score"] is logits
+
+
+@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("ppu_paged_bf16", [False, True])
+def test_paged_bf16_compact_dispatch_on_ppu(use_v2, ppu_paged_bf16):
+    from types import SimpleNamespace
+
+    rows, width, topk, page_size = 8, 64, 4, 16
+    logits = torch.randn((rows, width), dtype=torch.bfloat16)
+    lengths = torch.full((rows,), width, dtype=torch.int32)
+    real_page_table = torch.arange(rows * (width // page_size), dtype=torch.int32).view(
+        rows, width // page_size
+    )
+    page_table_1 = torch.arange(rows * width, dtype=torch.int32).view(rows, width)
+    metadata = SimpleNamespace(
+        page_table_1=page_table_1,
+        real_page_table=real_page_table,
+        page_size=page_size,
+        topk_v2_plan=torch.zeros((rows + 1, 2), dtype=torch.int32),
+        token_to_batch_idx=None,
+    )
+    expected = torch.full((rows, topk), 7, dtype=torch.int32)
+
+    def fake_bf16_kernel(scores, seq_lens, page_tables, out_page_indices, ps):
+        assert scores is logits
+        assert seq_lens is lengths
+        assert page_tables is real_page_table
+        assert ps == page_size
+        out_page_indices.copy_(expected)
+
+    def fake_fp32_v2_kernel(scores, seq_lens, page_tables, out_page_indices, ps, plan):
+        assert scores.dtype == torch.float32
+        out_page_indices.fill_(11)
+
+    topk_mod_name = "sglang.kernels.ops.attention.dsv4.topk"
+    topk_mod = ModuleType(topk_mod_name)
+    topk_mod.topk_transform_paged_v2_bf16 = Mock(side_effect=fake_bf16_kernel)
+    topk_mod.topk_transform_paged_v2 = Mock(side_effect=fake_fp32_v2_kernel)
+    kernels = ModuleType("sgl_kernel")
+    kernels.fast_topk_transform_fused = Mock()
+    kernels.fast_topk_transform_ragged_fused = Mock()
+
+    with (
+        patch.dict(sys.modules, {topk_mod_name: topk_mod, "sgl_kernel": kernels}),
+        patch.object(dsa_topk_backend, "is_sail", return_value=True),
+        patch.object(
+            dsa_topk_backend.DSATopKBackend,
+            "_topk_transform_dsv4_bf16",
+            return_value=torch.full((rows, topk), 13, dtype=torch.int32),
+        ) as legacy_dsv4,
+        dsa_topk_backend.envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        dsa_topk_backend.envs.SGLANG_OPT_USE_TOPK_V2.override(use_v2),
+        dsa_topk_backend.envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.override(True),
+        dsa_topk_backend.envs.SGLANG_PPU_DSA_PAGED_TOPK_BF16.override(ppu_paged_bf16),
+    ):
+        result = dsa_topk_backend.DSATopKBackend.SGL_KERNEL.topk_transform(
+            logits,
+            lengths,
+            topk,
+            dsa_topk_backend.TopkTransformMethod.PAGED,
+            metadata,
+            cu_seqlens_q_topk=torch.arange(rows + 1, dtype=torch.int32),
+            row_starts=None,
+        )
+
+    if ppu_paged_bf16:
+        topk_mod.topk_transform_paged_v2_bf16.assert_called_once()
+        topk_mod.topk_transform_paged_v2.assert_not_called()
+        legacy_dsv4.assert_not_called()
+        assert torch.equal(result, expected)
+    elif use_v2:
+        topk_mod.topk_transform_paged_v2_bf16.assert_not_called()
+        topk_mod.topk_transform_paged_v2.assert_called_once()
+        legacy_dsv4.assert_not_called()
+    else:
+        topk_mod.topk_transform_paged_v2_bf16.assert_not_called()
+        topk_mod.topk_transform_paged_v2.assert_not_called()
+        legacy_dsv4.assert_called_once()
+
+
+def test_paged_bf16_compact_dispatch_fallbacks():
+    from types import SimpleNamespace
+
+    assert dsa_topk_backend.envs.SGLANG_PPU_DSA_PAGED_TOPK_BF16.default is False
+
+    rows, width, topk, page_size = 4, 64, 4, 16
+    logits = torch.randn((rows, width), dtype=torch.bfloat16)
+    lengths = torch.full((rows,), width, dtype=torch.int32)
+    real_page_table = torch.zeros((rows, width // page_size), dtype=torch.int32)
+    metadata = SimpleNamespace(real_page_table=real_page_table, page_size=page_size)
+
+    with (
+        patch.object(dsa_topk_backend, "is_sail", return_value=True),
+        dsa_topk_backend.envs.SGLANG_PPU_DSA_PAGED_TOPK_BF16.override(True),
+    ):
+        assert dsa_topk_backend._can_use_ppu_bf16_paged_topk(
+            logits, lengths, topk, metadata, None, None
+        )
+        # row_starts present -> fallback
+        assert not dsa_topk_backend._can_use_ppu_bf16_paged_topk(
+            logits, lengths, topk, metadata, torch.zeros_like(lengths), None
+        )
+        # batch_idx_list present -> fallback
+        assert not dsa_topk_backend._can_use_ppu_bf16_paged_topk(
+            logits, lengths, topk, metadata, None, [0, 1]
+        )
+        # Mismatched page table rows -> fallback
+        mismatched = SimpleNamespace(
+            real_page_table=real_page_table[:2], page_size=page_size
+        )
+        assert not dsa_topk_backend._can_use_ppu_bf16_paged_topk(
+            logits, lengths, topk, mismatched, None, None
+        )
+        # Unaligned row stride -> fallback
+        unaligned = torch.randn((rows, 66), dtype=torch.bfloat16)
+        assert not dsa_topk_backend._can_use_ppu_bf16_paged_topk(
+            unaligned, lengths, topk, metadata, None, None
+        )
