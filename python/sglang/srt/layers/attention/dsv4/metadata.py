@@ -22,7 +22,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.utils import is_hip, is_sm120_supported, is_xpu
+from sglang.srt.utils import is_hip, is_sail, is_sm120_supported, is_xpu
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +193,8 @@ class PagedIndexerMetadata:
     rows_per_request: int = 1
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
+    q_fp8_shape: Optional[torch.Size] = None
+    q_dtype: Optional[torch.dtype] = None
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     # The request of each query row of a chunk (all rows if unchunked) when the
@@ -260,6 +262,14 @@ class PagedIndexerMetadata:
                     self.max_compressed_seq_len,
                     self.rows_per_chunk,
                     self.mqa_logits_budget_bytes,
+                )
+            extra_kwargs = {}
+            if is_sail() and self.q_fp8_shape is not None:
+                extra_kwargs["metadata_extra"] = (
+                    self.rows_per_request,
+                    self.q_fp8_shape[2],
+                    self.q_fp8_shape[3],
+                    self.q_dtype,
                 )
             varlen = (
                 self.deep_gemm_varlen
@@ -412,6 +422,8 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "q_fp8_shape",
+                "q_dtype",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,

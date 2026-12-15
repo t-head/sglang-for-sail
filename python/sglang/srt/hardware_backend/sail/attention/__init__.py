@@ -7,6 +7,11 @@ def indexer_format(index_kpool=1, *, fp4_requested=False):
     fp4_requested = fp4_requested or (
         index_kpool == 1 and envs.SGLANG_OPT_USE_FP4_INDEXER_CACHE.get()
     )
+    if index_kpool != 1:
+        # Pooled index keys never take the packed FP4 layout: an FP4 request
+        # with index_kpool > 1 resolves to the compressed path (int8 on
+        # SM80-class parts, fp8 otherwise) instead of refusing to start.
+        fp4_requested = False
     if index_kpool == 1 and envs.SGLANG_SAIL_BF16_INDEXER.get():
         if fp4_requested:
             raise ValueError("BF16 indexer and FP4 indexer are mutually exclusive")
@@ -173,9 +178,15 @@ def dsa_decode_backend_defaults(view, hf_config):
 def dsa_cp_prefix_cache_supported():
     from sglang.srt.runtime_context import get_disagg, get_parallel
 
-    # Mainline enables prefill based on CP topology, not the retired enable_prefill_cp flag.
+    # Single source of truth for the PD + prefill-CP prefix-cache bypass,
+    # aligned with the internal v1.0.0 f38c22c9ef semantics (per its author):
+    # a PD worker that configures prefill CP always bypasses legacy radix
+    # reuse, because CP-aware KV resharding cannot serve radix hits. The
+    # gate reads the explicit --enable-prefill-cp flag instead of inferring
+    # intent from the resolved attn CP width.
     return not (
-        get_disagg().disaggregation_mode != "null" and get_parallel().attn_cp_size > 1
+        get_disagg().disaggregation_mode != "null"
+        and get_parallel().enable_prefill_cp
     )
 
 

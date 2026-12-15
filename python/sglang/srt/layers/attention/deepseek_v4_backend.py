@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.attention.dsa.triton_kernel import use_sail_dsv4_int8_indexer
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     BuildCausalSwaPageIndices,
     BuildPageTablePositions,
@@ -155,7 +156,7 @@ from sglang.srt.speculative.ragged_verify import (
     compute_uniform_extend_lengths,
     read_ragged_verify_mode,
 )
-from sglang.srt.utils import ceil_align, is_cuda, is_xpu
+from sglang.srt.utils import ceil_align, is_cuda, is_sail, is_xpu
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -1681,7 +1682,22 @@ class DeepseekV4AttnBackend(
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
             # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
-            deep_gemm_varlen=compress_ratio != 4 and deep_gemm_paged_varlen(),
+            deep_gemm_varlen=(
+                not is_sail() and compress_ratio != 4 and deep_gemm_paged_varlen()
+            ),
+            q_dtype=(
+                torch.int8
+                if self.enable_deepseek_v4_fp4_indexer or use_sail_dsv4_int8_indexer()
+                else torch.float8_e4m3fn
+            ),
+            q_fp8_shape=torch.Size(
+                (
+                    c_seq_lens.shape[0] // rows_per_request,
+                    rows_per_request,
+                    self.index_n_heads,
+                    self.index_head_dim,
+                )
+            ),
         )
 
     def init_forward_metadata_decode(

@@ -772,6 +772,14 @@ class StaticKVStorage:
             return self._owner_region
         return self._states().regions[sub_pool]
 
+    @property
+    def mamba_state_shard_on_attn_cp(self) -> bool:
+        state = self._allocator.state
+        pool = getattr(self._allocator.get_kvcache(), "mamba_pool", None)
+        if pool is None and state is not None:
+            pool = state.pool
+        return bool(getattr(pool, "state_shard_on_attn_cp", False))
+
     def wire_entries(self) -> Tuple[WireEntry, ...]:
         return self._states().wire_entries
 
