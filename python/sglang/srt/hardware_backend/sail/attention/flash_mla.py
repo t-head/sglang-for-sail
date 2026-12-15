@@ -52,7 +52,9 @@ def get_mla_metadata(
 
     Delegates to ``flash_mla.get_mla_metadata``.
 
-    Arguments mirror :func:`sglang.kernels.ops.attention.flash_mla_interface.get_mla_metadata`.
+    Arguments mirror the framework FlashMLA interface. The SAIL vendor build
+    returns a lazy scheduler object: actual per-query lengths reach the scheduler
+    through the first flash_mla_with_kvcache call (topk_length).
     """
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
@@ -68,6 +70,14 @@ def get_mla_metadata(
             "FlashMLA dense FP8 get_mla_metadata is not supported on SAIL."
         )
 
+    # return _flashmla.get_mla_metadata(
+    #     cache_seqlens,
+    #     num_q_tokens_per_head_k,
+    #     num_heads_k,
+    #     num_heads_q=num_heads_q,
+    #     is_fp8_kvcache=is_fp8_kvcache,
+    #     topk=topk,
+    # )
     return _flashmla.get_mla_metadata(
         cache_seqlens,
         num_q_tokens_per_head_k,
