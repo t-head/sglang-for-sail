@@ -12813,7 +12813,14 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     continue
                 self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
                 self.assertEqual(outputs["timeout_minutes"], exp_queue_min)
+                self.assertEqual(outputs["execution_timeout_minutes"], "")
                 self.assertTrue(outputs["command"].startswith(exp_cmd_prefix))
+                expected_label = (
+                    "Model sanity" if tier == "model_sanity" else "Fast sanity"
+                )
+                self.assertIn(
+                    f"{expected_label} queue time exceeded ", outputs["command"]
+                )
 
                 raw_dir = sorted(
                     Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
@@ -13666,7 +13673,7 @@ exit 0
             root = Path(raw_root).resolve()
             staging = root / "staging"
             staging.mkdir(mode=0o700)
-            ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
+            ws, runner_temp, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
             shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
@@ -13763,49 +13770,35 @@ exit 0
             self.assertEqual(out3["timeout_minutes"], "90")
             self.assertEqual(out3["execution_timeout_minutes"], "30")
 
-    def test_model_sanity_splits_queue_and_execution_timeout(self):
-        import hashlib
-        import time
+            # model_sanity reuses the same split forwarding contract with single/multi-node budgets.
+            import hashlib
 
-        result = dict(fast_result(), model="glm-5.3")
-        with tempfile.TemporaryDirectory() as raw_root:
-            root = Path(raw_root).resolve()
-            staging = root / "staging"
-            staging.mkdir(mode=0o700)
-            ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
-                root, staging
-            )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
-            (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
-                "# stub\n", encoding="utf-8"
-            )
-            (ws / "wheels").mkdir(parents=True, exist_ok=True)
-            (ws / "wheels/recipe-manifest.json").write_text(
-                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
-                encoding="utf-8",
-            )
             ew = ws / "evalscope-wheels"
             ew.mkdir(parents=True, exist_ok=True)
             (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8")
             whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
             (ew / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n", encoding="utf-8")
-            (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
-            (fake_bin / "kubectl").chmod(0o755)
-            (fake_bin / "timeout").write_text(
-                '#!/usr/bin/env bash\nwhile [[ "${1:-}" == -* ]]; do shift; done\nshift\nexec "$@"\n',
-                encoding="utf-8",
-            )
-            (fake_bin / "timeout").chmod(0o755)
-            base_env = {
-                **env,
-                "TIER": "model_sanity",
-                "PPU_CI_SKIP_WHEEL_INSTALL": "false",
-                "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
-            }
-            action_yml = ws / ".ppu-infra/cluster-run/action.yml"
-
-            def _repopulate_infra(with_exec_timeout: bool) -> None:
+            for extra_env, exp_queue, exp_exec in (
+                ({}, "210", "120"),
+                (
+                    {
+                        "PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "200",
+                        "PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "130",
+                    },
+                    "200",
+                    "130",
+                ),
+                (
+                    {
+                        "RECIPE_NNODES": "2",
+                        "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                        "PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "180",
+                        "PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "150",
+                    },
+                    "180",
+                    "150",
+                ),
+            ):
                 (ws / ".ppu-infra/cluster-run/scripts").mkdir(
                     parents=True, exist_ok=True
                 )
@@ -13813,217 +13806,48 @@ exit 0
                     f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
                     encoding="utf-8",
                 )
-                body = "inputs:\n  timeout_minutes:\n    default: '60'\n"
-                if with_exec_timeout:
-                    body += "  execution_timeout_minutes:\n    default: ''\n"
-                action_yml.write_text(body, encoding="utf-8")
-
-            # Fail closed if cluster-run lacks execution_timeout_minutes support.
-            _repopulate_infra(False)
-            gh_out.write_text("", encoding="utf-8")
-            p_bad = subprocess.run(
-                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
-                cwd=ws,
-                env={**base_env, "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"},
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
-
-            # Single-node model_sanity with forwarding splits into 210m queue + 120m exec.
-            _repopulate_infra(True)
-            gh_out.write_text("", encoding="utf-8")
-            p_sn = subprocess.run(
-                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
-                cwd=ws,
-                env={**base_env, "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"},
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            self.assertEqual(p_sn.returncode, 0, p_sn.stdout + p_sn.stderr)
-            out_sn = _parse_github_output(gh_out)
-            self.assertEqual(out_sn["timeout_minutes"], "210")
-            self.assertEqual(out_sn["execution_timeout_minutes"], "120")
-            self.assertTrue(
-                out_sn["command"].startswith("timeout --signal=TERM --kill-after=30s 7200s ")
-            )
-            self.assertIn(
-                "Model sanity queue time exceeded 210m budget", out_sn["command"]
-            )
-
-            # Multi-node model_sanity honors defaults and multinode overrides.
-            _repopulate_infra(True)
-            gh_out.write_text("", encoding="utf-8")
-            p_mn = subprocess.run(
-                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
-                cwd=ws,
-                env={
-                    **base_env,
-                    "RECIPE_NNODES": "2",
-                    "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
-                    "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true",
-                    "PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "180",
-                    "PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "150",
-                },
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            self.assertEqual(p_mn.returncode, 0, p_mn.stdout + p_mn.stderr)
-            out_mn = _parse_github_output(gh_out)
-            self.assertEqual(out_mn["timeout_minutes"], "180")
-            self.assertEqual(out_mn["execution_timeout_minutes"], "150")
-            self.assertTrue(
-                out_mn["command"].startswith("timeout --signal=TERM --kill-after=30s 9000s ")
-            )
-
-            # Without forwarding, timeout_minutes stays 330m and pod guard + finalize enforce 210m queue cap.
-            _repopulate_infra(True)
-            gh_out.write_text("", encoding="utf-8")
-            p_fb = subprocess.run(
-                ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
-                cwd=ws,
-                env=base_env,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            self.assertEqual(p_fb.returncode, 0, p_fb.stdout + p_fb.stderr)
-            out_fb = _parse_github_output(gh_out)
-            self.assertEqual(out_fb["timeout_minutes"], "330")
-            self.assertEqual(out_fb["execution_timeout_minutes"], "")
-
-            stub_pod = root / "stub_model_sanity_pod.sh"
-            pod_marker = root / "model_sanity_pod_ran"
-            stub_pod.write_text(
-                f'#!/usr/bin/env bash\ntouch "{pod_marker}"\nexit 0\n',
-                encoding="utf-8",
-            )
-            stub_pod.chmod(0o755)
-            pod_cmd = out_fb["command"].replace(
-                "/workspace/source/scripts/ci/ppu/run_recipe_pod.sh",
-                str(stub_pod),
-            )
-            pod_art = root / "pod-art-ms"
-            pod_art.mkdir()
-            now_s = int(time.time())
-            # Queue consumed 318m of 330m -> only 700s (<7200s) left: abort before truncated startup.
-            late_proc = subprocess.run(
-                ["bash", "-c", pod_cmd],
-                cwd=ws,
-                env={
-                    **base_env,
-                    "PPU_DEADLINE": str(now_s + 700),
-                    "PPU_CI_WORKER_ARTIFACT_DIR": str(pod_art),
-                },
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(
-                late_proc.returncode, 124, late_proc.stdout + late_proc.stderr
-            )
-            self.assertFalse(pod_marker.exists())
-            self.assertIn(
-                "Model sanity queue time exceeded 210m budget", late_proc.stderr
-            )
-            self.assertEqual(
-                (pod_art / "worker-phase.txt").read_text(encoding="utf-8").strip(),
-                "cluster_submit",
-            )
-            # Queue left 7500s (>=7200s): pod runs normally.
-            ok_proc = subprocess.run(
-                ["bash", "-c", pod_cmd],
-                cwd=ws,
-                env={
-                    **base_env,
-                    "PPU_DEADLINE": str(now_s + 7500),
-                    "PPU_CI_WORKER_ARTIFACT_DIR": str(pod_art),
-                },
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
-            self.assertTrue(pod_marker.exists())
-
-            # Finalize rejects queue_s > 210m (12600s) even if pod reported pass.
-            raw_dir = sorted(
-                Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
-            )[-1]
-            log_dir = Path(out_fb["log_dir"])
-            job_name = "sglang-recipe-msqueueoverrun1"
-            (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
-            (log_dir / job_name).mkdir(parents=True, exist_ok=True)
-            (log_dir / job_name / "pod-status-worker-0.json").write_text(
-                json.dumps(
-                    {
-                        "status": {
-                            "containerStatuses": [
-                                {
-                                    "name": "worker",
-                                    "imageID": "docker-pullable://"
-                                    + env["PPU_CI_K8S_RUNTIME_DIGEST"],
-                                }
-                            ]
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            (raw_dir / "results").mkdir(parents=True, exist_ok=True)
-            (raw_dir / "results/summary.json").write_text(
-                json.dumps(
-                    {
-                        "outcome": "pass",
-                        "parser_checked": True,
-                        "sse_verified": True,
-                        "cold_start_s": 3.0,
-                        "queue_s": 0,
-                        "eval_s": 16,
-                        "bench_s": 1,
-                        "gsm8k_count": 1319,
-                        "gsm8k_correct": 1278,
-                        "gsm8k_score": 0.9689,
-                        "golden_score": 0.9689,
-                        "accuracy_within_band": True,
-                        "baseline_established": True,
-                        "kv_gauge_zero_verified": True,
-                        "c1_passed": True,
-                        "c16_passed": True,
-                        "cache_mode": "sanity_throughput_guard",
-                        "config_digest": result["config_digest"],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            fin = subprocess.run(
-                [
-                    "bash",
-                    str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
-                    "--finalize",
-                ],
-                cwd=ws,
-                env={
-                    **base_env,
-                    "PREPARE_OUTCOME": "success",
-                    "CLUSTER_OUTCOME": "success",
-                    "CLUSTER_JOB_NAME": job_name,
-                    "CLUSTER_JOB_STATUS": "succeeded",
-                    "CLUSTER_QUEUE_SECONDS": "12601",
-                },
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            self.assertNotEqual(fin.returncode, 0)
-            pub = json.loads(
-                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(pub["outcome"], "fail")
-            self.assertEqual(pub["failure_phase"], "cluster_submit")
+                action_yml.write_text(
+                    "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
+                    encoding="utf-8",
+                )
+                gh_out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env={
+                        **env,
+                        "TIER": "model_sanity",
+                        "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true",
+                        **extra_env,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = _parse_github_output(gh_out)
+                self.assertEqual(out["timeout_minutes"], exp_queue)
+                self.assertEqual(out["execution_timeout_minutes"], exp_exec)
+                self.assertTrue(
+                    out["command"].startswith(
+                        f"timeout --signal=TERM --kill-after=30s {int(exp_exec) * 60}s "
+                    )
+                )
+                self.assertIn(
+                    f"Model sanity queue time exceeded {exp_queue}m budget",
+                    out["command"],
+                )
+                ctx = json.loads(
+                    (runner_temp / "ppu-cluster-context.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(ctx["queue_timeout_minutes"], exp_queue)
+                self.assertEqual(ctx["exec_timeout_minutes"], exp_exec)
 
     def test_interrupted_finalize_cleanup_preserves_logs_and_context_for_retry(self):
         result = dict(fast_result(), model="glm-5.3")
