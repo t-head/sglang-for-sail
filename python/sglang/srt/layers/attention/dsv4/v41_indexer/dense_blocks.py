@@ -26,9 +26,10 @@ from sglang.srt.runtime_context import get_platform
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
-    decode_scores,
+    decode_score_chunks,
     dense_prefill_topk,
     get_deep_gemm_prefill_data,
+    get_low_ratio_index_k,
     prefill_requests,
     score_tiles,
     select_decode,
@@ -126,25 +127,28 @@ class DenseBlocksBackend:
         self._torch_consume_prefill(inputs, published)
 
     def publish_decode(self, inputs: DecodeInputs):
-        d = decode_scores(
+        picked = []
+        for d in decode_score_chunks(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             compute_topk_plan=self.selector.needs_topk_plan,
-        )
-        if d is None:
-            return None
-        if isinstance(d, PagedDecodeScores):
-            assert self.block_size == 8
-            blocks = self.selector.amax_blocks(
-                d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
-            )
-            # Paged consumers read the blocks only through decode_mask, so order is free.
-            published = BlockIds(
-                blocks=blocks,
-                decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
-            )
-        else:
+        ):
+            if isinstance(d, PagedDecodeScores):
+                assert not picked
+                assert self.block_size == 8
+                blocks = self.selector.amax_blocks(
+                    d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
+                )
+                # Paged consumers read the blocks only through decode_mask, so order is free.
+                published = BlockIds(
+                    blocks=blocks,
+                    decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
+                )
+                select_decode(
+                    inputs, d, inputs.indexer.index_topk, selector=self.selector
+                )
+                return published
             blocks = select_candidate_block_ids(
                 d.scores,
                 d.lens[:, None],
@@ -152,39 +156,54 @@ class DenseBlocksBackend:
                 block_size=self.block_size,
                 topk_op=self.selector.dense,
             )
-            published = BlockIds(blocks=self.selector.order_candidates(blocks))
-        select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
-        return published
+            picked.append((d.row_start, self.selector.order_candidates(blocks)))
+            select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
+            del d
+        if not picked:
+            return None
+        width = max(ids.shape[1] for _, ids in picked)
+        blocks = torch.full(
+            (inputs.positions.shape[0], width),
+            -1,
+            dtype=torch.int32,
+            device=inputs.positions.device,
+        )
+        for start, ids in picked:
+            blocks[start : start + ids.shape[0], : ids.shape[1]] = ids
+        return BlockIds(blocks=blocks)
 
     def consume_decode(
         self,
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
-        d = decode_scores(
+        assert published is not None
+        assert published.blocks.shape[0] == inputs.positions.shape[0]
+        for d in decode_score_chunks(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            candidate_mask=published.decode_mask if published is not None else None,
+            candidate_mask=published.decode_mask,
             compute_topk_plan=self.selector.needs_topk_plan,
-        )
-        if d is None:
-            return
-        assert published is not None and published.blocks.shape[0] == d.bs
-        if isinstance(d, PagedDecodeScores):
-            assert published.decode_mask is not None
-            select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
-            return
-        k = min(inputs.indexer.index_topk, d.lmax)
-        idx = topk_among_blocks(
-            d.scores,
-            d.lens,
-            published.blocks,
-            k,
-            block_size=self.block_size,
-            topk_op=self.selector.dense,
-        )
-        write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
+        ):
+            if isinstance(d, PagedDecodeScores):
+                assert published.decode_mask is not None
+                select_decode(
+                    inputs, d, inputs.indexer.index_topk, selector=self.selector
+                )
+                return
+            rows = slice(d.row_start, d.row_start + d.bs)
+            k = min(inputs.indexer.index_topk, d.lmax)
+            idx = topk_among_blocks(
+                d.scores,
+                d.lens,
+                published.blocks[rows],
+                k,
+                block_size=self.block_size,
+                topk_op=self.selector.dense,
+            )
+            write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
+            del d
 
     # ---------- DeepGEMM: flattened-K scores ----------
 
@@ -195,8 +214,11 @@ class DenseBlocksBackend:
             return None
         selected, blocks = _publish_prefill_blocks(
             data=data,
-            kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-                inputs.layer_id, data.k_slots
+            kv=get_low_ratio_index_k(
+                self.token_to_kv_pool,
+                inputs.layer_id,
+                data.k_slots,
+                use_int8=getattr(inputs.indexer, "use_int8", False),
             ),
             topk=inputs.indexer.index_topk,
             topk_blocks=self.topk_blocks,
@@ -219,8 +241,11 @@ class DenseBlocksBackend:
         assert published is not None
         selected = _consume_prefill_blocks(
             data=data,
-            kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-                inputs.layer_id, data.k_slots
+            kv=get_low_ratio_index_k(
+                self.token_to_kv_pool,
+                inputs.layer_id,
+                data.k_slots,
+                use_int8=getattr(inputs.indexer, "use_int8", False),
             ),
             topk=inputs.indexer.index_topk,
             blocks=published.blocks,

@@ -98,6 +98,12 @@ DEEPGEMM_NEED_TMA_ALIGNED_SCALES = not (
 
 
 def _supports_paged_sparse_mqa_logits() -> bool:
+    if _DEEPGEMM_BUILD == "sail":
+        from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+            supports_sail_paged_sparse_mqa_logits,
+        )
+
+        return supports_sail_paged_sparse_mqa_logits(ENABLE_JIT_DEEPGEMM)
     if not DEEPGEMM_BLACKWELL:
         return False
     import deep_gemm

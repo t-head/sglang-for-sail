@@ -15,12 +15,14 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
+from sglang.srt.environ import envs
 
 from .scoring import (
-    decode_scores,
+    decode_score_chunks,
     dense_prefill_topk,
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
+    get_low_ratio_index_k,
     prefill_requests,
     select_decode,
     sharded_dense_prefill_topk,
@@ -105,14 +107,25 @@ class FullTopKIndexer:
                 out.copy_(shard.gather(local, data.num_rows))
             data.write_page_indices(inputs)
             return
-        kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-            inputs.layer_id, data.k_slots
+        kv = get_low_ratio_index_k(
+            self.token_to_kv_pool,
+            inputs.layer_id,
+            data.k_slots,
+            use_int8=getattr(inputs.indexer, "use_int8", False),
         )
+        two_level = envs.SGLANG_OPT_DSV41_TOPK_CANDIDATES.get()
         if shard is None:
-            dense_prefill_topk(data, kv, out=out, selector=self.selector)
+            dense_prefill_topk(
+                data, kv, out=out, selector=self.selector, two_level=two_level
+            )
         else:
             sharded_dense_prefill_topk(
-                data, kv, out=out, shard=shard, selector=self.selector
+                data,
+                kv,
+                out=out,
+                shard=shard,
+                selector=self.selector,
+                two_level=two_level,
             )
         data.write_page_indices(inputs)
 
@@ -179,6 +192,7 @@ class FullTopKIndexer:
                     rows=rows,
                     plan=topk_plans[chunk_idx] if topk_plans is not None else None,
                 )
+                del logits
             return
         q, lens, table, indices = data.paged_logits_args(metadata)
         logits = deep_gemm_fp4_paged_mqa_logits(
@@ -195,26 +209,28 @@ class FullTopKIndexer:
         self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
 
     def _torch_decode(self, inputs: DecodeInputs) -> None:
-        d = decode_scores(
+        metadata = inputs.paged_metadata
+        for d in decode_score_chunks(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             compute_topk_plan=(
                 self.selector.needs_topk_plan and not self.use_deep_select_decode
             ),
-        )
-        if d is None:
-            return
-        if self.use_deep_select_decode:
-            metadata = inputs.paged_metadata
-            topk_page_transform(
-                d.scores,
-                inputs.indexer.index_topk,
-                page_table=metadata.page_table[: d.bs],
-                page_size=metadata.compressed_page_size,
-                end=d.lens.to(torch.int32),
-                sorted_index=False,
-                output_idx=inputs.out_page_indices[: d.bs],
-            )
-            return
-        select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
+        ):
+            if self.use_deep_select_decode:
+                rows = slice(d.row_start, d.row_start + d.bs)
+                topk_page_transform(
+                    d.scores,
+                    inputs.indexer.index_topk,
+                    page_table=metadata.page_table[rows],
+                    page_size=metadata.compressed_page_size,
+                    end=d.lens.to(torch.int32),
+                    sorted_index=False,
+                    output_idx=inputs.out_page_indices[rows],
+                )
+            else:
+                select_decode(
+                    inputs, d, inputs.indexer.index_topk, selector=self.selector
+                )
+            del d

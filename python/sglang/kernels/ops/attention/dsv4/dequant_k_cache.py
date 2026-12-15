@@ -6,6 +6,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.quantization.fp8_bytes import (
     e4m3_from_byte,
@@ -14,8 +15,30 @@ from sglang.kernels.ops.quantization.fp8_bytes import (
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.log_utils import print_warning_once
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+VECTORIZED_THREADS_PER_TOKEN = 32
+
+
+def _vector_access_ok(cache_u8: torch.Tensor, out: torch.Tensor) -> bool:
+    """Whether both buffers support the 16-byte accesses the SAIL vector kernel needs."""
+    checks = (
+        ("k_cache data_ptr must be 16-byte aligned", cache_u8.data_ptr() % 16 == 0),
+        ("out data_ptr must be 16-byte aligned", out.data_ptr() % 16 == 0),
+        ("out stride(0) must be a multiple of 8", out.stride(0) % 8 == 0),
+        ("bytes_per_page must be a multiple of 16", cache_u8.shape[-1] % 16 == 0),
+    )
+    failed = [name for name, ok in checks if not ok]
+    if failed:
+        print_warning_once(
+            "dequantize_k_cache_paged is using the scalar kernel instead of the "
+            "vectorized one; results are unaffected but it is ~18x slower. "
+            "Unmet condition(s): " + "; ".join(failed)
+        )
+        return False
+    return True
+
 
 # v4 KV cache layout (see kvcache.dsv4_main_kv_store._set_k_and_s_triton_kernel):
 #   per-token: 448 fp8 nope + 64 bf16 rope (= 576 contiguous bytes) +
@@ -87,6 +110,39 @@ def dequantize_k_cache_paged_dsv4(
     else:
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
         assert out.dtype == torch.bfloat16
+
+    if (
+        is_sail_runtime()
+        and quant_k_cache_u8.shape[0] * page_size <= (1 << 31) - 1
+        and num_tokens <= (1 << 31) - 1
+    ):
+        from sglang.kernels.ops.kvcache.dsv4_dequant import (
+            dequantize_k_cache_paged_cuda as _dequantize_k_cache_paged_cuda,
+        )
+        from sglang.kernels.ops.kvcache.dsv4_dequant import (
+            dequantize_k_cache_paged_v2_cuda as _dequantize_k_cache_paged_v2_cuda,
+        )
+
+        page_table_i32 = page_table_1_flattened.to(torch.int32)
+        use_fp8_native = not fp8_loads_from_bytes()
+        if _vector_access_ok(quant_k_cache_u8, out):
+            _dequantize_k_cache_paged_v2_cuda(
+                out=out,
+                k_cache=quant_k_cache_u8,
+                page_table=page_table_i32,
+                page_size=page_size,
+                use_fp8_native=use_fp8_native,
+                threads_per_token=VECTORIZED_THREADS_PER_TOKEN,
+            )
+        else:
+            _dequantize_k_cache_paged_cuda(
+                out=out,
+                k_cache=quant_k_cache_u8,
+                page_table=page_table_i32,
+                page_size=page_size,
+                use_fp8_native=use_fp8_native,
+            )
+        return out
 
     tokens_per_prog = 4
     _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](

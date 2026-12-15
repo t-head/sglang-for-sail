@@ -16,9 +16,11 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_sail
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
-from .topk import plan_topk_v2, topk_transform_paged_v2
+from .topk import plan_topk_v2, topk_transform_paged, topk_transform_paged_v2
 from .utils import make_name
 
 
@@ -151,14 +153,45 @@ def amax_topk_blocks(
     maximum among its first ``seq_lens[b]`` positions, the newest block always
     included: block ids in no particular order, ``-1`` past the row's count.
     ``nblocks`` is ``ceil(seq_lens / 8)`` as int32."""
-    # NOTE: plan cannot be the previous kernel of topk_transform_paged_v2
-    plan = plan_topk_v2(nblocks)
     keys = amax_block_keys(logits, seq_lens, max_seq_len)
     blocks = torch.empty(
         logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
     )
+    if is_sail() and not envs.SGLANG_OPT_USE_TOPK_V2.get():
+        topk_transform_paged(keys, nblocks, None, blocks, 1)
+        return blocks
+    # NOTE: plan cannot be the previous kernel of topk_transform_paged_v2
+    plan = plan_topk_v2(nblocks)
     topk_transform_paged_v2(keys, nblocks, None, blocks, 1, plan)
     return blocks
+
+
+def candidate_block_ids(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    nblocks: torch.Tensor,
+    topk_blocks: int,
+    *,
+    out: Optional[torch.Tensor] = None,
+    block_size: int = CANDIDATE_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Per row the ``topk_blocks`` blocks of ``block_size`` columns with the
+    largest block maximum among its first ``seq_lens[i]`` columns, the newest
+    block always kept, as column ids. Together with :func:`topk_transform_candidates`
+    this is how a prefill layer replaces its full-width top-k."""
+    from .topk import topk_transform_ragged_v2
+
+    assert block_size == CANDIDATE_BLOCK_SIZE, "amax8 requires 8-column blocks"
+    rows, width = logits.shape
+    width_blocks = (width + block_size - 1) // block_size
+    keys = logits.new_empty(rows, (width_blocks + 3) // 4 * 4, dtype=torch.float32)
+    amax8_varlen(logits, seq_lens, out=keys)
+    if out is None:
+        out = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
+    topk_transform_ragged_v2(
+        keys, nblocks, out_offsets=torch.zeros_like(nblocks), out_indices=out
+    )
+    return out
 
 
 def candidate_block_mask(
@@ -193,16 +226,17 @@ def select_candidate_block_ids(
     """Per row the ids of the ``topk_blocks`` blocks with the largest score, the
     block of position ``compress_lens - 1`` always kept: int32
     ``[rows, min(topk_blocks, blocks)]``, unordered, ``-1`` past the finite blocks.
-    ``logits`` must be ``-inf`` past each row's causal length."""
+    ``compress_lens`` is a nonnegative int or a ``[rows, 1]`` tensor. Logits past each
+    row's causal length may be uninitialized; the input is not modified."""
     width = logits.size(-1)
     padding = -width % block_size
     scores = F.pad(logits, (0, padding), value=-torch.inf) if padding else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
     num_blocks = scores.size(-1)
     last = (compress_lens - 1) // block_size
-    scores = scores.masked_fill(
-        torch.arange(num_blocks, device=logits.device) == last, torch.inf
-    )
+    block_ids = torch.arange(num_blocks, device=logits.device)
+    scores.masked_fill_(block_ids > last, -torch.inf)
+    scores.masked_fill_(block_ids == last, torch.inf)
     values, indices = topk_op(scores, min(topk_blocks, num_blocks), sorted=True)
     return indices.to(torch.int32).masked_fill_(~(values > -torch.inf), -1)
 

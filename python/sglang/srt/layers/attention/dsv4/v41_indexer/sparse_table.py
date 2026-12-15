@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_candidates
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -31,6 +33,7 @@ from .scoring import (
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
     get_index_k_cache,
+    get_low_ratio_index_k,
     quantize_index_q,
     score_tiles,
 )
@@ -139,8 +142,11 @@ class SparseTableBackend:
         )
         table = publish_prefill_table(
             data=data,
-            kv=self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-                inputs.layer_id, data.k_slots
+            kv=get_low_ratio_index_k(
+                self.token_to_kv_pool,
+                inputs.layer_id,
+                data.k_slots,
+                use_int8=getattr(inputs.indexer, "use_int8", False),
             ),
             index_page_table=expand_index_page_table(
                 inputs.kv_page_table[: data.num_rows],
@@ -163,7 +169,7 @@ class SparseTableBackend:
         published: Optional[_SparsePrefillTable],
     ) -> None:
         inputs.reset_outputs()
-        data = get_deep_gemm_prefill_data(inputs)
+        data = get_deep_gemm_prefill_data(inputs, weights_dtype=torch.bfloat16)
         if data is None:
             return
         assert published is not None
@@ -176,6 +182,7 @@ class SparseTableBackend:
                 page_size=self.token_to_kv_pool.get_index_k_page_size(
                     inputs.compress_ratio
                 ),
+                use_int8=getattr(inputs.indexer, "use_int8", False),
             ),
             out_positions=inputs.out_raw_indices[: data.num_rows],
             selector=self.selector,
@@ -192,14 +199,23 @@ class SparseTableBackend:
             "must run under the same graph before its consumers"
         )
         indexer = inputs.indexer
-        q_fp4, q_sf = quantize_index_q(inputs.q)
+        use_int8 = getattr(indexer, "use_int8", False)
+        if use_int8:
+            from sglang.kernels.ops.attention.dsv4.int8_indexer import quantize_query
+
+            q_fp4, weights = quantize_query(inputs.q, inputs.weights)
+            q_sf = None
+        else:
+            q_fp4, q_sf = quantize_index_q(inputs.q)
+            weights = inputs.weights
         rows = q_fp4.shape[0]
         k_cache = get_index_k_cache(
             token_to_kv_pool=self.token_to_kv_pool,
             layer_id=inputs.layer_id,
             page_size=inputs.index_page_size,
+            use_int8=use_int8,
         )
-        logits = _prefill_table_logits(published, q_fp4, q_sf, inputs.weights, k_cache)
+        logits = _prefill_table_logits(published, q_fp4, q_sf, weights, k_cache)
         topk = min(indexer.index_topk, published.blocks.shape[1] * CANDIDATE_BLOCK_SIZE)
         targets = [(published.blocks, inputs.out_raw_indices[:rows, :topk])]
         if inputs.out_page_indices is not None:
@@ -378,6 +394,7 @@ class SparseTableBackend:
             blocks = self.selector.amax_blocks(
                 logits, chunk_seq_lens, nblocks, self.topk_blocks
             )
+            del logits  # last use; release it before scoring the next chunk
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 chunk_seq_lens,
@@ -413,7 +430,9 @@ class SparseTableBackend:
         published: Optional[_SparseTable],
     ) -> None:
         assert published is not None
-        data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
+        data = get_deep_gemm_decode_data(
+            inputs, self.token_to_kv_pool, weights_dtype=torch.bfloat16
+        )
         torch.cuda.current_stream().wait_event(published.ready)
         logits = sparse_logits(
             data.q_fp4,
@@ -512,10 +531,15 @@ def select_prefill_rows(
     each output per scored row, with ``nblocks`` matching the view."""
     lens_all = data.compress_lens
     zero_offsets = selector.zero_offsets(lens_all)
+    topk_blocks = out_blocks.shape[1]
+    two_level = (
+        selector.backend.is_sgl_kernel()
+        and envs.SGLANG_OPT_DSV41_TOPK_CANDIDATES.get()
+        and 0 < out_positions.shape[1] < topk_blocks
+    )
     for tile, logits in score_tiles(data, kv):
         lens = lens_all[tile]
         tile_zeros = None if zero_offsets is None else zero_offsets[tile]
-        selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
         selector.amax_blocks_ragged(
             logits,
             lens,
@@ -523,6 +547,19 @@ def select_prefill_rows(
             out=out_blocks[tile],
             offsets=tile_zeros,
         )
+        if two_level and logits.dtype == torch.float32:
+            topk_transform_candidates(
+                logits,
+                lens,
+                out_blocks[tile],
+                out_offsets=(
+                    torch.zeros_like(lens) if tile_zeros is None else tile_zeros
+                ),
+                out_indices=out_positions[tile],
+            )
+        else:
+            selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
+        del logits
 
 
 # TODO(dark): support fusion of publish + topk of publish layer
@@ -585,15 +622,15 @@ def publish_prefill_table(
 def _prefill_table_logits(
     table: _SparseTable,
     q_fp4: torch.Tensor,
-    q_sf: torch.Tensor,
+    q_sf: Optional[torch.Tensor],
     weights: torch.Tensor,
     k_cache: torch.Tensor,
 ) -> torch.Tensor:
     """Sparse logits of prefill rows (one query row each) over a table's blocks."""
-    rows, heads = q_sf.shape[0], q_sf.shape[1]
+    rows, heads, head_dim = q_fp4.shape
     return sparse_logits(
-        q_fp4.view(rows, 1, heads, 64),
-        q_sf.view(rows, 1, heads),
+        q_fp4.view(rows, 1, heads, head_dim),
+        q_sf.view(rows, 1, heads) if q_sf is not None else None,
         k_cache,
         weights.to(torch.bfloat16),
         table.schedule,

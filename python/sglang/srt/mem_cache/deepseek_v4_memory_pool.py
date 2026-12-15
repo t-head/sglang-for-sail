@@ -53,7 +53,7 @@ from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip, is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -221,11 +221,17 @@ def resolve_compressed_kv_layout(
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
-    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
-    AITER attention."""
+    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA, PPU SM89+
+    FlashMLA, or gfx950 AITER attention."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
-    if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
+    # The PPU MegaAttention reads the interleaved V4.1 rows that SAIL's "auto"
+    # already selects; only CUDA MegaAttention needs the block-split layout.
+    if (
+        get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        and mode != "v41_new"
+        and not is_sail()
+    ):
         mode = "v41"
     if get_exec().kernel.dsv4_attn_backend == "trtllm":
         assert mode in ("auto", "v4") and option in ("auto", "fp8"), (
@@ -235,6 +241,12 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.dsv4.kv_layout import (
+            select_sail_dsv4_kv_layout,
+        )
+
+        return select_sail_dsv4_kv_layout(mode, option)
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
         supported = (
@@ -575,8 +587,8 @@ class DeepSeekV4IndexerPool(KVCache):
 
     @property
     def index_key_bytes_per_token(self) -> int:
-        # GetKAndS reads it; index_k_with_scale_buffer keeps fp8 keys.
-        return self.index_head_dim
+        # GetKAndS uses the physical key width, excluding its four scale bytes.
+        return self.index_head_dim // 2 if self.use_fp4_indexer else self.index_head_dim
 
     def __init__(
         self,
@@ -824,6 +836,19 @@ class DeepSeekV4IndexerPool(KVCache):
         payload = buf[page, payload_cols].view(torch.int8)  # [n, 64]
         scales = buf[page, scale_cols].contiguous().view(torch.int32).squeeze(-1)
         return payload, scales
+
+    def get_index_k_int8(
+        self, layer_id: int, slots: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """INT8 rows at `slots`: (payload int8 [n, 128], fp32 scales [n]),
+        from the page layout [page_size * 128 payload | page_size * 4 scale]."""
+        from sglang.kernels.ops.attention.dsv4.int8_indexer import gather_int8_index_k
+
+        assert not self.use_fp4_indexer, (
+            "int8 readback only applies to the non-fp4 132-byte layout"
+        )
+        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        return gather_int8_index_k(buf, slots, self.page_size)
 
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None
@@ -1927,6 +1952,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ``global_page_size`` is the model-wide logical page size, as for
         :meth:`_make_kv_pool`."""
         if force_fp4:
+            use_fp4 = True
+            if is_sail():
+                from sglang.srt.hardware_backend.sail.dsv4.config import (
+                    use_dsv41_int8_indexer,
+                )
+
+                use_fp4 = not use_dsv41_int8_indexer()
             pool = DeepSeekV4IndexerPool(
                 size,
                 page_size,
@@ -1935,7 +1967,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 layer_num,
                 device,
                 enable_memory_saver,
-                use_fp4_indexer=True,
+                use_fp4_indexer=use_fp4,
                 global_page_size=global_page_size,
             )
             # The dsv41 low-ratio indexer rounds to nearest even (reference rounding).
@@ -2291,6 +2323,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.wait_layer_transfer(layer_id)
         compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
         return self._indexer_pool(compress_ratio).get_index_k_fp4(
+            compress_layer_id, slots
+        )
+
+    def get_low_ratio_index_k_int8(
+        self, layer_id: int, slots: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """INT8 index-K rows at `slots`: (payload int8 [n, 128], fp32 scales [n])."""
+        self.wait_layer_transfer(layer_id)
+        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        return self._indexer_pool(compress_ratio).get_index_k_int8(
             compress_layer_id, slots
         )
 

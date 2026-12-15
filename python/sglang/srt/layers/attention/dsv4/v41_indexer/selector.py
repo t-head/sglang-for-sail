@@ -122,6 +122,12 @@ class TopKSelector:
         """Each row's top-k positions among its first ``lens`` columns; ``plan``, the
         top-k v2 plan of ``lens``, is read by sgl-kernel only."""
         if self.backend.is_sgl_kernel():
+            if plan is None:
+                from sglang.srt.utils import is_sail
+
+                if is_sail():
+                    topk_transform_paged(scores, lens, None, out, 1)
+                    return
             assert plan is not None, "sgl-kernel raw top-k needs the top-k v2 plan"
             topk_transform_paged_v2(scores, lens, None, out, 1, plan)
             return

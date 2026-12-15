@@ -5,6 +5,7 @@ DeepGEMM sparse table (``sparse_table``) or dense block ids (``dense_blocks``)."
 from __future__ import annotations
 
 import functools
+import logging
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -17,6 +18,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     index_weights_dtype,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils.device import is_sail
 
 from .full_topk import FullTopKIndexer
 from .selector import TopKSelector
@@ -33,6 +35,8 @@ from .types import (
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "CandidateMetadata",
     "CapturedPrefillInputs",
@@ -44,6 +48,7 @@ __all__ = [
     "RowShard",
     "TopKSelector",
     "has_dense_fp4_indexer",
+    "has_dense_int8_indexer",
     "is_sm100",
     "is_sm100_or_newer",
     "make_candidate_indexer",
@@ -68,19 +73,42 @@ def is_sm100_or_newer() -> bool:
     return current_arch().is_sm_at_least(10)
 
 
+def use_deep_gemm_fp4_indexer() -> bool:
+    return is_sail() or is_sm100_or_newer()
+
+
 @functools.cache
 def has_dense_fp4_indexer() -> bool:
     if not torch.cuda.is_available() or torch.version.cuda is None:
         return False
     try:
         import deep_gemm
-    except ImportError:
+    except (ImportError, OSError, RuntimeError):
         return False
     return hasattr(deep_gemm, "fp8_fp4_mqa_logits")
 
 
 @functools.cache
+def has_dense_int8_indexer() -> bool:
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        return False
+    try:
+        import deep_gemm
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return callable(getattr(deep_gemm, "int8_mqa_logits", None))
+
+
+@functools.cache
 def _use_deep_gemm_prefill() -> bool:
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.dsv4.config import (
+            use_dsv41_int8_indexer,
+        )
+
+        if use_dsv41_int8_indexer():
+            return has_dense_int8_indexer()
+        return has_dense_fp4_indexer()
     return is_sm100_or_newer() and has_dense_fp4_indexer()
 
 
@@ -101,9 +129,17 @@ def make_full_topk_indexer(
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
     # reproduces the DeepGEMM path: bf16 head weights, 32 or 64 index heads, a supported top-k.
     # It fuses its own selection, so FlashInfer keeps the dense path.
+    use_int8 = False
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.dsv4.config import (
+            use_dsv41_int8_indexer,
+        )
+
+        use_int8 = use_dsv41_int8_indexer()
     use_prefill_lite_topk = (
         selector.backend.is_sgl_kernel()
         and envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
+        and not use_int8
         and _use_deep_gemm_prefill()
         and is_fp4_indexer_supported()
         and index_weights_dtype() == torch.bfloat16
@@ -114,7 +150,7 @@ def make_full_topk_indexer(
         token_to_kv_pool=token_to_kv_pool,
         req_to_token=req_to_token,
         use_deep_gemm_prefill=_use_deep_gemm_prefill() or _use_sm90_prefill_scores(),
-        use_deep_gemm_decode=is_sm100_or_newer(),
+        use_deep_gemm_decode=use_deep_gemm_fp4_indexer(),
         selector=selector,
         use_prefill_lite_topk=use_prefill_lite_topk,
     )
@@ -128,6 +164,8 @@ def make_candidate_indexer(
     candidate_topk_blocks: int,
     candidate_block_size: int,
     selector: TopKSelector,
+    index_n_heads: int | None = None,
+    index_head_dim: int | None = None,
 ) -> Tuple[PrefillCandidates, DecodeCandidates]:
     from sglang.srt.runtime_context import get_parallel
 
@@ -154,7 +192,32 @@ def make_candidate_indexer(
     # paged sparse mqa-logits, whose kernels assert arch == 10, so widening
     # this gate would only turn the dense-blocks fallback into a startup
     # RuntimeError on SM120 (see #49173).
-    if not is_sm100() or candidate_topk_blocks <= 0:
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+            supports_sail_candidate_sparse_table,
+        )
+
+        supports_sparse = supports_sail_candidate_sparse_table(
+            token_to_kv_pool,
+            index_n_heads=index_n_heads,
+            index_head_dim=index_head_dim,
+        )
+    else:
+        supports_sparse = is_sm100()
+    if not supports_sparse or candidate_topk_blocks <= 0:
+        return dense_blocks, dense_blocks
+    if (
+        candidate_block_size != 8
+        or candidate_topk_blocks % 4 != 0
+        or candidate_topk_blocks > 2048
+    ):
+        logger.warning(
+            "Sparse candidate indexer requires block_size=8 and "
+            "topk_blocks in (0, 2048] divisible by 4 (got block_size=%d, "
+            "topk_blocks=%d); falling back to dense blocks.",
+            candidate_block_size,
+            candidate_topk_blocks,
+        )
         return dense_blocks, dense_blocks
 
     from sglang.srt.layers.deep_gemm_wrapper.configurer import (
@@ -162,6 +225,12 @@ def make_candidate_indexer(
     )
 
     if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
+        if is_sail():
+            logger.warning(
+                "Candidate indexer requested but DeepGEMM has no paged sparse MQA "
+                "logits API; falling back to dense blocks."
+            )
+            return dense_blocks, dense_blocks
         raise RuntimeError(
             "the candidate indexer needs DeepGEMM's paged sparse MQA logits "
             "(sgl-deep-gemm >= 0.2.0 with SGLANG_ENABLE_JIT_DEEPGEMM on)"

@@ -86,3 +86,10 @@ register_kernel(
         ),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="kvcache.dequantize_k_cache_paged_cuda",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.kvcache.dsv4_dequant:dequantize_k_cache_paged_cuda",
+    )
+)

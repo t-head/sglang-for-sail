@@ -5,7 +5,12 @@
 
 #include <sgl_kernel/quantization/fp8.cuh>
 
-#ifndef USE_ROCM
+// SAIL (hgcc) has no e2m1 intrinsics either, so it shares ROCm's software path.
+#if defined(USE_ROCM) || defined(USE_SAIL) || defined(__HGGCCC__)
+#define SGL_SOFTWARE_E2M1
+#endif
+
+#ifndef SGL_SOFTWARE_E2M1
 #include <cuda_fp4.h>
 #endif
 
@@ -19,7 +24,7 @@ namespace device::fp4 {
 constexpr float kMax = 6.0f;
 /// `6 * 2^-126`, the amax floor `fp4_fake_quant.fake_quant_fp4` clamps to.
 constexpr float kAmaxFloor = 6.0f * 1.1754943508222875e-38f;
-#ifdef USE_ROCM
+#ifdef SGL_SOFTWARE_E2M1
 /// \brief `cvt.rn.satfinite.e2m1x2.f32` for one value, in software: RNE onto the
 /// e2m1 grid {0, .5, 1, 1.5, 2, 3, 4, 6}, saturated at 6, sign kept (also for -0).
 SGL_DEVICE uint32_t e2m1_code(float x) {
@@ -59,7 +64,7 @@ SGL_DEVICE fp32x2_t block_scale(float amax) {
 /// scaling clears negative zero to match `torch.sign(0) == 0` in `fp4_fake_quant.round_fp4`.
 SGL_DEVICE fp32x2_t fake_quant_x2(fp32x2_t x, float scale, float inv_scale) {
   const fp32x2_t scaled{__fmaf_rn(x.x, inv_scale, 0.0f), __fmaf_rn(x.y, inv_scale, 0.0f)};
-#ifdef USE_ROCM
+#ifdef SGL_SOFTWARE_E2M1
   const fp32x2_t grid{e2m1_value(e2m1_code(scaled.x)), e2m1_value(e2m1_code(scaled.y))};
 #else
   const auto code = __nv_cvt_float2_to_fp4x2(scaled, __NV_E2M1, cudaRoundNearest);

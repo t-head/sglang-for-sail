@@ -381,6 +381,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.topk_transform_candidates",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_candidates",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.step5_dsa_sparse_attention",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.step5_dsa_sparse_attention:step5_dsa_sparse_attention",
