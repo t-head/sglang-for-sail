@@ -69,6 +69,7 @@ class TestPPUCISuite(CustomTestCase):
                 "kernels/ops/activation/test_silu_and_mul_post_per_token_quant_fp8.py",
                 "kernels/ops/activation/test_silu_and_mul_post_quant_mxfp4.py",
                 "kernels/ops/activation/test_situ_and_mul.py",
+                "kernels/ops/attention/test_sail_minimax_msa_kernels.py",
                 "kernels/ops/moe/test_mask_topk_ids_to_int64.py",
                 "kernels/ops/quantization/test_sail_mxfp4.py",
             ],
