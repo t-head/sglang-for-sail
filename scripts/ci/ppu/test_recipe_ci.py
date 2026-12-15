@@ -12700,7 +12700,20 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 "success",
                 0,
                 "330",
-                "exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh",
+                "timeout --signal=TERM --kill-after=30s 7200s ",
+            ),
+            (
+                "multi_model_sanity",
+                {
+                    "TIER": "model_sanity",
+                    "RECIPE_NNODES": "2",
+                    "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                },
+                "succeeded",
+                "success",
+                0,
+                "330",
+                "timeout --signal=TERM --kill-after=30s 7200s ",
             ),
             (
                 "bad_queue_timeout",
@@ -12714,6 +12727,30 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             (
                 "bad_exec_timeout",
                 {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
+                "",
+                "skipped",
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_model_sanity_queue_timeout",
+                {
+                    "TIER": "model_sanity",
+                    "PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "0",
+                },
+                "",
+                "skipped",
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_model_sanity_exec_timeout",
+                {
+                    "TIER": "model_sanity",
+                    "PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "abc",
+                },
                 "",
                 "skipped",
                 1,
@@ -12776,7 +12813,14 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     continue
                 self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
                 self.assertEqual(outputs["timeout_minutes"], exp_queue_min)
+                self.assertEqual(outputs["execution_timeout_minutes"], "")
                 self.assertTrue(outputs["command"].startswith(exp_cmd_prefix))
+                expected_label = (
+                    "Model sanity" if tier == "model_sanity" else "Fast sanity"
+                )
+                self.assertIn(
+                    f"{expected_label} queue time exceeded ", outputs["command"]
+                )
 
                 raw_dir = sorted(
                     Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
@@ -13629,7 +13673,7 @@ exit 0
             root = Path(raw_root).resolve()
             staging = root / "staging"
             staging.mkdir(mode=0o700)
-            ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
+            ws, runner_temp, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
             shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
@@ -13725,6 +13769,85 @@ exit 0
             out3 = _parse_github_output(gh_out)
             self.assertEqual(out3["timeout_minutes"], "90")
             self.assertEqual(out3["execution_timeout_minutes"], "30")
+
+            # model_sanity reuses the same split forwarding contract with single/multi-node budgets.
+            import hashlib
+
+            ew = ws / "evalscope-wheels"
+            ew.mkdir(parents=True, exist_ok=True)
+            (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8")
+            whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
+            (ew / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n", encoding="utf-8")
+            for extra_env, exp_queue, exp_exec in (
+                ({}, "210", "120"),
+                (
+                    {
+                        "PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "200",
+                        "PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "130",
+                    },
+                    "200",
+                    "130",
+                ),
+                (
+                    {
+                        "RECIPE_NNODES": "2",
+                        "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                        "PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "180",
+                        "PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "150",
+                    },
+                    "180",
+                    "150",
+                ),
+            ):
+                (ws / ".ppu-infra/cluster-run/scripts").mkdir(
+                    parents=True, exist_ok=True
+                )
+                (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
+                    f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+                    encoding="utf-8",
+                )
+                action_yml.write_text(
+                    "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
+                    encoding="utf-8",
+                )
+                gh_out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env={
+                        **env,
+                        "TIER": "model_sanity",
+                        "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true",
+                        **extra_env,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = _parse_github_output(gh_out)
+                self.assertEqual(out["timeout_minutes"], exp_queue)
+                self.assertEqual(out["execution_timeout_minutes"], exp_exec)
+                self.assertTrue(
+                    out["command"].startswith(
+                        f"timeout --signal=TERM --kill-after=30s {int(exp_exec) * 60}s "
+                    )
+                )
+                self.assertIn(
+                    f"Model sanity queue time exceeded {exp_queue}m budget",
+                    out["command"],
+                )
+                ctx = json.loads(
+                    (runner_temp / "ppu-cluster-context.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(ctx["queue_timeout_minutes"], exp_queue)
+                self.assertEqual(ctx["exec_timeout_minutes"], exp_exec)
 
     def test_interrupted_finalize_cleanup_preserves_logs_and_context_for_retry(self):
         result = dict(fast_result(), model="glm-5.3")
