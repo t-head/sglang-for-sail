@@ -1041,6 +1041,8 @@ class Envs:
     # staging_buffer.py once Triton kernels are fully validated in production.
     SGLANG_STAGING_USE_TORCH = EnvBool(False)
     SGLANG_MOONCAKE_CUSTOM_MEM_POOL = EnvStr(None)
+    # Opt into groups-first startup without selecting a custom memory pool.
+    SGLANG_DEFER_MOONCAKE_TRANSFER_ENGINE_INIT = EnvBool(False)
     SGLANG_ENABLE_MOONCAKE_KV_HEAD_SLICE_PACKING = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_MOONCAKE_PACK_KV_HEAD_SLICES"
     )

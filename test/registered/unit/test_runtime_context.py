@@ -2687,6 +2687,70 @@ class TestTheParallelPhase(CustomTestCase):
                 bootstrap.init_parallel_runtime(**kwargs)
         self.assertIn("ran twice", str(caught.exception))
 
+    def test_shared_mooncake_engine_startup_order(self):
+        from sglang.srt.distributed import bootstrap
+        from sglang.srt.environ import envs
+
+        server_args = ServerArgs(model_path="dummy", device="cpu", tp_size=2)
+        reset_context()
+        self.addCleanup(reset_context)
+        self.addCleanup(bootstrap.reset_parallel_initialised)
+        publish(server_args, role="test", ranks=SpawnRanks(world_rank=0))
+
+        engine_first = ["engine", "groups", "warmup"]
+        groups_first = ["groups", "engine", "warmup"]
+        for pool, defer, backend, expected in (
+            (None, "", "gloo", engine_first),
+            (None, "1", "gloo", groups_first),
+            (None, "0", "gloo", engine_first),
+            ("BAREX", "0", "gloo", groups_first),
+            ("NVLINK", "0", "gloo", engine_first),
+            (None, "1", "mooncake", engine_first),
+            ("BAREX", "1", "mooncake", engine_first),
+        ):
+            calls = []
+            bootstrap.reset_parallel_initialised()
+            with (
+                self.subTest(pool=pool, defer=defer, backend=backend),
+                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override(pool),
+                envs.SGLANG_DEFER_MOONCAKE_TRANSFER_ENGINE_INIT.override(defer),
+                patch.object(bootstrap, "is_npu", return_value=False),
+                patch.object(bootstrap, "_resolve_backend", return_value=backend),
+                patch.object(
+                    bootstrap, "_resolve_dist_init_method", return_value="env://"
+                ),
+                patch.object(bootstrap, "_set_all_reduce_flags"),
+                patch.object(bootstrap, "_bind_threads_if_cpu", return_value=None),
+                patch.object(bootstrap, "_init_cpu_threads_env"),
+                patch.object(bootstrap, "monkey_patch_p2p_access_check"),
+                patch.object(
+                    bootstrap,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        comm=SimpleNamespace(pre_warm_nccl=True)
+                    ),
+                ),
+                patch.object(
+                    bootstrap,
+                    "_init_parallel_groups",
+                    side_effect=lambda **_: calls.append("groups"),
+                ),
+                patch.object(
+                    bootstrap,
+                    "maybe_init_shared_mooncake_transfer_engine",
+                    side_effect=lambda **_: calls.append("engine"),
+                ),
+                patch.object(
+                    bootstrap,
+                    "_prewarm_nccl",
+                    side_effect=lambda: calls.append("warmup"),
+                ),
+            ):
+                bootstrap.init_parallel_runtime(
+                    server_args=server_args, device="cpu", dist_port=12345
+                )
+                self.assertEqual(calls, expected)
+
     def test_every_publisher_that_builds_a_runner_runs_the_phase(self):
         import ast as _ast
 
