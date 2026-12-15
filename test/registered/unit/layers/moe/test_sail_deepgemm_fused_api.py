@@ -31,6 +31,18 @@ register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 class TestDeepGemmMaskedActivationContract(CustomTestCase):
+    def test_masked_w4a8_rejects_single_batch_overlap(self):
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_module
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        runner = ep_module.SailDeepGemmEpRunnerCore(MoeRunnerConfig())
+        with self.assertRaisesRegex(NotImplementedError, "W4A8 masked"):
+            runner._run_w4a8_gemm(
+                SimpleNamespace(use_masked_gemm=True),
+                None,
+                {"down_gemm_overlap_args": object()},
+            )
+
     def test_oai_validation_and_unsupported_mxfp4_fail_before_launch(self):
         """Invalid activation combinations must raise instead of degrading to plain
         SiLU or writing a wrong FP4 layout."""
@@ -1290,6 +1302,88 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                 )
                 torch.testing.assert_close(source, torch.ones_like(source))
                 self.assertEqual(stages, ["fused1" if fused else "nopad1", "nopad2"])
+
+    def test_w4a8_tp_fused_and_nopad_use_fp8_and_both_inverse_scales(self):
+        from sglang.kernels.ops.quantization import fp8_kernel
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        source = torch.zeros((2, 128), dtype=torch.bfloat16)
+        ids = torch.tensor([[0], [0]], dtype=torch.int32)
+        weights = torch.ones_like(ids, dtype=torch.float32)
+        fp8 = torch.empty_like(source, dtype=torch.float8_e4m3fn)
+        scale = torch.tensor([[0.5], [0.25]])
+        down = torch.zeros((2, 64), dtype=torch.float8_e4m3fn)
+        down_scale = torch.tensor([[0.125], [0.0625]])
+        counts = torch.tensor([2], dtype=torch.int32)
+        inverse = torch.arange(2, dtype=torch.int32).view_as(ids)
+        experts = torch.zeros(2, dtype=torch.int32)
+        quant_info = tp.SailDeepGemmW4A8QuantInfo(
+            w13_weight=torch.empty((1, 128, 64), dtype=torch.uint8),
+            w2_weight=torch.empty((1, 128, 64), dtype=torch.uint8),
+            w13_scale=torch.empty((1, 128, 4), dtype=torch.uint8),
+            w2_scale=torch.empty((1, 128, 4), dtype=torch.uint8),
+            inv_scales=(2.0, 4.0),
+        )
+        for fused in (False, True):
+            for activation in ("situ", "silu"):
+                dg = SimpleNamespace(
+                    ActivationMode=SimpleNamespace(SITU="situ", SILU="silu"),
+                    QuantMode=SimpleNamespace(FP8_CHANNEL="channel"),
+                )
+                with (
+                    self.subTest(fused=fused, activation=activation),
+                    envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(fused),
+                    patch.dict(sys.modules, {"deep_gemm": dg}),
+                    patch.object(
+                        fp8_kernel,
+                        "sglang_per_token_quant_fp8",
+                        return_value=(fp8, scale),
+                    ) as quantize,
+                    patch.object(
+                        dg,
+                        "activation_and_mul",
+                        return_value=(down, down_scale),
+                        create=True,
+                    ) as act,
+                    patch.object(
+                        tp,
+                        "deepgemm_moe_permute",
+                        return_value=(fp8, scale, experts, inverse, counts),
+                    ) as permute,
+                    patch.object(
+                        tp,
+                        "grouped_gemm_nt_f8f4bf16_fused",
+                        return_value=(counts, inverse.flatten(), experts),
+                    ) as fused_gemm,
+                    patch.object(tp, "grouped_gemm_nt_f8f4bf16_nopad") as nopad_gemm,
+                    patch.object(tp, "ep_gather") as gather,
+                ):
+                    tp.fused_experts_none_to_deep_gemm(
+                        SimpleNamespace(
+                            hidden_states=source, topk_output=(weights, ids, None)
+                        ),
+                        quant_info,
+                        MoeRunnerConfig(activation=activation),
+                    )
+                quantize.assert_called_once_with(source)
+                self.assertEqual(permute.call_count, int(not fused))
+                self.assertEqual(fused_gemm.call_count, int(fused))
+                self.assertEqual(nopad_gemm.call_count, 1 if fused else 2)
+                first = fused_gemm.call_args if fused else nopad_gemm.call_args_list[0]
+                self.assertIs(first.args[0], fp8)
+                self.assertIs(first.args[1], scale)
+                self.assertEqual(first.kwargs["inv_scale"], 2.0)
+                self.assertEqual(act.call_args.args[:2], (activation, "channel"))
+                self.assertEqual(nopad_gemm.call_args.args[0].shape, source.shape)
+                self.assertIs(nopad_gemm.call_args.args[1], down_scale)
+                self.assertIs(nopad_gemm.call_args.args[5], experts)
+                self.assertIs(nopad_gemm.call_args.args[6], counts)
+                self.assertEqual(nopad_gemm.call_args.kwargs["inv_scale"], 4.0)
+                torch.testing.assert_close(
+                    gather.call_args.kwargs["input_index"], inverse
+                )
 
     def test_w4a4_tp_passes_native_activation_and_scales_to_gemm2(self):
         """Both TP layouts must preserve the native MXFP4 values and MN-major scales."""
