@@ -75,6 +75,15 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="attention.ppu_fused_neox_fp4_index_q",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.ppu_index_q:pack_q",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.kda_qwen38_qsa_sm121",
         backend=KernelBackend.KDA,
         target=("sglang.kernels.kda_kernels.qwen38_qsa_sm121:qwen38_qsa_sm121"),
