@@ -588,3 +588,15 @@ register_kernel(
         ),
     )
 )
+
+
+register_kernel(
+    KernelSpec(
+        op="attention.mark_ppu_mla_request_pages",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.ppu_mla_request_pages:mark_request_pages",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
