@@ -18,6 +18,55 @@ class TestSailBackendFallbacks(CustomTestCase):
     def setUp(self):
         self.enterContext(get_context().override_server_args())
 
+    def test_attn_res_sail_requires_matching_platform_and_sm(self):
+        """A matching CUDA architecture alone must not select the SAIL path."""
+        from sglang.srt.layers.attn_residual import AttnResidual
+
+        x = torch.ones((1, 7168), dtype=torch.bfloat16)
+        proj = SimpleNamespace(weight=x)
+        norm = Mock(weight=x[0], variance_epsilon=1e-6, return_value=sentinel.generic)
+        for sail, sm, expected in (
+            (False, 89, sentinel.generic),
+            (False, 100, sentinel.generic),
+            (True, 75, sentinel.generic),
+            (True, 80, sentinel.fused),
+            (True, 86, sentinel.fused),
+            (True, 89, sentinel.fused),
+            (True, 90, sentinel.fused),
+            (True, 100, sentinel.fused),
+        ):
+            with (
+                self.subTest(sail=sail, sm=sm),
+                override_platform(is_sail=sail, device_sm=sm),
+                patch(
+                    "sglang.kernels.ops.attention.attn_res_sail.attn_res_sail",
+                    return_value=(sentinel.fused, x),
+                ),
+            ):
+                residual = AttnResidual(x, block_num=1)
+                out, prefix = residual.forward(x, None, proj, norm, norm, write=True)
+                self.assertIs(out, expected)
+                self.assertIs(prefix, x)
+                self.assertEqual(residual.num_valid_blocks, 1)
+
+    def test_attn_res_sail_registry_sm_bounds(self):
+        from sglang.kernels.registry import registry
+        from sglang.kernels.spec import KernelBackend, PlatformInfo
+
+        spec = registry.get_backend("attention.attn_res_sail", KernelBackend.TRITON)
+        for major, minor, expected in (
+            (7, 5, False),
+            (8, 0, True),
+            (8, 6, True),
+            (8, 9, True),
+            (9, 0, True),
+            (10, 0, True),
+        ):
+            with self.subTest(sm=(major, minor)):
+                self.assertEqual(
+                    spec.is_available(PlatformInfo("cuda", major, minor)), expected
+                )
+
     def test_kda_packed_decode_keeps_lower_bound_and_replay_on_triton(self):
         from sglang.srt.hardware_backend.sail.attention.kda_triton import (
             SailTritonKDAKernel,

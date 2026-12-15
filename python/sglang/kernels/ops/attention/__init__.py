@@ -319,6 +319,12 @@ for _mod, _fn, _backend, _device in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, CapabilityRequirement.CUDA),
     ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, CapabilityRequirement.HIP),
     (
+        "attn_res_sail",
+        "attn_res_sail",
+        KernelBackend.TRITON,
+        CapabilityRequirement.cuda(min_sm=(8, 0)),
+    ),
+    (
         "kda_decode_mtp",
         "fused_kda_decode_mtp_dspark",
         KernelBackend.CUTE_DSL,
