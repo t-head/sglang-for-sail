@@ -79,7 +79,10 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStatePacker,
 )
-from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.cp_decode_attn_tp import (
+    DSA_V32_ARCH,
+    get_cp_decode_attn_tp_ctx,
+)
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
@@ -2103,6 +2106,10 @@ class DeepseekV2AttentionMLA(
         self.quant_config = quant_config
         self.is_nextn = is_nextn
         attn_tp_size = get_parallel().attn_tp_size
+        self._v32_cp_decode_attn_tp = (
+            get_parallel().enable_cp_decode_attn_tp
+            and (getattr(config, "architectures", None) or (None,))[0] == DSA_V32_ARCH
+        )
         self.use_dsa = is_deepseek_dsa(config)
         self.dcp_size = (
             1 if (is_nextn and self.use_dsa) else get_parallel().attn_dcp_size
@@ -2322,7 +2329,13 @@ class DeepseekV2AttentionMLA(
 
     @contextmanager
     def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
-        if self.q_lora_rank is None:
+        if self.q_lora_rank is None or (
+            self._v32_cp_decode_attn_tp
+            and not (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
             yield
             return
         tensor_attrs = [
@@ -2337,6 +2350,7 @@ class DeepseekV2AttentionMLA(
             [self.q_b_proj, self.o_proj],
             tensor_attrs=tensor_attrs,
             radix_attn=self.attn_mqa,
+            channelwise_fp8=self._v32_cp_decode_attn_tp,
         ):
             if ctx.use_decode_attn_tp:
                 orig_num_local_heads = self.num_local_heads

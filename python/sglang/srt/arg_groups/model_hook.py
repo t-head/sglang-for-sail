@@ -195,6 +195,7 @@ def handle_model_specific_adjustments(server_args: Any):
     if cfg.enable_cp_decode_attn_tp:
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
+            DSA_V32_ARCH,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
@@ -203,6 +204,29 @@ def handle_model_specific_adjustments(server_args: Any):
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."
+            )
+        if model_arch == DSA_V32_ARCH and not (
+            get_platform().is_ppu
+            and cfg.enable_prefill_cp
+            and cfg.cp_strategy == "interleave"
+            and cfg.tp_size == cfg.attn_cp_size == 2
+            and cfg.attn_dp_size == cfg.dcp_size == cfg.pp_size == cfg.ep_size == 1
+            and cfg.disaggregation_mode == "null"
+            and not cfg.enable_two_batch_overlap
+            and is_deepseek_dsa(hf_config)
+            and hf_config.num_attention_heads == 128
+            and getattr(hf_config, "q_lora_rank", None) is not None
+            and cfg.quantization == "mxfp4"
+            and cfg.kv_cache_dtype == "fp8_e4m3"
+            and cfg.page_size == 64
+            and cfg.dsa_prefill_backend in ("flashmla_sparse_q8", "flashmla_kv")
+            and cfg.dsa_decode_backend == "flashmla_kv"
+        ):
+            raise ValueError(
+                "DSA V3.2 CP decode TP requires PPU TP2/CP2 interleave, "
+                "EP1/DP1/DCP1/PP1, colocated execution without two-batch overlap, "
+                "128 attention heads, MXFP4 with channelwise FP8 projections, page64 "
+                "FP8 KV, and FlashMLA."
             )
 
     decision_config = model_config.decision_config

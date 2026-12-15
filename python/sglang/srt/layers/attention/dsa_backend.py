@@ -116,6 +116,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.cp_decode_attn_tp import DSA_V32_ARCH
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
@@ -706,7 +707,16 @@ class DeepseekSparseAttnBackend(
             deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
-        self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
+        flashmla_decode_heads = self.num_q_heads
+        if (
+            get_parallel().enable_cp_decode_attn_tp
+            and not model_runner.is_draft_worker
+            and hf_config.architectures[0] == DSA_V32_ARCH
+        ):
+            # Capture, replay and eager Verify use the same head count as the
+            # model's sliced decode weights. Prefill keeps the full CP layout.
+            flashmla_decode_heads //= get_parallel().attn_cp_size
+        self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(flashmla_decode_heads)
         # trtllm (Kimi-K3.1): fp8 q built by one fused concat-cast into a buffer
         # whose pad heads stay zero; under sharded DCP decode attends with the
         # gathered heads over this rank's KV and returns a partial for the merge.
