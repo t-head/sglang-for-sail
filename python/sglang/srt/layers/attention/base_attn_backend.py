@@ -66,6 +66,8 @@ class AttentionBackend(ABC):
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
 
+    # The backend builds metadata for aligned tail rows and handles them itself.
+    handles_padded_extend: bool = False
     supports_ragged_verify_graph: bool = False
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.

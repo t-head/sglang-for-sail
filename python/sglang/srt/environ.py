@@ -765,6 +765,16 @@ class Envs:
     # - Source builds with a missing or unusable Rust toolchain.
     # This also applies when Rust is explicitly selected.
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
+    # Opt in to loading-time FP8 quantization of checkpoint BF16 MoE experts.
+    # Step5-Preview keeps its last three routed-expert layers in BF16.
+    SGLANG_STEP5_QUANTIZE_BF16_MOE = EnvBool(False)
+    # Route Step5 H8/H16 sparse prefill through the V900P CuTe kernels while the
+    # existing Triton path stays the default and the fallback.
+    SGLANG_STEP5_PPU_CUTE_PREFILL = EnvBool(False)
+    # Force every Step5 CuTe dispatch (qknorm, union, sparse prefill and sparse
+    # decode) onto Triton. Decode benchmarks set this so the prefill phase of
+    # the same run also stays on Triton.
+    SGLANG_STEP5_PPU_TRITON = EnvBool(False)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBoolWithAlias(
@@ -1518,7 +1528,7 @@ class Envs:
     # ===================================================================
     # DeepGEMM Mega MoE
     # ===================================================================
-    SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(16384)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
@@ -1791,6 +1801,11 @@ class Envs:
     SGLANG_DSV4_FP4_EXPERTS = EnvBool(True)
     # Set True to dequantize the FP4 experts to FP8 at runtime
     SGLANG_DSV4_FP4_DEQUANT = EnvBool(False)
+    # PPU SM90 only: keep the mxfp4 experts packed and run MoE as true W4A8
+    # (FP8 activations x FP4 weights) through DeepGEMM's m-grouped masked
+    # A8W4 kernel. Mutually exclusive with SGLANG_DSV4_FP4_DEQUANT, which
+    # upconverts the weights instead; DEQUANT wins when both are set.
+    SGLANG_SAIL_DSV4_W4A8 = EnvBool(False)
     # DeepSeek-V4 default when a request carries no reasoning_effort: a
     # deepseek-recipe tier name; unset -> deepseek-recipe's default.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")
@@ -1904,6 +1919,20 @@ class Envs:
     # candidate structure (block maxima, then only the kept blocks) instead of a
     # full-width pass. 0 restores the dense top-k for A/B.
     SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(True)
+    # Run the DeepSeek-V4.1 ratio-1/2 prefill indexer on the torch path instead
+    # of the DeepGEMM dense fp4 logits kernel (test oracle / fallback).
+    SGLANG_DSV41_TORCH_PREFILL_INDEXER = EnvBool(False)
+    # Score the published candidate blocks with DeepGEMM's contiguous sparse MQA
+    # logits instead of dense per-request scoring (PPU PPU1.7 kernels).
+    SGLANG_SAIL_DSV41_DEEP_GEMM_SPARSE_MQA = EnvBool(True)
+    # Carry the candidates of the ratio-1/2 index layers in DeepGEMM's paged
+    # sparse table (decode scores only the published blocks); off keeps dense
+    # block ids. Only consulted on PPU; SM100 always uses the sparse table.
+    SGLANG_SAIL_DSV41_DEEP_GEMM_PAGED_SPARSE_MQA = EnvBool(True)
+    # DeepSeek-V4.1 ratio-1/2 decode index logits kernel: "deepgemm" (default)
+    # scores with DeepGEMM's paged fp4 logits, "triton" with the in-tree Triton
+    # paged kernel. Any other value keeps the DeepGEMM default.
+    SGLANG_SAIL_DSV41_DECODE_INDEXER = EnvStr("deepgemm")
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
@@ -1943,6 +1972,12 @@ class Envs:
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
+    # Opt-in MegaAttention CP prefill: requires PPU SM90, DeepSeek-V4.1, an
+    # explicit sparse prefill opt-in, and the FlashMLA fused prefill binding.
+    SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL = EnvBool(False)
+    # Fused inverse RoPE and FP8 WO-A with BF16 source weights (FP8_WO_A_GEMM=0).
+    SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL = EnvBool(False)
+    SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE = EnvBool(False)
     # ROCm gfx950: fuse inverse-RoPE into the wo_a mxfp8 quant (aiter
     # inverse_rope_group_quant) instead of a separate fused_rope_inplace + Triton
     # quant. Off by default; requires SGLANG_OPT_FP8_WO_A_GEMM and the aiter op.
@@ -2298,8 +2333,12 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16 = EnvBool(False)
     # Opt into the direct MXFP4 W4A16 MMA weight layout instead of VALU.  # codespell:ignore
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
-    # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
-    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Opt into MXFP4 W4A8 (fp8xfp4) MoE/MegaMoE; unset selects the native
+    # MXFP4 x MXFP4 (fp4xfp4) PPU path. Replaces the retired
+    # SGLANG_PPU_DSV4_W4A8 selector.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_PPU_DSV4_W4A8"
+    )
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
@@ -2340,6 +2379,9 @@ class Envs:
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # Fuse the DeepSeek-V4.1 gate GEMM with its sqrtsoftplus top-k routing through
+    # DeepGEMM's bf16_mega_gate kernel (PPU SM90 + deep_gemm MoE runner only).
+    SGLANG_SAIL_USE_MEGA_GATE = EnvBool(True)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.

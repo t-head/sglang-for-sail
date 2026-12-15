@@ -55,6 +55,11 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
+from sglang.srt.layers.quantization.unquant import (
+    _is_k_major_bf16_dense,
+    _sail_bf16_dense_enabled,
+    _sail_bf16_dense_linear,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
 from sglang.srt.model_executor.forward_batch_info import (
@@ -143,66 +148,6 @@ def _trace_e2e_logits(stage: str, **fields) -> None:
         rank = "rank=unknown"
     details = " ".join(f"{key}={value}" for key, value in fields.items())
     print(f"SGLANG_TRACE_LOGITS_E2E {rank} stage={stage} {details}", flush=True)
-
-
-def _has_lm_head_runtime_attrs(lm_head, attr_names: Tuple[str, ...]) -> bool:
-    return all(hasattr(lm_head, attr_name) for attr_name in attr_names)
-
-
-def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
-    if (
-        quant_method is None
-        or not hasattr(lm_head, "weight")
-        or not callable(getattr(quant_method, "apply", None))
-    ):
-        return False
-
-    method_name = type(quant_method).__name__
-    if method_name in _UNQUANTIZED_LM_HEAD_METHODS:
-        return False
-
-    # A shared target lm_head can retain the draft's stale ModelOpt method; use it
-    # only when the runtime tensor layout matches that method.
-    if method_name == "ModelOptFp4LinearMethod":
-        if lm_head.weight.dtype == torch.int32 and _has_lm_head_runtime_attrs(
-            lm_head,
-            (
-                "weight_scale",
-                "weight_global_scale",
-                "workspace",
-                "input_size_per_partition",
-                "output_size_per_partition",
-            ),
-        ):
-            return True
-        return lm_head.weight.dtype == torch.uint8 and _has_lm_head_runtime_attrs(
-            lm_head,
-            (
-                "weight_scale_interleaved",
-                "alpha",
-                "input_scale_inv",
-                "input_size_per_partition",
-                "output_size_per_partition",
-            ),
-        )
-    if method_name == "ModelOptNvFp4A16LinearMethod":
-        return lm_head.weight.dtype == torch.int32 and _has_lm_head_runtime_attrs(
-            lm_head,
-            (
-                "weight_scale",
-                "weight_global_scale",
-                "workspace",
-                "input_size_per_partition",
-                "output_size_per_partition",
-            ),
-        )
-    if method_name == "ModelOptFp8LinearMethod":
-        return (
-            lm_head.weight.dtype == torch.float8_e4m3fn
-            and _has_lm_head_runtime_attrs(lm_head, ("weight_scale", "input_scale"))
-        )
-
-    return True
 
 
 # FlashInfer autotune skips the unprofiled LM-head all-gather; its
@@ -472,10 +417,19 @@ class LogitsProcessor(nn.Module):
         return_full_logits: bool = False,
         *,
         enable_multimem_all_gather: bool = True,
+        valid_vocab_size: Optional[int] = None,
     ):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
+        if valid_vocab_size is not None and (
+            type(valid_vocab_size) is not int
+            or not 0 < valid_vocab_size <= self.vocab_size
+        ):
+            raise ValueError("valid_vocab_size must be in (0, physical vocab_size]")
+        self.valid_vocab_size = (
+            self.vocab_size if valid_vocab_size is None else valid_vocab_size
+        )
         self.logit_scale = logit_scale
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
@@ -1253,6 +1207,15 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif (
+                use_mm_out_dtype
+                and _sail_bf16_dense_enabled()
+                and lm_head.weight.shape[0] > 0
+                and _is_k_major_bf16_dense(
+                    hidden_states, lm_head.weight, embedding_bias
+                )
+            ):
+                logits = _sail_bf16_dense_linear(hidden_states, lm_head.weight)
             else:
                 logits = torch.matmul(
                     hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
@@ -1438,8 +1401,8 @@ class LogitsProcessor(nn.Module):
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
             return logits
-        if logits.shape[-1] > self.vocab_size:
-            logits = logits[:, : self.vocab_size]
+        if logits.shape[-1] > self.valid_vocab_size:
+            logits = logits[:, : self.valid_vocab_size]
         logits_width = logits.shape[-1]
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(

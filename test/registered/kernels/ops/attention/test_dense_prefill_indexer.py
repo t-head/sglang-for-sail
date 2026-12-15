@@ -4,6 +4,8 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.attention.dsv4 import index_logits
+from sglang.kernels.ops.attention.dsv4.index_logits import sparse_logits_flat
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_sparse
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
 )
@@ -437,6 +439,166 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
                     )
                 del inputs, data
 
+
+
+
+
+def has_flat_sparse_mqa_logits() -> bool:
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    return all(
+        callable(getattr(deep_gemm, name, None))
+        for name in ("get_sparse_mqa_logits_metadata", "fp8_fp4_sparse_mqa_logits")
+    )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and has_flat_sparse_mqa_logits(),
+    "requires DeepGEMM's contiguous sparse MQA logits",
+)
+class TestFlatSparsePrefillIndexer(CustomTestCase):
+    """The contiguous sparse consumer of the published candidate blocks: it
+    scores only those blocks, with the same top-k as the dense consumer."""
+
+    def make_data(self, inputs):
+        return scoring.DeepGEMMPrefillData(
+            k_slots=torch.arange(inputs["kv"][0].shape[0], device="cuda"),
+            request_starts=inputs["starts"],
+            lens_per_request=[n for _, n in inputs["request_lengths"]],
+            rows_per_request=[q for q, _ in inputs["request_lengths"]],
+            compress_lens=inputs["lengths"],
+            q_fp4=inputs["q"][0],
+            q_sf=inputs["q"][1],
+            weights=inputs["weights"],
+        )
+
+    def publish(self, inputs, data):
+        cap = inputs["candidate_topk_blocks"]
+        _, blocks = dense_blocks._publish_prefill_blocks(
+            data=data,
+            kv=inputs["kv"],
+            topk=inputs["topk"],
+            topk_blocks=cap,
+            block_size=inputs["candidate_block_size"],
+        )
+        return dense_blocks._build_flat_sparse_blocks(
+            data=data, blocks=blocks, topk_blocks=cap
+        )
+
+    def consume(self, inputs, data, published):
+        logits = sparse_logits_flat(
+            data.q_fp4,
+            data.q_sf,
+            inputs["kv"],
+            data.weights.to(torch.bfloat16),
+            published.schedule,
+            inputs["candidate_topk_blocks"],
+        )
+        picked = torch.full(
+            (data.num_rows, inputs["topk"]), -1, dtype=torch.int32, device="cuda"
+        )
+        topk_transform_sparse(
+            logits, published.valid_lens, published.local_blocks, picked
+        )
+        starts = data.request_starts[:, None]
+        # A pick is request-local; a selection is the flattened-K column.
+        return logits, torch.where(picked >= 0, picked + starts, picked).to(
+            torch.int32
+        )
+
+    def assert_logits_columns(self, scores, published, logits):
+        """Column j scores the compact-KV token of sorted slot j // 8, token
+        j % 8 (bf16 against the dense fp32 scores)."""
+        rows, width = logits.shape
+        columns = torch.arange(width, device="cuda")
+        valid = columns[None, :] < published.valid_lens[:, None]
+        slots = (columns // 8).expand(rows, width)
+        within = (columns % 8).expand(rows, width)
+        local = published.local_blocks.long().gather(1, slots) * 8 + within
+        expected = scores.gather(1, local.clamp(0, scores.shape[1] - 1))
+        keep = valid & torch.isfinite(expected)
+        self.assertTrue(bool((keep.sum(-1) > 0).all()))
+        torch.testing.assert_close(
+            logits.float()[keep], expected[keep], rtol=5e-2, atol=5e-2
+        )
+
+    def assert_selection(self, scores, starts, selected, reference):
+        """Same pick count and, up to bf16 rounding of near-ties, the same
+        selected values as the dense consumer."""
+        ok_a, ok_b = selected >= 0, reference >= 0
+        torch.testing.assert_close(ok_a, ok_b)
+
+        def values(picks, ok):
+            columns = (picks.long() - starts).masked_fill(~ok, 0)
+            return scores.gather(1, columns).masked_fill(~ok, 0.0)
+
+        a, b = values(selected, ok_a), values(reference, ok_b)
+        torch.testing.assert_close(
+            a.sort(descending=True).values,
+            b.sort(descending=True).values,
+            rtol=5e-2,
+            atol=5e-2,
+        )
+
+    def test_consumer_and_tail(self):
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio):
+                inputs = make_inputs([(13, 257), (5, 300), (3, 63)], ratio=ratio)
+                inputs["candidate_topk_blocks"] = 128
+                scores = dense_scores(inputs)
+                data = self.make_data(inputs)
+                published = self.publish(inputs, data)
+                logits, selected = self.consume(inputs, data, published)
+                self.assertEqual(
+                    tuple(logits.shape),
+                    (data.num_rows, inputs["candidate_topk_blocks"] * 8),
+                )
+                self.assert_logits_columns(scores, published, logits)
+                reference = dense_blocks._consume_prefill_blocks(
+                    data=data,
+                    kv=inputs["kv"],
+                    topk=inputs["topk"],
+                    blocks=published.blocks,
+                    block_size=inputs["candidate_block_size"],
+                )
+                self.assert_selection(
+                    scores, data.request_starts[:, None], selected, reference
+                )
+
+                tail_lengths = [q // 2 + 1 for q, _ in inputs["request_lengths"]]
+                rows, row = [], 0
+                for (queries, _), tail in zip(inputs["request_lengths"], tail_lengths):
+                    rows.extend(range(row + queries - tail, row + queries))
+                    row += queries
+                rows = torch.tensor(rows, dtype=torch.int64, device="cuda")
+                tail = published.tail(tail_lengths)
+                tail_data = scoring.DeepGEMMPrefillData(
+                    k_slots=data.k_slots,
+                    request_starts=data.request_starts[rows],
+                    lens_per_request=data.lens_per_request,
+                    rows_per_request=tail_lengths,
+                    compress_lens=data.compress_lens[rows],
+                    q_fp4=data.q_fp4[rows],
+                    q_sf=data.q_sf[rows],
+                    weights=data.weights[rows],
+                )
+                tail_logits, tail_selected = self.consume(inputs, tail_data, tail)
+                self.assert_logits_columns(scores[rows], tail, tail_logits)
+                tail_reference = dense_blocks._consume_prefill_blocks(
+                    data=tail_data,
+                    kv=inputs["kv"],
+                    topk=inputs["topk"],
+                    blocks=tail.blocks,
+                    block_size=inputs["candidate_block_size"],
+                )
+                self.assert_selection(
+                    scores[rows],
+                    tail_data.request_starts[:, None],
+                    tail_selected,
+                    tail_reference,
+                )
 
 if __name__ == "__main__":
     unittest.main()

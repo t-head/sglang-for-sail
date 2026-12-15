@@ -36,6 +36,8 @@ __all__ = [
     "PrefillCandidates",
     "PrefillInputs",
     "has_dense_fp4_indexer",
+    "has_paged_sparse_mqa_logits",
+    "is_sail_deep_gemm_sparse",
     "is_sm100_or_newer",
     "make_candidate_indexer",
     "make_full_topk_indexer",
@@ -62,6 +64,35 @@ def has_dense_fp4_indexer() -> bool:
     except ImportError:
         return False
     return hasattr(deep_gemm, "fp8_fp4_mqa_logits")
+
+
+@functools.cache
+def is_sail_deep_gemm_sparse() -> bool:
+    """The PPU1.7 contiguous sparse MQA logits kernels of this DeepGEMM fork;
+    probed so older builds keep the dense prefill path."""
+    from sglang.srt.layers.deep_gemm_wrapper.configurer import (
+        DEEPGEMM_SPARSE_MQA_LOGITS,
+    )
+
+    return is_sail() and DEEPGEMM_SPARSE_MQA_LOGITS
+
+
+def has_paged_sparse_mqa_logits() -> bool:
+    """DeepGEMM's paged sparse MQA logits on this device: SM100+, or PPU1.7.
+    Uncached so the configurer's probe stays patchable in tests."""
+    if not (is_sm100_or_newer() or is_sail()):
+        return False
+    from sglang.srt.layers.deep_gemm_wrapper.configurer import (
+        DEEPGEMM_PAGED_SPARSE_MQA_LOGITS,
+    )
+
+    if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
+        return False
+    if is_sm100_or_newer():
+        return True
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_SAIL_DSV41_DEEP_GEMM_PAGED_SPARSE_MQA.get()
 
 
 @functools.cache
@@ -99,6 +130,7 @@ def make_candidate_indexer(
     candidate_topk_blocks: int,
     candidate_block_size: int,
 ) -> Tuple[PrefillCandidates, DecodeCandidates]:
+    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsv4.indexer_quant import (
         use_dsv41_int8_indexer,
     )
@@ -113,6 +145,12 @@ def make_candidate_indexer(
         candidate_topk_blocks=candidate_topk_blocks,
         candidate_block_size=candidate_block_size,
         use_deep_gemm_prefill=use_deep_gemm_prefill,
+        use_flat_sparse=(
+            not is_sm100_or_newer()
+            and use_deep_gemm_prefill
+            and is_sail_deep_gemm_sparse()
+            and envs.SGLANG_SAIL_DSV41_DEEP_GEMM_SPARSE_MQA.get()
+        ),
     )
     # The sparse table path packs FP4 index-K; an INT8 pool stores 132-byte
     # slots, and the dense backend dispatches on indexer.use_int8 itself.
@@ -123,15 +161,17 @@ def make_candidate_indexer(
     if not supports_sparse or candidate_topk_blocks <= 0:
         return dense_blocks, dense_blocks
 
-    from sglang.srt.layers.deep_gemm_wrapper.configurer import (
-        DEEPGEMM_PAGED_SPARSE_MQA_LOGITS,
-    )
-
-    if not DEEPGEMM_PAGED_SPARSE_MQA_LOGITS:
+    if not has_paged_sparse_mqa_logits():
+        if is_sm100_or_newer():
+            raise RuntimeError(
+                "the candidate indexer needs DeepGEMM's paged sparse MQA logits "
+                "(sgl-deep-gemm >= 0.2.0 with SGLANG_ENABLE_JIT_DEEPGEMM on)"
+            )
+        # An older PPU build, or an explicit opt-out, keeps dense block ids on
+        # the decode path instead.
         logger.warning(
-            "Candidate indexer requested but DeepGEMM has no paged sparse MQA "
-            "logits API (sgl-deep-gemm >= 0.2.0 with "
-            "SGLANG_ENABLE_JIT_DEEPGEMM on); falling back to dense blocks."
+            "Candidate indexer requested but DeepGEMM's paged sparse MQA "
+            "logits are unavailable; falling back to dense blocks."
         )
         return dense_blocks, dense_blocks
     from .sparse_table import SparseTableBackend

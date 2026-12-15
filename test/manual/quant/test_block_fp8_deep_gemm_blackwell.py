@@ -2,9 +2,10 @@ import itertools
 import unittest
 from typing import List, Tuple
 
+import deep_gemm
 import torch
-from deep_gemm import fp8_gemm_nt
 
+from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.test_utils import CustomTestCase
 
 _is_cuda = torch.cuda.is_available() and torch.version.cuda
@@ -229,7 +230,12 @@ class TestDeepGemmBlackwell(CustomTestCase):
                 A_qu[0], B_qu[0], A_qu[1], B_qu[1], block_size, out_dtype
             )
             out = torch.empty_like(ref_out)
-            fp8_gemm_nt(A_qu, B_qu, out)
+            gemm_fn = (
+                deep_gemm.ppu0017_fp8_gemm_nt
+                if is_sail() and get_device_sm() == 90
+                else deep_gemm.fp8_gemm_nt
+            )
+            gemm_fn(A_qu, B_qu, out)
 
         torch.testing.assert_close(out, ref_out, atol=1e-1, rtol=1e-2)
 

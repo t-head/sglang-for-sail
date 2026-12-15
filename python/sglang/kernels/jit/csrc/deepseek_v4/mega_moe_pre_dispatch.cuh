@@ -43,6 +43,10 @@ struct MegaMoEPreDispatchParams {
   uint32_t hidden;
   uint32_t num_groups;  // hidden / group_size
   uint32_t top_k;
+  // Route filtering: keep only experts [expert_offset, expert_offset +
+  // num_local_experts) and store the rank-local id (global id otherwise).
+  int32_t expert_offset;
+  uint32_t num_local_experts;
 };
 
 // kGroupSize must match the consuming MoE's activation scale group (quant_group_size).
@@ -150,8 +154,11 @@ __global__ __launch_bounds__(kMaxBlockThreads, 2) void  //
     // Copy this token's topk row (no alignment assumptions; top_k is small).
     if (kCopyTopk && tid < params.top_k) {
       const uint32_t off = token_id * params.top_k + tid;
-      params.buf_topk_idx[off] = valid ? params.topk_idx[off] : -1;
-      params.buf_topk_weights[off] = valid ? params.topk_weights[off] : 0.0f;
+      const int32_t local_id = params.topk_idx[off] - params.expert_offset;
+      const bool is_local = static_cast<uint32_t>(local_id) < params.num_local_experts;
+      const bool keep = valid && is_local;
+      params.buf_topk_idx[off] = keep ? local_id : -1;
+      params.buf_topk_weights[off] = keep ? params.topk_weights[off] : 0.0f;
     }
   } else {
     // ---- Pad path: trailing blocks fill [num_tokens, padded_max) with (-1, 0) ----
@@ -199,7 +206,9 @@ struct MegaMoEPreDispatchKernel {
       const tvm::ffi::TensorView buf_topk_weights,
       const tvm::ffi::Optional<tvm::ffi::TensorView> shared_x_sf,
       const int64_t shared_block_m,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded,
+      const int64_t expert_offset,
+      const int64_t num_local_experts) {
     using namespace host;
 
     auto device = SymbolicDevice{};
@@ -322,6 +331,8 @@ struct MegaMoEPreDispatchKernel {
         .hidden = hidden,
         .num_groups = num_groups,
         .top_k = top_k,
+        .expert_offset = static_cast<int32_t>(expert_offset),
+        .num_local_experts = static_cast<uint32_t>(num_local_experts),
     };
 
     if (num_total_blocks == 0) return;

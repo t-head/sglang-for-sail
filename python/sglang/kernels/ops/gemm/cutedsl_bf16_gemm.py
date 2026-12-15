@@ -1384,6 +1384,12 @@ def use_cutedsl_bf16_gemm(m: int, n: int, k: int) -> bool:
         return False
     if k % 8 != 0:  # TMA requires 16B-aligned rows
         return False
+    # Step5 TP4 head gates retain a single K reduction on Blackwell.
+    if 1 <= m <= 32 and (n, k) == (16, 4096):
+        return torch.cuda.get_device_capability() == (10, 3)
+    # Step5 TP8 QKV at 256 token rows, measured with rotating cold weights.
+    if (m, n, k) == (256, 1920, 4096):
+        return torch.cuda.get_device_capability() == (10, 3)
     m_range = _MUSE_SPARK_TGV_M_RANGES.get((n, k))
     if m_range is not None:
         return m_range[0] <= m <= m_range[1]

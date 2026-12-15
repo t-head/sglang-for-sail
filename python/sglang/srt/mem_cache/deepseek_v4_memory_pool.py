@@ -623,7 +623,8 @@ class HiSparseC4DevicePool(DeepSeekV4SingleKVPool):
 
 
 # Low-ratio indexer-K pool page, in compressed slots: the DeepGEMM indexer reads
-# K in blocks of at most 128 and sglang's JIT metadata builder asserts 64.
+# K in blocks of at most 128, and its paged sparse logits take their fast
+# contiguous-page path only at 128 (a 128-slot page is 8704 B, 512-aligned).
 def dsv41_index_page_size() -> int:
     from sglang.srt.layers.deep_gemm_wrapper.configurer import (
         DEEPGEMM_PAGED_SPARSE_MQA_LOGITS,

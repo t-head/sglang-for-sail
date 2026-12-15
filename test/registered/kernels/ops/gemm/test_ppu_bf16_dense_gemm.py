@@ -1,6 +1,6 @@
 """Numerical tests for the PPU DeepGEMM BF16 dense GEMM used by unquantized layers.
 
-Validates the routed kernel wrapper (`_ppu_bf16_dense_linear`) against the
+Validates the routed kernel wrapper (`_sail_bf16_dense_linear`) against the
 acblas path on the shapes the 810E rollout exercises. Registered for the PPU
 suite: the routing logic itself is covered by the CPU-side unit tests in
 test/registered/unit/layers/quantization/test_ppu_bf16_dense_deepgemm.py.
@@ -37,8 +37,8 @@ _SHAPES = ((16, 8192, 4096), (2048, 8192, 4096), (256, 32768, 4096))
 class TestPpuBf16DenseGemmNumerics(CustomTestCase):
     def setUp(self):
         torch.manual_seed(0)
-        self._saved_stats = dict(unquant._PPU_BF16_DENSE_STATS)
-        unquant._PPU_BF16_DENSE_STATS.update(hit=0, fallback=0, error=0)
+        self._saved_stats = dict(unquant._SAIL_BF16_DENSE_STATS)
+        unquant._SAIL_BF16_DENSE_STATS.update(hit=0, fallback=0, error=0)
         # `_maybe_compile_deep_gemm_one_type_all` starts a full precompile for
         # the first call of every (kernel_type, N, K, num_groups) key, sweeping
         # all 16384 Ms of `_BUILTIN_M_LIST`. compile_utils snapshots the env at
@@ -51,7 +51,7 @@ class TestPpuBf16DenseGemmNumerics(CustomTestCase):
         self.addCleanup(precompile.stop)
 
     def tearDown(self):
-        unquant._PPU_BF16_DENSE_STATS.update(self._saved_stats)
+        unquant._SAIL_BF16_DENSE_STATS.update(self._saved_stats)
 
     def test_bulk_precompile_stays_disabled(self):
         # Regression guard: re-enabling it here means a 16k-shape sweep per
@@ -64,7 +64,7 @@ class TestPpuBf16DenseGemmNumerics(CustomTestCase):
                 x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
                 weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
 
-                actual = unquant._ppu_bf16_dense_linear(x, weight)
+                actual = unquant._sail_bf16_dense_linear(x, weight)
                 reference = F.linear(x, weight)
 
                 self.assertEqual(actual.shape, reference.shape)
@@ -72,16 +72,16 @@ class TestPpuBf16DenseGemmNumerics(CustomTestCase):
                 torch.testing.assert_close(actual, reference, rtol=2e-2, atol=2e-1)
                 # A kernel error would have silently served this shape from
                 # acblas and made the comparison above vacuous.
-                self.assertEqual(unquant._PPU_BF16_DENSE_STATS["error"], 0)
+                self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["error"], 0)
 
-        self.assertEqual(unquant._PPU_BF16_DENSE_STATS["hit"], len(_SHAPES))
+        self.assertEqual(unquant._SAIL_BF16_DENSE_STATS["hit"], len(_SHAPES))
 
     def test_leading_dims_are_preserved(self):
         m, n, k = 2, 1024, 4096
         x = torch.randn((3, m, k), device="cuda", dtype=torch.bfloat16)
         weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
 
-        actual = unquant._ppu_bf16_dense_linear(x, weight)
+        actual = unquant._sail_bf16_dense_linear(x, weight)
 
         self.assertEqual(actual.shape, (3, m, n))
         torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-2, atol=2e-1)

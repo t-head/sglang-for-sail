@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     get_bool_env_var,
+    get_device_sm,
     is_blackwell,
     is_flashinfer_available,
     is_hip,
@@ -1009,7 +1010,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         use_int8=self.use_int8,
                         use_mxfp4=self.use_mxfp4,
                         quant_size=quant_size,
-                        mxfp4_scale_row_major=False,
+                        # SM90 uses DeepGEMM's native tiled INT32 scales;
+                        # SM89 retains the column-major UINT16 scales.
+                        mxfp4_scale_row_major=(
+                            self.use_mxfp4 and get_device_sm() == 90
+                        ),
                     )
                     if _is_sail
                     else {}

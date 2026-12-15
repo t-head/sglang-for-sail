@@ -115,7 +115,7 @@ def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
 
 
 class StandardDispatcher(BaseDispatcher):
-    def __init__(self, moe_runner_config: MoeRunnerConfig):
+    def __init__(self, moe_runner_config: MoeRunnerConfig, runner_backend=None):
         super().__init__()
         self.moe_ep_size = get_parallel().moe_ep_size
         backend = moe_runner_config.runner_backend
@@ -151,6 +151,7 @@ class StandardDispatcher(BaseDispatcher):
         )
         self.moe_ep_rank = get_parallel().moe_ep_rank
         self.local_expert_mapping = None
+        self._local_expert_lookup = None
         self.expert_mask_gpu = None
 
     def dispatch(
@@ -229,9 +230,16 @@ class StandardDispatcher(BaseDispatcher):
         ):
             if self.local_expert_mapping is None:
                 device = get_device()
-                self.local_expert_mapping = torch.full(
-                    (self.num_experts,), -1, dtype=torch.int32, device=device
+                # The final entry preserves the upstream -1 drop sentinel in
+                # the same gather as real IDs. Keep the public expert map's E
+                # shape for AITER masks and quantization consumers. Both views
+                # are rebuilt together when the public mapping is invalidated.
+                self._local_expert_lookup = torch.full(
+                    (self.num_experts + 1,), -1, dtype=torch.int32, device=device
                 )
+                self.local_expert_mapping = self._local_expert_lookup[
+                    : self.num_experts
+                ]
                 self.local_expert_mapping[
                     self.moe_ep_rank * self.num_local_routed_experts : (
                         self.moe_ep_rank + 1

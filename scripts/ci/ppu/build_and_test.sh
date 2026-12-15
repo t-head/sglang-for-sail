@@ -51,19 +51,23 @@ if [[ "$phase" == build ]]; then
     export LD_LIBRARY_PATH="$sdk_root/lib:${LD_LIBRARY_PATH:-}"
     export LIBRARY_PATH="$sdk_root/lib:${LIBRARY_PATH:-}"
     unset TORCH_CUDA_ARCH_LIST SGL_KERNEL_SKIP_SAILIFY SGL_KERNEL_SKIP_THIRD_PARTY
-    export PYTORCH_SAIL_ARCH="${PYTORCH_SAIL_ARCH:-ppu_10;ppu_15}"
+    if [[ -z "${PYTORCH_SAIL_ARCH:-}" ]]; then
+        PYTORCH_SAIL_ARCH="ppu_10;ppu_15"
+        if hgcc -x hg --gpu-architecture=ppu_17 -c -o /dev/null - <<< '__global__ void probe() {}' 2>/dev/null; then
+            PYTORCH_SAIL_ARCH+=";ppu_17"
+        fi
+    fi
+    export PYTORCH_SAIL_ARCH
     export SGL_KERNEL_USE_SAILIFY=1
     export MAX_JOBS="${MAX_JOBS:-8}" SGL_KERNEL_COMPILE_THREADS="${SGL_KERNEL_COMPILE_THREADS:-8}"
 
     python3 - <<'PY'
 import torch
-from torch.utils.cpp_extension import _get_cuda_arch_flags
+from torch.utils.cpp_extension import IS_PPU_EXTENSION
 
 assert getattr(torch.version, "sail", None), "A cuda-free SAIL Torch build is required for compilation"
-flags = _get_cuda_arch_flags()
-assert any(flag.startswith("--gpu-architecture=ppu_") for flag in flags), flags
-assert not any("gencode" in flag for flag in flags), flags
-print("Build Torch:", torch.__version__, "SAIL:", torch.version.sail, "Arch flags:", flags)
+assert IS_PPU_EXTENSION, "Expected native HGCC extension builds"
+print("Build Torch:", torch.__version__, "SAIL:", torch.version.sail)
 PY
     hgcc --version
     python3 -m pip install --index-url https://pypi.org/simple \

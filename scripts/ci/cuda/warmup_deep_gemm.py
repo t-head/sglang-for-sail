@@ -258,6 +258,8 @@ def compile_one_shape(kernel_type, n, k, num_groups, m_list):
     import torch
     from tqdm import tqdm
 
+    from sglang.srt.utils import get_device_sm, is_sail
+
     # Filter M list for contiguous layout alignment
     if kernel_type == "CONTIG":
         m_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
@@ -266,6 +268,7 @@ def compile_one_shape(kernel_type, n, k, num_groups, m_list):
     if not m_list:
         return
 
+    ppu17 = is_sail() and get_device_sm() == 90
     max_m = max(m_list)
 
     # Reduce max_m if not enough GPU memory
@@ -293,8 +296,9 @@ def compile_one_shape(kernel_type, n, k, num_groups, m_list):
             lhs_q, lhs_s = _empty_token_fp8((max_m, k))
             rhs_q, rhs_s = _empty_block_fp8((n, k))
             out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+            gemm = deep_gemm.ppu0017_fp8_gemm_nt if ppu17 else deep_gemm.fp8_gemm_nt
             for m in tqdm(m_list, desc=f"  NORMAL N={n} K={k}"):
-                deep_gemm.fp8_gemm_nt((lhs_q[:m], lhs_s[:m]), (rhs_q, rhs_s), out[:m])
+                gemm((lhs_q[:m], lhs_s[:m]), (rhs_q, rhs_s), out[:m])
 
         elif kernel_type == "CONTIG":
             lhs_q, lhs_s = _empty_token_fp8((max_m, k))
@@ -316,8 +320,13 @@ def compile_one_shape(kernel_type, n, k, num_groups, m_list):
             out = torch.empty(
                 (num_groups, max_m, n), device="cuda", dtype=torch.bfloat16
             )
+            gemm = (
+                deep_gemm.ppu0017_fp8_m_grouped_gemm_nt_masked
+                if ppu17
+                else deep_gemm.fp8_m_grouped_gemm_nt_masked
+            )
             for m in tqdm(m_list, desc=f"  MASKED N={n} K={k} G={num_groups}"):
-                deep_gemm.fp8_m_grouped_gemm_nt_masked(
+                gemm(
                     (lhs_q, lhs_s),
                     (rhs_q, rhs_s),
                     out,

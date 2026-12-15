@@ -49,6 +49,19 @@ register_kernel(
 )
 
 
+register_kernel(
+    KernelSpec(
+        op="quantization.per_token_group_quant_fp8_packed_ue8m0",
+        backend=KernelBackend.JIT,
+        target=(
+            "sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa:"
+            "sglang_per_token_group_quant_fp8_packed_ue8m0"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
 def sgl_per_token_quant_fp8(
     input: torch.Tensor,
     output_q: torch.Tensor,

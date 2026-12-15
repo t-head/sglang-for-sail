@@ -1196,6 +1196,17 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     )
                 self.assertFalse(use(moe, hidden, None))
 
+                with patch.multiple(mega_gate_runtime, _is_sail=True, _device_sm=90):
+                    prefill = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+                    for rows, admitted in ((2048, True), (2049, False)):
+                        x = torch.empty((rows, 256), dtype=torch.bfloat16)
+                        self.assertEqual(use(moe, x, prefill), admitted)
+                    self.assertFalse(
+                        use(moe, hidden, SimpleNamespace(forward_mode=ForwardMode.MIXED))
+                    )
+                    with patch.object(mega_gate_runtime, "_is_sail", False):
+                        self.assertFalse(use(moe, hidden, prefill))
+
     def test_mega_gate_routes_vision_hash_and_padding(self):
         for is_hash in (False, True):
             for scale_in_topk in (False, True):

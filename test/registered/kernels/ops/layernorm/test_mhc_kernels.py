@@ -419,7 +419,13 @@ def test_moe_post_reduces_before_adding_replicated_shared(
         model_mhc, "_post_fusion", lambda hc, value, residual, triplet, *args: value
     )
     actual = model_mhc.run_moe_post(
-        None, pieces, None, stats_stream=None, next=None, world_size=2
+        None,
+        pieces,
+        None,
+        forward_batch=None,
+        stats_stream=None,
+        next=None,
+        world_size=2,
     )
     assert len(reduced_inputs) == 1
     torch.testing.assert_close(reduced_inputs[0], partial)
