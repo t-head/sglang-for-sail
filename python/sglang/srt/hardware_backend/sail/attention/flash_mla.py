@@ -5,9 +5,13 @@ expected by :mod:`sglang.srt.layers.attention.flashmla_backend`.
 
 Exported symbols
 ----------------
+SPLIT_KV_MIN_TOPK
 get_mla_metadata
 flash_mla_with_kvcache
 flash_mla_sparse_fwd
+flash_mla_mega_prefill
+flash_mla_mega_decode
+flash_mla_sparse_quantized_fwd
 """
 
 from __future__ import annotations
@@ -30,6 +34,22 @@ _IMPORT_ERROR = ImportError(
     "Ensure the flash_mla package is installed in your SAIL environment."
 )
 
+try:
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
+
+    _mega_import_error = None
+except Exception as _me:
+    _mega = None
+    _mega_import_error = _me
+
+_MEGA_IMPORT_ERROR = ImportError(
+    "SAIL FlashMLA MegaAttention requires a wheel providing "
+    "fused_norm_rope_attn_rope_cast."
+)
+
+# Mirrors FlashMLA's enable_split_kv threshold in sparse_decode.cpp.
+SPLIT_KV_MIN_TOPK = 641
+
 
 def get_mla_metadata(
     cache_seqlens: Optional[torch.Tensor] = None,
@@ -38,6 +58,7 @@ def get_mla_metadata(
     num_heads_q: Optional[int] = None,
     is_fp8_kvcache: bool = False,
     topk: Optional[int] = None,
+    topk_length: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return MLA tile scheduler metadata for SAIL.
 
@@ -59,6 +80,7 @@ def get_mla_metadata(
             "FlashMLA dense FP8 get_mla_metadata is not supported on SAIL."
         )
 
+    extra = {"topk_length": topk_length} if topk_length is not None else {}
     return _flashmla.get_mla_metadata(
         cache_seqlens,
         num_q_tokens_per_head_k,
@@ -66,6 +88,7 @@ def get_mla_metadata(
         num_heads_q=num_heads_q,
         is_fp8_kvcache=is_fp8_kvcache,
         topk=topk,
+        **extra,
     )
 
 
@@ -89,6 +112,9 @@ def flash_mla_with_kvcache(
     topk_length: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
     kv_format: Optional[str] = None,
+    *,
+    use_legacy: bool = True,
+    heads_per_group: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run FlashMLA decode attention on SAIL.
 
@@ -100,9 +126,16 @@ def flash_mla_with_kvcache(
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
 
-    if kv_format not in (None, "V32"):
+    # The framework uses V32_NO_ROPE for zero-RoPE KV. The SAIL library
+    # derives its supported layout from the tensors, not this framework hint.
+    if kv_format not in (None, "V32", "V32_NO_ROPE"):
         raise NotImplementedError(
             f"SAIL FlashMLA does not support explicit KV layout {kv_format!r}."
+        )
+
+    if heads_per_group:
+        raise NotImplementedError(
+            "SAIL FlashMLA does not support token packing (heads_per_group)."
         )
 
     if softmax_scale is None:
@@ -133,6 +166,17 @@ def flash_mla_with_kvcache(
     )
 
 
+# SAIL MegaAttention emits one FP32 scale per token / WV group, not packed per-32 UE8M0.
+_SAIL_MEGA_FIXED_PARAMS = dict(
+    is_rope_neox_style=False,
+    rope_dim=64,
+    num_per_channels=4096,
+    use_tma_aligned_col_major_sf=False,
+    round_sf=False,
+    use_packed_ue8m0=False,
+)
+
+
 def flash_mla_sparse_fwd(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -141,6 +185,8 @@ def flash_mla_sparse_fwd(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    *,
+    use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse prefill attention on SAIL.
 
@@ -157,4 +203,106 @@ def flash_mla_sparse_fwd(
         d_v=d_v,
         attn_sink=attn_sink,
         topk_length=topk_length,
+    )
+
+
+def flash_mla_mega_prefill(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    softmax_scale: float,
+    *,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    enable_q_norm: bool = False,
+    rms_norm_eps: float = 0.0,
+    use_legacy: bool = True,
+) -> Tuple[torch.Tensor, ...]:
+    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    if _mega_import_error is not None:
+        raise _MEGA_IMPORT_ERROR from _mega_import_error
+    # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
+    return _mega.prefill(
+        token_positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=q.shape[1] // 8,
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=softmax_scale,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        **_SAIL_MEGA_FIXED_PARAMS,
+    )
+
+
+def flash_mla_mega_decode(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    softmax_scale: float,
+    *,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    extra_kv: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    enable_q_norm: bool = False,
+    rms_norm_eps: float = 0.0,
+    use_legacy: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    if _mega_import_error is not None:
+        raise _MEGA_IMPORT_ERROR from _mega_import_error
+    # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
+    return _mega.decode(
+        token_positions=positions,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=q.shape[1] // 8,
+        q=q,
+        k_cache=kv,
+        indices_in_kvcache=indices,
+        sm_scale=softmax_scale,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        extra_k_cache=extra_kv,
+        extra_indices_in_kvcache=extra_indices,
+        extra_topk_length=extra_topk_length,
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        **_SAIL_MEGA_FIXED_PARAMS,
+    )
+
+
+def flash_mla_sparse_quantized_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    *,
+    compute_aux: bool = False,
+    quantization: Optional[object] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Native SAIL quantized sparse attention (E4M3 Q/KV/P, base-2 LSE)."""
+    if _import_error is not None:
+        raise _IMPORT_ERROR from _import_error
+    return _flashmla.flash_mla_sparse_quantized_fwd(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=sm_scale,
+        quantization=quantization,
+        d_v=d_v,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        compute_aux=compute_aux,
     )
