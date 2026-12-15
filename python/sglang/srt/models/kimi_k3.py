@@ -2510,6 +2510,19 @@ class KimiK3DeltaAttention(nn.Module):
             return
         if _is_npu:
             return
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.attention.kda_inproj import (
+                prepare_kda_inproj,
+            )
+
+            self._sail_kda_inproj = prepare_kda_inproj(
+                self,
+                getattr(self, "_sail_kda_inproj", None),
+                get_dense_weight=_get_k3_dense_weight,
+                merge_weights_as_views=_merge_weights_as_views,
+            )
+            if self._sail_kda_inproj is not None:
+                return
         if _is_hip and self._merge_kda_inproj_weights_hip():
             # Split-path f_b GEMM still uses this when the fused in-proj
             # is above the token threshold.
@@ -2792,6 +2805,14 @@ class KimiK3DeltaAttention(nn.Module):
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
     ):
         if self.use_full_rank_gate:
+            if _is_sail and hidden_states.dtype == torch.bfloat16:
+                sail_kda_inproj = getattr(self, "_sail_kda_inproj", None)
+                if (
+                    sail_kda_inproj is not None
+                    and hidden_states.numel() > 0
+                    and hidden_states.is_contiguous()
+                ):
+                    return sail_kda_inproj.forward(self, hidden_states, defer_f_b)
             if self._bfa_w is not None:
                 w = self._bfa_w
                 n_fa, n_b = self._bfa_fa_size, self._bfa_b_size
