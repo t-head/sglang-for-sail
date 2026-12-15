@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.arg_groups import parallel_hook
 from sglang.srt.layers import linear
 from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
@@ -185,6 +186,34 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                                     )
                                 else:
                                     allocation.assert_not_called()
+
+    def test_k31_shared_experts_can_span_prefill_cp_but_not_dp(self):
+        """CP8 left attention TP at one and forced eight full shared MLPs."""
+        args = SimpleNamespace(
+            model_path="dummy",
+            _model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["KimiK31ForConditionalGeneration"]
+                )
+            ),
+            tp_size=8,
+            attn_dp_size=1,
+            attn_cp_size=8,
+            enable_cp_tp_group_sharing=True,
+            moe_a2a_backend="megamoe",
+            shared_experts_tp_size=8,
+        )
+        platform = SimpleNamespace(is_ppu=True)
+        with patch.object(parallel_hook, "get_platform", return_value=platform):
+            parallel_hook.handle_shared_experts_tp(args)
+            for changes in (
+                dict(shared_experts_tp_size=4),
+                dict(moe_a2a_backend="deepep"),
+                dict(enable_cp_tp_group_sharing=False, attn_cp_size=1, attn_dp_size=8),
+            ):
+                with self.subTest(**changes), patch.multiple(args, **changes):
+                    with self.assertRaisesRegex(ValueError, "attention TP size"):
+                        parallel_hook.handle_shared_experts_tp(args)
 
     def test_moe_shared_consumer_preserves_selection_and_execution_handle(self):
         for rank in range(4):

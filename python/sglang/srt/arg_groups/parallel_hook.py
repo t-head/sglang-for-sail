@@ -213,11 +213,6 @@ def handle_shared_experts_tp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if size < 1 or attn_tp_size % size != 0:
-        raise ValueError(
-            f"--shared-experts-tp-size ({size}) must be a positive divisor "
-            f"of attention TP size ({attn_tp_size})."
-        )
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         raise ValueError(
             "--shared-experts-tp-size requires a Kimi-K3 model configuration."
@@ -228,6 +223,22 @@ def handle_shared_experts_tp(server_args: Any):
         "KimiK31ForConditionalGeneration",
     ):
         raise ValueError("--shared-experts-tp-size is only supported for Kimi-K3.")
+    # K3.1 interleave CP pads the MegaMoE input shards to equal lengths.
+    # Shared experts can gather these rows and reduce-scatter over full TP
+    # even though each CP rank has attention TP width one.
+    full_cp_group = (
+        model_arch == "KimiK31ForConditionalGeneration"
+        and view.enable_cp_tp_group_sharing
+        and size == view.attn_cp_size == cfg.tp_size
+        and cfg.moe_a2a_backend == "megamoe"
+        and get_platform().is_ppu
+    )
+    if size < 1 or (attn_tp_size % size != 0 and not full_cp_group):
+        raise ValueError(
+            f"--shared-experts-tp-size ({size}) must be a positive divisor "
+            f"of attention TP size ({attn_tp_size}) or the full TP size for "
+            "Kimi-K3.1 prefill CP with MegaMoE on PPU."
+        )
     if cfg.moe_a2a_backend not in (
         "deepep",
         "megamoe",

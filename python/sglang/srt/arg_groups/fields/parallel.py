@@ -232,7 +232,8 @@ class Parallel(msgspec.Struct):
     shared_experts_tp_size: A[
         Optional[int],
         "Shared-expert TP size for Kimi-K3 with an expert-parallel all-to-all "
-        "backend. Must divide attention TP size. Overrides "
+        "backend. Must divide attention TP size. Kimi-K3.1 prefill CP with "
+        "MegaMoE on PPU also accepts the full TP size. Overrides "
         "--enable-shared-experts-attn-tp when set; 1 replicates the weights.",
     ] = None
     enable_dense_mlp_attn_tp: A[

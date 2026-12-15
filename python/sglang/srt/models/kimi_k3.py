@@ -158,7 +158,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_hip, is_npu, is_sail, make_pp_layers
+from sglang.srt.utils import get_device_sm, is_hip, is_npu, is_sail, make_pp_layers
 from sglang.srt.utils.common import (
     BumpAllocator,
     add_prefix,
@@ -900,8 +900,14 @@ class KimiK3MoE(nn.Module):
             buf.topk_idx,
             buf.topk_weights,
         )
+        use_ppu17 = is_sail() and get_device_sm() == 90
         if is_sail():
-            deep_gemm.mega_moe_pre_dispatch(
+            pre_dispatch = (
+                deep_gemm.ppu0017_mega_moe_pre_dispatch
+                if use_ppu17
+                else deep_gemm.mega_moe_pre_dispatch
+            )
+            pre_dispatch(
                 *dispatch_args,
                 num_tokens=num_tokens,
                 group_size=32,
@@ -928,7 +934,11 @@ class KimiK3MoE(nn.Module):
             device=routed_input.device,
         )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-            if is_sail():
+            if use_ppu17:
+                if mma_type != "fp8xfp4":
+                    raise NotImplementedError("PPU1.7 Kimi SiTU MegaMoE requires W4A8")
+                mega_moe_kernel = deep_gemm.ppu0017_fp8_fp4_mega_moe
+            elif is_sail():
                 mega_moe_kernel = {
                     "fp4xfp4": deep_gemm.fp4_fp4_mega_moe,
                     "fp8xfp4": deep_gemm.fp8_fp4_mega_moe,

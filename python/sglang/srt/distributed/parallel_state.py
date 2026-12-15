@@ -2643,8 +2643,8 @@ def initialize_model_parallel(
             the KV cache across GPUs within each tensor-parallel group during
             decoding. Must be a divisor of `tp_size` and is currently only
             supported on the AMD HIP platform.
-        shared_experts_tp_size: optional shared-expert TP width. Must divide
-            attention TP; subgroups never cross attention replicas.
+        shared_experts_tp_size: optional shared-expert TP width. Divides
+            attention TP or uses the full TP group under CP-TP sharing.
 
     Let's say we have a total of 8 GPUs denoted by g0 ... g7 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -2908,6 +2908,8 @@ def initialize_model_parallel(
     ):
         if shared_experts_tensor_parallel_size == attn_tp_size:
             _SHARED_EXPERTS_TP = _ATTN_TP
+        elif shared_experts_tensor_parallel_size == tensor_model_parallel_size:
+            _SHARED_EXPERTS_TP = _TP
         else:
             # Attention TP groups are contiguous, and the requested width
             # divides each one. These groups also stay inside their PP stage.

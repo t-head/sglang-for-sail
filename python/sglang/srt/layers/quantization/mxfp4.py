@@ -1180,7 +1180,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     import deep_gemm
 
                     mma_type = self._mega_moe_mma_type
-                    transform = deep_gemm.transform_weights_for_mega_moe
+                    transform = (
+                        deep_gemm.ppu0017_transform_weights_for_mega_moe
+                        if get_device_sm() == 90
+                        else deep_gemm.transform_weights_for_mega_moe
+                    )
 
                     w13 = layer.w13_weight.data
                     w2 = layer.w2_weight.data
