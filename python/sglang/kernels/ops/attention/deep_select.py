@@ -14,6 +14,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
     parallel_compile,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -205,7 +206,13 @@ def get_output_stride_alignment_bytes() -> int:
 
 @cache_once
 def is_deep_select_supported() -> bool:
-    """Return whether DeepSelect JIT supports a CUDA device."""
+    """Return whether DeepSelect supports the current device."""
+    if is_sail_runtime():
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            is_sail_deep_select_supported,
+        )
+
+        return is_sail_deep_select_supported()
     cuda = current_arch().cuda
     return cuda is not None and cuda.capability in SUPPORTED_CUDA_ARCHS
 
@@ -293,6 +300,24 @@ def topk(
     False, which skips writing them and is about 10% faster.
     """
     assert hint is None, "hint is not supported"
+    if is_sail_runtime():
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import sail_topk
+
+        return sail_topk(
+            input,
+            topk,
+            sorted=sorted,
+            begin=begin,
+            end=end,
+            indices_type=indices_type,
+            sorted_index=sorted_index,
+            output_idx=output_idx,
+            output_idx_offset=output_idx_offset,
+            idx_oob_fill_value=idx_oob_fill_value,
+            value_oob_fill_value=value_oob_fill_value,
+            return_value=return_value,
+            abort_when_nan_found=abort_when_nan_found,
+        )
     return _launch_topk_impl(
         input,
         topk,
@@ -335,6 +360,22 @@ def topk_page_transform(
     This is the narrow case of :func:`topk`: int32 indices, no values, no
     value sort. Returns the int32 ``[rows, topk]`` indices.
     """
+    if is_sail_runtime():
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            sail_topk_page_transform,
+        )
+
+        return sail_topk_page_transform(
+            input,
+            topk,
+            page_table=page_table,
+            page_size=page_size,
+            end=end,
+            sorted_index=sorted_index,
+            output_idx=output_idx,
+            idx_oob_fill_value=idx_oob_fill_value,
+            abort_when_nan_found=abort_when_nan_found,
+        )
     _, indices = _launch_topk_impl(
         input,
         topk,

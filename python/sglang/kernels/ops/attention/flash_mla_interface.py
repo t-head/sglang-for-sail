@@ -14,8 +14,22 @@ from typing import Optional, Tuple, Union
 
 import flash_mla
 import torch
-from flash_mla import fused_norm_rope_attn_rope_cast as _mega
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
+
+from sglang.srt.utils.device import is_sail
+
+try:
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
+
+    _mega_import_error = None
+except ImportError as _e:
+    _mega = None
+    _mega_import_error = _e
+
+_MEGA_IMPORT_ERROR = ImportError(
+    "This flash_mla has no MegaAttention (fused_norm_rope_attn_rope_cast); "
+    "install a wheel providing MegaAttention to use these entry points."
+)
 
 # 512 fp8 values + 4 fp32 scales; the V4.1 formats have the same size, which is
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
@@ -59,6 +73,19 @@ def get_mla_metadata(
 ) -> Tuple[Union[torch.Tensor, FlashMLASchedMeta], Optional[torch.Tensor]]:
     """Without ``cache_seqlens``, an empty ``FlashMLASchedMeta`` that the first
     decode call fills; with it, the legacy split-KV schedule as tensors."""
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            get_mla_metadata as _sail_get_mla_metadata,
+        )
+
+        return _sail_get_mla_metadata(
+            cache_seqlens=cache_seqlens,
+            num_q_tokens_per_head_k=num_q_tokens_per_head_k,
+            num_heads_k=num_heads_k,
+            num_heads_q=num_heads_q,
+            is_fp8_kvcache=is_fp8_kvcache,
+            topk=topk,
+        )
     if cache_seqlens is None:
         return flash_mla.get_mla_metadata()[0], None
     assert num_q_tokens_per_head_k is not None
@@ -103,6 +130,34 @@ def flash_mla_with_kvcache(
     ``num_splits``, which ride on a fresh ``FlashMLASchedMeta`` (legacy only:
     V3.2 sparse, dense bf16, or dense fp8 when ``q`` is fp8). ``heads_per_group``
     > 0 decodes token-packed ``q`` / ``indices`` (see ``dsa.flashmla_token_pack``)."""
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_with_kvcache as _sail_flash_mla_with_kvcache,
+        )
+
+        return _sail_flash_mla_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=head_dim_v,
+            tile_scheduler_metadata=tile_scheduler_metadata,
+            num_splits=num_splits,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            descale_q=descale_q,
+            descale_k=descale_k,
+            is_fp8_kvcache=is_fp8_kvcache,
+            indices=indices,
+            attn_sink=attn_sink,
+            extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices_in_kvcache,
+            topk_length=topk_length,
+            extra_topk_length=extra_topk_length,
+            kv_format=kv_format,
+            use_legacy=use_legacy,
+            heads_per_group=heads_per_group,
+        )
     # Only wheels with native heads accept the keyword.
     extra = {"heads_per_group": heads_per_group} if heads_per_group else {}
     if softmax_scale is None:
@@ -171,6 +226,21 @@ def flash_mla_sparse_fwd(
     """Sparse prefill over a bf16 ``kv``: (output, max_logits, lse). The legacy
     kernel's statistics are base 2, as sgl-kernel returned them; the current
     kernel's are natural-log."""
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_sparse_fwd as _sail_flash_mla_sparse_fwd,
+        )
+
+        return _sail_flash_mla_sparse_fwd(
+            q=q,
+            kv=kv,
+            indices=indices,
+            sm_scale=sm_scale,
+            d_v=d_v,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            use_legacy=use_legacy,
+        )
     return flash_mla.flash_mla_sparse_fwd(
         q,
         kv,
@@ -199,6 +269,26 @@ def flash_mla_mega_prefill(
     use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, ...]:
     """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_mega_prefill as _sail_flash_mla_mega_prefill,
+        )
+
+        return _sail_flash_mla_mega_prefill(
+            q=q,
+            kv=kv,
+            indices=indices,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            softmax_scale=softmax_scale,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            enable_q_norm=enable_q_norm,
+            rms_norm_eps=rms_norm_eps,
+            use_legacy=use_legacy,
+        )
+    if _mega_import_error is not None:
+        raise _MEGA_IMPORT_ERROR from _mega_import_error
     return _mega.prefill(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -234,6 +324,29 @@ def flash_mla_mega_decode(
     use_legacy: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_mega_decode as _sail_flash_mla_mega_decode,
+        )
+
+        return _sail_flash_mla_mega_decode(
+            q=q,
+            kv=kv,
+            indices=indices,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            softmax_scale=softmax_scale,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            extra_kv=extra_kv,
+            extra_indices=extra_indices,
+            extra_topk_length=extra_topk_length,
+            enable_q_norm=enable_q_norm,
+            rms_norm_eps=rms_norm_eps,
+            use_legacy=use_legacy,
+        )
+    if _mega_import_error is not None:
+        raise _MEGA_IMPORT_ERROR from _mega_import_error
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,

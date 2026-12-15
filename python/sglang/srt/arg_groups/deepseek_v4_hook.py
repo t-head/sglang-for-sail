@@ -160,13 +160,24 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         )
 
     if cfg.dsv4_attn_backend == "flashmla_mega":
-        from sglang.srt.utils.device import is_sm100_supported
+        from sglang.srt.utils.device import is_sail, is_sm100_supported
 
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.dsv4.config import (
+                is_sail_flashmla_mega_supported,
+            )
+
+            mega_ok = is_sail_flashmla_mega_supported()
+        else:
+            mega_ok = is_sm100_supported()
         assert (
             model_config_of(server_args).hf_config.model_type == "deepseek_v41"
             and cfg.device == "cuda"
-            and is_sm100_supported()
-        ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
+            and mega_ok
+        ), (
+            "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on "
+            "SM100/SM103 or SAIL (PPU) SM89."
+        )
 
     if cfg.dsv4_attn_backend == "trtllm":
         from sglang.srt.utils.device import is_sm100_supported
@@ -283,17 +294,35 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
         assert cfg.attn_dp_size == 1, (
             "For round-robin split mode, dp attention is not supported."
         )
-        assert cfg.tp_size <= 8, (
-            "Context parallel only supports single machine (tp_size <= 8). Cross-machine CP has precision issues."
-        )
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.config import (
+                validate_sail_deepseek_v4_cp_tp_size,
+            )
+
+            validate_sail_deepseek_v4_cp_tp_size(cfg.tp_size)
+        else:
+            assert cfg.tp_size <= 8, (
+                "Context parallel only supports single machine (tp_size <= 8). Cross-machine CP has precision issues."
+            )
     supported_a2a_backends = ("none", "deepep", "megamoe", "mori", "ascend_ops")
     if cfg.moe_a2a_backend not in supported_a2a_backends:
         raise ValueError(
             f"DeepSeekV4 CP supports moe_a2a_backend in {supported_a2a_backends}, "
             f"got {cfg.moe_a2a_backend!r}."
         )
-    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
-        # The CP-aware sparse prefill chunk cache is validated on V4.1 only.
+    sail_sparse_cp = False
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.config import (
+            is_sail_sparse_prefill_cp_supported,
+        )
+
+        sail_sparse_cp = is_sail_sparse_prefill_cp_supported(cfg)
+    if (
+        model_config_of(server_args).hf_config.model_type != "deepseek_v41"
+        and not sail_sparse_cp
+    ):
+        # The CP-aware sparse prefill chunk cache is validated on V4.1 only
+        # (plus eligible SAIL interleave CP configurations).
         logger.warning(
             "Disabling SGLANG_OPT_FLASHMLA_SPARSE_PREFILL because DeepSeekV4 "
             "context parallelism is enabled."
@@ -348,6 +377,12 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.config import (
+            validate_sail_deepseek_v41_features,
+        )
+
+        validate_sail_deepseek_v41_features(cfg)
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (

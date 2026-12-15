@@ -26,6 +26,17 @@ def _default_hip() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _default_sail() -> bool:
+    """Keep environ stdlib-only until a SAIL-dependent default is read."""
+    try:
+        from sglang.srt.utils.device import is_sail
+
+        return is_sail()
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+
 _NON_UTF8_PREFIX = "base64:"
 
 
@@ -2351,8 +2362,27 @@ class Envs:
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
-    # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
-    SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # flydsl_mega_mhc (ROCm/aiter#6179); auto-enabled on SAIL SM80+ when supported.
+    SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
+    # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
+    SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # DeepSeek-V4.1 eager prefill indexer top-k: select through the two-level
+    # candidate structure (block maxima, then only the kept blocks) instead of a
+    # full-width pass. 0 restores the dense top-k for A/B.
+    SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(True)
+    # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
+    # Registered so the value reaches DP scheduler processes.
+    SGLANG_DSV4_Q8KV8_PREFILL = EnvBool(False)
+    # SAIL: opt-in fused q_a RMSNorm + per-token FP8/INT8 quant for wq_b.
+    SGLANG_OPT_FUSED_Q_A_RMSNORM_QUANT = EnvBool(False)
+    # Broadcast the compact ragged-verify token budget from TP rank0 so every
+    # rank (incl. attention-CP ranks) picks the same cuda-graph tier.
+    SGLANG_DSPARK_SYNC_VERIFY_BUDGET = EnvBool(False)
+    # SAIL DSV4 indexer controls.
+    SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
+    SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
+    # Opt into the SAIL-only compiler mode for BF16 prefill TopK.
+    SGLANG_DSA_TOPK_NO_SIMT = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
