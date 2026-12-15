@@ -434,6 +434,14 @@ class ModelRunner:
         self.spec_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
+        from sglang.srt.speculative.ragged_verify import (
+            read_ragged_verify_mode,
+            uses_ppu_dspark_megamoe_compact,
+        )
+
+        self.ppu_dspark_megamoe_compact = self.spec_algorithm.is_dspark() and (
+            uses_ppu_dspark_megamoe_compact(read_ragged_verify_mode())
+        )
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
