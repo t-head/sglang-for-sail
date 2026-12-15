@@ -17,6 +17,7 @@ from sglang.srt.hardware_backend.sail.dsv4 import config as sail_dsv4_config
 from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail_deep_select
 from sglang.srt.hardware_backend.sail.dsv4 import indexer as sail_dsv4_indexer
 from sglang.srt.hardware_backend.sail.dsv4 import kv_layout as sail_kv_layout
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -213,6 +214,125 @@ class TestSailDsv4Indexer(CustomTestCase):
                     pool_bad, index_n_heads=32, index_head_dim=128
                 )
             )
+
+
+class TestSailDsv4MegaCpDispatch(CustomTestCase):
+    def test_sail_interleave_cp_uses_sparse_mega_prefill(self):
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsv4_backend as sail_dsv4_backend,
+        )
+        from sglang.srt.layers.attention import deepseek_v4_backend as mod
+
+        class _HarnessMegaBackend(sail_dsv4_backend.SailDeepseekV4MegaAttnBackend):
+            def __init__(self, pool, core):
+                self.mtp_enabled = False
+                self.trtllm_attn = False
+                self.is_dsv41 = True
+                self.is_dspark_draft = False
+                self.dsv4_prefill_backend = "auto"
+                self.token_to_kv_pool = pool
+                self.forward_metadata = SimpleNamespace(
+                    core_attn_metadata=core, late_layer_tail=None
+                )
+                self._forward_prefill_sparse = mock.Mock(
+                    return_value=("sparse", "scale")
+                )
+                self._forward_mega_decode = mock.Mock(return_value=("paged", "scale"))
+
+        pool = mock.Mock(spec=mod.DeepSeekV4TokenToKVPool, request_window=None)
+        pool.get_swa_key_buffer_radix.return_value = torch.zeros((1, 528))
+        pool.get_swa_key_page_size.return_value = 1
+        pool.get_swa_key_bytes_per_token.return_value = 528
+        pool.get_extra_key_buffer.return_value = torch.zeros((1, 288))
+        pool.get_extra_key_page_size.return_value = 1
+        pool.get_extra_key_bytes_per_token.return_value = 288
+        core = mock.Mock(spec=mod.DSV4AttnMetadata)
+        core.swa_page_indices = torch.zeros((1, 128), dtype=torch.int32)
+        core.swa_topk_lengths = torch.ones(1, dtype=torch.int32)
+        core.sparse_page_indices.return_value = torch.zeros((1, 512), dtype=torch.int32)
+        core.sparse_topk_lengths.return_value = torch.ones(1, dtype=torch.int32)
+        core.positions = torch.tensor([17], dtype=torch.int32)
+        attn = _HarnessMegaBackend(pool, core)
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens_cpu=torch.tensor([8192]),
+            attn_cp_metadata=mod.InterleaveContextParallelMetadata(),
+        )
+        platform = SimpleNamespace(is_sm90=False, is_sm120=False, is_sail=True)
+
+        from sglang.srt.runtime_context import get_parallel
+
+        with (
+            get_parallel().override(attn_tp_size=1, attn_tp_rank=0),
+            mock.patch.multiple(
+                mod,
+                get_platform=mock.Mock(return_value=platform),
+                get_parallel=mock.Mock(return_value=SimpleNamespace(attn_tp_size=1)),
+                is_cp_active=lambda _: True,
+            ),
+            mock.patch.object(
+                sail_dsv4_backend,
+                "can_dsa_prefill_cp_interleave",
+                return_value=True,
+            ),
+            envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(True),
+            envs.SGLANG_DSV4_Q8KV8_PREFILL.override(False),
+        ):
+            q = torch.zeros((128, 64, 512), dtype=torch.bfloat16)
+            res = attn.forward(
+                q=q,
+                k=None,
+                v=None,
+                layer=SimpleNamespace(layer_id=0),
+                forward_batch=batch,
+                compress_ratio=1,
+                save_kv_cache=False,
+                attn_sink=torch.zeros(64),
+                cos_sin_cache=torch.zeros((1, 64)),
+            )
+            self.assertEqual(res, ("sparse", "scale"))
+
+            # Short append against 32K context switches to paged MegaAttention decode.
+            batch.seq_lens_cpu = torch.tensor([32768])
+            res_paged = attn.forward(
+                q=q,
+                k=None,
+                v=None,
+                layer=SimpleNamespace(layer_id=0),
+                forward_batch=batch,
+                compress_ratio=1,
+                save_kv_cache=False,
+                attn_sink=torch.zeros(64),
+                cos_sin_cache=torch.zeros((1, 64)),
+            )
+            self.assertEqual(res_paged, ("paged", "scale"))
+
+    def test_sail_dsv4_backend_rejects_unsupported_cuda_backends(self):
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsv4_backend as sail_dsv4_backend,
+        )
+        from sglang.srt.layers.attention import attention_registry
+
+        fake_exec = SimpleNamespace(
+            kernel=SimpleNamespace(
+                dsv4_attn_backend="trtllm", dsv4_prefill_backend="cutedsl_h16"
+            )
+        )
+        with (
+            mock.patch.object(sail_dsv4_backend, "get_exec", return_value=fake_exec),
+            self.assertRaises(ValueError),
+        ):
+            sail_dsv4_backend.create_sail_deepseek_v4_attn_backend(SimpleNamespace())
+
+        with (
+            mock.patch.object(attention_registry, "_is_sail", True),
+            mock.patch.object(attention_registry, "_is_hip", False),
+            mock.patch.object(attention_registry, "_is_npu", False),
+            mock.patch.object(attention_registry, "get_exec", return_value=fake_exec),
+            self.assertRaises(ValueError),
+        ):
+            attention_registry.create_dsv4_backend(SimpleNamespace())
 
 
 if __name__ == "__main__":

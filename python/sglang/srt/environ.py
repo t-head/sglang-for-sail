@@ -2383,6 +2383,9 @@ class Envs:
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
     # Registered so the value reaches DP scheduler processes.
     SGLANG_DSV4_Q8KV8_PREFILL = EnvBool(False)
+    # Broadcast the compact ragged-verify token budget from TP rank0 so every
+    # rank (incl. attention-CP ranks) picks the same cuda-graph tier.
+    SGLANG_DSPARK_SYNC_VERIFY_BUDGET = EnvBool(False)
     # SAIL DSV4 indexer controls.
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)

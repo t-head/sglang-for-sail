@@ -32,13 +32,13 @@ For SWA-only layers callers pass ``topk=0``, ``compressed_base = 0`` (the
 compressed branch becomes a no-op) and any ``compress_ratio >= 1``.
 """
 
-import os
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
@@ -64,15 +64,8 @@ def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
     # An explicit native-H16 choice takes precedence over the legacy Q8 override.
     if dsv4_prefill_backend == "cutedsl_h16":
         return False
-
-    env_value = os.getenv(DSV4_Q8KV8_PREFILL_ENV)
-    if env_value is not None:
-        return env_value.lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
+    if envs.SGLANG_DSV4_Q8KV8_PREFILL.is_set():
+        return envs.SGLANG_DSV4_Q8KV8_PREFILL.get()
     return dsv4_prefill_backend == "flashmla_sparse_q8"
 
 

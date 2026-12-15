@@ -260,7 +260,12 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
 def _create_flashmla_metadata():
     if get_platform().is_sm120 or _is_xpu:
         return None
-    from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            get_mla_metadata,
+        )
+    else:
+        from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
     return get_mla_metadata()[0]
 
@@ -533,6 +538,7 @@ class DSV4AttnMetadata:
     c1_sparse_page_indices: Optional[torch.Tensor] = field(init=False, default=None)
     c1_sparse_raw_indices: Optional[torch.Tensor] = field(init=False, default=None)
     c2_out_loc: Optional[torch.Tensor] = None
+    c2_topk_lengths_raw: Optional[torch.Tensor] = None
     c2_topk_lengths_clamp1: Optional[torch.Tensor] = None
     c2_sparse_topk_lengths: Optional[torch.Tensor] = field(init=False, default=None)
     c2_sparse_page_indices: Optional[torch.Tensor] = field(init=False, default=None)
@@ -756,6 +762,7 @@ class DSV4AttnMetadata:
                 "c1_sparse_page_indices",
                 "c1_sparse_raw_indices",
                 "c2_out_loc",
+                "c2_topk_lengths_raw",
                 "c2_topk_lengths_clamp1",
                 "c2_sparse_topk_lengths",
                 "c2_sparse_page_indices",
@@ -804,6 +811,7 @@ class DSV4AttnMetadata:
             "c1_topk_lengths_clamp1",
             "c1_sparse_topk_lengths",
             "c2_out_loc",
+            "c2_topk_lengths_raw",
             "c2_topk_lengths_clamp1",
             "c2_sparse_topk_lengths",
             # Preserve graph-captured table addresses; refill c4 per layer.
@@ -899,8 +907,11 @@ class DSV4AttnMetadata:
         self.swa_page_indices = _pad_last_dim(self.swa_page_indices)
 
         if low_ratio_buffers is not None:
-            self.c1_out_loc, self.c1_topk_lengths_clamp1 = low_ratio_buffers[:2]
-            self.c2_out_loc, self.c2_topk_lengths_clamp1 = low_ratio_buffers[4:6]
+            self.c1_out_loc = low_ratio_buffers.c1_out_loc
+            self.c1_topk_lengths_clamp1 = low_ratio_buffers.c1_seq_lens
+            self.c2_out_loc = low_ratio_buffers.c2_out_loc
+            self.c2_topk_lengths_raw = low_ratio_buffers.c2_seq_lens_raw
+            self.c2_topk_lengths_clamp1 = low_ratio_buffers.c2_seq_lens
             return
         if 1 in self.low_ratios:
             self.c1_out_loc, self.c1_topk_lengths_clamp1 = (
@@ -914,6 +925,7 @@ class DSV4AttnMetadata:
                     2, self.seq_lens_casual, self.raw_out_loc
                 )
             )
+            self.c2_topk_lengths_raw = (self.seq_lens_casual // 2).to(torch.int32)
 
     # Cache-write locations stay in global logical order and are intentionally
     # excluded from CP reindexing.
@@ -931,6 +943,7 @@ class DSV4AttnMetadata:
         "c128_page_indices",
         "c128_topk_lengths_clamp1",
         "c1_topk_lengths_clamp1",
+        "c2_topk_lengths_raw",
         "c2_topk_lengths_clamp1",
     ]
     _CP_GLOBAL_FIELDS = [
@@ -1019,12 +1032,10 @@ class DSV4AttnMetadata:
         )
         if low_ratio_buffers is not None:
             assert not is_prefill and self.low_ratios == (1, 2)
-            self.c1_sparse_topk_lengths, self.c1_sparse_page_indices = (
-                low_ratio_buffers[2:4]
-            )
-            self.c2_sparse_topk_lengths, self.c2_sparse_page_indices = (
-                low_ratio_buffers[6:8]
-            )
+            self.c1_sparse_topk_lengths = low_ratio_buffers.c1_sparse_lens
+            self.c1_sparse_page_indices = low_ratio_buffers.c1_page_indices
+            self.c2_sparse_topk_lengths = low_ratio_buffers.c2_sparse_lens
+            self.c2_sparse_page_indices = low_ratio_buffers.c2_page_indices
             self.c1_flashmla_metadata = _create_flashmla_metadata()
             self.c2_flashmla_metadata = _create_flashmla_metadata()
             return
@@ -1072,6 +1083,19 @@ class LateLayerTail(msgspec.Struct, frozen=True):
     # into the extend, padding rows to a dummy row past the end.
     scatter_indices: Optional[torch.Tensor] = None
     real_rows_count: Optional[int] = None
+
+    @property
+    def output_token_indices(self) -> torch.Tensor:
+        indices = (
+            self.global_token_indices
+            if self.global_token_indices is not None
+            else self.token_indices
+        )
+        return (
+            indices[: self.real_rows_count]
+            if self.real_rows_count is not None
+            else indices
+        )
 
     def rows(self, t: torch.Tensor) -> torch.Tensor:
         rows = self.real_rows(t)
@@ -1384,16 +1408,7 @@ class DeepseekV4AttnBackend(
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
         if is_cuda():
-            from sglang.kernels.ops.attention import flash_mla_interface
-
-            self._swa_interleaved = (
-                self.token_to_kv_pool.get_swa_key_layout().is_interleaved
-            )
-            self._flash_mla_with_kvcache = functools.partial(
-                flash_mla_interface.flash_mla_with_kvcache,
-                use_legacy=not self._swa_interleaved,
-            )
-            self._flashmla_split_kv_min_topk = flash_mla_interface.SPLIT_KV_MIN_TOPK
+            self._init_flashmla_functions()
         # The C4 state ring is addressed per SWA page, so a page holds whole windows.
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
         self.hisparse_coordinator = model_runner.hisparse_coordinator
@@ -1407,6 +1422,8 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        self.index_n_heads = cfg.index_n_heads
+        self.index_head_dim = model_runner.model_config.index_head_dim
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         low_ratio_topk_selector = TopKSelector(
             self.dsa_topk_backend, device=self.device
@@ -1418,6 +1435,8 @@ class DeepseekV4AttnBackend(
             candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
             candidate_block_size=getattr(cfg, "candidate_block_size", 0),
             selector=low_ratio_topk_selector,
+            index_n_heads=self.index_n_heads,
+            index_head_dim=self.index_head_dim,
         )
         self.index_topk = getattr(cfg, "index_topk", DEFAULT_INDEX_TOPK)
         self.full_topk_indexer = make_full_topk_indexer(
@@ -1475,10 +1494,7 @@ class DeepseekV4AttnBackend(
                     "FlashMLA, and 16 TP-local query heads with width 512."
                 )
         if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
-            if not get_platform().is_sm90:
-                raise ValueError(
-                    "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."
-                )
+            self._validate_q8kv8_sparse_prefill()
             if self.head_dim_v != 512:
                 raise ValueError(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires d_v=512, "
@@ -1577,10 +1593,13 @@ class DeepseekV4AttnBackend(
         if read_ragged_verify_mode() is not RaggedVerifyMode.COMPACT:
             return None
         if get_parallel().attn_cp_size > 1:
-            raise NotImplementedError(
-                "DSV4 ragged verify does not support context parallel (CP); "
-                "set SGLANG_RAGGED_VERIFY_MODE off for CP runs."
-            )
+            if not envs.SGLANG_DSPARK_SYNC_VERIFY_BUDGET.get():
+                raise NotImplementedError(
+                    "DSV4 ragged verify under context parallel (CP) requires "
+                    "SGLANG_DSPARK_SYNC_VERIFY_BUDGET=1 (rank0 budget broadcast "
+                    "keeps the cuda-graph tier identical across CP ranks); "
+                    "set it, or run SGLANG_RAGGED_VERIFY_MODE=static."
+                )
         if self.online_c128_mtp.enabled():
             raise NotImplementedError(
                 "DSV4 ragged verify does not support online c128 MTP; "
@@ -1632,6 +1651,11 @@ class DeepseekV4AttnBackend(
             online_state_slot_offset=online_c128_state_slot_offset,
         )
 
+    def _c2_indexer_seq_lens(
+        self, core_attn_metadata: DSV4AttnMetadata
+    ) -> torch.Tensor:
+        return core_attn_metadata.c2_topk_lengths_clamp1
+
     def init_forward_metadata_indexer(
         self,
         core_attn_metadata: DSV4AttnMetadata,
@@ -1639,6 +1663,8 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
+        build_paged_mqa_logits_metadata: bool = True,
+        request_indices: Optional[torch.Tensor] = None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1648,7 +1674,7 @@ class DeepseekV4AttnBackend(
             c_seq_lens = (
                 core_attn_metadata.c1_topk_lengths_clamp1
                 if compress_ratio == 1
-                else core_attn_metadata.c2_topk_lengths_clamp1
+                else self._c2_indexer_seq_lens(core_attn_metadata)
             )
             # The low-ratio indexer-K pool pages at 64 slots, not page_size //
             # ratio, so the kernel needs a block table at that granularity.
@@ -1663,26 +1689,125 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        c_seq_lens, force_dg_meta, dg_varlen, extra_kwargs = (
+            self._prepare_paged_indexer_kwargs(
+                c_seq_lens=c_seq_lens,
+                compress_ratio=compress_ratio,
+                build_paged_mqa_logits_metadata=build_paged_mqa_logits_metadata,
+                request_indices=request_indices,
+            )
+        )
         return PagedIndexerMetadata(
             page_size=self.page_size,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,
             use_topk_v2=self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu,
-            # The SM120 FP4 kernel schedules split_kv=128, while the generic
-            # JIT metadata planner encodes split_kv=256.
-            force_deep_gemm_metadata=(
-                # The c1/c2 full top-k always calls this kernel;
-                # SGLANG_FP8_PAGED_MQA_LOGITS_TORCH (on for SM120) drops its schedule.
-                (self.enable_deepseek_v4_fp4_indexer or compress_ratio in (1, 2))
-                and get_platform().is_sm120
-            ),
+            force_deep_gemm_metadata=force_dg_meta,
             use_prefill_cuda_graph=use_prefill_cuda_graph,
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
-            # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
-            deep_gemm_varlen=compress_ratio != 4 and deep_gemm_paged_varlen(),
+            deep_gemm_varlen=dg_varlen,
+            **extra_kwargs,
         )
+
+    def _init_flashmla_functions(self) -> None:
+        from sglang.kernels.ops.attention import flash_mla_interface
+
+        self._swa_interleaved = (
+            self.token_to_kv_pool.get_swa_key_layout().is_interleaved
+        )
+        self._flash_mla_with_kvcache = functools.partial(
+            flash_mla_interface.flash_mla_with_kvcache,
+            use_legacy=not self._swa_interleaved,
+        )
+        self._flashmla_split_kv_min_topk = flash_mla_interface.SPLIT_KV_MIN_TOPK
+
+    def _validate_q8kv8_sparse_prefill(self) -> None:
+        if not get_platform().is_sm90:
+            raise ValueError(
+                "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."
+            )
+
+    def _prepare_paged_indexer_kwargs(
+        self,
+        *,
+        c_seq_lens: torch.Tensor,
+        compress_ratio: int,
+        build_paged_mqa_logits_metadata: bool,
+        request_indices: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, bool, bool, dict]:
+        # The SM120 FP4 kernel schedules split_kv=128, while the generic
+        # JIT metadata planner encodes split_kv=256.
+        force_dg_meta = (
+            self.enable_deepseek_v4_fp4_indexer or compress_ratio in (1, 2)
+        ) and get_platform().is_sm120
+        # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
+        dg_varlen = compress_ratio != 4 and deep_gemm_paged_varlen()
+        return c_seq_lens, force_dg_meta, dg_varlen, {}
+
+    def _build_indexer_request_indices(
+        self,
+        req_pool_indices_repeated: torch.Tensor,
+        num_tokens: int,
+        *,
+        cp_active: bool = False,
+        cp_metadata=None,
+    ) -> torch.Tensor:
+        return req_pool_indices_repeated
+
+    def _allow_cp_sparse_prefill(self, forward_batch: ForwardBatch) -> bool:
+        return self.is_dsv41 and get_platform().is_sm90 and not self.mega_attn
+
+    def _force_sparse_prefill_for_cp(self, cp_sparse_prefill: bool) -> bool:
+        return cp_sparse_prefill
+
+    def _try_store_low_ratio_index_k(
+        self,
+        layer,
+        latent: torch.Tensor,
+        freqs: torch.Tensor,
+        pool,
+        slots: torch.Tensor,
+    ) -> bool:
+        return False
+
+    def _prepare_attn_sink(
+        self, attn_sink: Optional[torch.Tensor], q_num_heads: int
+    ) -> Optional[torch.Tensor]:
+        return attn_sink
+
+    def _use_native_q8kv8_sparse_prefill(self) -> bool:
+        return use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
+
+    def _call_flash_mla_sparse_fwd(
+        self,
+        *,
+        q_flat: torch.Tensor,
+        kv: torch.Tensor,
+        combined_indices: torch.Tensor,
+        combined_lens: torch.Tensor,
+        attn_sink: Optional[torch.Tensor],
+        layer_id: int,
+        compress_ratio: int,
+    ) -> torch.Tensor:
+        if _is_xpu:
+            from sgl_kernel import flash_mla_sparse_fwd
+        else:
+            from sglang.kernels.ops.attention.flash_mla_interface import (
+                flash_mla_sparse_fwd,
+            )
+
+        o, _, _ = flash_mla_sparse_fwd(
+            q=q_flat,
+            kv=kv,
+            indices=combined_indices.unsqueeze(1),
+            sm_scale=self.softmax_scale,
+            d_v=self.head_dim_v,
+            attn_sink=attn_sink,
+            topk_length=combined_lens,
+        )
+        return o
 
     def init_forward_metadata_decode(
         self,
@@ -1781,9 +1906,16 @@ class DeepseekV4AttnBackend(
                 num_tokens=num_write_tokens, local_index=cp_metadata.local_index
             )
             core_attn_metadata.init_flashmla_related(is_prefill=True)
+        indexer_request_indices = self._build_indexer_request_indices(
+            req_pool_indices_repeated,
+            num_tokens,
+            cp_active=cp_active,
+            cp_metadata=cp_metadata,
+        )
         indexer_metadata = (
             self.init_forward_metadata_indexer(
                 core_attn_metadata,
+                request_indices=indexer_request_indices,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
             )
             if need_compress and self.has_c4
@@ -2432,6 +2564,21 @@ class DeepseekV4AttnBackend(
                     req_pool_indices=req_pool_indices,
                 )
             )
+            # Attention-TP padding may add a partial verify block. Use the same
+            # dummy rows as ragged/prefill expansion, keeping num_q_tokens logical
+            # so compressors do not consume the padding as real request tokens.
+            pad_size = out_cache_loc.shape[0] - num_q_tokens
+            assert pad_size >= 0
+            if pad_size:
+                seq_lens_casual = torch.nn.functional.pad(
+                    seq_lens_casual, (0, pad_size), value=1
+                )
+                req_pool_indices_repeated = torch.cat(
+                    (
+                        req_pool_indices_repeated,
+                        req_pool_indices_repeated[-1:].expand(pad_size),
+                    )
+                )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
@@ -2441,9 +2588,14 @@ class DeepseekV4AttnBackend(
             need_compress=True,
             num_groups=bs,
         )
+        indexer_request_indices = self._build_indexer_request_indices(
+            req_pool_indices_repeated, num_q_tokens
+        )
         indexer_metadata = (
             self.init_forward_metadata_indexer(
-                core_attn_metadata, use_prefill_cuda_graph=graph_backed
+                core_attn_metadata,
+                use_prefill_cuda_graph=graph_backed,
+                request_indices=indexer_request_indices,
             )
             if self.has_c4
             else None
@@ -2475,6 +2627,7 @@ class DeepseekV4AttnBackend(
                     core_attn_metadata,
                     compress_ratio=1,
                     rows_per_request=rows_per_request,
+                    request_indices=indexer_request_indices,
                     use_prefill_cuda_graph=graph_backed,
                 )
                 if 1 in low
@@ -2485,6 +2638,7 @@ class DeepseekV4AttnBackend(
                     core_attn_metadata,
                     compress_ratio=2,
                     rows_per_request=rows_per_request,
+                    request_indices=indexer_request_indices,
                     use_prefill_cuda_graph=graph_backed,
                 )
                 if 2 in low
@@ -2511,19 +2665,25 @@ class DeepseekV4AttnBackend(
             need_compress=True,
         )
         indexer_metadata = (
-            self.init_forward_metadata_indexer(core_attn_metadata)
+            self.init_forward_metadata_indexer(
+                core_attn_metadata, request_indices=req_pool_indices
+            )
             if self.has_c4
             else None
         )
 
         low = core_attn_metadata.low_ratios
         c1_indexer_metadata = (
-            self.init_forward_metadata_indexer(core_attn_metadata, compress_ratio=1)
+            self.init_forward_metadata_indexer(
+                core_attn_metadata, compress_ratio=1, request_indices=req_pool_indices
+            )
             if 1 in low
             else None
         )
         c2_indexer_metadata = (
-            self.init_forward_metadata_indexer(core_attn_metadata, compress_ratio=2)
+            self.init_forward_metadata_indexer(
+                core_attn_metadata, compress_ratio=2, request_indices=req_pool_indices
+            )
             if 2 in low
             else None
         )
@@ -3012,9 +3172,7 @@ class DeepseekV4AttnBackend(
         cp_active = is_cp_active(forward_batch)
         cp_sparse_prefill = (
             cp_active
-            and self.is_dsv41
-            and get_platform().is_sm90
-            and not self.mega_attn
+            and self._allow_cp_sparse_prefill(forward_batch)
             and self.token_to_kv_pool.request_window is None
             and isinstance(
                 forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
@@ -3030,7 +3188,7 @@ class DeepseekV4AttnBackend(
             and not get_platform().is_sm120
             and self.forward_metadata.late_layer_tail is None
             and (
-                cp_sparse_prefill
+                self._force_sparse_prefill_for_cp(cp_sparse_prefill)
                 or num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
                 or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
             )
@@ -4096,7 +4254,9 @@ class DeepseekV4AttnBackend(
         # Index keys come from the pre-RoPE latent, so publish them first. Stored
         # as fp4 (per-32 ue8m0, no hadamard), matching the reference indexer.
         if layer.indexer is not None and layer.indexer.owns_k:
-            if (
+            if self._try_store_low_ratio_index_k(layer, latent, freqs, pool, slots):
+                pass
+            elif (
                 fuse_index_store
                 and latent.is_cuda
                 and torch.version.cuda is not None
@@ -4280,6 +4440,12 @@ class DeepseekV4AttnBackend(
                 seq_lens_cpu=seq_lens_cpu,
                 ratio=layer.compress_ratio,
             )
+        if req is None and getattr(layer.indexer, "use_int8", False):
+            req = torch.repeat_interleave(
+                forward_batch.req_pool_indices.to(torch.int64),
+                rows_per_request_device.to(torch.int64),
+                output_size=x.shape[0],
+            )
         return PrefillInputs(
             indexer=layer.indexer,
             layer_id=layer.layer_id,
@@ -4456,6 +4622,8 @@ class DeepseekV4AttnBackend(
         token_to_kv_pool = self.token_to_kv_pool
         assert isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
 
+        attn_sink = self._prepare_attn_sink(attn_sink, q.shape[1])
+
         if isinstance(core_attn_metadata, DSV4AttnMetadata):
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
@@ -4551,7 +4719,7 @@ class DeepseekV4AttnBackend(
                 self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0])
                 and not use_mega_paged
             ):
-                if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+                if self._use_native_q8kv8_sparse_prefill():
                     return self._forward_prefill_sparse_q8kv8(
                         q=q,
                         layer_id=layer_id,
@@ -4818,23 +4986,15 @@ class DeepseekV4AttnBackend(
                 sm_scale=self.softmax_scale,
             )
 
-        if _is_xpu:
-            from sgl_kernel import flash_mla_sparse_fwd
-        else:
-            from sglang.kernels.ops.attention.flash_mla_interface import (
-                flash_mla_sparse_fwd,
-            )
-
-        o, _, _ = flash_mla_sparse_fwd(
-            q=q_flat,
+        return self._call_flash_mla_sparse_fwd(
+            q_flat=q_flat,
             kv=kv,
-            indices=combined_indices.unsqueeze(1),
-            sm_scale=self.softmax_scale,
-            d_v=self.head_dim_v,
+            combined_indices=combined_indices,
+            combined_lens=combined_lens,
             attn_sink=attn_sink,
-            topk_length=combined_lens,
+            layer_id=layer_id,
+            compress_ratio=compress_ratio,
         )
-        return o
 
     def _prepare_q8kv8_q_and_sink(
         self,

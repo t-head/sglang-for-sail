@@ -272,8 +272,10 @@ def create_qsa_backend(runner):
 
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
-    if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
-        platform = "HIP" if _is_hip else "NPU"
+    if (
+        _is_hip or _is_npu or _is_sail
+    ) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
+        platform = "HIP" if _is_hip else ("NPU" if _is_npu else "SAIL")
         raise ValueError(
             f"DeepSeek-V4 cutedsl_h16 prefill requires CUDA SM90, not {platform}."
         )
@@ -292,6 +294,16 @@ def create_dsv4_backend(runner):
             "Using DeepseekV4HipRadixBackend for compressed attention backend (HIP)."
         )
         return DeepseekV4HipRadixBackend(runner)
+    elif _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.dsv4_backend import (
+            create_sail_deepseek_v4_attn_backend,
+        )
+
+        backend = create_sail_deepseek_v4_attn_backend(runner)
+        logger.info(
+            f"Using {type(backend).__name__} for dsv4 attention backend (SAIL)."
+        )
+        return backend
     else:
         from sglang.srt.layers.attention.deepseek_v4_trtllm_backend import (
             create_deepseek_v4_attn_backend,
