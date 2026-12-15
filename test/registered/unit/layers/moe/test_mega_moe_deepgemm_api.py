@@ -40,7 +40,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_sail
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _draft_build():
@@ -2096,7 +2096,10 @@ return self.runner.run(dispatch_output, quant_info)
                     self.assertNotIn("activation", get_buffer.call_args.kwargs)
                 if ppu:
                     dispatch_args = deep_gemm.mega_moe_pre_dispatch.call_args.args
-                    self.assertEqual(dispatch_args[1].dtype, torch.int64)
+                    self.assertEqual(dispatch_args[1].dtype, torch.int32)
+                    if num_tokens:
+                        self.assertIs(dispatch_args[1], topk_output.topk_ids)
+                        self.assertIs(dispatch_args[2], topk_output.topk_weights)
                     for tensor in dispatch_args[:3]:
                         self.assertTrue(tensor.is_contiguous())
                     for actual, expected in zip(
@@ -2183,12 +2186,12 @@ return self.runner.run(dispatch_output, quant_info)
             self.assertEqual(num_tokens, 3)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
-            self.assertEqual(ids.dtype, torch.int64)
+            self.assertEqual(ids.dtype, torch.int32)
             self.assertTrue(torch.isfinite(x).all())
             valid = int(valid_token_count)
             self.assertTrue(torch.all(ids[valid:] == -1))
-            self.assertTrue(torch.all(weights[valid:] == 0))
-            staged.update(x=x, weights=weights)
+            self.assertIs(weights, topk.topk_weights)
+            staged.update(x=x, weights=weights.masked_fill(ids < 0, 0))
 
         def kernel(y, l1, l2, buf, **kwargs):
             y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
