@@ -4,7 +4,18 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    enable_tc_piecewise_cuda_graph,
+)
 from sglang.srt.models import qwen4_exp, qwen4_exp_mtp
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_flags,
+    get_forward,
+    get_parallel,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -109,11 +120,13 @@ class TestQwen4ExpTerminalQsaRows(CustomTestCase):
             end_layer=1,
         )
         self.hidden = SimpleNamespace(is_cuda=True, shape=(6, 2))
-        self.forward_state = SimpleNamespace(sp_active=False)
-        self.attn_tp_state = SimpleNamespace(input_scattered=False)
-        self.exec_state = SimpleNamespace(
-            features=SimpleNamespace(enable_return_routed_experts=False)
+        self.model._terminal_qsa_quant_safe = True
+        self.enterContext(get_context().override_server_args(model_path="dummy"))
+        self.enterContext(get_parallel().override(attn_dp_size=1, attn_cp_size=1))
+        self.enterContext(
+            get_forward().scoped(sp_active=False, attn_input_scattered=False)
         )
+        self.enterContext(get_flags().sp.override(enabled=False))
         self.recorder_state = SimpleNamespace(recording=False)
         self.moe_scattered = self.enterContext(
             patch.object(
@@ -129,35 +142,17 @@ class TestQwen4ExpTerminalQsaRows(CustomTestCase):
             patch.object(qwen4_exp, "is_in_breakable_cuda_graph", return_value=False)
         )
         self.enterContext(
-            patch.object(qwen4_exp, "get_forward", return_value=self.forward_state)
-        )
-        self.enterContext(
-            patch.object(
-                qwen4_exp, "get_attn_tp_context", return_value=self.attn_tp_state
-            )
-        )
-        self.enterContext(
-            patch.object(qwen4_exp, "get_exec", return_value=self.exec_state)
-        )
-        self.enterContext(
             patch.object(
                 qwen4_exp,
                 "get_global_expert_distribution_recorder",
                 return_value=self.recorder_state,
             )
         )
-        self.enterContext(
-            patch.object(
-                qwen4_exp,
-                "get_parallel",
-                return_value=SimpleNamespace(attn_dp_size=1, attn_cp_size=1),
-            )
-        )
 
     @staticmethod
     def _batch():
         return SimpleNamespace(
-            forward_mode=SimpleNamespace(is_extend=lambda: True),
+            forward_mode=ForwardMode.EXTEND,
             spec_info=None,
             return_logprob=False,
             capture_hidden_mode=SimpleNamespace(need_capture=lambda: False),
@@ -181,6 +176,32 @@ class TestQwen4ExpTerminalQsaRows(CustomTestCase):
             self.rows(self._batch()), torch.tensor([3, 5], dtype=torch.int64)
         )
 
+    def test_sp_decision_before_stage_entry(self):
+        with get_flags().sp.override(enabled=True):
+            self.assertFalse(get_forward().sp_active)
+            with get_parallel().override(layernorm_sp_min_tokens=5):
+                self.assertIsNone(self.rows(self._batch()))
+            with get_parallel().override(layernorm_sp_min_tokens=6):
+                self.assertIsNotNone(self.rows(self._batch()))
+
+    def test_piecewise_capture_and_replay_keep_full_rows(self):
+        for phase in ("capture", "replay"):
+            with self.subTest(phase=phase), enable_tc_piecewise_cuda_graph():
+                self.assertIsNone(self.rows(self._batch()))
+        self.assertIsNotNone(self.rows(self._batch()))
+
+    def test_dynamic_fp8_keeps_the_full_activation_scale(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+        supported = qwen4_exp._supports_terminal_qsa_quantization
+        self.assertTrue(supported(None))
+        self.assertTrue(supported(Mxfp4Config()))
+        self.model._terminal_qsa_quant_safe = supported(
+            Fp8Config(activation_scheme="dynamic")
+        )
+        self.assertIsNone(self.rows(self._batch()))
+
     def test_terminal_rows_reject_incompatible_layouts_and_outputs(self):
         batch = self._batch()
         with self.subTest("active LoRA"):
@@ -191,22 +212,16 @@ class TestQwen4ExpTerminalQsaRows(CustomTestCase):
             batch.tbo_split_seq_index = 1
             self.assertIsNone(self.rows(batch))
             batch.tbo_split_seq_index = None
-        with self.subTest("sequence parallel"):
-            self.forward_state.sp_active = True
+        with get_forward().scoped(sp_active=True):
             self.assertIsNone(self.rows(batch))
-            self.forward_state.sp_active = False
-        with self.subTest("attention input scattered"):
-            self.attn_tp_state.input_scattered = True
+        with get_forward().scoped(attn_input_scattered=True):
             self.assertIsNone(self.rows(batch))
-            self.attn_tp_state.input_scattered = False
         with self.subTest("MoE input scattered"):
             self.moe_scattered.return_value = True
             self.assertIsNone(self.rows(batch))
             self.moe_scattered.return_value = False
-        with self.subTest("routed expert return"):
-            self.exec_state.features.enable_return_routed_experts = True
+        with get_exec().features.override(enable_return_routed_experts=True):
             self.assertIsNone(self.rows(batch))
-            self.exec_state.features.enable_return_routed_experts = False
         with self.subTest("expert distribution recording"):
             self.recorder_state.recording = True
             self.assertIsNone(self.rows(batch))

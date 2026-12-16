@@ -908,6 +908,48 @@ class TestUnpaddedBatches(CustomTestCase):
                 self.assertIs(stage.plan.variant_for(batch), BatchVariant.ORDINARY)
         self.assertTrue(parallel.disable_attn_tp_gather)
 
+    def test_dense_draft_uses_rank_rows_only_for_equal_shards(self):
+        """A dense draft can receive unpadded rows while its target uses DP padding."""
+        parallel = fixture.parallel_of(attn_dp=2, attn_tp=4, moe_dense_tp_size=1)
+        with fixture.planning(parallel):
+            with layer_stack(allow_unpadded=True):
+                _, ffn = layer()
+            for requests, sharded in ((65, False), (68, True)):
+                with self.subTest(requests=requests):
+                    batch = SimpleNamespace(
+                        input_ids=torch.empty(requests * 7),
+                        forward_mode=ForwardMode.TARGET_VERIFY,
+                        attn_cp_metadata=None,
+                    )
+                    rows = ffn.plan.path_for(batch).entry.input_rows
+                    self.assertEqual(TokenAxis.ATTN_TP in rows.sharded, sharded)
+
+    def test_gather_uses_current_shards_after_a_different_dp_batch(self):
+        """The preceding target's DP buffer length can differ from the draft's."""
+        parallel = fixture.parallel_of(attn_dp=2, attn_tp=4, moe_dense_tp_size=1)
+        shard = torch.arange(119).reshape(-1, 1)
+        expected = torch.cat([shard + rank for rank in range(4)])
+        with (
+            fixture.planning(parallel),
+            patch_communicator(
+                "get_local_dp_buffer",
+                return_value=shard.new_empty((120, 1)),
+            ),
+            patch_communicator(
+                "attn_tp_all_gather_into_tensor",
+                lambda out, local: out.copy_(torch.cat([local + i for i in range(4)])),
+            ),
+        ):
+            with layer_stack(allow_unpadded=True):
+                _, _, attention, _ = [s for _ in range(2) for s in layer()]
+            batch = SimpleNamespace(
+                input_ids=torch.empty(68 * 7),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                attn_cp_metadata=None,
+            )
+            move = attention.plan.path_for(batch).entry.input_move
+            torch.testing.assert_close(move(shard, batch), expected)
+
     def test_rank_row_pipeline_neighbour_keeps_the_unpadded_variant(self):
         parallel = fixture.parallel_of(
             attn_dp=1,

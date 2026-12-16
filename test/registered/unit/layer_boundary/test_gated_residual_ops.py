@@ -123,6 +123,34 @@ class TestGatedResidualOps(CustomTestCase):
             _combine(self.output, (residual, state.normed, None)),
         )
 
+    def test_take_rows_keeps_write_back_aligned(self):
+        rows = torch.tensor([3, 5])
+        residual = torch.arange(6 * WIDE, dtype=torch.float32).view(6, WIDE) / 100
+        output = torch.arange(6 * HIDDEN, dtype=torch.float32).view(6, HIDDEN)
+        for use_partials in (False, True):
+            with self.subTest(gate_partials=use_partials):
+                state = _state()
+
+                def combine(hidden, carried):
+                    partials = carried[2]
+                    return _combine(
+                        hidden if partials is None else hidden * partials, carried
+                    )
+
+                state.attn_combine = combine
+                ops = state.residual_ops()
+                ops.attn_readout.read(residual, None)
+                if use_partials:
+                    state.gate_partials = state.normed.mean(dim=-1, keepdim=True)
+                expected = ops.attn_update.update(output, residual)[rows]
+                compact = state.take_rows(residual, rows)
+                actual = ops.attn_update.update(output[rows], compact)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                state.clear_coefficients()
+                torch.testing.assert_close(
+                    state.take_rows(residual, rows), residual[rows]
+                )
+
     def test_ffn_write_back_clears_the_carried_value(self):
         state = _state()
         ops = state.residual_ops()

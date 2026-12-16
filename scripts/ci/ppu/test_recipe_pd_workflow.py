@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only regression checks for performance routing through Recipe CI."""
 
+import fnmatch
 import json
 import os
 import re
@@ -201,7 +202,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         cls.nightly = workflow("nightly-test-ppu.yml")
         cls.pr = workflow("pr-test-ppu.yml")
 
-    def caller_needs(self, context):
+    def caller_needs(self, context, *, filter_outputs=None):
         jobs = self.pr["jobs"]
         needs = {name: {"result": "skipped", "outputs": {}} for name in jobs}
         validation = run_step(jobs["lane-validation"]["steps"][0], context)
@@ -216,7 +217,13 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 }
         if job_enabled(jobs["check-changes"], context, needs):
             check_context = job_context(jobs["check-changes"], context, needs)
-            check_context["steps"] = {"filter": {"outputs": {"ppu": "true"}}}
+            check_context["steps"] = {
+                "filter": {
+                    "outputs": filter_outputs
+                    if filter_outputs is not None
+                    else {"ppu": "true"}
+                }
+            }
             needs["check-changes"] = {
                 "result": "success",
                 "outputs": {
@@ -230,13 +237,21 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 needs[key]["result"] = "success"
             if context["inputs"].get("preflight_only"):
                 needs["ppu-build"]["result"] = "skipped"
-            executions = [item[1] for item in LANES.values()]
-            executions += ["ppu-unit-test", "ppu-light-perf"]
-            for execution in executions:
+            executions = {
+                execution: "sanity-result" for _, execution, _ in LANES.values()
+            }
+            executions.update(
+                {
+                    "cpu-unit-test": "result",
+                    "ppu-unit-test": "sanity-result",
+                    "ppu-light-perf": "sanity-result",
+                }
+            )
+            for execution, result_output in executions.items():
                 if job_enabled(jobs[execution], context, needs):
                     needs[execution] = {
                         "result": "success",
-                        "outputs": {"sanity-result": "success"},
+                        "outputs": {result_output: "success"},
                     }
         return needs
 
@@ -346,17 +361,88 @@ class PerformanceWorkflowTest(unittest.TestCase):
         for lane, (gate, _, finish) in LANES.items():
             context = caller_context(jobs[gate]["with"]["label"], ppu_lane=lane)
             needs = self.caller_needs(context)
-            for auxiliary in ("ppu-unit-test", "ppu-light-perf"):
+            for auxiliary in ("cpu-unit-test", "ppu-unit-test", "ppu-light-perf"):
                 with self.subTest(lane=lane, auxiliary=auxiliary):
                     self.assertEqual(
                         job_enabled(jobs[auxiliary], context, needs),
                         lane == "fast_sanity",
                     )
-                    needs[auxiliary]["outputs"] = {}
+                    missing_output = {
+                        **needs,
+                        auxiliary: {**needs[auxiliary], "outputs": {}},
+                    }
                     self.assertEqual(
-                        self.finish_result(finish, context, needs).returncode == 0,
+                        self.finish_result(finish, context, missing_output).returncode
+                        == 0,
                         lane == "e2e-perf",
                     )
+
+    def test_release_push_checks_only_changes_in_that_push(self):
+        jobs = self.pr["jobs"]
+        inputs = step(jobs["check-changes"], "filter")["with"]
+        filters = yaml.safe_load(inputs["filters"])
+        release = "refs/heads/release/v1.0.0"
+        for path, ref, protected, expected in (
+            ("sgl-kernel/csrc/example.cu", release, True, True),
+            ("python/sglang/srt/model_executor/model_runner.py", release, True, True),
+            ("README.md", release, True, False),
+            ("sgl-kernel/csrc/example.cu", release, False, False),
+            ("sgl-kernel/csrc/example.cu", "refs/heads/main", True, False),
+        ):
+            with self.subTest(path=path, ref=ref, protected=protected):
+                context = caller_context(event="push")
+                context["github"].update(ref=ref, ref_protected=protected)
+                before = "b" * 40
+                context["github"]["event"]["before"] = before
+                pinned = ref == release and protected
+                self.assertEqual(
+                    rendered(inputs["base"], context), before if pinned else ""
+                )
+                self.assertEqual(
+                    rendered(inputs["ref"], context), SHA if pinned else ""
+                )
+                outputs = {
+                    name: str(
+                        any(fnmatch.fnmatchcase(path, pat) for pat in patterns)
+                    ).lower()
+                    for name, patterns in filters.items()
+                }
+                needs = self.caller_needs(context, filter_outputs=outputs)
+                for job in ("ppu-fast-sanity", "ppu-light-perf"):
+                    self.assertEqual(job_enabled(jobs[job], context, needs), expected)
+
+    def test_light_perf_push_routing_and_required_result(self):
+        caller = self.pr["jobs"]["ppu-light-perf"]
+        gate = self.nightly["jobs"]["pr-gate"]
+        finish = "pr-test-ppu-finish"
+        for ref, protected, expected in (
+            ("refs/heads/release/v1.0.0", True, True),
+            ("refs/heads/release/v1.0.0", False, False),
+            ("refs/heads/main", True, False),
+            ("refs/heads/topic/test", True, False),
+            ("refs/tags/release/v1.0.0", True, False),
+        ):
+            with self.subTest(ref=ref, protected=protected):
+                context = caller_context(event="push")
+                context["github"].update(ref=ref, ref_protected=protected)
+                needs = self.caller_needs(context)
+                self.assertEqual(job_enabled(caller, context, needs), expected)
+                self.assertEqual(needs["ppu-unit-test"]["result"], "skipped")
+                for tier, enabled in (
+                    ("light_perf", expected),
+                    ("ppu_unit_test", False),
+                ):
+                    nested = {**context, "inputs": {"tier": tier}}
+                    self.assertEqual(job_enabled(gate, nested, {}), enabled)
+                self.assertEqual(
+                    self.finish_result(finish, context, needs).returncode, 0
+                )
+                needs["ppu-light-perf"] = {"result": "skipped", "outputs": {}}
+                self.assertEqual(
+                    self.finish_result(finish, context, needs).returncode != 0, expected
+                )
+                needs["pr-gate"]["outputs"]["approved"] = "false"
+                self.assertFalse(job_enabled(caller, context, needs))
 
     def test_single_perf_owner_shares_build_and_preserves_sanity(self):
         jobs = self.pr["jobs"]
@@ -889,7 +975,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         for lane, (gate, execution, finish) in LANES.items():
             expected_needs = common | {gate, execution}
             if lane == "fast_sanity":
-                expected_needs |= {"ppu-unit-test", "ppu-light-perf"}
+                expected_needs |= {"cpu-unit-test", "ppu-unit-test", "ppu-light-perf"}
             self.assertEqual(set(jobs[finish]["needs"]), expected_needs)
             context = caller_context(jobs[gate]["with"]["label"], ppu_lane=lane)
             other_gate, other_execution, other_finish = next(
@@ -977,11 +1063,16 @@ class PerformanceWorkflowTest(unittest.TestCase):
         self,
     ):
         jobs = self.pr["jobs"]
-        context = caller_context(event="workflow_dispatch", preflight_only=True)
+        context = caller_context(
+            event="workflow_dispatch", preflight_only=True, run_unit_tests=True
+        )
         needs = self.caller_needs(context)
         finish = "pr-test-ppu-finish"
+        self.assertEqual(needs["cpu-unit-test"]["result"], "skipped")
+        self.assertEqual(needs["ppu-unit-test"]["result"], "skipped")
         self.assertEqual(self.finish_result(finish, context, needs).returncode, 0)
         for dependency in set(jobs[finish]["needs"]) - {
+            "cpu-unit-test",
             "ppu-unit-test",
             "ppu-light-perf",
         }:

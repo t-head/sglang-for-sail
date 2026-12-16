@@ -52,6 +52,11 @@ _COMPLETES_OWN_SUM = {
 }
 
 
+# With attention DP, Step5 bypasses decoder stage boundaries and completes
+# the routed sum before scattering the output back to each DP rank.
+_NON_STAGE_SUMS = {"step5.py": frozenset({"_forward_dp_routed"})}
+
+
 # A vocabulary-parallel lookup leaves each rank holding only its own shard's
 # rows, so the class completes that sum itself. An embedding is never a decoder
 # stage, so no sum inside one is a stage output and the whole class is exempt.
@@ -136,7 +141,9 @@ class TestStageProducersLeaveSums(CustomTestCase):
                 offenders[str(path.relative_to(models))] = [
                     "exempt sums, but no stage declares output_complete"
                 ]
-            elif sums := _unguarded_sums(source, exempt):
+            elif sums := _unguarded_sums(
+                source, exempt | _NON_STAGE_SUMS.get(path.name, frozenset())
+            ):
                 offenders[str(path.relative_to(models))] = sums
         self.assertGreater(checked, 30)
         self.assertEqual(offenders, {})

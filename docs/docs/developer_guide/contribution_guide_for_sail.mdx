@@ -244,7 +244,7 @@ Mark your PR ready for review and ask someone with repository **Write**, **Maint
 
 ### Run checks on a pull request
 
-For PRs targeting `release/x.x.x`, one approval covers the routine PPU checks enabled on that branch. These can include **Fast Sanity, PPU unit tests, and Light Perf**.
+For PRs targeting `release/x.x.x`, one approval covers the routine checks enabled on that branch. These can include **Fast Sanity, CPU and PPU unit tests, and Light Perf**.
 
 GitHub handles PR comments on the repository’s **default branch**. To check whether your target branch supports the commands below, see **Route release PPU commands** in `.github/workflows/slash-command-handler.yml` on the default branch. If your branch is outside that list, use the manual column.
 
@@ -274,7 +274,7 @@ Before merging, check the target branch’s required reviews and status checks. 
 
 In **Actions**, select the check, choose **Run workflow**, and select the branch you want to validate. Manual runs require write access.
 
-- **PR Test (PPU)** runs Fast Sanity by default. If the selected workflow offers them, select `run_ppu_unit_tests` or `run_light_perf` to include those suites in a manual run. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
+- **PR Test (PPU)** runs Fast Sanity by default. Select `run_unit_tests` to add both CPU and PPU unit tests, or `run_light_perf` to add Light Perf, when the selected branch offers these inputs. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
 - **Nightly Test (PPU)** runs Model Sanity. Leave `target_ref` blank to test the selected branch. Use `model_filter` to enter comma-separated policy names for specific models.
 
 ## Code style guidance

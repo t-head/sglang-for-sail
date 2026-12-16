@@ -70,6 +70,7 @@ def _clear_gate_caches():
     indexer._use_deep_gemm_prefill.cache_clear()
     indexer._use_sm90_prefill_scores.cache_clear()
     indexer.has_dense_fp4_indexer.cache_clear()
+    index_logits._auto_bf16_index_logits.cache_clear()
     index_logits.index_logits_dtype.cache_clear()
     index_logits.index_weights_dtype.cache_clear()
 
@@ -98,6 +99,9 @@ class TestV41IndexerArchGates(CustomTestCase):
             mock.patch.object(
                 indexer, "has_dense_fp4_indexer", return_value=deep_gemm_present
             )
+        )
+        stack.enter_context(
+            mock.patch.object(index_logits, "is_sail", return_value=False)
         )
         _clear_gate_caches()
         return stack

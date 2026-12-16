@@ -8,6 +8,14 @@ from typing import Dict, List, Optional
 
 import tabulate
 
+if os.environ.get("PPU_CI_SKIP_WHEEL_INSTALL") == "true":
+    # The prebuilt runtime can predate the registration syntax in this checkout.
+    import sglang.test.ci
+
+    sglang.test.ci.__path__.insert(
+        0, os.path.join(os.path.dirname(__file__), "../python/sglang/test/ci")
+    )
+
 from sglang.test.ci.ci_register import (
     CIRegistry,
     HWBackend,

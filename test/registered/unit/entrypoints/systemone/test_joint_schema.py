@@ -133,6 +133,9 @@ class HeadManager:
     def config_value(self, name):
         return None
 
+    async def run_in_request_preprocessor(self, func, *args, **kwargs):
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     async def generate_request(self, request, raw_request):
         self.requests.append(request)
         num_tokens = _expanded_length(request)
@@ -378,7 +381,9 @@ class TestJointSchemaAnswers(unittest.IsolatedAsyncioTestCase):
 def _admission_manager(joint_head_config):
     manager = TokenizerManager.__new__(TokenizerManager)
     manager.model_config = SimpleNamespace(
-        joint_head_config=joint_head_config, pointer_head=None
+        hf_config=SimpleNamespace(),
+        joint_head_config=joint_head_config,
+        pointer_head=None,
     )
     manager.is_generation = joint_head_config is None
     manager.context_len = 4096

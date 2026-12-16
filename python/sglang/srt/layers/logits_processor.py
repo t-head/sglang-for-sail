@@ -977,7 +977,22 @@ class LogitsProcessor(nn.Module):
             if logits_metadata.model_output_pruned_to_last:
                 pruned_states = hidden_states
                 pruned_states_before_norm = hidden_states_before_norm
-                aux_pruned_states = aux_hidden_states
+                # Intermediate captures may still contain every prefill row.
+                if aux_hidden_states is not None:
+                    last_index = (
+                        torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+                    )
+
+                    def select_last(hidden):
+                        if hidden.shape[0] == hidden_states.shape[0]:
+                            return hidden
+                        return hidden[last_index]
+
+                    aux_pruned_states = (
+                        select_last(aux_hidden_states)
+                        if isinstance(aux_hidden_states, torch.Tensor)
+                        else [select_last(hidden) for hidden in aux_hidden_states]
+                    )
             else:
                 last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
                 pruned_states = hidden_states[last_index]

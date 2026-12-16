@@ -29,7 +29,6 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 class TestSM80INT8MegaMoE(CustomTestCase):
     def test_minimax_native_experts_skip_the_swizzled_deepgemm_runner(self):
-        method = w8a8_int8.W8A8Int8MoEMethod(W8A8Int8Config({}))
         config = MoeRunnerConfig(gemm1_alpha=1.702, gemm1_clamp_limit=7.0)
         with (
             patch.object(w8a8_int8, "_is_sail", True),
@@ -39,6 +38,7 @@ class TestSM80INT8MegaMoE(CustomTestCase):
                 a2a_backend=MoeA2ABackend.MEGAMOE,
             ),
         ):
+            method = w8a8_int8.W8A8Int8MoEMethod(W8A8Int8Config({}))
             method.create_moe_runner(None, config)
         self.assertIsNone(method.get_moe_runner_backend(None))
 
@@ -55,6 +55,7 @@ class TestSM80INT8MegaMoE(CustomTestCase):
             attn_dp_size=1,
             tp_size=1,
             speculative_algorithm=None,
+            speculative_adaptive=False,
         )
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(
@@ -78,17 +79,17 @@ class TestSM80INT8MegaMoE(CustomTestCase):
             ),
         ):
             with self.assertRaisesRegex(ValueError, "required_per_rank=128"):
-                mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+                mega_moe_hook.validate_mega_moe_token_budget_for_model(cfg)
             cfg.max_running_requests = 64
-            mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+            mega_moe_hook.validate_mega_moe_token_budget_for_model(cfg)
             cfg.speculative_algorithm = "EAGLE"
             cfg.speculative_num_draft_tokens = 2
             cfg.speculative_eagle_topk = 4
             with self.assertRaisesRegex(ValueError, "required_per_rank=256"):
-                mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+                mega_moe_hook.validate_mega_moe_token_budget_for_model(cfg)
             cfg.load_format = "remote_instance"
             with self.assertRaisesRegex(ValueError, "remote instance loading"):
-                mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+                mega_moe_hook.validate_mega_moe_token_budget_for_model(cfg)
 
     def test_startup_rejects_presharded_before_loading_model_config(self):
         cfg = SimpleNamespace(
@@ -101,9 +102,9 @@ class TestSM80INT8MegaMoE(CustomTestCase):
             patch.object(mega_moe_hook, "resolving_view", return_value=cfg),
             override_platform(is_sail=True, device_sm=80, is_hip=False),
             patch.object(mega_moe_hook, "model_config_of") as load_config,
-            self.assertRaisesRegex(ValueError, "--load-format presharded"),
+            self.assertRaisesRegex(ValueError, "postprocessed sharded checkpoints"),
         ):
-            mega_moe_hook.validate_mega_moe_token_budget_for_model(None)
+            mega_moe_hook.validate_mega_moe_token_budget_for_model(cfg)
         load_config.assert_not_called()
 
     def test_checkpoint_experts_are_validated_before_loading_and_packing(self):
@@ -656,6 +657,7 @@ class TestSm80Int8MegaMoeCapacity(CustomTestCase):
             attn_cp_size=1,
             max_running_requests=192,
             speculative_algorithm="EAGLE",
+            speculative_adaptive=False,
             speculative_num_draft_tokens=6,
             speculative_eagle_topk=1,
             chunked_prefill_size=128,

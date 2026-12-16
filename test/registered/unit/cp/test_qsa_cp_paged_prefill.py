@@ -1,7 +1,7 @@
 """Compare QSA CP prefill backends with a dense reference."""
 
 import sys
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -133,31 +133,21 @@ def test_qsa_cp_prefill_matches_dense_reference(
     # slot referenced by a logical selection in the FA3 case.
     req_to_token = slot_table.flip(0).contiguous()
     req_to_token[:, 1] = k_cache.shape[0]
-    backend = SimpleNamespace(
-        token_to_kv_pool=routed(pool),
-        kv_layers=pool.layer_router,
-        req_to_token=req_to_token,
-        _kv_shard_pool=object() if sharded else None,
-        _pad_extend_output=QwenSparseAttnBackend._pad_extend_output,
-        _resolve_metadata=lambda _: SimpleNamespace(
-            token_slot_table=slot_table + logical_offset,
-            kv_shard_slot_table=slot_table if sharded else None,
-            sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32, device=device),
-            row_req_pool_indices=torch.tensor([1, 0], dtype=torch.int32, device=device),
-            token_to_batch_idx=torch.arange(
-                2, dtype=torch.int32, device=device
-            ).repeat_interleave(torch.tensor(extend_lens, device=device)),
-            is_cuda_graph=False,
-        ),
-        _cp_kv_pending=None,
-        _try_fused_kv_attention=lambda *args: None,
-        _is_speculative_paged_mode=QwenSparseAttnBackend._is_speculative_paged_mode,
+    backend = QwenSparseAttnBackend()
+    backend.token_to_kv_pool = routed(pool)
+    backend.req_to_token = req_to_token
+    backend._kv_shard_pool = object() if sharded else None
+    backend.forward_metadata = SimpleNamespace(
+        token_slot_table=slot_table + logical_offset,
+        kv_shard_slot_table=slot_table if sharded else None,
+        sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        row_req_pool_indices=torch.tensor([1, 0], dtype=torch.int32, device=device),
+        token_to_batch_idx=torch.arange(
+            2, dtype=torch.int32, device=device
+        ).repeat_interleave(torch.tensor(extend_lens, device=device)),
+        is_cuda_graph=False,
     )
     if path == "fa3":
-        for name in ("_fa3_qsa_supported", "_forward_fa3_qsa_sparse"):
-            setattr(
-                backend, name, MethodType(getattr(QwenSparseAttnBackend, name), backend)
-            )
         monkeypatch.setattr(
             qwen_sparse_attn_backend,
             "cp_shard_hidden_states",
@@ -230,12 +220,12 @@ def test_qsa_cp_prefill_matches_dense_reference(
     pack_kv = Mock(side_effect=AssertionError("paged prefill must read the KV pool"))
     monkeypatch.setattr(qwen_sparse_attn_backend, "pack_qsa_prefill_kv", pack_kv)
     if strategy is None:
-        actual = QwenSparseAttnBackend.forward_extend(
-            backend, local_q, local_k, local_v, layer, batch, topk_indices=topk
+        actual = backend.forward_extend(
+            local_q, local_k, local_v, layer, batch, topk_indices=topk
         )
     else:
-        actual = QwenSparseAttnBackend._forward_extend_cp(
-            backend, local_q, local_k, local_v, layer, batch, topk, True
+        actual = backend._forward_extend_cp(
+            local_q, local_k, local_v, layer, batch, topk, True
         )
     pack_kv.assert_not_called()
     attention_calls = {

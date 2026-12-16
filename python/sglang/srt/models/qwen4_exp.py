@@ -16,7 +16,12 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
-from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -29,6 +34,7 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.communication import sail_hc_fusion
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_hidden_states,
@@ -87,6 +93,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
+    is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
@@ -109,10 +116,18 @@ from sglang.srt.models.qwen4_exp_ple_table import (
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
+    get_model,
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+    logger,
+)
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1685,6 +1700,29 @@ class _HCNorms:
     output: Optional[torch.Tensor] = None
 
 
+def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
+    if not x.is_cuda or head_dim & (head_dim - 1) or head_dim % 16:
+        return False
+    if _is_cuda:
+        return torch.cuda.get_device_capability(x.device) >= (8, 9)
+    return is_gfx95_supported()
+
+
+def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    if not _fused_kv_fp4_supported(x, head_dim):
+        return fake_quant_compressed_kv(x)
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+
+    return rope_tail_fake_quant_fp4(
+        x.view(x.shape[0], x.shape[1] // head_dim, head_dim),
+        None,
+        0,
+        compressed_kv=True,
+    ).view(x.shape)
+
+
 def _has_ple(layer_id, config) -> bool:
     return (layer_id + 1) in config.ple_layer_ids
 
@@ -1827,7 +1865,7 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
-        self._residual_state = GatedResidualState(
+        state = GatedResidualState(
             expand=self._widen_streams,
             attn_mix=self._attn_mix,
             ffn_mix=self._ffn_mix,
@@ -1836,10 +1874,12 @@ class Qwen4ExpLayerExtensionMixin:
             # The PLE embedding is computed for every row.
             attn_reads_every_row=_has_ple(layer_id, config),
         )
+        self._residual_state = state
+        state.ffn_input_fusions = sail_hc_fusion.ffn_input_fusions(self, state)
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            self._residual_state.residual_ops(),
+            state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -1853,9 +1893,14 @@ class Qwen4ExpLayerExtensionMixin:
             norms
             if get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
-            and get_parallel().moe_ep_size == 1
-            and not get_attn_tp_context().input_scattered
-            and get_moe_a2a_backend().is_none()
+            and (
+                sail_hc_fusion.enabled()
+                or (
+                    get_parallel().moe_ep_size == 1
+                    and not get_attn_tp_context().input_scattered
+                    and get_moe_a2a_backend().is_none()
+                )
+            )
             else None
         )
         try:
@@ -1940,16 +1985,18 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+        captured: Optional[AuxHiddenStateList] = None,
     ) -> torch.Tensor:
         # The read runs inside prepare and reaches the PLE batch through the
         # layer for the duration of that call.
-        if self.ple is None:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
         self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
         try:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         finally:
             self._ple_forward_batch = self._ple_batch = None
+        if captured is not None:
+            captured.capture(hidden_states)
+        return hidden_states
 
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -2038,7 +2085,10 @@ class Qwen4ExpLinearDecoderLayer(
         forward_batch = kwargs.get("forward_batch", None)
 
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2081,6 +2131,10 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.kv_fp4_quant = (
+            config.source_model_type in QWEN4_MODEL_TYPES
+            and get_model().kv_cache_dtype != "fp4_e4m3_block16"
+        )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2208,6 +2262,9 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if self.kv_fp4_quant:
+            k = _kv_fp4_round_trip(k, self.head_dim)
+            v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2247,6 +2304,9 @@ class Qwen4ExpAttentionDecoderLayer(
             if gate is not None:
                 gate = gate.index_select(0, terminal_qsa_rows)
 
+        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+            attention_kwargs["output_gate"] = gate
+            gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
             if attn_output.is_cuda:
@@ -2256,6 +2316,8 @@ class Qwen4ExpAttentionDecoderLayer(
             else:
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)
+        if (rs_out := sail_hc_fusion.try_o_proj(attn_output, self.o_proj)) is not None:
+            return rs_out
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -2267,7 +2329,10 @@ class Qwen4ExpAttentionDecoderLayer(
         **kwargs: Any,
     ):
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2301,6 +2366,12 @@ ALL_DECODER_LAYER_TYPES = {
 }
 
 
+def _supports_terminal_qsa_quantization(quant_config):
+    # Dropping rows can change dynamic per-tensor activation scales. Only
+    # compact unquantized models and the row-local MXFP4/FP8 channelwise path.
+    return quant_config is None or quant_config.get_name() == "mxfp4"
+
+
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
@@ -2324,6 +2395,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self._terminal_qsa_quant_safe = _supports_terminal_qsa_quantization(
+            quant_config
+        )
         self.has_ple = any(
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
@@ -2347,10 +2421,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )
+        sail_hc_fusion.attach_model(self, config, is_nextn=is_nextn)
 
     def _terminal_qsa_rows(self, hidden_states, forward_batch):
         if not (
-            forward_batch.forward_mode.is_extend()
+            self._terminal_qsa_quant_safe
+            and not is_in_tc_piecewise_cuda_graph()
+            and forward_batch.forward_mode.is_extend()
             and forward_batch.spec_info is None
             and not forward_batch.return_logprob
             and not forward_batch.capture_hidden_mode.need_capture()
@@ -2365,6 +2442,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and not get_is_capture_mode()
             and not is_in_breakable_cuda_graph()
             and not get_forward().sp_active
+            and not layernorm_sp.runs_sp(
+                forward_batch.forward_mode, hidden_states.shape[0]
+            )
             and not get_attn_tp_context().input_scattered
             and not is_moe_input_scattered_across_dp_ranks()
             and not get_exec().features.enable_return_routed_experts
@@ -2387,6 +2467,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if (
             extend_lens is None
             or len(extend_lens) == 0
+            or any(int(length) <= 0 for length in extend_lens)
             or sum(int(length) for length in extend_lens) != hidden_states.shape[0]
             or len(extend_lens) == hidden_states.shape[0]
         ):
@@ -2474,7 +2555,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 next_layer = self.layers[i + 1]
                 if next_layer.ple is None:
                     next_norm = next_layer.attn_hyper_connection.hc_norm
-            elif self.pp_group.is_last_rank:
+            elif (
+                self.pp_group.is_last_rank
+                and get_parallel().moe_ep_size == 1
+                and not get_attn_tp_context().input_scattered
+            ):
                 next_norm = self.hyper_connection_mixer.hc_norm
             with (
                 get_global_expert_distribution_recorder().with_current_layer(i),
@@ -2527,6 +2612,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 else None
             )
         if not forward_batch.forward_mode.is_idle():
+            self.last_aux_hidden_states = aux_hidden_states
             return hidden_states, hc_hidden_states
 
         if len(aux_hidden_states) == 0:
@@ -2593,6 +2679,8 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
                 input_ids,
                 forward_batch,
             )
+            if self.layers_to_capture:
+                return hidden_states, self.last_aux_hidden_states
             return hidden_states
         return model_output
 
@@ -2650,7 +2738,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         hc_hidden_states = self.model.last_hc_hidden_states
-        if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
+        if (
+            hc_hidden_states is not None
+            and not self.capture_aux_hidden_states
+            and isinstance(output, LogitsProcessorOutput)
+        ):
             output.hidden_states = hc_hidden_states
         return output
 

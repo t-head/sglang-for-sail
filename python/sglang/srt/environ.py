@@ -177,6 +177,14 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvPositiveInt(EnvInt):
+    def parse(self, value: str) -> int:
+        parsed = super().parse(value)
+        if parsed <= 0:
+            raise ValueError(f'"{value}" must be a positive integer value')
+        return parsed
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -337,6 +345,7 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -358,6 +367,10 @@ class Envs:
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
+    # In seconds. Timeout for the post-weight-load barrier waiting on slower
+    # peer ranks (e.g., cold-start vs warm-cache multi-node loading). Unset:
+    # max(480, --dist-timeout).
+    SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S = EnvPositiveInt(None)
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
@@ -1722,6 +1735,7 @@ class Envs:
     SGLANG_SAIL_DEEPEP_RECV_HOOK = EnvBool(True)
     # Override MNNVL FABRIC support detection for DeepEP on PPU.
     SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED = EnvBool(True)
+    SGLANG_ENABLE_SAIL_P2P_HC_FUSION = EnvBool(False)
 
     # NIXL-EP
     SGLANG_NIXL_EP_BF16_DISPATCH = EnvBool(False)
