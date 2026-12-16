@@ -35,4 +35,8 @@ model:
     - --mamba-radix-cache-strategy
     - extra_buffer
 variants:
-  default: {precision: mxfp4}
+  default:
+    precision: mxfp4
+    extra_env:
+      # Finish the last PP stage's graph before the next TP all-gather.
+      SGLANG_PP_LAST_STAGE_STREAM_ORDERING: "1"
