@@ -20,9 +20,9 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.device import is_sail
+from sglang.srt.utils.device import get_device_sm, is_sail
 
-if is_sail():
+if is_sail() and get_device_sm() < 89:
     import acext
 
 logger = logging.getLogger(__name__)
@@ -169,6 +169,10 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config):
         assert is_sail(), f"W4AInt8 MoE only supported on ppu now"
+        if get_device_sm() >= 89:
+            raise ValueError(
+                "The acext-based W4AInt8 MoE method is not supported on PPU SM89 or newer."
+            )
         self.quant_config = quant_config
 
     def create_weights(

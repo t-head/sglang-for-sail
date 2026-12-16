@@ -52,16 +52,19 @@ from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    get_device_sm,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_mps,
     is_npu,
+    is_sail,
     is_xpu,
 )
 
 _is_gfx95_supported = is_gfx95_supported()
+_is_sail_sm89_or_newer = is_sail() and get_device_sm() >= 89
 
 # Base quantization methods
 BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
@@ -85,7 +88,6 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "compressed-tensors": CompressedTensorsConfig,
     "w4afp8": W4AFp8Config,
     "w4a8_int8": W4A8Int8Config,
-    "mixed_precision_w4": MixedPrecisionW4Config,
     "petit_nvfp4": PetitNvFp4Config,
     "quark": QuarkConfig,
     "quark_mxfp4": QuarkConfig,
@@ -96,6 +98,9 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "humming": HummingConfig,
     "mxfp_w4a8": Mxfp4W4A8Config,
 }
+
+if not _is_sail_sm89_or_newer:
+    BASE_QUANTIZATION_METHODS["mixed_precision_w4"] = MixedPrecisionW4Config
 
 
 # On XPU the OCP-MoE `Mxfp4Config` path is served by the sgl-kernel-xpu grouped
@@ -174,6 +179,11 @@ QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+    if quantization == "mixed_precision_w4" and _is_sail_sm89_or_newer:
+        raise ValueError(
+            "The acext-based mixed_precision_w4 quantization method is not "
+            "supported on PPU SM89 or newer."
+        )
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "
