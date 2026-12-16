@@ -356,6 +356,12 @@ _register_op(
     capabilities=_SM100_OR_SM103,
 )
 _register_op("attention.fast_topk", KernelBackend.JIT, capabilities=CUDA_ONLY)
+_register_op(
+    "attention.qsa_fp8_avg_mqa_prefill",
+    KernelBackend.DEEPGEMM,
+    module="sail_qsa",
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}),
+)
 register_kernel(
     KernelSpec(
         op="attention.deep_select_topk",

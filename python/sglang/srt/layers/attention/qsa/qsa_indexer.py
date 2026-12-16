@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -38,7 +38,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.device import is_gfx95_supported, is_sail
 
 _is_npu = is_npu()
 
@@ -466,6 +466,7 @@ class QSAIndexer(MultiPlatformOp):
         max_row_keys: Optional[int] = None,
         *,
         defer_expansion: bool = False,
+        relative_scorer: Optional[Callable] = None,
     ) -> torch.Tensor:
         """Top-k token selection for packed prefill rows.
 
@@ -475,7 +476,8 @@ class QSAIndexer(MultiPlatformOp):
         a few dozen rows once a batch holds many long prefixes, so the scoring
         kernel ran as thousands of one-CTA launches. Selection is unchanged: the
         top-k reads only each row's own section and returns indices relative to
-        the row's start either way."""
+        the row's start either way. A backend may supply a scorer with the
+        same request-relative layout and a padded workspace width."""
         rows = q.shape[0]
         output = torch.empty(
             (
@@ -490,16 +492,18 @@ class QSAIndexer(MultiPlatformOp):
         if rows == 0:
             return output
 
-        relative = (
-            not _is_npu
+        if (
+            relative_scorer is None
+            and not _is_npu
             and max_row_keys is not None
             and max_row_keys > 0
             and q.is_cuda
             and HAS_TILELANG
-        )
+        ):
+            relative_scorer = qsa_mqa_prefill_relative
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
-            max_row_keys if relative else compressed_keys.shape[0],
+            max_row_keys if relative_scorer is not None else compressed_keys.shape[0],
             q.shape[1],
         )
         for row_start in range(0, rows, row_chunk_size):
@@ -513,10 +517,10 @@ class QSAIndexer(MultiPlatformOp):
                     device=q.device,
                 )
                 logits = None
-            elif relative:
+            elif relative_scorer is not None:
                 chunk_starts = row_starts[chunk_slice]
                 chunk_lengths = row_ends[chunk_slice] - chunk_starts
-                logits = qsa_mqa_prefill_relative(
+                logits = relative_scorer(
                     q[chunk_slice],
                     compressed_keys,
                     chunk_starts,
@@ -810,11 +814,9 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.compress_member_rows is not None,
             )
-        # The tilelang decode MQA kernel needs query heads in multiples of 8.
-        q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
-        if is_gfx95_supported():
-            # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
-            q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
+        # Match the decode kernel in fused Q prep to avoid a second padding copy.
+        alignment = 16 if is_gfx95_supported() or is_sail() else 8
+        q_heads_padded = -(-self.index_n_heads // alignment) * alignment
         layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
             hidden_states,

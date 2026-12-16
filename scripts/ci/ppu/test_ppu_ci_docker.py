@@ -462,6 +462,17 @@ class TestPPUCIDocker(CustomTestCase):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return create
 
+    def test_optional_qsa_checkpoint_is_validated_and_read_only(self):
+        model = self.root / "qsa"
+        model.mkdir()
+        self.rejected("Missing model config.json", PPU_CI_QSA_MODEL_PATH=str(model))
+        (model / "config.json").write_text("{}")
+        result = self.run_launcher(PPU_CI_QSA_MODEL_PATH=str(model))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        create = self.assert_lifecycle()
+        self.assertIn(f"type=bind,source={model},target=/models/qsa,readonly", create)
+        self.assertIn("SGLANG_TEST_QSA_MODEL=/models/qsa", create)
+
     def test_nonzero_device_uses_readonly_inputs_and_pinned_image_id(self):
         """A tag may move after inspect; an NVIDIA default runtime must not add GPUs."""
         result = self.run_launcher(MISSING_IMAGE="1")

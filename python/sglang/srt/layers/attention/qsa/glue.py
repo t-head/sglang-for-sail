@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+from sglang.srt.utils.device import is_sail
 
 
 def build_qsa_indexer(
@@ -19,7 +20,12 @@ def build_qsa_indexer(
         raise ValueError(
             "build_qsa_indexer requires a config with a QSA indexer schema"
         )
-    from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.qsa_indexer import (
+            SailQSAIndexer as QSAIndexer,
+        )
+    else:
+        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 
     return QSAIndexer(
         config=config,
