@@ -675,6 +675,27 @@ def topk_page_transform(
     if _wheel_available():
         from deep_select import interface as wheel
 
+        # The large-k PPU wheel kernel issues an AIU bulk copy unsupported
+        # on ZW810E. The paged v1 kernel ranks BF16 values exactly in FP32.
+        if (
+            1024 < topk <= 2048
+            and input.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(input.device) == (8, 0)
+        ):
+            if abort_when_nan_found or sorted_index:
+                raise NotImplementedError(
+                    "large-k paged selection on SM80 cannot abort on NaN or sort indices"
+                )
+            return _paged_fp32(
+                input,
+                topk,
+                page_table=page_table,
+                page_size=page_size,
+                end=end,
+                output_idx=output_idx,
+                idx_oob_fill_value=idx_oob_fill_value,
+            )
+
         fused = getattr(wheel, "topk_page_transform", None)
         if fused is not None and input.dtype == torch.bfloat16:
             scores = _wheel_scores(input)
