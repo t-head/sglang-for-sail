@@ -67,16 +67,19 @@ class TestDsparkDpAttentionMoeA2aGate(CustomTestCase):
                 with self.subTest(backend=backend):
                     _handle_dspark(self._dp_server_args(moe_a2a_backend=backend))
 
-    def test_ernie55_admits_deepep_and_rejects_megamoe(self):
+    def test_ernie55_static_verify_checks_registered_backends(self):
+        # Hardware and MXFP4 constraints are applied by the ERNIE model override.
         with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
-            _handle_dspark(
-                self._dp_server_args(moe_a2a_backend="deepep", arch=ERNIE5_5_MOE_ARCH)
-            )
-            with self.assertRaisesRegex(ValueError, "megamoe"):
-                _handle_dspark(
-                    self._dp_server_args(
-                        moe_a2a_backend="megamoe", arch=ERNIE5_5_MOE_ARCH
+            for backend in ("deepep", "megamoe"):
+                with self.subTest(backend=backend):
+                    _handle_dspark(
+                        self._dp_server_args(
+                            moe_a2a_backend=backend, arch=ERNIE5_5_MOE_ARCH
+                        )
                     )
+            with self.assertRaisesRegex(ValueError, "mori"):
+                _handle_dspark(
+                    self._dp_server_args(moe_a2a_backend="mori", arch=ERNIE5_5_MOE_ARCH)
                 )
 
     def test_other_a2a_backends_are_rejected_by_name(self):

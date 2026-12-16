@@ -70,7 +70,9 @@ class TestPeriodicRebalanceStandsDownMidResize(_StateFixture):
 
         phase = "pending" if pending is not None else "serving_shrunk"
         self._state(pending, has_scaled=has_scaled, scale_phase=phase)
-        return list(EPLBManager.rebalance(_ExplodingSelf()))
+        with mock.patch("sglang.srt.eplb.eplb_manager.get_exec") as get_exec:
+            get_exec.return_value.moe.enable_eplb_async = False
+            return list(EPLBManager.rebalance(_ExplodingSelf()))
 
     def test_any_resize_stands_down(self):
         # First shrink, first grow (has_scaled False: the gap closed), a later resize.

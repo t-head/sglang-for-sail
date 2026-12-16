@@ -1128,6 +1128,8 @@ class TestPrepareServerArgs(CustomTestCase):
                     declare_resolution(
                         args,
                         "test_megamoe_sp_moe_capture_budget",
+                        # Explicitly exercise the EP-wide 16K workspace bound.
+                        max_prefill_tokens=16384,
                         attn_cp_size=1,
                         disaggregation_mode="prefill",
                         cuda_graph_config=CudaGraphConfig(

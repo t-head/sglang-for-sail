@@ -439,8 +439,6 @@ class TestHeadSlicePackerSetup(CustomTestCase):
                     engine.batch_transfer_sync.assert_not_called()
                 packer.close()
 
-    # Remove this marker when the deprecated-env lookup can read the legacy value again.
-    @unittest.expectedFailure
     def test_feature_rename_keeps_legacy_setting(self):
         import os
 
