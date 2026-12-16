@@ -87,18 +87,13 @@ class TestDeepEPFabric(CustomTestCase):
             )
         return buffer
 
-    def test_shared_buffer_keys_use_fabric_on_the_cuda_major_version(self):
-        """Upstream builds: cu13 hybrid-ep takes use_fabric, cu12 fzyzcjy/DeepEP
-        has no such kwarg and enables fabric in C++."""
-        for cuda_major, buffer_type in ((12, _PlainBuffer), (13, _FabricBuffer)):
+    def test_shared_buffer_follows_installed_fabric_signature(self):
+        for buffer_type in (_PlainBuffer, _FabricBuffer):
             for advertised in (False, True):
-                with self.subTest(cuda_major=cuda_major, advertised=advertised):
+                with self.subTest(buffer_type=buffer_type, advertised=advertised):
                     buffer = self._build_ll_buffer(
                         deepep.DeepEPBuffer,
                         buffer_type,
-                        patch.object(
-                            deepep, "get_cuda_version", return_value=(cuda_major, 0)
-                        ),
                         patch.object(
                             deepep,
                             "_is_mnnvl_fabric_supported",
@@ -106,8 +101,10 @@ class TestDeepEPFabric(CustomTestCase):
                         ),
                     )
                     self.assertEqual(buffer.allow_mnnvl, advertised)
-                    if cuda_major != 12:
+                    if buffer_type is _FabricBuffer:
                         self.assertEqual(buffer.use_fabric, advertised)
+                    else:
+                        self.assertFalse(hasattr(buffer, "use_fabric"))
 
     def test_sail_buffer_kwargs_follow_installed_signature(self):
         """A SAIL vendor without a use_fabric parameter must still be able to create

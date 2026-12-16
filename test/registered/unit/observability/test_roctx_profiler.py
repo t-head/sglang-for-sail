@@ -171,6 +171,9 @@ class TestRoctxProfiler(CustomTestCase):
 
         with (
             patch.object(model_batch, "use_mlx", return_value=False),
+            patch.object(
+                model_batch, "get_device", return_value=SimpleNamespace(device="cpu")
+            ),
             patch.object(roctx_profiler, "_load_roctx_lib", return_value=fake_lib),
         ):
             model_batch.latency_test_run_once(
@@ -205,6 +208,9 @@ class TestRoctxProfiler(CustomTestCase):
         tail_lib = _FakeRoctxLib(event_log=tail_events)
         with (
             patch.object(model_batch, "use_mlx", return_value=False),
+            patch.object(
+                model_batch, "get_device", return_value=SimpleNamespace(device="cpu")
+            ),
             patch.object(roctx_profiler, "_load_roctx_lib", return_value=tail_lib),
         ):
             model_batch.latency_test_run_once(
@@ -224,6 +230,9 @@ class TestRoctxProfiler(CustomTestCase):
         fail_messages: list[str] = []
         with (
             patch.object(model_batch, "use_mlx", return_value=False),
+            patch.object(
+                model_batch, "get_device", return_value=SimpleNamespace(device="cpu")
+            ),
             patch.object(roctx_profiler, "_load_roctx_lib", return_value=fail_lib),
         ):
             prof = model_batch.start_profile(
