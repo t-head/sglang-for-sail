@@ -222,6 +222,18 @@ def test_expected_m_bitexact(E, T, two_N, em_list, swiglu_limit) -> None:
             )
 
 
+def _set_clipping_inputs(inp: torch.Tensor, limit: float | None) -> None:
+    if limit is None:
+        return
+    # Exercise gate and both up clamps independently in the last valid lanes.
+    gate, up = inp.chunk(2, dim=-1)
+    gate[..., -3:] = 1
+    gate[..., -3] = 2 * limit
+    up[..., -3] = 1
+    up[..., -2] = 2 * limit
+    up[..., -1] = -2 * limit
+
+
 @pytest.mark.parametrize(
     "H,E,T,masked",
     [
@@ -242,6 +254,7 @@ def test_nonaligned_full_tiles_match_padded_reference(
     H_padded = 768
     torch.manual_seed(H)
     inp = torch.randn((E, T, 2 * H), dtype=torch.bfloat16, device="cuda")
+    _set_clipping_inputs(inp, swiglu_limit)
     masked_m = torch.tensor(masked, dtype=torch.int32, device="cuda")
 
     padded = torch.zeros((E, T, 2 * H_padded), dtype=torch.bfloat16, device="cuda")
@@ -272,6 +285,7 @@ def test_unaligned_contiguous_storage_falls_back(swiglu_limit) -> None:
     torch.manual_seed(640)
     storage = torch.randn(E * T * 2 * H + 1, dtype=torch.bfloat16, device="cuda")
     inp = storage[1:].view(E, T, 2 * H)
+    _set_clipping_inputs(inp, swiglu_limit)
     assert inp.is_contiguous() and inp.data_ptr() % 16 != 0
     masked_m = torch.tensor([0, 1, T // 2, T], dtype=torch.int32, device="cuda")
 
