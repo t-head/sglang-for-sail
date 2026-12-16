@@ -22,6 +22,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import sail_prefill_compile_options
 
 _use_aiter = use_aiter()
 _is_npu = is_npu()
@@ -266,8 +267,13 @@ class GatedResidual(nn.Module):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
-        self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
-        self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+        options = sail_prefill_compile_options()
+        self._mix_compute = torch.compile(
+            _mix_compute, disable=_is_npu, options=options
+        )
+        self._combine_compute = torch.compile(
+            _combine_compute, disable=_is_npu, options=options
+        )
 
     @property
     def scattered_comm(self):
