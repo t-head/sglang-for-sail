@@ -1,3 +1,4 @@
+import functools
 import logging
 from contextlib import contextmanager
 from typing import Any, Optional, Tuple
@@ -297,6 +298,15 @@ def gemm_nt_bf16bf16f32(
         deep_gemm.bf16_gemm_nt(lhs, rhs, out)
 
 
+@functools.cache
+def _get_sail_tf32_hc_prenorm_gemm():
+    from sglang.srt.hardware_backend.sail.deep_gemm.entrypoint import (
+        tf32_hc_prenorm_gemm as _sail_tf32_hc_prenorm_gemm,
+    )
+
+    return _sail_tf32_hc_prenorm_gemm
+
+
 def tf32_hc_prenorm_gemm(
     x: torch.Tensor,
     fn: torch.Tensor,
@@ -307,10 +317,10 @@ def tf32_hc_prenorm_gemm(
     if x.shape[0] == 0:
         return
     if _is_sail:
-        raise NotImplementedError(
-            "This SAIL adaptation does not enable the DeepGEMM TF32 MHC contract; "
-            "please use the existing TileLang/PyTorch MHC path."
+        _get_sail_tf32_hc_prenorm_gemm()(
+            x, fn, out, sqrsum, num_splits, deep_gemm_mod=deep_gemm
         )
+        return
     deep_gemm.tf32_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=num_splits)
 
 
