@@ -2359,9 +2359,8 @@ class Envs:
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
     # SAIL FA3 flash_attn_with_kvcache, passing the per-row top-k token-slot
-    # table as page_table, instead of the Triton prefill / packed-FA2 decode
-    # paths. Requires a flash_attn_interface build with QSA support; falls
-    # back to the original paths otherwise.
+    # table as page_table. When unset, V900P prefers a QSA-enabled FA3
+    # build. Fallback is Triton for prefill and packed FA2 or Triton for decode.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
