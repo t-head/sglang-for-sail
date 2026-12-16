@@ -375,7 +375,6 @@ def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
     return {}
 
 
-@_register_for("Step5ForCausalLM")
 def _step5_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     if cfg.moe_runner_backend not in (
@@ -399,12 +398,22 @@ def _step5_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     return {"moe_runner_backend": backend}
 
 
+# The SAIL Step5 port has its own KV, MTP and MoE contracts. Keep the
+# upstream provider for other platforms and avoid applying both sets of defaults.
+if is_sail():
+    _register_for("Step5ForCausalLM")(_step5_moe_runner_overrides)
+else:
+    from sglang.srt.arg_groups.model_overrides import step5  # noqa: F401
+
+
 @register_model_override_predicate(
     lambda arch: (
         "Step3p5ForCausalLM" in arch
         or "Step3p7ForConditionalGeneration" in arch
-        or "Step5ForCausalLM" in arch
-        or "Step5ForConditionalGeneration" in arch
+        or (
+            is_sail()
+            and ("Step5ForCausalLM" in arch or "Step5ForConditionalGeneration" in arch)
+        )
     )
 )
 def _step3p_overrides(server_args: Any, hf_config: Any) -> dict:
