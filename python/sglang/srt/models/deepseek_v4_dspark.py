@@ -427,6 +427,9 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             self.vocab_size, self.markov_rank, enable_tp=False
         )
         self._opt_markov_w2_bf16 = envs.SGLANG_DSPARK_OPT_MARKOV_W2_BF16.get()
+        self._ppu_bf16_markov_w2 = (
+            self._is_dsv41 and envs.SGLANG_OPT_PPU_DSPARK_BF16_MARKOV_W2.get()
+        )
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         markov_w2_dtype = torch.bfloat16 if self._opt_markov_w2_bf16 else torch.float32
         self.markov_w2 = nn.Linear(
@@ -524,7 +527,23 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         ]
         if self._opt_markov_w2_bf16:
             # Keep the bias in BF16; the step add upcasts it to FP32.
-            return F.linear(latent.to(weight_local.dtype), weight_local), state
+            x = latent.to(weight_local.dtype)
+            if (
+                self._ppu_bf16_markov_w2
+                and not torch.compiler.is_compiling()
+                and x.ndim == 2
+                and x.shape[0] in (64, 128)
+                and weight_local.shape == (129280, 256)
+                and x.shape[1] == 256
+            ):
+                from sglang.kernels.ops.gemm.ppu_bf16_projection import (
+                    try_bf16_projection,
+                )
+
+                bias = try_bf16_projection(x, weight_local, torch.bfloat16)
+                if bias is not None:
+                    return bias, state
+            return F.linear(x, weight_local), state
         return F.linear(latent.float(), weight_local), state
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
