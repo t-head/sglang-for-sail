@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for SAIL / PPU DeepSeek-V4.1 isolated helpers and hooks."""
+
+from __future__ import annotations
+
+import unittest
+from contextlib import ExitStack
+from types import ModuleType, SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.sail.attention import flash_mla as sail_flash_mla
+from sglang.srt.hardware_backend.sail.dsv4 import config as sail_dsv4_config
+from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail_deep_select
+from sglang.srt.hardware_backend.sail.dsv4 import kv_layout as sail_kv_layout
+from sglang.srt.runtime_context import override_platform
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+class TestSailDsv4Config(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(envs.SGLANG_SAIL_DSV4_USE_INT8.override(False))
+
+    def test_int8_indexer_selection_by_sm(self):
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            mock.patch.object(sail_dsv4_config, "get_device_sm", return_value=80),
+        ):
+            self.assertTrue(sail_dsv4_config.dsv41_requires_int8_indexer())
+            self.assertTrue(sail_dsv4_config.use_dsv41_int8_indexer())
+
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            mock.patch.object(sail_dsv4_config, "get_device_sm", return_value=89),
+        ):
+            self.assertFalse(sail_dsv4_config.dsv41_requires_int8_indexer())
+            self.assertFalse(sail_dsv4_config.use_dsv41_int8_indexer())
+            with (
+                envs.SGLANG_SAIL_DSV4_USE_INT8.override(True),
+                self.assertRaises(ValueError),
+            ):
+                sail_dsv4_config.use_dsv41_int8_indexer()
+
+    def test_validate_sail_deepseek_v41_features_rejects_fp4_on_sm80(self):
+        cfg = SimpleNamespace(enable_deepseek_v4_fp4_indexer=True)
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            mock.patch.object(sail_dsv4_config, "get_device_sm", return_value=80),
+            self.assertRaises(ValueError),
+        ):
+            sail_dsv4_config.validate_sail_deepseek_v41_features(cfg)
+
+        cfg_ok = SimpleNamespace(enable_deepseek_v4_fp4_indexer=False)
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            mock.patch.object(sail_dsv4_config, "get_device_sm", return_value=80),
+        ):
+            sail_dsv4_config.validate_sail_deepseek_v41_features(cfg_ok)
+
+    def test_mega_attention_supported_only_on_sail_sm89(self):
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            override_platform(is_sail=True, device_sm=89),
+        ):
+            self.assertTrue(sail_dsv4_config.is_sail_flashmla_mega_supported())
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            override_platform(is_sail=True, device_sm=80),
+        ):
+            self.assertFalse(sail_dsv4_config.is_sail_flashmla_mega_supported())
+
+    def test_sparse_prefill_cp_supported(self):
+        cfg = SimpleNamespace(
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            dp_size=1,
+            tp_size=8,
+            moe_a2a_backend="deepep",
+            dsv4_prefill_backend="auto",
+        )
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            envs.SGLANG_DSV4_Q8KV8_PREFILL.override(False),
+        ):
+            self.assertTrue(sail_dsv4_config.is_sail_sparse_prefill_cp_supported(cfg))
+        with (
+            mock.patch.object(sail_dsv4_config, "is_sail", return_value=True),
+            envs.SGLANG_DSV4_Q8KV8_PREFILL.override(True),
+        ):
+            self.assertFalse(sail_dsv4_config.is_sail_sparse_prefill_cp_supported(cfg))
+
+    def test_configure_sail_dsv4_defaults_preserves_topk_v2_for_non_dsv4(self):
+        orig_default = envs.SGLANG_OPT_USE_TOPK_V2.default
+        self.addCleanup(envs.SGLANG_OPT_USE_TOPK_V2.set_default, orig_default)
+        envs.SGLANG_OPT_USE_TOPK_V2.set_default(True)
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("SGLANG_OPT_USE_TOPK_V2", None)
+            sail_dsv4_config.configure_sail_dsv4_defaults()
+            self.assertTrue(envs.SGLANG_OPT_USE_TOPK_V2.get())
+            self.assertFalse(envs.SGLANG_OPT_USE_TOPK_V2.is_set())
+
+            sail_dsv4_config.configure_sail_dsv4_model_defaults()
+            self.assertFalse(envs.SGLANG_OPT_USE_TOPK_V2.get())
+            self.assertFalse(envs.SGLANG_OPT_USE_TOPK_V2.is_set())
+
+
+class TestSailDsv4KvLayoutAndFlashMla(CustomTestCase):
+    def test_select_sail_kv_layout(self):
+        with override_platform(is_sail=True, device_sm=80):
+            self.assertEqual(
+                sail_kv_layout.select_sail_dsv4_kv_layout("auto", None),
+                (KVLayout.V4, None),
+            )
+            with self.assertRaises(AssertionError):
+                sail_kv_layout.select_sail_dsv4_kv_layout("v41_new", "fp4")
+
+        with (
+            override_platform(is_sail=True, device_sm=89),
+            mock.patch.object(
+                sail_kv_layout, "flashmla_supports_v41_kv_layouts", return_value=True
+            ),
+        ):
+            self.assertEqual(
+                sail_kv_layout.select_sail_dsv4_kv_layout("auto", "fp4"),
+                (KVLayout.V41_NEW, "fp4"),
+            )
+            with self.assertRaises(ValueError):
+                sail_kv_layout.select_sail_dsv4_kv_layout("v41", None)
+
+    def test_slice_attn_sink_tp(self):
+        global_sink = torch.arange(128, dtype=torch.float32)
+        with mock.patch.object(
+            sail_kv_layout,
+            "get_parallel",
+            return_value=SimpleNamespace(attn_tp_size=2, attn_tp_rank=1),
+        ):
+            local = sail_kv_layout.sail_slice_attn_sink(global_sink, 64)
+            self.assertTrue(torch.equal(local, global_sink[64:]))
+
+    def test_flash_mla_sparse_fwd_delegates_directly(self):
+        fake_mod = ModuleType("flash_mla")
+        captured = {}
+
+        def _fake_sparse_fwd(q, kv, indices, sm_scale, d_v=512, **kwargs):
+            captured["indices"] = indices
+            captured["sm_scale"] = sm_scale
+            captured["d_v"] = d_v
+            return torch.zeros(1), None, None
+
+        fake_mod.flash_mla_sparse_fwd = _fake_sparse_fwd
+        indices = torch.arange(128, dtype=torch.int32).view(1, 1, 128)
+        with (
+            mock.patch.object(sail_flash_mla, "_import_error", None),
+            mock.patch.object(sail_flash_mla, "_flashmla", fake_mod),
+        ):
+            sail_flash_mla.flash_mla_sparse_fwd(
+                q=torch.zeros(1, 4, 16),
+                kv=torch.zeros(16, 1, 16),
+                indices=indices,
+                sm_scale=0.125,
+                d_v=16,
+            )
+        self.assertIs(captured["indices"], indices)
+        self.assertEqual(captured["d_v"], 16)
+
+
+class TestSailDsv4DeepSelect(CustomTestCase):
+    def test_deep_select_fp32_fallback_padding_and_gate(self):
+        logits = torch.tensor([[1.0, 5.0, 3.0], [4.0, 0.5, 9.0]])
+        padded = sail_deep_select._fallback_fp32_scores(logits)
+        self.assertEqual(padded.shape, (2, 4))
+        self.assertEqual(padded.dtype, torch.float32)
+        self.assertTrue(torch.isneginf(padded[:, 3]).all())
+        with (
+            mock.patch.object(sail_deep_select, "get_device_sm", return_value=80),
+            mock.patch.object(sail_deep_select, "wheel_available", return_value=True),
+        ):
+            self.assertFalse(sail_deep_select.is_sail_deep_select_supported())
+
+
+if __name__ == "__main__":
+    unittest.main()
