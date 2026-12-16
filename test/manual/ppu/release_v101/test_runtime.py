@@ -142,9 +142,9 @@ def test_F13_storage_hit_and_fallback(backend, recipes, serve):
         assert time.monotonic() < deadline, "prefix was never written"
         time.sleep(1)
     load(spec["consumer"], spec["hit_metric"])
-    assert (
-        spec["fallback_consumer"] != spec["consumer"]
-    ), "configure an unreachable peer on a new consumer"
+    assert spec["fallback_consumer"] != spec["consumer"], (
+        "configure an unreachable peer on a new consumer"
+    )
     load(spec["fallback_consumer"], spec["fallback_metric"])
 
 
@@ -209,8 +209,9 @@ def test_F14b_shrink_during_decode(recipes, serve):
             url,
             "/is_scaling_elastic_ep",
             headers,
-            lambda _, s: not s.get("is_scaling_elastic_ep")
-            and s["effective_ep_size"] == size,
+            lambda _, s: (
+                not s.get("is_scaling_elastic_ep") and s["effective_ep_size"] == size
+            ),
         )
         assert generate(url, **payload)["output_ids"] == expected
 
