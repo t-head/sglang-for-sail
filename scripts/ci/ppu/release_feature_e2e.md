@@ -14,7 +14,7 @@ PYTHONPATH="$PWD/python" python3 scripts/ci/ppu/run_feature_e2e.py F20 --junitxm
 | M10 Nemotron 3.5 Parse | [#47500](https://github.com/sgl-project/sglang/pull/47500) | Pinned checkpoint. Check text, classes, boxes and stop reason for generated pages. |
 | M15 LingBot-VLA 2.0 | [#55265](https://github.com/sgl-project/sglang/pull/55265) | Base and RoboTwin weights. Check the HTTP action horizon, changed observations and eager parity. |
 | F09 PD one-token prefill | [#53153](https://github.com/sgl-project/sglang/pull/53153) | Two devices, router and PD transport. Compare the direct prefill and routed paths, including cache hits. |
-| F11 HiCache KV sharding | [#46943](https://github.com/sgl-project/sglang/pull/46943) | Four devices, Mooncake storage and RDMA. Restart prefill and check reload, partial hits and output. |
+| F11 HiCache KV sharding | [#46943](https://github.com/sgl-project/sglang/pull/46943) | Four devices, Mooncake storage and RDMA with adequate locked memory. PPU defaults to fa3. Set SGLANG_TEST_PPU_KV_SHARD_BACKEND when the installed platform registers another sharding-capable backend. Restart prefill and check reload, partial hits and output. |
 | F14a elastic EP expansion | [#47859](https://github.com/sgl-project/sglang/pull/47859) | Four devices, RDMA and Mooncake. Grow EP2 to EP3 and EP4, compare old and new ranks with decode graph enabled. |
 | F15 session forking | [#55135](https://github.com/sgl-project/sglang/pull/55135) | Qwen2.5-VL-3B-Instruct and image assets. Fork after an image turn and compare continuation with replay. |
 | F18 persistent graphs | [#42254](https://github.com/sgl-project/sglang/pull/42254) | PPU-compatible Foundry wheel and driver hooks. Require actual graph restore/replay and greedy parity. |

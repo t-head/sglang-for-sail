@@ -27,6 +27,7 @@ jobs:
       volumes:
         - ${{ vars.PPU_FEATURE_HF_CACHE }}:/model-cache:ro
     env:
+      SGLANG_TEST_PPU_KV_SHARD_BACKEND: ${{ vars.PPU_KV_SHARD_BACKEND || 'fa3' }}
       HF_HUB_CACHE: /model-cache
       HF_HUB_OFFLINE: '1'
       SGLANG_TEST_MAX_RETRY: '0'
