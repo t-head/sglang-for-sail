@@ -950,38 +950,63 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
         for ratio in (1, 2):
             with self.subTest(ratio=ratio):
                 inputs = make_inputs([(8, 8192), (4, 40000)], ratio=ratio)
-                data = scoring.DeepGEMMPrefillData(
-                    k_slots=torch.arange(inputs["kv"][0].shape[0], device="cuda"),
-                    request_starts=inputs["starts"],
-                    lens_per_request=[n for _, n in inputs["request_lengths"]],
-                    rows_per_request=[q for q, _ in inputs["request_lengths"]],
-                    compress_lens=inputs["lengths"],
-                    q_fp4=inputs["q"][0],
-                    q_sf=inputs["q"][1],
-                    weights=inputs["weights"],
-                )
+                data = prefill_data(inputs)
                 self.assertGreater(
                     int(data.compress_lens.max()) // 8,
                     inputs["topk"],
                     "the context must exceed the block window",
                 )
                 rows, k = data.compress_lens.shape[0], inputs["topk"]
-                dense = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
-                scoring.dense_prefill_topk(
-                    data,
-                    inputs["kv"],
-                    out=dense,
-                    selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
-                    two_level=False,
-                )
-                two_level = torch.full_like(dense, -1)
-                scoring.dense_prefill_topk(
-                    data,
-                    inputs["kv"],
-                    out=two_level,
-                    selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
-                    two_level=True,
-                )
+
+                def select(two_level):
+                    out = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
+                    scoring.dense_prefill_topk(
+                        data,
+                        inputs["kv"],
+                        out=out,
+                        selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+                        two_level=two_level,
+                    )
+                    return out
+
+                dense = select(False)
+                two_level = select(True)
+                if is_sail():
+                    # SAIL MXFP4 returns bf16 even with index_logits_dtype
+                    # patched. Check the actual top-k scores exactly: tied
+                    # positions at the cutoff need not have identical ids.
+                    scores = torch.cat(
+                        [x for _, x in scoring.score_tiles(data, inputs["kv"])]
+                    )
+                    valid = (
+                        torch.arange(scores.shape[1], device=scores.device)[None, :]
+                        < data.compress_lens[:, None]
+                    )
+                    scores.masked_fill_(~valid, -torch.inf)
+                    best = scores.topk(k, dim=1).values
+                    for found in (dense, two_level):
+                        ids = found.long()
+                        self.assertTrue(valid.gather(1, ids).all())
+                        self.assertTrue((ids.sort(dim=1).values.diff(dim=1) > 0).all())
+                        actual = (
+                            scores.gather(1, ids).sort(dim=1, descending=True).values
+                        )
+                        torch.testing.assert_close(actual, best, rtol=0, atol=0)
+
+                    # Rank by score then column to break ties without changing
+                    # any strict ordering. FP32 drives the real candidate path.
+                    ranks = scores.argsort(dim=1, stable=True).argsort(dim=1).float()
+                    with patch.object(
+                        scoring,
+                        "score_tiles",
+                        side_effect=lambda *_: iter([(slice(None), ranks.clone())]),
+                    ):
+                        dense = select(False)
+                        two_level = select(True)
+                    torch.testing.assert_close(
+                        dense.sort(dim=1).values,
+                        ranks.topk(k, dim=1).indices.int().sort(dim=1).values,
+                    )
                 # Selection is exact, so with untied fp32 scores the two sides
                 # agree on the position set; only the emit order is unspecified.
                 for row in range(rows):
