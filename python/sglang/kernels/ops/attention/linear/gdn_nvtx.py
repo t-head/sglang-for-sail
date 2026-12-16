@@ -125,14 +125,32 @@ def gdn_range(
         return _NO_RANGE
     if op not in ("prefill", "decode", "verify"):
         return _NO_RANGE
+    if not _ENABLED and not (_PLA_ENABLED and backend == "pla"):
+        return _NO_RANGE
+    # Both backends can fold and verify in one call. A fixed verify case
+    # describes neither the combined launch nor a ragged packed batch.
+    if op == "verify" and impl == "replayssm":
+        if (
+            launch_mode != "verify"
+            or not seqlen
+            or batch <= 0
+            or x.shape[0] != batch * seqlen
+        ):
+            return _NO_RANGE
     if backend == "pla":
         return _pla_metadata(impl, _LAYER.get(), offsets) if _PLA_ENABLED else _NO_RANGE
-    if not _ENABLED or backend != "triton" or not x.is_cuda:
+    if backend != "triton" or not x.is_cuda:
         return _NO_RANGE
 
     hv, v, k = state.shape[-3:]
     if heads is None:
         heads = x.shape[-2] if x.ndim >= 3 else (x.shape[-1] - hv * v) // (2 * k)
+    if impl == "recurrent" and (
+        not seqlen
+        or batch <= 0
+        or x.numel() != batch * seqlen * (heads * k if x.ndim >= 3 else x.shape[-1])
+    ):
+        return _NO_RANGE
     if op == "prefill":
         tokens = x.numel() // (heads * k)
         # A packed token count is not a per-request length. Ignore stale host mirrors.

@@ -342,7 +342,13 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 "batch_size:2,dtype:bf16,ssm_dtype:fp32,replayssm_mode:verify_commit,replayssm_cache_len:16.",
             )
             timed.return_value.__exit__.assert_called_once()
-            launch(None, layer, batch, "triton", "flush")
+            for mode in ("flush", "both"):
+                launch(None, layer, batch, "triton", mode)
+            q = q[:6]
+            launch(None, layer, batch, "triton")
+            with patch.object(gdn_nvtx, "_pla_metadata") as metadata:
+                launch(None, layer, batch, "pla")
+                metadata.assert_not_called()
             timed.assert_called_once()
             marker.assert_not_called()
 
