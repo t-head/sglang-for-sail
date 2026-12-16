@@ -1161,7 +1161,9 @@ def mhc_pre(
             assert n_splits == 1
             if hc_hidden_size == 16384:
                 hidden_block = 256
-            elif hc_hidden_size == 28672:
+            elif hc_hidden_size in (20480, 28672):
+                # V4.1 uses 4 * 5120 channels. With 32 splits each slice
+                # has 640 channels, which fits five 128-wide tiles.
                 hidden_block = 128
             elif hc_hidden_size == 14336:
                 # 14336 = 4 * 3584 (xing4_0). hidden_block=256 -> 14336/256=56.
@@ -1170,7 +1172,7 @@ def mhc_pre(
                 hidden_block = 256
             else:
                 raise NotImplementedError(
-                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672, 14336}}, "
+                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{14336, 16384, 20480, 28672}}, "
                     f"got {hc_hidden_size}"
                 )
             kernel_0 = mhc_pre_gemm_sqrsum_splitk_kernel(
