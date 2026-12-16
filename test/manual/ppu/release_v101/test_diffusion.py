@@ -4,7 +4,6 @@ import os
 import shlex
 import time
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -35,9 +34,7 @@ def diffusion_server(spec, extra=()):
 @pytest.mark.parametrize("mode", ["t2v", "i2v"])
 def test_M16_hunyuanvideo15(mode, recipes, tmp_path):
     spec = recipes("M16")[mode]
-    cv2 = pytest.importorskip(
-        "cv2", reason="video validation needs an OpenCV build with FFmpeg"
-    )
+    import av
     from openai import OpenAI
 
     with diffusion_server(spec) as url, ExitStack() as files:
@@ -62,32 +59,26 @@ def test_M16_hunyuanvideo15(mode, recipes, tmp_path):
             job = client.videos.retrieve(job.id)
         target = tmp_path / "output.mp4"
         target.write_bytes(client.videos.download_content(video_id=job.id).read())
-    cap = cv2.VideoCapture(str(target))
-    try:
-        assert cap.isOpened() and abs(cap.get(cv2.CAP_PROP_FPS) - spec["fps"]) < 0.1
-        width, height = map(int, spec["size"].split("x"))
-        assert spec["reference_frames"] and 0 <= spec["max_mae"] < 255
-        n = 0
-        checked = set()
-        while True:
-            ok, bgr = cap.read()
-            if not ok:
-                break
-            assert bgr.shape == (height, width, 3)
-            if str(n) in spec["reference_frames"]:
-                ref = np.array(
-                    Image.open(spec["reference_frames"][str(n)]).convert("RGB")
+    width, height = map(int, spec["size"].split("x"))
+    assert spec["reference_frames"] and 0 <= spec["max_mae"] < 255
+    checked = set()
+    count = 0
+    with av.open(str(target)) as container:
+        stream = container.streams.video[0]
+        assert abs(float(stream.average_rate) - spec["fps"]) < 0.1
+        for index, frame in enumerate(container.decode(stream)):
+            rgb = frame.to_ndarray(format="rgb24")
+            assert rgb.shape == (height, width, 3)
+            key = str(index)
+            if key in spec["reference_frames"]:
+                reference = np.asarray(
+                    Image.open(spec["reference_frames"][key]).convert("RGB")
                 )
-                assert ref.shape == bgr.shape
-                assert (
-                    np.abs(ref.astype(float) - bgr[:, :, ::-1]).mean()
-                    <= spec["max_mae"]
-                )
-                checked.add(str(n))
-            n += 1
-        assert n == spec["num_frames"] and checked == set(spec["reference_frames"])
-    finally:
-        cap.release()
+                assert reference.shape == rgb.shape
+                assert np.abs(reference.astype(float) - rgb).mean() <= spec["max_mae"]
+                checked.add(key)
+            count += 1
+    assert count == spec["num_frames"] and checked == set(spec["reference_frames"])
 
 
 def _parallel_forward(rank, rendezvous):
