@@ -121,6 +121,7 @@ class TestDsaKOnlyPPU(CustomTestCase):
         idx.n_heads, idx.hidden_size, idx.q_lora_rank = 32, 256, 128
         idx.index_topk, idx.block_size, idx.scale_fmt = 2048, 128, None
         idx.softmax_scale = 128**-0.5
+        idx.ssmax_scaling_s = None
         idx.use_fp4 = dtype == "mxfp4"
         idx.use_int8 = dtype == "int8"
         idx.use_fp8 = dtype == "fp8"

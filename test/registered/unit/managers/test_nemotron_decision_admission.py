@@ -22,8 +22,9 @@ class TestNemotronDecisionAdmission(CustomTestCase):
         self.manager.is_single_token_read = True
         self.manager.single_read_max_input_tokens = 128
         self.manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            hf_config=SimpleNamespace(), joint_head_config=None, pointer_head=None
         )
+        self.manager.context_len = 128
         self.manager.max_req_len = 128
         self.manager.max_req_input_len = 128
         self.manager.num_reserved_tokens = 0

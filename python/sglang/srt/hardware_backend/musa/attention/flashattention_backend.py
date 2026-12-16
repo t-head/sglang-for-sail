@@ -1611,6 +1611,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        head_gate: Optional[torch.Tensor] = None,
         q_descale: Optional[torch.Tensor] = None,
         k_descale: Optional[torch.Tensor] = None,
         v_descale: Optional[torch.Tensor] = None,
@@ -1623,6 +1624,8 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
+        if head_gate is not None:
+            raise NotImplementedError("head_gate requires a supported FA4 device.")
         if (
             rel_bias is not None
             or rel_bias_event is not None
@@ -2255,6 +2258,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        head_gate: Optional[torch.Tensor] = None,
         q_descale: Optional[torch.Tensor] = None,
         k_descale: Optional[torch.Tensor] = None,
         v_descale: Optional[torch.Tensor] = None,
@@ -2266,6 +2270,8 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         rel_bias_compact_decode: bool = False,
         rel_bias_decode_epilogue=None,
     ) -> torch.Tensor:
+        if head_gate is not None:
+            raise NotImplementedError("head_gate requires a supported FA4 device.")
         if (
             rel_bias is not None
             or rel_bias_event is not None

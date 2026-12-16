@@ -88,6 +88,7 @@ def make_case(heads, steps):
     backend = VerifyBackend()
     backend.forward_metadata = SimpleNamespace(
         mamba_cache_indices=indices,
+        verify_scratch_rows=None,
         query_start_loc=torch.arange(
             0, (batch + 1) * steps, steps, device="cuda", dtype=torch.int32
         ),

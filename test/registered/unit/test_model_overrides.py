@@ -3028,6 +3028,7 @@ class TestKimiK31DsaBackends(CustomTestCase):
             dsa_prefill_backend=None,
             dsa_decode_backend=None,
             enable_hisparse=False,
+            enable_unified_memory=False,
             dcp_size=1,
         )
         args.update(fields)
