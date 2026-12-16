@@ -155,6 +155,14 @@ class WeightCacheModelLoader(BaseModelLoader):
         # it applies regardless of whether the daemon is reachable.
         quant_method, engine_quant_config = resolve_cache_quantization(model_config)
         check_ipc_quant_support(quant_method, engine_quant_config, where="client")
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                sail_reject_kimi_w8a8_ipc,
+            )
+
+            sail_reject_kimi_w8a8_ipc(model_config, where="client")
 
         # Try to fetch state from daemon
         cache_data = self._fetch_from_cache(model_config, device_config)
