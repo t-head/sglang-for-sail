@@ -23,7 +23,6 @@ from typing import Any
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
     VDNHybridAttentionArchConfig,
 )
@@ -38,6 +37,14 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.utils import is_sail
+
+if is_sail():
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+        flash_attn_varlen_func,
+    )
+else:
+    from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 
 _DIT_BLOCK_PREFIX = re.compile(r"^blocks\.(\d+)\.")
 
