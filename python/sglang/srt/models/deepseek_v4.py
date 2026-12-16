@@ -6715,7 +6715,12 @@ def _dequant_fp8_wo_a_streaming(
         if weight.dtype in (torch.int8, torch.float8_e4m3fn):
             raise ValueError(f"{prefix}: quantized wo_a weight is missing its scale")
         yield f"{prefix}.weight", weight
-    for prefix, (_, scale) in pending_scales.items():
+    for prefix, (suffix, scale) in pending_scales.items():
+        # A standalone legacy weight_scale is consumed by the model loader.
+        # MXFP pairs have already been validated above.
+        if suffix == "weight_scale":
+            yield f"{prefix}.{suffix}", scale
+            continue
         raise ValueError(f"{prefix}: wo_a scale is missing its weight")
 
 
