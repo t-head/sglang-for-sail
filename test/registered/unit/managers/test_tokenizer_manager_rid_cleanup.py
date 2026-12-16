@@ -205,9 +205,9 @@ class TestSamplingParamsTruncation(CustomTestCase):
                     ],
                 )
 
-    def test_truncated_prompt_keeps_its_reserved_tokens(self):
-        """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
-        override = get_context().override_server_args()
+    def test_generation_preserves_prompt_and_caps_output(self):
+        """Generation never truncates a prompt or charges draft scratch space."""
+        override = get_context().override_server_args(min_output_token_reserve=8)
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
@@ -227,10 +227,18 @@ class TestSamplingParamsTruncation(CustomTestCase):
             input_ids=[1] * 120, sampling_params={"max_new_tokens": 20}
         )
         req.normalize_batch_and_arguments()
-        manager._validate_one_request(req, req.input_ids)
+        with self.assertRaisesRegex(ValueError, "Input length .* exceeds"):
+            manager._validate_one_request(req, req.input_ids)
+        self.assertEqual(len(req.input_ids), 120)
+        self.assertEqual(req.sampling_params["max_new_tokens"], 20)
 
+        req = GenerateReqInput(
+            input_ids=[1] * 91, sampling_params={"max_new_tokens": 20}
+        )
+        req.normalize_batch_and_arguments()
+        manager._validate_one_request(req, req.input_ids)
         self.assertEqual(len(req.input_ids), 91)
-        self.assertEqual(req.sampling_params["max_new_tokens"], 100 - 91 - 3)
+        self.assertEqual(req.sampling_params["max_new_tokens"], 100 - 91)
 
         mm_req = GenerateReqInput(
             input_ids=[1] * 120, sampling_params={"max_new_tokens": 20}
@@ -246,10 +254,15 @@ class TestSamplingParamsTruncation(CustomTestCase):
             input_ids=[1] * 10, sampling_params={"max_new_tokens": 200}
         )
         long_req.normalize_batch_and_arguments()
-        with self.assertRaisesRegex(
-            ValueError, "This model's maximum context length is 100 tokens"
-        ):
-            manager._validate_one_request(long_req, long_req.input_ids)
+        manager._validate_one_request(long_req, long_req.input_ids)
+        self.assertEqual(len(long_req.input_ids), 10)
+        self.assertEqual(long_req.sampling_params["max_new_tokens"], 90)
+
+        manager.max_req_input_len = 100
+        too_long = GenerateReqInput(input_ids=[1] * 93, sampling_params={})
+        too_long.normalize_batch_and_arguments()
+        with self.assertRaisesRegex(ValueError, "requires 8 output tokens"):
+            manager._validate_one_request(too_long, too_long.input_ids)
 
 
 _NOT_FINISHED = object()  # Sentinel: request has not finished yet
