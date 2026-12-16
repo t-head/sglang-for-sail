@@ -198,6 +198,13 @@ class TestSelectDsv4KvLayout(unittest.TestCase):
             ),
             mock.patch.object(pool, "_is_hip", False),
             mock.patch.object(pool, "flashmla_supports_v41_kv_layouts", lambda: True),
+            mock.patch.object(
+                pool,
+                "current_arch",
+                return_value=SimpleNamespace(
+                    is_sm=lambda major: cuda_available and capability[0] == major
+                ),
+            ),
             mock.patch.object(torch.cuda, "is_available", lambda: cuda_available),
             mock.patch.object(
                 torch.cuda, "get_device_capability", lambda *a: capability

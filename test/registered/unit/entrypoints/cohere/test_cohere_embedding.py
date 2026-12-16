@@ -361,6 +361,9 @@ class _InferenceDouble:
         self.token_ids = []
         self.failure = None
 
+    async def run_in_request_preprocessor(self, func, *args, **kwargs):
+        return await asyncio.to_thread(func, *args, **kwargs)
+
     async def generate_request(self, request, raw_request):
         self.requests.append(request)
         if self.failure is not None:

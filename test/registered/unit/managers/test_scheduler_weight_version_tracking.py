@@ -635,7 +635,8 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
         with torch.inference_mode():
             req_to_token = torch.tensor([[123, 123], [11, 11]], dtype=torch.int32)
         target = SimpleNamespace(
-            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            token_to_kv_pool=None,
         )
         manager = self._manager(target, session=False)
         manager.scheduler = None

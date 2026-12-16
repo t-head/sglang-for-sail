@@ -172,6 +172,7 @@ def _make_fake_dspark_attn():
         alt_streams=None,
         _multi_stream_bs_limit=64,
         _use_fast_kernel=False,
+        _is_npu_arch22=False,
         freqs_cis=torch.complex(
             torch.ones(64, rope_head_dim // 2), torch.zeros(64, rope_head_dim // 2)
         ),

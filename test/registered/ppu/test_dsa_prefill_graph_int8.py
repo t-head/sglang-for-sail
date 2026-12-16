@@ -141,13 +141,13 @@ class TestDsaPrefillGraphInt8(unittest.TestCase):
         )
         self.quantized.__getitem__.assert_called_once_with(slice(None, 3000))
         self.indexer._get_topk_ragged.assert_called_once_with(
-            False,
             self.batch,
             0,
             self.quantized.__getitem__.return_value,
             self.weights,
             self.metadata,
             self.topk,
+            x=x,
         )
 
     def test_fp8_prefill_preserves_quantization(self):
