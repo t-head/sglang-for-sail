@@ -7,6 +7,7 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     gather_pool_states,
     scatter_pool_states,
+    validate_pla_prefill_rows,
 )
 
 
@@ -84,20 +85,8 @@ def pla_direct_indices(metadata, req_pool_indices_cpu, offsets, slots, states):
         or not slots.is_contiguous()
     ):
         return None
-    if metadata.pla_prefill_host_offsets != offsets:
-        # Each allocated request owns a distinct working state. Synthetic
-        # warmups, padding and repeated rows don't provide that guarantee.
-        if (
-            not isinstance(req_pool_indices_cpu, torch.Tensor)
-            or req_pool_indices_cpu.device.type != "cpu"
-            or req_pool_indices_cpu.shape != slots.shape
-            or any(a >= b for a, b in zip(offsets, offsets[1:]))
-        ):
-            return None
-        rows = req_pool_indices_cpu.tolist()
-        if not rows or min(rows) <= 0 or len(set(rows)) != len(rows):
-            return None
-        metadata.pla_prefill_host_offsets = offsets
+    if not validate_pla_prefill_rows(metadata, req_pool_indices_cpu, offsets):
+        return None
     return slots
 
 

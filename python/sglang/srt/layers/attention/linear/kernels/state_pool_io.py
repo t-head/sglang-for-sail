@@ -4,6 +4,28 @@ import msgspec
 import torch
 
 
+def validate_pla_prefill_rows(metadata, req_pool_indices_cpu, offsets) -> bool:
+    """Cache distinct, live request rows for indexed PLA within one forward."""
+    if metadata is None or offsets is None:
+        return False
+    if metadata.pla_prefill_host_offsets == offsets:
+        return True
+    # Each live request owns a distinct working slot. Synthetic warmups,
+    # padding and repeated rows do not provide that guarantee.
+    if (
+        not isinstance(req_pool_indices_cpu, torch.Tensor)
+        or req_pool_indices_cpu.device.type != "cpu"
+        or req_pool_indices_cpu.shape != (len(offsets) - 1,)
+        or any(a >= b for a, b in zip(offsets, offsets[1:]))
+    ):
+        return False
+    rows = req_pool_indices_cpu.tolist()
+    if not rows or min(rows) <= 0 or len(set(rows)) != len(rows):
+        return False
+    metadata.pla_prefill_host_offsets = offsets
+    return True
+
+
 def state_pool_indices(
     indices: torch.Tensor, *, dtype: torch.dtype = torch.int64
 ) -> torch.Tensor:

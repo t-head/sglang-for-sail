@@ -9,6 +9,9 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    validate_pla_prefill_rows,
+)
 from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.log_utils import print_info_once
 
@@ -440,21 +443,10 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 raw_offsets = _pla_host_offsets(
                     extend_seq_lens_cpu, query_start_loc, num_tokens
                 )
-                # Synthetic warmup rows have no host request indices. Padding
-                # or repeated request rows do not own distinct state slots.
-                if (
-                    pla_prefill_metadata is not None
-                    and req_pool_indices_cpu is not None
-                    and raw_offsets is not None
-                    and all(length > 0 for length in extend_seq_lens_cpu)
+                if validate_pla_prefill_rows(
+                    pla_prefill_metadata, req_pool_indices_cpu, raw_offsets
                 ):
-                    host_slots = req_pool_indices_cpu.tolist()
-                    if (
-                        len(set(host_slots)) == len(host_slots) == len(raw_offsets) - 1
-                        and min(host_slots) > 0
-                    ):
-                        pla_prefill_metadata.pla_prefill_host_offsets = raw_offsets
-                        indexed_offsets = raw_offsets
+                    indexed_offsets = raw_offsets
 
         use_indexed_state = (
             indexed_offsets is not None
