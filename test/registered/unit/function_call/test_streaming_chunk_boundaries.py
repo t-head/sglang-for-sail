@@ -352,6 +352,7 @@ SAMPLES = {
         special_tokens=_ARG_TAGS + ("<tool_calls>", "</tool_calls>", "<tool_sep>"),
     ),
     "inkling": _INKLING,
+    "inkling2": _INKLING,
     # Detokenized with spaces_between_special_tokens, the server default.
     "interns1": Sample(
         calls=_json_calls(
