@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 
 def _unsupported_derived_weight_cache_error(
     model: Optional[torch.nn.Module] = None,
+    *,
+    from_disk: bool = False,
 ) -> Optional[str]:
     """Reject online weight updates that derived-weight caches cannot survive.
 
@@ -90,6 +92,10 @@ def _unsupported_derived_weight_cache_error(
             reason = getattr(module, "_derived_weight_cache_error", None)
             if reason is not None:
                 return reason
+            if not from_disk:
+                reason = getattr(module, "_in_memory_weight_update_error", None)
+                if reason is not None:
+                    return reason
     from sglang.kernels.ops.gemm.bf16_fp32 import hpc_bf16xfp32_gemm_enabled
 
     if hpc_bf16xfp32_gemm_enabled():
@@ -219,7 +225,9 @@ class WeightUpdater:
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
-        error = _unsupported_derived_weight_cache_error(self.get_model())
+        error = _unsupported_derived_weight_cache_error(
+            self.get_model(), from_disk=True
+        )
         if error is not None:
             return False, error
 
@@ -259,19 +267,39 @@ class WeightUpdater:
             # with this load's other half.
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
-            DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            if (
-                weight_name_filter is not None
-                and type(active_loader) is DefaultModelLoader
-            ):
-                DefaultModelLoader.load_weights_only(
-                    model, iter, target_device, validate_complete=False
+            from contextlib import nullcontext
+
+            reload_ctx = nullcontext()
+            if any(
+                getattr(
+                    getattr(m, "quant_method", None),
+                    "is_online_channelwise_fp8",
+                    False,
                 )
-                DefaultModelLoader.postprocess_weights(model, target_device)
-            else:
-                active_loader.load_weights_and_postprocess(model, iter, target_device)
-            if weight_name_filter is None:
-                model._weights_invalid_error = None
+                is True
+                for m in model.modules()
+            ):
+                from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                    host_staged_reload_context,
+                )
+
+                reload_ctx = host_staged_reload_context(model, target_device)
+            with reload_ctx:
+                DefaultModelLoader.restore_weights_before_loading(model, target_device)
+                if (
+                    weight_name_filter is not None
+                    and type(active_loader) is DefaultModelLoader
+                ):
+                    DefaultModelLoader.load_weights_only(
+                        model, iter, target_device, validate_complete=False
+                    )
+                    DefaultModelLoader.postprocess_weights(model, target_device)
+                else:
+                    active_loader.load_weights_and_postprocess(
+                        model, iter, target_device
+                    )
+                if weight_name_filter is None:
+                    model._weights_invalid_error = None
             return model
 
         with set_default_torch_dtype(self.model_config.dtype):
