@@ -43,6 +43,46 @@ class TestSailCompileFlags(CustomTestCase):
             raise unittest.SkipTest("requires the SAIL PPU compiler and runtime")
 
     @torch.inference_mode()
+    def test_gated_residual_prefill_graph_replay(self):
+        from sglang.srt.layers.hyperconnection import (
+            GatedResidual,
+            HyperConnectionConfig,
+        )
+
+        config = HyperConnectionConfig(hidden_size=256, hc_count=4)
+        layer = GatedResidual(config).cuda()
+        hc, hs = config.hc_count, config.hidden_size
+
+        def forward(x):
+            mixed = layer._mix_compute(
+                x,
+                layer.input_mix_weight_down.weight,
+                layer.input_mix_weight_up.weight,
+                hc,
+                hs,
+            )
+            return layer._combine_compute(
+                mixed, x, x, layer.block_inject_weight.weight, hc, hs
+            )
+
+        # Qwen Flash Next recompiles on the second prefill bucket.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for tokens in (1024, 960, 1):
+                x = torch.randn(
+                    tokens, hc * hs, device="cuda", dtype=config.params_dtype
+                )
+                forward(x)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    output = forward(x)
+                x.normal_()
+                graph.replay()
+                torch.testing.assert_close(output, forward(x))
+        torch.cuda.current_stream().wait_stream(stream)
+
+    @torch.inference_mode()
     def test_tilelang_v2_options_copy_and_replay(self):
         with patch.object(dsa, "is_sail", return_value=False):
             cuda_flags = dsa._sparse_attention_v2_compile_flags()
