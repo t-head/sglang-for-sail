@@ -64,6 +64,52 @@ class TestMhcPrenormPPU(CustomTestCase):
                 ).item()
                 self.assertLess(diff, 5e-5)
 
+    def test_splitk_prenorm_5120_with_rmsnorm(self):
+        from contextlib import nullcontext
+
+        from sglang.kernels.ops.layernorm import mhc as kernels
+        from sglang.srt.runtime_context import get_parallel
+
+        torch = self.torch
+        with (
+            get_parallel().override(tp_group=None),
+            patch.object(kernels, "use_symmetric_memory", return_value=nullcontext()),
+            patch.object(kernels, "is_allocation_symmetric", return_value=False),
+            torch.no_grad(),
+        ):
+            self.assertFalse(kernels._use_deep_gemm_hc_prenorm())
+            for rows in (1, 65):
+                with self.subTest(rows=rows):
+                    x, fn, scale, base = self.make_inputs(rows)
+                    residual = x.view(rows, HC, HIDDEN)
+                    weight = torch.ones(HIDDEN, dtype=x.dtype, device=x.device)
+                    post, comb, out = kernels.mhc_pre(
+                        residual,
+                        fn,
+                        scale,
+                        base,
+                        rms_eps=RMS_EPS,
+                        hc_pre_eps=EPS,
+                        hc_sinkhorn_eps=EPS,
+                        hc_post_mult_value=2.0,
+                        sinkhorn_repeat=ITERS,
+                        n_splits_pre=32,
+                        norm_weight=weight,
+                        norm_eps=RMS_EPS,
+                    )
+                    pre, ref_post, ref_comb = self.reference(x, fn, scale, base)
+                    mixed = (pre.unsqueeze(-1) * residual.float()).sum(1)
+                    ref_out = torch.nn.functional.rms_norm(
+                        mixed, (HIDDEN,), weight.float(), RMS_EPS
+                    )
+                    torch.testing.assert_close(
+                        post.squeeze(-1), ref_post, rtol=2e-3, atol=2e-3
+                    )
+                    torch.testing.assert_close(comb, ref_comb, rtol=2e-3, atol=2e-3)
+                    torch.testing.assert_close(
+                        out.float(), ref_out, rtol=2e-2, atol=2e-2
+                    )
+
     def test_upstream_guard_avoids_tf32_parts(self):
         from sglang.srt.hardware_backend.sail.attention import (
             ppu_mhc_prenorm_hooks as hooks,
