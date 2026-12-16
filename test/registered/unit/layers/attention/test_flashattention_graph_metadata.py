@@ -565,6 +565,7 @@ def _ring_fa_backend(page_size=4):
 
     b = FlashAttentionBackend.__new__(FlashAttentionBackend)
     b.page_size = page_size
+    b.fa_impl_ver = 3
     b.max_num_pages = 128 // page_size
     b.device = "cpu"
     b.topk = 1

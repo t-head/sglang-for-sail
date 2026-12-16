@@ -256,6 +256,7 @@ class TestCandidateBlockIds(CustomTestCase):
                 {"deep_gemm": SimpleNamespace(fp8_fp4_mqa_logits=produce)},
             ),
             patch.object(index_logits, "is_sail", return_value=False),
+            patch.object(torch.version, "cuda", None),
             patch.object(scoring, "is_sail", return_value=False),
             patch.object(scoring, "_prefill_score_budget_bytes", return_value=4096),
             patch(

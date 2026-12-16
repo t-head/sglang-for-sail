@@ -433,7 +433,9 @@ class TestGetTokenizerRevision(CustomTestCase):
         )
         cache_lookups = []
 
-        def fake_cache_lookup(model_name_or_path, filename, revision=None):
+        def fake_cache_lookup(
+            model_name_or_path, filename, revision=None, *, cache_dir=None, subfolder=""
+        ):
             cache_lookups.append((filename, revision))
             raise FileNotFoundError(filename)
 
@@ -462,7 +464,11 @@ class TestGetTokenizerRevision(CustomTestCase):
         self.assertEqual(tekken_probe.call_args.args, ("org/model", "rev-a"))
         self.assertEqual(
             cache_lookups,
-            [("tokenizer.json", "rev-a"), ("tokenizer_config.json", "rev-a")],
+            [
+                ("config.json", "rev-a"),
+                ("tokenizer.json", "rev-a"),
+                ("tokenizer_config.json", "rev-a"),
+            ],
         )
 
     def test_tokenizer_revision_is_loaded_as_the_revision(self):

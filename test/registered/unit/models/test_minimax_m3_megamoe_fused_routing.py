@@ -256,6 +256,7 @@ class TestForwardMegaMoEStaging(CustomTestCase):
         moe.shared_experts = None
         moe.trtllm_decode_with_mega_moe = trtllm_decode
         moe.config.swiglu_limit = None
+        moe.config.swiglu_alpha = 1.702
         moe._forward_shared_experts = lambda h: None
         moe._compute_router_logits = lambda h: torch.zeros(ROWS, EXPERTS)
         moe._add_shared = lambda out, shared, forked: out

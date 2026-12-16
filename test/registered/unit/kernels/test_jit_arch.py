@@ -86,12 +86,15 @@ class TestJitTargetFlags(CustomTestCase):
                 )
                 flags = arch.get_default_target_flags(compile_arch)
                 if platform == "sail":
-                    self.assertEqual(flags, [*common_flags, "-DUSE_SAIL=1"])
+                    self.assertEqual(
+                        flags, [*common_flags, "-DUSE_SAIL=1", "-DSGL_SAIL=1"]
+                    )
                 elif platform == "cuda":
                     self.assertEqual(flags, common_flags)
                 else:
                     self.assertIn("-DUSE_ROCM", flags)
                     self.assertNotIn("-DUSE_SAIL=1", flags)
+                    self.assertNotIn("-DSGL_SAIL=1", flags)
 
 
 # A real MI300X lists a generic ISA after the agent's own, and a CPU agent first.

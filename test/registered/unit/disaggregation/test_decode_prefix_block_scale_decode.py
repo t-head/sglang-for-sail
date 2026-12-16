@@ -32,6 +32,7 @@ def _queue(sent: dict) -> DecodePreallocQueue:
     )
     queue.token_to_kv_pool = SimpleNamespace(page_size=PAGE_SIZE)
     queue.draft_token_to_kv_pool = None
+    queue._aux_states = None
     queue.scheduler = SimpleNamespace(enable_hisparse=False)
     queue.transfer_queue = SimpleNamespace(enable_staging=False)
     queue.kv_manager = SimpleNamespace(

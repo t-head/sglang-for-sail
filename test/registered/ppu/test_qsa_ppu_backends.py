@@ -305,7 +305,10 @@ def test_fa3_graph_replay_refreshes_physical_slots(batch, monkeypatch):
     backend.token_to_kv_pool = SimpleNamespace(
         layer_router=SimpleNamespace(
             read=lambda _: SimpleNamespace(
-                key=lambda: k, value=lambda: v, kv=lambda: (k, v)
+                view=SimpleNamespace(quant_method=None),
+                key=lambda: k,
+                value=lambda: v,
+                kv=lambda: (k, v),
             )
         )
     )
@@ -399,7 +402,10 @@ def test_fa3_sparse_matches_reference(mode, heads, monkeypatch):
         backend.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(
                 read=lambda _: SimpleNamespace(
-                    key=lambda: k, value=lambda: v, kv=lambda: (k, v)
+                    view=SimpleNamespace(quant_method=None),
+                    key=lambda: k,
+                    value=lambda: v,
+                    kv=lambda: (k, v),
                 )
             )
         )

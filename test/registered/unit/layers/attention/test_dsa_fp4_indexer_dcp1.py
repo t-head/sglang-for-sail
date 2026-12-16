@@ -359,6 +359,10 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
         indexer.softmax_scale = 128**-0.5
         indexer.scale_fmt = "ue8m0"
         indexer.fp4_index_k = True
+        indexer.bf16_indexer = False
+        indexer.use_int8 = False
+        indexer.use_fp4 = False
+        indexer.ssmax_scaling_s = None
         indexer.use_dsa_indexer_fusion = False
         indexer.use_aiter_fused_fp8_writer = False
         indexer.use_gfx950_fused_indexer = False
