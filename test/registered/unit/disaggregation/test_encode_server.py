@@ -49,7 +49,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, get_mm, get_parallel
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, fork_ranks
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
@@ -711,7 +711,9 @@ class TestEncoderPrefixCacheTP(CustomTestCase):
     def test_two_gloo_ranks_share_plans_and_recover_from_stage_errors(self):
         """Divergent LRUs and one-rank failures must preserve collective order."""
         with tempfile.TemporaryDirectory() as directory:
-            fork_ranks(_run_prefix_cache_tp, args=(f"{directory}/gloo",), nprocs=2)
+            torch.multiprocessing.spawn(
+                _run_prefix_cache_tp, args=(f"{directory}/gloo",), nprocs=2
+            )
 
 
 class TestEncoderMetaRegistry(CustomTestCase):
