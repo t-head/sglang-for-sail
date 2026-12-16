@@ -13,7 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_xpu
+from sglang.srt.utils import is_sail, is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
@@ -22,10 +22,11 @@ from .utils import make_name
 @cache_once
 def _jit_topk_v1_module():
     args = make_cpp_args(is_arch_support_pdl())
+    cuda_file = "sail/dsv4_topk_v1.cuh" if is_sail() else "deepseek_v4/topk_v1.cuh"
     return load_jit(
-        make_name("topk_v1"),
+        make_name("sail_topk_v1" if is_sail() else "topk_v1"),
         *args,
-        cuda_files=["deepseek_v4/topk_v1.cuh"],
+        cuda_files=[cuda_file],
         cuda_wrappers=[("topk_transform", f"TopKKernel<{args}>::transform")],
     )
 
@@ -54,6 +55,11 @@ def _jit_topk_v2_module(
     # on CUDA, ptxas schedules kernels in parallel to speed up compilation
     if arch.cuda is not None:
         extra_cuda_cflags.append("-Xptxas=--split-compile=0")
+    # A no-SIMT build must not collide with the default module: the JIT cache
+    # key does not include compile flags, so the key carries a nosimt suffix too.
+    no_simt = envs.SGLANG_DSA_TOPK_NO_SIMT.get() and is_sail()
+    if no_simt:
+        extra_cuda_cflags.append("--no-simt")
     # Enable each cluster path only when its occupancy probe reports capacity.
     if arch.cuda is not None and arch.cuda.supports_cluster:
         for cluster_size, occupancy in ((8, 2), (16, 1)):
@@ -79,12 +85,17 @@ def _jit_topk_v2_module(
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
+    if not bf16_scores:
+        wrappers.append(
+            ("topk_transform_candidate_blocks", f"{kernel}::transform_candidate_blocks")
+        )
     return load_jit(
         make_name("topk_v2"),
         *args,
         f"mode{mode}"
         + ("_bf16" if bf16_scores else "")
-        + ("_entry" if trigger_at_entry else ""),
+        + ("_entry" if trigger_at_entry else "")
+        + ("_nosimt" if no_simt else ""),
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
@@ -128,11 +139,13 @@ def topk_transform_bf16_small(
 def topk_transform_paged(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
-    page_tables: torch.Tensor,
+    page_tables: Optional[torch.Tensor],
     out_page_indices: torch.Tensor,
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
+    if page_tables is None and not is_sail():
+        raise NotImplementedError("V1 raw-index output requires the SAIL JIT path")
     if is_hip_runtime():
         torch.ops.sgl_kernel.deepseek_v4_topk_transform_512(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
@@ -527,4 +540,37 @@ def topk_transform_sparse(
     published blocks as pool slots / 8, compressed positions for logical ids."""
     topk_transform_bf16_small(
         logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
+    )
+
+
+def topk_transform_candidates(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    *,
+    out_offsets: torch.Tensor,
+    out_indices: torch.Tensor,
+) -> None:
+    """Ragged top-k restricted to each row's candidate blocks.
+
+    Row ``i`` selects the top-k of the columns ``blocks[i]`` name -- block ``b``
+    covering columns ``8 b .. 8 b + 7`` of ``scores[i]``, read only where they are
+    below ``seq_lens[i]`` -- and writes ``column + out_offsets[i]`` into
+    ``out_indices[i]``, ``-1`` padded. ``blocks`` is int32 ``[rows, num_blocks]``,
+    ``-1`` past each row's block count; at most 2048 blocks.
+
+    NOTE: unlike ``topk_transform_ragged_v2`` this does not write ``scores``.
+    """
+    if is_xpu():
+        raise NotImplementedError("candidate top-k requires the CUDA/PPU JIT path")
+    if scores.dtype != torch.float32:
+        raise ValueError(
+            f"topk_transform_candidates requires float32 scores, got {scores.dtype}"
+        )
+    if blocks.shape[1] <= out_indices.shape[1]:
+        raise ValueError(
+            "candidate block count must exceed top-k: one slot reserves the newest block"
+        )
+    _jit_topk_v2_module().topk_transform_candidate_blocks(
+        scores, seq_lens, blocks, out_offsets, out_indices
     )
