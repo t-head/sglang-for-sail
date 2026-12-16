@@ -24,6 +24,9 @@ kernel, which adds one internally.
 
 ## Test steps
 
+For single-card PPU serving and media validation, see the
+[Wan 2.2, MiniMax-H3 and Qwen-Image guide](../../AI/sglang-diffusion-ppu/README.md).
+
 ### 1. Unit tests
 
 ```bash
