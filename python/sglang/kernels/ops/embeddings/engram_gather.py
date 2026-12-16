@@ -35,11 +35,17 @@ def _dequant_rows(
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
     FP8_FROM_BYTES: tl.constexpr,
+    PER_ROW_SCALE: tl.constexpr = False,
+    INT8_PAYLOAD: tl.constexpr = False,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
-    # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
+    # and scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
     # hold two E2M1 values per byte, the even column in the low nibble.
-    if MXFP4:
+    if INT8_PAYLOAD:
+        vals = tl.load(
+            w_base.to(tl.pointer_type(tl.int8)) + row * DIM + offs, mask=mask, other=0
+        ).to(tl.float32)
+    elif MXFP4:
         byte = tl.load(
             w_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // 2) + offs // 2,
             mask=mask,
@@ -66,6 +72,11 @@ def _dequant_rows(
             mask=mask,
             other=0.0,
         ).to(tl.float32)
+    if PER_ROW_SCALE:
+        scale = tl.load(
+            s_base.to(tl.pointer_type(tl.float32)) + row, mask=mask, other=0.0
+        )
+        return vals * scale
     exps = tl.load(
         s_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // BLK) + offs // BLK,
         mask=mask,
@@ -74,6 +85,7 @@ def _dequant_rows(
     # 2**(e - 127) from the exponent bits: exact, no exp2 rounding or denormal flush.
     scale = (exps << 23).to(tl.float32, bitcast=True)
     scale = tl.where(exps == 0, E8M0_ZERO, scale)
+    scale = tl.where(exps == 255, float("nan"), scale)
     return vals * scale
 
 
@@ -104,6 +116,8 @@ def _engram_gather(
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
     FP8_FROM_BYTES: tl.constexpr,
+    PER_ROW_SCALE: tl.constexpr = False,
+    INT8_PAYLOAD: tl.constexpr = False,
 ):
     # The body of both gather kernels below. ROWS rows per program, so the
     # dependent loads of a row (id, payload, scales) overlap with those of the
@@ -128,6 +142,8 @@ def _engram_gather(
         E8M0_ZERO,
         MXFP4,
         FP8_FROM_BYTES,
+        PER_ROW_SCALE,
+        INT8_PAYLOAD,
     )
     out = tl.where(owned[:, None], vals, 0.0)
     tl.store(
@@ -155,6 +171,8 @@ def _engram_gather_kernel(
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    PER_ROW_SCALE: tl.constexpr = False,
+    INT8_PAYLOAD: tl.constexpr = False,
 ):
     _engram_gather(
         w_ptr,
@@ -172,6 +190,8 @@ def _engram_gather_kernel(
         HAS_DST,
         MXFP4,
         False,
+        PER_ROW_SCALE,
+        INT8_PAYLOAD,
     )
 
 
@@ -191,6 +211,8 @@ def _engram_gather_bytes_kernel(
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    PER_ROW_SCALE: tl.constexpr = False,
+    INT8_PAYLOAD: tl.constexpr = False,
 ):
     # GPUs without FP8 types (before SM89): e4m3 rows are decoded from bytes.
     _engram_gather(
@@ -209,6 +231,8 @@ def _engram_gather_bytes_kernel(
         HAS_DST,
         MXFP4,
         True,
+        PER_ROW_SCALE,
+        INT8_PAYLOAD,
     )
 
 
@@ -238,6 +262,8 @@ def engram_gather(
     row_hi: int = 2**62,
     sort_ids: bool = False,
     mxfp4: bool = False,
+    per_row_scale: bool = False,
+    int8_payload: bool = False,
 ) -> torch.Tensor:
     """Gather rows ``ids`` ([N] int) into ``out`` ([N, dim] bf16, contiguous).
 
@@ -251,6 +277,7 @@ def engram_gather(
     position. Random rows of a host table larger than the GPU's translation reach
     miss on nearly every row; sorted, neighbouring programs share a page.
     """
+    assert not (mxfp4 and int8_payload), "MXFP4 and INT8 payloads are distinct formats"
     assert dim > 0 and dim & (dim - 1) == 0 and block_size > 0, (dim, block_size)
     assert dim % block_size == 0, (dim, block_size)
     assert (
@@ -279,6 +306,8 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
+            PER_ROW_SCALE=per_row_scale,
+            INT8_PAYLOAD=int8_payload,
         )
     return out
 
