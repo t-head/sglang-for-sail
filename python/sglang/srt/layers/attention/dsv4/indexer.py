@@ -452,7 +452,12 @@ def topk_transform_paged_bf16(
     page_size: int,
 ) -> None:
     """DeepSelect paged top-k of bf16 logits: pool slots only, unordered."""
-    from sglang.kernels.ops.attention.deep_select import topk_page_transform
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            sail_topk_page_transform as topk_page_transform,
+        )
+    else:
+        from sglang.kernels.ops.attention.deep_select import topk_page_transform
 
     topk_page_transform(
         logits,

@@ -43,25 +43,40 @@ _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
-    q_fp4: torch.Tensor  # [rows, 1, heads, 64] int8, packed fp4
-    q_sf: torch.Tensor  # [rows, 1, heads] int32, packed ue8m0
+    q_fp4: (
+        torch.Tensor
+    )  # [rows, 1, heads, 64] int8 (fp4) or [rows, 1, heads, 128] int8 (int8)
+    q_sf: Optional[torch.Tensor]  # [rows, 1, heads] int32, packed ue8m0 (None for int8)
     weights: torch.Tensor  # [rows, heads] bf16/fp32 head weights
-    k_cache: torch.Tensor  # [pages, page_size, 1, 68] uint8, the layer's index-K pool
+    k_cache: (
+        torch.Tensor
+    )  # [pages, page_size, 1, 68|132] uint8, the layer's index-K pool
 
     def paged_logits_args(self, metadata, rows=slice(None)):
         """``(q, lengths, page_table, indices)`` for ``deep_gemm_fp4_paged_mqa_logits``
         over ``rows``, ``metadata.rows_per_request`` consecutive rows per request:
         one row per token with ``indices``, else grouped by request."""
         n = metadata.rows_per_request
-        q_fp4, q_sf = self.q_fp4[rows], self.q_sf[rows]
+        q_fp4 = self.q_fp4[rows]
+        q_sf = self.q_sf[rows] if self.q_sf is not None else None
         lens = metadata.compressed_seq_lens[rows]
         table = metadata.page_table[rows]
+        if q_sf is None:
+            return q_fp4, lens, table, None
+        if get_platform().is_sail:
+            req_indices = getattr(metadata, "request_indices", None)
+            if req_indices is None:
+                raise ValueError(
+                    "SAIL MXFP4 paged indexer requires request_indices in metadata"
+                )
+            return (q_fp4, q_sf), lens, table, req_indices[rows]
         indices = metadata.deep_gemm_indices
         if indices is not None:
             return (q_fp4, q_sf), lens, table, indices[: lens.shape[0]]
         if n > 1:
             heads = q_fp4.shape[2]
-            q_fp4 = q_fp4.view(-1, n, heads, 64)
+            head_dim = q_fp4.shape[3]
+            q_fp4 = q_fp4.view(-1, n, heads, head_dim)
             q_sf = q_sf.view(-1, n, heads)
             lens = lens.view(-1, n)
             table = table[::n]
@@ -77,9 +92,11 @@ class DeepGEMMPrefillData(msgspec.Struct, frozen=True):
     lens_per_request: List[int]  # compressed positions at each request's newest token
     rows_per_request: List[int]  # query rows of each request
     compress_lens: torch.Tensor  # [rows] int32, compressed positions the row sees
-    q_fp4: torch.Tensor  # [rows, heads, 64] int8, packed fp4
-    q_sf: torch.Tensor  # [rows, heads] int32, packed ue8m0
-    weights: torch.Tensor  # [rows, heads] fp32 head weights
+    q_fp4: (
+        torch.Tensor
+    )  # [rows, heads, 64] int8 (fp4) or [rows, heads, 128] int8 (int8)
+    q_sf: Optional[torch.Tensor]  # [rows, heads] int32, packed ue8m0 (None for int8)
+    weights: torch.Tensor  # [rows, heads] fp32/bf16 head weights
 
     @property
     def num_rows(self) -> int:
@@ -102,7 +119,7 @@ class DeepGEMMPrefillData(msgspec.Struct, frozen=True):
             rows_per_request=local_counts,
             compress_lens=self.compress_lens[rows],
             q_fp4=self.q_fp4[rows],
-            q_sf=self.q_sf[rows],
+            q_sf=self.q_sf[rows] if self.q_sf is not None else None,
             weights=self.weights[rows],
         )
 
@@ -150,12 +167,25 @@ def get_index_k_cache(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     layer_id: int,
     page_size: int,
+    use_int8: bool = False,
 ) -> torch.Tensor:
-    """The layer's index-K pool as ``[pages, page_size, 1, 68]`` uint8."""
+    """The layer's index-K pool as ``[pages, page_size, 1, 68|132]`` uint8."""
     k_cache = token_to_kv_pool.get_index_k_with_scale_buffer(layer_id)
     assert k_cache.dim() == 2
-    # fp4: 64 payload + 4 scale per slot
-    return k_cache.view(k_cache.shape[0], page_size, 1, 68)
+    bytes_per_slot = 132 if use_int8 else 68
+    return k_cache.view(k_cache.shape[0], page_size, 1, bytes_per_slot)
+
+
+def get_low_ratio_index_k(
+    token_to_kv_pool: DeepSeekV4TokenToKVPool,
+    layer_id: int,
+    slots: torch.Tensor,
+    *,
+    use_int8: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_int8:
+        return token_to_kv_pool.get_low_ratio_index_k_int8(layer_id, slots)
+    return token_to_kv_pool.get_low_ratio_index_k_fp4(layer_id, slots)
 
 
 def index_q_and_weights(
@@ -166,11 +196,35 @@ def index_q_and_weights(
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
     head_weights_raw: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
-    ue8m0 scales, and fp32 head weights ``[rows, heads]``. ``head_weights_raw`` is
-    ``indexer.head_weights_raw(x)`` when the caller already projected it."""
+    weights_dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """fp4 or int8 index queries ``[rows, heads, 64|128]`` int8 with optional
+    ``[rows, heads]`` packed ue8m0 scales, and head weights ``[rows, heads]``."""
     rows, heads = x.shape[0], indexer.n_local_heads
+    if getattr(indexer, "use_int8", False):
+        from sglang.srt.hardware_backend.sail.dsv4.int8_indexer import (
+            sail_int8_index_q_and_weights,
+        )
+
+        return sail_int8_index_q_and_weights(
+            indexer,
+            x,
+            q_lora,
+            freqs_cis,
+            positions,
+            head_weights_raw=head_weights_raw,
+            weights_dtype=weights_dtype,
+        )
+
+    if weights_dtype is None:
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+                sail_index_weights_dtype,
+            )
+
+            weights_dtype = sail_index_weights_dtype()
+        else:
+            weights_dtype = torch.float32
     q, _ = indexer.wq_b(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
@@ -179,17 +233,25 @@ def index_q_and_weights(
         indexer.head_weights_raw(x) if head_weights_raw is None else head_weights_raw,
         indexer.head_weight_scale,
     )
+    if weights_dtype is not None and weights.dtype != weights_dtype:
+        weights = weights.to(weights_dtype)
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
 
 
 def get_deep_gemm_decode_data(
-    inputs: DecodeInputs, token_to_kv_pool: DeepSeekV4TokenToKVPool
+    inputs: DecodeInputs,
+    token_to_kv_pool: DeepSeekV4TokenToKVPool,
+    *,
+    weights_dtype: Optional[torch.dtype] = None,
 ) -> DeepGEMMDecodeData:
     indexer = inputs.indexer
+    use_int8 = getattr(indexer, "use_int8", False)
     # The kernel sums head scores locally, so the indexer heads must be replicated.
     assert indexer.n_local_heads == indexer.n_heads
     if inputs.index_q is not None:
         q_fp4, q_sf, weights = inputs.index_q
+        if weights_dtype is not None and weights.dtype != weights_dtype:
+            weights = weights.to(weights_dtype)
     else:
         q_fp4, q_sf, weights = index_q_and_weights(
             indexer=indexer,
@@ -197,16 +259,19 @@ def get_deep_gemm_decode_data(
             q_lora=inputs.q_lora,
             freqs_cis=inputs.freqs_cis,
             positions=inputs.positions,
+            weights_dtype=weights_dtype,
         )
     bs = q_fp4.shape[0]
-    q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
-    q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
+    head_dim = q_fp4.shape[-1]
+    q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, head_dim)
+    q_sf = q_sf.view(bs, 1, indexer.n_local_heads) if q_sf is not None else None
 
     # Index pool page (64 slots); metadata.page_table is expanded to match.
     k_cache = get_index_k_cache(
         token_to_kv_pool=token_to_kv_pool,
         layer_id=inputs.layer_id,
         page_size=inputs.paged_metadata.compressed_page_size,
+        use_int8=use_int8,
     )
     return DeepGEMMDecodeData(q_fp4, q_sf, weights, k_cache)
 
@@ -272,7 +337,11 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
     )
 
 
-def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefillData]:
+def get_deep_gemm_prefill_data(
+    inputs: PrefillInputs,
+    *,
+    weights_dtype: Optional[torch.dtype] = None,
+) -> Optional[DeepGEMMPrefillData]:
     """None when the chunk has no row or no visible compressed position."""
     ratio = inputs.compress_ratio
     plans = inputs.index_plans
@@ -290,6 +359,7 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
         q_lora=inputs.q_lora,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
+        weights_dtype=weights_dtype,
     )
     return DeepGEMMPrefillData(
         k_slots=inputs.k_slots,
@@ -303,19 +373,30 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
     )
 
 
+def _deep_gemm_score_budget_bytes() -> int:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+            sail_indexer_logits_budget_bytes,
+        )
+
+        return sail_indexer_logits_budget_bytes()
+    return _prefill_score_budget_bytes(_DEEP_GEMM_SCORE_BUDGET_BYTES)
+
+
 def score_tiles(
     data: DeepGEMMPrefillData,
     kv: Tuple[torch.Tensor, torch.Tensor],
 ) -> Generator[Tuple[slice, torch.Tensor], None, None]:
     """Score tiles whose row slices are relative to this data's query-row view."""
+    q_arg = data.q_fp4 if data.q_sf is None else (data.q_fp4, data.q_sf)
     yield from flat_index_logits_tiles(
-        q=(data.q_fp4, data.q_sf),
+        q=q_arg,
         kv=kv,
         weights=data.weights,
         starts=data.request_starts,
         lengths=data.compress_lens,
         context_lengths=data.lens_per_request,
-        budget_bytes=_prefill_score_budget_bytes(_DEEP_GEMM_SCORE_BUDGET_BYTES),
+        budget_bytes=_deep_gemm_score_budget_bytes(),
     )
 
 
@@ -325,12 +406,48 @@ def dense_prefill_topk(
     *,
     out: torch.Tensor,
     selector: TopKSelector,
+    two_level: bool = False,
 ) -> None:
     """Request-local compressed positions of the data's query rows into
     ``out``, one ``out`` row per scored row, ``-1`` padded, unordered."""
     lens = data.compress_lens
     # Score columns are request-relative, so a zero offset emits request-local positions.
     zero_offsets = selector.zero_offsets(lens)
+    if two_level and selector.backend.is_sgl_kernel() and 0 < out.shape[1] < 2048:
+        from sglang.kernels.ops.attention.dsv4 import topk_transform_candidates
+        from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+            candidate_block_ids,
+        )
+
+        # +1 reserves a slot for the forced newest block so k best positions fit.
+        topk_blocks = out.shape[1] + 1
+        for tile, logits in score_tiles(data, kv):
+            tile_lens = lens[tile]
+            if logits.dtype == torch.float32:
+                tile_zeros = (
+                    torch.zeros_like(tile_lens)
+                    if zero_offsets is None
+                    else zero_offsets[tile]
+                )
+                nblocks = (tile_lens + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+                blocks = candidate_block_ids(logits, tile_lens, nblocks, topk_blocks)
+                topk_transform_candidates(
+                    logits,
+                    tile_lens,
+                    blocks,
+                    out_offsets=tile_zeros,
+                    out_indices=out[tile],
+                )
+                del blocks
+            else:
+                selector.ragged(
+                    logits,
+                    tile_lens,
+                    out=out[tile],
+                    offsets=None if zero_offsets is None else zero_offsets[tile],
+                )
+            del logits
+        return
     for tile, logits in score_tiles(data, kv):
         selector.ragged(
             logits,
@@ -349,13 +466,18 @@ def sharded_dense_prefill_topk(
     out: torch.Tensor,
     shard: RowShard,
     selector: TopKSelector,
+    two_level: bool = False,
 ) -> None:
     """``dense_prefill_topk`` over this rank's share of the rows, all-gathered
     into ``out`` for every row."""
     num_rows = data.num_rows
     local = out.new_full((shard.rows_per_rank(num_rows), out.shape[1]), -1)
     dense_prefill_topk(
-        data.narrow(shard.local_rows(num_rows)), kv, out=local, selector=selector
+        data.narrow(shard.local_rows(num_rows)),
+        kv,
+        out=local,
+        selector=selector,
+        two_level=two_level,
     )
     out.copy_(shard.gather(local, num_rows))
 
@@ -396,8 +518,11 @@ class DecodeScores(msgspec.Struct, frozen=True):
     bs: int
     lmax: int
     lens: torch.Tensor  # [bs]
-    slots: torch.Tensor  # [bs, lmax]
+    slots: Optional[torch.Tensor]  # [bs, lmax], or None when page_table is given
     scores: torch.Tensor  # [bs, lmax]
+    page_table: Optional[torch.Tensor] = None  # [bs, pages]
+    page_size: int = 0
+    row_start: int = 0
 
 
 def prefill_requests(
@@ -446,13 +571,18 @@ def prefill_requests(
         j = torch.arange(lc, device=pos.device)
         slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
-        index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
-        # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
-        # Pad K once per request; padded positions never enter selection.
-        if index_k.is_cuda and index_k.dtype == torch.bfloat16 and lc >= 1024:
-            score_width = (lc + 63) // 64 * 64
-            if score_width != lc:
-                index_k = torch.nn.functional.pad(index_k, (0, 0, 0, score_width - lc))
+        if get_platform().is_sail and getattr(indexer, "use_int8", False):
+            index_k = pool.get_low_ratio_index_k_int8(inputs.layer_id, slots)
+        else:
+            index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
+            # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
+            # Pad K once per request; padded positions never enter selection.
+            if index_k.is_cuda and index_k.dtype == torch.bfloat16 and lc >= 1024:
+                score_width = (lc + 63) // 64 * 64
+                if score_width != lc:
+                    index_k = torch.nn.functional.pad(
+                        index_k, (0, 0, 0, score_width - lc)
+                    )
         request = RequestScores(
             lc=lc, k=min(topk, lc), columns=j, tok=tok, lens=lens, slots=slots
         )
@@ -475,12 +605,26 @@ def _score_chunks(
     indexer: DeepseekV41Indexer,
     q: torch.Tensor,
     weights: torch.Tensor,
-    index_k: torch.Tensor,
+    index_k: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
     request: RequestScores,
     candidate_blocks: Optional[torch.Tensor] = None,
     candidate_block_size: int = CANDIDATE_BLOCK_SIZE,
 ) -> Iterator[ChunkScores]:
     lc, j = request.lc, request.columns
+    if isinstance(index_k, tuple):
+        from sglang.srt.hardware_backend.sail.dsv4.int8_indexer import (
+            sail_int8_score_chunks,
+        )
+
+        yield from sail_int8_score_chunks(
+            q=q,
+            weights=weights,
+            index_k=index_k,
+            request=request,
+            budget_bytes=_deep_gemm_score_budget_bytes(),
+            chunk_scores_cls=ChunkScores,
+        )
+        return
     candidate_width = (
         candidate_blocks.shape[1] * candidate_block_size
         if candidate_blocks is not None
@@ -565,27 +709,28 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
     has_candidate_mask: bool
 
 
-def decode_scores(
+def decode_score_chunks(
     *,
     inputs: DecodeInputs,
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
     compute_topk_plan: bool = True,
-) -> Optional[DecodeScores | PagedDecodeScores]:
-    """None when there is no row, or nothing visible yet."""
+) -> Iterator[DecodeScores | PagedDecodeScores]:
+    """Yield decode scores in row chunks; yields nothing when empty or nothing visible."""
     pool = token_to_kv_pool
     ratio = inputs.compress_ratio
     indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
-    paged = get_platform().is_sm90 or get_platform().is_sm120
+    is_sail_platform = get_platform().is_sail
+    paged = (get_platform().is_sm90 or get_platform().is_sm120) and not is_sail_platform
     bs = req.shape[0]
     assert pos.shape[0] == bs, (
         f"decode expects one token per request, {pos.shape=} {bs=}"
     )
     if bs == 0:
         inputs.reset_outputs()
-        return None
+        return
     lens = (pos + 1) // ratio
     metadata = inputs.paged_metadata
     # V4 reserves the replay bound in metadata; visibility stays on device.
@@ -593,7 +738,7 @@ def decode_scores(
     lmax = min(metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
     if lmax == 0:
         inputs.reset_outputs()
-        return None
+        return
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
@@ -619,7 +764,7 @@ def decode_scores(
                 else 1
             ),
         )
-        return PagedDecodeScores(
+        yield PagedDecodeScores(
             bs=bs,
             lmax=lmax,
             lens=lens,
@@ -630,15 +775,60 @@ def decode_scores(
             plan=plan,
             has_candidate_mask=candidate_mask is not None,
         )
+        return
     inputs.reset_outputs()
     j = torch.arange(lmax, device=pos.device)
+    if is_sail_platform:
+        from sglang.srt.hardware_backend.sail.dsv4.indexer import (
+            sail_score_decode_chunks,
+        )
+
+        yield from sail_score_decode_chunks(
+            inputs=inputs,
+            token_to_kv_pool=token_to_kv_pool,
+            lens=lens,
+            lmax=lmax,
+            bs=bs,
+            q=q,
+            weights=weights,
+            table=table,
+            j=j,
+            decode_scores_cls=DecodeScores,
+            get_index_k_cache_fn=get_index_k_cache,
+            quantize_index_q_fn=quantize_index_q,
+        )
+        return
     valid = j[None, :] < lens[:, None]
     slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
     slots = slots.masked_fill(~valid, 0)
     scores = fp4_index_logits_decode(
         q, weights, slots, lens, table, table.shape[1] // 68
     )
-    return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+    yield DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+
+
+def decode_scores(
+    *,
+    inputs: DecodeInputs,
+    token_to_kv_pool: DeepSeekV4TokenToKVPool,
+    req_to_token: torch.Tensor,
+    candidate_mask: Optional[torch.Tensor] = None,
+    compute_topk_plan: bool = True,
+) -> Optional[DecodeScores | PagedDecodeScores]:
+    """None when there is no row, or nothing visible yet."""
+    chunks = list(
+        decode_score_chunks(
+            inputs=inputs,
+            token_to_kv_pool=token_to_kv_pool,
+            req_to_token=req_to_token,
+            candidate_mask=candidate_mask,
+            compute_topk_plan=compute_topk_plan,
+        )
+    )
+    if not chunks:
+        return None
+    assert len(chunks) == 1, "chunked decode scores require decode_score_chunks"
+    return chunks[0]
 
 
 def select_decode(
@@ -671,6 +861,12 @@ def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> No
     k = idx.shape[1]
     idx = idx.sort(dim=-1).values
     reach = idx < d.lens[:, None]
-    inputs.out_page_indices[: d.bs, :k] = torch.where(
-        reach, d.slots.gather(1, idx.clamp_max(d.lmax - 1)), -1
-    ).to(torch.int32)
+    clamped = idx.clamp_max(d.lmax - 1)
+    if d.slots is not None:
+        slots = d.slots.gather(1, clamped)
+    else:
+        assert d.page_table is not None and d.page_size > 0
+        pages = d.page_table.gather(1, clamped // d.page_size).to(torch.int64)
+        slots = pages * d.page_size + (clamped % d.page_size)
+    rows = slice(d.row_start, d.row_start + d.bs)
+    inputs.out_page_indices[rows, :k] = torch.where(reach, slots, -1).to(torch.int32)

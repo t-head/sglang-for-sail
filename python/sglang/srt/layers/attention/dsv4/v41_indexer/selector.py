@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.dsv4.indexer import (
     topk_transform_flashinfer_fused,
     topk_transform_paged_bf16,
 )
+from sglang.srt.runtime_context import get_platform
 
 
 class TopKSelector:
@@ -271,6 +272,16 @@ class TopKSelector:
         )
 
 
+def _get_deep_select_topk():
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import sail_topk
+
+        return sail_topk
+    from sglang.kernels.ops.attention.deep_select import topk
+
+    return topk
+
+
 def _sgl_kernel_ragged(
     scores: torch.Tensor,
     lens: torch.Tensor,
@@ -280,9 +291,7 @@ def _sgl_kernel_ragged(
 ) -> None:
     """DeepSelect for bf16 scores, top-k v2 for fp32."""
     if scores.dtype == torch.bfloat16:
-        from sglang.kernels.ops.attention.deep_select import topk
-
-        topk(
+        _get_deep_select_topk()(
             scores,
             out.shape[1],
             end=lens,

@@ -238,6 +238,7 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
             envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.override(False),
             patch(f"{_METADATA}.is_hip", return_value=False),
+            patch(f"{_METADATA}.is_sail", return_value=False),
             patch(f"{_METADATA}.is_xpu", return_value=False),
             patch(f"{_METADATA}._IS_SM120", False),
             patch.object(
@@ -493,7 +494,10 @@ class TestChunkedPagedDecode(CustomTestCase):
         backend.selector = selector
         event = MagicMock()
         stream = MagicMock()
+        from sglang.srt.runtime_context import override_platform
+
         with (
+            override_platform(is_sail=False),
             patch.object(mod, "get_deep_gemm_decode_data", return_value=data),
             patch.object(mod, "deep_gemm_fp4_paged_mqa_logits", deep_gemm),
             patch.object(
@@ -534,7 +538,10 @@ class TestChunkedPagedDecode(CustomTestCase):
         indexer.use_deep_gemm_decode = True
         deep_gemm, selector = self._mocks()
         indexer.selector = selector
+        from sglang.srt.runtime_context import override_platform
+
         with (
+            override_platform(is_sail=False),
             patch.object(mod, "get_deep_gemm_decode_data", return_value=data),
             patch.object(mod, "deep_gemm_fp4_paged_mqa_logits", deep_gemm),
         ):
@@ -571,7 +578,11 @@ class TestGroupedVerifyRows(CustomTestCase):
             weights=torch.zeros((num_rows, heads), dtype=torch.float32),
             k_cache=torch.zeros((1, 64, 1, 68), dtype=torch.uint8),
         )
-        return data, metadata, table, data.paged_logits_args(metadata, rows)
+        from sglang.srt.runtime_context import override_platform
+
+        with override_platform(is_sail=False):
+            args = data.paged_logits_args(metadata, rows)
+        return data, metadata, table, args
 
     def test_one_row_per_request_keeps_the_per_row_layout(self):
         data, metadata, _table, ((q, sf), lens, table, indices) = self._args(1)
