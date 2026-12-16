@@ -17,19 +17,18 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.utils import is_cuda_alike, is_npu, is_xpu
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci, register_ppu_ci
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or is_npu()
     or is_xpu()
-    or not is_cuda_alike(),
-    reason="page_unified host pool tests require CUDA, ROCm or SAIL.",
+    or not (is_cuda() or is_hip()),
+    reason="page_unified host pool tests require CUDA/ROCm.",
 )
 
 DEVICE = "cuda"
