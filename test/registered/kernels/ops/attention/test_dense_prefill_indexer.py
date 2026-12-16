@@ -1017,7 +1017,6 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
                         dense[row][dense[row] >= 0].sort().values,
                         two_level[row][two_level[row] >= 0].sort().values,
                     )
-                del inputs, data
 
     def test_low_scoring_newest_block_does_not_evict_kth_token(self):
         logits = torch.full((1, 32), -100.0, device="cuda")
