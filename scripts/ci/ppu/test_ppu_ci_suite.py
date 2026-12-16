@@ -58,6 +58,8 @@ class TestPPUCISuite(CustomTestCase):
                 for test in ppu_tests
             ],
             [
+                "attention/unittests/gdn/test_gdn_lossless_verify.py",
+                "ppu/test_dsv4_page_unified.py",
                 "core/test_basic_sanity_eagle3.py",
                 "core/test_basic_sanity_dflash.py",
                 "core/test_basic_sanity.py",
