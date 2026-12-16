@@ -10,6 +10,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.kernels.ops.attention.linear.gdn_nvtx import gdn_range
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.device import is_sail
@@ -398,22 +399,23 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             fused_sigmoid_gating_delta_rule_forward_k_last_packed,
         )
 
-        out = fused_sigmoid_gating_delta_rule_forward_k_last_packed(
-            mixed_qkv,
-            a,
-            b,
-            A_log.to(mixed_qkv.dtype),
-            dt_bias.to(mixed_qkv.dtype),
-            1.0,
-            20.0,
-            scale,
-            initial_state,
-            ssm_state_indices,
-            out,
-            use_qk_l2norm_in_kernel,
-            None,  # PLA uses one token per physical row without offsets.
-            False,
-        )
+        with gdn_range("decode", "pla", mixed_qkv, initial_state, B, heads=H, seqlen=1):
+            out = fused_sigmoid_gating_delta_rule_forward_k_last_packed(
+                mixed_qkv,
+                a,
+                b,
+                A_log.to(mixed_qkv.dtype),
+                dt_bias.to(mixed_qkv.dtype),
+                1.0,
+                20.0,
+                scale,
+                initial_state,
+                ssm_state_indices,
+                out,
+                use_qk_l2norm_in_kernel,
+                None,  # PLA uses one token per physical row without offsets.
+                False,
+            )
         print_info_once(
             f"USE PPU SAIL CUDA PLA kernel: fused_sigmoid_gating_delta_rule_forward_k_last_packed"
         )
@@ -425,34 +427,35 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     print_info_once(
         f"USE Community SGLang Triton Kernel: fused_recurrent_gated_delta_rule_packed_decode_kernel"
     )
-    fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
-        mixed_qkv=mixed_qkv,
-        a=a,
-        b=b,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        o=out,
-        h0=initial_state,
-        ht=initial_state,
-        ssm_state_indices=ssm_state_indices,
-        scale=scale,
-        stride_mixed_qkv_tok=stride_mixed_qkv_tok,
-        stride_a_tok=stride_a_tok,
-        stride_b_tok=stride_b_tok,
-        stride_init_state_token=stride_init_state_token,
-        stride_final_state_token=stride_final_state_token,
-        stride_indices_seq=stride_indices_seq,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BK=BK,
-        BV=BV,
-        SOFTPLUS_THRESHOLD=20.0,
-        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    with gdn_range("decode", "triton", mixed_qkv, initial_state, B, heads=H, seqlen=1):
+        fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            o=out,
+            h0=initial_state,
+            ht=initial_state,
+            ssm_state_indices=ssm_state_indices,
+            scale=scale,
+            stride_mixed_qkv_tok=stride_mixed_qkv_tok,
+            stride_a_tok=stride_a_tok,
+            stride_b_tok=stride_b_tok,
+            stride_init_state_token=stride_init_state_token,
+            stride_final_state_token=stride_final_state_token,
+            stride_indices_seq=stride_indices_seq,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BK=BK,
+            BV=BV,
+            SOFTPLUS_THRESHOLD=20.0,
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return out, initial_state
 
 
