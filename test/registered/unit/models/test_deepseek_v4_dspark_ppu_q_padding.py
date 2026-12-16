@@ -186,7 +186,9 @@ def _make_fake_dspark_attn():
         kv_proj_only=lambda x: torch.zeros(x.shape[0], head_dim, dtype=x.dtype),
         _store_block_kv=lambda **kwargs: None,
         _compute_q=_compute_q,
-        _local_attn_sink=lambda: torch.zeros(max(n_local_heads, dspark._PAD_NUM_HEADS)),
+        _local_attn_sink=lambda width=None: torch.zeros(
+            width or max(n_local_heads, dspark._PAD_NUM_HEADS)
+        ),
     )
 
 

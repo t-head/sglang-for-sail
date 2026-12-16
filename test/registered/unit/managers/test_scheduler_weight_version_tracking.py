@@ -592,7 +592,8 @@ class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
                 req_to_token[0].fill_(123)
 
         target = SimpleNamespace(
-            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            token_to_kv_pool=None,
         )
         manager = self._manager(target, session=False)
         manager.scheduler = None
