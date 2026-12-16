@@ -878,8 +878,14 @@ class TestNativeToolLoading(CustomTestCase):
         request = self._messages_request(
             [ASK_TICKET, ADD_TICKET], tool_choice={"type": "none"}, stream=True
         )
-        response = asyncio.run(anthropic.handle_messages(request, None))
-        events = asyncio.run(_sse_payloads(response.body_iterator))
+
+        async def stream_messages():
+            # The handler primes the generator before returning HTTP 200.
+            # Closing its event loop would finalize the rest of the stream.
+            response = await anthropic.handle_messages(request, None)
+            return await _sse_payloads(response.body_iterator)
+
+        events = asyncio.run(stream_messages())
         deltas = [event["delta"] for event in events if "delta" in event]
         self.assertEqual("".join(d.get("text", "") for d in deltas), "Grüße ☃ 你好")
         self.assertEqual(
