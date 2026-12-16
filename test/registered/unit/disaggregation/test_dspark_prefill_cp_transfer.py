@@ -40,7 +40,7 @@ def make_manager(
     draft.attention_arch = draft_arch
     draft.is_draft_model = True
     worker = None
-    if algo.is_dspark() and hosts_draft:
+    if (algo.is_dspark() or algo.is_dflash_family()) and hosts_draft:
         worker = SimpleNamespace(
             draft_model_runner=SimpleNamespace(model_config=draft),
             draft_parallel_layout=DraftParallelLayout(
