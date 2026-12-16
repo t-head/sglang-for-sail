@@ -1,6 +1,7 @@
-"""FW_GDN ranges at resolved launches. Use host metadata only. No extra kernels, D2H or device sync."""
+"""GDN operator ranges and dispatch marks at resolved launches. Use host metadata only. No extra kernels, D2H or device sync."""
 
-from contextlib import contextmanager, nullcontext
+import os
+from contextlib import nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from itertools import accumulate
@@ -10,13 +11,14 @@ import torch
 from sglang.srt.environ import envs
 
 _ENABLED = envs.SGLANG_PROFILE_NVTX.get()
+_PLA_ENABLED = os.getenv("PPU_LIB_PERF_INSTRUMENT") == "1"
 _NO_RANGE = nullcontext()
 _LAYER = ContextVar("gdn_layer", default=None)
 
 
 def profile_gdn_layer(fn):
     """Expose convolution metadata to leaf dispatch without changing kernel ABIs."""
-    if not _ENABLED:
+    if not (_ENABLED or _PLA_ENABLED):
         return fn
 
     @wraps(fn)
@@ -57,10 +59,19 @@ def recurrent_range(
 _DTYPES = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 
 
-@contextmanager
-def _nested_range(framework, case):
-    with framework, case:
-        yield
+def _pla_metadata(impl, layer, offsets):
+    # PLA owns the range. Older wheels do not expose the host metadata hook.
+    if not _PLA_ENABLED or layer is None:
+        return _NO_RANGE
+    try:
+        from pla.gdn_nvtx import gdn_metadata
+    except ImportError:
+        return _NO_RANGE
+    weights = getattr(layer, "conv_weights", None)
+    activation = getattr(layer, "activation", None)
+    if weights is None or not activation:
+        return _NO_RANGE
+    return gdn_metadata(impl, activation, weights.shape[-1], offsets)
 
 
 def _operator_tag(op, impl, x, state, batch, heads, seqlen, offsets, ring, layer):
@@ -120,8 +131,14 @@ def gdn_range(
     track_enabled=None,
     is_kda=False,
 ):
-    if not _ENABLED or is_kda or state is None or not x.is_cuda:
+    if not _ENABLED and not (_PLA_ENABLED and backend == "pla" and op != "commit"):
         return _NO_RANGE
+    if is_kda or state is None or not x.is_cuda:
+        return _NO_RANGE
+    context = _LAYER.get()
+    layer, mode = context if context is not None else (None, None)
+    if not _ENABLED:
+        return _pla_metadata(impl, layer, offsets)
 
     # State is [..., HV, V, K]. Packed Q|K|V has no explicit head axis.
     hv, v, k = state.shape[-3:]
@@ -131,13 +148,11 @@ def gdn_range(
         heads = x.shape[-2] if x.ndim >= 3 else (x.shape[-1] - hv * v) // (2 * k)
 
     phase = "P" if op == "prefill" else "D"
-    context = _LAYER.get()
-    layer, mode = context if context is not None else (None, None)
     if phase == "P" and mode is not None and mode.is_draft_extend_v2():
         op = "draft_extend"
     spec = op in ("verify", "commit", "draft_extend")
     tag = (
-        f"[FW_GDN] op:{op},type:{phase},spec:{int(spec)},backend:{backend},impl:{impl}"
+        f"[GDN_DISPATCH] op:{op},type:{phase},spec:{int(spec)},backend:{backend},impl:{impl}"
         f",batch_size:{batch},head_dim_qk:{k},head_dim_v:{v}"
         f",num_heads_qk:{heads},num_heads_v:{hv},dtype:{x.dtype},state_dtype:{state.dtype}"
     )
@@ -180,15 +195,15 @@ def gdn_range(
         weight = getattr(layer, "conv_weights", None)
         if isinstance(weight, torch.Tensor):
             tag += f",conv_kdim:{weight.shape[-1]}"
-    framework = torch.cuda.nvtx.range(tag)
-    if backend == "triton":
-        if launch_mode == "flush":
-            return _nested_range(
-                framework, torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
-            )
-        case = _operator_tag(
-            op, impl, x, state, batch, heads, seqlen, offsets, ring, layer
-        )
-        if case:
-            return _nested_range(framework, torch.cuda.nvtx.range(case))
-    return framework
+    # A point preserves the dispatch decision without timing the same launch twice.
+    torch.cuda.nvtx.mark(tag)
+    if backend == "pla":
+        return _NO_RANGE if op == "commit" else _pla_metadata(impl, layer, offsets)
+    if backend != "triton":
+        return _NO_RANGE
+    if launch_mode == "flush":
+        return torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
+    case = _operator_tag(op, impl, x, state, batch, heads, seqlen, offsets, ring, layer)
+    if case is None:
+        return torch.cuda.nvtx.range(f"[GDN_PARTIAL] op:{op},batch_size:{batch}")
+    return torch.cuda.nvtx.range(case)

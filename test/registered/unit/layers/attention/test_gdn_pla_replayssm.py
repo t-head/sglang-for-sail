@@ -1,5 +1,6 @@
 """CPU routing, ABI-compatibility and fallback contracts for GDN ReplaySSM PLA."""
 
+import contextlib
 import sys
 import unittest
 from contextlib import ExitStack
@@ -308,7 +309,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             self._pla_env(pla_mod=pla_mod),
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(torch.cuda.nvtx, "range") as marker,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
             patch.object(gdn_mod, "_launch_gdn_spec") as fallback,
         ):
             for k, backend in ((64, "pla"), (96, "triton")):
@@ -345,13 +347,13 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 gdn_mod.commit_gdn_replayssm_circular(**_make_commit_inputs(K=96))
             self.assertIn(
                 "op:commit,type:D,spec:1,backend:triton,impl:replayssm",
-                marker.call_args_list[-2].args[0],
+                marker.call_args_list[-1].args[0],
             )
-            self.assertIn("track_enabled:0", marker.call_args_list[-2].args[0])
-            self.assertNotIn("fold_every_commit:", marker.call_args_list[-2].args[0])
-            self.assertIn("[GDN_COMMIT]", marker.call_args.args[0])
-            self.assertEqual(marker.call_count, 5)
-            self.assertEqual(marker.return_value.__exit__.call_count, 5)
+            self.assertIn("track_enabled:0", marker.call_args_list[-1].args[0])
+            self.assertNotIn("fold_every_commit:", marker.call_args_list[-1].args[0])
+            self.assertIn("[GDN_COMMIT]", timed.call_args.args[0])
+            self.assertEqual(marker.call_count, 4)
+            self.assertEqual(timed.return_value.__exit__.call_count, 2)
 
     def test_operator_tag_follows_dispatch(self):
         q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
@@ -360,7 +362,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(torch.cuda.nvtx, "range") as marker,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
         ):
 
             @gdn_nvtx.profile_gdn_layer
@@ -381,24 +384,79 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             batch = SimpleNamespace(forward_mode=None)
             launch(None, layer, batch, "pla")
             marker.assert_called_once()
-            self.assertIn("[FW_GDN]", marker.call_args.args[0])
+            self.assertIn("[GDN_DISPATCH]", marker.call_args.args[0])
+            timed.assert_not_called()
             launch(None, layer, batch, "triton")
-            self.assertEqual(marker.call_count, 3)
+            self.assertEqual(marker.call_count, 2)
             self.assertEqual(
-                marker.call_args.args[0],
+                timed.call_args.args[0],
                 "[GDN]:[D][2]gdn_attn:seqlen_q:4,head_dim_qk:64,head_dim_v:32,"
                 "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:4,"
                 "batch_size:2,dtype:bf16,ssm_dtype:fp32,replayssm_mode:verify_commit,replayssm_cache_len:16.",
             )
-            self.assertEqual(marker.return_value.__exit__.call_count, 3)
+            timed.return_value.__exit__.assert_called_once()
             launch(None, layer, batch, "triton", "flush")
-            marker.assert_called_with("[GDN_FLUSH] batch_size:2")
+            timed.assert_called_with("[GDN_FLUSH] batch_size:2")
 
         tag = gdn_nvtx._operator_tag(
             "prefill", "chunk", q, state, 2, 2, None, (0, 3, 8), None, layer
         )
         self.assertTrue(tag.startswith("[GDN]:[P][2,200]gdn_attn:"))
         self.assertTrue(tag.endswith("cu_seqlens_q:[0,3,8]."))
+
+    def test_pla_and_triton_case_contract(self):
+        # Golden strings also exercised by PLA's native serializer tests.
+        q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
+        state = torch.empty(2, 4, 32, 64)
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
+        self.assertEqual(
+            gdn_nvtx._operator_tag(
+                "prefill", "chunk", q, state, 2, 2, None, (0, 3, 8), None, layer
+            ),
+            "[GDN]:[P][2,200]gdn_attn:head_dim_qk:64,head_dim_v:32,"
+            "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+            "batch_size:2,dtype:bf16,ssm_dtype:fp32,cu_seqlens_q:[0,3,8].",
+        )
+        self.assertEqual(
+            gdn_nvtx._operator_tag(
+                "decode", "recurrent", q, state.bfloat16(), 2, 2, 1, None, None, layer
+            ),
+            "[GDN]:[D][2]gdn_attn:seqlen_q:1,head_dim_qk:64,head_dim_v:32,"
+            "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+            "batch_size:2,dtype:bf16,ssm_dtype:bf16.",
+        )
+
+    def test_pla_metadata_without_framework_tracing(self):
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
+        hook = Mock(return_value=contextlib.nullcontext())
+        with (
+            patch.object(gdn_nvtx, "_PLA_ENABLED", True),
+            patch.object(gdn_nvtx, "_ENABLED", False),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.dict(
+                sys.modules, {"pla.gdn_nvtx": SimpleNamespace(gdn_metadata=hook)}
+            ),
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
+        ):
+
+            @gdn_nvtx.profile_gdn_layer
+            def launch(self, layer, forward_batch):
+                with gdn_nvtx.gdn_range(
+                    "prefill",
+                    "pla",
+                    torch.empty(8, 2, 64),
+                    torch.empty(2, 4, 32, 64),
+                    2,
+                    impl="flashqla",
+                    offsets=(0, 3, 8),
+                ):
+                    pass
+
+            launch(None, layer, SimpleNamespace(forward_mode=None))
+            hook.assert_called_once_with("flashqla", "silu", 3, (0, 3, 8))
+            marker.assert_not_called()
+            timed.assert_not_called()
 
     def test_nvtx_recurrent_verify_and_decode(self):
         q = torch.empty(1, 8, 2, 64)
@@ -407,7 +465,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(torch.cuda.nvtx, "range") as marker,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
         ):
             for verify, cache, op, spec, length in (
                 (False, ring, "verify", 1, 4),
@@ -430,6 +489,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 )
                 self.assertIn(f"seqlen_q:{length}", tag)
                 self.assertEqual("cache_len:16" in tag, cache is not None)
+                self.assertIn("[GDN_PARTIAL]", timed.call_args.args[0])
 
     def test_nvtx_prefill_decode_and_exclusions(self):
         q = torch.empty(1, 7, 2, 64, dtype=torch.bfloat16)
@@ -438,7 +498,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(torch.cuda.nvtx, "range") as marker,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
             envs.SGLANG_PROFILE_NVTX_PRINT_SEQLEN.override(True),
         ):
             gdn_nvtx.gdn_range(
@@ -462,6 +523,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             tag = marker.call_args.args[0]
             self.assertIn("op:decode,type:D,spec:0,backend:pla,impl:recurrent", tag)
             self.assertIn("num_heads_qk:2,num_heads_v:4", tag)
+            timed.reset_mock()
             marker.reset_mock()
             gdn_nvtx.gdn_range(
                 "decode", "pla", packed, state, 2, impl="recurrent", is_kda=True
@@ -471,6 +533,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                     "decode", "triton", packed, state, 2, impl="recurrent"
                 )
             marker.assert_not_called()
+            timed.assert_not_called()
 
     def test_nvtx_layer_metadata_is_scoped_even_on_error(self):
         layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
@@ -480,7 +543,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(torch.cuda.nvtx, "range") as marker,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
         ):
 
             @gdn_nvtx.profile_gdn_layer
@@ -499,7 +563,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 launch(None, layer, batch)
             self.assertIn("op:draft_extend,type:P,spec:1", marker.call_args.args[0])
             self.assertIn("hidden_act:silu,conv_kdim:3", marker.call_args.args[0])
-            marker.return_value.__exit__.assert_called_once()
+            timed.assert_not_called()
             self.assertIsNone(gdn_nvtx._LAYER.get())
 
     def test_verify_routes_to_pla_widens_bf16_params_and_respects_env_switch(self):
