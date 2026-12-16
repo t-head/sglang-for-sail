@@ -2537,7 +2537,13 @@ class OpenAIServingChat(OpenAIServingBase):
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})
             for k, v in self.default_chat_template_kwargs.items():
-                if k == "reasoning_effort" and request.reasoning_effort is not None:
+                # K2 Horizon uses the rendered template effort to select its
+                # output parser, including when that effort came from defaults.
+                if (
+                    k == "reasoning_effort"
+                    and request.reasoning_effort is not None
+                    and self.reasoning_parser != "k2_horizon"
+                ):
                     continue
                 ctk.setdefault(k, v)
             request.chat_template_kwargs = ctk
