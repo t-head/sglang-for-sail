@@ -229,6 +229,61 @@ def test_qwen4_chain_verify_matches_packed_decode(state_dtype):
 @pytest.mark.skipif(
     not KERNELS_AVAILABLE or not is_cuda(), reason="requires CUDA Triton GDN"
 )
+def test_qwen4_chain_verify_ragged_scratch_rows():
+    """Two chain lengths, a padded sequence, and a scratch pitch larger than the draft."""
+    from sglang.srt.utils.device import is_sail
+
+    if not is_sail():
+        pytest.skip("SAIL packed chain verification")
+    kernels = _make_triton_gdn_dispatcher("Qwen4ExpForConditionalGeneration")
+    logs, bias, a, b, q, k, v, state, _, _ = _make_tensors(3, 2, 2, 4, 128, 128)
+    ref = state.clone()
+    rows = torch.tensor([2, 0, -1], dtype=torch.int32, device=q.device)
+    slots = torch.tensor([0, 3, -1], dtype=torch.int32, device=q.device)
+    starts = torch.tensor([0, 2, 5, 5], dtype=torch.int32, device=q.device)
+    snapshots = state.new_full((4, 5, 4, 128, 128), -1)
+    verified = kernels.target_verify(
+        logs,
+        bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        ssm_states=state,
+        cache_indices=rows,
+        query_start_loc=starts,
+        intermediate_states_buffer=snapshots,
+        intermediate_state_indices=slots,
+        cache_steps=3,
+        retrieve_parent_token=None,
+    )
+    packed = torch.cat([x.flatten(2) for x in (q, k, v)], dim=-1)[0]
+    for request, (start, length, slot, row) in enumerate(((0, 2, 0, 2), (2, 3, 3, 0))):
+        for step in range(length):
+            token = slice(start + step, start + step + 1)
+            expected = kernels.packed_decode(
+                packed[token],
+                a[0, token],
+                b[0, token],
+                A_log=logs,
+                dt_bias=bias,
+                scale=128**-0.5,
+                ssm_states=ref,
+                cache_indices=rows[request : request + 1],
+                num_v_heads=4,
+                head_v_dim=128,
+            )
+            torch.testing.assert_close(verified[:, token], expected, atol=0, rtol=0)
+            torch.testing.assert_close(snapshots[slot, step], ref[row], atol=0, rtol=0)
+        assert torch.all(snapshots[slot, length:] == -1)
+    assert torch.all(snapshots[1:3] == -1)
+    assert torch.all(verified[:, 5] == 0)
+
+
+@pytest.mark.skipif(
+    not KERNELS_AVAILABLE or not is_cuda(), reason="requires CUDA Triton GDN"
+)
 def test_qwen3_next_chain_verify_keeps_default_precision():
     """Keep the existing recurrent precision for models sharing the GDN backend."""
     kernels = _make_triton_gdn_dispatcher("Qwen3NextForCausalLM")
