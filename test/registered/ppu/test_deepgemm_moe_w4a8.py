@@ -46,3 +46,7 @@ def test_w4a8_rejected_before_repacking():
     with envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(True):
         with pytest.raises(ValueError, match="W4A8"):
             Mxfp4MoEMethod._sail_w4a16_modes()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
