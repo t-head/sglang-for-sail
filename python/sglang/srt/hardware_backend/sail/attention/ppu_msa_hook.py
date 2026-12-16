@@ -118,6 +118,9 @@ def _init_ppu_msa(backend, runner) -> None:
     backend._ppu_msa_shared = None
     backend._ppu_msa_current_batch = None
     backend.num_kv_heads = backend.kv_pool.main_pool.head_num
+    # Match the context bound used when deciding the index-K cache dtype.
+    # The v1.0.1 backend's max_kv_len is the padded request-table width.
+    backend.max_context_len = int(runner.model_config.context_len)
 
     # PPU (SM80) MSA path: indexer + selection (+ optional direct NHD attend)
     # via the ppu_dev msa_for_sail kernels. Independent of the SM100 gate in the
