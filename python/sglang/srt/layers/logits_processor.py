@@ -677,6 +677,9 @@ class LogitsProcessor(nn.Module):
             or not 0 < valid_vocab_size <= self.vocab_size
         ):
             raise ValueError("valid_vocab_size must be in (0, physical vocab_size]")
+        # An explicit output width (Step5) trims the physical vocabulary.
+        # Inkling2 instead masks its padding while preserving the full buffer.
+        self._output_vocab_size = valid_vocab_size
         self.valid_vocab_size = (
             self.vocab_size if valid_vocab_size is None else valid_vocab_size
         )
@@ -2174,8 +2177,9 @@ class LogitsProcessor(nn.Module):
         softcap: Optional[float] = None,
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
-        if logits.shape[-1] > self.valid_vocab_size:
-            logits = logits[:, : self.valid_vocab_size]
+        output_width = self._output_vocab_size or self.vocab_size
+        if logits.dim() == 2 and logits.shape[-1] > output_width:
+            logits = logits[:, :output_width]
         if logits is logits_buffer and softcap is None:
             return logits
         if logits.dim() == 3:
@@ -2191,7 +2195,6 @@ class LogitsProcessor(nn.Module):
             return gathered_shards_to_float32(
                 logits, out=logits_buffer, vocab_size=self.vocab_size
             )
-        logits_width = logits.shape[-1]
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(
                 logits.shape
