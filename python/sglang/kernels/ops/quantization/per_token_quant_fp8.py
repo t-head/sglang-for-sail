@@ -48,5 +48,8 @@ def per_token_quant_fp8(
     output_s: torch.Tensor,
 ) -> None:
     """Dynamically quantize each row to FP8 E4M3."""
+    # Idle attention-DP ranks still participate in DeepEP with zero rows.
+    if input.ndim == 2 and input.shape[0] == 0 and is_sail_runtime():
+        return
     module = _jit_per_token_quant_fp8_module(input.dtype)
     module.per_token_quant_fp8(input, output_q, output_s.view(output_s.shape[0], 1))
