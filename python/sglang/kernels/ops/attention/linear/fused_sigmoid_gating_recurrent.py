@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.kernels.ops.attention.linear.gdn_nvtx import gdn_range
+from sglang.kernels.ops.attention.linear.gdn_nvtx import gdn_range, recurrent_range
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_sm,
@@ -818,6 +818,7 @@ def fused_sigmoid_gating_delta_rule_update(
             q,
             initial_state_source,
             N,
+            impl="recurrent",
             heads=H,
             seqlen=cache_steps if target_verify else (T if cu_seqlens is None else 1),
             is_kda=is_kda,
@@ -856,14 +857,14 @@ def fused_sigmoid_gating_delta_rule_update(
     print_info_once(
         f"USE Community SGLang Triton Kernel: fused_sigmoid_gating_delta_rule_update_kernel"
     )
-    with gdn_range(
-        "verify" if target_verify else "decode",
-        "triton",
+    with recurrent_range(
         q,
         initial_state_source,
         N,
-        heads=H,
-        seqlen=cache_steps if target_verify else (T if cu_seqlens is None else 1),
+        target_verify=target_verify,
+        cache_steps=cache_steps,
+        ring=replayssm_rawv if cache_ring else None,
+        seqlen=T if cu_seqlens is None else 1,
         is_kda=is_kda,
     ):
         fused_sigmoid_gating_delta_rule_update_kernel[grid](

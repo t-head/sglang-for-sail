@@ -399,7 +399,16 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             fused_sigmoid_gating_delta_rule_forward_k_last_packed,
         )
 
-        with gdn_range("decode", "pla", mixed_qkv, initial_state, B, heads=H, seqlen=1):
+        with gdn_range(
+            "decode",
+            "pla",
+            mixed_qkv,
+            initial_state,
+            B,
+            impl="recurrent",
+            heads=H,
+            seqlen=1,
+        ):
             out = fused_sigmoid_gating_delta_rule_forward_k_last_packed(
                 mixed_qkv,
                 a,
@@ -427,7 +436,16 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     print_info_once(
         f"USE Community SGLang Triton Kernel: fused_recurrent_gated_delta_rule_packed_decode_kernel"
     )
-    with gdn_range("decode", "triton", mixed_qkv, initial_state, B, heads=H, seqlen=1):
+    with gdn_range(
+        "decode",
+        "triton",
+        mixed_qkv,
+        initial_state,
+        B,
+        impl="recurrent",
+        heads=H,
+        seqlen=1,
+    ):
         fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
             mixed_qkv=mixed_qkv,
             a=a,

@@ -30,6 +30,30 @@ def profile_gdn_layer(fn):
     return wrapped
 
 
+def recurrent_range(
+    q, state, batch, *, target_verify, cache_steps, ring, seqlen, is_kda
+):
+    if not _ENABLED or is_kda:
+        return _NO_RANGE
+
+    # Ring writes verify a uniform draft window without an intermediate buffer.
+    # Keep this distinction separate from the kernel tuning predicate.
+    if ring is not None:
+        seqlen = q.shape[0] * q.shape[1] // batch if batch else None
+    elif target_verify:
+        seqlen = cache_steps
+    return gdn_range(
+        "verify" if target_verify or ring is not None else "decode",
+        "triton",
+        q,
+        state,
+        batch,
+        impl="recurrent",
+        seqlen=seqlen,
+        ring=ring,
+    )
+
+
 def gdn_range(
     op,
     backend,
@@ -37,6 +61,7 @@ def gdn_range(
     state,
     batch,
     *,
+    impl,
     heads=None,
     seqlen=None,
     offsets=None,
@@ -63,7 +88,7 @@ def gdn_range(
         op = "draft_extend"
     spec = op in ("verify", "commit", "draft_extend")
     tag = (
-        f"[FW_GDN] op:{op},type:{phase},spec:{int(spec)},backend:{backend}"
+        f"[FW_GDN] op:{op},type:{phase},spec:{int(spec)},backend:{backend},impl:{impl}"
         f",batch_size:{batch},head_dim_qk:{k},head_dim_v:{v}"
         f",num_heads_qk:{heads},num_heads_v:{hv},dtype:{x.dtype},state_dtype:{state.dtype}"
     )

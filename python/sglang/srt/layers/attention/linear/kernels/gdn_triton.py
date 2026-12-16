@@ -192,7 +192,13 @@ class TritonGDNKernel(LinearAttnKernelBase):
             q, k, v, a, b, A_log, dt_bias, ssm_states, query_start_loc
         )
         with gdn_range(
-            "prefill", "pla", q, ssm_states, len(offsets) - 1, offsets=offsets
+            "prefill",
+            "pla",
+            q,
+            ssm_states,
+            len(offsets) - 1,
+            impl="flashqla",
+            offsets=offsets,
         ):
             return pla_gdn_prefill(
                 packed_qkv,
@@ -265,7 +271,14 @@ class TritonGDNKernel(LinearAttnKernelBase):
             and replayssm_write_pos is not None
         ):
             with gdn_range(
-                "decode", "triton", mixed_qkv, ssm_states, B, seqlen=1, ring=replayssm_d
+                "decode",
+                "triton",
+                mixed_qkv,
+                ssm_states,
+                B,
+                impl="replayssm",
+                seqlen=1,
+                ring=replayssm_d,
             ):
                 fused_recurrent_linear_replayssm_decode(
                     mixed_qkv=mixed_qkv,
@@ -394,6 +407,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             q,
             ssm_states,
             query_start_loc.shape[0] - 1 if query_start_loc is not None else q.shape[0],
+            impl="chunk",
             lengths=kwargs.get("seq_lens_cpu"),
         ):
             return chunk_gated_delta_rule(
