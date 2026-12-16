@@ -483,6 +483,41 @@ class TritonGDNKernel(LinearAttnKernelBase):
             and k_states_buffer is None
             and g_states_buffer is None
         ):
+            if (
+                is_sail()
+                and q.shape[0] == 1
+                and intermediate_states_buffer is not None
+                and intermediate_states_buffer.ndim == 5
+                and cache_steps is not None
+                and cache_steps > 0
+                and intermediate_states_buffer.shape[1] >= cache_steps
+                and intermediate_state_indices is not None
+                and intermediate_state_indices.is_contiguous()
+                and query_start_loc is not None
+                and query_start_loc.is_contiguous()
+                and a.stride(-1) == b.stride(-1) == 1
+                and q.dtype == k.dtype == v.dtype == torch.bfloat16
+                and intermediate_states_buffer.dtype == ssm_states.dtype
+            ):
+                from sglang.kernels.ops.attention.fla.fused_recurrent import (
+                    sail_packed_gdn_verify,
+                )
+
+                return sail_packed_gdn_verify(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    ssm_states,
+                    cache_indices,
+                    query_start_loc,
+                    intermediate_states_buffer,
+                    intermediate_state_indices,
+                    cache_steps,
+                )
             # Match the BF16 beta and per-token state stores of packed decode.
             precision = {
                 "round_beta_to_input_dtype": True,

@@ -214,6 +214,9 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    cu_seqlens=None,
+    snapshot_indices=None,
+    step=0,
 ):
     # Sequence-heads on grid axis 0: axis 1 stops at 65535.
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
@@ -227,6 +230,13 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     mask_h = mask_v[:, None] & mask_k[None, :]
 
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
+    output_idx = state_idx
+    if cu_seqlens is not None:
+        output_idx = tl.load(snapshot_indices + i_n).to(tl.int64)
+        end = tl.load(cu_seqlens + i_n + 1)
+        i_n = tl.load(cu_seqlens + i_n) + step
+        if i_n >= end or output_idx < 0:
+            return
     p_o = o + (i_n * HV + i_hv) * V + o_v
 
     if state_idx < 0:
@@ -267,9 +277,80 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     b_o = tl.sum(b_h * b_q[None, :], 1)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-    p_ht = ht + state_idx * stride_final_state_token
+    p_ht = ht + output_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+
+
+def sail_packed_gdn_verify(
+    q,
+    k,
+    v,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    state,
+    state_indices,
+    cu_seqlens,
+    snapshots,
+    snapshot_indices,
+    steps,
+):
+    """Replay a linear Qwen4 draft with packed decode's exact reduction order.
+
+    On SAIL, the fused multi-token recurrence can differ by an FP32 ULP even
+    with identical beta and state rounding. Keep each candidate in the existing
+    verify scratch, never in the committed state pool. The Python loop has a
+    fixed trip count and doesn't read any device-side sequence lengths.
+    """
+    _, tokens, heads, key_dim = q.shape
+    value_heads, value_dim = v.shape[-2:]
+    out = v.new_zeros(v.shape)
+    batch = cu_seqlens.numel() - 1
+    if not batch or not tokens:
+        return out
+    if not has_packed_slots(state) or not has_packed_slots(snapshots):
+        raise ValueError("GDN verification requires packed per-slot states")
+    packed = torch.cat([x.flatten(2) for x in (q, k, v)], dim=-1)
+    bv = min(triton.next_power_of_2(value_dim), 32)
+    grid = (batch * value_heads, triton.cdiv(value_dim, bv))
+    for step in range(steps):
+        source = state if step == 0 else snapshots[:, step - 1]
+        indices = state_indices if step == 0 else snapshot_indices
+        target = snapshots[:, step]
+        fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
+            mixed_qkv=packed,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            o=out,
+            h0=source,
+            ht=target,
+            ssm_state_indices=indices,
+            scale=key_dim**-0.5,
+            stride_mixed_qkv_tok=packed.stride(1),
+            stride_a_tok=a.stride(-2),
+            stride_b_tok=b.stride(-2),
+            stride_init_state_token=source.stride(0),
+            stride_final_state_token=target.stride(0),
+            stride_indices_seq=indices.stride(0),
+            H=heads,
+            HV=value_heads,
+            K=key_dim,
+            V=value_dim,
+            BK=triton.next_power_of_2(key_dim),
+            BV=bv,
+            SOFTPLUS_THRESHOLD=20.0,
+            USE_QK_L2NORM_IN_KERNEL=True,
+            cu_seqlens=cu_seqlens,
+            snapshot_indices=snapshot_indices,
+            step=step,
+            num_warps=1,
+            num_stages=3,
+        )
+    return out
 
 
 def fused_recurrent_gated_delta_rule_packed_decode(
