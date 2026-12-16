@@ -307,6 +307,7 @@ class TestPpuDsaFp8KvCacheGuard(CustomTestCase):
         module = self._dsa_backend_module()
         with self.assertRaisesRegex(ValueError, "NoPE MLA models"):
             module._validate_flashmla_sparse_q8_backend(
+                kv_lora_rank=512,
                 prefill_impl="flashmla_sparse_q8",
                 decode_impl="flashmla_kv",
                 kv_cache_dtype=torch.float8_e4m3fn,

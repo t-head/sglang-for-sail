@@ -80,6 +80,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             pool.main_pool = SimpleNamespace(dtype=torch.bfloat16, head_num=1)
             runner = SimpleNamespace(
                 token_to_kv_pool=pool,
+                kv_cache_dtype_str="auto",
                 hisparse_coordinator=None,
                 req_to_token_pool=SimpleNamespace(
                     row_width=1024, req_to_token=torch.zeros(1, 128)
