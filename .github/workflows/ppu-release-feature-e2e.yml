@@ -1,0 +1,48 @@
+name: PPU release feature E2E
+on:
+  workflow_dispatch:
+    inputs:
+      feature:
+        description: Release feature
+        required: true
+        type: choice
+        options: [M02, M03, M09, M10, M15, F09, F11, F14a, F15, F18, F20, F22]
+      runner:
+        description: PPU runner
+        required: true
+        type: choice
+        options: [8-ppu-m890p, 16-ppu-zw810e]
+
+permissions:
+  contents: read
+
+jobs:
+  feature:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    container:
+      image: ${{ vars.PPU_FEATURE_TEST_IMAGE }}
+      # Repository configuration supplies only the devices allocated to this job.
+      options: ${{ vars.PPU_FEATURE_CONTAINER_OPTIONS }}
+      volumes:
+        - ${{ vars.PPU_FEATURE_HF_CACHE }}:/model-cache:ro
+    env:
+      HF_HUB_CACHE: /model-cache
+      HF_HUB_OFFLINE: '1'
+      SGLANG_TEST_MAX_RETRY: '0'
+      INKLING2_SMALL_PPU_ARGS: ${{ vars.INKLING2_SMALL_PPU_ARGS }}
+      INKLING2_MINI_PPU_ARGS: ${{ vars.INKLING2_MINI_PPU_ARGS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run selected assertions on PPU
+        env:
+          FEATURE: ${{ inputs.feature }}
+        run: PYTHONPATH="$PWD/python" python3 scripts/ci/ppu/run_feature_e2e.py "$FEATURE" --junitxml=feature-result.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ppu-feature-${{ inputs.runner }}-${{ inputs.feature }}
+          path: feature-result.xml
+          if-no-files-found: warn
