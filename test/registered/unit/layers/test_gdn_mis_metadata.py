@@ -76,6 +76,9 @@ class TestGDNMISMetadata(CustomTestCase):
     def test_batch_tensor_lifecycle_and_layer_reuse(self):
         backend = object.__new__(gdn_backend.GDNAttnBackend)
         backend.enable_mis = True
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         slots = torch.tensor([1, 3])
         backend.forward_metadata = SimpleNamespace(
             mamba_cache_indices=slots,

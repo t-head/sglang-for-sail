@@ -63,7 +63,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available, is_sail
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
@@ -728,6 +728,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        fusion_enabled = is_sail() and isinstance(
+            self.kernel_dispatcher.extend_kernel, TritonGDNKernel
+        )
+        self.fuse_prefill_conv_gates = (
+            fusion_enabled and envs.SGLANG_ENABLE_GDN_PREFILL_CONV_GATES_FUSION.get()
+        )
+        self.fuse_prefill_kkt_wu = (
+            fusion_enabled and envs.SGLANG_ENABLE_GDN_PREFILL_KKT_WU_FUSION.get()
+        )
+        self.fuse_prefill_chunk_output_norm = (
+            fusion_enabled
+            and envs.SGLANG_ENABLE_GDN_PREFILL_CHUNK_OUTPUT_NORM_FUSION.get()
+        )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -972,6 +985,192 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+        self._init_prefill_fusion_metadata(forward_batch)
+
+    def _init_prefill_fusion_metadata(self, forward_batch: ForwardBatch) -> None:
+        metadata = self.forward_metadata
+        metadata.gdn_prefill_chunk_indices = None
+        if (
+            not (
+                self.fuse_prefill_conv_gates
+                or self.fuse_prefill_kkt_wu
+                or self.fuse_prefill_chunk_output_norm
+            )
+            or envs.SGLANG_SAIL_PLA_CUDA.get()
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+            or forward_batch.tbo_parent_token_range is not None
+            or self.mis_metadata is not None
+            or metadata.has_mamba_track_mask
+            or metadata.num_state_checkpoints
+        ):
+            return
+        lengths = forward_batch.extend_seq_lens_cpu
+        if lengths is None or len(lengths) != metadata.query_start_loc.numel() - 1:
+            return
+        if (
+            any(length < 0 for length in lengths)
+            or sum(lengths) != metadata.logical_num_tokens
+        ):
+            return
+        # Preserve original request IDs after empty requests, not nonempty chunk IDs.
+        pairs = [
+            (request, block)
+            for request, length in enumerate(lengths)
+            for block in range((length + 63) // 64)
+        ]
+        metadata.gdn_prefill_chunk_indices = (
+            torch.tensor(
+                pairs,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=is_pin_memory_available(),
+            )
+            .reshape(-1, 2)
+            .to(self.device, non_blocking=True)
+        )
+
+    def _prefill_fusion_options(
+        self, layer, forward_batch, mixed_qkv, a, b, *, graph_metadata=None
+    ):
+        """Decide fusion before state writes; conv checks do not gate other stages."""
+        if not (
+            self.fuse_prefill_conv_gates
+            or self.fuse_prefill_kkt_wu
+            or self.fuse_prefill_chunk_output_norm
+        ):
+            return False, False, False
+        if graph_metadata is None:
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+                is_in_breakable_cuda_graph,
+            )
+            from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                is_in_full_prefill_graph,
+                is_in_prefill_graph_scope,
+            )
+
+            meta = self.forward_metadata
+            if (
+                forward_batch.forward_mode != ForwardMode.EXTEND
+                or forward_batch.tbo_parent_token_range is not None
+                or self.prefill_graph_metadata is not None
+                or self.mis_metadata is not None
+                or (
+                    is_in_prefill_graph_scope()
+                    and (not is_in_breakable_cuda_graph() or is_in_full_prefill_graph())
+                )
+                or torch.cuda.is_current_stream_capturing()
+                or meta.has_mamba_track_mask
+                or meta.num_state_checkpoints
+            ):
+                return False, False, False
+            chunk_indices = meta.gdn_prefill_chunk_indices
+            num_tokens = meta.logical_num_tokens
+        else:
+            meta = graph_metadata
+            if meta.track:
+                return False, False, False
+            chunk_indices = meta.chunk_indices
+            num_tokens = meta.num_tokens
+        if (
+            envs.SGLANG_SAIL_PLA_CUDA.get()
+            or chunk_indices is None
+            or mixed_qkv.shape[0] == 0
+            or num_tokens != mixed_qkv.shape[0]
+            or layer.num_q_heads != layer.num_k_heads
+            or layer.num_k_heads <= 0
+            or layer.num_v_heads % layer.num_k_heads
+            or not (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
+            or not mixed_qkv.is_cuda
+            or mixed_qkv.dtype != torch.bfloat16
+            or a.dtype != torch.bfloat16
+            or b.dtype != torch.bfloat16
+            or mixed_qkv.shape != (num_tokens, layer.q_dim + layer.k_dim + layer.v_dim)
+            or a.shape != (num_tokens, layer.num_v_heads)
+            or b.shape != (num_tokens, layer.num_v_heads)
+        ):
+            return False, False, False
+        state = self.state_layer_cache(layer.layer_id).temporal
+        if (
+            state.shape[1:] != (layer.num_v_heads, 128, 128)
+            or state.dtype not in (torch.bfloat16, torch.float32)
+            or state.device != mixed_qkv.device
+            or not state[0].is_contiguous()
+            or state.stride(0) < state[0].numel()
+        ):
+            return False, False, False
+        fuse_conv = self.fuse_prefill_conv_gates
+        if fuse_conv:
+            if layer.bias is not None or layer.activation not in ("silu", "swish"):
+                fuse_conv = False
+            else:
+                from sglang.kernels.ops.attention.gdn_conv_gates_prefix_unified import (
+                    _validate_inputs,
+                )
+
+                try:
+                    _validate_inputs(
+                        mixed_qkv,
+                        a,
+                        b,
+                        layer.conv_weights,
+                        layer.A_log,
+                        layer.dt_bias,
+                        conv_state=self.state_layer_cache(layer.layer_id).conv[0],
+                        cu_seqlens=(
+                            meta.cu_seqlens
+                            if graph_metadata is not None
+                            else meta.query_start_loc
+                        ),
+                        cache_indices=(
+                            meta.cache_indices
+                            if graph_metadata is not None
+                            else meta.mamba_cache_indices
+                        ),
+                        has_initial_state=(
+                            meta.has_initial_state
+                            if graph_metadata is not None
+                            else self._prefill_has_initial_state(forward_batch)
+                        ),
+                        chunk_indices=chunk_indices,
+                        q_heads=layer.num_q_heads,
+                        k_heads=layer.num_k_heads,
+                        v_heads=layer.num_v_heads,
+                    )
+                except (ValueError, TypeError):
+                    # Validate static contracts before any kernel launch or state update.
+                    fuse_conv = False
+        return (
+            fuse_conv,
+            self.fuse_prefill_kkt_wu,
+            self.fuse_prefill_chunk_output_norm and graph_metadata is None,
+        )
+
+    def can_fuse_chunk_output_norm(
+        self, layer, forward_batch, mixed_qkv, a, b, output_norm
+    ):
+        if (
+            not self.fuse_prefill_chunk_output_norm
+            or self.prefill_graph_metadata is not None
+        ):
+            return False
+        _, _, fuse_norm = self._prefill_fusion_options(
+            layer, forward_batch, mixed_qkv, a, b
+        )
+        if not fuse_norm:
+            return False
+        z, weight, eps = output_norm
+        return (
+            z.shape == (mixed_qkv.shape[0], layer.num_v_heads, 128)
+            and z.dtype == torch.bfloat16
+            and z.device == mixed_qkv.device
+            and z.stride(-1) == 1
+            and all(stride > 0 for stride in z.stride())
+            and weight.shape == (128,)
+            and weight.dtype in (torch.bfloat16, torch.float32)
+            and weight.device == mixed_qkv.device
+            and weight.is_contiguous()
+            and eps > 0
+        )
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
@@ -1391,15 +1590,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
         a: torch.Tensor,
         b: torch.Tensor,
     ) -> torch.Tensor:
-        """forward_extend's plain-extend chain on a captured bucket's static
-        tables, so every launch grid depends only on the bucket. Rows past the
-        batch belong to no sequence; chunk_fwd_o leaves them zero."""
+        """Capture extend on fixed bucket tables using the original chunk output."""
         if not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
             raise RuntimeError("only an external prefill body captures this extend")
         meta = self.prefill_graph_metadata
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
+        fuse_conv, fuse_wu, _ = self._prefill_fusion_options(
+            layer, None, mixed_qkv, a, b, graph_metadata=meta
+        )
         if meta.track:
             # Snapshot the conv windows before the conv kernel updates the cache.
             gdn_track_conv_window(
@@ -1410,20 +1610,43 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 track_dst=meta.track_dst,
                 num_tokens=meta.num_logical_tokens,
             )
-        mixed_qkv = causal_conv1d_fn_triton(
-            mixed_qkv.transpose(0, 1),
-            layer.conv_weights,
-            layer.bias,
-            conv_states=conv_states,
-            query_start_loc=meta.cu_seqlens,
-            seq_lens_cpu=None,
-            cache_indices=meta.cache_indices,
-            has_initial_state=meta.has_initial_state,
-            activation=layer.activation,
-            block_table=meta.conv_block_table,
-        ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        if fuse_conv:
+            from sglang.kernels.ops.attention.gdn_conv_gates_prefix_unified import (
+                gdn_conv_gates_prefix_unified,
+            )
+
+            query, key, value, beta, g = gdn_conv_gates_prefix_unified(
+                mixed_qkv,
+                a,
+                b,
+                layer.conv_weights,
+                layer.A_log,
+                layer.dt_bias,
+                conv_state=conv_states,
+                cu_seqlens=meta.cu_seqlens,
+                cache_indices=meta.cache_indices,
+                has_initial_state=meta.has_initial_state,
+                chunk_indices=meta.chunk_indices,
+                q_heads=layer.num_q_heads,
+                k_heads=layer.num_k_heads,
+                v_heads=layer.num_v_heads,
+                prefix_chunk_size=64,
+            )
+        else:
+            mixed_qkv = causal_conv1d_fn_triton(
+                mixed_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                conv_states=conv_states,
+                query_start_loc=meta.cu_seqlens,
+                seq_lens_cpu=None,
+                cache_indices=meta.cache_indices,
+                has_initial_state=meta.has_initial_state,
+                activation=layer.activation,
+                block_table=meta.conv_block_table,
+            ).transpose(0, 1)
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            g, beta = self._prefill_gates(layer, a, b)
         core_attn_out, _, h = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1435,6 +1658,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            qk_normalized=fuse_conv,
+            g_is_cumsum=fuse_conv,
+            use_fused_kkt_wu=fuse_wu,
         )
         if meta.track:
             gdn_track_ssm_state(
@@ -1464,8 +1690,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         is_target_verify = forward_batch.forward_mode.is_target_verify()
         if self.prefill_graph_metadata is not None and not is_target_verify:
+            if kwargs.get("output_norm") is not None:
+                raise ValueError(
+                    "Chunk output normalization fusion does not support static prefill Graph"
+                )
             return self._forward_extend_in_graph(
-                layer=layer, mixed_qkv=mixed_qkv, a=a, b=b
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
             )
         forward_metadata = self.forward_metadata
 
@@ -1514,6 +1747,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 and not mamba_pool.replayssm_is_kda
             )
 
+        fuse_conv, fuse_wu, norm_eligible = self._prefill_fusion_options(
+            layer, forward_batch, mixed_qkv, a, b
+        )
+        fuse_norm = kwargs.get("output_norm") is not None
+        if fuse_norm and not norm_eligible:
+            raise ValueError(
+                "Chunk output normalization fusion requires an eligible prefill for norm ownership"
+            )
+        fusion_args = {}
+        if fuse_conv or fuse_wu or fuse_norm:
+            fusion_args = {
+                "chunk_indices": forward_metadata.gdn_prefill_chunk_indices,
+                "qk_normalized": fuse_conv,
+                "g_is_cumsum": fuse_conv,
+                "use_fused_kkt_wu": fuse_wu,
+                "output_norm": kwargs.get("output_norm"),
+                "linear_attn_output": kwargs.get("linear_attn_output"),
+            }
         # A strided state pool (unified memory) is read and written in place when
         # the prefill kernels address slots by its stride, else through packed
         # copies; CPU kernels index any pool directly.
@@ -1555,6 +1806,28 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_parent_token=retrieve_parent_token,
             )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+        elif fuse_conv:
+            from sglang.kernels.ops.attention.gdn_conv_gates_prefix_unified import (
+                gdn_conv_gates_prefix_unified,
+            )
+
+            query, key, value, beta, g = gdn_conv_gates_prefix_unified(
+                mixed_qkv,
+                a,
+                b,
+                layer.conv_weights,
+                layer.A_log,
+                layer.dt_bias,
+                conv_state=conv_states_contig,
+                cu_seqlens=query_start_loc,
+                cache_indices=state_cache_indices,
+                has_initial_state=self._prefill_has_initial_state(forward_batch),
+                chunk_indices=forward_metadata.gdn_prefill_chunk_indices,
+                q_heads=layer.num_q_heads,
+                k_heads=layer.num_k_heads,
+                v_heads=layer.num_v_heads,
+                prefix_chunk_size=64,
+            )
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[
@@ -1575,6 +1848,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         packed_prefill_result = None
         if (
             not is_target_verify
+            and not (fuse_conv or fuse_wu or fuse_norm)
             and layer.num_q_heads == layer.num_k_heads
             and (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
         ):
@@ -1598,7 +1872,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ),
             )
 
-        if packed_prefill_result is None:
+        if packed_prefill_result is None and not fuse_conv:
             actual_seq_len = mixed_qkv.shape[0]
             qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
             if (
@@ -1694,10 +1968,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if packed_prefill_result is not None:
                 core_attn_out, last_recurrent_state, h = packed_prefill_result
             else:
-                if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-                    g = beta = None
-                else:
-                    g, beta = self._prefill_gates(layer, a, b)
+                if not fuse_conv:
+                    if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+                        g = beta = None
+                    else:
+                        g, beta = self._prefill_gates(layer, a, b)
                 if (
                     forward_metadata.has_mamba_track_mask
                     and forward_metadata.track_ssm_h_src is not None
@@ -1747,6 +2022,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         if h_track_buf is not None
                         else None
                     ),
+                    **fusion_args,
                 )
 
             if is_npu() and last_recurrent_state is not None:

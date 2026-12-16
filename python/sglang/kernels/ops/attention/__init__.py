@@ -77,6 +77,42 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="attention.gdn_chunk_kkt_solve_wu",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.fla.gdn_chunk_kkt_solve_wu:"
+            "gdn_chunk_kkt_solve_wu"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_conv_gates_prefix_unified",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.gdn_conv_gates_prefix_unified:"
+            "gdn_conv_gates_prefix_unified"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_chunk_output_gated_rmsnorm",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.gdn_chunk_output_gated_rmsnorm:"
+            "gdn_chunk_output_gated_rmsnorm"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qk_norm_rope",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.qk_norm_rope:qk_norm_rope",
