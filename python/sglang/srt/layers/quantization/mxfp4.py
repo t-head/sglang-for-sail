@@ -431,7 +431,6 @@ class Mxfp4Config(QuantizationConfig):
                 return Mxfp4OnlineMoEMethod(prefix=prefix)
         elif self.is_checkpoint_mxfp4_serialized:
             from sglang.srt.layers.radix_attention import RadixAttention
-
             from sglang.srt.layers.vocab_parallel_embedding import (
                 VocabParallelEmbedding,
             )
