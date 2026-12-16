@@ -351,6 +351,7 @@ def test_dflash_pla_verify_output_norm_handoff(fused_onorm):
         ),
         attn=attn,
         o_norm=Mock(wraps=norm),
+        _o_proj_out_buffer=None,
         o_proj=lambda x: (x, None),
     )
     model.forward_pre_o_proj = lambda **kwargs: (
