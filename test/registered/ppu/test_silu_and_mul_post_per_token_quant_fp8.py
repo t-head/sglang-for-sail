@@ -122,6 +122,28 @@ def test_oai_swiglu_correctness(M: int, N: int, alpha: float, clamp: float) -> N
     assert err.max().item() < 8e-2, f"max relerr = {err.max().item():.4f} exceeds 8%"
 
 
+def test_oai_swiglu_prefill_graph_replay() -> None:
+    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+        swiglu_no_interleaved_with_alpha_and_limit as swiglu,
+    )
+
+    # MiniMax M3 captures successively smaller prefill shapes.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for tokens in (512, 480, 1):
+            x = torch.randn(tokens, 6144, device="cuda", dtype=torch.bfloat16)
+            swiglu(x, 1.702, 7.0)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                y = swiglu(x, 1.702, 7.0)
+            x.uniform_(-10, 10)
+            graph.replay()
+            ref = _oai_swiglu_ref(x, 1.702, 7.0).to(x.dtype)
+            torch.testing.assert_close(y, ref)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
 def test_invalid_args() -> None:
     from sglang.kernels.ops.activation.silu_mul_quant import (
         silu_and_mul_post_per_token_quant_fp8,
