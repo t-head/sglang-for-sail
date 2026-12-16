@@ -1497,10 +1497,22 @@ class ModelRunner:
         # Same leaf `configure_kv_cache_dtype` reads: the bag, not the startup
         # record, so the FP8 gate and the pool cannot disagree after an
         # override. (The runner's own stamp is not set yet -- load_model runs
-        # before configure_kv_cache_dtype.)
+        # before configure_kv_cache_dtype.) For draft runners whose effective
+        # KV pool overrides target FP8 to compute dtype (e.g. SAIL DFLASH +
+        # flashmla), gate scale loading on the draft runner's resolved dtype so
+        # target --quantization-param-path does not fail on draft models.
+        scale_kv_cache_dtype = get_model().kv_cache_dtype
+        if (
+            getattr(self, "is_draft_worker", False)
+            and scale_kv_cache_dtype == "fp8_e4m3"
+            and get_model().quantization_param_path is not None
+        ):
+            scale_kv_cache_dtype, _ = self._resolve_kv_cache_dtype(
+                model_dtype=self.model_config.dtype
+            )
         load_kv_cache_scales(
             model=self.model,
-            kv_cache_dtype=get_model().kv_cache_dtype,
+            kv_cache_dtype=scale_kv_cache_dtype,
             device=self.device,
         )
 
@@ -1709,32 +1721,40 @@ class ModelRunner:
             logger.info(f"Using draft model load_format: '{load_format}'")
         return load_format
 
-    def configure_kv_cache_dtype(self):
+    def _resolve_kv_cache_dtype(
+        self, *, model_dtype: Optional[torch.dtype] = None
+    ) -> tuple[str, torch.dtype]:
         spec_algorithm = getattr(self, "spec_algorithm", None)
+        resolved_model_dtype = (
+            model_dtype
+            if model_dtype is not None
+            else getattr(self, "dtype", torch.bfloat16)
+        )
+        return kv_cache_dtype.configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=get_model().kv_cache_dtype,
+            quant_config=getattr(getattr(self, "model", None), "quant_config", None),
+            model_dtype=resolved_model_dtype,
+            is_draft_worker=getattr(self, "is_draft_worker", False),
+            is_dflash=(
+                spec_algorithm.is_dflash_family()
+                if spec_algorithm is not None
+                else False
+            ),
+            speculative_draft_attention_backend=getattr(
+                self, "draft_attention_backend", None
+            ),
+            speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
+            full_attention_only=getattr(
+                getattr(self, "model", None),
+                "kv_cache_dtype_full_attention_only",
+                False,
+            ),
+        )
+
+    def configure_kv_cache_dtype(self):
         # Backends read this runner's own label, not get_model().kv_cache_dtype:
         # a draft runner does not publish its args, so that would be the target's.
-        self.kv_cache_dtype_str, self.kv_cache_dtype = (
-            kv_cache_dtype.configure_kv_cache_dtype(
-                server_args_kv_cache_dtype=get_model().kv_cache_dtype,
-                quant_config=getattr(
-                    getattr(self, "model", None), "quant_config", None
-                ),
-                model_dtype=getattr(self, "dtype", torch.bfloat16),
-                is_draft_worker=getattr(self, "is_draft_worker", False),
-                is_dflash=(
-                    spec_algorithm.is_dflash_family()
-                    if spec_algorithm is not None
-                    else False
-                ),
-                speculative_draft_attention_backend=self.draft_attention_backend,
-                speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
-                full_attention_only=getattr(
-                    getattr(self, "model", None),
-                    "kv_cache_dtype_full_attention_only",
-                    False,
-                ),
-            )
-        )
+        self.kv_cache_dtype_str, self.kv_cache_dtype = self._resolve_kv_cache_dtype()
 
     def _get_attention_backend(self, init_new_workspace: bool = False):
         return get_attention_backend(
