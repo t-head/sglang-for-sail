@@ -108,7 +108,9 @@ def _parallel_forward(rank, rendezvous):
             timeout=120,
         )
         try:
-            dist.initialize_model_parallel(pipeline_parallel_degree=2)
+            dist.initialize_model_parallel(
+                pipeline_parallel_degree=2, sequence_parallel_degree=1
+            )
             prune_pipeline_stage(model)
             assert 0 < len(model._pp_owned) < len(model.blocks)
             torch.testing.assert_close(model(data), expected, rtol=0, atol=0)
