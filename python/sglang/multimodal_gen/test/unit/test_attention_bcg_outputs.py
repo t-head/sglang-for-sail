@@ -4,16 +4,62 @@ reads."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.runtime.layers.attention import layer
+from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
+
+
+class TestPPUFlashAttentionOutputs(unittest.TestCase):
+    def setUp(self):
+        self.wheel = Mock()
+        self.enterContext(patch.dict("sys.modules", flash_attn_interface=self.wheel))
+        self.enterContext(patch.object(flash_attn, "is_sail", return_value=True))
+
+    def test_dense_writes_preallocated_output(self):
+        q = torch.ones(1, 4, 2, 8)
+        out = torch.zeros_like(q)
+        self.wheel.flash_attn_func.return_value = q
+        result = flash_attn.flash_attn_varlen_func(
+            q, q, q, None, None, max_seqlen_q=4, max_seqlen_k=4, out=out
+        )
+        self.assertIs(result, out)
+        torch.testing.assert_close(out, q)
+        self.wheel.flash_attn_func.assert_called_once_with(
+            q, q, q, return_attn_probs=False, s_aux=None
+        )
+
+    def test_packed_preserves_ring_lse(self):
+        q = torch.ones(4, 2, 8)
+        cu = torch.tensor([0, 1, 4], dtype=torch.int32)
+        lse = torch.ones(2, 4)
+        out = torch.zeros_like(q)
+        self.wheel.flash_attn_varlen_func.return_value = (q, lse)
+        args = (q, q, q, cu, cu)
+        result, actual_lse = flash_attn.flash_attn_varlen_func(
+            *args, max_seqlen_q=3, max_seqlen_k=3, return_softmax_lse=True, out=out
+        )
+        self.assertIs(result, out)
+        self.assertIs(actual_lse, lse)
+        torch.testing.assert_close(out, q)
+        self.wheel.flash_attn_varlen_func.assert_called_once_with(
+            *args, max_seqlen_q=3, max_seqlen_k=3, return_attn_probs=True, s_aux=None
+        )
+
+    def test_other_backends_keep_original_dispatch(self):
+        for sail, ver in ((False, 3), (True, 4)):
+            flash_attn.is_sail.return_value = sail
+            with patch.object(flash_attn, "_flash_attn_varlen_func") as original:
+                args = (1, 2, 3, None, None)
+                flash_attn.flash_attn_varlen_func(*args, ver=ver, causal=True)
+                original.assert_called_once_with(*args, ver=ver, causal=True)
 
 
 class _CountingImpl:

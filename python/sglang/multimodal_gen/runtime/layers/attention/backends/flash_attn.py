@@ -7,7 +7,9 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 
-from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+from sglang.kernels.ops.attention.flash_attention import (
+    flash_attn_varlen_func as _flash_attn_varlen_func,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
     AttentionImpl,
@@ -26,6 +28,46 @@ from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_c
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
 )
+from sglang.srt.utils import is_sail
+
+
+def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k, *, ver=3, **kwargs):
+    """Use the PPU FA3 wheel for unpaged diffusion attention only."""
+    if ver != 3 or not is_sail():
+        return _flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, ver=ver, **kwargs
+        )
+
+    import flash_attn_interface as fa3
+
+    if kwargs.pop("page_table", None) is not None or kwargs.pop("only_qv", False):
+        raise ValueError("PPU diffusion FA3 requires unpaged Q/K/V attention")
+    out = kwargs.pop("out", None)
+    return_lse = kwargs.pop("return_softmax_lse", False)
+    kwargs["return_attn_probs"] = return_lse
+    kwargs["s_aux"] = kwargs.pop("sinks", None)
+    if cu_seqlens_q is None:
+        if (
+            cu_seqlens_k is not None
+            or kwargs.pop("seqused_q", None) is not None
+            or kwargs.pop("seqused_k", None) is not None
+        ):
+            raise ValueError("Dense PPU FA3 requires unpadded sequences")
+        kwargs.pop("max_seqlen_q", None)
+        kwargs.pop("max_seqlen_k", None)
+        result = fa3.flash_attn_func(q, k, v, **kwargs)
+    else:
+        result = fa3.flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, **kwargs
+        )
+
+    # The PPU wheel allocates its own output even for preallocated ring buffers.
+    if out is None:
+        return result
+    if return_lse:
+        output, lse = result
+        return out.copy_(output), lse
+    return out.copy_(result)
 
 
 def maybe_contiguous(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:

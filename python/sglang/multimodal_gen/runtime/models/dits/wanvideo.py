@@ -83,7 +83,7 @@ from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.utils import is_device_stream_capturing
+from sglang.srt.utils import is_device_stream_capturing, is_sail
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
@@ -584,6 +584,8 @@ class WanTransformerBlock(nn.Module):
         # the across-heads q/k RMSNorm runs FlashInfer's kernel, which the RoPE can join
         self.fuse_qk_norm_rope = (
             qk_norm == "rms_norm_across_heads"
+            # PPU uses separate RMSNorm and RoPE instead of the CuTeDSL kernel.
+            and not is_sail()
             and not self.tp_rmsnorm
             and not self.norm_q.cast_x_before_out_mul
             and self.norm_q._forward_method == self.norm_q.forward_cuda
