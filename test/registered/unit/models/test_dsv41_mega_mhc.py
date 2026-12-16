@@ -550,6 +550,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             local_boundary=self.next,
             next_boundary=self.next,
             _init_boundaries=lambda: None,
+            _mega_closed_seam=False,
             _can_fuse_attn_mhc=False,
             _can_fuse_ffn_mhc=False,
             self_attn=SimpleNamespace(

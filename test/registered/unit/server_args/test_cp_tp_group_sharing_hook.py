@@ -272,7 +272,7 @@ class TestGlm5NextCpTpGroupSharing(CustomTestCase):
             disaggregation_mode="prefill",
             disaggregation_transfer_backend="mooncake",
         )
-        platform = SimpleNamespace(is_sail=is_sail)
+        platform = SimpleNamespace(is_sail=is_sail, is_npu=False)
         with patch.object(
             cp_tp_group_sharing_hook, "get_platform", return_value=platform
         ):
