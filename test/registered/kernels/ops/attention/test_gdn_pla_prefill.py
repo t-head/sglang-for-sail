@@ -89,6 +89,42 @@ def run(kernel, d, pool, **extra):
     "native PLA GDN regressions are validated on SAIL SM89",
 )
 class TestPLAPrefillNumerics(CustomTestCase):
+    def test_indexed_pool_matches_staged_across_continuations(self):
+        from pla.prefill import flashqla
+
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+        torch.manual_seed(45)
+        d = data()
+        d["slots"] = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
+        meta = ForwardMetadata(query_start_loc=d["cu"], mamba_cache_indices=d["slots"])
+        kernel = TritonGDNKernel()
+        for dtype in (torch.float32, torch.bfloat16):
+            staged = torch.randn(6, 16, 128, 128, device="cuda", dtype=dtype) * 0.02
+            staged[0].zero_()
+            direct = staged.clone()
+            with envs.SGLANG_SAIL_PLA_CUDA.override(True):
+                for _ in range(2):
+                    expected = run(kernel, d, staged)[0]
+                    with patch.object(
+                        flashqla,
+                        "gdn_prefill_packed_qkv_fwd",
+                        wraps=flashqla.gdn_prefill_packed_qkv_fwd,
+                    ) as native:
+                        actual = run(
+                            kernel,
+                            d,
+                            direct,
+                            req_pool_indices_cpu=torch.tensor([7, 1]),
+                            pla_prefill_metadata=meta,
+                        )[0]
+                    self.assertIs(native.call_args.kwargs["initial_state"], direct)
+                    self.assertIs(
+                        native.call_args.kwargs["initial_state_indices"], d["slots"]
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(direct, staged, rtol=0, atol=0)
+
     def test_packed_raw_gating_matches_triton_and_preserves_inputs(self):
         from pla.prefill import flashqla
 

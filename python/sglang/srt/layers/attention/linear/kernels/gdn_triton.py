@@ -154,6 +154,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         ):
             return None
         from sglang.srt.layers.attention.linear.kernels.gdn_pla import (
+            pla_direct_indices,
             pla_gdn_prefill,
             pla_gdn_prefill_supported,
             pla_host_offsets,
@@ -193,6 +194,13 @@ class TritonGDNKernel(LinearAttnKernelBase):
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
             raw_cu_seqlens=offsets,
+            direct_indices=pla_direct_indices(
+                kwargs.get("pla_prefill_metadata"),
+                kwargs.get("req_pool_indices_cpu"),
+                offsets,
+                cache_indices,
+                ssm_states,
+            ),
         )
 
     def packed_decode(
