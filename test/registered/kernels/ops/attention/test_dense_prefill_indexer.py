@@ -1005,7 +1005,13 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
         with patch.object(
             scoring, "score_tiles", return_value=iter([(slice(None), logits)])
         ):
-            scoring.dense_prefill_topk(data, None, out=out, two_level=True)
+            scoring.dense_prefill_topk(
+                data,
+                None,
+                out=out,
+                selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+                two_level=True,
+            )
         self.assertEqual(set(out[0].tolist()), {0, 8})
 
 
