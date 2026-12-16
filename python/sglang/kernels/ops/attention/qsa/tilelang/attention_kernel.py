@@ -13,7 +13,11 @@ from tilelang.layout import (
 from sglang.kernels.ops.attention.qsa.tilelang.common import (
     _SMEM_ALIGN,
     MAX_SLOTS,
+    MAX_SMEM_BYTES,
     _get_ppu_backend,
+)
+from sglang.kernels.ops.attention.qsa.tilelang.heuristics import (
+    estimate_attention_smem_bytes,
 )
 
 _PASS_CONFIGS = {
@@ -151,6 +155,21 @@ def sparse_qsa_attention(
     # directly from register rescale_local before waiting on V — eliminating
     # row_scale smem completely.
     direct_rescale = pv_m_warps == qk_m_warps
+    smem_bytes = estimate_attention_smem_bytes(
+        q_per_kv,
+        head_dim,
+        kv_dtype,
+        block_q=block_q,
+        block_n=block_n,
+        threads=threads,
+        stages=stages,
+        num_splits=num_splits,
+    )
+    assert smem_bytes <= MAX_SMEM_BYTES, (
+        f"sparse_qsa_attention requires {smem_bytes} bytes of shared memory "
+        f"(limit {MAX_SMEM_BYTES}) for head_dim={head_dim}, block_q={block_q}, "
+        f"block_n={block_n}, stages={stages}"
+    )
 
     output_layout = Fragment(
         (block_m, head_dim),

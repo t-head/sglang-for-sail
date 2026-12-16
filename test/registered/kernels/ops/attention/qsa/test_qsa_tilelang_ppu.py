@@ -10,7 +10,6 @@ import torch
 
 from sglang.kernels.ops.attention.qsa.tilelang import (
     is_available,
-    prepare_indices,
     sparse_qsa_tilelang,
 )
 from sglang.srt.layers.attention.qsa.qsa_tilelang import (
@@ -213,6 +212,7 @@ class TestQSATileLangPPU(CustomTestCase):
                     self.assertEqual(slots_cpu[g][i], 0)
 
     def test_prepare_indices_single_multi_duplicates_empty_and_side_mask(self):
+        from sglang.kernels.ops.attention.qsa.tilelang import prepare_indices
         from sglang.kernels.ops.attention.qsa.tilelang.prepare_kernel import (
             _prepare_indices_kernel,
         )
@@ -521,6 +521,59 @@ class TestQSATileLangPPU(CustomTestCase):
                     is_fp8=is_fp8,
                     msg=f"parity {name} q={q_dtype} kv={kv_dtype}",
                 )
+
+    def test_large_head_dim_retiled_decode_parity(self):
+        """head_dim=768 BF16/FP8 decode retiles within PPU1.5 256 KiB SMEM and stays accurate."""
+        torch.manual_seed(909)
+        device = torch.device("cuda")
+        num_queries, num_q_heads, num_kv_heads, head_dim, topk = 2, 12, 1, 768, 128
+        num_slots = 512
+        scale = head_dim**-0.5
+
+        for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            is_fp8 = kv_dtype == torch.float8_e4m3fn
+            q = (
+                torch.randn(num_queries, num_q_heads, head_dim, device=device) * 0.25
+            ).to(torch.bfloat16)
+            k = (
+                torch.randn(num_slots, num_kv_heads, head_dim, device=device) * 0.25
+            ).to(kv_dtype)
+            v = (
+                torch.randn(num_slots, num_kv_heads, head_dim, device=device) * 0.25
+            ).to(kv_dtype)
+            req_to_token = torch.arange(
+                16, 16 + num_queries * 128, dtype=torch.int32, device=device
+            ).reshape(num_queries, 128)
+            req_pool = torch.arange(num_queries, dtype=torch.int32, device=device)
+            token_to_batch = torch.arange(num_queries, dtype=torch.int32, device=device)
+            indices = torch.full(
+                (num_queries, topk), -1, dtype=torch.int32, device=device
+            )
+            for row, vc in enumerate((96, 73)):
+                indices[row, :vc] = torch.randperm(
+                    vc, dtype=torch.int32, device=device
+                )
+
+            actual = sparse_qsa_tilelang(
+                q,
+                k,
+                v,
+                indices,
+                token_to_batch,
+                req_pool,
+                req_to_token,
+                scale,
+                queries_per_req=1,
+            )
+            expected = _reference_sparse_qsa(
+                q, k, v, indices, token_to_batch, req_pool, req_to_token, scale
+            )
+            _assert_attention_close(
+                actual,
+                expected,
+                is_fp8=is_fp8,
+                msg=f"head_dim=768 decode kv={kv_dtype}",
+            )
 
     def test_cuda_graph_replay_with_changed_mappings(self):
         """Captured Split-K graph replays accurately when mappings & seq_lens change."""

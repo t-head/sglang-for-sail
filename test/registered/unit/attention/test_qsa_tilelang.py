@@ -9,8 +9,10 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.attention.qsa.tilelang.common import MAX_SLOTS
+from sglang.kernels.ops.attention.qsa.tilelang.common import MAX_SLOTS, MAX_SMEM_BYTES
 from sglang.kernels.ops.attention.qsa.tilelang.heuristics import (
+    can_fit_attention_smem,
+    estimate_attention_smem_bytes,
     get_optimal_configs,
     get_prepare_configs,
 )
@@ -69,10 +71,31 @@ class TestQSATileLang(CustomTestCase):
             elem_bytes = 1 if fp8 else 2
             mma_k = 32 // elem_bytes
             mma_n_pv = 32 // elem_bytes
-            head_dims = (128, 256, 384, 512) if fp8 else (64, 128, 192, 256, 384, 512)
+            head_dims = (
+                (128, 256, 384, 512, 768, 1024, 2048, 3072, 4096)
+                if fp8
+                else (64, 128, 192, 256, 384, 512, 768, 1024, 2048, 3072, 4096)
+            )
             for head_dim in head_dims:
                 for num_kv_heads in (1, 2, 4):
                     for q_per_kv in (4, 6, 8, 12, 16, 32):
+                        fits_smem = can_fit_attention_smem(
+                            num_kv_heads * q_per_kv,
+                            num_kv_heads,
+                            head_dim,
+                            kv_dtype,
+                        )
+                        if not fits_smem:
+                            with self.assertRaisesRegex(ValueError, "shared memory"):
+                                get_optimal_configs(
+                                    num_kv_heads * q_per_kv,
+                                    num_kv_heads,
+                                    1,
+                                    kv_dtype,
+                                    queries_per_req=1,
+                                    head_dim=head_dim,
+                                )
+                            continue
                         for num_queries in (1, 4, 16, 64, 256, 512, 4096, 16384):
                             for queries_per_req in (None, 1, 3, 4):
                                 cfg = get_optimal_configs(
@@ -98,10 +121,12 @@ class TestQSATileLang(CustomTestCase):
                                     and cfg.block_n % mma_k == 0
                                 )
                                 self.assertEqual(cfg.threads % (qk_m_warps * 32), 0)
+                                self.assertLessEqual(cfg.threads, 1024)
                                 qk_n_warps = cfg.threads // (qk_m_warps * 32)
                                 self.assertEqual(cfg.block_n % (qk_n_warps * 16), 0)
                                 if qk_n_warps > 1:
                                     self.assertEqual((cfg.block_n * elem_bytes) % 64, 0)
+                                    self.assertEqual((cfg.block_n // mma_k) % 2, 0)
                                     num_warps = cfg.threads // 32
                                     has_pv_split = any(
                                         num_warps % n_pv == 0
@@ -116,6 +141,59 @@ class TestQSATileLang(CustomTestCase):
                                         f"head_dim={head_dim} qk_m_warps={qk_m_warps} "
                                         f"threads={cfg.threads}",
                                     )
+                                smem_bytes = estimate_attention_smem_bytes(
+                                    q_per_kv,
+                                    head_dim,
+                                    kv_dtype,
+                                    block_q=cfg.block_q,
+                                    block_n=cfg.block_n,
+                                    threads=cfg.threads,
+                                    stages=cfg.stages,
+                                    num_splits=cfg.num_splits,
+                                )
+                                self.assertLessEqual(
+                                    smem_bytes,
+                                    MAX_SMEM_BYTES,
+                                    f"smem {smem_bytes} > {MAX_SMEM_BYTES} for "
+                                    f"kv_dtype={kv_dtype} head_dim={head_dim} "
+                                    f"q_per_kv={q_per_kv} cfg={cfg}",
+                                )
+
+    def test_shared_memory_retiling_and_budget_rejection(self):
+        # BF16 decode (12Q/1KV, head_dim=768) must retile out of the 3-stage
+        # 64-row config (294,912 B for kv_shared alone) to fit within 256 KiB.
+        cfg_768 = get_optimal_configs(
+            12, 1, 1, torch.bfloat16, queries_per_req=1, head_dim=768
+        )
+        smem_768 = estimate_attention_smem_bytes(
+            12,
+            768,
+            torch.bfloat16,
+            block_q=cfg_768.block_q,
+            block_n=cfg_768.block_n,
+            threads=cfg_768.threads,
+            stages=cfg_768.stages,
+            num_splits=cfg_768.num_splits,
+        )
+        self.assertLessEqual(smem_768, MAX_SMEM_BYTES)
+        self.assertLess(cfg_768.stages * cfg_768.block_n, 3 * 64)
+
+        # Unretilable head_dims (even minimal 1-stage tile exceeds 256 KiB)
+        # must be rejected before dispatch by check_tilelang_qsa_support and
+        # raise ValueError from get_optimal_configs.
+        for head_dim, kv_dtype in ((4096, torch.bfloat16), (8192, torch.float8_e4m3fn)):
+            self.assertFalse(can_fit_attention_smem(12, 1, head_dim, kv_dtype))
+            with self.assertRaisesRegex(ValueError, "shared memory"):
+                get_optimal_configs(
+                    12, 1, 1, kv_dtype, queries_per_req=1, head_dim=head_dim
+                )
+            q_big = _fake_cuda_tensor((1, 12, head_dim), torch.bfloat16)
+            kv_big = _fake_cuda_tensor((64, 1, head_dim), kv_dtype)
+            ok, reason = check_tilelang_qsa_support(
+                q_big, kv_big, kv_big, check_backend=False
+            )
+            self.assertFalse(ok)
+            self.assertIn("shared memory", reason)
 
     def test_check_tilelang_qsa_support_contract(self):
         q_bf16 = _fake_cuda_tensor((8, 16, 256), torch.bfloat16)
@@ -605,6 +683,29 @@ class TestQSATileLang(CustomTestCase):
         self.assertTrue(K.capabilities_satisfied(spec.capabilities, zw_sm89))
         self.assertFalse(K.capabilities_satisfied(spec.capabilities, nv_sm89))
         self.assertFalse(K.capabilities_satisfied(spec.capabilities, cpu))
+
+        # DEFAULT_PRIORITY includes TILELANG for automatic BaseFusedOp dispatch.
+        import sglang.kernels.fused_op as fo
+
+        class _TileLangAutoOp(fo.BaseFusedOp):
+            op = "test.qsa_tilelang_auto"
+            capabilities = {KernelBackend.TILELANG: spec.capabilities}
+
+            def forward_native(self, x):
+                return x
+
+            def forward_tilelang(self, x):
+                return x + 1
+
+        self.assertIn(KernelBackend.TILELANG, fo.DEFAULT_PRIORITY)
+        with patch.object(fo, "_platform", return_value=zw_sm89):
+            op_ppu = _TileLangAutoOp()
+            self.assertIs(op_ppu.auto_selected_backend(), KernelBackend.TILELANG)
+            self.assertEqual(op_ppu(torch.tensor(1)).item(), 2)
+        with patch.object(fo, "_platform", return_value=nv_sm89):
+            op_nv = _TileLangAutoOp()
+            self.assertIsNone(op_nv.auto_selected_backend())
+            self.assertEqual(op_nv(torch.tensor(1)).item(), 1)
 
 
 if __name__ == "__main__":

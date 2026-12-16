@@ -6,7 +6,13 @@ from dataclasses import dataclass
 
 import torch
 
-from sglang.kernels.ops.attention.qsa.tilelang.common import cdiv
+from sglang.kernels.ops.attention.qsa.tilelang.common import (
+    _SMEM_ALIGN,
+    MAX_SMEM_BYTES,
+    cdiv,
+)
+
+_SMEM_TILE_ALIGN = 1024
 
 
 def get_prepare_configs(batches: int, block_q: int, num_queries: int) -> tuple[int, int]:
@@ -51,18 +57,274 @@ def _decode_num_splits(
     return splits
 
 
-def _has_valid_pv_split(
-    qk_m_warps: int, num_warps: int, head_dim: int, mma_n_pv: int
-) -> bool:
+def _select_pv_warp_split(
+    qk_m_warps: int,
+    block_m: int,
+    block_n: int,
+    num_warps: int,
+    head_dim: int,
+    mma_n_pv: int,
+) -> tuple[int, int, int] | None:
     if num_warps == qk_m_warps:
-        return head_dim % mma_n_pv == 0
+        return (num_warps, 1, head_dim) if head_dim % mma_n_pv == 0 else None
+    best = None
+    best_load = None
     for n_pv in range(num_warps, 0, -1):
         if num_warps % n_pv != 0 or head_dim % n_pv != 0:
             continue
         m_pv = num_warps // n_pv
-        if qk_m_warps % m_pv == 0 and (head_dim // n_pv) % mma_n_pv == 0:
-            return True
-    return False
+        n_cols = head_dim // n_pv
+        if qk_m_warps % m_pv != 0 or n_cols % mma_n_pv != 0:
+            continue
+        load = block_n * (m_pv * head_dim + n_pv * block_m)
+        if best_load is None or load < best_load:
+            best = (m_pv, n_pv, n_cols)
+            best_load = load
+    return best
+
+
+def _has_valid_pv_split(
+    qk_m_warps: int, num_warps: int, head_dim: int, mma_n_pv: int
+) -> bool:
+    return (
+        _select_pv_warp_split(
+            qk_m_warps, qk_m_warps * 16, 16, num_warps, head_dim, mma_n_pv
+        )
+        is not None
+    )
+
+
+def estimate_attention_smem_bytes(
+    q_per_kv: int,
+    head_dim: int,
+    kv_dtype: torch.dtype,
+    *,
+    block_q: int,
+    block_n: int,
+    threads: int,
+    stages: int,
+    num_splits: int = 1,
+) -> int:
+    """Conservative upper bound on dynamic shared memory used by ``sparse_qsa_attention``.
+
+    Each shared allocation is rounded up to ``_SMEM_TILE_ALIGN`` (1024 bytes)
+    without assuming lifetime reuse across buffers, bounding TileLang's
+    ``MergeSharedMemoryAllocations`` layout for swizzled tiles.
+    """
+    fp8 = kv_dtype == torch.float8_e4m3fn
+    elem_bytes = 1 if fp8 else 2
+    mma_n_pv = 32 // elem_bytes
+    qk_m_warps = cdiv(block_q * q_per_kv, 16)
+    block_m = qk_m_warps * 16
+    if threads <= 0 or threads % (qk_m_warps * 32) != 0:
+        raise ValueError(
+            f"threads ({threads}) must be a positive multiple of "
+            f"qk_m_warps * 32 ({qk_m_warps * 32})"
+        )
+    num_warps = threads // 32
+    qk_n_warps = num_warps // qk_m_warps
+    use_shortcut = qk_n_warps == 1
+    pv_split = _select_pv_warp_split(
+        qk_m_warps, block_m, block_n, num_warps, head_dim, mma_n_pv
+    )
+    direct_rescale = True if pv_split is None else (pv_split[0] == qk_m_warps)
+
+    ring_size = 1 << stages.bit_length()
+    slots_col_align = max(1, 256 // ring_size)
+    union_slots_cols = cdiv(block_n, slots_col_align) * slots_col_align
+    mask_pad = cdiv(block_n * 2, _SMEM_TILE_ALIGN) * (_SMEM_TILE_ALIGN // 2)
+    stat_len = cdiv(block_m * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
+
+    def _align(size: int) -> int:
+        return cdiv(size, _SMEM_TILE_ALIGN) * _SMEM_TILE_ALIGN
+
+    total = _align(stages * block_n * head_dim * elem_bytes)  # kv_shared
+    if use_shortcut:
+        total += _align(block_m * head_dim * elem_bytes)  # q_shared
+    else:
+        total += _align(block_m * block_n * elem_bytes)  # p_shared
+    if qk_n_warps > 1:
+        total += _align(qk_n_warps * block_m * 4 * 4)  # reduce_smem
+    if not direct_rescale:
+        total += _align(block_m * 4 * 4)  # row_scale
+    total += _align(stat_len * 4)  # inv_sum
+    total += _align(ring_size * union_slots_cols * 4)  # union_slots
+    if block_q > 1:
+        total += _align(mask_pad * 2)  # mask_block
+    if num_splits > 1:
+        total += _align(4)  # last_arrival
+        total += _align(num_splits * block_m * 4)  # split_weights
+    return total
+
+
+def _is_valid_attention_config(
+    q_per_kv: int,
+    head_dim: int,
+    kv_dtype: torch.dtype,
+    cfg: SparseQSAAttentionConfigs,
+) -> bool:
+    fp8 = kv_dtype == torch.float8_e4m3fn
+    elem_bytes = 1 if fp8 else 2
+    mma_k = 32 // elem_bytes
+    mma_n_pv = 32 // elem_bytes
+    if not (1 <= cfg.block_q <= 16 and 1 <= cfg.stages <= 4):
+        return False
+    if cfg.num_splits not in (1, 2, 4, 8, 16, 32):
+        return False
+    if cfg.block_n <= 0 or cfg.block_n % 16 != 0 or cfg.block_n % mma_k != 0:
+        return False
+    qk_m_warps = cdiv(cfg.block_q * q_per_kv, 16)
+    block_m = qk_m_warps * 16
+    if cfg.block_q == 16 and block_m != cfg.block_q * q_per_kv:
+        return False
+    if (
+        cfg.threads <= 0
+        or cfg.threads > 1024
+        or cfg.threads % (qk_m_warps * 32) != 0
+    ):
+        return False
+    num_warps = cfg.threads // 32
+    qk_n_warps = num_warps // qk_m_warps
+    if cfg.block_n % (qk_n_warps * 16) != 0:
+        return False
+    if qk_n_warps > 1 and (
+        (cfg.block_n * elem_bytes) % 64 != 0 or (cfg.block_n // mma_k) % 2 != 0
+    ):
+        return False
+    if (
+        _select_pv_warp_split(
+            qk_m_warps, block_m, cfg.block_n, num_warps, head_dim, mma_n_pv
+        )
+        is None
+    ):
+        return False
+    return (
+        estimate_attention_smem_bytes(
+            q_per_kv,
+            head_dim,
+            kv_dtype,
+            block_q=cfg.block_q,
+            block_n=cfg.block_n,
+            threads=cfg.threads,
+            stages=cfg.stages,
+            num_splits=cfg.num_splits,
+        )
+        <= MAX_SMEM_BYTES
+    )
+
+
+def _fit_smem_budget(
+    q_per_kv: int,
+    head_dim: int,
+    kv_dtype: torch.dtype,
+    cfg: SparseQSAAttentionConfigs,
+) -> SparseQSAAttentionConfigs | None:
+    """Return ``cfg`` unchanged if it fits ``MAX_SMEM_BYTES``, else retile to fit."""
+    if (
+        estimate_attention_smem_bytes(
+            q_per_kv,
+            head_dim,
+            kv_dtype,
+            block_q=cfg.block_q,
+            block_n=cfg.block_n,
+            threads=cfg.threads,
+            stages=cfg.stages,
+            num_splits=cfg.num_splits,
+        )
+        <= MAX_SMEM_BYTES
+    ):
+        return cfg
+
+    fp8 = kv_dtype == torch.float8_e4m3fn
+    elem_bytes = 1 if fp8 else 2
+    mma_k = 32 // elem_bytes
+    min_split_bn = 64 // elem_bytes
+    orig_m_warps = cdiv(cfg.block_q * q_per_kv, 16)
+    orig_n_warps = cfg.threads // (orig_m_warps * 32)
+
+    bn_set = {
+        bn
+        for bn in (cfg.block_n, 192, 128, 96, 64, 32, 16)
+        if bn <= cfg.block_n and bn % mma_k == 0
+    }
+    bn_set.add(min_split_bn)
+    block_n_candidates = sorted(
+        (bn for bn in bn_set if bn <= cfg.block_n), reverse=True
+    ) + sorted((bn for bn in bn_set if bn > cfg.block_n))
+
+    split_candidates = (
+        (cfg.num_splits,) if cfg.num_splits == 1 else (cfg.num_splits, 1)
+    )
+    stage_groups = (tuple(range(cfg.stages, 1, -1)), (1,))
+
+    for num_splits in split_candidates:
+        for stage_group in stage_groups:
+            if not stage_group:
+                continue
+            for block_q in range(cfg.block_q, 0, -1):
+                qk_m_warps = cdiv(block_q * q_per_kv, 16)
+                max_n_warps = 32 // qk_m_warps
+                if max_n_warps < 1:
+                    continue
+                for block_n in block_n_candidates:
+                    n_warps_limit = min(max_n_warps, block_n // 16)
+                    if orig_n_warps == 1:
+                        n_warps_candidates = [w for w in (1, 2) if w <= n_warps_limit]
+                    else:
+                        n_warps_candidates = []
+                        w = min(orig_n_warps, n_warps_limit)
+                        p = 1
+                        while p * 2 <= w:
+                            p *= 2
+                        while p >= 1:
+                            n_warps_candidates.append(p)
+                            p //= 2
+                    for stages in stage_group:
+                        for qk_n_warps in n_warps_candidates:
+                            cand = SparseQSAAttentionConfigs(
+                                block_q=block_q,
+                                block_n=block_n,
+                                threads=qk_m_warps * 32 * qk_n_warps,
+                                stages=stages,
+                                num_splits=num_splits,
+                            )
+                            if _is_valid_attention_config(
+                                q_per_kv, head_dim, kv_dtype, cand
+                            ):
+                                return cand
+    return None
+
+
+def can_fit_attention_smem(
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    kv_dtype: torch.dtype,
+) -> bool:
+    """Whether at least one valid ``sparse_qsa_attention`` tile fits ``MAX_SMEM_BYTES``."""
+    if (
+        kv_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+        or num_q_heads <= 0
+        or num_kv_heads <= 0
+        or num_q_heads % num_kv_heads != 0
+        or head_dim <= 0
+    ):
+        return False
+    q_per_kv = num_q_heads // num_kv_heads
+    qk_m_warps = cdiv(q_per_kv, 16)
+    if qk_m_warps * 32 > 1024:
+        return False
+    elem_bytes = 1 if kv_dtype == torch.float8_e4m3fn else 2
+    mma_k = 32 // elem_bytes
+    min_split_bn = 64 // elem_bytes
+    candidates = (
+        SparseQSAAttentionConfigs(1, mma_k, qk_m_warps * 32, 1, 1),
+        SparseQSAAttentionConfigs(1, min_split_bn, qk_m_warps * 64, 1, 1),
+    )
+    return any(
+        _is_valid_attention_config(q_per_kv, head_dim, kv_dtype, cand)
+        for cand in candidates
+    )
 
 
 def _align_pv_threads(
@@ -117,7 +379,13 @@ def get_optimal_configs(
             stages=cfg.stages,
             num_splits=cfg.num_splits,
         )
-    return cfg
+    fitted = _fit_smem_budget(q_per_kv, head_dim, kv_dtype, cfg)
+    if fitted is None:
+        raise ValueError(
+            f"TileLang QSA exceeds {MAX_SMEM_BYTES}-byte shared memory limit "
+            f"for head_dim={head_dim}, q_per_kv={q_per_kv}, kv_dtype={kv_dtype}"
+        )
+    return fitted
 
 
 def _get_optimal_configs_impl(

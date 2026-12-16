@@ -137,6 +137,7 @@ DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.DEEPGEMM,
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
+    KernelBackend.TILELANG,
     KernelBackend.AITER,
     KernelBackend.TORCH_NPU,
     KernelBackend.TRITON,

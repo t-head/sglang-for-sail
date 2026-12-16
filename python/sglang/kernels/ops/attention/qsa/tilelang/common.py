@@ -8,6 +8,7 @@ import importlib
 import torch
 
 _SMEM_ALIGN = 128
+MAX_SMEM_BYTES = 256 * 1024  # PPU1.5 (ZW-M890P) shared memory per CTA
 MAX_SLOTS = 1 << (31 - 4)
 MAX_Q_PER_KV = 32
 _PPU_EMITTER_MODULE = "tilelang.ppu.intrinsics.macro.mma_macro_generator"

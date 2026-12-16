@@ -7,6 +7,7 @@ import torch
 from sglang.kernels.ops.attention.qsa.tilelang.common import (
     MAX_Q_PER_KV,
     MAX_SLOTS,
+    MAX_SMEM_BYTES,
     TileLangQSACompileError,
     _get_ppu_backend,
     cdiv,
@@ -14,6 +15,7 @@ from sglang.kernels.ops.attention.qsa.tilelang.common import (
 )
 from sglang.kernels.ops.attention.qsa.tilelang.heuristics import (
     SparseQSAAttentionConfigs,
+    can_fit_attention_smem,
     get_optimal_configs,
 )
 
@@ -101,6 +103,12 @@ def check_tilelang_qsa_support(
         return (
             False,
             f"supports at most {MAX_Q_PER_KV} query heads per KV head, got {q_per_kv}",
+        )
+    if not can_fit_attention_smem(num_q_heads, num_kv_heads, head_dim, k.dtype):
+        return (
+            False,
+            f"exceeds {MAX_SMEM_BYTES}-byte PPU shared memory limit for "
+            f"head_dim={head_dim}, q_per_kv={q_per_kv}, kv_dtype={k.dtype}",
         )
     if not 0 < k.shape[0] <= MAX_SLOTS:
         return (
