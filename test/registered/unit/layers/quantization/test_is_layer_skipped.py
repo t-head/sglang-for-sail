@@ -307,7 +307,9 @@ class TestMxfp4Attention(CustomTestCase):
         from sglang.srt.layers.radix_attention import RadixAttention
 
         config = mxfp4.Mxfp4Config(is_checkpoint_mxfp4_serialized=True)
-        layer = RadixAttention.__new__(RadixAttention)
+        layer = RadixAttention(
+            num_heads=1, head_dim=64, scaling=0.125, num_kv_heads=1, layer_id=0
+        )
         with patch.object(mxfp4, "_is_sail", True):
             self.assertIsNone(config.get_quant_method(layer, "self_attn.attn"))
             with self.assertRaises(NotImplementedError):
