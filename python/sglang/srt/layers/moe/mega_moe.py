@@ -27,6 +27,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm80 import (
     SM80_INT8_MMA_TYPE,
@@ -338,12 +339,28 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+class MegaMoEDeferredSharedAdd(DeferredFinalize, frozen=True):
+    """Already-reduced routed rows and a ready, separate shared expert output."""
+
+    routed: torch.Tensor
+    shared: torch.Tensor
+
+    @property
+    def completion_group(self):
+        return None
+
+    def complete(self):
+        return self.routed.add_(self.shared)
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    *,
+    defer_shared_add: bool = False,
+) -> torch.Tensor | MegaMoEDeferredSharedAdd:
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
@@ -395,6 +412,8 @@ def forward_mega_moe(
         current_stream.wait_stream(moe.alt_stream)
 
     if shared_output is not None:
+        if defer_shared_add:
+            return MegaMoEDeferredSharedAdd(y, shared_output)
         y.add_(shared_output)
     return y
 

@@ -144,9 +144,8 @@ class TransportExit:
                 raise ValueError("operand transport requires its declared sum group")
             if not any(_sum_group(group) is output.group for group in groups):
                 raise ValueError("transport output owes an undeclared sum group")
-        elif (
-            isinstance(output, DeferredFinalize)
-            and output.completion_group not in groups
+        elif isinstance(output, DeferredFinalize) and output.completion_group not in (
+            groups or (None,)
         ):
             raise ValueError("transport finalize owes an undeclared sum group")
         if not self.invocation.defers_sum or self.path.exit.writes_residual:

@@ -50,6 +50,7 @@ class TestHcConsumer(unittest.TestCase):
         model.start_layer, model.end_layer = 0, 2
         model.pp_group = SimpleNamespace(world_size=1)
         model.engram_hasher = model.late_layer_start = None
+        model.engram_wkv_stream = None
         model.dspark_layers_to_capture = [1]
         positions = torch.arange(3)
         batch = SimpleNamespace(
@@ -301,6 +302,124 @@ class TestMoeSourceRows(unittest.TestCase):
                     self.assertIsInstance(output, boundary.MoeFinalize)
                     self.assertIs(output.completion_group, SumGroup.MOE_OUTPUT)
                 call.release()
+
+
+class TestSecondEngramPostGate(unittest.TestCase):
+    def test_local_finalize_can_cross_only_local_row_transport(self):
+        from sglang.srt.layers.layer_boundary.row_transport import TransportExit
+        from sglang.srt.layers.moe.mega_moe import MegaMoEDeferredSharedAdd
+
+        for group in (None, SumGroup.MOE_OUTPUT):
+            with self.subTest(group=group):
+                x = torch.ones(2, 8)
+                value = MegaMoEDeferredSharedAdd(x, x.clone())
+                invocation = SimpleNamespace(
+                    prepare_output=lambda value: value,
+                    return_output=lambda value: value,
+                    defers_sum=True,
+                    rows=SimpleNamespace(group=group, decode_group=None),
+                )
+                exit = TransportExit.__new__(TransportExit)
+                exit.used = False
+                exit.invocation = invocation
+                exit.path = SimpleNamespace(exit=SimpleNamespace(writes_residual=False))
+                exit.publish = Mock(return_value=value)
+                if group is None:
+                    self.assertIs(exit.finish(value), value)
+                    exit.publish.assert_called_once_with(exit, value)
+                else:
+                    with self.assertRaisesRegex(ValueError, "undeclared sum group"):
+                        exit.finish(value)
+                    exit.publish.assert_not_called()
+
+    def make_pending(self):
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.layers.moe.mega_moe import MegaMoEDeferredSharedAdd
+
+        x = torch.ones(2, 4, 8, dtype=torch.bfloat16)
+        routed, shared = torch.ones_like(x[:, 0]), torch.full_like(x[:, 0], 1 / 256)
+        layer = SimpleNamespace(
+            boundary_pre_from_prev=True, boundary_mhc_fusions=True, ffn_hc=object()
+        )
+        stream = ResidualStream(boundary.ReadState(x))
+        update = boundary.HcUpdate(layer, False)
+        handle = stream.record(MegaMoEDeferredSharedAdd(routed, shared), update)
+        engram = SimpleNamespace(
+            q_weight=object(),
+            k_weight=object(),
+            eps=1e-6,
+            clamp_value=1e-6,
+            image_token_id=None,
+        )
+        return stream, handle, engram, routed, shared
+
+    def test_fused_post_consumes_deferred_add_once_after_wkv_handoff(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        stream, handle, engram, routed, shared = self.make_pending()
+        batch = SimpleNamespace(residual_stream=stream)
+        old_state, contribution = stream.residual, stream.pending
+        prefetch_stream, kv = object(), Mock()
+        consumer = Mock()
+        pre, post, comb, fused = (object() for _ in range(4))
+        order = Mock()
+        order.attach_mock(consumer.wait_stream, "wait")
+        order.attach_mock(kv.record_stream, "record")
+        with (
+            patch.object(torch.cuda, "current_stream", return_value=consumer),
+            patch.object(
+                engram_gate, "can_fuse_second_engram_post_gate", return_value=True
+            ),
+            patch.object(mhc, "_compute_triplet", return_value=(pre, post, comb)),
+            patch.object(
+                engram_gate, "fused_engram_post_gate", return_value=fused
+            ) as gate,
+        ):
+            order.attach_mock(gate, "gate")
+            result = boundary.materialize_second_engram(
+                handle, batch, engram, kv, prefetch_stream, None
+            )
+            self.assertEqual(
+                [c[0] for c in order.mock_calls], ["wait", "record", "gate"]
+            )
+            consumer.wait_stream.assert_called_once_with(prefetch_stream)
+            kv.record_stream.assert_called_once_with(consumer)
+            args = gate.call_args.args
+            for got, want in zip(
+                args[:6], (old_state.streams, routed, shared, post, comb, kv)
+            ):
+                self.assertIs(got, want)
+            self.assertIs(result.streams, fused)
+            self.assertIs(result.pre, pre)
+            self.assertIsNone(stream.pending)
+            self.assertIsNone(contribution.owed)
+            self.assertIsNone(
+                boundary.materialize_second_engram(
+                    result, batch, engram, kv, prefetch_stream, None
+                )
+            )
+
+    def test_unsupported_fusion_keeps_add_for_original_post(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        stream, handle, engram, routed, shared = self.make_pending()
+        batch = SimpleNamespace(residual_stream=stream)
+        contribution = stream.pending
+        contribution.update.post = Mock(return_value=object())
+        with patch.object(
+            engram_gate, "can_fuse_second_engram_post_gate", return_value=False
+        ):
+            self.assertIsNone(
+                boundary.materialize_second_engram(
+                    handle, batch, engram, None, None, None
+                )
+            )
+        self.assertIs(stream.pending, contribution)
+        post = contribution.update.post
+        self.assertIs(boundary.materialize(handle, batch), post.return_value)
+        self.assertIs(post.call_args.args[0], routed)
+        self.assertTrue(torch.equal(routed, torch.ones_like(shared)))
+        self.assertIsNone(stream.pending)
 
 
 if __name__ == "__main__":

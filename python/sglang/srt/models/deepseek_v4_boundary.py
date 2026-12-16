@@ -15,7 +15,7 @@ from sglang.srt.layers.layer_boundary.layout import (
     TokenAxis,
     _sum_group,
 )
-from sglang.srt.layers.layer_boundary.output import UnreducedOutput
+from sglang.srt.layers.layer_boundary.output import DeferredFinalize, UnreducedOutput
 from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.row_transport import (
@@ -392,6 +392,63 @@ def materialize(hidden_states, batch, *, consume=True, next=None):
     return result
 
 
+def materialize_second_engram(hidden_states, batch, engram, prepared_kv, stream, ids):
+    """Try the second Engram seam without consuming an unsupported update."""
+    from sglang.kernels.ops.embeddings.engram_gate import (
+        can_fuse_second_engram_post_gate,
+        fused_engram_post_gate,
+    )
+    from sglang.srt.layers.moe.mega_moe import MegaMoEDeferredSharedAdd
+
+    residual_stream = residual_batch.stream_of(batch)
+    residual_stream.check(hidden_states)
+    pending = residual_stream.pending
+    if pending is None or not isinstance(pending.update, HcUpdate):
+        return None
+    layer = pending.update.layer
+    if (
+        pending.update.attention
+        or not layer.boundary_pre_from_prev
+        or not layer.boundary_mhc_fusions
+    ):
+        return None
+    if isinstance(pending.owed, MegaMoEDeferredSharedAdd):
+        y, shared = pending.owed.routed, pending.owed.shared
+    elif pending.owed is None and isinstance(pending.value, torch.Tensor):
+        y, shared = pending.value, None
+    else:
+        return None
+    state = residual_stream.residual
+    x = getattr(state, "streams", None)
+    image_ids = ids if engram.image_token_id is not None else None
+    if not isinstance(x, torch.Tensor) or not can_fuse_second_engram_post_gate(
+        x, y, shared, prepared_kv, engram.q_weight, engram.k_weight, image_ids
+    ):
+        return None
+    pre, post, comb = mhc._compute_triplet(
+        layer.ffn_hc, x, state.stats_stream, state.stats, state.batch
+    )
+    # Preserve the lookahead: only the gate depends on this projection.
+    consumer = torch.cuda.current_stream()
+    consumer.wait_stream(stream)
+    prepared_kv.record_stream(consumer)
+    result = fused_engram_post_gate(
+        x,
+        y,
+        shared,
+        post,
+        comb,
+        prepared_kv,
+        engram.q_weight,
+        engram.k_weight,
+        engram.eps,
+        engram.clamp_value,
+        image_ids,
+        engram.image_token_id,
+    )
+    return residual_stream.write(mhc.HcState(result, pre))
+
+
 def stages(config, layer_id, *, layer=None):
     from sglang.srt.layers.layer_boundary.layout import token_axis_sizes
 
@@ -549,6 +606,16 @@ class MoeTransport(MoeRowTransport):
 
     def prepare_output(self, hidden_states):
         self.input = None
+        if isinstance(hidden_states, DeferredFinalize):
+            from sglang.srt.layers.moe.mega_moe import MegaMoEDeferredSharedAdd
+
+            if isinstance(hidden_states, MegaMoEDeferredSharedAdd):
+                # The shared add stays local; all other transport paths use
+                # the original merged tensor.
+                if self.can_defer_mega_moe_shared_add:
+                    self.defers_sum = True
+                    return hidden_states
+                return hidden_states.complete()
         if isinstance(hidden_states, MoEOutput):
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed
@@ -564,6 +631,16 @@ class MoeTransport(MoeRowTransport):
         if self.rows.group is not None and not self.mlp_reduce_scatter:
             return MoeFinalize(partial=hidden_states)
         return hidden_states
+
+    @property
+    def can_defer_mega_moe_shared_add(self):
+        return (
+            self.rows.group is None
+            and self.rows.decode_group is None
+            and not self._use_cp
+            and not self._use_tp_moe_gather
+            and not self._use_tp_attn_a2a_scatter
+        )
 
     def return_output(self, hidden_states):
         if self.defers_sum:

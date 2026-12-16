@@ -105,6 +105,7 @@ class DeferredFinalize(msgspec.Struct, frozen=True):
 
     @property
     def completion_group(self):
+        """The owed collective group, or None for a purely local finalize."""
         from sglang.srt.layers.layer_boundary.layout import SumGroup
 
         return SumGroup.MOE_OUTPUT

@@ -24,6 +24,7 @@ import logging
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -279,6 +280,9 @@ from sglang.kernels.ops.gemm.fused_a_gemm import (
     fused_a_gemm_weight_eligible,
     linear_with_fused_a_gemm,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.mega_moe import MegaMoEDeferredSharedAdd
 
 logger = logging.getLogger(__name__)
 
@@ -1111,12 +1115,14 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
-    ) -> Union[torch.Tensor, MoEOutput]:
+        defer_mega_moe_shared_add: bool = False,
+    ) -> Union[torch.Tensor, MoEOutput, MegaMoEDeferredSharedAdd]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
-        a boundary that owns reduction and the replicated shared add."""
+        a boundary that owns reduction and the replicated shared add.
+        ``defer_mega_moe_shared_add`` carries a local add to the next boundary."""
         from sglang.srt.layers.moe.gluon_backend import (
             forward_gluon_moe,
             should_use_gluon_moe,
@@ -1146,6 +1152,7 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 forward_batch,
                 input_ids_global=input_ids_global,
+                defer_shared_add=defer_mega_moe_shared_add,
             )
 
         use_vision_topk = (
