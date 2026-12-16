@@ -429,9 +429,14 @@ class Mxfp4Config(QuantizationConfig):
                 return Mxfp4DynamicQuantMoEMethod()
             else:
                 return Mxfp4OnlineMoEMethod(prefix=prefix)
-        else:
-            if self.is_checkpoint_mxfp4_serialized:
-                raise NotImplementedError("Mxfp4 attention layer is not implemented")
+        elif self.is_checkpoint_mxfp4_serialized:
+            from sglang.srt.layers.radix_attention import RadixAttention
+
+            # SAIL checkpoints quantize projections and experts. The attention
+            # operator gets its KV format from the cache backend independently.
+            if _is_sail and isinstance(layer, RadixAttention):
+                return None
+            raise NotImplementedError("Mxfp4 attention layer is not implemented")
         return None
 
     def get_scaled_act_names(self) -> List[str]:

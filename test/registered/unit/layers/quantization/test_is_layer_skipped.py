@@ -299,6 +299,24 @@ class TestIsLayerSkippedAWQ(CustomTestCase):
         self.assertFalse(_skipped(prefix, not_convert))
 
 
+class TestMxfp4Attention(CustomTestCase):
+    def test_sail_keeps_radix_attention_independent_of_weight_quantization(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.quantization import mxfp4
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        config = mxfp4.Mxfp4Config(is_checkpoint_mxfp4_serialized=True)
+        layer = RadixAttention.__new__(RadixAttention)
+        with patch.object(mxfp4, "_is_sail", True):
+            self.assertIsNone(config.get_quant_method(layer, "self_attn.attn"))
+            with self.assertRaises(NotImplementedError):
+                config.get_quant_method(object(), "unsupported")
+        with patch.object(mxfp4, "_is_sail", False):
+            with self.assertRaises(NotImplementedError):
+                config.get_quant_method(layer, "self_attn.attn")
+
+
 class TestMxfp4FusedCheckpointExclusion(CustomTestCase):
     def test_mapped_bf16_vision_qkv_loads_without_packing(self):
         import torch
