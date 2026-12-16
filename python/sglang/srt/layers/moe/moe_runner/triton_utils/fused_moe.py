@@ -48,6 +48,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import sail_prefill_compile_options
 
 from .fused_moe_triton_config import get_config_dtype_str, try_get_optimal_moe_config
 from .moe_align_block_size import moe_align_block_size
@@ -481,18 +482,7 @@ def swiglu_gpt_oss_sigmoid_alpha(x, gemm1_alpha, gemm1_limit):
     return gate * torch.sigmoid(gate * gemm1_alpha) * (up + 1)
 
 
-def _swiglu_compile_options():
-    if _is_sail and torch.cuda.get_device_capability() == (8, 0):
-        from torch._inductor import config
-
-        # MiniMax M3 prefill captures several shapes. The static launcher can
-        # fail to load the generated SAIL binary when Inductor recompiles.
-        if hasattr(config, "use_static_cuda_launcher"):
-            return {"use_static_cuda_launcher": False}
-    return None
-
-
-@torch.compile(options=_swiglu_compile_options())
+@torch.compile(options=sail_prefill_compile_options())
 def swiglu_no_interleaved_with_alpha_and_limit(x, gemm1_alpha, gemm1_limit):
     gate, up = x.chunk(2, dim=-1)
     gate = gate.clamp(min=None, max=gemm1_limit)

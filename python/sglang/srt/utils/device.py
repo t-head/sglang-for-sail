@@ -1339,6 +1339,17 @@ def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     return major, minor
 
 
+def sail_prefill_compile_options() -> dict[str, bool] | None:
+    # On SM80 SAIL, loading a recompiled kernel via the static launcher can
+    # fail when successive prefill graphs use different token counts.
+    if is_sail() and torch.cuda.get_device_capability() == (8, 0):
+        from torch._inductor import config
+
+        if hasattr(config, "use_static_cuda_launcher"):
+            return {"use_static_cuda_launcher": False}
+    return None
+
+
 def get_compiler_backend(mode=None) -> str:
     # OOT platforms provide their own compile backend.
     if current_platform.is_out_of_tree():
