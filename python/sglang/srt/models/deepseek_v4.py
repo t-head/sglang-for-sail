@@ -6666,6 +6666,7 @@ def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
     *,
     mxfp_checkpoint: bool = False,
+    w8a8_checkpoint: bool = False,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending_weights: dict[str, torch.Tensor] = {}
     pending_scales: dict[str, tuple[str, torch.Tensor]] = {}
@@ -6716,9 +6717,9 @@ def _dequant_fp8_wo_a_streaming(
             raise ValueError(f"{prefix}: quantized wo_a weight is missing its scale")
         yield f"{prefix}.weight", weight
     for prefix, (suffix, scale) in pending_scales.items():
-        # A standalone legacy weight_scale is consumed by the model loader.
-        # MXFP pairs have already been validated above.
-        if suffix == "weight_scale":
+        # Legacy loaders can consume a standalone weight_scale. In W8A8
+        # this tensor is a block scale and must be paired with its weight.
+        if suffix == "weight_scale" and not w8a8_checkpoint:
             yield f"{prefix}.{suffix}", scale
             continue
         raise ValueError(f"{prefix}: wo_a scale is missing its weight")
@@ -6778,7 +6779,11 @@ def _prepare_deepseek_v4_weights(
         return weights
     if quant_config is not None and quant_config.get_name() == "quark":
         weights = _rename_quark_fp8_block_scales(weights)
-    return _dequant_fp8_wo_a_streaming(weights, mxfp_checkpoint=mxfp_checkpoint)
+    return _dequant_fp8_wo_a_streaming(
+        weights,
+        mxfp_checkpoint=mxfp_checkpoint,
+        w8a8_checkpoint=isinstance(quant_config, W8A8Int8Config),
+    )
 
 
 def _rename_quark_fp8_block_scales(
