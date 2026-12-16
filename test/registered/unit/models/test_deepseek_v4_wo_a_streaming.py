@@ -36,7 +36,7 @@ def expected_bf16(weight, scale):
 
 class TestWoAStreamingScaleNames(CustomTestCase):
     def run_stream(self, entries):
-        return list(_dequant_fp8_wo_a_streaming(iter(entries)))
+        return list(_dequant_fp8_wo_a_streaming(iter(entries), w8a8_checkpoint=True))
 
     def assert_dequantized(self, out, name, weight, scale):
         self.assertEqual([n for n, _ in out], [name])
