@@ -206,6 +206,69 @@ class TestPPCommOverlap(CustomTestCase):
         self.assertEqual(logprob.output_top_logprobs_idx, [[1, 9]])
         self.assertEqual(logprob.output_token_ids_logprobs_val, [[-5.0, -6.0]])
 
+    def test_ordered_pp2_output_receive_waits_for_its_own_forward(self):
+        class Received(Exception):
+            pass
+
+        event = object()
+        for rank, size, ordered, depth, spec, enabled, expected in (
+            (0, 2, False, 0, False, True, True),
+            (1, 2, True, 0, False, True, True),
+            (1, 2, False, 0, False, True, False),
+            (2, 3, True, 0, False, True, False),
+            (1, 2, True, 1, False, True, False),
+            (1, 2, True, 0, True, True, False),
+            (1, 2, True, 0, False, False, False),
+        ):
+            waits = []
+
+            def recv():
+                raise Received
+
+            scheduler = _make_scheduler(
+                pp_group=SimpleNamespace(
+                    is_first_rank=rank == 0, is_last_rank=rank == size - 1
+                ),
+                pp_comm_stream_ctx=nullcontext(),
+                device_module=SimpleNamespace(
+                    current_stream=lambda: SimpleNamespace(wait_event=waits.append)
+                ),
+                enable_pp_last_stage_stream_ordering=ordered,
+                _pp_spec_relay=spec,
+                launch_event=event,
+                _pp_recv_dict_from_prev_stage=recv,
+                _pp_send_output_to_next_stage=lambda *args: [],
+            )
+            parallel = SimpleNamespace(
+                pp_size=size, pp_rank=rank, pp_async_batch_depth=depth
+            )
+            with (
+                self.subTest(
+                    rank=rank,
+                    size=size,
+                    ordered=ordered,
+                    depth=depth,
+                    spec=spec,
+                    enabled=enabled,
+                ),
+                patch.object(pp_mod, "_is_npu", False),
+                patch.object(pp_mod, "get_parallel", return_value=parallel),
+                pp_mod.envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(False),
+                pp_mod.envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(
+                    enabled
+                ),
+                self.assertRaises(Received),
+            ):
+                scheduler._pp_send_recv_and_preprocess_output_tensors(
+                    0,
+                    0,
+                    [SimpleNamespace(forward_mode=ForwardMode.DECODE)],
+                    [],
+                    deque(),
+                    None,
+                )
+            self.assertEqual(waits, [event] if expected else [])
+
     def test_npu_pp2_outputs_match_across_paired_and_one_sided_transfers(self):
         """Output receives during graph replay must avoid model collectives,
         while paired and one-sided peers agree on every transmitted tensor.

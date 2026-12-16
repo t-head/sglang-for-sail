@@ -38,5 +38,6 @@ variants:
   default:
     precision: mxfp4
     extra_env:
-      # Finish the last PP stage's graph before the next TP all-gather.
+      # Order each stage's output all-gather after its own forward graph.
       SGLANG_PP_LAST_STAGE_STREAM_ORDERING: "1"
+      SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD: "1"

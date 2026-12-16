@@ -863,8 +863,8 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
-    # PP rank 0 posts its output recv only after its own forward. Enable it if PP
-    # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
+    # Post rank 0 output receives after forward for kernels needing every SM.
+    # In PP2 the last stage also waits if last-stage ordering is enabled.
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
     # Order the last PP stage's next-slot schedule-stream work after the prior
     # forward launch. This is opt-in until the ordering change is generalized.

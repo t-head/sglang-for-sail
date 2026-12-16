@@ -2082,7 +2082,17 @@ class SchedulerPPMixin:
                 if (
                     envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
                     and get_parallel().pp_async_batch_depth == 0
-                    and self.pp_group.is_first_rank
+                    and (
+                        self.pp_group.is_first_rank
+                        # In PP2, the last stage also receives the relayed
+                        # output. Its TP all-gather must not race the current
+                        # graph. The next-slot wait comes too late for this.
+                        or (
+                            get_parallel().pp_size == 2
+                            and self.pp_group.is_last_rank
+                            and self.enable_pp_last_stage_stream_ordering
+                        )
+                    )
                     and not self._pp_spec_relay
                     and self.launch_event is not None
                 ):
