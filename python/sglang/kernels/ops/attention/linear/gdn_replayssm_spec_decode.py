@@ -1305,6 +1305,8 @@ def gdn_replayssm_spec_decode(
                 query_start_loc.shape[0] - 1,
                 impl="replayssm",
                 seqlen=max_spec_len,
+                launch_mode=launch_mode,
+                max_spec_len=max_spec_len,
                 ring=d_cache,
             ):
                 return pla_mod.gdn_replayssm_spec_decode(
@@ -1372,6 +1374,8 @@ def gdn_replayssm_spec_decode(
         batch_size,
         impl="replayssm",
         seqlen=max_spec_len,
+        launch_mode=launch_mode,
+        max_spec_len=max_spec_len,
         ring=d_cache,
     ):
         if launch_mode in ("both", "flush"):
@@ -1564,6 +1568,9 @@ def commit_gdn_replayssm_circular(
     accept_lens: torch.Tensor,
     mamba_track_indices: torch.Tensor | None = None,
     mamba_steps_to_track: torch.Tensor | None = None,
+    # Optional provenance from the cursor update, for profiling only.
+    fold_every_commit: bool | None = None,
+    max_spec_len: int | None = None,
     null_block_id: int = -1,
 ) -> None:
     """Materialize circular history only for capacity and track rows.
@@ -1597,6 +1604,10 @@ def commit_gdn_replayssm_circular(
                 impl="replayssm",
                 commit_keys=k_cache,
                 scope="circular",
+                fold_every_commit=fold_every_commit,
+                max_spec_len=max_spec_len,
+                track_enabled=mamba_track_indices is not None
+                and mamba_steps_to_track is not None,
                 ring=d_cache,
             ):
                 pla_mod.commit_gdn_replayssm_circular(
@@ -1650,6 +1661,10 @@ def commit_gdn_replayssm_circular(
         impl="replayssm",
         commit_keys=k_cache,
         scope="circular",
+        fold_every_commit=fold_every_commit,
+        max_spec_len=max_spec_len,
+        track_enabled=mamba_track_indices is not None
+        and mamba_steps_to_track is not None,
         ring=d_cache,
     ):
         gdn_replayssm_compact_commit_kernel[grid](
@@ -1775,6 +1790,10 @@ def commit_gdn_replayssm_after_verify(
                 impl="replayssm",
                 commit_keys=spec_state.replayssm_k,
                 scope="after_verify",
+                fold_every_commit=fold_every_commit,
+                max_spec_len=max_spec_len,
+                track_enabled=mamba_track_indices is not None
+                and mamba_steps_to_track is not None,
                 ring=spec_state.replayssm_d,
             ):
                 pla_mod.commit_gdn_replayssm_after_verify(
@@ -1831,6 +1850,8 @@ def commit_gdn_replayssm_after_verify(
         accept_lens=accept_lens,
         mamba_track_indices=mamba_track_indices,
         mamba_steps_to_track=mamba_steps_to_track,
+        fold_every_commit=fold_every_commit,
+        max_spec_len=max_spec_len,
         null_block_id=null_block_id,
     )
     # Roll back the active conv state and snapshot its interval-crossing window.

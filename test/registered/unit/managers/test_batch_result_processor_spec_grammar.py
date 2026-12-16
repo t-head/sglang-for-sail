@@ -7,12 +7,14 @@ token, so the over-drafted suffix is never committed to KV nor emitted.
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components import batch_result_processor
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -211,6 +213,31 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         self.assertEqual(predict_tokens, [[101, 102]])
         # No pre-claim: commit the full retained run (no -1 refund).
         self.assertEqual(req.kv.kv_committed_len, 2)
+
+    def test_nvtx_reuses_acceptance_before_grammar_truncation(self):
+        for enabled, detail in ((False, True), (True, False), (True, True)):
+            req = _make_req(terminate_after=2)
+            batch = _FakeBatch([req])
+            batch.forward_iter = 42
+            result = _make_result(4, [3], [201, 202, 203, 0])
+            with (
+                patch.object(batch_result_processor, "_PROFILE_ACCEPTANCE", enabled),
+                envs.SGLANG_PROFILE_NVTX_PRINT_SEQLEN.override(detail),
+                patch.object(torch.cuda.nvtx, "mark") as mark,
+            ):
+                tokens = _make_processor()._resolve_spec_v2_tokens(
+                    result, batch, [True]
+                )
+            self.assertEqual(tokens, [[201, 202]])
+            if enabled:
+                tag = (
+                    "[FW_SPEC] op:accept,forward_iter:42,batch_size:1,accepted_tokens:3"
+                )
+                mark.assert_called_once_with(
+                    tag + (",accept_lens:[3]" if detail else "")
+                )
+            else:
+                mark.assert_not_called()
 
     def test_resolve_keeps_all_when_grammar_not_terminated(self):
         req = _make_req(terminate_after=99)

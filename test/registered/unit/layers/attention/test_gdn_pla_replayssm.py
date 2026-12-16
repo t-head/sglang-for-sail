@@ -321,11 +321,14 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 self.assertIn(f"batch_size:2,head_dim_qk:{k},head_dim_v:64", tag)
                 self.assertIn("num_heads_qk:2,num_heads_v:4", tag)
                 self.assertIn("state_dtype:torch.float32,seqlen_q:3,cache_len:8", tag)
+                self.assertIn("launch_mode:verify,max_spec_len:3", tag)
             fallback.assert_called_once()
             gdn_mod.commit_gdn_replayssm_after_verify(**_make_after_verify_inputs())
             tag = marker.call_args.args[0]
             self.assertIn("op:commit,type:D,spec:1,backend:pla,impl:replayssm", tag)
             self.assertIn("cache_len:16,num_layers:2", tag)
+            self.assertIn("fold_every_commit:1,track_enabled:1", tag)
+            self.assertNotIn("max_spec_len:", tag)
             self.assertNotIn("seqlen_q:", tag)
             with (
                 patch.object(
@@ -344,6 +347,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 "op:commit,type:D,spec:1,backend:triton,impl:replayssm",
                 marker.call_args.args[0],
             )
+            self.assertIn("track_enabled:0", marker.call_args.args[0])
+            self.assertNotIn("fold_every_commit:", marker.call_args.args[0])
             self.assertEqual(marker.call_count, 4)
             self.assertEqual(marker.return_value.__exit__.call_count, 4)
 

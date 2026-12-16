@@ -1,4 +1,4 @@
-"""FW_GDN ranges at resolved launches. Never read device values for profiling."""
+"""FW_GDN ranges at resolved launches. Use host metadata only. No extra kernels, D2H or device sync."""
 
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -69,6 +69,10 @@ def gdn_range(
     ring=None,
     commit_keys=None,
     scope=None,
+    launch_mode=None,
+    max_spec_len=None,
+    fold_every_commit=None,
+    track_enabled=None,
     is_kda=False,
 ):
     if not _ENABLED or is_kda or state is None or not x.is_cuda:
@@ -117,6 +121,14 @@ def gdn_range(
         tag += f",num_layers:{state.shape[0]},dtype_source:d_cache"
     if scope is not None:
         tag += f",scope:{scope}"
+    if launch_mode is not None:
+        tag += f",launch_mode:{launch_mode}"
+    if max_spec_len is not None:
+        tag += f",max_spec_len:{max_spec_len}"
+    if fold_every_commit is not None:
+        tag += f",fold_every_commit:{int(fold_every_commit)}"
+    if track_enabled is not None:
+        tag += f",track_enabled:{int(track_enabled)}"
     if layer is not None:
         if getattr(layer, "activation", None) is not None:
             tag += f",hidden_act:{layer.activation}"
