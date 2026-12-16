@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '0 16 * * *'
     - cron: '5 16 * * *'
+    - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
       target_ref:
@@ -36,11 +37,12 @@ permissions:
   contents: read
   pull-requests: read
 
-# Isolate Nightly dispatch queues per hardware pool across cron and manual/bot runs.
+# Keep the performance queue separate from both Nightly sanity pools.
 concurrency:
   group: >-
     ${{ (github.event_name == 'schedule' &&
-         (github.event.schedule == '5 16 * * *' && 'sglang-ppu-nightly-dispatch-810e' ||
+         (github.event.schedule == '0 18 * * *' && 'sglang-ppu-nightly-pd-perf' ||
+          github.event.schedule == '5 16 * * *' && 'sglang-ppu-nightly-dispatch-810e' ||
           'sglang-ppu-nightly-dispatch-m890')) ||
         (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-dispatch-810e') ||
         ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') &&
@@ -52,7 +54,8 @@ jobs:
   plan:
     if: >-
       github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
-      (github.event_name != 'schedule' || vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true')
+      (github.event_name != 'schedule' ||
+       (vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && github.event.schedule != '0 18 * * *'))
     runs-on: ubuntu-latest
     outputs:
       v0523: ${{ steps.refs.outputs.v0523 }}
@@ -137,3 +140,41 @@ jobs:
       PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
       PPU_CI_NOTIFY_SIGNING_SECRET: ${{ secrets.PPU_CI_NOTIFY_SIGNING_SECRET }}
       PPU_CI_NOTIFY_ROSTER_JSON: ${{ secrets.PPU_CI_NOTIFY_ROSTER_JSON }}
+
+  performance:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
+      github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
+      vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && vars.PPU_NIGHTLY_TARGET_REF != ''
+    uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v1.0.0
+    with:
+      tier: e2e_perf
+      target_ref: ${{ vars.PPU_NIGHTLY_TARGET_REF }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
+  performance-finish:
+    needs: performance
+    if: >-
+      always() && github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
+      github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
+      vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a configured target and completed performance evidence
+        env:
+          TARGET_REF: ${{ vars.PPU_NIGHTLY_TARGET_REF }}
+          JOB_RESULT: ${{ needs.performance.result }}
+          PERFORMANCE_RESULT: ${{ needs.performance.outputs.sanity-result }}
+        run: |
+          if [[ -z "$TARGET_REF" ]]; then
+            echo "::error::Set the PPU_NIGHTLY_TARGET_REF repository variable before running this workflow."
+            exit 1
+          fi
+          if [[ "$JOB_RESULT" != success || "$PERFORMANCE_RESULT" != success ]]; then
+            echo "::error::The PPU performance run did not produce successful evidence."
+            exit 1
+          fi
