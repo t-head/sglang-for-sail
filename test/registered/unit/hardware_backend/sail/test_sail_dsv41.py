@@ -15,6 +15,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.attention import flash_mla as sail_flash_mla
 from sglang.srt.hardware_backend.sail.dsv4 import config as sail_dsv4_config
 from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail_deep_select
+from sglang.srt.hardware_backend.sail.dsv4 import indexer as sail_dsv4_indexer
 from sglang.srt.hardware_backend.sail.dsv4 import kv_layout as sail_kv_layout
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -185,6 +186,33 @@ class TestSailDsv4DeepSelect(CustomTestCase):
             mock.patch.object(sail_deep_select, "wheel_available", return_value=True),
         ):
             self.assertFalse(sail_deep_select.is_sail_deep_select_supported())
+
+
+class TestSailDsv4Indexer(CustomTestCase):
+    def test_supports_sail_candidate_sparse_table_alignment(self):
+        pool_ok = SimpleNamespace(
+            index_pools={
+                1: SimpleNamespace(page_size=128),
+                2: SimpleNamespace(page_size=128),
+            }
+        )
+        pool_bad = SimpleNamespace(index_pools={1: SimpleNamespace(page_size=64)})
+        with (
+            mock.patch.object(sail_dsv4_indexer, "get_device_sm", return_value=80),
+            mock.patch.object(
+                sail_dsv4_indexer, "use_dsv41_int8_indexer", return_value=True
+            ),
+        ):
+            self.assertTrue(
+                sail_dsv4_indexer.supports_sail_candidate_sparse_table(
+                    pool_ok, index_n_heads=32, index_head_dim=128
+                )
+            )
+            self.assertFalse(
+                sail_dsv4_indexer.supports_sail_candidate_sparse_table(
+                    pool_bad, index_n_heads=32, index_head_dim=128
+                )
+            )
 
 
 if __name__ == "__main__":
