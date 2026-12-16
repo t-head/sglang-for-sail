@@ -306,6 +306,8 @@ def gemm_bf16_w12bit(
             return None
 
     x2d = x.reshape(m, k).contiguous()
+    if (x2d.data_ptr() % 16) != 0:
+        x2d = x2d.clone(memory_format=torch.contiguous_format)
     if (
         out is not None
         and n_pad == n

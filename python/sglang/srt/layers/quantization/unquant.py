@@ -48,7 +48,10 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_flags,
     get_lora,
+    get_model,
+    get_parallel,
     get_platform,
 )
 from sglang.srt.utils import (
@@ -208,6 +211,10 @@ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
 _is_ppu = is_sail()
 _SAIL_12BIT_PREPACK = None
 _SAIL_12BIT_ALLOC = None
+_SAIL_12BIT_MOE_PACK = None
+_SAIL_12BIT_MOE_FORWARD = None
+_SAIL_12BIT_MOE_UNPACK = None
+_SAIL_12BIT_MOE_TYPES = None
 
 
 def _get_sail_12bit_prepack():
@@ -230,6 +237,113 @@ def _get_sail_12bit_alloc():
 
         _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
     return _SAIL_12BIT_ALLOC
+
+
+def _get_sail_12bit_moe_pack():
+    global _SAIL_12BIT_MOE_PACK
+    if _SAIL_12BIT_MOE_PACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            pack_sail_12bit_moe_weights_inplace,
+        )
+
+        _SAIL_12BIT_MOE_PACK = pack_sail_12bit_moe_weights_inplace
+    return _SAIL_12BIT_MOE_PACK
+
+
+def _get_sail_12bit_moe_forward():
+    global _SAIL_12BIT_MOE_FORWARD
+    if _SAIL_12BIT_MOE_FORWARD is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            try_sail_12bit_moe_forward,
+        )
+
+        _SAIL_12BIT_MOE_FORWARD = try_sail_12bit_moe_forward
+    return _SAIL_12BIT_MOE_FORWARD
+
+
+def _get_sail_12bit_moe_unpack():
+    global _SAIL_12BIT_MOE_UNPACK
+    if _SAIL_12BIT_MOE_UNPACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            unpack_sail_12bit_moe_weights,
+        )
+
+        _SAIL_12BIT_MOE_UNPACK = unpack_sail_12bit_moe_weights
+    return _SAIL_12BIT_MOE_UNPACK
+
+
+def _get_sail_12bit_moe_types():
+    global _SAIL_12BIT_MOE_TYPES
+    if _SAIL_12BIT_MOE_TYPES is None:
+        from sglang.srt.layers.moe.token_dispatcher.base import DispatchOutputChecker
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+        from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        _SAIL_12BIT_MOE_TYPES = (
+            DispatchOutputChecker,
+            TopKOutputChecker,
+            StandardCombineInput,
+        )
+    return _SAIL_12BIT_MOE_TYPES
+
+
+# Load formats whose loaders call ``process_weights_after_loading`` BEFORE
+# populating parameter data via ``.data.copy_()`` or RDMA transfer.
+_SAIL_12BIT_PRELOAD_UNSAFE_FORMATS = frozenset(
+    {
+        "sharded_state",
+        "presharded",
+        "remote",
+        "remote_instance",
+        "rdma",
+        "ipc_cache",
+    }
+)
+
+
+def _sail_12bit_preload_hook_unsafe() -> bool:
+    try:
+        load_format = get_model().load_format
+    except (ValueError, AttributeError):
+        return False
+    if load_format is None:
+        return False
+    fmt = getattr(load_format, "value", load_format)
+    return str(fmt).lower() in _SAIL_12BIT_PRELOAD_UNSAFE_FORMATS
+
+
+def _sail_12bit_moe_runtime_allowed() -> bool:
+    if _sail_12bit_preload_hook_unsafe():
+        return False
+    try:
+        if get_parallel().dwdp_size > 1:
+            return False
+    except (ValueError, RuntimeError, AttributeError):
+        pass
+    try:
+        lora = get_lora()
+        if lora.enable_lora or lora.lora_paths:
+            return False
+    except ValueError:
+        pass
+    try:
+        exec_cfg = get_exec()
+        if (
+            exec_cfg.moe.enable_eplb
+            or exec_cfg.moe.enable_paged_experts
+            or exec_cfg.offload.cpu_offload_gb > 0
+            or exec_cfg.offload.offload_group_size > 0
+            or exec_cfg.graph.enable_torch_compile
+        ):
+            return False
+    except (ValueError, AttributeError):
+        pass
+    try:
+        if get_flags().capture.enable_torch_compile:
+            return False
+    except (ValueError, AttributeError):
+        pass
+    return True
 
 
 def _try_ppu_12bit_bf16_gemm(
@@ -1251,6 +1365,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if (
             _is_ppu
             and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+            and not _sail_12bit_preload_hook_unsafe()
             and type(layer.weight.data) is torch.Tensor
             and layer.weight.is_cuda
             and layer.weight.dtype == torch.bfloat16
@@ -1538,6 +1653,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # Set by process_weights_after_loading when w13 rows are permuted to
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
         self.w13_swiglu_interleaved = False
+        self._has_sail_12bit_moe = False
 
     def create_weights(
         self,
@@ -1704,6 +1820,37 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
         prepare_gluon_moe_weights(layer)
+        runner_backend = self.get_moe_runner_backend(layer)
+        moe_cfg = getattr(self, "moe_runner_config", None) or getattr(
+            layer, "moe_runner_config", None
+        )
+        if (
+            _is_ppu
+            and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+            and moe_cfg is not None
+            and runner_backend is not None
+            and (runner_backend.is_triton() or runner_backend.is_deep_gemm())
+            and not self.use_flashinfer_cutlass
+            and not self.use_flashinfer_trtllm_moe
+            and self._aiter_runner is None
+            and getattr(layer, "_gluon_moe_backend", None) is None
+            and get_moe_a2a_backend().is_none()
+            and _sail_12bit_moe_runtime_allowed()
+            and not self.w13_swiglu_interleaved
+            and not hasattr(layer, "inference_moe_w13_interleaved")
+            and getattr(layer, "w13_weight_bias", None) is None
+            and getattr(layer, "w2_weight_bias", None) is None
+            and moe_cfg.activation == "silu"
+            and moe_cfg.is_gated
+            and not moe_cfg.no_combine
+            and moe_cfg.gemm1_alpha is None
+            and moe_cfg.gemm1_clamp_limit is None
+            and moe_cfg.swiglu_limit is None
+        ):
+            _get_sail_12bit_moe_pack()(layer)
+        self._has_sail_12bit_moe = (
+            getattr(layer.w13_weight, "_sail_12bit_moe", None) is not None
+        )
         return
 
     def _maybe_interleave_w13_for_fused_swiglu(self, layer: torch.nn.Module) -> None:
@@ -2050,6 +2197,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     # (pre-existing behavior); under torch.compile the dedicated
     # fused_moe_forward_native is installed instead via this hook.
     def _torch_compile_forward(self, num_tokens: int) -> Optional[Callable]:
+        if getattr(self, "_has_sail_12bit_moe", False):
+            # Raw BF16 weights may have been released in favor of 12-bit packed
+            # weights; keep forward_cuda so the 12-bit kernel or unpack runs.
+            return None
         # torch.compile on this layer only pays off at bs=1; keep the
         # optimized dispatch otherwise.
         if num_tokens == 1:
@@ -2066,11 +2217,49 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
         x = dispatch_output.hidden_states
+        w13_weight = layer.w13_weight
+        w2_weight = layer.w2_weight
+
+        if (
+            _is_ppu
+            and getattr(w13_weight, "_sail_12bit_moe", None) is not None
+            and getattr(w2_weight, "_sail_12bit_moe", None) is not None
+        ):
+            (
+                DispatchOutputChecker,
+                TopKOutputChecker,
+                StandardCombineInput,
+            ) = _get_sail_12bit_moe_types()
+            if (
+                not torch.compiler.is_compiling()
+                and not x.requires_grad
+                and DispatchOutputChecker.format_is_standard(dispatch_output)
+                and dispatch_output.hidden_states_scale is None
+                and TopKOutputChecker.format_is_standard(dispatch_output.topk_output)
+            ):
+                topk_output = dispatch_output.topk_output
+                cfg = self.moe_runner_config
+                out_12bit = _get_sail_12bit_moe_forward()(
+                    x,
+                    w13_weight,
+                    w2_weight,
+                    topk_output.topk_weights,
+                    topk_output.topk_ids,
+                    activation=cfg.activation,
+                    is_gated=cfg.is_gated,
+                    no_combine=cfg.no_combine,
+                    apply_router_weight_on_input=cfg.apply_router_weight_on_input,
+                    routed_scaling_factor=cfg.routed_scaling_factor,
+                    gemm1_alpha=cfg.gemm1_alpha,
+                    gemm1_clamp_limit=cfg.gemm1_clamp_limit,
+                    swiglu_limit=cfg.swiglu_limit,
+                )
+                if out_12bit is not None:
+                    return StandardCombineInput(hidden_states=out_12bit)
+            w13_weight, w2_weight = _get_sail_12bit_moe_unpack()(w13_weight, w2_weight)
 
         backend = self.runner.runner_backend
         if backend.is_deep_gemm():
-            w13_weight = layer.w13_weight
-            w2_weight = layer.w2_weight
             from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 
             # Only use_fp8=False when SGLANG_DEEPEP_BF16_DISPATCH is true,
@@ -2093,8 +2282,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
             quant_info = FlashInferCutlassMoeQuantInfo(
                 quant_type="bf16",
-                w13_weight=layer.w13_weight,
-                w2_weight=layer.w2_weight,
+                w13_weight=w13_weight,
+                w2_weight=w2_weight,
                 output_dtype=x.dtype,
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
@@ -2108,8 +2297,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             )
 
             quant_info = FlashInferTrtllmBf16MoeQuantInfo(
-                gemm1_weights=layer.w13_weight,
-                gemm2_weights=layer.w2_weight,
+                gemm1_weights=w13_weight,
+                gemm2_weights=w2_weight,
                 global_num_experts=layer.num_experts,
                 local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
                 gemm1_clamp_limit=getattr(layer, "step_bf16_clamp_limit", None),
@@ -2123,16 +2312,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 )
 
                 quant_info = AiterMoeQuantInfo(
-                    w13_weight=layer.w13_weight,
-                    w2_weight=layer.w2_weight,
+                    w13_weight=w13_weight,
+                    w2_weight=w2_weight,
                     expert_mask=layer.dispatcher.expert_mask_gpu,
                     swiglu_limit=aiter_swiglu_oai_limit(self.moe_runner_config) or 0.0,
                 )
                 return self._aiter_runner.run(dispatch_output, quant_info)
 
             quant_info = TritonMoeQuantInfo(
-                w13_weight=layer.w13_weight,
-                w2_weight=layer.w2_weight,
+                w13_weight=w13_weight,
+                w2_weight=w2_weight,
                 b13=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
                 fuse_swiglu_interleaved=self.w13_swiglu_interleaved,
