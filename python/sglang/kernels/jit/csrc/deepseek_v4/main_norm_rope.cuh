@@ -287,9 +287,25 @@ struct FusedKNormRopeFlashMLAParams {
   uint32_t num_q_heads = 0;
 };
 
+// SAIL's fmaf (and __fmaf_rn) is not fused: it rounds the product before the add, so the
+// bitwise contract with the torch reference needs the double-precision emulation.
+SGL_DEVICE float sgl_fmaf(float x, float y, float z) {
+#if defined(USE_SAIL) || defined(__HGGCCC__)
+  return static_cast<float>(static_cast<double>(x) * static_cast<double>(y) + static_cast<double>(z));
+#else
+  return fmaf(x, y, z);
+#endif
+}
+
 // The V4.1 K RoPE with its fma pinned, so the two K kernels below round it the same way.
 SGL_DEVICE fp32x2_t v41_rope_pair(float x_real, float x_imag, float freq_real, float freq_imag) {
+#if defined(USE_SAIL) || defined(__HGGCCC__)
+  // On SAIL the reference's complex multiply fuses the second product into the add for
+  // the imaginary part, so keep its order and emulate both fused ops with sgl_fmaf.
+  return {sgl_fmaf(x_real, freq_real, -(x_imag * freq_imag)), sgl_fmaf(x_imag, freq_real, x_real * freq_imag)};
+#else
   return {fmaf(x_real, freq_real, -(x_imag * freq_imag)), fmaf(x_real, freq_imag, x_imag * freq_real)};
+#endif
 }
 
 template <
@@ -964,7 +980,7 @@ struct FusedQIndexerRopeHadamardFp4QuantParams {
   void* __restrict__ q_fp4;
   int32_t* __restrict__ q_sf;
   const void* __restrict__ weight;
-  float* __restrict__ weights_out;
+  void* __restrict__ weights_out;
   float weight_scale;
   const float* __restrict__ freqs_cis;
   const void* __restrict__ positions;
@@ -972,7 +988,7 @@ struct FusedQIndexerRopeHadamardFp4QuantParams {
   uint32_t num_heads;
 };
 
-template <typename DType, typename PosT, bool kUsePDL>
+template <typename DType, typename PosT, bool kUsePDL, typename WeightT = float>
 Q_KERNEL void
 fused_q_indexer_rope_hadamard_fp4_quant(const __grid_constant__ FusedQIndexerRopeHadamardFp4QuantParams params) {
   using namespace device;
@@ -1074,7 +1090,11 @@ fused_q_indexer_rope_hadamard_fp4_quant(const __grid_constant__ FusedQIndexerRop
       local_max = math::max(local_max, math::abs(data[i]));
     }
     local_max = warp::reduce_max<8>(local_max);
+#if defined(USE_SAIL) || defined(__HGGCCC__)
+    const auto scale_raw = fmaxf(local_max / 6.0f, 1e-4f);
+#else
     const auto scale_raw = fmaxf(1e-4f, local_max) / 6.0f;
+#endif
     const auto scale_ue8m0 = static_cast<uint8_t>(cast_to_ue8m0(scale_raw));
     const auto inv_scale = inv_scale_ue8m0(scale_ue8m0);
     const uint8_t packed0 = quant_fp4_e2m1(data[0] * inv_scale) | (quant_fp4_e2m1(data[1] * inv_scale) << 4);
@@ -1085,14 +1105,14 @@ fused_q_indexer_rope_hadamard_fp4_quant(const __grid_constant__ FusedQIndexerRop
     if ((lane_id & 7) == 0) {
       reinterpret_cast<uint8_t*>(params.q_sf + work_id)[lane_id >> 3] = scale_ue8m0;
     }
-    params.weights_out[work_id] = weight_val * params.weight_scale;
+    static_cast<WeightT*>(params.weights_out)[work_id] = cast<WeightT>(weight_val * params.weight_scale);
   }
 }
 
-template <typename DType, bool kUsePDL>
+template <typename DType, bool kUsePDL, typename WeightT = float>
 struct FusedQIndexerRopeHadamardFp4QuantKernel {
   template <typename PosT>
-  static constexpr auto kernel = fused_q_indexer_rope_hadamard_fp4_quant<DType, PosT, kUsePDL>;
+  static constexpr auto kernel = fused_q_indexer_rope_hadamard_fp4_quant<DType, PosT, kUsePDL, WeightT>;
 
   static void forward(
       const tvm::ffi::TensorView q_input,
@@ -1125,7 +1145,7 @@ struct FusedQIndexerRopeHadamardFp4QuantKernel {
         .verify(q_fp4);
     TensorMatcher({B, H}).with_dtype<int32_t>().with_device(device_).verify(q_sf);
     TensorMatcher({B, H}).with_dtype<DType>().with_device(device_).verify(weight);
-    TensorMatcher({B, H, 1}).with_dtype<float>().with_device(device_).verify(weights_out);
+    TensorMatcher({B, H, 1}).with_dtype<WeightT>().with_device(device_).verify(weights_out);
     TensorMatcher({-1, kRopeDim}).with_dtype<float>().with_device(device_).verify(freqs_cis);
     auto pos_dtype = SymbolicDType{};
     TensorMatcher({B}).with_dtype<int32_t, int64_t>(pos_dtype).with_device(device_).verify(positions);
@@ -1145,7 +1165,7 @@ struct FusedQIndexerRopeHadamardFp4QuantKernel {
         .q_fp4 = q_fp4.data_ptr(),
         .q_sf = static_cast<int32_t*>(q_sf.data_ptr()),
         .weight = weight.data_ptr(),
-        .weights_out = static_cast<float*>(weights_out.data_ptr()),
+        .weights_out = weights_out.data_ptr(),
         .weight_scale = static_cast<float>(weight_scale),
         .freqs_cis = static_cast<const float*>(freqs_cis.data_ptr()),
         .positions = positions.data_ptr(),
