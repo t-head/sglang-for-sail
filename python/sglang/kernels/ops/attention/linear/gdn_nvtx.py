@@ -1,4 +1,4 @@
-"""GDN operator ranges and dispatch marks at resolved launches. Use host metadata only. No extra kernels, D2H or device sync."""
+"""OperatorsForge GDN ranges at resolved launches. Use host metadata only. No extra kernels, D2H or device sync."""
 
 import os
 from contextlib import nullcontext
@@ -23,7 +23,7 @@ def profile_gdn_layer(fn):
 
     @wraps(fn)
     def wrapped(self, layer, forward_batch, *args, **kwargs):
-        token = _LAYER.set((layer, forward_batch.forward_mode))
+        token = _LAYER.set(layer)
         try:
             return fn(self, layer, forward_batch, *args, **kwargs)
         finally:
@@ -80,11 +80,6 @@ def _operator_tag(op, impl, x, state, batch, heads, seqlen, offsets, ring, layer
     ssm = _DTYPES.get(state.dtype)
     if not dtype or not ssm:
         return None
-    if op == "commit":
-        return (
-            f"[GDN_COMMIT] batch_size:{batch},num_layers:{state.shape[0]},"
-            f"dtype:{dtype},ssm_dtype:{ssm},replayssm_cache_len:{ring.shape[-2]}"
-        )
     if op in ("prefill", "draft_extend"):
         if offsets is None:
             return None
@@ -123,42 +118,23 @@ def gdn_range(
     offsets=None,
     lengths=None,
     ring=None,
-    commit_keys=None,
-    scope=None,
     launch_mode=None,
-    max_spec_len=None,
-    fold_every_commit=None,
-    track_enabled=None,
     is_kda=False,
 ):
-    if not _ENABLED and not (_PLA_ENABLED and backend == "pla" and op != "commit"):
+    if is_kda or state is None or launch_mode == "flush":
         return _NO_RANGE
-    if is_kda or state is None or not x.is_cuda:
+    if op not in ("prefill", "decode", "verify"):
         return _NO_RANGE
-    context = _LAYER.get()
-    layer, mode = context if context is not None else (None, None)
-    if not _ENABLED:
-        return _pla_metadata(impl, layer, offsets)
+    if backend == "pla":
+        return _pla_metadata(impl, _LAYER.get(), offsets) if _PLA_ENABLED else _NO_RANGE
+    if not _ENABLED or backend != "triton" or not x.is_cuda:
+        return _NO_RANGE
 
-    # State is [..., HV, V, K]. Packed Q|K|V has no explicit head axis.
     hv, v, k = state.shape[-3:]
-    if commit_keys is not None:
-        heads = commit_keys.shape[-3]
-    elif heads is None:
+    if heads is None:
         heads = x.shape[-2] if x.ndim >= 3 else (x.shape[-1] - hv * v) // (2 * k)
-
-    phase = "P" if op == "prefill" else "D"
-    if phase == "P" and mode is not None and mode.is_draft_extend_v2():
-        op = "draft_extend"
-    spec = op in ("verify", "commit", "draft_extend")
-    tag = (
-        f"[GDN_DISPATCH] op:{op},type:{phase},spec:{int(spec)},backend:{backend},impl:{impl}"
-        f",batch_size:{batch},head_dim_qk:{k},head_dim_v:{v}"
-        f",num_heads_qk:{heads},num_heads_v:{hv},dtype:{x.dtype},state_dtype:{state.dtype}"
-    )
-    if phase == "P":
+    if op == "prefill":
         tokens = x.numel() // (heads * k)
-        tag += f",num_tokens:{tokens}"
         # A packed token count is not a per-request length. Ignore stale host mirrors.
         if isinstance(lengths, torch.Tensor) and lengths.device.type == "cpu":
             lengths = lengths.tolist()
@@ -169,41 +145,7 @@ def gdn_range(
             and sum(lengths) == tokens
         ):
             offsets = tuple(accumulate(lengths, initial=0))
-        if offsets is not None:
-            seqlen = max((b - a for a, b in zip(offsets, offsets[1:])), default=0)
-            if envs.SGLANG_PROFILE_NVTX_PRINT_SEQLEN.get():
-                tag += f",cu_seqlens_q:{list(offsets)}"
-    if seqlen is not None:
-        tag += f",seqlen_q:{seqlen}"
-    if ring is not None:
-        tag += f",cache_len:{ring.shape[-2]}"
-    if op == "commit":
-        tag += f",num_layers:{state.shape[0]},dtype_source:d_cache"
-    if scope is not None:
-        tag += f",scope:{scope}"
-    if launch_mode is not None:
-        tag += f",launch_mode:{launch_mode}"
-    if max_spec_len is not None:
-        tag += f",max_spec_len:{max_spec_len}"
-    if fold_every_commit is not None:
-        tag += f",fold_every_commit:{int(fold_every_commit)}"
-    if track_enabled is not None:
-        tag += f",track_enabled:{int(track_enabled)}"
-    if layer is not None:
-        if getattr(layer, "activation", None) is not None:
-            tag += f",hidden_act:{layer.activation}"
-        weight = getattr(layer, "conv_weights", None)
-        if isinstance(weight, torch.Tensor):
-            tag += f",conv_kdim:{weight.shape[-1]}"
-    # A point preserves the dispatch decision without timing the same launch twice.
-    torch.cuda.nvtx.mark(tag)
-    if backend == "pla":
-        return _NO_RANGE if op == "commit" else _pla_metadata(impl, layer, offsets)
-    if backend != "triton":
-        return _NO_RANGE
-    if launch_mode == "flush":
-        return torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
-    case = _operator_tag(op, impl, x, state, batch, heads, seqlen, offsets, ring, layer)
-    if case is None:
-        return torch.cuda.nvtx.range(f"[GDN_PARTIAL] op:{op},batch_size:{batch}")
-    return torch.cuda.nvtx.range(case)
+    case = _operator_tag(
+        op, impl, x, state, batch, heads, seqlen, offsets, ring, _LAYER.get()
+    )
+    return torch.cuda.nvtx.range(case) if case else _NO_RANGE

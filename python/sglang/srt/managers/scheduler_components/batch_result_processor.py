@@ -87,22 +87,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_PROFILE_ACCEPTANCE = envs.SGLANG_PROFILE_NVTX.get() and (
-    torch.version.cuda is not None or torch.version.hip is not None
-)
-
-
-def _mark_spec_acceptance(forward_iter: Optional[int], accept_lens: List[int]) -> None:
-    # Reuse the CPU result, including bonus tokens. Overlap may already be
-    # executing the next batch, so identify this result by its own iteration.
-    tag = (
-        f"[FW_SPEC] op:accept,forward_iter:{forward_iter},batch_size:{len(accept_lens)}"
-        f",accepted_tokens:{sum(accept_lens)}"
-    )
-    if envs.SGLANG_PROFILE_NVTX_PRINT_SEQLEN.get():
-        tag += f",accept_lens:{accept_lens}"
-    torch.cuda.nvtx.mark(tag)
-
 
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     """Return the padded per-request width in flattened speculative output."""
@@ -980,8 +964,6 @@ class SchedulerBatchResultProcessor:
 
         next_token_ids = result.next_token_ids.tolist()
         accept_lens = result.accept_lens.tolist()
-        if _PROFILE_ACCEPTANCE:
-            _mark_spec_acceptance(batch.forward_iter, accept_lens)
         stride = _get_speculative_output_stride(result)
         num_non_draft = result.num_non_draft_tokens_per_req
         result.num_correct_drafts_per_req_cpu = [

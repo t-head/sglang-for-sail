@@ -1306,7 +1306,6 @@ def gdn_replayssm_spec_decode(
                 impl="replayssm",
                 seqlen=max_spec_len,
                 launch_mode=launch_mode,
-                max_spec_len=max_spec_len,
                 ring=d_cache,
             ):
                 return pla_mod.gdn_replayssm_spec_decode(
@@ -1375,7 +1374,6 @@ def gdn_replayssm_spec_decode(
         impl="replayssm",
         seqlen=max_spec_len,
         launch_mode=launch_mode,
-        max_spec_len=max_spec_len,
         ring=d_cache,
     ):
         if launch_mode in ("both", "flush"):
@@ -1568,9 +1566,6 @@ def commit_gdn_replayssm_circular(
     accept_lens: torch.Tensor,
     mamba_track_indices: torch.Tensor | None = None,
     mamba_steps_to_track: torch.Tensor | None = None,
-    # Optional provenance from the cursor update, for profiling only.
-    fold_every_commit: bool | None = None,
-    max_spec_len: int | None = None,
     null_block_id: int = -1,
 ) -> None:
     """Materialize circular history only for capacity and track rows.
@@ -1595,38 +1590,23 @@ def commit_gdn_replayssm_circular(
             print_info_once(
                 "USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_circular"
             )
-            with gdn_range(
-                "commit",
-                "pla",
-                d_cache,
-                checkpoint_state,
-                state_batch_indices.shape[0],
-                impl="replayssm",
-                commit_keys=k_cache,
-                scope="circular",
-                fold_every_commit=fold_every_commit,
-                max_spec_len=max_spec_len,
-                track_enabled=mamba_track_indices is not None
-                and mamba_steps_to_track is not None,
-                ring=d_cache,
-            ):
-                pla_mod.commit_gdn_replayssm_circular(
-                    checkpoint_state=checkpoint_state,
-                    d_cache=d_cache,
-                    k_cache=k_cache,
-                    g_cache=g_cache,
-                    d_residual_cache=d_residual_cache,
-                    k_residual_cache=k_residual_cache,
-                    state_batch_indices=state_batch_indices,
-                    replay_indices=replay_indices,
-                    write_pos=write_pos,
-                    cache_base=cache_base,
-                    is_flush=is_flush,
-                    accept_lens=accept_lens,
-                    mamba_track_indices=mamba_track_indices,
-                    mamba_steps_to_track=mamba_steps_to_track,
-                    null_block_id=null_block_id,
-                )
+            pla_mod.commit_gdn_replayssm_circular(
+                checkpoint_state=checkpoint_state,
+                d_cache=d_cache,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                d_residual_cache=d_residual_cache,
+                k_residual_cache=k_residual_cache,
+                state_batch_indices=state_batch_indices,
+                replay_indices=replay_indices,
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
+                accept_lens=accept_lens,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                null_block_id=null_block_id,
+            )
             return
         print_info_once(
             "PPU PLA does not support this GDN ReplaySSM commit config; "
@@ -1652,68 +1632,53 @@ def commit_gdn_replayssm_circular(
         stride_track = 0
         stride_steps = 0
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
-    with gdn_range(
-        "commit",
-        "triton",
-        d_cache,
+    gdn_replayssm_compact_commit_kernel[grid](
         checkpoint_state,
-        B,
-        impl="replayssm",
-        commit_keys=k_cache,
-        scope="circular",
-        fold_every_commit=fold_every_commit,
-        max_spec_len=max_spec_len,
-        track_enabled=mamba_track_indices is not None
-        and mamba_steps_to_track is not None,
-        ring=d_cache,
-    ):
-        gdn_replayssm_compact_commit_kernel[grid](
-            checkpoint_state,
-            d_cache,
-            k_cache,
-            g_cache,
-            d_residual_buf,
-            k_residual_buf,
-            state_batch_indices,
-            replay_indices,
-            write_pos,
-            cache_base,
-            is_flush,
-            accept_lens,
-            track_indices,
-            track_steps,
-            checkpoint_state.stride(1),
-            d_cache.stride(1),
-            k_cache.stride(1),
-            g_cache.stride(1),
-            d_residual_buf.stride(1),
-            k_residual_buf.stride(1),
-            checkpoint_state.stride(0),
-            d_cache.stride(0),
-            k_cache.stride(0),
-            g_cache.stride(0),
-            d_residual_buf.stride(0),
-            k_residual_buf.stride(0),
-            state_batch_indices.stride(0),
-            replay_indices.stride(0),
-            accept_lens.stride(0),
-            stride_track,
-            stride_steps,
-            H=H,
-            HV=HV,
-            K=K,
-            V=V,
-            BV=BV,
-            MAX_CACHE_LEN=max_cache_len,
-            NULL_BLOCK_ID=null_block_id,
-            HAS_TRACK=has_track,
-            HAS_RESIDUAL=has_residual,
-            num_warps=4,
-            num_stages=2,
-            STRIDE_WP=write_pos.stride(0),
-            STRIDE_CB=cache_base.stride(0),
-            STRIDE_FL=is_flush.stride(0),
-        )
+        d_cache,
+        k_cache,
+        g_cache,
+        d_residual_buf,
+        k_residual_buf,
+        state_batch_indices,
+        replay_indices,
+        write_pos,
+        cache_base,
+        is_flush,
+        accept_lens,
+        track_indices,
+        track_steps,
+        checkpoint_state.stride(1),
+        d_cache.stride(1),
+        k_cache.stride(1),
+        g_cache.stride(1),
+        d_residual_buf.stride(1),
+        k_residual_buf.stride(1),
+        checkpoint_state.stride(0),
+        d_cache.stride(0),
+        k_cache.stride(0),
+        g_cache.stride(0),
+        d_residual_buf.stride(0),
+        k_residual_buf.stride(0),
+        state_batch_indices.stride(0),
+        replay_indices.stride(0),
+        accept_lens.stride(0),
+        stride_track,
+        stride_steps,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BV=BV,
+        MAX_CACHE_LEN=max_cache_len,
+        NULL_BLOCK_ID=null_block_id,
+        HAS_TRACK=has_track,
+        HAS_RESIDUAL=has_residual,
+        num_warps=4,
+        num_stages=2,
+        STRIDE_WP=write_pos.stride(0),
+        STRIDE_CB=cache_base.stride(0),
+        STRIDE_FL=is_flush.stride(0),
+    )
     block = triton.next_power_of_2(max(1, B))
     _finish_gdn_replayssm_circular_fold_kernel[(1,)](
         write_pos,
@@ -1781,37 +1746,22 @@ def commit_gdn_replayssm_after_verify(
             print_info_once(
                 "USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_after_verify"
             )
-            with gdn_range(
-                "commit",
-                "pla",
-                spec_state.replayssm_d,
-                spec_state.temporal,
-                state_batch_indices.shape[0],
-                impl="replayssm",
-                commit_keys=spec_state.replayssm_k,
-                scope="after_verify",
+            pla_mod.commit_gdn_replayssm_after_verify(
+                spec_state=spec_state,
+                write_pos=write_pos,
+                cache_base=cache_base,
+                is_flush=is_flush,
+                state_batch_indices=state_batch_indices,
+                replay_indices=replay_indices,
+                accept_lens=accept_lens,
+                last_correct_step_indices=last_correct_step_indices,
                 fold_every_commit=fold_every_commit,
                 max_spec_len=max_spec_len,
-                track_enabled=mamba_track_indices is not None
-                and mamba_steps_to_track is not None,
-                ring=spec_state.replayssm_d,
-            ):
-                pla_mod.commit_gdn_replayssm_after_verify(
-                    spec_state=spec_state,
-                    write_pos=write_pos,
-                    cache_base=cache_base,
-                    is_flush=is_flush,
-                    state_batch_indices=state_batch_indices,
-                    replay_indices=replay_indices,
-                    accept_lens=accept_lens,
-                    last_correct_step_indices=last_correct_step_indices,
-                    fold_every_commit=fold_every_commit,
-                    max_spec_len=max_spec_len,
-                    mamba_track_indices=mamba_track_indices,
-                    mamba_steps_to_track=mamba_steps_to_track,
-                    src_indices_raw=src_indices_raw,
-                    null_block_id=null_block_id,
-                )
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+                src_indices_raw=src_indices_raw,
+                null_block_id=null_block_id,
+            )
             return
         print_info_once(
             "PPU PLA does not support this GDN ReplaySSM after-verify config; "
@@ -1850,8 +1800,6 @@ def commit_gdn_replayssm_after_verify(
         accept_lens=accept_lens,
         mamba_track_indices=mamba_track_indices,
         mamba_steps_to_track=mamba_steps_to_track,
-        fold_every_commit=fold_every_commit,
-        max_spec_len=max_spec_len,
         null_block_id=null_block_id,
     )
     # Roll back the active conv state and snapshot its interval-crossing window.
