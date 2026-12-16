@@ -49,20 +49,35 @@ def chunk_gated_delta_rule_fwd(
     o_chunk_indices: torch.LongTensor | None = None,
     out: Optional[torch.Tensor] = None,
     output_indices: Optional[torch.Tensor] = None,
+    *,
+    g_is_cumsum: bool = False,
+    use_fused_kkt_wu: bool = False,
+    output_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
 ):
-    g = chunk_local_cumsum(
-        g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
-    )
+    if not g_is_cumsum:
+        g = chunk_local_cumsum(
+            g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        )
 
-    # fused kkt + solve_tril + recompute_w_u
-    w, u, A = chunk_gated_delta_rule_fwd_intra(
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
+    if use_fused_kkt_wu:
+        from sglang.kernels.ops.attention.fla.gdn_chunk_kkt_solve_wu import (
+            gdn_chunk_kkt_solve_wu,
+        )
+
+        w, u = gdn_chunk_kkt_solve_wu(
+            k, v, g, beta, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        )
+        A = None
+    else:
+        # fused kkt + solve_tril + recompute_w_u
+        w, u, A = chunk_gated_delta_rule_fwd_intra(
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
 
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -76,18 +91,39 @@ def chunk_gated_delta_rule_fwd(
         inplace_update=inplace_update,
         chunk_offsets=chunk_offsets,
     )
-    o = chunk_fwd_o(
-        q=q,
-        k=k,
-        v=v_new,
-        h=h,
-        g=g,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=o_chunk_indices,
-        out=out,
-        output_indices=output_indices,
-    )
+    if output_norm is not None:
+        from sglang.kernels.ops.attention.gdn_chunk_output_gated_rmsnorm import (
+            chunk_output_gated_rmsnorm,
+        )
+
+        z, weight, eps = output_norm
+        o = chunk_output_gated_rmsnorm(
+            q,
+            k,
+            v_new,
+            h,
+            g,
+            z,
+            weight,
+            eps,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            out=out,
+        ).view_as(v)
+    else:
+        o = chunk_fwd_o(
+            q=q,
+            k=k,
+            v=v_new,
+            h=h,
+            g=g,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=o_chunk_indices,
+            out=out,
+            output_indices=output_indices,
+        )
     if SUPPRESS_LEVEL < 3:
         return g, o, A, None, h, None
     elif SUPPRESS_LEVEL >= 3:
@@ -106,7 +142,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @staticmethod
     # The kernels step initial_state's slots by its stride(0), so a strided
     # pool is read and updated in place; chunk_gated_delta_rule packs each slot.
-    @input_guard(keep_strides=("initial_state",))
+    @input_guard(keep_strides=("initial_state", "norm_out"))
     @autocast_custom_fwd
     def forward(
         ctx,
@@ -125,6 +161,10 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         chunk_offsets: Optional[torch.LongTensor] = None,
         out: Optional[torch.Tensor] = None,
         output_indices: Optional[torch.Tensor] = None,
+        g_is_cumsum: bool = False,
+        use_fused_kkt_wu: bool = False,
+        output_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+        norm_out: torch.Tensor | None = None,
     ):
         q_orig = q
         k_orig = k
@@ -132,6 +172,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)
+        if use_fused_kkt_wu:
+            # Gating already rounded beta to BF16; cast storage without recomputing sigmoid.
+            g, beta = g.float(), beta.float()
 
         # Caller-built tables (CUDA-graph capture) also serve chunk_fwd_o; without
         # them chunk_fwd_o derives its own for its token-count dependent chunk size.
@@ -152,8 +195,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             inplace_update=inplace_update,
             chunk_offsets=chunk_offsets,
             o_chunk_indices=o_chunk_indices,
-            out=out,
+            out=norm_out if output_norm is not None else out,
             output_indices=output_indices,
+            g_is_cumsum=g_is_cumsum,
+            use_fused_kkt_wu=use_fused_kkt_wu,
+            output_norm=output_norm,
         )
         return o.to(q.dtype), h
 
@@ -176,6 +222,11 @@ def chunk_gated_delta_rule(
     chunk_offsets: Optional[torch.LongTensor] = None,
     out: Optional[torch.Tensor] = None,
     output_indices: Optional[torch.Tensor] = None,
+    *,
+    g_is_cumsum: bool = False,
+    use_fused_kkt_wu: bool = False,
+    output_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+    norm_out: torch.Tensor | None = None,
 ):
     r"""
     Args:
@@ -246,6 +297,35 @@ def chunk_gated_delta_rule(
             cu_seqlens=cu_seqlens
         )
     """
+    fusion = g_is_cumsum or use_fused_kkt_wu or output_norm is not None
+    if fusion and (
+        cu_seqlens is None
+        or chunk_indices is None
+        or initial_state is None
+        or out is not None
+        or output_indices is not None
+    ):
+        raise ValueError(
+            "prefill fusion requires packed state/tables without mapped output"
+        )
+    if norm_out is not None:
+        if output_norm is None:
+            raise ValueError("norm_out is reserved for gated norm output")
+        operands = (q, k, v, g, beta, initial_state, cu_seqlens, chunk_indices)
+        if (
+            norm_out.shape != (q.shape[0] * q.shape[1], v.shape[2] * v.shape[3])
+            or norm_out.dtype != v.dtype
+            or norm_out.device != v.device
+            or not norm_out.is_contiguous()
+            or any(
+                torch._C._is_alias_of(norm_out, t)
+                for t in (*operands, *output_norm[:2])
+                if t is not None
+            )
+        ):
+            raise ValueError(
+                "norm_out requires independent contiguous gated norm output storage"
+            )
     assert q.dtype == k.dtype == v.dtype
     if (out is None) != (output_indices is None):
         raise ValueError("out and output_indices must be supplied together")
@@ -309,6 +389,8 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
     if initial_state is not None and not _has_packed_slots(initial_state):
+        if fusion:
+            raise ValueError("prefill fusion requires packed state slots")
         initial_state = initial_state.contiguous()
     o, h = ChunkGatedDeltaRuleFunction.apply(
         q,
@@ -326,6 +408,10 @@ def chunk_gated_delta_rule(
         chunk_offsets,
         out,
         output_indices,
+        g_is_cumsum,
+        use_fused_kkt_wu,
+        output_norm,
+        norm_out,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

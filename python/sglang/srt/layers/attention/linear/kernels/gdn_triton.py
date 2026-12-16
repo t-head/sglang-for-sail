@@ -356,14 +356,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
                     "mapped GDN MIS output requires the Triton chunk kernel"
                 )
             output_args = {"out": out, "output_indices": output_indices}
-        # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
-        graph_table_args = {}
-        if kwargs.get("chunk_indices") is not None:
-            graph_table_args = {
-                "chunk_indices": kwargs["chunk_indices"],
-                "chunk_offsets": kwargs["chunk_offsets"],
-            }
-
         if is_cpu():
             if not inplace_update:
                 raise NotImplementedError(
@@ -381,6 +373,37 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
 
+        graph_table_args = {}
+        fusion_args = {}
+        if (
+            kwargs.get("g_is_cumsum", False)
+            or kwargs.get("use_fused_kkt_wu", False)
+            or kwargs.get("output_norm") is not None
+        ):
+            output_norm = kwargs.get("output_norm")
+            norm_out = kwargs.get("linear_attn_output")
+            if output_norm is None or norm_out is None or not norm_out.is_contiguous():
+                norm_out = None
+            else:
+                norm_out = norm_out.view(q.shape[1], -1)
+            graph_table_args = {
+                "chunk_indices": kwargs["chunk_indices"],
+                "chunk_offsets": kwargs.get("chunk_offsets"),
+            }
+            use_qk_l2norm_in_kernel = not kwargs.get("qk_normalized", False)
+            fusion_args = {
+                "g_is_cumsum": kwargs.get("g_is_cumsum", False),
+                "use_fused_kkt_wu": kwargs.get("use_fused_kkt_wu", False),
+                "output_norm": output_norm,
+                "norm_out": norm_out,
+            }
+        elif kwargs.get("chunk_indices") is not None:
+            # Static tables of a CUDA-graph captured prefill (gdn_prefill_graph.py).
+            graph_table_args = {
+                "chunk_indices": kwargs["chunk_indices"],
+                "chunk_offsets": kwargs["chunk_offsets"],
+            }
+
         return chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -395,6 +418,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **inplace_update_args,
             **graph_table_args,
             **output_args,
+            **fusion_args,
         )
 
     def target_verify(
