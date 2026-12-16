@@ -1,5 +1,6 @@
 import base64
 import io
+import os
 import shlex
 import time
 from contextlib import ExitStack, contextmanager
@@ -33,10 +34,12 @@ def diffusion_server(spec, extra=()):
 
 @pytest.mark.parametrize("mode", ["t2v", "i2v"])
 def test_M16_hunyuanvideo15(mode, recipes, tmp_path):
-    import cv2
+    spec = recipes("M16")[mode]
+    cv2 = pytest.importorskip(
+        "cv2", reason="video validation needs an OpenCV build with FFmpeg"
+    )
     from openai import OpenAI
 
-    spec = recipes("M16")[mode]
     with diffusion_server(spec) as url, ExitStack() as files:
         client = OpenAI(base_url=url + "/v1", api_key="test", timeout=180)
         kwargs = {
@@ -88,6 +91,9 @@ def test_M16_hunyuanvideo15(mode, recipes, tmp_path):
 
 
 def _parallel_forward(rank, rendezvous):
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = "2"
     from sglang.multimodal_gen.runtime.distributed import parallel_state as dist
     from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
         prune_pipeline_stage,
