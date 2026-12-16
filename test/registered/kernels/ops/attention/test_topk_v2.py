@@ -64,6 +64,7 @@ register_ppu_ci(est_time={"sm89": 53, "sm80": 85}, suite="extra-test-1-gpu-ppu")
 PAGE_SIZE = 64  # c4 page size = 256 // 4
 PAGE_BITS = PAGE_SIZE.bit_length() - 1
 PAGE_MASK = PAGE_SIZE - 1
+SMALL_K_VALUES = (1, 2, 3, 4)
 MAX_PERMIT_ERROR = 5
 # The default top-k mode is exact, so CUDA pins the packed kernel to exact
 # (ROCm keeps the default tolerance).
@@ -227,7 +228,7 @@ def _run_dual(scores, seq_lens, page_table, inv_cpu, k):
     return transformed_raw, direct_raw
 
 
-@pytest.mark.parametrize("k", [1, 2, 3, 4])
+@pytest.mark.parametrize("k", SMALL_K_VALUES)
 @torch.inference_mode()
 def test_topk_v2_small_k_vector_padding(k: int) -> None:
     # A partial four-score vector contributes up to three padding NaNs. Cover
@@ -512,6 +513,10 @@ def _mode_check() -> None:
     persistent cluster pool (34 rows above the plan's smallest threshold); equal-value groups
     larger than the tie buffer included. FAST only promises a legal output."""
     mode = _topk_mode()
+    for small_k in SMALL_K_VALUES:
+        test_topk_v2_small_k_vector_padding(small_k)
+        test_topk_v2_small_k_streaming_padding(small_k)
+
     k = 2048
     for dist in NARROW_DISTRIBUTIONS:
         for batch, seq in [
@@ -642,6 +647,25 @@ def _run_ragged(scores, lengths, starts, offsets, k):
     return [
         [v - off[i] for v in row if v != -1] for i, row in enumerate(out.cpu().tolist())
     ]
+
+
+@pytest.mark.parametrize("k", SMALL_K_VALUES)
+@torch.inference_mode()
+def test_topk_v2_small_k_streaming_padding(k: int) -> None:
+    # Force streaming with one to three masked lanes before each ragged window.
+    length = 16385
+    row_starts = (1, 2, 3)
+    starts = torch.tensor(row_starts, dtype=torch.int32, device="cuda")
+    lengths = torch.full_like(starts, length)
+    scores = torch.full((len(row_starts), length + 3), torch.inf, device="cuda")
+    ramp = torch.arange(length, dtype=torch.float32, device="cuda")
+    for row, start in enumerate(row_starts):
+        scores[row, start : start + length] = ramp
+
+    selected = _run_ragged(scores, lengths, starts, starts + 1024, k)
+    expected = list(range(length - k, length))
+    for start, indices in zip(row_starts, selected):
+        assert sorted(indices) == expected, (k, start, indices)
 
 
 @pytest.mark.parametrize("k", [512, 1024, 2048])
