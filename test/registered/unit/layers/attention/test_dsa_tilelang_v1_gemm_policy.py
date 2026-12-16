@@ -6,7 +6,6 @@ lowered and no TileLang/device compiler is imported by these tests.
 
 import ast
 import copy
-import inspect
 import unittest
 from collections import Counter
 from enum import IntEnum
@@ -22,6 +21,15 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class _Policy(IntEnum):
     FullRow = 1
     FullCol = 2
+
+
+def _policy_cells(kernel):
+    # SM90-only cells may be unbound on SAIL. Read just the policy values.
+    cells = dict(zip(kernel.__code__.co_freevars, kernel.__closure__))
+    return {
+        name: cells[name].cell_contents
+        for name in ("threads", "H_per_block", "gemm_policy")
+    }
 
 
 class TestDSATileLangV1GemmPolicy(CustomTestCase):
@@ -46,6 +54,7 @@ class TestDSATileLangV1GemmPolicy(CustomTestCase):
         module = ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[]))
         namespace = {
             "is_sail": lambda: ppu,
+            "_is_sm90": False,
             "tilelang": SimpleNamespace(
                 math=SimpleNamespace(
                     next_power_of_2=lambda n: 1 << (n - 1).bit_length()
@@ -76,9 +85,7 @@ class TestDSATileLangV1GemmPolicy(CustomTestCase):
                 kernel = self.make_specialization(
                     ppu=True, heads=heads, dim=512, tail_dim=0, topk=2048
                 )
-                self.assertEqual(
-                    inspect.getclosurevars(kernel).nonlocals["threads"], 128
-                )
+                self.assertEqual(_policy_cells(kernel)["threads"], 128)
 
     def test_ppu_qk_and_pv_use_the_entire_thread_budget(self):
         cases = (
@@ -105,7 +112,7 @@ class TestDSATileLangV1GemmPolicy(CustomTestCase):
                     threads=requested,
                     topk=block_i * 2,
                 )
-                closure = inspect.getclosurevars(kernel).nonlocals
+                closure = _policy_cells(kernel)
                 self.assertEqual(closure["threads"], expected)
                 warps = expected // 32
                 m_warps = min(closure["H_per_block"] // 16, warps)
@@ -120,9 +127,7 @@ class TestDSATileLangV1GemmPolicy(CustomTestCase):
             kernel = self.make_specialization(
                 ppu=False, heads=8, dim=512, tail_dim=0, threads=threads
             )
-            self.assertEqual(
-                inspect.getclosurevars(kernel).nonlocals["threads"], threads
-            )
+            self.assertEqual(_policy_cells(kernel)["threads"], threads)
 
     def test_ppu_rejects_a_tile_without_an_m16n16_partition(self):
         with self.assertRaisesRegex(ValueError, "m16n16 partition"):
@@ -136,7 +141,7 @@ class TestDSATileLangV1GemmPolicy(CustomTestCase):
                         ppu=True, heads=heads, dim=dim, tail_dim=tail_dim
                     )
                     self.assertIs(
-                        inspect.getclosurevars(kernel).nonlocals["gemm_policy"],
+                        _policy_cells(kernel)["gemm_policy"],
                         _Policy.FullRow,
                     )
 
@@ -148,7 +153,7 @@ class TestDSATileLangV1GemmPolicy(CustomTestCase):
                         ppu=False, heads=heads, dim=dim, tail_dim=tail_dim
                     )
                     self.assertIs(
-                        inspect.getclosurevars(kernel).nonlocals["gemm_policy"],
+                        _policy_cells(kernel)["gemm_policy"],
                         _Policy.FullCol,
                     )
 

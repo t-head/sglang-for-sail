@@ -123,6 +123,7 @@ if compile_threads < 1:
 # makes hgcc fail outright, so the arch selection is left entirely to
 # PYTORCH_SAIL_ARCH (`ppu_10`, `ppu_15`, or a semicolon-separated list).
 sgl_kernel_cuda_flags = [
+    "-DSGL_KERNEL_SAIL=1",
     "-DNDEBUG",
     f"-DOPERATOR_NAMESPACE={operator_namespace}",
     "-O3",

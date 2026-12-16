@@ -30,7 +30,9 @@ class _PoolBudget(module.KVCacheConfigurator):
     ],
 )
 def test_replayssm_pool_and_budget(enabled, kda, gdn, expected):
-    params = Mock(is_kda=kda, layers=[0, 1], mamba_cache_per_req=1024)
+    params = Mock(
+        is_kda=kda, is_mamba2_ssd=False, layers=[0, 1], mamba_cache_per_req=1024
+    )
     params.replayssm_ring_bytes_per_req.return_value = 2048
     config = _PoolBudget()
     config.mambaish_config = NS(mamba2_cache_params=params)
@@ -73,7 +75,7 @@ def test_replayssm_pool_and_budget(enabled, kda, gdn, expected):
         ),
         patch.object(module, "HybridReqToTokenPool") as pool,
     ):
-        config._build_hybrid_req_pool(max_num_reqs=8, req_to_token_headroom=8)
+        config._build_hybrid_req_pool(max_num_reqs=8, req_to_token_row_width=4104)
         assert pool.call_args.kwargs["enable_linear_replayssm_spec"] is expected
         config._handle_max_mamba_cache(1.0)
     if expected:

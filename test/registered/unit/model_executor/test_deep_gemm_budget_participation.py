@@ -77,7 +77,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                     distributed=tp_size > 1,
                     cpu_group="tp-cpu" if launch_pp > 1 else "world-cpu",
                 )
-                budget.assert_called_once_with(2 << 30)
+                budget.assert_called_once_with(2 << 30, all_rank=True)
 
     def _world_reductions(
         self,

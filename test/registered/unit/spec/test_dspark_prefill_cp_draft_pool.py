@@ -60,6 +60,9 @@ class TestDSparkPrefillCPDraftPool(CustomTestCase):
         target_attn_tp = SimpleNamespace(world_size=1, rank_in_group=0)
         pp = SimpleNamespace(world_size=1, rank_in_group=0, is_last_rank=True)
         target_runner = SimpleNamespace(
+            model=SimpleNamespace(),
+            decode_graph_runner_cls=None,
+            capture_tail_hooks=[],
             model_config=SimpleNamespace(
                 hf_config=hf,
                 hf_text_config=hf,

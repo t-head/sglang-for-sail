@@ -30,6 +30,13 @@ namespace sglang {
 
 namespace kimi_k3 {
 
+inline dim3 get_masked_grid(uint32_t num_experts, uint32_t max_masked_m) {
+  constexpr uint32_t kBlocksTarget = 2048;
+  auto blocks_per_expert = (kBlocksTarget + num_experts - 1) / num_experts;
+  if (max_masked_m > 0 && blocks_per_expert > max_masked_m) blocks_per_expert = max_masked_m;
+  return dim3(blocks_per_expert, num_experts);
+}
+
 SGL_DEVICE float situ_tanhf(float x) {
 #if defined(__HGGC_ARCH__)
   return __ppu_tanhf(x);
@@ -691,7 +698,7 @@ struct SituAndMulMaskedPostQuantInt8Kernel {
     RuntimeCheck(num_threads <= 1024, "num_threads cannot exceed 1024 (hidden_dim must be <= 8192)");
 
     const auto grid_m = max_masked_m > 0 ? max_masked_m : num_tokens * topk;
-    LaunchKernel(get_masked_grid(num_experts, grid_m), num_threads, device.unwrap())  //
+    LaunchKernel(kimi_k3::get_masked_grid(num_experts, grid_m), num_threads, device.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);
   }
 };

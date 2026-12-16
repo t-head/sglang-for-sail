@@ -85,6 +85,7 @@ class TestQwenExpContextParallelRows(CustomTestCase):
             rms_norm_eps=1e-6,
         )
         with (
+            patch.object(qwen4_exp_mtp, "get_num_fused_shared_experts", return_value=0),
             patch.object(qwen4_exp_mtp, "Qwen4ExpModel"),
             patch.object(qwen4_exp_mtp, "ParallelLMHead"),
             patch.object(qwen4_exp_mtp, "LogitsProcessor"),
