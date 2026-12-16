@@ -34,3 +34,7 @@ def test_w4a8_opt_in_does_not_change_other_paths(sail, w4a8):
             assert method.use_deep_gemm_w4a8.fget(config) == (
                 use_deep_gemm and not sail
             )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
