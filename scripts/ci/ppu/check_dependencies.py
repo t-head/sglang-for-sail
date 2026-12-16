@@ -223,7 +223,11 @@ def walk_dev_sail(root, load):
         raise ValueError("The built SGLang wheel does not provide dev_sail")
     pending = [(Requirement("sglang[dev_sail]"), False)]
     pending.extend(
-        (Requirement(f"{n}=={v}"), False) for n, v in PINNED_ADDITIONS.items()
+        # runtime_base supplies blake3 with a lower bound. The legacy installer
+        # still pins it when the base image lacks the package.
+        (Requirement(f"{n}=={v}"), False)
+        for n, v in PINNED_ADDITIONS.items()
+        if n != "blake3"
     )
     visited = set()
     environment = default_environment()

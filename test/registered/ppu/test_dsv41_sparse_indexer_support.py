@@ -598,7 +598,13 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         )
         ast.fix_missing_locations(mod)
         exec(compile(mod, str(full_path), "exec"), full_ns)
-        full_ns["_deep_gemm_decode"](SimpleNamespace(token_to_kv_pool=None), inputs)
+        full_ns["_deep_gemm_decode"](
+            SimpleNamespace(
+                token_to_kv_pool=None,
+                selector=SimpleNamespace(paged_from_metadata=topk_meta),
+            ),
+            inputs,
+        )
         self.assertIsNone(paged_logits.call_args.kwargs["indices"])
         topk_meta.assert_called_once()
 
@@ -709,7 +715,14 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
             phys_blocks=MagicMock(),
             valid_lens=MagicMock(),
         )
-        backend = SimpleNamespace(token_to_kv_pool="pool")
+
+        def select_sparse(logits, valid_lens, outputs):
+            for blocks, out in outputs:
+                topk_sparse(logits, valid_lens, blocks, out)
+
+        backend = SimpleNamespace(
+            token_to_kv_pool="pool", selector=SimpleNamespace(sparse=select_sparse)
+        )
         with patch.dict(sys.modules, {int8_module.__name__: int8_module}):
             ns["consume_prefill_captured"](backend, inputs, published)
 
@@ -813,6 +826,11 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                         arange=Mock(return_value=columns), inf=float("inf")
                     ),
                     "get_platform": lambda: SimpleNamespace(is_sm90=True),
+                    "envs": SimpleNamespace(
+                        SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE=SimpleNamespace(
+                            get=lambda: False
+                        )
+                    ),
                     "is_sail": lambda: sail,
                     "DecodeScores": SimpleNamespace,
                     "PagedDecodeScores": SimpleNamespace,
@@ -1076,7 +1094,10 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         )
         full_out = FakeIntTensor([[-99] * 4, [-99] * 4])
         full_decode(
-            SimpleNamespace(token_to_kv_pool=None),
+            SimpleNamespace(
+                token_to_kv_pool=None,
+                selector=SimpleNamespace(paged_from_metadata=topk_from_meta),
+            ),
             SimpleNamespace(paged_metadata=metadata, out_page_indices=full_out),
         )
         self.assertEqual(full_out.data[0], [-1, -1, -1, -1])
@@ -1114,6 +1135,9 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         )
         sparse_out = FakeIntTensor([[-99] * 4, [-99] * 4])
         publisher = SimpleNamespace(
+            selector=SimpleNamespace(
+                paged_from_metadata=topk_from_meta, amax_blocks=amax_blocks
+            ),
             token_to_kv_pool=None,
             alt_stream=Mock(),
             topk_blocks=16,
@@ -1252,7 +1276,8 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         consume_prefill = load_sparse_method("consume_prefill", sparse_ns)
 
         backend = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(get_index_k_page_size=lambda _r: 128)
+            selector=Mock(),
+            token_to_kv_pool=SimpleNamespace(get_index_k_page_size=lambda _r: 128),
         )
         published = SimpleNamespace(
             ready="ev",

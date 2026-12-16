@@ -130,7 +130,7 @@ def test_ppu_fp4_verify_graph_mqa_schedule(
     mode = ForwardMode.TARGET_VERIFY
     reqs = torch.arange(2)
     seq = torch.tensor([6, 10], dtype=torch.int32)
-    backend._build_forward_metadata_cuda_graph(2, 4, reqs, seq, seq, mode, None)
+    backend._build_forward_metadata_cuda_graph(2, seq, mode)
     metadata = backend.forward_metadata
     schedule = metadata.paged_mqa_schedule_metadata
     assert isinstance(schedule, dsa_backend.SailPagedMQAMetadata)

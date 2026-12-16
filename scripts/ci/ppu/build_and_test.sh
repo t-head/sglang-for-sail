@@ -157,7 +157,8 @@ python3 "$checker" check-triton-kernels
 # Plan required dev_sail dependency changes while preserving PPU platform packages.
 missing_wheels=$(python3 "$checker" missing-dev-sail "$wheel_dir" "$additions" --upgrade-all)
 if [[ -n "$missing_wheels" ]]; then
-    mapfile -t runtime_wheels <<< "$missing_wheels"
+    runtime_wheels=()
+    while IFS= read -r wheel; do runtime_wheels+=("$wheel"); done <<< "$missing_wheels"
     # Install only planned offline wheels; do not let pip replace platform packages.
     python3 -m pip install --upgrade --no-deps --no-index "${runtime_wheels[@]}"
 fi

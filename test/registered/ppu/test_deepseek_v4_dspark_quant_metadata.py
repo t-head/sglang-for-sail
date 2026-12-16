@@ -262,8 +262,8 @@ class TestDsparkV4QuantMetadata(CustomTestCase):
                 fused_mapping=PACKED_MODULES_MAPPING,
             )
         )
-        # Without the packed-modules mapping the fused name never matches.
-        self.assertFalse(
+        # The fallback mapping also expands the standard gate_up_proj name.
+        self.assertTrue(
             SHOULD_IGNORE_LAYER(
                 "stages.0.mlp.shared_experts.gate_up_proj",
                 ignore=runtime_patterns,

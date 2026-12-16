@@ -29,20 +29,15 @@ _ASCEND_BACKEND = "sglang.srt.hardware_backend.npu.attention.ascend_kda_backend"
 def _fake_npu_kernels():
     """Stand-in for ``sgl_kernel_npu`` so the Ascend module imports on CPU."""
     pkg = ModuleType("sgl_kernel_npu")
-    fla = ModuleType("sgl_kernel_npu.fla")
-    gate = ModuleType("sgl_kernel_npu.fla.kda_gate")
-    verify = ModuleType("sgl_kernel_npu.fla.kda_target_verify")
-    gate.fused_kda_gate_npu = lambda g, *a, **k: g
-    verify.kda_target_verify_npu = lambda *a, **k: a[0]
-    pkg.fla = fla
-    fla.kda_gate = gate
-    fla.kda_target_verify = verify
-    return {
-        "sgl_kernel_npu": pkg,
-        "sgl_kernel_npu.fla": fla,
-        "sgl_kernel_npu.fla.kda_gate": gate,
-        "sgl_kernel_npu.fla.kda_target_verify": verify,
-    }
+    operators = ModuleType("sgl_kernel_npu.operators")
+    attention = ModuleType("sgl_kernel_npu.operators.attention")
+    kda = ModuleType("sgl_kernel_npu.operators.attention.kda")
+    kda.fused_kda_gate = lambda g, *a, **k: g
+    kda.kda_target_verify = lambda *a, **k: a[0]
+    kda.chunk_kda_fwd = Mock()
+    mamba = ModuleType("sgl_kernel_npu.operators.mamba")
+    mamba.causal_conv1d = lambda mixed, *a, **k: mixed
+    return {mod.__name__: mod for mod in (pkg, operators, attention, kda, mamba)}
 
 
 @pytest.fixture(scope="module")
@@ -64,6 +59,7 @@ def _make_ascend_backend(ascend_kda_backend, track_ssm, extend_result):
     backend.forward_extend = (
         ascend_kda_backend.AscendKDAAttnBackend.forward_extend.__get__(backend)
     )
+    backend._get_conv_weights_t = lambda layer, dtype: layer.conv_weights.t().to(dtype)
     backend.forward_metadata = SimpleNamespace(
         query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
         mamba_cache_indices=torch.tensor([0], dtype=torch.int32),
@@ -114,11 +110,9 @@ def _run(backend, num_tokens, head_dim):
     mixed_qkv = torch.zeros(num_tokens, 3 * head_dim)
     gate = torch.zeros(num_tokens, head_dim)
     beta = torch.zeros(num_tokens)
-    fake_npu = SimpleNamespace(causal_conv1d=lambda mixed, *a, **k: mixed)
-    with patch.object(torch, "ops", SimpleNamespace(npu=fake_npu)):
-        return backend.forward_extend(
-            _make_layer(head_dim), forward_batch, mixed_qkv, gate, beta
-        )
+    return backend.forward_extend(
+        _make_layer(head_dim), forward_batch, mixed_qkv, gate, beta
+    )
 
 
 def test_ascend_untracked_prefill_returns_a_tensor(ascend_backend):
