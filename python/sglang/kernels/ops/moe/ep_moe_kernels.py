@@ -582,7 +582,11 @@ def _silu_and_mul_post_quant_kernel_sail(
         else:
             if apply_swiglu_limit:
                 gate = tl.minimum(gate, swiglu_limit)
-                up = tl.minimum(tl.maximum(up, -swiglu_limit), swiglu_limit)
+                # The fp32 limit promotes up. Match the fused kernel's BF16
+                # multiply before reducing per-token quantization scales.
+                up = tl.minimum(tl.maximum(up, -swiglu_limit), swiglu_limit).to(
+                    input_ptr.dtype.element_ty
+                )
             gate = gate / (1 + tl.exp(-gate))
             gate = gate.to(input_ptr.dtype.element_ty)
             gate_up = up * gate
