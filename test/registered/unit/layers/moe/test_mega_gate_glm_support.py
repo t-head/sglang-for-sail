@@ -287,7 +287,11 @@ class TestMegaGateGlmAdmission(CustomTestCase):
         with _glm_device_env(sm=80, sail=True):
             self.assertFalse(supported(_glm_moe()))
         with _glm_device_env(sm=100, sail=False):
-            self.assertTrue(supported(_glm_moe()))
+            # GLM admission is SAIL (PPU) only; non-SAIL keeps the
+            # pre-existing deepseek_v41-only admission.
+            for moe in (_glm_moe("glm_moe_dsa"), _glm_moe("glm5_next"),
+                        _glm_moe_real_flash()):
+                self.assertFalse(supported(moe))
         with _glm_device_env(sm=90, sail=False):
             self.assertFalse(supported(_glm_moe()))
 

@@ -92,6 +92,11 @@ def _sail_mega_gate_available() -> bool:
 
 
 def mega_gate_supported(moe) -> bool:
+    # The GLM sigmoid admission is verified on SAIL (PPU) only. Non-SAIL
+    # keeps the pre-existing deepseek_v41-only admission and falls back to
+    # the regular router for GLM models.
+    if not _is_sail and moe.config.model_type != "deepseek_v41":
+        return False
     if (
         (not _sail_mega_gate_available() if _is_sail else _device_sm // 10 != 10)
         or moe.config.model_type not in _MEGA_GATE_MODEL_TYPES
