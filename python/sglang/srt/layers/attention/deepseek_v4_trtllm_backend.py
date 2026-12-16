@@ -552,6 +552,14 @@ def create_deepseek_v4_attn_backend(
     model_runner: ModelRunner, **kwargs
 ) -> DeepseekV4AttnBackend:
     """Construct the DSV4 backend matching --dsv4-attn-backend."""
+    from sglang.srt.utils.device import is_sail
+
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.dsv4_backend import (
+            create_sail_deepseek_v4_attn_backend,
+        )
+
+        return create_sail_deepseek_v4_attn_backend(model_runner, **kwargs)
     if is_dsv4_trtllm_attn_enabled():
         cls = DeepseekV4TrtllmAttnBackend
     elif is_dsv4_mega_attn_enabled():
@@ -564,6 +572,16 @@ def create_deepseek_v4_attn_backend(
 def create_deepseek_v4_multistep_backend(
     model_runner: ModelRunner, topk: int, speculative_num_steps: int
 ) -> DeepseekV4MultiStepBackend:
+    from sglang.srt.utils.device import is_sail
+
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.dsv4_backend import (
+            create_sail_deepseek_v4_multistep_backend,
+        )
+
+        return create_sail_deepseek_v4_multistep_backend(
+            model_runner, topk=topk, speculative_num_steps=speculative_num_steps
+        )
     cls = (
         DeepseekV4TrtllmMultiStepBackend
         if is_dsv4_trtllm_attn_enabled()

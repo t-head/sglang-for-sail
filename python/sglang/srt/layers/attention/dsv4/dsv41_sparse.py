@@ -28,7 +28,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_sail
 
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
@@ -116,11 +116,13 @@ def rope_tail(
 
 
 def fused_low_ratio_compress_supported() -> bool:
-    """The fused c1 / c2 / index-K decode kernels need sm90+ on CUDA or gfx950 on
-    ROCm; the answer also fixes the ratio-2 weight layout (`wkv_gate`, or `wkv`
-    plus `wgate`)."""
+    """The fused c1 / c2 / index-K kernels support SAIL sm89, CUDA sm90+, or
+    gfx950 on ROCm; the answer also fixes the ratio-2 weight layout
+    (`wkv_gate`, or `wkv` plus `wgate`)."""
     if not torch.cuda.is_available():
         return False
+    if is_sail():
+        return torch.cuda.get_device_capability() == (8, 9)
     if torch.version.hip is not None:
         return is_gfx95_supported()
     return torch.cuda.get_device_capability()[0] >= 9
@@ -149,6 +151,12 @@ class DeepseekV41Compressor(nn.Module):
             if fused_compress is None
             else bool(fused_compress)
         )
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.dsv4.config import (
+                use_dsv41_int8_indexer,
+            )
+
+            self.use_fused_compress &= not use_dsv41_int8_indexer()
         self.use_fused_gate = compress_ratio > 1 and self.use_fused_compress
         if self.use_fused_gate:
             self.wkv_gate = nn.Linear(
@@ -220,6 +228,13 @@ class DeepseekV41Indexer(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        self.use_int8 = False
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.dsv4.config import (
+                use_dsv41_int8_indexer,
+            )
+
+            self.use_int8 = use_dsv41_int8_indexer()
         self.n_heads = config.index_n_heads
         self.n_local_heads = self.n_heads
         self.index_head_dim = config.index_head_dim
@@ -274,8 +289,10 @@ class DeepseekV41Indexer(nn.Module):
         return self.wk(latent)
 
     def index_keys(self, latent: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-        """Pre-RoPE latents [n, D] -> fp4-rounded index keys [n, index_head_dim]."""
+        """Pre-RoPE latents [n, D] -> fp4-rounded or INT8 index keys [n, index_head_dim]."""
         k = self.k_norm(self.forward_wk(latent))
+        if self.use_int8:
+            return rope_tail(k, freqs, self.rope_head_dim)
         return _rope_fq4(k, freqs, self.rope_head_dim)
 
     def queries(
@@ -288,6 +305,12 @@ class DeepseekV41Indexer(nn.Module):
         fused RoPE launch)."""
         q, _ = self.wq_b(q_lora)
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
+        if self.use_int8:
+            return rope_tail(
+                q,
+                freqs[positions] if positions is not None else freqs,
+                self.rope_head_dim,
+            )
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
 
     def head_weights_raw(self, x: torch.Tensor) -> torch.Tensor:
