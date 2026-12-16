@@ -178,12 +178,17 @@ CPU_QUANTIZATION_METHODS = {
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 
-def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+def validate_quantization_platform(quantization: str) -> None:
+    """Explain platform exclusions before the generic registry lookup."""
     if quantization == "mixed_precision_w4" and _is_sail_sm89_or_newer:
         raise ValueError(
             "The acext-based mixed_precision_w4 quantization method is not "
             "supported on PPU SM89 or newer."
         )
+
+
+def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+    validate_quantization_platform(quantization)
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "

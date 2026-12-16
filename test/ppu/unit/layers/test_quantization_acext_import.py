@@ -5,8 +5,10 @@ import unittest
 
 import torch
 
+from sglang.test.test_utils import CustomTestCase
 
-class TestQuantizationAcExtImport(unittest.TestCase):
+
+class TestQuantizationAcExtImport(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         if not (
@@ -51,15 +53,39 @@ class TestQuantizationAcExtImport(unittest.TestCase):
     def test_acext_quantization_has_explicit_platform_error(self):
         self.run_isolated(
             """
+            import argparse
             import sys
+            import unittest
+            from tempfile import TemporaryDirectory
+            from types import SimpleNamespace
+
             sys.modules["acext"] = None
+            from sglang.srt.configs.model_config import ModelConfig
             from sglang.srt.layers.quantization import get_quantization_config
-            try:
-                get_quantization_config("mixed_precision_w4")
-            except ValueError as error:
-                assert "acext" in str(error) and "PPU SM89" in str(error), str(error)
-            else:
-                raise AssertionError("Unsupported acext quantization was accepted")
+            from sglang.srt.server_args import ServerArgs
+
+            method = "mixed_precision_w4"
+            message = "acext.*mixed_precision_w4.*PPU SM89"
+            check = unittest.TestCase()
+            with check.assertRaisesRegex(ValueError, message):
+                get_quantization_config(method)
+
+            # Both CLI and checkpoint selection must reach the platform error.
+            parser = argparse.ArgumentParser()
+            ServerArgs.add_cli_args(parser)
+            with TemporaryDirectory() as path:
+                args = parser.parse_args(["--model-path", path, "--quantization", method])
+                for explicit, checkpoint in (
+                    (args.quantization, None),
+                    (None, {"quant_method": method}),
+                ):
+                    config = ModelConfig.__new__(ModelConfig)
+                    config.model_path = path
+                    config.is_draft_model = False
+                    config.quantization = explicit
+                    config.hf_config = SimpleNamespace(quantization_config=checkpoint)
+                    with check.assertRaisesRegex(ValueError, message):
+                        config._verify_quantization()
             """
         )
 
@@ -81,7 +107,7 @@ class TestQuantizationAcExtImport(unittest.TestCase):
             """
         )
 
-    def test_legacy_ppu_registry_is_preserved(self):
+    def test_legacy_ppu_import_registry_and_moe_construction(self):
         for sm in (75, 80):
             with self.subTest(sm=sm):
                 self.run_isolated(
@@ -93,12 +119,22 @@ class TestQuantizationAcExtImport(unittest.TestCase):
                     sys.modules["acext"] = None
                     from sglang.srt.layers import quantization
                     from sglang.srt import utils
-                    sys.modules["acext"] = types.ModuleType("acext")
-                    with patch.object(utils, "get_device_sm", return_value={sm}):
+                    from sglang.srt.layers.quantization import mixed_precision_w4 as w4
+                    from sglang.srt.utils import device
+
+                    acext = types.ModuleType("acext")
+                    sys.modules["acext"] = acext
+                    # W4 imports from device directly, the registry uses the re-export.
+                    with (
+                        patch.object(device, "get_device_sm", return_value={sm}),
+                        patch.object(utils, "get_device_sm", return_value={sm}),
+                    ):
+                        importlib.reload(w4)
                         importlib.reload(quantization)
-                    from sglang.srt.layers.quantization.mixed_precision_w4 import MixedPrecisionW4Config
-                    assert quantization.QUANTIZATION_METHODS["mixed_precision_w4"] is MixedPrecisionW4Config
-                    assert quantization.get_quantization_config("mixed_precision_w4") is MixedPrecisionW4Config
+                        assert w4.acext is acext
+                        config_cls = quantization.get_quantization_config("mixed_precision_w4")
+                        assert config_cls is w4.MixedPrecisionW4Config
+                        w4.W4AInt8MoEMethod(config_cls())
                     """
                 )
 
