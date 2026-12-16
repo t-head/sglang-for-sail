@@ -302,55 +302,6 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             )
         return stack
 
-    def test_cursor_diagnostics_skip_disabled_and_capture(self):
-        with (
-            patch.object(
-                torch.cuda, "is_current_stream_capturing", return_value=True
-            ) as capturing,
-            patch.object(torch.cuda.nvtx, "mark") as mark,
-            patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(gdn_nvtx, "_ENABLED", True),
-            patch.object(gdn_nvtx, "_CURSORS", False),
-        ):
-            args = ("pla", "pre_advance", None, None, None, torch.zeros(1), None, -1)
-            gdn_nvtx.mark_gdn_cursors(*args)
-            capturing.assert_not_called()
-            with patch.object(gdn_nvtx, "_CURSORS", True):
-                with patch.object(gdn_nvtx, "_ENABLED", False):
-                    gdn_nvtx.mark_gdn_cursors(*args)
-                capturing.assert_not_called()
-                gdn_nvtx.mark_gdn_cursors(*args)
-            capturing.assert_called_once()
-            mark.assert_not_called()
-
-    def test_cursor_diagnostics_use_active_ring_slots(self):
-        pla_mod, _ = _make_fake_pla_module()
-        with (
-            self._pla_env(pla_mod=pla_mod),
-            patch.object(gdn_nvtx, "_ENABLED", True),
-            patch.object(gdn_nvtx, "_CURSORS", True),
-            patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
-            patch.object(torch.cuda.nvtx, "mark") as mark,
-            patch.object(torch.cuda.nvtx, "range"),
-        ):
-            inputs = _make_after_verify_inputs()
-            inputs["replay_indices"][:] = torch.tensor([2, 999, 0])
-            inputs["is_flush"][2] = 1
-            inputs["write_pos"][2] = 4
-            inputs["cache_base"][0] = 7
-            gdn_mod.commit_gdn_replayssm_after_verify(**inputs)
-            mark.assert_called_once()
-            self.assertIn(
-                "stage:pre_advance,active_rows:2,flush_count:1", mark.call_args.args[0]
-            )
-            self.assertIn(
-                "rows:[0, 2],is_flush:[1, 0],write_pos:[4, 0],cache_base:[0, 7]",
-                mark.call_args.args[0],
-            )
-            gdn_mod.commit_gdn_replayssm_circular(**_make_commit_inputs())
-            self.assertIn("stage:pre_fold", mark.call_args.args[0])
-
     def test_nvtx_uses_resolved_backend_and_runtime_shapes(self):
         pla_mod, _ = _make_fake_pla_module()
         with (

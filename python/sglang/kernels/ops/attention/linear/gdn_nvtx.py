@@ -1,4 +1,4 @@
-"""FW_GDN ranges at resolved launches. Normal ranges use host metadata only. Cursor diagnostics opt into D2H."""
+"""FW_GDN ranges at resolved launches. Use host metadata only. No extra kernels, D2H or device sync."""
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -10,7 +10,6 @@ import torch
 from sglang.srt.environ import envs
 
 _ENABLED = envs.SGLANG_PROFILE_NVTX.get()
-_CURSORS = envs.SGLANG_PROFILE_NVTX_GDN_CURSORS.get()
 _NO_RANGE = nullcontext()
 _LAYER = ContextVar("gdn_layer", default=None)
 
@@ -193,37 +192,3 @@ def gdn_range(
         if case:
             return _nested_range(framework, torch.cuda.nvtx.range(case))
     return framework
-
-
-def mark_gdn_cursors(
-    backend,
-    stage,
-    state_indices,
-    replay_indices,
-    is_flush,
-    write_pos,
-    cache_base,
-    null_block_id,
-):
-    """Diagnostic only. Sample outside the timed range, in active batch order."""
-    if not (_ENABLED and _CURSORS) or not write_pos.is_cuda:
-        return
-    if torch.cuda.is_current_stream_capturing():
-        return
-
-    # A padded row can carry an invalid ring index. Filter before indexing.
-    states = state_indices.tolist()
-    slots = replay_indices[: len(states)].tolist()
-    rows = [i for i, state in enumerate(states) if state > null_block_id]
-    if not rows:
-        return
-    indices = [slots[i] for i in rows]
-    # These are per-slot cursors, not per-layer state tensors.
-    flush, pos, base = (t.cpu() for t in (is_flush, write_pos, cache_base))
-    flags = flush[indices].tolist()
-    torch.cuda.nvtx.mark(
-        f"[FW_GDN] op:cursors,backend:{backend},impl:replayssm,stage:{stage}"
-        f",active_rows:{len(rows)},flush_count:{sum(bool(flag) for flag in flags)}"
-        f",rows:{rows},is_flush:{flags},write_pos:{pos[indices].tolist()}"
-        f",cache_base:{base[indices].tolist()}"
-    )
