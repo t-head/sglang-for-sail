@@ -515,6 +515,8 @@ class Envs:
     # Profiling, tracing, and metrics
     # ===================================================================
     SGLANG_PROFILE_NVTX = EnvBool(False)
+    # Diagnostic D2H reads at eager ReplaySSM commit boundaries.
+    SGLANG_PROFILE_NVTX_GDN_CURSORS = EnvBool(False)
     SGLANG_PROFILE_NVTX_PRINT_TOPID = EnvBool(False)
     SGLANG_PROFILE_NVTX_PRINT_SEQLEN = EnvBool(False)
     # TileLang MHC integration knobs; preserve the vendor-facing names.

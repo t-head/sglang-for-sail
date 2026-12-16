@@ -48,7 +48,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
-from sglang.kernels.ops.attention.linear.gdn_nvtx import gdn_range
+from sglang.kernels.ops.attention.linear.gdn_nvtx import gdn_range, mark_gdn_cursors
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.device import is_sail
@@ -1595,6 +1595,16 @@ def commit_gdn_replayssm_circular(
             print_info_once(
                 "USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_circular"
             )
+            mark_gdn_cursors(
+                "pla",
+                "pre_fold",
+                state_batch_indices,
+                replay_indices,
+                is_flush,
+                write_pos,
+                cache_base,
+                null_block_id,
+            )
             with gdn_range(
                 "commit",
                 "pla",
@@ -1652,6 +1662,16 @@ def commit_gdn_replayssm_circular(
         stride_track = 0
         stride_steps = 0
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
+    mark_gdn_cursors(
+        "triton",
+        "pre_fold",
+        state_batch_indices,
+        replay_indices,
+        is_flush,
+        write_pos,
+        cache_base,
+        null_block_id,
+    )
     with gdn_range(
         "commit",
         "triton",
@@ -1780,6 +1800,16 @@ def commit_gdn_replayssm_after_verify(
         ):
             print_info_once(
                 "USE PPU SAIL CUDA PLA kernel: commit_gdn_replayssm_after_verify"
+            )
+            mark_gdn_cursors(
+                "pla",
+                "pre_advance",
+                state_batch_indices,
+                replay_indices,
+                is_flush,
+                write_pos,
+                cache_base,
+                null_block_id,
             )
             with gdn_range(
                 "commit",
