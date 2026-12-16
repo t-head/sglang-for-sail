@@ -66,6 +66,8 @@ try:
         "SMALL_MODEL_PATH",
         "EVAL_CACHE",
     ]
+    if os.environ.get("PPU_CI_QSA_MODEL_PATH"):
+        names.append("QSA_MODEL_PATH")
     paths = []
     for name in names:
         raw = os.environ["PPU_CI_" + name]
@@ -80,17 +82,15 @@ try:
             fail("Docker mount paths must not contain commas")
         if "\n" in str(path) or "\r" in str(path):
             fail("Docker mount paths must not contain newlines")
-    wheels, artifacts, target, eagle3, dflash, mla, small, cache = paths
+    wheels, artifacts, target, eagle3, dflash, mla, small, cache, *qsa = paths
+    models = [target, eagle3, dflash, mla, small, *qsa]
     if below(wheels, repo) or below(artifacts, repo):
         fail("Wheels and artifacts must be outside source")
-    if any(
-        below(artifacts, path)
-        for path in [wheels, target, eagle3, dflash, mla, small, cache]
-    ):
+    if any(below(artifacts, path) for path in [wheels, *models, cache]):
         fail("Artifacts must not be inside read-only inputs")
-    for root in [target, eagle3, dflash, mla, small, cache]:
+    for root in [*models, cache]:
         validate_symlinks(root)
-    for model in [target, eagle3, dflash, mla, small]:
+    for model in models:
         if not (model / "config.json").is_file():
             fail("Missing model config.json: " + str(model))
     for name in ["test.jsonl", "test.jsonl.sha256"]:
@@ -233,7 +233,15 @@ printf 'PPU CI artifacts: %s\n' "$private"
 
 # Synchronous creation prevents containers from appearing after cleanup.
 container="$prefix-test"
+qsa_args=()
+if [[ -n "${inputs[8]:-}" ]]; then
+    qsa_args=(
+        --mount "type=bind,source=${inputs[8]},target=/models/qsa,readonly"
+        --env SGLANG_TEST_QSA_MODEL=/models/qsa
+    )
+fi
 docker create --name "$container" --runtime=runc --shm-size=16g \
+    "${qsa_args[@]}" \
     --device=/dev/alixpu --device=/dev/alixpu_ctl --device=/dev/alixpu_sep \
     --device="/dev/alixpu_ppu$device" \
     --mount "type=bind,source=$repo,target=/source,readonly" \

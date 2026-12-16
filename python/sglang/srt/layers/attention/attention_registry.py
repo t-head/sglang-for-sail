@@ -258,6 +258,13 @@ def create_dsa_backend(runner):
 
 @register_attention_backend("qsa")
 def create_qsa_backend(runner):
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.qwen_sparse_attn_backend import (
+            SailQwenSparseAttnBackend,
+        )
+
+        return SailQwenSparseAttnBackend(runner)
+
     from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
         QwenSparseAttnBackend,
     )
@@ -596,12 +603,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):
-                from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-                    QwenSparseAttnBackend,
-                )
-
                 logger.info("Using QSA for sparse full-attention layers.")
-                full_attn_backend = QwenSparseAttnBackend(runner)
+                full_attn_backend = create_qsa_backend(runner)
         elif mamba2_config(runner.model_config) is not None:
             from sglang.srt.configs.lfm2 import Lfm2Config
             from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
