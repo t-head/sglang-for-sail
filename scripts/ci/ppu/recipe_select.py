@@ -156,10 +156,20 @@ def cluster_topology(
             )
         return (1, devices_per_node)
     if (
-        (
-            kind in {"multi_node", "multi_node_ep"}
-            or (tier == "e2e_perf" and kind == "pd_disagg" and "pd_config" in resolved)
-        )
+        tier == "e2e_perf"
+        and kind == "pd_disagg"
+        and "pd_config" in resolved
+        and hw == "zhenwu_m890"
+        and type(nodes) is int
+        and 1 <= nodes <= 64
+        and type(devices_per_node) is int
+        and devices_per_node in SINGLE_NODE_WIDTHS_BY_HARDWARE[hw]
+        and (max_devices is None or devices_per_node <= max_devices)
+        and nodes * devices_per_node == total_width
+    ):
+        return (nodes, devices_per_node)
+    if (
+        kind in {"multi_node", "multi_node_ep"}
         and type(nodes) is int
         and nodes >= 2
         and devices_per_node == 8

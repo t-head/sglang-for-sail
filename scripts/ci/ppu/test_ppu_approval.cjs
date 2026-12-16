@@ -82,6 +82,24 @@ function fixture(label = "run-ci-ppu") {
   return {github, context, label, pr, timeline, change, repo, branchActivity};
 }
 
+test("publishing a GitHub Release does not approve PPU performance CI", async t => {
+  const f = fixture("run-ci-ppu-e2e-perf");
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  Object.assign(f.context, {
+    eventName: "release", actor: "maintainer", ref: "refs/tags/v1.0.0", sha: head,
+    payload: {action: "published", release: {
+      id: 42, tag_name: "v1.0.0", draft: false,
+      published_at: "2026-12-11T10:00:00Z", author: {login: "maintainer"},
+    }},
+  });
+  assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
+});
+
 test("approval fails closed when a push or label change races the comment lookup", async () => {
   for (const mutate of [
     f => { f.pr.head.sha = other; },
@@ -265,7 +283,9 @@ test("default branch sail_ci_cd schedule can call yuhe/v1.0.0 and protected rele
   f.context.eventName = "schedule";
   process.env.GITHUB_REF_PROTECTED = "false";
   assert.equal(await approved({...f, ref: "yuhe/v1.0.0"}), true);
-  assert.equal(await approved({...f, ref: "release/v1.0.0"}), true);
+  for (const ref of ["release/v1.0.0", base]) {
+    assert.equal(await approved({...f, ref}), true, ref);
+  }
   assert.equal(await approved({...f, ref: "release/unprotected"}), false);
   assert.equal(await approved({...f, ref: "feature/untrusted"}), false);
 
@@ -299,10 +319,12 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   const nestedGate = await approved.resolve({...f, ref: parentGate.sha});
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
-  const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
-  assert.deepEqual(releaseGate, {approved: true, sha: head});
-  const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
-  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head});
+  for (const ref of ["release/v1.0.0", base]) {
+    const releaseGate = await approved.resolve({...f, ref});
+    assert.deepEqual(releaseGate, {approved: true, sha: head}, ref);
+    const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
+    assert.deepEqual(nestedReleaseGate, {approved: true, sha: head}, ref);
+  }
 
   // Unapproved 40-char SHA must fail closed.
   const unapprovedSha = "d".repeat(40);

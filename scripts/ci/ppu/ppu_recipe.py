@@ -26,6 +26,18 @@ from typing import Any
 
 import yaml
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from recipe_performance import (
+    BENCH_WORKLOAD_FIELDS,
+    CHAT_BENCH_ENGINE,
+    performance_workload_fields,
+    validate_performance_golden_metrics,
+    validate_performance_workload,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _RECIPES_REL = Path("test") / "ppu" / "recipes"
 _POLICY_REL = Path("test") / "ppu" / "policy"
@@ -3122,7 +3134,7 @@ def resolve_recipe(
                 preset=role["preset"],
                 variant=policy.get("variant", "default"),
                 hardware=policy["hardware"],
-                cache="enabled",
+                cache=role.get("cache", "enabled"),
                 assets_map_path=assets_map_path,
                 cache_revision=cache_revision,
                 host="0.0.0.0",
@@ -3132,15 +3144,17 @@ def resolve_recipe(
         resolved = copy.deepcopy(
             next(iter(perf["pd_config"]["roles"].values()))["resolved"]
         )
-        nodes = len(perf["pd_config"]["nodes"])
+        allocation = perf["pd_config"]["nodes"]
+        nodes = len(allocation)
+        width = next(iter(allocation.values()))["devices"]
         resolved.update(
             perf,
             tier=tier,
             preset=None,
             nodes=nodes,
-            devices_per_node=8,
-            ppu_count=nodes * 8,
-            topology={"kind": "pd_disagg", "nodes": nodes, "devices_per_node": 8},
+            devices_per_node=width,
+            ppu_count=sum(node["devices"] for node in allocation.values()),
+            topology={"kind": "pd_disagg", "nodes": nodes, "devices_per_node": width},
         )
         resolved.pop("config_digest")
         resolved["config_digest"] = hashlib.sha256(
@@ -4001,70 +4015,14 @@ def _validate_stage_cache_rules(
                 )
 
 
-PERFORMANCE_WORKLOAD_FIELDS = {
-    "engine",
-    "input",
-    "concurrencies",
-    "request_count",
-    "warmup_count",
-    "seed",
-    "ignore_eos",
-    "cache",
-}
+PERFORMANCE_WORKLOAD_FIELDS = BENCH_WORKLOAD_FIELDS
 
 
 def _validate_performance_workload(workload: Any, *, context: str) -> None:
-    _check_keys(
-        workload,
-        allowed=PERFORMANCE_WORKLOAD_FIELDS,
-        required=PERFORMANCE_WORKLOAD_FIELDS,
-        context=context,
-    )
-    input_fields = {"input_length", "output_length", "range_ratio", "prefix_length"}
-    inp = _check_keys(
-        workload["input"], allowed=input_fields, required=input_fields, context=context
-    )
-    for key in input_fields - {"range_ratio"}:
-        if type(inp[key]) is not int or not 1 <= inp[key] <= 1048576:
-            raise ValidationError(
-                f"{context}: {key} must be an integer in [1, 1048576]"
-            )
-    if inp["prefix_length"] > inp["input_length"]:
-        raise ValidationError(f"{context}: prefix_length must not exceed input_length")
-    if (
-        workload["engine"] != "sglang_bench"
-        or workload["cache"] != "enabled"
-        or workload["ignore_eos"] is not True
-        or type(inp["range_ratio"]) not in {int, float}
-        or inp["range_ratio"] != 1.0
-    ):
-        raise ValidationError(
-            f"{context}: runner requires sglang_bench, enabled cache, ignore_eos=true "
-            "and fixed lengths (range_ratio=1.0)"
-        )
-    concurrencies = workload["concurrencies"]
-    if (
-        type(concurrencies) is not list
-        or not concurrencies
-        or any(type(c) is not int or not 1 <= c <= 4096 for c in concurrencies)
-        or len(set(concurrencies)) != len(concurrencies)
-    ):
-        raise ValidationError(
-            f"{context}: concurrencies must be unique integers in [1, 4096]"
-        )
-    for key, lower, upper in (
-        ("request_count", 1, 100000),
-        ("warmup_count", 1, 100000),
-        ("seed", 0, 4294967295),
-    ):
-        if type(workload[key]) is not int or not lower <= workload[key] <= upper:
-            raise ValidationError(
-                f"{context}: {key} must be an integer in [{lower}, {upper}]"
-            )
-    if workload["request_count"] < max(concurrencies):
-        raise ValidationError(
-            f"{context}: request_count must be at least every concurrency"
-        )
+    try:
+        validate_performance_workload(workload)
+    except ValueError as exc:
+        raise ValidationError(f"{context}: {exc}") from exc
 
 
 def _validate_e2e_perf(
@@ -4076,7 +4034,9 @@ def _validate_e2e_perf(
     context: str,
     base_dir: Path,
 ) -> dict[str, Any]:
-    """Validate the standard PD allocation, benchmark, and required Golden once."""
+    """Validate declarative PD allocation, workloads, and required Golden once."""
+    if hardware != "zhenwu_m890":
+        raise ValidationError(f"{context}: native PD requires zhenwu_m890")
     cfg = _check_keys(
         cfg, allowed={"pd", "stages"}, required={"pd", "stages"}, context=context
     )
@@ -4096,13 +4056,13 @@ def _validate_e2e_perf(
     nodes = pd["nodes"]
     if (
         not isinstance(nodes, dict)
-        or not nodes
+        or not 1 <= len(nodes) <= 64
         or any(
             not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
             for name in nodes
         )
     ):
-        raise ValidationError(f"{context}: invalid PD node names")
+        raise ValidationError(f"{context}: PD requires 1..64 named nodes")
     ranks = []
     for node in pd["nodes"].values():
         _check_keys(
@@ -4114,19 +4074,23 @@ def _validate_e2e_perf(
         if (
             type(node["rank"]) is not int
             or type(node["devices"]) is not int
-            or node["devices"] != 8
+            or node["devices"] not in {2, 4, 8}
         ):
             raise ValidationError(
-                f"{context}: PD nodes require integer ranks and eight devices"
+                f"{context}: PD nodes require integer ranks and 2, 4, or 8 devices"
             )
         ranks.append(node["rank"])
+    if len({node["devices"] for node in nodes.values()}) != 1:
+        raise ValidationError(
+            f"{context}: PD node allocations must have uniform widths"
+        )
     if sorted(ranks) != list(range(len(nodes))):
         raise ValidationError(
             f"{context}: PD global ranks must be unique and contiguous from zero"
         )
     if not isinstance(pd["roles"], dict) or not pd["roles"]:
         raise ValidationError(f"{context}: PD roles must be a nonempty mapping")
-    covered: set[str] = set()
+    covered = {name: set() for name in nodes}
     occupied: set[tuple[str, int]] = set()
     for name, role in pd["roles"].items():
         if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
@@ -4134,7 +4098,7 @@ def _validate_e2e_perf(
         required = {"preset", "placements", "port", "nccl_port", "bootstrap_port"}
         _check_keys(
             role,
-            allowed=required | {"dist_port"},
+            allowed=required | {"dist_port", "cache"},
             required=required,
             context=f"{context}.{name}",
         )
@@ -4146,8 +4110,15 @@ def _validate_e2e_perf(
                 f"{context}: roles require standard paired PD presets"
             )
         role["kind"] = "prefill" if role["preset"] == "pd_prefill" else "decode"
+        cache = role.get("cache", "enabled")
+        if cache not in ("enabled", "disabled") or (
+            role["kind"] == "prefill" and cache != "enabled"
+        ):
+            raise ValidationError(f"{context}: PD requires enabled prefill cache")
         if not isinstance(role["placements"], list) or not role["placements"]:
             raise ValidationError(f"{context}: role placements must be a nonempty list")
+        role_nodes: set[str] = set()
+        local_width = None
         for placement in role["placements"]:
             _check_keys(
                 placement,
@@ -4156,19 +4127,29 @@ def _validate_e2e_perf(
                 context=context,
             )
             node, devices = placement["node"], placement["devices"]
-            if not isinstance(node, str) or node not in nodes or node in covered:
+            if not isinstance(node, str) or node not in nodes or node in role_nodes:
                 raise ValidationError(
-                    f"{context}: placements must cover distinct declared nodes"
+                    f"{context}: a role must use distinct declared physical nodes"
                 )
             if (
                 not isinstance(devices, list)
-                or any(type(d) is not int for d in devices)
-                or sorted(devices) != list(range(8))
+                or not devices
+                or any(
+                    type(d) is not int or not 0 <= d < nodes[node]["devices"]
+                    for d in devices
+                )
+                or len(set(devices)) != len(devices)
+                or (local_width is not None and len(devices) != local_width)
             ):
                 raise ValidationError(
-                    f"{context}: each placement must use all eight local devices exactly once"
+                    f"{context}: placements require equal widths and unique "
+                    "in-capacity integer devices"
                 )
-            covered.add(node)
+            if covered[node] & set(devices):
+                raise ValidationError(f"{context}: PD device overlap on a shared node")
+            role_nodes.add(node)
+            local_width = len(devices)
+            covered[node].update(devices)
             for key in ("port", "nccl_port", "bootstrap_port", "dist_port"):
                 if key not in role:
                     continue
@@ -4184,7 +4165,7 @@ def _validate_e2e_perf(
             preset=role["preset"],
             variant=variant,
             hardware=hardware,
-            cache="enabled",
+            cache=cache,
             port=role["port"],
         )
         topo = res["topology"]
@@ -4192,32 +4173,74 @@ def _validate_e2e_perf(
             topo["kind"] != "pd_disagg"
             or topo.get("role") != role["kind"]
             or topo["nodes"] != len(role["placements"])
-            or topo["devices_per_node"] != 8
-            or res["ppu_count"] != len(role["placements"]) * 8
-            or resolve_launched_gpu_ids(res, context=context) != list(range(8))
+            or topo["devices_per_node"] != local_width
+            or res["ppu_count"] != len(role["placements"]) * local_width
+            or resolve_launched_gpu_ids(res, context=context)
+            != list(range(local_width))
         ):
             raise ValidationError(
-                f"{context}: role placement topology must match its standard preset"
+                f"{context}: role placement topology must match its standard preset "
+                "with contiguous zero-based local workers"
             )
         if (len(role["placements"]) > 1) != ("dist_port" in role):
             raise ValidationError(f"{context}: only multi-node roles require dist_port")
         role["resolved"] = res
-    kinds = [role["kind"] for role in pd["roles"].values()]
-    if (
-        covered != set(nodes)
-        or len(nodes) != 4
-        or kinds.count("prefill") != 2
-        or kinds.count("decode") != 1
+        entries = _parse_flag_entries(list(res["flags"]))
+        attn_dp = (
+            _parse_pos_int_flag(
+                "--attn-dp-size",
+                _flag_value(entries, "--attn-dp-size"),
+                context=context,
+            )
+            or 1
+        )
+        if attn_dp > 1:
+            # Match PortArgs.init_new and the DP controller's handshake listener.
+            dist_port = role.get("dist_port", role["port"] + 233)
+            if "dist_port" not in role and dist_port > 65535:
+                dist_port = role["port"] - 233
+            derived_count = 6
+            if str(res["server_env"].get("SGLANG_RUST_SERVER", "0")).lower() in {
+                "1",
+                "true",
+            }:
+                derived_count += attn_dp
+            port_base = (
+                dist_port - derived_count - 1
+                if dist_port + derived_count > 65535
+                else dist_port + 1
+            )
+            for index, placement in enumerate(role["placements"]):
+                ports = list(range(port_base, port_base + derived_count))
+                if "dist_port" not in role:
+                    ports.append(dist_port)
+                if index == 0 and derived_count == 6:
+                    ports.append(role.get("dist_port", role["port"]) + 13)
+                node = placement["node"]
+                for port in ports:
+                    _validate_port_value(str(port), context=context)
+                    if (node, port) in occupied:
+                        raise ValidationError(
+                            f"{context}: attention-DP port collision on {node}:{port}"
+                        )
+                    occupied.add((node, port))
+    prefill = [
+        role["resolved"] for role in pd["roles"].values() if role["kind"] == "prefill"
+    ]
+    kinds = {role["kind"] for role in pd["roles"].values()}
+    if kinds != {"prefill", "decode"} or any(
+        covered[name] != set(range(node["devices"])) for name, node in nodes.items()
     ):
         raise ValidationError(
-            f"{context}: 2P1D must cover four nodes with two prefill roles and one decode role"
+            f"{context}: at least one prefill and decode role must exhaustively cover every node"
         )
     router = _check_keys(
         pd["router"],
-        allowed={"node", "port", "policy"},
+        allowed={"node", "port", "policy", "metrics_port"},
         required={"node", "port", "policy"},
         context=f"{context}.router",
     )
+    router.setdefault("metrics_port", 8010)
     if (
         not isinstance(router["node"], str)
         or router["node"] not in nodes
@@ -4228,9 +4251,14 @@ def _validate_e2e_perf(
         raise ValidationError(
             f"{context}: round_robin router must run on global rank zero"
         )
-    _validate_port_value(str(router["port"]), context=context)
-    if (router["node"], router["port"]) in occupied:
-        raise ValidationError(f"{context}: router port collides with a role")
+    for key in ("port", "metrics_port"):
+        value = router[key]
+        if type(value) is not int:
+            raise ValidationError(f"{context}: router ports must be integers")
+        _validate_port_value(str(value), context=context)
+        if (router["node"], value) in occupied:
+            raise ValidationError(f"{context}: router or metrics port collision")
+        occupied.add((router["node"], value))
     network = _check_keys(
         pd["network"],
         allowed={"host_network", "rdma"},
@@ -4247,10 +4275,16 @@ def _validate_e2e_perf(
     stages = cfg["stages"]
     if type(stages) is not list or not stages:
         raise ValidationError(f"{context}: e2e_perf requires benchmark stages")
-    stage_keys = PERFORMANCE_WORKLOAD_FIELDS | {"id", "kind", "timeout_s", "repeats"}
     workloads = {}
     sample_count = 0
     for stage in stages:
+        if not isinstance(stage, dict):
+            raise ValidationError(f"{context}: performance stages must be mappings")
+        try:
+            workload_fields = performance_workload_fields(stage.get("engine"))
+        except ValueError as exc:
+            raise ValidationError(f"{context}: unsupported performance engine") from exc
+        stage_keys = workload_fields | {"id", "kind", "timeout_s", "repeats"}
         _check_keys(stage, allowed=stage_keys, required=stage_keys, context=context)
         if (
             type(stage["id"]) is not str
@@ -4259,10 +4293,27 @@ def _validate_e2e_perf(
             or stage["kind"] != "bench"
         ):
             raise ValidationError(
-                f"{context}: benchmark stages require unique IDs and kind=bench"
+                f"{context}: performance stages require unique IDs and kind bench"
             )
-        workload = {key: stage[key] for key in PERFORMANCE_WORKLOAD_FIELDS}
+        workload = {key: stage[key] for key in workload_fields}
         _validate_performance_workload(workload, context=context)
+        if stage["engine"] == CHAT_BENCH_ENGINE:
+            if stage["warmup_count"] < len(prefill):
+                raise ValidationError(
+                    f"{context}: Chat warmup must cover every prefill role"
+                )
+            prefix = workload["input"]["prefix_length"]
+            for resolved in prefill:
+                page_size = _effective_pd_page_size(
+                    resolved,
+                    _parse_flag_entries(list(resolved["flags"])),
+                    context=context,
+                )
+                if prefix % page_size:
+                    raise ValidationError(
+                        f"{context}: Chat prefix_length must be a multiple of {page_size} "
+                        "(effective prefill page size)"
+                    )
         if type(stage["timeout_s"]) is not int or stage["timeout_s"] <= 0:
             raise ValidationError(f"{context}: timeout_s must be a positive integer")
         if type(stage["repeats"]) is not int or not 1 <= stage["repeats"] <= 10:
@@ -4297,12 +4348,6 @@ def _validate_e2e_perf(
     ):
         raise ValidationError(f"{context}: performance Golden identity mismatch")
     _check_keys(golden["performance"], allowed=ids, required=ids, context=context)
-    metrics = {
-        "output_throughput": ("higher", "tok/s"),
-        "output_throughput_per_ppu": ("higher", "tok/s/PPU"),
-        "ttft_mean_ms": ("lower", "ms"),
-        "tpot_mean_ms": ("lower", "ms"),
-    }
     for stage_id, baseline in golden["performance"].items():
         _check_keys(
             baseline,
@@ -4315,34 +4360,12 @@ def _validate_e2e_perf(
             raise ValidationError(
                 f"{context}: performance Golden workload mismatch for {stage_id}"
             )
-        _check_keys(
-            baseline["metrics"],
-            allowed=set(metrics),
-            required=set(metrics),
-            context=context,
-        )
-        for key, (direction, unit) in metrics.items():
-            metric = baseline["metrics"][key]
-            mkeys = {"value", "direction", "unit", "tolerance_pct"}
-            _check_keys(metric, allowed=mkeys, required=mkeys, context=context)
-            for field in ("value", "tolerance_pct"):
-                if (
-                    type(metric[field]) not in {int, float}
-                    or not math.isfinite(metric[field])
-                    or metric[field] < 0
-                ):
-                    raise ValidationError(
-                        f"{context}: Golden metrics must be finite nonnegative numbers"
-                    )
-            if (
-                metric["value"] <= 0
-                or metric["tolerance_pct"] >= 100
-                or metric["direction"] != direction
-                or metric["unit"] != unit
-            ):
-                raise ValidationError(
-                    f"{context}: invalid performance Golden metric contract"
-                )
+        try:
+            validate_performance_golden_metrics(
+                baseline["metrics"], workloads[stage_id]["engine"]
+            )
+        except ValueError as exc:
+            raise ValidationError(f"{context}: {exc}") from exc
     return {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
 
 

@@ -624,10 +624,10 @@ PY
     }
 
     phase runner_preflight
-    [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
+    [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]] || exit 2
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
-    [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]] || exit 2
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]] || exit 2
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -637,9 +637,13 @@ PY
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
             if [[ "$mode" == e2e_perf ]]; then
-                [[ "$RECIPE_NNODES" == 4 && "$PPU_CI_BOARD" == ZW-M890P &&
-                   "${RECIPE_PPU_COUNT:?}" == 8 &&
+                [[ "$RECIPE_NNODES" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ &&
+                   "$PPU_CI_BOARD" == ZW-M890P &&
                    "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true ]] || exit 2
+                if [[ "${RECIPE_PPU_COUNT:?}" != 8 ]]; then
+                    echo "PD performance requires all eight PPUs per host for fixed host-network ports" >&2
+                    exit 2
+                fi
             fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
@@ -660,13 +664,18 @@ PY
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
-            if (( RECIPE_NNODES > 1 )); then
+            # Collocated PD still requires explicitly authorized host access.
+            if (( RECIPE_NNODES > 1 )) || [[ "$mode" == e2e_perf ]]; then
                 if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
                     echo "multi-node host access is not authorized for this run" >&2
                     exit 2
                 fi
-                [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
-                INPUT_NNODES=$RECIPE_NNODES
+                if [[ "$mode" != e2e_perf ]]; then
+                    [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
+                fi
+                if (( RECIPE_NNODES > 1 )); then
+                    INPUT_NNODES=$RECIPE_NNODES
+                fi
                 mkdir -p "$raw/ranks/barrier"
                 for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do
                     mkdir -p "$raw/ranks/rank-$_rank/results"

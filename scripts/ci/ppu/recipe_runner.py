@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import concurrent.futures
 import contextlib
 import http.client
@@ -12,6 +13,7 @@ import ipaddress
 import json
 import math
 import os
+import random
 import re
 import signal
 import socket
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -36,6 +39,12 @@ from ppu_recipe import (
     substitute_validation_placeholders,
     validate_flags_with_parser,
     validate_policy_structure,
+)
+from recipe_performance import (
+    CHAT_BENCH_ENGINE,
+    performance_meets_golden,
+    performance_metric_specs,
+    performance_workload_fields,
 )
 
 HOST = "http://127.0.0.1:9985"
@@ -1171,7 +1180,16 @@ def bench(
             "1",
             "--gsp-ordered",
         ]
-    with (RESULTS / f"bench-{label}-{concurrency}.log").open("wb") as log:
+    parsed = _run_bench_command(args, output, timeout, check, preserve_cache=gsp)
+    if parsed["completed"] != requests or parsed["max_concurrency"] != concurrency:
+        raise ValueError("native benchmark did not complete every request")
+    if gsp:
+        _pd_bench_metrics(parsed, spec, concurrency, requests, config["ppu_count"])
+    return parsed
+
+
+def _run_bench_command(args, output, timeout, check, *, preserve_cache=False):
+    with output.with_suffix(".log").open("wb") as log:
         if check is None:
             subprocess.run(
                 args, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=True
@@ -1183,7 +1201,10 @@ def bench(
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env={**os.environ, **({"SGLANG_IS_IN_CI": "0"} if gsp else {})},
+                env={
+                    **os.environ,
+                    **({"SGLANG_IS_IN_CI": "0"} if preserve_cache else {}),
+                },
             )
             try:
                 deadline = time.monotonic() + timeout
@@ -1201,12 +1222,7 @@ def bench(
             finally:
                 _stop_process_group(process)
     (row,) = output.read_text().splitlines()
-    parsed = json.loads(row)
-    if parsed["completed"] != requests or parsed["max_concurrency"] != concurrency:
-        raise ValueError("native benchmark did not complete every request")
-    if gsp:
-        _pd_bench_metrics(parsed, spec, concurrency, requests, config["ppu_count"])
-    return parsed
+    return json.loads(row)
 
 
 def run_evaluation(stage, config):
@@ -1407,10 +1423,17 @@ def _pd_host_address(rendezvous):
     for key in ("SGLANG_HOST_IP", "POD_IP"):
         if os.environ.get(key):
             return _pd_ipv4(os.environ[key])
-    host, port = rendezvous.rsplit(":", 1)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.connect((_pd_ipv4(host), int(port)))
-        return _pd_ipv4(sock.getsockname()[0])
+    if not rendezvous and os.environ.get("HOST_IP"):
+        return _pd_ipv4(os.environ["HOST_IP"])
+    host, port = rendezvous.rsplit(":", 1) if rendezvous else ("192.0.2.1", "9")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((_pd_ipv4(host), int(port)))
+            return _pd_ipv4(sock.getsockname()[0])
+    except (OSError, ValueError):
+        if rendezvous:
+            raise
+    return _pd_ipv4(socket.gethostbyname(socket.gethostname()))
 
 
 def _pd_read(root, name):
@@ -1486,13 +1509,16 @@ def _pd_role_config(config, role, index, addresses):
             "master_port": role.get("dist_port", role["nccl_port"]),
         },
     )
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
+    width = pd["nodes"][placement["node"]]["devices"]
+    visible = os.environ.get(
+        "CUDA_VISIBLE_DEVICES", ",".join(map(str, range(width)))
+    ).split(",")
     if (
-        len(visible) != 8
-        or len(set(visible)) != 8
+        len(visible) != width
+        or len(set(visible)) != width
         or any(not d.strip() for d in visible)
     ):
-        raise ValueError("PD requires eight assigned devices")
+        raise ValueError("PD assigned devices do not match the node allocation")
     role_env.update(
         CUDA_VISIBLE_DEVICES=",".join(visible[i] for i in placement["devices"]),
         NNODES=str(len(placements)),
@@ -1533,13 +1559,305 @@ def _pd_health(url, workers=None):
         return False
 
 
-def _pd_bench_metrics(row, spec, concurrency, count, ppu_count):
+_CHAT_BACKEND = "sglang-oai-chat"
+_CHAT_PATH = "/v1/chat/completions"
+_CHAT_DATASET = "calibrated-shared-chat-v1"
+_CHAT_TEMPLATE = {"thinking": False}
+_CHAT_INTRO = (
+    "Use the following reference material to answer the question at the end.\n\n"
+)
+_CHAT_WORDS = tuple(
+    " " + word
+    for word in (
+        "data model test input output text token system result example "
+        "total report request response step value"
+    ).split()
+)
+
+
+def _pd_chat_messages(text):
+    return [{"role": "user", "content": text}]
+
+
+def _pd_chat_suffix(seed, index, count):
+    rng = random.Random((seed << 32) + index)
+    return (
+        "\n\nQuestion context:"
+        + "".join(rng.choices(_CHAT_WORDS, k=count))
+        + "\nSummarize the material in detail."
+    )
+
+
+def _pd_chat_post(url, **payload):
+    body = {"model": MODEL, "chat_template_kwargs": _CHAT_TEMPLATE, **payload}
+    req = Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return urlopen(req, timeout=90)
+
+
+def _pd_chat_probe(base_url, text):
+    usage = None
+    done = content = False
+    with _pd_chat_post(
+        base_url + _CHAT_PATH,
+        messages=_pd_chat_messages(text),
+        max_completion_tokens=16,
+        temperature=0,
+        ignore_eos=True,
+        stream=True,
+        stream_options={"include_usage": True},
+        return_cached_tokens_details=True,
+    ) as response:
+        for line in response:
+            field, _, value = line.strip().partition(b":")
+            if field != b"data":
+                continue
+            value = value.strip()
+            if value == b"[DONE]":
+                done = True
+                break
+            chunk = json.loads(value)
+            if chunk.get("error"):
+                raise ValueError("PD Chat probe returned a stream error")
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                content |= bool(delta.get("content") or delta.get("reasoning_content"))
+            usage = chunk.get("usage") or usage
+    if not done or not content or not usage or usage.get("completion_tokens") != 16:
+        raise ValueError(
+            "PD Chat probe missing content, final usage, or stream terminator"
+        )
+    return usage
+
+
+def _pd_chat_prepare(stage, prefill_url, base_url, check):
+    check()
+    _pd_chat_probe(base_url, "Write a clear sentence about the ocean.")
+    spec, seed = stage["input"], stage["seed"]
+    prefix, length = spec["prefix_length"], spec["input_length"]
+    warm_length = prefix + 32
+
+    def tokens(text):
+        check()
+        with _pd_chat_post(
+            prefill_url + "/tokenize", messages=_pd_chat_messages(text)
+        ) as response:
+            encoded = json.load(response)
+        ids = encoded["tokens"]
+        if not isinstance(ids, list) or len(ids) != encoded["count"]:
+            raise ValueError("PD Chat tokenizer returned inconsistent length")
+        return ids
+
+    def calibrate(render, count, target, limit):
+        for _ in range(12):
+            if not 1 <= count <= limit:
+                break
+            text = render(count)
+            ids = tokens(text)
+            if len(ids) == target:
+                return text, ids, count
+            count += target - len(ids)
+        raise ValueError("PD Chat could not calibrate the rendered prompt length")
+
+    words = random.Random(seed).choices(_CHAT_WORDS, k=prefix * 2)
+    shared, warm_ids, _ = calibrate(
+        lambda n: _CHAT_INTRO + "".join(words[:n]), prefix, warm_length, len(words)
+    )
+    _, first, suffix_words = calibrate(
+        lambda n: shared + _pd_chat_suffix(seed, 0, n),
+        length - prefix,
+        length,
+        2 * (length - prefix),
+    )
+    for index in (0, 1, 2, 3, 4, 5, 6, 7, 1_000_000):
+        ids = (
+            first
+            if index == 0
+            else tokens(shared + _pd_chat_suffix(seed, index, suffix_words))
+        )
+        if len(ids) != length or ids[:prefix] != warm_ids[:prefix]:
+            raise ValueError(
+                "PD Chat template did not preserve the required token prefix"
+            )
+    shared_path = RESULTS / f"bench-{stage['id']}-chat-shared.txt"
+    shared_path.write_text(shared)
+    return shared, shared_path, warm_length, suffix_words
+
+
+def _pd_chat_bench(
+    config,
+    base_url,
+    shared_path,
+    stage,
+    spec,
+    suffix_words,
+    concurrency,
+    count,
+    label,
+    check,
+):
+    output = RESULTS / f"bench-{label}-{concurrency}.jsonl"
+    launcher = (
+        "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+        "runpy.run_module('recipe_runner', run_name='__main__')"
+    )
+    args = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        launcher,
+        str(Path(__file__).resolve().parent),
+        "--chat-bench-worker",
+        base_url,
+        config["resolved_tokenizer"],
+        str(shared_path),
+        str(output),
+        str(stage["seed"]),
+        str(count),
+        str(concurrency),
+        str(spec["input_length"]),
+        str(spec["output_length"]),
+        str(suffix_words),
+    ]
+    return _run_bench_command(
+        args, output, stage["timeout_s"], check, preserve_cache=True
+    )
+
+
+def _pd_chat_worker(
+    base_url,
+    tokenizer_path,
+    shared_path,
+    output,
+    seed,
+    count,
+    concurrency,
+    inp,
+    out,
+    suffix_words,
+):
+    from sglang.benchmark import serving
+    from sglang.benchmark.datasets import DatasetRow
+
+    seed, count, concurrency, inp, out, suffix_words = map(
+        int, (seed, count, concurrency, inp, out, suffix_words)
+    )
+    shared = Path(shared_path).read_text()
+    common = _pd_chat_messages(shared) if suffix_words == 0 else None
+    rows = [
+        DatasetRow(
+            prompt=common
+            or _pd_chat_messages(shared + _pd_chat_suffix(seed, i, suffix_words)),
+            prompt_len=inp,
+            output_len=out,
+        )
+        for i in range(count)
+    ]
+    serving.set_global_args(
+        SimpleNamespace(
+            backend=_CHAT_BACKEND,
+            dataset_name=_CHAT_DATASET,
+            num_prompts=count,
+            disable_ignore_eos=False,
+            disable_stream=False,
+            cache_report=True,
+            goodput=None,
+            output_details=True,
+            output_file=output,
+            plot_throughput=False,
+            random_input_len=inp,
+            random_output_len=out,
+            random_range_ratio=1.0,
+            image_count=None,
+            image_resolution=None,
+            sharegpt_output_len=None,
+            warmup_requests=0,
+            mooncake_num_rounds=1,
+            profile_steps=None,
+        )
+    )
+    serving.random.seed(seed)
+    serving.np.random.seed(seed)
+    original_record = serving._record_server_prompt_len
+    original_chat = serving.ASYNC_REQUEST_FUNCS[_CHAT_BACKEND]
+    observed_usage = {}
+
+    # The native client can fall back to requested lengths when actual usage is missing.
+    def record(data, result):
+        original_record(data, result)
+        usage = data.get("usage")
+        if usage is not None:
+            observed_usage[id(result)] = usage
+
+    async def measured_chat(request_func_input, pbar=None):
+        result = await original_chat(request_func_input, pbar)
+        usage = observed_usage.pop(id(result), None)
+        if not result.success:
+            return result
+        if not result.stream_done or not result.generated_text:
+            result.success = False
+            result.error = "PD Chat response missing content or stream terminator"
+        elif (
+            type(usage) is not dict
+            or type(usage.get("prompt_tokens")) is not int
+            or type(usage.get("completion_tokens")) is not int
+            or (usage["prompt_tokens"], usage["completion_tokens"]) != (inp, out)
+        ):
+            result.success = False
+            result.error = (
+                "PD Chat response did not report the expected actual token counts"
+            )
+        else:
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if type(details) is dict else None
+            if type(cached) is not int or not 0 <= cached <= inp:
+                result.success = False
+                result.error = "PD Chat response missing valid cached-token usage"
+            else:
+                result.cached_tokens = cached
+        return result
+
+    serving._record_server_prompt_len = record
+    serving.ASYNC_REQUEST_FUNCS[_CHAT_BACKEND] = measured_chat
+    asyncio.run(
+        serving.benchmark(
+            backend=_CHAT_BACKEND,
+            api_url=base_url + _CHAT_PATH,
+            base_url=base_url,
+            model_id=MODEL,
+            tokenizer=serving.get_tokenizer(tokenizer_path),
+            input_requests=rows,
+            request_rate=float("inf"),
+            max_concurrency=concurrency,
+            disable_tqdm=False,
+            lora_names=None,
+            lora_request_distribution=None,
+            lora_zipf_alpha=None,
+            extra_request_body={
+                "chat_template_kwargs": _CHAT_TEMPLATE,
+                "stream_options": {"include_usage": True},
+                "return_cached_tokens_details": True,
+            },
+            profile=False,
+            warmup_requests=0,
+        )
+    )
+
+
+def _pd_bench_metrics(
+    row, spec, concurrency, count, ppu_count, *, chat=False, warmup=False
+):
     def number(value):
         return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
+    backend, dataset = (
+        (_CHAT_BACKEND, _CHAT_DATASET)
+        if chat
+        else ("sglang", "generated-shared-prefix")
+    )
     if (
-        row.get("backend") != "sglang"
-        or row.get("dataset_name") != "generated-shared-prefix"
+        row.get("backend") != backend
+        or row.get("dataset_name") != dataset
         or type(row.get("completed")) is not int
         or row["completed"] != count
         or type(row.get("max_concurrency")) is not int
@@ -1612,9 +1930,16 @@ def _pd_bench_metrics(row, spec, concurrency, count, ppu_count):
         report.get("total_prompt_tokens") != input_total
         or report.get("total_cached_tokens") != sum(cached)
         or report.get("cache_hit_rate_pct") != round(sum(cached) / input_total * 100, 2)
-        or (spec["output_length"] > 1 and sum(cached) < count * spec["prefix_length"])
     ):
         raise ValueError("inconsistent PD cache report")
+    if chat and not warmup and min(cached) < spec["prefix_length"]:
+        raise ValueError("PD Chat request missed the required cached prefix")
+    if (
+        not chat
+        and spec["output_length"] > 1
+        and sum(cached) < count * spec["prefix_length"]
+    ):
+        raise ValueError("PD benchmark missed the required cached prefix")
     return {
         "output_throughput": row["output_throughput"],
         "output_throughput_per_ppu": row["output_throughput"] / ppu_count,
@@ -1623,10 +1948,8 @@ def _pd_bench_metrics(row, spec, concurrency, count, ppu_count):
     }
 
 
-def _pd_performance(config, urls, base_url, check):
+def _pd_performance(config, endpoints, base_url, check):
     phase("micro_e2e")
-    urls = tuple(urls)
-    stages = config["stages"]
     golden = config["golden"]
     if (
         not isinstance(golden, dict)
@@ -1634,47 +1957,35 @@ def _pd_performance(config, urls, base_url, check):
     ):
         raise ValueError("invalid performance Golden identity")
     samples = []
-    for stage in stages:
+    for stage in config["stages"]:
         spec = stage["input"]
         workload = {
-            key: stage[key]
-            for key in (
-                "engine",
-                "input",
-                "concurrencies",
-                "request_count",
-                "warmup_count",
-                "seed",
-                "ignore_eos",
-                "cache",
-            )
+            key: stage[key] for key in performance_workload_fields(stage["engine"])
         }
         baseline = golden.get("performance", {}).get(stage["id"], {})
         if baseline.get("workload") != workload:
             raise ValueError("performance Golden workload mismatch")
         rules = baseline.get("metrics")
-        units = {
-            "output_throughput": "tok/s",
-            "output_throughput_per_ppu": "tok/s/PPU",
-            "ttft_mean_ms": "ms",
-            "tpot_mean_ms": "ms",
-        }
-        if not isinstance(rules, dict) or set(rules) != set(units):
+        if not isinstance(rules, dict) or set(rules) != set(
+            performance_metric_specs(stage["engine"])
+        ):
             raise ValueError("missing performance Golden rules")
-        kwargs = dict(
-            base_url=base_url, timeout=stage["timeout_s"], check=check, gsp=True
-        )
-        warm = {
-            **stage,
-            "input": {
-                **spec,
-                "input_length": spec["prefix_length"],
-                "output_length": 1,
-            },
-        }
+        chat = stage["engine"] == CHAT_BENCH_ENGINE
+        warm_length = spec["prefix_length"]
+        if chat:
+            prefill_url = next(
+                endpoints[name]
+                for name, role in config["pd_config"]["roles"].items()
+                if role["kind"] == "prefill"
+            )
+            shared, shared_path, warm_length, suffix_words = _pd_chat_prepare(
+                stage, prefill_url, base_url, check
+            )
+        warm_spec = {**spec, "input_length": warm_length, "output_length": 1}
+        requests, warmups = stage["request_count"], stage["warmup_count"]
         for concurrency in stage["concurrencies"]:
             for repeat in range(1, stage["repeats"] + 1):
-                for url in urls:
+                for url in endpoints.values():
                     check()
                     with urlopen(
                         Request(url + "/flush_cache", method="POST"), timeout=30
@@ -1685,21 +1996,85 @@ def _pd_performance(config, urls, base_url, check):
                             raise ValueError("PD cache flush rejected")
                     check()
                 label = f"{stage['id']}-c{concurrency}-r{repeat}"
-                bench(warm, config, 1, stage["warmup_count"], label + "-warm", **kwargs)
-                requests = stage["request_count"]
-                row = bench(
-                    stage, config, concurrency, requests, label + "-measure", **kwargs
-                )
-                metrics = _pd_bench_metrics(
-                    row, spec, concurrency, requests, config["ppu_count"]
-                )
-                for name, rule in rules.items():
-                    higher = rule["direction"] == "higher"
-                    boundary = rule["value"] * (
-                        1 + (-1 if higher else 1) * rule["tolerance_pct"] / 100
+                if chat:
+                    warm_row = _pd_chat_bench(
+                        config,
+                        base_url,
+                        shared_path,
+                        stage,
+                        warm_spec,
+                        0,
+                        1,
+                        warmups,
+                        label + "-warm",
+                        check,
                     )
-                    if metrics[name] < boundary if higher else metrics[name] > boundary:
-                        raise ValueError("performance Golden gate failed")
+                    _pd_bench_metrics(
+                        warm_row,
+                        warm_spec,
+                        1,
+                        warmups,
+                        config["ppu_count"],
+                        chat=True,
+                        warmup=True,
+                    )
+                    probe = _pd_chat_probe(
+                        base_url,
+                        shared
+                        + _pd_chat_suffix(stage["seed"], 1_000_000, suffix_words),
+                    )
+                    cached = (probe.get("prompt_tokens_details") or {}).get(
+                        "cached_tokens"
+                    )
+                    if (
+                        probe.get("prompt_tokens") != spec["input_length"]
+                        or type(cached) is not int
+                        or not spec["prefix_length"] <= cached <= spec["input_length"]
+                    ):
+                        raise ValueError(
+                            "PD Chat probe missed the rendered length or cached prefix"
+                        )
+                    check()
+                    row = _pd_chat_bench(
+                        config,
+                        base_url,
+                        shared_path,
+                        stage,
+                        spec,
+                        suffix_words,
+                        concurrency,
+                        requests,
+                        label + "-measure",
+                        check,
+                    )
+                else:
+                    kwargs = dict(
+                        base_url=base_url,
+                        timeout=stage["timeout_s"],
+                        check=check,
+                        gsp=True,
+                    )
+                    bench(
+                        {**stage, "input": warm_spec},
+                        config,
+                        1,
+                        warmups,
+                        label + "-warm",
+                        **kwargs,
+                    )
+                    row = bench(
+                        stage,
+                        config,
+                        concurrency,
+                        requests,
+                        label + "-measure",
+                        **kwargs,
+                    )
+                metrics = _pd_bench_metrics(
+                    row, spec, concurrency, requests, config["ppu_count"], chat=chat
+                )
+                if not performance_meets_golden(metrics, rules):
+                    raise ValueError("performance Golden gate failed")
                 check()
                 samples.append(
                     dict(
@@ -1725,6 +2100,9 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
     ):
         raise ValueError("PD requires a private 0700 barrier and config digest")
     nodes, roles = pd["nodes"], pd["roles"]
+    nnodes = len(nodes)
+    if type(rank) is not int or not 0 <= rank < nnodes:
+        raise ValueError("invalid PD node rank")
     processes, interrupted, handlers = [], [], {}
     authorized = cleanup_ready = False
     start = time.monotonic()
@@ -1816,11 +2194,14 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                     sig, lambda signum, frame: interrupted.append(signum)
                 )
         phase("server_startup")
-        write(f"pd-node-{rank}.json", host=_pd_host_address(rendezvous))
-        docs = wait(lambda: records("pd-node", range(4)), ready_deadline)
+        write(
+            f"pd-node-{rank}.json",
+            host=_pd_host_address(rendezvous if nnodes > 1 else ""),
+        )
+        docs = wait(lambda: records("pd-node", range(nnodes)), ready_deadline)
         addresses = {r: _pd_ipv4(doc["host"]) for r, doc in enumerate(docs)}
-        if len(set(addresses.values())) != 4:
-            raise ValueError("PD requires four distinct node addresses")
+        if len(set(addresses.values())) != nnodes:
+            raise ValueError("PD requires distinct node addresses")
         with _pd_no_proxy(addresses.values()), contextlib.ExitStack() as stack:
             endpoints = {
                 name: f"http://{addresses[nodes[role['placements'][0]['node']]['rank']]}:{role['port']}"
@@ -1837,7 +2218,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 "--prometheus-host",
                 "127.0.0.1",
                 "--prometheus-port",
-                "8010",
+                str(pd["router"].get("metrics_port", 8010)),
                 "--shutdown-grace-period-secs",
                 "0",
                 "--request-timeout-secs",
@@ -1875,7 +2256,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             write(f"pd-launched-{rank}.json", parser_checked=True)
             if rank == 0:
                 launched = wait(
-                    lambda: records("pd-launched", range(4)), ready_deadline
+                    lambda: records("pd-launched", range(nnodes)), ready_deadline
                 )
                 if any(doc.get("parser_checked") is not True for doc in launched):
                     raise ValueError("PD native parser validation missing")
@@ -1897,20 +2278,27 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                     },
                 )
                 base_url = f"http://{addresses[0]}:{pd['router']['port']}"
-                wait(lambda: _pd_health(base_url, 3), ready_deadline)
+                wait(lambda: _pd_health(base_url, len(roles)), ready_deadline)
                 for url in endpoints.values():
                     wait(lambda url=url: _pd_health(url), ready_deadline)
                 result["cold_start_s"] = round(time.monotonic() - start, 3)
                 measure_start = time.monotonic()
                 result["performance"] = _pd_performance(
-                    config, endpoints.values(), base_url, check
+                    config,
+                    endpoints,
+                    base_url,
+                    check,
                 )
                 result["bench_s"] = round(time.monotonic() - measure_start, 3)
                 check()
                 write("pd-measured.json", status="ok")
-                ready = wait(
-                    lambda: records("pd-cleanup-ready", range(1, 4)),
-                    time.monotonic() + 60,
+                ready = (
+                    wait(
+                        lambda: records("pd-cleanup-ready", range(1, nnodes)),
+                        time.monotonic() + 60,
+                    )
+                    if nnodes > 1
+                    else []
                 )
                 if any(doc.get("live") is not True for doc in ready):
                     raise ValueError("PD worker cleanup readiness missing")
@@ -1919,7 +2307,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 write("pd-cleanup.json", status="ok")
                 _wait_workers_exit(
                     barrier,
-                    4,
+                    nnodes,
                     check=check,
                     read_record=lambda name: read(name, int(name[10:-5])),
                 )
@@ -2234,11 +2622,31 @@ def run(policy_path, tier, queue_s):
 
     dist_init_addr = os.environ.get("PPU_CI_DIST_INIT_ADDR", "")
     barrier_dir = None
-    if expected_nnodes > 1:
+    if pd_perf:
         if (
-            eff_topo["kind"]
-            not in ({"pd_disagg"} if pd_perf else {"multi_node", "multi_node_ep"})
-            or (pd_perf and expected_nnodes != 4)
+            eff_topo["kind"] != "pd_disagg"
+            or eff_topo["nodes"] != expected_nnodes
+            or eff_topo["devices_per_node"] != expected_width
+            or expected_width not in {2, 4, 8}
+            or expected_board != "ZW-M890P"
+            or int(effective["ppu_count"]) != expected_nnodes * expected_width
+        ):
+            raise ValueError("incorrect PD recipe identity or device width")
+        ranks_dir = os.environ.get("PPU_CI_RANKS_DIR", "")
+        if not ranks_dir or (expected_nnodes > 1 and not dist_init_addr):
+            raise ValueError(
+                "PD execution requires a private ranks dir and multi-node rendezvous"
+            )
+        barrier_dir = Path(ranks_dir) / "barrier"
+        if (
+            any(p.is_symlink() for p in (barrier_dir, *barrier_dir.parents))
+            or not stat.S_ISDIR(barrier_dir.lstat().st_mode)
+            or stat.S_IMODE(barrier_dir.lstat().st_mode) != 0o700
+        ):
+            raise ValueError("PD requires a private 0700 barrier")
+    elif expected_nnodes > 1:
+        if (
+            eff_topo["kind"] not in {"multi_node", "multi_node_ep"}
             or eff_topo["nodes"] != expected_nnodes
             or eff_topo["devices_per_node"] != expected_width
             or expected_width != 8
@@ -2252,14 +2660,7 @@ def run(policy_path, tier, queue_s):
                 "multi-node execution requires ranks dir and rendezvous address"
             )
         barrier_dir = Path(ranks_dir) / "barrier"
-        if pd_perf and (
-            any(p.is_symlink() for p in (barrier_dir, *barrier_dir.parents))
-            or stat.S_IMODE(barrier_dir.lstat().st_mode) != 0o700
-        ):
-            raise ValueError("PD requires a private 0700 barrier")
     else:
-        if pd_perf:
-            raise ValueError("PD performance requires four nodes")
         if eff_topo["kind"] != "single_node" or eff_topo["nodes"] != 1:
             raise ValueError(
                 f"unsupported single-node worker topology for policy {policy_path.stem}"
@@ -2480,6 +2881,9 @@ def main():
     if sys.argv[1:] == ["--eval-worker"]:
         result = evaluate(*json.load(sys.stdin))
         (RESULTS / "gsm8k-result.json").write_text(json.dumps(result) + "\n")
+        return 0
+    if sys.argv[1:2] == ["--chat-bench-worker"]:
+        _pd_chat_worker(*sys.argv[2:])
         return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("policy", type=Path)

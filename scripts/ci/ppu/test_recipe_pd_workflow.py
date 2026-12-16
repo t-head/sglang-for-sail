@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only regression checks for performance routing through Recipe CI."""
 
+import copy
 import fnmatch
+import io
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import recipe_publish
 import recipe_select
 import yaml
 
@@ -194,6 +198,114 @@ def caller_context(label="", action="labeled", event="pull_request_target", **in
             "labels": [{"name": "run-ci-ppu"}, {"name": "run-ci-ppu-e2e-perf"}],
         }
     return {"github": github, "inputs": inputs}
+
+
+class NightlyPerformanceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dispatch = workflow("nightly-dispatch-ppu.yml")
+        cls.nightly = workflow("nightly-test-ppu.yml")
+
+    def test_nightly_discovers_pd_cases_on_the_configured_branch(self):
+        self.assertEqual(self.dispatch["on"], {"schedule": [{"cron": "0 18 * * *"}]})
+        self.assertEqual(
+            self.dispatch["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
+        )
+        job = self.dispatch["jobs"]["performance"]
+        self.assertEqual(job["uses"], "./.github/workflows/nightly-test-ppu.yml")
+        self.assertEqual(job["with"]["tier"], "e2e_perf")
+        self.assertNotIn("model_filter", job["with"])
+        self.assertEqual(job["with"]["hardware_filter"], "zhenwu_m890")
+        for target in ("release/v1.0.0", "release/v1.0.1"):
+            with self.subTest(target=target):
+                context = caller_context(event="schedule")
+                context["github"]["ref"] = "refs/heads/sail_ci_cd"
+                context["vars"] = {"PPU_NIGHTLY_TARGET_REF": target}
+                self.assertTrue(job_enabled(job, context, {}))
+                self.assertEqual(rendered(job["with"]["target_ref"], context), target)
+                context["github"]["repository"] = "contributor/fork"
+                self.assertFalse(job_enabled(job, context, {}))
+
+    def test_missing_target_blocks_the_performance_job_and_fails_the_workflow(self):
+        jobs = self.dispatch["jobs"]
+        job, finish = jobs["performance"], jobs["finish"]
+        needs = {"performance": {"result": "skipped"}}
+        for variables in ({}, {"PPU_NIGHTLY_TARGET_REF": ""}):
+            with self.subTest(variables=variables):
+                context = caller_context(event="schedule")
+                context["github"]["ref"] = "refs/heads/sail_ci_cd"
+                context["vars"] = variables
+                self.assertEqual(rendered(job["with"]["target_ref"], context), "")
+                self.assertFalse(job_enabled(job, context, {}))
+                self.assertTrue(job_enabled(finish, context, needs))
+                checked = run_step(
+                    finish["steps"][0], job_context(finish, context, needs)
+                )
+                self.assertNotEqual(checked.returncode, 0)
+                self.assertIn(
+                    "PPU_NIGHTLY_TARGET_REF repository variable", checked.stdout
+                )
+
+    def test_finish_rejects_skipped_or_missing_evidence(self):
+        job = self.dispatch["jobs"]["finish"]
+        context = caller_context(event="schedule")
+        context["vars"] = {"PPU_NIGHTLY_TARGET_REF": "release/v1.0.0"}
+        for result in ("success", "failure", "skipped", "cancelled"):
+            for output in ("success", "failure", ""):
+                needs = {
+                    "performance": {
+                        "result": result,
+                        "outputs": {"sanity-result": output},
+                    }
+                }
+                with self.subTest(result=result, output=output):
+                    self.assertTrue(job_enabled(job, context, needs))
+                    checked = run_step(
+                        job["steps"][0], job_context(job, context, needs)
+                    )
+                    self.assertEqual(
+                        checked.returncode == 0, result == output == "success"
+                    )
+
+    def test_scheduled_performance_uses_a_separate_queue_from_the_reusable_job(self):
+        dispatch_concurrency = self.dispatch["concurrency"]
+        self.assertEqual(dispatch_concurrency["group"], "sglang-ppu-nightly-pd-perf")
+        self.assertEqual(dispatch_concurrency["queue"], "max")
+        for event in ("schedule", "pull_request_target", "workflow_dispatch"):
+            with self.subTest(event=event):
+                context = caller_context(event=event, tier="e2e_perf")
+                group = rendered(self.nightly["concurrency"]["group"], context)
+                self.assertNotEqual(group, dispatch_concurrency["group"])
+
+    def test_single_node_host_access_is_performance_only(self):
+        job = self.nightly["jobs"]["recipe-sanity"]
+        for tier, expected in (
+            ("e2e_perf", "true"),
+            ("fast_sanity", "false"),
+            ("model_sanity", "false"),
+        ):
+            context = {"needs": {"plan": {"outputs": {"tier": tier}}}}
+            self.assertEqual(
+                rendered(job["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], context),
+                expected,
+            )
+        context = caller_context(event="schedule", tier="e2e_perf")
+        for approved in ("true", "false"):
+            needs = {
+                "pr-gate": {
+                    "result": "success",
+                    "outputs": {"approved": approved, "sha": SHA},
+                },
+                "pr-gate-multinode": {
+                    "result": "success",
+                    "outputs": {"approved": "false"},
+                },
+            }
+            self.assertEqual(
+                job_enabled(self.nightly["jobs"]["plan"], context, needs),
+                approved == "true",
+            )
 
 
 class PerformanceWorkflowTest(unittest.TestCase):
@@ -668,10 +780,10 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         job_enabled(self.pr["jobs"][execution], context, needs)
                     )
 
-    def test_selector_normal_4x8_and_safe_invalid_entry(self):
+    def test_selector_canonical_1p1d_and_safe_invalid_entry(self):
         self.assertEqual(
             recipe_select.select("e2e_perf"),
-            {"include": [{"model": MODEL, "ppu_count": 8, "nnodes": 4}]},
+            {"include": [{"model": MODEL, "ppu_count": 8}]},
         )
         with mock.patch.object(
             recipe_select,
@@ -684,14 +796,11 @@ class PerformanceWorkflowTest(unittest.TestCase):
         )
         self.assertNotIn("private", json.dumps(selected))
 
-    def test_plan_routes_perf_without_multinode_approval_and_binds_sha(self):
+    def test_pr_plan_routes_single_and_multi_node_with_the_approved_sha_and_wheel(self):
         run = step(self.nightly["jobs"]["plan"], "plan")["run"]
-        matrix = {
-            "include": [
-                {"model": MODEL, "ppu_count": 8, "nnodes": 4},
-                {"model": "invalid-selected", "validation_error": True},
-            ]
-        }
+        matrix = recipe_select.select("e2e_perf")
+        multi_node = {"model": "synthetic-pd", "ppu_count": 4, "nnodes": 3}
+        matrix["include"].append(multi_node)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / "scripts/ci/ppu"
@@ -747,12 +856,15 @@ class PerformanceWorkflowTest(unittest.TestCase):
             outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
             self.assertEqual(outputs["tier"], "e2e_perf")
             self.assertEqual(outputs["source"], SHA)
+            self.assertEqual(outputs["artifact"], "123")
+            self.assertEqual(outputs["run_id"], "456")
+            self.assertEqual(outputs["skip_wheel_install"], "false")
             self.assertEqual(
-                json.loads(outputs["multinode_models"])["include"],
-                matrix["include"][:1],
+                json.loads(outputs["multinode_models"])["include"], [multi_node]
             )
             self.assertEqual(
-                json.loads(outputs["models"])["include"], matrix["include"][1:]
+                json.loads(outputs["models"])["include"],
+                [{"model": MODEL, "ppu_count": 8}],
             )
             for update in (
                 {"APPROVED_SHA": "b" * 40},
@@ -845,7 +957,9 @@ class PerformanceWorkflowTest(unittest.TestCase):
         jobs = self.nightly["jobs"]
         multi = jobs["recipe-sanity-multinode"]
         self.assertIn("'E2E Performance'", multi["name"])
-        self.assertIn("${{ matrix.nnodes }}x8", multi["name"])
+        self.assertIn(
+            "${{ matrix.nnodes }}x${{ matrix.ppu_count || 8 }}", multi["name"]
+        )
         self.assertEqual(multi["strategy"]["max-parallel"], "1")
         self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes || 2 }}")
         self.assertEqual(
@@ -1117,6 +1231,553 @@ class PerformanceWorkflowTest(unittest.TestCase):
             ).returncode,
             0,
         )
+
+
+class PerformancePublicationTest(unittest.TestCase):
+    """Publication-only fixtures; no production Golden or launcher dependencies."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.policy = self.root / "test/ppu/policy/models/publication-fixture.yaml"
+        self.golden_path = (
+            self.root / "test/ppu/golden/performance_publication_fixture_890p.json"
+        )
+        recipe = self.root / "test/ppu/recipes/fixture.yaml"
+        for path in (self.policy, self.golden_path, recipe):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        recipe.write_text("ppu:\n  golden_model_key: publication_fixture\n")
+        patcher = mock.patch.dict(
+            os.environ, PPU_CI_POLICY_ROOT=str(self.policy.parent)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.stages = [
+            {
+                "id": "bench-fixture",
+                "kind": "bench",
+                "engine": "sglang_bench",
+                "input": {
+                    "input_length": 1024,
+                    "output_length": 128,
+                    "range_ratio": 1.0,
+                    "prefix_length": 512,
+                },
+                "concurrencies": [4],
+                "request_count": 8,
+                "warmup_count": 2,
+                "seed": 42,
+                "ignore_eos": True,
+                "cache": "enabled",
+                "timeout_s": 900,
+                "repeats": 1,
+            },
+            {
+                "id": "bench-long-fixture",
+                "kind": "bench",
+                "engine": "sglang_bench",
+                "input": {
+                    "input_length": 2048,
+                    "output_length": 256,
+                    "range_ratio": 1.0,
+                    "prefix_length": 1024,
+                },
+                "concurrencies": [1, 4],
+                "request_count": 16,
+                "warmup_count": 4,
+                "seed": 43,
+                "ignore_eos": True,
+                "cache": "enabled",
+                "timeout_s": 900,
+                "repeats": 2,
+            },
+        ]
+        self.configure()
+
+    @staticmethod
+    def workload(stage):
+        return {
+            key: copy.deepcopy(value)
+            for key, value in stage.items()
+            if key not in {"id", "kind", "timeout_s", "repeats"}
+        }
+
+    def write_policy(self, nodes=None, stages=None, block_concurrency=False):
+        if nodes is None:
+            nodes = self.nodes
+        if stages is None:
+            stages = self.stages
+        lines = [
+            "recipe: test/ppu/recipes/fixture.yaml",
+            "hardware: zhenwu_m890",
+            "tiers:",
+            "  e2e_perf:",
+            "    pd:",
+            "      nodes:",
+        ]
+        for name, rank, width in nodes:
+            lines.append(
+                f"        {name}: {{rank: {json.dumps(rank)}, "
+                f"devices: {json.dumps(width)}}}"
+            )
+        lines.append("    stages:")
+        for stage in stages:
+            lines.append(f"      - id: {json.dumps(stage['id'])}")
+            for key, value in stage.items():
+                if key == "id":
+                    continue
+                if key == "input":
+                    lines.append("        input:")
+                    lines.extend(
+                        f"          {field}: {json.dumps(scalar)}"
+                        for field, scalar in value.items()
+                    )
+                elif key == "concurrencies" and block_concurrency:
+                    lines.append("        concurrencies:")
+                    lines.extend(f"          - {item}" for item in value)
+                else:
+                    lines.append(f"        {key}: {json.dumps(value)}")
+        self.policy.write_text("\n".join(lines) + "\n")
+
+    def write_golden(self, golden=None):
+        self.golden_path.write_text(
+            json.dumps(self.golden if golden is None else golden)
+        )
+
+    def configure(self, nnodes=3, width=4, stages=None):
+        if stages is not None:
+            self.stages = stages
+        self.nodes = [(f"node-{rank}", rank, width) for rank in range(nnodes)]
+        self.allocation = nnodes * width
+        self.golden = {
+            "schema_version": 2,
+            "model": "publication_fixture",
+            "chip": "890p",
+            "performance": {},
+        }
+        metrics = {
+            "output_throughput": (3200, "higher", "tok/s"),
+            "output_throughput_per_ppu": (
+                3200 / self.allocation,
+                "higher",
+                "tok/s/PPU",
+            ),
+            "ttft_mean_ms": (100, "lower", "ms"),
+            "tpot_mean_ms": (10, "lower", "ms"),
+        }
+        for stage in self.stages:
+            self.golden["performance"][stage["id"]] = {
+                "workload": self.workload(stage),
+                "metrics": {
+                    name: {
+                        "value": value,
+                        "direction": direction,
+                        "unit": unit,
+                        "tolerance_pct": 10,
+                    }
+                    for name, (value, direction, unit) in metrics.items()
+                },
+            }
+        self.write_policy()
+        self.write_golden()
+
+    def result(self):
+        samples = []
+        for stage in self.stages:
+            reference = self.golden["performance"][stage["id"]]
+            for concurrency in stage["concurrencies"]:
+                for repeat in range(1, stage["repeats"] + 1):
+                    samples.append(
+                        {
+                            "id": stage["id"],
+                            "concurrency": concurrency,
+                            "requests": stage["request_count"],
+                            "repeat": repeat,
+                            "workload": self.workload(stage),
+                            "metrics": {
+                                name: rule["value"]
+                                for name, rule in reference["metrics"].items()
+                            },
+                            "golden_passed": True,
+                        }
+                    )
+        return {
+            "schema": "ppu-sanity/v1",
+            "model": "publication-fixture",
+            "tier": "e2e_perf",
+            "source_sha": SHA,
+            "runtime_image": "@sha256:" + "c" * 64,
+            "route": "native-build + sglang-release-runtime",
+            "private_retention": True,
+            "recipe_tree_sha256": "d" * 64,
+            "outcome": "pass",
+            "queue_s": 0,
+            "cold_start_s": 1,
+            "config_digest": "e" * 64,
+            "parser_checked": True,
+            "collection": "e2e_perf",
+            "ppu_count": self.allocation,
+            "bench_s": 900,
+            "performance": samples,
+        }
+
+    def test_variable_topology_and_multi_stage_publication(self):
+        for nnodes, width in ((1, 2), (2, 4), (3, 8), (6, 2), (4, 8), (64, 8)):
+            with self.subTest(nnodes=nnodes, width=width):
+                self.configure(nnodes, width)
+                result = self.result()
+                recipe_publish.validate(result)
+                allocation, expected, _, _ = recipe_publish._performance_contract(
+                    self.policy
+                )
+                self.assertEqual(allocation, nnodes * width)
+                self.assertEqual(
+                    expected,
+                    {
+                        ("bench-fixture", 4, 8, 1),
+                        ("bench-long-fixture", 1, 16, 1),
+                        ("bench-long-fixture", 1, 16, 2),
+                        ("bench-long-fixture", 4, 16, 1),
+                        ("bench-long-fixture", 4, 16, 2),
+                    },
+                )
+                artifact = self.root / f"artifact-{nnodes}-{width}.json"
+                summary = self.root / "summary"
+                console = io.StringIO()
+                recipe_publish.publish(result, artifact, summary, console)
+                self.assertEqual(json.loads(artifact.read_text()), result)
+                self.assertEqual(artifact.read_text(), console.getvalue())
+                self.assertIn(console.getvalue().strip(), summary.read_text())
+
+    def test_allocation_rejects_bad_counts_ranks_widths_and_names(self):
+        cases = [
+            [],
+            [(f"n{i}", i, 4) for i in range(65)],
+            [("p", 0, 4), ("d", 2, 4)],
+            [("p", 0, 4), ("d", 0, 4)],
+            [("p", 0, 4), ("p", 1, 4)],
+            [("p", 0, 4), ("d", 1, 8)],
+            [("p", 0, 1)],
+            [("p", 0, 16)],
+            [("p", True, 4)],
+            [("p", 0, True)],
+            [("p", 0, "4")],
+            [("p", 0, 4.0)],
+        ]
+        for nodes in cases:
+            with self.subTest(nodes=nodes):
+                self.write_policy(nodes=nodes)
+                with self.assertRaises(ValueError):
+                    recipe_publish.validate(self.result())
+        self.write_policy()
+        result = self.result()
+        result["ppu_count"] = 4  # Per-node normalization must not pass.
+        with self.assertRaisesRegex(ValueError, "allocation does not match"):
+            recipe_publish.validate(result)
+        result = self.result()
+        result["performance"][1]["metrics"]["output_throughput_per_ppu"] = 800
+        with self.assertRaisesRegex(ValueError, "normalization"):
+            recipe_publish.validate(result)
+
+    def test_bench_samples_require_exact_request_counts(self):
+        result = self.result()
+        recipe_publish.validate(result)
+        for index, request_count in ((0, 8), (1, 16)):
+            for requests in (
+                request_count - 1,
+                request_count + 1,
+                0,
+                100001,
+                True,
+                float(request_count),
+                str(request_count),
+            ):
+                changed = copy.deepcopy(result)
+                changed["performance"][index]["requests"] = requests
+                with (
+                    self.subTest(index=index, requests=requests),
+                    self.assertRaises(ValueError),
+                ):
+                    recipe_publish.validate(changed)
+
+    def test_workloads_bind_policy_golden_and_samples(self):
+        mismatch = "workload does not match policy"
+        for field, value in (("input_length", 3072), ("output_length", 384)):
+            with self.subTest(field=field):
+                result = self.result()
+                result["performance"][1]["workload"]["input"][field] = value
+                with self.assertRaisesRegex(ValueError, mismatch):
+                    recipe_publish.validate(result)
+                golden = copy.deepcopy(self.golden)
+                golden_input = golden["performance"]["bench-long-fixture"]["workload"][
+                    "input"
+                ]
+                golden_input[field] = value
+                self.write_golden(golden)
+                with self.assertRaisesRegex(ValueError, mismatch):
+                    recipe_publish.validate(self.result())
+                self.write_golden()
+                stages = copy.deepcopy(self.stages)
+                stages[1]["input"][field] = value
+                self.write_policy(stages=stages)
+                with self.assertRaisesRegex(ValueError, mismatch):
+                    recipe_publish.validate(self.result())
+                self.write_policy()
+
+    def test_required_and_unknown_sample_fields_and_metrics(self):
+        for index, field in ((1, "workload"), (0, "metrics")):
+            result = self.result()
+            result["performance"][index].pop(field)
+            with self.subTest(index=index, field=field), self.assertRaises(ValueError):
+                recipe_publish.validate(result)
+        for index in (0, 1):
+            for metric in self.result()["performance"][index]["metrics"]:
+                for outcome in ("pass", "fail"):
+                    result = self.result()
+                    result["outcome"] = outcome
+                    result["performance"][index]["metrics"].pop(metric)
+                    with self.subTest(index=index, metric=metric, outcome=outcome):
+                        with self.assertRaises(ValueError):
+                            recipe_publish.validate(result)
+            for section, field, value in (
+                (None, "raw_trace", "secret"),
+                ("workload", "timeout_s", 900),
+                ("metrics", "extra_metric", 1),
+            ):
+                result = self.result()
+                sample = result["performance"][index]
+                (sample if section is None else sample[section])[field] = value
+                with (
+                    self.subTest(index=index, section=section),
+                    self.assertRaises(ValueError),
+                ):
+                    recipe_publish.validate(result)
+        for value in (0, -1, True, "40", float("inf"), float("nan")):
+            result = self.result()
+            result["performance"][1]["metrics"]["tpot_mean_ms"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                recipe_publish.validate(result)
+
+    def test_every_configured_sample_required_and_duplicates_rejected(self):
+        result = self.result()
+        for index in range(len(result["performance"])):
+            changed = copy.deepcopy(result)
+            changed["performance"].pop(index)
+            with (
+                self.subTest(index=index),
+                self.assertRaisesRegex(ValueError, "lacks configured samples"),
+            ):
+                recipe_publish.validate(changed)
+        for field, value in (("id", "unknown"), ("concurrency", 2), ("repeat", 3)):
+            changed = copy.deepcopy(result)
+            changed["performance"][1][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                recipe_publish.validate(changed)
+        result["performance"][-1] = copy.deepcopy(result["performance"][1])
+        with self.assertRaisesRegex(ValueError, "duplicate or unconfigured"):
+            recipe_publish.validate(result)
+        result = self.result()
+        result["outcome"] = "fail"
+        result["performance"] = result["performance"][1:2]
+        recipe_publish.validate(result)
+        result["performance"][0]["golden_passed"] = False
+        result["performance"][0]["metrics"]["tpot_mean_ms"] = 12
+        recipe_publish.validate(result)
+        result["performance"][0]["golden_passed"] = True
+        with self.assertRaisesRegex(ValueError, "golden gate failed"):
+            recipe_publish.validate(result)
+
+    def test_golden_metric_specs_are_exact_for_each_stage_even_on_failure(self):
+        for stage in self.stages:
+            for field, value in (
+                ("direction", "lower"),
+                ("unit", "requests/s"),
+                ("value", True),
+                ("value", float("inf")),
+                ("tolerance_pct", -1),
+                ("tolerance_pct", 100),
+                ("extra", "secret"),
+            ):
+                golden = copy.deepcopy(self.golden)
+                rule = golden["performance"][stage["id"]]["metrics"][
+                    "output_throughput"
+                ]
+                rule[field] = value
+                self.write_golden(golden)
+                result = self.result()
+                result["outcome"] = "fail"
+                for sample in result["performance"]:
+                    sample["golden_passed"] = False
+                with (
+                    self.subTest(stage=stage["id"], field=field),
+                    self.assertRaises(ValueError),
+                ):
+                    recipe_publish.validate(result)
+            for metric, remove in (("ttft_mean_ms", True), ("unknown", False)):
+                golden = copy.deepcopy(self.golden)
+                metrics = golden["performance"][stage["id"]]["metrics"]
+                if remove:
+                    metrics.pop(metric)
+                else:
+                    metrics[metric] = copy.deepcopy(metrics["output_throughput"])
+                self.write_golden(golden)
+                result = self.result()
+                result["outcome"] = "fail"
+                with (
+                    self.subTest(stage=stage["id"], metric=metric),
+                    self.assertRaises(ValueError),
+                ):
+                    recipe_publish.validate(result)
+
+    def test_golden_boundaries_apply_directional_tolerance(self):
+        self.configure(2, 4)
+        for index in (0, 1):
+            sample = self.result()["performance"][index]
+            rules = self.golden["performance"][sample["id"]]["metrics"]
+            for metric, rule in rules.items():
+                result = self.result()
+                measured = result["performance"][index]
+                boundary = rule["value"] * (
+                    0.9 if rule["direction"] == "higher" else 1.1
+                )
+                measured["metrics"][metric] = boundary
+                if metric == "output_throughput":
+                    measured["metrics"]["output_throughput_per_ppu"] = (
+                        boundary / self.allocation
+                    )
+                elif metric == "output_throughput_per_ppu":
+                    measured["metrics"]["output_throughput"] = (
+                        boundary * self.allocation
+                    )
+                with self.subTest(index=index, metric=metric):
+                    recipe_publish.validate(result)
+                    if metric in {"output_throughput", "output_throughput_per_ppu"}:
+                        measured["metrics"]["output_throughput"] *= 0.99
+                        measured["metrics"]["output_throughput_per_ppu"] *= 0.99
+                    else:
+                        measured["metrics"][metric] *= (
+                            0.99 if rule["direction"] == "higher" else 1.01
+                        )
+                    with self.assertRaisesRegex(ValueError, "golden gate failed"):
+                        recipe_publish.validate(result)
+
+    def test_yaml_stage_fields_duplicates_and_budgets_fail_closed(self):
+        self.write_policy(block_concurrency=True)
+        recipe_publish.validate(self.result())
+        original = self.policy.read_text()
+        for before, after in (
+            ('kind: "bench"', 'kind: "unknown"'),
+            ('engine: "sglang_bench"', 'engine: "unknown"'),
+            ('engine: "sglang_bench"', 'engine: "sglang_bench"garbage'),
+            ("request_count: 16", "request_count: 16\n        unknown: 1"),
+            ("request_count: 16", "request_count: 16\n        request_count: 16"),
+            ("request_count: 16", "request_count: 3"),
+            ("input_length: 2048", "input_length: 2048\n          input_length: 2048"),
+            ("input_length: 2048", "input_length: 2048\n          unknown: 1"),
+            ("input_length: 2048", "input_length: true"),
+            ("prefix_length: 1024", "prefix_length: 4096"),
+            ("timeout_s: 900", "timeout_s: 0"),
+            ("timeout_s: 900", "timeout_s: true"),
+            ("repeats: 2", "repeats: 0"),
+            ("repeats: 2", "repeats: 11"),
+            ("repeats: 2", "repeats: true"),
+            ('- id: "bench-long-fixture"', '- id: "bench-fixture"'),
+            ("          - 4", "          - 4\n          - 4"),
+            ("          - 4", "          - invalid"),
+            ("        input:", "        input: {}"),
+        ):
+            self.policy.write_text(original.replace(before, after, 1))
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                recipe_publish.validate(self.result())
+
+    def test_aggregate_sample_limit_across_stages(self):
+        stages = copy.deepcopy(self.stages)
+        stages[0]["repeats"] = 2
+        stages[1].update(concurrencies=[1, 2, 4, 8, 16], repeats=6)
+        self.configure(stages=stages)
+        result = self.result()
+        self.assertEqual(len(result["performance"]), 32)
+        recipe_publish.validate(result)
+        self.stages[0]["repeats"] = 3
+        self.write_policy()
+        with self.assertRaisesRegex(ValueError, "sample count"):
+            recipe_publish.validate(result)
+        oversized = self.result()
+        self.assertEqual(len(oversized["performance"]), 33)
+        with self.assertRaisesRegex(ValueError, "invalid performance samples"):
+            recipe_publish.validate(oversized)
+
+    def test_failure_without_samples_does_not_require_golden(self):
+        result = self.result()
+        result["performance"] = []
+        with self.assertRaisesRegex(ValueError, "lacks configured samples"):
+            recipe_publish.validate(result)
+        result.update(outcome="fail", failure_phase="readiness_timeout")
+        self.golden_path.unlink()
+        recipe_publish.validate(result)
+
+    def test_cli_is_stdlib_only_binds_identity_and_redacts_rejection(self):
+        source = self.root / "result.json"
+        result = self.result()
+        source.write_text(json.dumps(result))
+        command = [
+            sys.executable,
+            "-I",
+            "-S",
+            str(ROOT / "scripts/ci/ppu/recipe_publish.py"),
+            str(source),
+            "--verify-only",
+            "--cluster-outcome",
+            "success",
+        ]
+        env = {
+            **os.environ,
+            "PPU_CI_SOURCE_SHA": SHA,
+            "MODEL_KEY": result["model"],
+            "TIER": "e2e_perf",
+            "PPU_CI_BOARD": "ZW-M890P",
+        }
+        completed = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        for update in (
+            {"PPU_CI_SOURCE_SHA": "f" * 40},
+            {"MODEL_KEY": "wrong-model"},
+            {"TIER": "model_sanity"},
+            {"PPU_CI_BOARD": "OAM-810E"},
+        ):
+            completed = subprocess.run(
+                command,
+                env={**env, **update},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            with self.subTest(update=update):
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, "")
+                self.assertEqual(
+                    completed.stderr,
+                    "PPU result rejected by the public evidence gate\n",
+                )
+        result["performance"][1]["raw_trace"] = "secret-production-trace"
+        source.write_text(json.dumps(result))
+        completed = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertEqual(
+            completed.stderr, "PPU result rejected by the public evidence gate\n"
+        )
+        artifact = self.root / "rejected.json"
+        with self.assertRaises(ValueError):
+            recipe_publish.publish(
+                result, artifact, self.root / "summary", io.StringIO()
+            )
+        self.assertFalse(artifact.exists())
 
 
 if __name__ == "__main__":
