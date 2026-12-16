@@ -300,6 +300,24 @@ class TestIsLayerSkippedAWQ(CustomTestCase):
 
 
 class TestMxfp4Attention(CustomTestCase):
+    def test_sail_keeps_native_embedding_and_lm_head(self):
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.layers.quantization import mxfp4
+        from sglang.srt.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+            VocabParallelEmbedding,
+        )
+
+        config = mxfp4.Mxfp4Config(is_checkpoint_mxfp4_serialized=True)
+        with patch.object(mxfp4, "_is_sail", True):
+            for cls, prefix in (
+                (VocabParallelEmbedding, "model.embed_tokens"),
+                (ParallelLMHead, "lm_head"),
+            ):
+                with self.subTest(prefix=prefix):
+                    self.assertIsNone(config.get_quant_method(Mock(spec=cls), prefix))
+
     def test_sail_keeps_radix_attention_independent_of_weight_quantization(self):
         from unittest.mock import patch
 
