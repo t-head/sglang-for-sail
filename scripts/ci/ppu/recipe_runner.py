@@ -53,6 +53,9 @@ MODEL_SANITY_READY_TIMEOUTS = {
     # DeepSeek V4 Flash 810E W8A8 DSPARK TP8 cold load + warmup hit 2396s against the 2400s default.
     "deepseek-ai/DeepSeek-V4-Flash": 6000,
     "moonshotai/Kimi-K2.6": 6000,
+    # Multi-node Kimi K3 family cold load headroom.
+    "moonshotai/Kimi-K3": 6000,
+    "moonshotai/Kimi-K3.1": 6000,
     # DeepSeek V4.1 Flash 810E W8A8 TP16 cold load + warmup headroom.
     "deepseek-ai/DeepSeek-V4.1-Flash": 5100,
     # The first Qwen TP4 run loaded 93 of 131 shards in 39 minutes.
@@ -2235,14 +2238,15 @@ def run(policy_path, tier, queue_s):
     dist_init_addr = os.environ.get("PPU_CI_DIST_INIT_ADDR", "")
     barrier_dir = None
     if expected_nnodes > 1:
+        allowed_width = 8 if expected_board == "ZW-M890P" else 16
         if (
             eff_topo["kind"]
             not in ({"pd_disagg"} if pd_perf else {"multi_node", "multi_node_ep"})
             or (pd_perf and expected_nnodes != 4)
             or eff_topo["nodes"] != expected_nnodes
             or eff_topo["devices_per_node"] != expected_width
-            or expected_width != 8
-            or expected_board != "ZW-M890P"
+            or expected_width != allowed_width
+            or (pd_perf and expected_board != "ZW-M890P")
             or int(effective["ppu_count"]) != expected_nnodes * expected_width
         ):
             raise ValueError("incorrect multi-node recipe identity or device width")

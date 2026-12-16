@@ -1261,8 +1261,10 @@ class RecipeContractTest(unittest.TestCase):
             select("model_sanity", "glm")
         with self.assertRaises(ValueError):
             select("model_sanity", "glm-5.3,glm-5.3")
-        with self.assertRaises(ValueError):
-            select("model_sanity", "qwen3.8-27b")
+        self.assertEqual(
+            select("model_sanity", "qwen3.8-27b"),
+            {"include": [{"model": "qwen3.8-27b", "ppu_count": 2}]},
+        )
 
     def test_plan_rejects_width_mismatch_and_multiple_nodes(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
@@ -1306,8 +1308,10 @@ class RecipeContractTest(unittest.TestCase):
             "--deepep-mode",
         ):
             self.assertNotIn(flag, flags)
-        with self.assertRaises(ValueError):
-            select("model_sanity", model)
+        self.assertEqual(
+            select("model_sanity", model),
+            {"include": [{"model": model, "ppu_count": 8}]},
+        )
 
     def test_deepseek_v41_1017_uses_engram_snapshot_for_both_tiers(self):
         policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
@@ -5585,10 +5589,18 @@ class PresetCatalogContractTest(unittest.TestCase):
                 for slug in extra_policies:
                     self.assertNotIn(slug, auto_keys)
 
-                with self.assertRaisesRegex(
-                    ValueError, "requires topology 'multi_node_ep'"
-                ):
-                    select("fast_sanity", "glm-5.3-decode-ep", hardware="zhenwu_m890")
+                self.assertEqual(
+                    select("fast_sanity", "glm-5.3-decode-ep", hardware="zhenwu_m890"),
+                    {
+                        "include": [
+                            {
+                                "model": "glm-5.3-decode-ep",
+                                "ppu_count": 8,
+                                "nnodes": 4,
+                            }
+                        ]
+                    },
+                )
                 with self.assertRaisesRegex(
                     ValueError, "requires topology 'pd_disagg'"
                 ):
@@ -7617,6 +7629,10 @@ class PresetCatalogContractTest(unittest.TestCase):
             qwen_doc["model"]["base_env"] = {"SGLANG_NSA_DUAL_STREAM": "1"}
             qwen_head.write_text(yaml.safe_dump(qwen_doc, sort_keys=False))
 
+            qwen_pol_base = base_dir / "test/ppu/policy/models/qwen3.8-27b.yaml"
+            qwen_pol_base_doc = _load_yaml(qwen_pol_base)
+            qwen_pol_base_doc["tiers"].pop("model_sanity", None)
+            qwen_pol_base.write_text(yaml.safe_dump(qwen_pol_base_doc, sort_keys=False))
             qwen_pol_head = head_dir / "test/ppu/policy/models/qwen3.8-27b.yaml"
             qwen_pol_doc = _load_yaml(qwen_pol_head)
             glm_pol_doc = _load_yaml(head_dir / "test/ppu/policy/models/glm-5.3.yaml")
@@ -7642,6 +7658,10 @@ class PresetCatalogContractTest(unittest.TestCase):
 
             meta_head = root / "meta_head"
             shutil.copytree(REPO_ROOT / "test/ppu", meta_head / "test/ppu")
+            meta_qwen_pol = meta_head / "test/ppu/policy/models/qwen3.8-27b.yaml"
+            meta_qwen_doc = _load_yaml(meta_qwen_pol)
+            meta_qwen_doc["tiers"].pop("model_sanity", None)
+            meta_qwen_pol.write_text(yaml.safe_dump(meta_qwen_doc, sort_keys=False))
             glm_meta = meta_head / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
             glm_doc = _load_yaml(glm_meta)
             glm_doc["notes"] = (glm_doc.get("notes", "") + " Updated note.").strip()
@@ -8231,13 +8251,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # Nightly/model_sanity runs all 21 policies (13 M890 + 8 810E).
+        # Nightly/model_sanity runs all 38 policies (12 OAM-810E + 26 M890, 8 multi-node).
         all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 21)
+        self.assertEqual(len(all_nightly), 38)
         self.assertEqual(
-            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 8
+            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 12
         )
-        self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 13)
+        self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 26)
 
         with self.assertRaisesRegex(ValueError, "missing golden_model_key"):
             golden_path_for({"hardware": "zhenwu_810e"})
@@ -8296,22 +8316,33 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "cache_mode": "sanity_throughput_guard",
             }
         )
-        validate(base)
+        import recipe_publish as rp_mod
 
-        # Reject claiming golden comparison or baseline_established=True while checked-in golden is absent.
-        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
-            validate({**base, "golden_score": 0.91})
-        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
-            validate(
-                {
-                    **base,
-                    "baseline_established": True,
-                    "golden_score": round(1200 / 1319, 4),
-                    "accuracy_within_band": True,
-                }
-            )
-        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
-            validate({**base, "baseline_established": True})
+        real_contract = rp_mod._policy_contract
+
+        def baseline_contract(policy_path):
+            contract = real_contract(policy_path)
+            if policy_path.stem == "qwen3.8-27b-810e-bf16":
+                return {**contract, "expected_golden_score": None}
+            return contract
+
+        with patch.object(rp_mod, "_policy_contract", side_effect=baseline_contract):
+            validate(base)
+
+            # Reject claiming golden comparison or baseline_established=True while checked-in golden is absent.
+            with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+                validate({**base, "golden_score": 0.91})
+            with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+                validate(
+                    {
+                        **base,
+                        "baseline_established": True,
+                        "golden_score": round(1200 / 1319, 4),
+                        "accuracy_within_band": True,
+                    }
+                )
+            with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+                validate({**base, "baseline_established": True})
 
         # Reject baseline_established: False or spoofed golden_score on ZW-M890P with checked-in golden.
         with self.assertRaisesRegex(ValueError, "unexpected Recipe board"):
@@ -8348,7 +8379,6 @@ class PresetCatalogContractTest(unittest.TestCase):
             validate({**m890_pass, "golden_score": 0.95})
 
         # Verify the accuracy contract for all sanity policies and handle quoted YAML keys.
-        import recipe_publish as rp_mod
         from recipe_publish import _policy_contract
 
         for pol_path in sorted((REPO_ROOT / "test/ppu/policy/models").glob("*.yaml")):
@@ -11418,10 +11448,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     for k in ("models", "models_810e", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 12 M890P + 8 OAM-810E single-node + 0 multi-node.
+            # 1) Nightly label schedules 19 M890P + 11 OAM-810E single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 8, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [19, 11, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -11438,7 +11468,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [19, 11, 8])
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
@@ -11455,7 +11485,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 8])
 
             # 4) Overlapping earlier in-progress run (id 100 < 123) that passed pr-gate or plan
             #    before named single-node matrix jobs materialize also suppresses duplicate single-node jobs.
@@ -11491,7 +11521,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 jobs_json.write_text(
                     json.dumps({"jobs": inflight_jobs}), encoding="utf-8"
                 )
-                self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+                self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 8])
 
             # 5) Prior run that only has gang job (no single-node ownership) must NOT suppress single-node.
             jobs_json.write_text(
@@ -11508,7 +11538,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [19, 11, 8])
 
             # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
             runs_json.write_text(
@@ -11545,7 +11575,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 8])
 
             jobs_json.write_text(
                 json.dumps(
@@ -11566,8 +11596,13 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 8])
 
+            multi_job_specs = [
+                (item["model"], item["nnodes"], item["ppu_count"])
+                for item in select("model_sanity", "")["include"]
+                if item.get("nnodes", 1) > 1
+            ]
             # 7a) Planner deduplicates active (queued) and succeeded gang jobs, but retries
             #     failed or timed-out gang jobs instead of emitting deduped_noop=true.
             for (
@@ -11579,14 +11614,14 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 exp_nightly,
                 exp_noop,
             ) in (
-                ("in_progress", None, "queued", None, [0, 0, 0], [12, 8, 0], "true"),
+                ("in_progress", None, "queued", None, [0, 0, 0], [19, 11, 0], "true"),
                 (
                     "completed",
                     "failure",
                     "completed",
                     "success",
                     [0, 0, 0],
-                    [12, 8, 0],
+                    [19, 11, 0],
                     "true",
                 ),
                 (
@@ -11594,8 +11629,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "failure",
                     "completed",
                     "failure",
-                    [0, 0, 1],
-                    [12, 8, 1],
+                    [0, 0, 8],
+                    [19, 11, 8],
                     "false",
                 ),
                 (
@@ -11603,8 +11638,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "failure",
                     "completed",
                     "timed_out",
-                    [0, 0, 1],
-                    [12, 8, 1],
+                    [0, 0, 8],
+                    [19, 11, 8],
                     "false",
                 ),
             ):
@@ -11632,11 +11667,17 @@ class MultiNodeRecipeTest(unittest.TestCase):
                                         "status": "completed",
                                         "conclusion": "success",
                                     },
-                                    {
-                                        "name": "release-v100 / Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
-                                        "status": gang_status,
-                                        "conclusion": gang_concl,
-                                    },
+                                    *(
+                                        {
+                                            "name": (
+                                                "release-v100 / Model Sanity "
+                                                f"({model}, {nnodes}x{ppu_count})"
+                                            ),
+                                            "status": gang_status,
+                                            "conclusion": gang_concl,
+                                        }
+                                        for model, nnodes, ppu_count in multi_job_specs
+                                    ),
                                 ]
                             }
                         ),
@@ -11729,11 +11770,8 @@ const policy = req('./ppu_approval.cjs');
                                     for k in ("models", "models_810e")
                                     for r in json.loads(out1[k])["include"]
                                 ]
-                                multi_names = [
-                                    r["model"]
-                                    for r in json.loads(out1["multinode_models"])[
-                                        "include"
-                                    ]
+                                multi_entries = json.loads(out1["multinode_models"])[
+                                    "include"
                                 ]
                                 prior_jobs = [
                                     {
@@ -11744,11 +11782,15 @@ const policy = req('./ppu_approval.cjs');
                                     for m in single_names
                                 ] + [
                                     {
-                                        "name": f"release-v100 / Model Sanity ({m}, 2x8)",
+                                        "name": (
+                                            "release-v100 / Model Sanity "
+                                            f"({r['model']}, "
+                                            f"{r['nnodes']}x{r['ppu_count']})"
+                                        ),
                                         "status": "queued",
                                         "conclusion": None,
                                     }
-                                    for m in multi_names
+                                    for r in multi_entries
                                 ]
                                 runs_json.write_text(
                                     json.dumps(
@@ -11782,7 +11824,7 @@ const policy = req('./ppu_approval.cjs');
                                 second_lbl, g2["run-ci-ppu-multinode"]["approved"]
                             )
                             self.assertEqual(
-                                [c1[i] + c2[i] for i in range(3)], [12, 8, 1]
+                                [c1[i] + c2[i] for i in range(3)], [19, 11, 8]
                             )
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
@@ -12230,7 +12272,10 @@ const policy = req('./ppu_approval.cjs');
         )
         self.assertIn(
             "if (( nnodes > 1 )); then\n"
-            '    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]\n'
+            '    case "${PPU_CI_BOARD:-ZW-M890P}:${RECIPE_PPU_COUNT:?}" in\n'
+            "        ZW-M890P:8|OAM-810E:16) ;;\n"
+            "        *) exit 2 ;;\n"
+            "    esac\n"
             "    printf '%s\\n' multinode_network > \"$PPU_CI_ARTIFACT_DIR/worker-phase.txt\"",
             pod_text,
         )
@@ -12411,11 +12456,25 @@ const policy = req('./ppu_approval.cjs');
         self.assertEqual(e810_out["hardware"], "zhenwu_810e")
         self.assertEqual(e810_out["has_single_node"], "false")
         self.assertEqual(e810_out["has_810e"], "true")
-        self.assertEqual(e810_out["has_multi_node"], "false")
+        self.assertEqual(e810_out["has_multi_node"], "true")
         self.assertEqual(json.loads(e810_out["models"])["include"], [])
+        e810_single = json.loads(e810_out["models_810e"])["include"]
+        e810_all = json.loads(e810_out["all_models"])["include"]
+        e810_multi = json.loads(e810_out["multinode_models"])["include"]
         self.assertEqual(
-            json.loads(e810_out["models_810e"])["include"],
-            json.loads(e810_out["all_models"])["include"],
+            e810_multi,
+            [
+                {
+                    "model": "deepseek-v4-pro-810e-w8a8",
+                    "ppu_count": 16,
+                    "nnodes": 2,
+                    "board": "OAM-810E",
+                }
+            ],
+        )
+        self.assertEqual(
+            e810_single,
+            [m for m in e810_all if (m.get("nnodes") or 1) == 1],
         )
 
         m890_proc, m890_out = exec_plan("zhenwu_m890")

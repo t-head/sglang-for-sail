@@ -521,7 +521,10 @@ else
 fi
 [[ -d "${PPU_CI_HF_CACHE_ROOT:?}/hub" && -d /recipe-jit ]]
 if (( nnodes > 1 )); then
-    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]
+    case "${PPU_CI_BOARD:-ZW-M890P}:${RECIPE_PPU_COUNT:?}" in
+        ZW-M890P:8|OAM-810E:16) ;;
+        *) exit 2 ;;
+    esac
     printf '%s\n' multinode_network > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"
     run_pod_capture PPU_CI_DIST_INIT_ADDR bash scripts/ci/ppu/recipe_multinode_rendezvous.sh "$ranks_dir"
     export PPU_CI_DIST_INIT_ADDR

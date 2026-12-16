@@ -351,13 +351,13 @@ jobs:
                          | . + {name: (.name | sub("^(?:release-v100|yuhe-v100) / "; ""))}] as $jobs
                         | [$jobs[]
                            | select((.name | startswith($prefix)) or (.name | contains("matrix.model")))
-                           | select((.name | test(", [0-9]+x8\\)$")) | not)] as $single_jobs
+                           | select((.name | test(", [0-9]+x[0-9]+\\)$")) | not)] as $single_jobs
                         | [$single_jobs[]
                            | select(.name | startswith($prefix))
                            | select(.conclusion != "skipped" and .conclusion != "cancelled")] as $active_single
                         | [$jobs[]
                            | select(.name | startswith($prefix))
-                           | select(.name | test(", [0-9]+x8\\)$"))
+                           | select(.name | test(", [0-9]+x[0-9]+\\)$"))
                            | select(.conclusion != "skipped" and .conclusion != "cancelled")] as $gang_jobs
                         | [$gang_jobs[]
                            | select(((.status // "") != "completed" and .conclusion == null) or .conclusion == "success")] as $covered_gang_jobs
@@ -375,7 +375,7 @@ jobs:
                            else
                              0
                            end) as $single_count
-                        | ([$covered_gang_jobs[] | .name | ltrimstr($prefix) | sub(", [0-9]+x8\\)$"; "")]) as $gang_names
+                        | ([$covered_gang_jobs[] | .name | ltrimstr($prefix) | sub(", [0-9]+x[0-9]+\\)$"; "")]) as $gang_names
                         | {
                             single: $single_count,
                             gang: (if ($trigger == "run-ci-ppu-nightly" or $single_count > 0) then $gang_names else [] end)
@@ -1087,7 +1087,7 @@ jobs:
   recipe-sanity-multinode:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
-    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || needs.plan.outputs.tier == 'light_perf' && 'Light Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
+    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || needs.plan.outputs.tier == 'light_perf' && 'Light Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x${{ matrix.ppu_count || 8 }})
     needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels, recipe-sanity]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
