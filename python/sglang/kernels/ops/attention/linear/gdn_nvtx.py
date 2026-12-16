@@ -1,6 +1,6 @@
 """FW_GDN ranges at resolved launches. Normal ranges use host metadata only. Cursor diagnostics opt into D2H."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from itertools import accumulate
@@ -52,6 +52,51 @@ def recurrent_range(
         impl="recurrent",
         seqlen=seqlen,
         ring=ring,
+    )
+
+
+_DTYPES = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+
+
+@contextmanager
+def _nested_range(framework, case):
+    with framework, case:
+        yield
+
+
+def _operator_tag(op, impl, x, state, batch, heads, seqlen, offsets, ring, layer):
+    """OperatorsForge FLA case. Commit alone has no standalone replay mode."""
+    dtype = _DTYPES.get(x.dtype)
+    ssm = _DTYPES.get(state.dtype)
+    if not dtype or not ssm:
+        return None
+    if op == "commit":
+        return (
+            f"[GDN_COMMIT] batch_size:{batch},num_layers:{state.shape[0]},"
+            f"dtype:{dtype},ssm_dtype:{ssm},replayssm_cache_len:{ring.shape[-2]}"
+        )
+    if op in ("prefill", "draft_extend"):
+        if offsets is None:
+            return None
+        # 200 is the corpus header convention, not a runtime sequence length.
+        prefix = f"[P][{batch},200]gdn_attn:"
+        suffix = ",cu_seqlens_q:[" + ",".join(map(str, offsets)) + "]"
+    else:
+        if seqlen is None:
+            return None
+        prefix = f"[D][{batch}]gdn_attn:seqlen_q:{seqlen},"
+        suffix = ""
+        if impl == "replayssm":
+            mode = "verify_commit" if op == "verify" else "decode"
+            suffix = f",replayssm_mode:{mode},replayssm_cache_len:{ring.shape[-2]}"
+    hv, v, k = state.shape[-3:]
+    weights = getattr(layer, "conv_weights", None)
+    if weights is None or not getattr(layer, "activation", None):
+        return None
+    return (
+        f"[GDN]:{prefix}head_dim_qk:{k},head_dim_v:{v},num_heads_qk:{heads},"
+        f"num_heads_v:{hv},hidden_act:{layer.activation},conv_kdim:{weights.shape[-1]},"
+        f"batch_size:{batch},dtype:{dtype},ssm_dtype:{ssm}{suffix}."
     )
 
 
@@ -136,7 +181,18 @@ def gdn_range(
         weight = getattr(layer, "conv_weights", None)
         if isinstance(weight, torch.Tensor):
             tag += f",conv_kdim:{weight.shape[-1]}"
-    return torch.cuda.nvtx.range(tag)
+    framework = torch.cuda.nvtx.range(tag)
+    if backend == "triton":
+        if launch_mode == "flush":
+            return _nested_range(
+                framework, torch.cuda.nvtx.range(f"[GDN_FLUSH] batch_size:{batch}")
+            )
+        case = _operator_tag(
+            op, impl, x, state, batch, heads, seqlen, offsets, ring, layer
+        )
+        if case:
+            return _nested_range(framework, torch.cuda.nvtx.range(case))
+    return framework
 
 
 def mark_gdn_cursors(

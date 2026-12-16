@@ -394,12 +394,60 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 gdn_mod.commit_gdn_replayssm_circular(**_make_commit_inputs(K=96))
             self.assertIn(
                 "op:commit,type:D,spec:1,backend:triton,impl:replayssm",
-                marker.call_args.args[0],
+                marker.call_args_list[-2].args[0],
             )
-            self.assertIn("track_enabled:0", marker.call_args.args[0])
-            self.assertNotIn("fold_every_commit:", marker.call_args.args[0])
-            self.assertEqual(marker.call_count, 4)
-            self.assertEqual(marker.return_value.__exit__.call_count, 4)
+            self.assertIn("track_enabled:0", marker.call_args_list[-2].args[0])
+            self.assertNotIn("fold_every_commit:", marker.call_args_list[-2].args[0])
+            self.assertIn("[GDN_COMMIT]", marker.call_args.args[0])
+            self.assertEqual(marker.call_count, 5)
+            self.assertEqual(marker.return_value.__exit__.call_count, 5)
+
+    def test_operator_tag_follows_dispatch(self):
+        q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
+        state = torch.empty(2, 4, 32, 64)
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 4))
+        with (
+            patch.object(gdn_nvtx, "_ENABLED", True),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch.cuda.nvtx, "range") as marker,
+        ):
+
+            @gdn_nvtx.profile_gdn_layer
+            def launch(self, layer, batch, backend, mode="verify"):
+                with gdn_nvtx.gdn_range(
+                    "verify",
+                    backend,
+                    q,
+                    state,
+                    2,
+                    impl="replayssm",
+                    seqlen=4,
+                    ring=torch.empty(2, 4, 16, 32),
+                    launch_mode=mode,
+                ):
+                    pass
+
+            batch = SimpleNamespace(forward_mode=None)
+            launch(None, layer, batch, "pla")
+            marker.assert_called_once()
+            self.assertIn("[FW_GDN]", marker.call_args.args[0])
+            launch(None, layer, batch, "triton")
+            self.assertEqual(marker.call_count, 3)
+            self.assertEqual(
+                marker.call_args.args[0],
+                "[GDN]:[D][2]gdn_attn:seqlen_q:4,head_dim_qk:64,head_dim_v:32,"
+                "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:4,"
+                "batch_size:2,dtype:bf16,ssm_dtype:fp32,replayssm_mode:verify_commit,replayssm_cache_len:16.",
+            )
+            self.assertEqual(marker.return_value.__exit__.call_count, 3)
+            launch(None, layer, batch, "triton", "flush")
+            marker.assert_called_with("[GDN_FLUSH] batch_size:2")
+
+        tag = gdn_nvtx._operator_tag(
+            "prefill", "chunk", q, state, 2, 2, None, (0, 3, 8), None, layer
+        )
+        self.assertTrue(tag.startswith("[GDN]:[P][2,200]gdn_attn:"))
+        self.assertTrue(tag.endswith("cu_seqlens_q:[0,3,8]."))
 
     def test_nvtx_recurrent_verify_and_decode(self):
         q = torch.empty(1, 8, 2, 64)
