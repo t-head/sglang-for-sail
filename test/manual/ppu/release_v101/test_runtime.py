@@ -225,7 +225,7 @@ def test_F16_checkpoint_restore(mode, recipes, serve):
         flag in spec["args"] and int(spec["args"][spec["args"].index(flag) + 1]) > 1
         for flag in ("--tp-size", "--pp-size")
     )
-    with serve(spec, ADMIN_LAUNCH_ARGS_FOR_TEST) as url:
+    with serve(spec, [*ADMIN_LAUNCH_ARGS_FOR_TEST, "--enable-memory-saver"]) as url:
         probe = {"text": "Count the days in a week."}
         expected = generate(url, **probe)["output_ids"]
         started = requests.post(
