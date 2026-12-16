@@ -338,6 +338,65 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+def _use_prefill_overlap(moe, hidden_states, forward_batch):
+    if not (
+        _is_sail
+        and _device_sm == 89
+        and envs.SGLANG_ENABLE_MEGAMOE_PREFILL_OVERLAP.get()
+        and not get_is_capture_mode()
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and moe.alt_stream is not None
+        and moe.mega_shared_l1_weights is None
+        and moe.num_fused_shared_experts == 0
+        and moe.config.hidden_size == 5120
+        and moe.config.moe_intermediate_size == 2304
+        and _mega_moe_mma_type(moe.experts) == "mxf4xmxf4"
+        and envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get() == 0
+    ):
+        return False
+
+    # Use the same DP-wide decision on every rank, including partial batches.
+    counts = get_dp_global_num_tokens()
+    if not counts or min(counts) <= 0 or not 1024 < max(counts) <= 4096:
+        return False
+
+    import deep_gemm
+
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    return (
+        parallel.attn_cp_size == 1
+        and parallel.attn_tp_size == 1
+        and hasattr(deep_gemm, "set_mega_moe_phase_config")
+        and torch.cuda.get_device_properties(hidden_states.device).multi_processor_count
+        == 39
+        and deep_gemm.get_num_sms() == 39
+    )
+
+
+def _run_prefill_overlap(dg, run_phase, shared, alt_stream):
+    current = torch.cuda.current_stream()
+    try:
+        dg.set_mega_moe_phase_config(7, 0)
+        run_phase()
+        alt_stream.wait_stream(current)
+        try:
+            with torch.cuda.stream(alt_stream):
+                dg.set_mega_moe_phase_config(8, 39)
+                run_phase()
+            dg.set_mega_moe_phase_config(0, 0)
+            # Keep the shared GEMM launch geometry to preserve BF16 rounding.
+            shared()
+        finally:
+            current.wait_stream(alt_stream)
+        dg.set_mega_moe_phase_config(4, 0)
+        run_phase()
+    finally:
+        dg.set_mega_moe_phase_config(0, 0)
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -370,7 +429,15 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    overlap = _use_prefill_overlap(moe, hidden_states, forward_batch)
+    shared_output = None
+
+    def run_shared():
+        nonlocal shared_output
+        shared_output = moe._forward_shared_experts(hidden_states)
+
+    if not (fused_shared or overlap):
+        run_shared()
 
     # MegaMoE counts the layer's EPLB load in-kernel; the router must not count it too.
     eplb_load_row = _local_eplb_load_row(moe)
@@ -389,6 +456,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
+            overlap_shared=run_shared if overlap else None,
         )
 
     if fork_mega_moe:
@@ -514,6 +582,7 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
+    overlap_shared=None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -585,6 +654,8 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        overlap_shared=overlap_shared,
+        alt_stream=moe.alt_stream if overlap_shared is not None else None,
     )
 
 
@@ -630,6 +701,8 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    overlap_shared=None,
+    alt_stream=None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -836,13 +909,16 @@ def run_mega_routed_experts(
             mega_moe_kernel = getattr(deep_gemm, kernel_name)
         else:
             mega_moe_kernel = deep_gemm.fp8_fp4_mega_moe
-        mega_moe_kernel(
-            y,
-            experts.mega_l1_weights,
-            experts.mega_l2_weights,
-            buf,
-            **kernel_kwargs,
-        )
+        args = (y, experts.mega_l1_weights, experts.mega_l2_weights, buf)
+        if overlap_shared is None:
+            mega_moe_kernel(*args, **kernel_kwargs)
+        else:
+            _run_prefill_overlap(
+                deep_gemm,
+                functools.partial(mega_moe_kernel, *args, **kernel_kwargs),
+                overlap_shared,
+                alt_stream,
+            )
     return y[:num_tokens]
 
 
