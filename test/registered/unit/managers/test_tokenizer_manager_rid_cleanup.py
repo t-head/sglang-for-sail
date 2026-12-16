@@ -221,7 +221,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            hf_config=SimpleNamespace(), joint_head_config=None, pointer_head=None
         )
         req = GenerateReqInput(
             input_ids=[1] * 120, sampling_params={"max_new_tokens": 20}
