@@ -252,6 +252,7 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
 
     def test_empty_cpu_sequence_lengths_use_static_bound(self):
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        backend.fa_impl_ver = 3
         backend.use_mla = False
         backend.req_to_token_pool = SimpleNamespace(
             row_width=16, req_to_token=torch.zeros((1, 16), dtype=torch.int32)
