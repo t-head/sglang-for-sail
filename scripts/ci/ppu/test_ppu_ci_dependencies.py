@@ -315,6 +315,9 @@ class TestPPUCIDependencies(unittest.TestCase):
             self.assertEqual(mxfp.read_text(), "# newer\n")
 
 
+DEV_ADDITIONS = {k: v for k, v in ADDITIONS.items() if k != "blake3"}
+
+
 class TestPPUCIDevSailDependencies(unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -343,7 +346,7 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
         ]
         self.write_root()
         self.installed = {
-            name: self.message(name, version) for name, version in ADDITIONS.items()
+            name: self.message(name, version) for name, version in DEV_ADDITIONS.items()
         }
         self.installed.update(
             {
@@ -356,7 +359,7 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
                 "peft": self.message("peft", "0.12.0"),
             }
         )
-        for name, version in ADDITIONS.items():
+        for name, version in DEV_ADDITIONS.items():
             self.write_wheel(name, version)
         self.write_wheel("transformers", "5.19.0")
         self.write_wheel("peft", "0.18.1", ["transformers>=5"])
@@ -434,7 +437,7 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
         with patch.object(self.checker.subprocess, "run", side_effect=build_wheels):
             self.checker.collect_dev_sail(self.wheels)
         inventory = self.checker.wheel_inventory(self.runtime)
-        self.assertEqual(set(inventory), set(ADDITIONS) | set(available))
+        self.assertEqual(set(inventory), set(DEV_ADDITIONS) | set(available))
         selected = self.checker.missing_dev_sail(self.wheels, self.packages())
         self.assertEqual(set(selected), set(available))
         self.assertFalse(any(self.checker.is_platform_package(n) for n in inventory))

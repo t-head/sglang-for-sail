@@ -234,7 +234,7 @@ class _DeprecatedEnvFallback:
         self.deprecated_name = deprecated_name
 
     def _read(self) -> Any:
-        if not self.is_set():
+        if not super().is_set():
             fallback = os.getenv(self.deprecated_name)
             if fallback is not None:
                 warnings.warn(

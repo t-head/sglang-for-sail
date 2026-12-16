@@ -34,7 +34,9 @@ def test_kimi_k3_mxfp4_packed_scales(scale_shift):
 
     x = torch.randn((16, 256), device="cuda", dtype=torch.bfloat16) * (2**scale_shift)
     packed, scales = downcast_to_mxfp4(x, axis=1)
-    restored = _unpack_mxfp4(packed.view(torch.uint8), scales.view(torch.uint8))
+    restored = _unpack_mxfp4(
+        packed.view(torch.uint8), scales.contiguous().view(torch.uint8)
+    )
     assert restored.shape == x.shape
     assert torch.isfinite(restored).all()
     assert (restored - x.float()).norm() / x.float().norm() < 0.2

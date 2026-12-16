@@ -25,6 +25,10 @@ def _step5_with_norm_and_head() -> Step5ForCausalLM:
     model.model.norm.weight = nn.Parameter(torch.zeros(4), requires_grad=False)
     model.lm_head = nn.Module()
     model.lm_head.weight = nn.Parameter(torch.zeros(2, 4), requires_grad=False)
+    model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    model.layer_selection = SimpleNamespace(
+        start_layer=0, end_layer=len(model.model.layers)
+    )
     model._checkpoint_loaded = False
     return model
 
@@ -46,6 +50,10 @@ def _step5_with_fused_qkv() -> tuple[Step5ForCausalLM, list[str]]:
     model.model.layers[0].self_attn = nn.Module()
     model.model.layers[0].self_attn.qkv_proj = nn.Module()
     model.model.layers[0].self_attn.qkv_proj.weight = qkv
+    model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    model.layer_selection = SimpleNamespace(
+        start_layer=0, end_layer=len(model.model.layers)
+    )
     model._checkpoint_loaded = False
     return model, shards
 

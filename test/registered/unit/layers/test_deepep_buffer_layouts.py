@@ -95,7 +95,7 @@ class TestDeepEPBufferLayouts(unittest.TestCase):
         self.set_qp_depth = mock.Mock()
         patches = [
             mock.patch.dict(self.resources.buffers, {}, clear=True),
-            mock.patch.object(deepep, "Buffer", _FakeBuffer),
+            mock.patch.object(deepep, "Buffer", _FakeBuffer, create=True),
             mock.patch.object(
                 deepep.DeepEPConfig,
                 "get_instance",
@@ -107,10 +107,8 @@ class TestDeepEPBufferLayouts(unittest.TestCase):
             ),
             mock.patch.object(deepep, "_set_nvshmem_qp_depth", self.set_qp_depth),
             mock.patch.object(deepep, "_is_npu", False),
-            mock.patch.object(deepep, "_is_sail", False),
             mock.patch.object(deepep, "_is_mnnvl_fabric_supported", lambda: False),
             mock.patch.object(deepep, "is_tbo_enabled", lambda: False),
-            mock.patch.object(deepep, "DEEPEP_SUPPORT_TIMEOUT_CONTROL", False),
             mock.patch.object(
                 deepep.torch.cuda,
                 "get_device_properties",

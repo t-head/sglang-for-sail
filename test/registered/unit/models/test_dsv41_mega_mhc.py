@@ -390,9 +390,10 @@ def mhc_namespace(namespace):
         msgspec=SimpleNamespace(Struct=StructStub),
         run_deferred_attn_stats_fork=lambda: None,
         get_forward=lambda: flags,
+        is_local_extend=lambda batch: False,
         get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
         get_platform=lambda: SimpleNamespace(
-            is_blackwell=False, is_sm90=False, is_sail=False
+            device_sm=89, is_blackwell=False, is_sm90=False, is_sail=False
         ),
         DECODE_POST_COMBINE_MAX_ROWS=256,
         _is_hip=False,
@@ -796,6 +797,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 ]
                 model = SimpleNamespace(
                     pp_group=SimpleNamespace(world_size=1),
+                    _hoist_engram_kv=lambda *a, **kw: None,
                     engram_hasher=(lambda *args: object())
                     if engram_index is not None
                     else None,

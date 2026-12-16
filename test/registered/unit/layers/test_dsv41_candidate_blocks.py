@@ -268,14 +268,31 @@ class TestCandidateBlockIds(CustomTestCase):
             ),
             RejectFullTokenMask({(4, 32), (1, 32), (3, 24)}),
         ):
+            selector = SimpleNamespace(
+                ragged=lambda scores, lens, *, out, offsets: ragged_topk(
+                    scores, lens, out_offsets=offsets, out_indices=out
+                ),
+                dense=torch.topk,
+                order_candidates=lambda blocks: blocks,
+            )
             selected, blocks = _publish_prefill_blocks(
-                data=data, kv=(None, None), topk=topk, topk_blocks=2, block_size=8
+                selector=selector,
+                data=data,
+                kv=(None, None),
+                topk=topk,
+                topk_blocks=2,
+                block_size=8,
             )
             q[:, 0, 0] += (
                 32  # Distinguish the later layer's operands at the native boundary.
             )
             consumed = _consume_prefill_blocks(
-                data=data, kv=(None, None), topk=topk, blocks=blocks, block_size=8
+                topk_op=torch.topk,
+                data=data,
+                kv=(None, None),
+                topk=topk,
+                blocks=blocks,
+                block_size=8,
             )
         torch.testing.assert_close(blocks, expected_blocks)
         self.assertEqual(id_sets(selected), expected_published)

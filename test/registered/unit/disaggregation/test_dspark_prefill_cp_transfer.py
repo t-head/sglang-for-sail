@@ -82,6 +82,8 @@ def make_manager(
         draft_worker=worker,
         model_config=SimpleNamespace(
             num_hidden_layers=1,
+            full_attention_layer_ids=None,
+            swa_attention_layer_ids=None,
             hf_text_config=hf,
             get_total_num_kv_heads=lambda: heads,
         ),

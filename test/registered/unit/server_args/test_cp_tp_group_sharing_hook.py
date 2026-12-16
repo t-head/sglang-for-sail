@@ -114,7 +114,9 @@ class TestQwenExpCpTpGroupSharing(CustomTestCase):
             hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"])
         )
         with self.assertRaisesRegex(ValueError, "pp-size > 1"):
-            _resolve(_args(cp_strategy="zigzag", pp_size=2), model)
+            _resolve(
+                _args(cp_strategy="zigzag", pp_size=2, moe_a2a_backend="none"), model
+            )
 
 
 class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):

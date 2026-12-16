@@ -125,7 +125,14 @@ class W8A8Int8Config(QuantizationConfig):
         # Check both fused module names and individual checkpoint projections.
         return not should_ignore_layer(prefix, ignore=self.ignore) and not any(
             should_ignore_layer(f"{prefix}.{projection}", ignore=self.ignore)
-            for projection in ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
+            for projection in (
+                "gate_proj",
+                "up_proj",
+                "gate_proj.linear",
+                "up_proj.linear",
+                "gate_up_proj",
+                "down_proj",
+            )
         )
 
     def get_quant_method(

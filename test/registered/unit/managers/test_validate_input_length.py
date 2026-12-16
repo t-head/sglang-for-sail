@@ -43,7 +43,10 @@ class TestValidateInputLength(CustomTestCase):
     def test_limit_itself_is_accepted(self):
         self.assertIsNone(
             validate_input_length(
-                _req(1018), max_req_input_len=1018, allow_auto_truncate=False
+                _req(1018),
+                max_req_input_len=1018,
+                allow_auto_truncate=False,
+                is_multimodal=False,
             )
         )
 

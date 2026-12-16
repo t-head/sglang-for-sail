@@ -309,7 +309,12 @@ class TestDeepseekV41CPPolicy(CustomTestCase):
                 with get_parallel().override(
                     attn_cp_size=cp_size, attn_tp_size=4 // cp_size
                 ):
+                    from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+                        DSATopKBackend,
+                    )
+
                     prefill, _ = v41_indexer.make_candidate_indexer(
+                        selector=v41_indexer.TopKSelector(DSATopKBackend.SGL_KERNEL),
                         token_to_kv_pool=None,
                         req_to_token=None,
                         page_size=64,

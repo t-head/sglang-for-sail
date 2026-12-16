@@ -310,12 +310,16 @@ class TestMxfp4FusedCheckpointExclusion(CustomTestCase):
         from sglang.srt.runtime_context import get_context
 
         model = Glm5NextForConditionalGeneration
-        config = Mxfp4Config.from_config(
-            {
-                "quant_method": "mxfp4",
-                "ignore": ["model.visual.blocks.0.attn.qkv"],
-            }
-        )
+        from unittest.mock import patch
+
+        # Serialized MXFP4 checkpoint skip lists are SAIL-specific.
+        with patch("sglang.srt.layers.quantization.mxfp4._is_sail", True):
+            config = Mxfp4Config.from_config(
+                {
+                    "quant_method": "mxfp4",
+                    "ignore": ["model.visual.blocks.0.attn.qkv"],
+                }
+            )
         config.update_packed_modules_mapping(model.packed_modules_mapping)
         config.apply_weight_name_mapper(model.hf_to_sglang_mapper)
         prefix = "visual.blocks.0.attn.qkv_proj"

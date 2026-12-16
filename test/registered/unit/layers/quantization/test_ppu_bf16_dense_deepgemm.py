@@ -7,6 +7,7 @@ test/registered/kernels/ops/gemm/test_ppu_bf16_dense_gemm.py, which is
 registered for the PPU suite instead.
 """
 
+import inspect
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -271,7 +272,7 @@ class TestPpuBf16DenseKernel(CustomTestCase):
         w = torch.randn((4, 16), dtype=torch.bfloat16)
         out = x.new_empty((2, 4))
         with patch.dict("sys.modules", {"deep_gemm": backend}):
-            unquant._ppu_gemm_nt_bf16(x, w, out)
+            inspect.unwrap(unquant._ppu_gemm_nt_bf16)(x, w, out)
         backend.bf16_gemm_nt.assert_called_once_with(x, w, out)
 
 

@@ -156,6 +156,9 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
             select_prefill_tokens=Mock(return_value=expected),
         )
         metadata = SimpleNamespace(
+            prefill_tp_layout=None,
+            is_cuda_graph=False,
+            defer_block_expansion=False,
             decode_logical_positions=positions,
             get_token_to_batch_idx=lambda: torch.arange(2),
             pending_ring_slots=torch.zeros(2, dtype=torch.int64),
@@ -163,7 +166,7 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
             get_decode_mqa_inputs=lambda _: (object(), object(), lengths, 20),
             get_seqlens_int32=lambda: lengths,
             prefill_max_row_keys=lambda _: 20,
-            get_prefill_mqa_inputs=lambda *_: (
+            get_prefill_mqa_inputs=lambda *_, **kwargs: (
                 object(),
                 object(),
                 object(),

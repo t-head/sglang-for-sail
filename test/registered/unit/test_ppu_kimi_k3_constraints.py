@@ -738,18 +738,36 @@ def test_ppu_pla_prefill_default_is_per_runner_and_kda_only():
 
 
 def test_pla_prefill_default_resolves_per_runner_and_explicit_backend_wins():
-    from sglang.srt.layers.attention.linear import utils as linear_utils
+    from sglang.srt.layers.attention.linear import selection
 
     def _resolve(prefill_default, explicit=None):
-        with get_context().override_server_args(
-            linear_attn_backend="triton",
-            linear_attn_prefill_backend=explicit,
-            linear_attn_decode_backend=None,
-            linear_attn_verify_backend=None,
-        ):
-            return linear_utils.resolve_linear_attn_backends(
-                prefill_default=prefill_default
-            )
+        launch = selection.LinearAttnLaunch(
+            backend="triton",
+            prefill_backend=explicit,
+            decode_backend=None,
+            verify_backend=None,
+            deterministic_inference=False,
+            chunked_prefill_size=None,
+            dynamic_chunking=False,
+            two_batch_overlap=False,
+            full_prefill_cuda_graph=False,
+        )
+        family = selection.LinearAttnFamily
+        model = selection.LinearAttnModelFacts(
+            family=family.KDA if prefill_default else family.GDN,
+            sail_kda_prefill=prefill_default,
+        )
+        platform = selection.LinearAttnPlatformFacts(
+            is_cuda=True,
+            is_npu=False,
+            is_sail=True,
+            device_capability=(8, 9),
+            cuda_version=None,
+            flashinfer_gdn_prefill_available=lambda: False,
+        )
+        return selection.select_linear_attn_backends(
+            launch=launch, model=model, platform=platform
+        )
 
     # KDA runner: the per-runner default reaches the dispatcher.
     assert _resolve("flashkda").prefill is LinearAttnKernelBackend.FLASHKDA
@@ -790,6 +808,7 @@ def _fused_decode_coverage_inputs(num_heads, dtype=torch.bfloat16):
     )
 
 
+@patch.object(torch.Tensor, "is_cuda", True)
 def test_fused_decode_uses_platform_head_and_layout_contracts():
     with (
         patch.object(kda_fused_decode, "is_sail", return_value=True),
@@ -823,6 +842,7 @@ def test_fused_decode_uses_platform_head_and_layout_contracts():
         assert not kda_fused_decode.covered(*_fused_decode_coverage_inputs(24))
 
 
+@patch.object(torch.Tensor, "is_cuda", True)
 def test_additional_sail_fused_decode_heads_respect_pla_switch():
     with (
         patch.object(kda_fused_decode, "is_sail", return_value=True),
@@ -838,6 +858,7 @@ def test_additional_sail_fused_decode_heads_respect_pla_switch():
 @pytest.mark.parametrize(
     "impl,fp16_covered", [("ppu", True), ("ref", False), ("1", False)]
 )
+@patch.object(torch.Tensor, "is_cuda", True)
 def test_additional_sail_fused_decode_heads_use_reference_dtype_contract(
     monkeypatch, impl, fp16_covered
 ):
@@ -935,6 +956,9 @@ def _fused_decode_attention(num_heads):
 
 def test_ppu_prepares_fused_decode_handoff_for_k3_tp_layouts():
     with (
+        patch.object(
+            kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+        ),
         patch.object(kimi_k3, "is_sail", return_value=True),
         patch.object(kimi_k3, "_is_hip", False),
         envs.SGLANG_SAIL_PLA_CUDA.override(True),
@@ -966,6 +990,9 @@ def test_ppu_skips_additional_fused_decode_handoff_when_pla_is_disabled():
 
 def test_non_ppu_keeps_community_fused_decode_preparation_limit():
     with (
+        patch.object(
+            kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+        ),
         patch.object(kimi_k3, "is_sail", return_value=False),
         patch.object(kimi_k3, "_is_hip", False),
         patch.object(kimi_k3, "rank0_log"),

@@ -192,6 +192,9 @@ class TestDSABackendDPPadding(CustomTestCase):
                 backend.dsa_index_kpool = 1
                 backend.kimi_k31 = True
                 backend.device_sm_major = 8
+                backend.flashmla_sparse_head_padding = 64
+                backend.dsa_index_topk = 3
+                backend.has_shared_kv_consumers = False
                 backend.use_mha = False
                 backend.use_fused_topk = False
                 backend.hisparse_coordinator = None
@@ -203,6 +206,7 @@ class TestDSABackendDPPadding(CustomTestCase):
                     )
                 )
                 backend.forward_metadata = SimpleNamespace(
+                    dcp_gathered_prefill=False,
                     dcp_local_kv_rows=torch.tensor([1, 3] if has_prefix else [1]),
                     page_table_1_flattened=torch.tensor([5, 2, 4, 1][:total]),
                     topk_indices_offset=torch.zeros(2, dtype=torch.int32),

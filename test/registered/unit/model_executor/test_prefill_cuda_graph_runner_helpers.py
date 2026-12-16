@@ -77,6 +77,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
 
         backend = SimpleNamespace(init_forward_metadata_in_graph=record_metadata_update)
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._qwen_bcg_mtp_draft = False
         runner._is_full_backend = True
         runner.enable_cp_bcg_capture = False
         runner.model_runner = SimpleNamespace(attn_backend=backend)
@@ -442,7 +443,9 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         runner._qwen_bcg_hc_sidechannel = False
         runner._qwen_bcg_mtp_draft = True
         runner._input_embeds_arg_idx = 3
-        runner.buffer_registry = SimpleNamespace(has_slot=lambda _name: True)
+        runner.buffer_registry = SimpleNamespace(
+            has_slot=lambda name: name == "input_embeds"
+        )
         slot = torch.empty((8, 2))
         runner._fill_input_embeds_slot = Mock(
             side_effect=lambda args, *_: slot[:1].copy_(args[3])
