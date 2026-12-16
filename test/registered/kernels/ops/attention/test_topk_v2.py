@@ -227,6 +227,28 @@ def _run_dual(scores, seq_lens, page_table, inv_cpu, k):
     return transformed_raw, direct_raw
 
 
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+@torch.inference_mode()
+def test_topk_v2_small_k_vector_padding(k: int) -> None:
+    # A partial four-score vector contributes up to three padding NaNs. Cover
+    # every tail length with k below, equal to, and above the padding count.
+    width = 2 * PAGE_SIZE
+    lengths = torch.arange(1, width + 1, device="cuda", dtype=torch.int32)
+    scores = torch.arange(width, device="cuda", dtype=torch.float32).repeat(width, 1)
+    table = torch.tensor([[1, 0]], device="cuda", dtype=torch.int32).repeat(width, 1)
+    raw = torch.empty((width, k), device="cuda", dtype=torch.int32)
+    mapped = torch.empty_like(raw)
+    topk_transform_paged_v2(
+        scores, lengths, table, mapped, PAGE_SIZE, _plan(lengths), raw
+    )
+
+    # Strictly increasing scores make the expected set independent of tie order.
+    ranks = torch.arange(1, k + 1, device="cuda", dtype=torch.int32)
+    expected = (lengths[:, None] - ranks).clamp_min(-1)
+    torch.testing.assert_close(raw.sort(dim=1, descending=True).values, expected)
+    torch.testing.assert_close(mapped, torch.where(raw == -1, -1, raw ^ PAGE_SIZE))
+
+
 @pytest.mark.parametrize("page_mode", ["identity", "perm"])
 @pytest.mark.parametrize("k", [512, 1024, 2048])
 @pytest.mark.parametrize("batch,seq", FIXED_CONFIGS)
