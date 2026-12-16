@@ -374,6 +374,14 @@ class WeightCacheDaemon:
             enable_eplb=bool(get_exec().moe.enable_eplb),
         ):
             raise ValueError(reason)
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                sail_reject_kimi_w8a8_ipc,
+            )
+
+            sail_reject_kimi_w8a8_ipc(model_config, where="daemon")
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
