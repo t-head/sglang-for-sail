@@ -28,11 +28,12 @@ def restore_signal_handlers():
 
 
 @pytest.fixture
-def config(free_tcp_port):
+def config(free_tcp_port_factory):
     return uvicorn.Config(
         "starlette.applications:Starlette",
         host="127.0.0.1",
-        port=free_tcp_port,
+        # The listener is IPv4-only. Some CI hosts disable IPv6 loopback.
+        port=free_tcp_port_factory(socket.AF_INET),
         workers=4,
         factory=True,
         lifespan="off",
