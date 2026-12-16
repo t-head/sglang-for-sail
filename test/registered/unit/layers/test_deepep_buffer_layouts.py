@@ -100,6 +100,7 @@ class TestDeepEPBufferLayouts(unittest.TestCase):
                 deepep.DeepEPConfig,
                 "get_instance",
                 return_value=SimpleNamespace(
+                    resolve_topology=mock.Mock(),
                     normal_dispatch_config=None,
                     normal_combine_config=None,
                     num_sms=4,
@@ -176,6 +177,7 @@ class TestDeepEPBufferLayouts(unittest.TestCase):
             deepep.DeepEPConfig,
             "get_instance",
             return_value=SimpleNamespace(
+                resolve_topology=mock.Mock(),
                 normal_dispatch_config=normal_config,
                 normal_combine_config=normal_config,
                 num_sms=64,

@@ -873,7 +873,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         FlashMLA lengths clamped to 1 while exposing 0 and 1 visible slots to
         both full top-k and sparse-table decode."""
         backend_path = LAYERS / "attention/deepseek_v4_backend.py"
-        indexer_path = LAYERS / "attention/dsv4/indexer.py"
+        selector_path = LAYERS / "attention/dsv4/v41_indexer/selector.py"
         full_path = LAYERS / "attention/dsv4/v41_indexer/full_topk.py"
         sparse_path = LAYERS / "attention/dsv4/v41_indexer/sparse_table.py"
 
@@ -1048,7 +1048,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         metadata.deep_gemm_metadata = object()
         metadata.max_compressed_seq_len = 128
 
-        # Execute naive paged top-k semantics via real topk_transform_paged_from_metadata.
+        # Execute naive paged top-k semantics via the real TopKSelector.
         def naive_paged_topk(logits, seq_lens, table, out, page_size, raw=None):
             topk = out.shape[1]
             for r, length in enumerate(seq_lens.data):
@@ -1065,9 +1065,15 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
             "topk_transform_paged_v2": Mock(),
             "topk_transform_paged_bf16": Mock(),
         }
-        topk_from_meta = load_function(
-            indexer_path, "topk_transform_paged_from_metadata", idx_ns
+        paged = load_method(
+            ast.parse(selector_path.read_text()),
+            selector_path,
+            "TopKSelector",
+            "paged_from_metadata",
+            idx_ns,
         )
+        selector = SimpleNamespace(backend=SimpleNamespace(is_sgl_kernel=lambda: True))
+        topk_from_meta = paged.__get__(selector)
 
         # 1) FullTopKIndexer._deep_gemm_decode
         full_tree = ast.parse(full_path.read_text())

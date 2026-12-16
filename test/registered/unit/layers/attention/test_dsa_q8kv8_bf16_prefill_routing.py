@@ -115,7 +115,8 @@ def test_ppu_fp4_verify_graph_mqa_schedule(
         dsa_backend, "get_platform", lambda: SimpleNamespace(is_sm100=False)
     )
     # Use the tensor copy fallback for precomputed metadata on CPU.
-    monkeypatch.setattr(dsa_metadata_manager, "_is_hip", True)
+    monkeypatch.setattr(dsa_metadata_manager, "_is_hip", False)
+    monkeypatch.setattr(dsa_metadata_manager, "is_cuda", lambda: False)
     monkeypatch.setitem(
         sys.modules,
         "deep_gemm",
