@@ -75,6 +75,19 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+for _fn in (
+    "fused_rmsnorm_per_token_quant_fp8",
+    "fused_rmsnorm_per_token_quant_int8",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"layernorm.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.layernorm.rmsnorm_per_token_quant:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
 
 register_kernel(
     KernelSpec(

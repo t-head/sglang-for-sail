@@ -479,6 +479,13 @@ class Fp8Config(QuantizationConfig):
                 )
                 return fp8_method
 
+            if self.is_fp4_experts and _is_sail:
+                from sglang.srt.layers.quantization.mxfp4 import (
+                    Mxfp4MoEMethod,
+                )
+
+                return Mxfp4MoEMethod(prefix=prefix)
+
             if (
                 self.is_fp4_experts
                 and is_npu_arch35()

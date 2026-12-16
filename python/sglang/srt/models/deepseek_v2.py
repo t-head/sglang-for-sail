@@ -1102,6 +1102,9 @@ class DeepseekV2MoE(nn.Module):
                 ):
                     # For compressed-tensors ptpc model, don't need to check the weight_block_size
                     pass
+                elif _is_sail:
+                    # Channelwise W8A8Fp8 shared experts do not use block-wise weight_block_size.
+                    pass
                 else:
                     assert (
                         self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
