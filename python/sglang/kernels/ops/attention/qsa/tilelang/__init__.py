@@ -2,14 +2,12 @@
 
 __all__ = [
     "SparseQSAAttentionConfigs",
-    "SplitWorkspace",
     "check_tilelang_qsa_support",
-    "clear_split_workspaces",
     "get_optimal_configs",
     "get_prepare_configs",
-    "get_split_workspace",
     "is_available",
     "prepare_indices",
+    "resolve_tilelang_qsa_configs",
     "sparse_qsa_attention",
     "sparse_qsa_tilelang",
     "split_buffers",
@@ -30,7 +28,7 @@ def __getattr__(name: str):
 
         return getattr(heuristics, name)
     if name == "prepare_indices":
-        from sglang.kernels.ops.attention.qsa.tilelang.prepare_indices import (
+        from sglang.kernels.ops.attention.qsa.tilelang.prepare_kernel import (
             prepare_indices,
         )
 
@@ -40,10 +38,8 @@ def __getattr__(name: str):
 
         return attention_kernel.sparse_qsa_attention
     if name in {
-        "SplitWorkspace",
         "check_tilelang_qsa_support",
-        "clear_split_workspaces",
-        "get_split_workspace",
+        "resolve_tilelang_qsa_configs",
         "sparse_qsa_tilelang",
         "split_buffers",
     }:

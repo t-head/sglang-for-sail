@@ -12,19 +12,10 @@ from sglang.kernels.ops.attention.qsa.tilelang.common import (
     cdiv,
     is_available,
 )
-from sglang.kernels.ops.attention.qsa.tilelang.heuristics import get_optimal_configs
-
-# Per-(device_index, cuda_stream) growable split-K workspace cache.
-# Counters is zero-initialized on allocation/growth and reset back to 0 by the
-# last arriving split in _sparse_qsa_fwd, avoiding a per-step torch.zeros launch.
-_SPLIT_WORKSPACES: dict[
-    tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
-
-
-def clear_split_workspaces() -> None:
-    """Release cached split-K workspaces (useful in tests)."""
-    _SPLIT_WORKSPACES.clear()
+from sglang.kernels.ops.attention.qsa.tilelang.heuristics import (
+    SparseQSAAttentionConfigs,
+    get_optimal_configs,
+)
 
 
 def split_buffers(
@@ -51,176 +42,6 @@ def split_buffers(
         torch.empty(shape, dtype=torch.float32, device=device),
         torch.empty((*shape, head_dim), dtype=torch.float32, device=device),
         torch.zeros((groups, num_kv_heads), dtype=torch.int32, device=device),
-    )
-
-
-def _device_matches(buf_device: torch.device, target: torch.device) -> bool:
-    if buf_device.type != target.type:
-        return False
-    if target.index is None or buf_device.index is None:
-        return True
-    return buf_device.index == target.index
-
-
-class SplitWorkspace:
-    """Caller-owned reusable split-K workspace that retains superseded buffers.
-
-    Intended for CUDA-Graph owners (such as an attention backend) whose captured
-    graphs share one serial replay timeline and must neither alias the global
-    eager cache nor lose backing storage on resize or ``clear_split_workspaces()``.
-    """
-
-    def __init__(self, *, min_stat_elems: int = 4096, min_cnt_elems: int = 128) -> None:
-        self._min_stat_elems = min_stat_elems
-        self._min_cnt_elems = min_cnt_elems
-        self._current: (
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
-        ) = None
-        self._retained: list[
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = []
-
-    def get(
-        self,
-        num_queries: int,
-        num_q_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
-        block_q: int,
-        num_splits: int,
-        device: torch.device,
-    ) -> tuple:
-        if num_splits == 1:
-            return None, None, None, None
-        if num_splits not in (2, 4, 8, 16, 32):
-            raise ValueError(
-                f"num_splits must be one of 1, 2, 4, 8, 16, 32, got {num_splits}"
-            )
-        groups = cdiv(num_queries, block_q)
-        rows = block_q * (num_q_heads // num_kv_heads)
-        stat_shape = (groups, num_kv_heads, num_splits, rows)
-        acc_shape = (*stat_shape, head_dim)
-        cnt_shape = (groups, num_kv_heads)
-        stat_elems = groups * num_kv_heads * num_splits * rows
-        acc_elems = stat_elems * head_dim
-        cnt_elems = groups * num_kv_heads
-
-        cached = self._current
-        fits = (
-            cached is not None
-            and _device_matches(cached[0].device, device)
-            and cached[0].numel() >= stat_elems
-            and cached[2].numel() >= acc_elems
-            and cached[3].numel() >= cnt_elems
-        )
-        if not fits:
-            if torch.cuda.is_current_stream_capturing():
-                return split_buffers(
-                    num_queries,
-                    num_q_heads,
-                    num_kv_heads,
-                    head_dim,
-                    block_q,
-                    num_splits,
-                    device,
-                )
-            if cached is not None:
-                # Retain previously allocated buffers so any graph captured
-                # against them stays valid for the lifetime of this workspace.
-                self._retained.append(cached)
-            prev_stat = cached[0].numel() if cached is not None else 0
-            prev_acc = cached[2].numel() if cached is not None else 0
-            prev_cnt = cached[3].numel() if cached is not None else 0
-            new_stat = max(stat_elems, self._min_stat_elems, prev_stat)
-            new_acc = max(acc_elems, new_stat * head_dim, prev_acc)
-            new_cnt = max(cnt_elems, self._min_cnt_elems, prev_cnt)
-            cached = (
-                torch.empty((new_stat,), dtype=torch.float32, device=device),
-                torch.empty((new_stat,), dtype=torch.float32, device=device),
-                torch.empty((new_acc,), dtype=torch.float32, device=device),
-                torch.zeros((new_cnt,), dtype=torch.int32, device=device),
-            )
-            self._current = cached
-
-        p_max, p_sum, p_acc, counters = cached
-        return (
-            p_max[:stat_elems].view(stat_shape),
-            p_sum[:stat_elems].view(stat_shape),
-            p_acc[:acc_elems].view(acc_shape),
-            counters[:cnt_elems].view(cnt_shape),
-        )
-
-
-def get_split_workspace(
-    num_queries: int,
-    num_q_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    block_q: int,
-    num_splits: int,
-    device: torch.device,
-) -> tuple:
-    """Return reusable ``(PartialMax, PartialSum, PartialAcc, Counters)`` views.
-
-    Avoids per-call allocations and the ``Counters`` zero-fill kernel because
-    ``_sparse_qsa_fwd`` atomically resets ``Counters`` to 0 upon completion.
-    CUDA-Graph safe: allocates graph-private buffers during stream capture so
-    captured graphs never alias the mutable eager cache across resizes,
-    ``clear_split_workspaces()``, or cross-stream replays.
-    """
-    if num_splits == 1:
-        return None, None, None, None
-    if num_splits not in (2, 4, 8, 16, 32):
-        raise ValueError(
-            f"num_splits must be one of 1, 2, 4, 8, 16, 32, got {num_splits}"
-        )
-    if torch.cuda.is_current_stream_capturing():
-        return split_buffers(
-            num_queries,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            block_q,
-            num_splits,
-            device,
-        )
-    groups = cdiv(num_queries, block_q)
-    rows = block_q * (num_q_heads // num_kv_heads)
-    stat_shape = (groups, num_kv_heads, num_splits, rows)
-    acc_shape = (*stat_shape, head_dim)
-    cnt_shape = (groups, num_kv_heads)
-    stat_elems = groups * num_kv_heads * num_splits * rows
-    acc_elems = stat_elems * head_dim
-    cnt_elems = groups * num_kv_heads
-
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-    key = (dev_idx, stream_id)
-    cached = _SPLIT_WORKSPACES.get(key)
-    fits = (
-        cached is not None
-        and cached[0].numel() >= stat_elems
-        and cached[2].numel() >= acc_elems
-        and cached[3].numel() >= cnt_elems
-    )
-    if not fits:
-        new_stat = max(stat_elems, cached[0].numel() if cached is not None else 0)
-        new_acc = max(acc_elems, cached[2].numel() if cached is not None else 0)
-        new_cnt = max(cnt_elems, cached[3].numel() if cached is not None else 0)
-        cached = (
-            torch.empty((new_stat,), dtype=torch.float32, device=device),
-            torch.empty((new_stat,), dtype=torch.float32, device=device),
-            torch.empty((new_acc,), dtype=torch.float32, device=device),
-            torch.zeros((new_cnt,), dtype=torch.int32, device=device),
-        )
-        _SPLIT_WORKSPACES[key] = cached
-
-    p_max, p_sum, p_acc, counters = cached
-    return (
-        p_max[:stat_elems].view(stat_shape),
-        p_sum[:stat_elems].view(stat_shape),
-        p_acc[:acc_elems].view(acc_shape),
-        counters[:cnt_elems].view(cnt_shape),
     )
 
 
@@ -303,6 +124,66 @@ def _infer_queries_per_req(
     return 1
 
 
+def resolve_tilelang_qsa_configs(
+    num_q_heads: int,
+    num_kv_heads: int,
+    queries: int,
+    kv_dtype: torch.dtype,
+    *,
+    batches: int,
+    head_dim: int,
+    queries_per_req: int | None = None,
+) -> SparseQSAAttentionConfigs:
+    """Resolve launch configuration after inferring ``queries_per_req``."""
+    inferred_qpr = _infer_queries_per_req(queries, batches, queries_per_req)
+    return get_optimal_configs(
+        num_q_heads,
+        num_kv_heads,
+        queries,
+        kv_dtype,
+        queries_per_req=inferred_qpr,
+        head_dim=head_dim,
+    )
+
+
+def _validate_split_partials(
+    partials: tuple,
+    *,
+    queries: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    block_q: int,
+    num_splits: int,
+    device: torch.device,
+) -> None:
+    if len(partials) != 4:
+        raise ValueError(f"partials must be a 4-tuple, got length {len(partials)}")
+    p_max, p_sum, p_acc, counters = partials
+    groups = cdiv(queries, block_q)
+    rows = block_q * (num_q_heads // num_kv_heads)
+    stat_shape = (groups, num_kv_heads, num_splits, rows)
+    acc_shape = (*stat_shape, head_dim)
+    cnt_shape = (groups, num_kv_heads)
+    for name, tensor, expected_shape, expected_dtype in (
+        ("PartialMax", p_max, stat_shape, torch.float32),
+        ("PartialSum", p_sum, stat_shape, torch.float32),
+        ("PartialAcc", p_acc, acc_shape, torch.float32),
+        ("Counters", counters, cnt_shape, torch.int32),
+    ):
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device != device
+            or tensor.dtype != expected_dtype
+            or tuple(tensor.shape) != expected_shape
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"Invalid split-K {name} buffer: expected contiguous "
+                f"{expected_dtype} tensor of shape {expected_shape} on {device}"
+            )
+
+
 def _validate_sparse_qsa_inputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -373,7 +254,7 @@ def sparse_qsa_tilelang(
     queries_per_req: int | None = None,
     *,
     seq_lens: torch.Tensor | None = None,
-    split_workspace: SplitWorkspace | None = None,
+    partials: tuple | None = None,
 ) -> torch.Tensor:
     """Run PPU1.5 TileLang multi-query QSA (validate + compile before GPU launch)."""
     if topk_indices.ndim != 2:
@@ -398,7 +279,7 @@ def sparse_qsa_tilelang(
     from sglang.kernels.ops.attention.qsa.tilelang.attention_kernel import (
         sparse_qsa_attention,
     )
-    from sglang.kernels.ops.attention.qsa.tilelang.prepare_indices import (
+    from sglang.kernels.ops.attention.qsa.tilelang.prepare_kernel import (
         prepare_indices,
     )
 
@@ -423,16 +304,26 @@ def sparse_qsa_tilelang(
         num_slots, num_kv_heads, _ = k.shape
         batches = int(req_pool_indices.shape[0])
         kv_dtype = k.dtype
-        inferred_qpr = _infer_queries_per_req(queries, batches, queries_per_req)
-
-        configs = get_optimal_configs(
+        configs = resolve_tilelang_qsa_configs(
             num_q_heads,
             num_kv_heads,
             queries,
             kv_dtype,
-            queries_per_req=inferred_qpr,
+            batches=batches,
             head_dim=head_dim,
+            queries_per_req=queries_per_req,
         )
+        if configs.num_splits > 1 and partials is not None and partials[0] is not None:
+            _validate_split_partials(
+                partials,
+                queries=queries,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                block_q=configs.block_q,
+                num_splits=configs.num_splits,
+                device=q.device,
+            )
         address_limit = (2**31 - 1) // (num_kv_heads * head_dim)
         int64_kv_addr = num_slots > address_limit
         attn_kernel = sparse_qsa_attention(
@@ -471,18 +362,20 @@ def sparse_qsa_tilelang(
     output = torch.empty(
         (queries, num_q_heads, head_dim), dtype=torch.bfloat16, device=q.device
     )
-    workspace_fn = (
-        split_workspace.get if split_workspace is not None else get_split_workspace
-    )
-    partials = workspace_fn(
-        queries,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        configs.block_q,
-        configs.num_splits,
-        q.device,
-    )
+    if configs.num_splits == 1:
+        launch_partials = (None, None, None, None)
+    elif partials is not None and partials[0] is not None:
+        launch_partials = partials
+    else:
+        launch_partials = split_buffers(
+            queries,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            configs.block_q,
+            configs.num_splits,
+            q.device,
+        )
     attn_kernel(
         q,
         k,
@@ -490,7 +383,7 @@ def sparse_qsa_tilelang(
         unioned_slots,
         unioned_masks,
         valid_counts,
-        *partials,
+        *launch_partials,
         output,
     )
     return output

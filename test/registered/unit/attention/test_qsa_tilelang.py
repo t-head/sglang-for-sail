@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
-from types import SimpleNamespace as NS
+import sys
+from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +15,9 @@ from sglang.kernels.ops.attention.qsa.tilelang.heuristics import (
     get_prepare_configs,
 )
 from sglang.kernels.ops.attention.qsa.tilelang.op import check_tilelang_qsa_support
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa import qsa_tilelang
+from sglang.srt.runtime_context import get_resources, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -188,12 +190,15 @@ class TestQSATileLang(CustomTestCase):
         k = _fake_cuda_tensor((1024, 2, 256), torch.bfloat16)
         layer = NS(tp_q_head_num=16, head_dim=256)
 
-        with patch.dict(os.environ, {"SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN": "0"}):
+        with envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.override(False):
             self.assertFalse(qsa_tilelang.tilelang_qsa_supported(q, layer, k, k))
 
         with (
-            patch.dict(os.environ, {"SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN": "1"}),
+            envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.override(True),
             patch.object(qsa_tilelang, "is_sail", return_value=True),
+            patch.object(
+                qsa_tilelang, "is_batch_invariant_mode_enabled", return_value=False
+            ),
             patch(
                 "sglang.kernels.ops.attention.qsa.tilelang.op.is_available",
                 return_value=True,
@@ -208,14 +213,29 @@ class TestQSATileLang(CustomTestCase):
             bad_layer = NS(tp_q_head_num=8, head_dim=256)
             self.assertFalse(qsa_tilelang.tilelang_qsa_supported(q, bad_layer, k, k))
 
+        with (
+            envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.override(True),
+            patch.object(qsa_tilelang, "is_sail", return_value=True),
+            patch.object(
+                qsa_tilelang, "is_batch_invariant_mode_enabled", return_value=True
+            ),
+            patch(
+                "sglang.kernels.ops.attention.qsa.tilelang.op.is_available",
+                return_value=True,
+            ),
+        ):
+            self.assertFalse(qsa_tilelang.tilelang_qsa_supported(q, layer, k, k))
+
     def test_decode_and_verify_heuristic_levers(self):
-        # Lever 1: pure single-query decode uses block_q=1 for FP8 and BF16.
+        # Lever 1: explicit single-query decode uses block_q=1 for FP8 and BF16
+        # at both small and large (>512) batch sizes, across tuned & untuned ratios.
         for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
-            for num_queries in (1, 4, 8, 16, 32, 48, 64, 128, 256):
-                cfg = get_optimal_configs(
-                    24, 2, num_queries, kv_dtype, queries_per_req=1
-                )
-                self.assertEqual(cfg.block_q, 1)
+            for num_q_heads, num_kv_heads in ((24, 2), (16, 2), (6, 1), (16, 1)):
+                for num_queries in (1, 4, 8, 16, 32, 48, 64, 128, 256, 513, 1024, 2048):
+                    cfg = get_optimal_configs(
+                        num_q_heads, num_kv_heads, num_queries, kv_dtype, queries_per_req=1
+                    )
+                    self.assertEqual(cfg.block_q, 1)
 
         # Lever 3: FP8 verify uses block_q=1 at low concurrency (kvq<=64),
         # block_q=2 + stages=2 at kvq=256 (q=128) and kvq=384 (q=192).
@@ -305,11 +325,34 @@ class TestQSATileLang(CustomTestCase):
         self.assertEqual(empty_out.dtype, torch.bfloat16)
         self.assertEqual(tuple(empty_out.shape), (0, 24 * 256))
 
+        # Stub GPU implementation modules in sys.modules before patching so this
+        # CPU-registered test never imports TileLang on CPU-only environments.
+        def _gpu_module_stubs(attn_fn, prep_fn):
+            attn_mod = ModuleType(
+                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel"
+            )
+            attn_mod.sparse_qsa_attention = attn_fn
+            prep_mod = ModuleType(
+                "sglang.kernels.ops.attention.qsa.tilelang.prepare_kernel"
+            )
+            prep_mod.prepare_indices = prep_fn
+            return {
+                attn_mod.__name__: attn_mod,
+                prep_mod.__name__: prep_mod,
+            }
+
         # Compile-time AssertionError inside sparse_qsa_attention falls back cleanly
         # without launching prepare_indices.
         prep_calls = []
 
+        def _raise_assert(*_a, **_kw):
+            raise AssertionError("simulated pv_m_warps assert")
+
+        def _record_prep(*_a, **_kw):
+            prep_calls.append(1)
+
         with (
+            patch.dict(sys.modules, _gpu_module_stubs(_raise_assert, _record_prep)),
             patch(
                 "sglang.kernels.ops.attention.qsa.tilelang.op._get_ppu_backend",
                 return_value=({"kind": "ppu", "arch": "ppu_15"}, object()),
@@ -317,14 +360,6 @@ class TestQSATileLang(CustomTestCase):
             patch(
                 "sglang.kernels.ops.attention.qsa.tilelang.op._validate_sparse_qsa_inputs",
                 return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel.sparse_qsa_attention",
-                side_effect=AssertionError("simulated pv_m_warps assert"),
-            ),
-            patch(
-                "sglang.kernels.ops.attention.qsa.tilelang.prepare_indices.prepare_indices",
-                side_effect=lambda *a, **kw: prep_calls.append(1),
             ),
         ):
             out = qsa_tilelang.forward_tilelang_qsa_sparse(
@@ -334,7 +369,11 @@ class TestQSATileLang(CustomTestCase):
         self.assertEqual(len(prep_calls), 0)
 
         # OOM during compile must propagate (not be swallowed).
+        def _raise_oom(*_a, **_kw):
+            raise torch.cuda.OutOfMemoryError("oom")
+
         with (
+            patch.dict(sys.modules, _gpu_module_stubs(_raise_oom, _record_prep)),
             patch(
                 "sglang.kernels.ops.attention.qsa.tilelang.op._get_ppu_backend",
                 return_value=({"kind": "ppu", "arch": "ppu_15"}, object()),
@@ -342,10 +381,6 @@ class TestQSATileLang(CustomTestCase):
             patch(
                 "sglang.kernels.ops.attention.qsa.tilelang.op._validate_sparse_qsa_inputs",
                 return_value=None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel.sparse_qsa_attention",
-                side_effect=torch.cuda.OutOfMemoryError("oom"),
             ),
         ):
             with self.assertRaises(torch.cuda.OutOfMemoryError):
@@ -354,7 +389,14 @@ class TestQSATileLang(CustomTestCase):
                 )
 
         # Post-compile execution RuntimeError must propagate (not be swallowed).
+        def _raise_runtime(*_a, **_kw):
+            raise RuntimeError("post-launch cuda error")
+
         with (
+            patch.dict(
+                sys.modules,
+                _gpu_module_stubs(lambda *_a, **_kw: (lambda *a, **kw: None), _raise_runtime),
+            ),
             patch(
                 "sglang.kernels.ops.attention.qsa.tilelang.op._get_ppu_backend",
                 return_value=({"kind": "ppu", "arch": "ppu_15"}, object()),
@@ -363,19 +405,33 @@ class TestQSATileLang(CustomTestCase):
                 "sglang.kernels.ops.attention.qsa.tilelang.op._validate_sparse_qsa_inputs",
                 return_value=None,
             ),
-            patch(
-                "sglang.kernels.ops.attention.qsa.tilelang.attention_kernel.sparse_qsa_attention",
-                return_value=lambda *a, **kw: None,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.qsa.tilelang.prepare_indices.prepare_indices",
-                side_effect=RuntimeError("post-launch cuda error"),
-            ),
         ):
             with self.assertRaisesRegex(RuntimeError, "post-launch cuda error"):
                 qsa_tilelang.forward_tilelang_qsa_sparse(
                     q, k, v, layer, indices, t2b, req_pool, req_to_token, tag="t"
                 )
+
+    def test_package_prepare_indices_export_stays_callable(self):
+        from sglang.kernels.ops.attention.qsa import tilelang as tl_pkg
+
+        def _fake_prepare(*_a, **_kw):
+            return None
+
+        prep_mod = ModuleType(
+            "sglang.kernels.ops.attention.qsa.tilelang.prepare_kernel"
+        )
+        prep_mod.prepare_indices = _fake_prepare
+        with patch.dict(sys.modules, {prep_mod.__name__: prep_mod}):
+            first = tl_pkg.prepare_indices
+            second = tl_pkg.prepare_indices
+            from sglang.kernels.ops.attention.qsa.tilelang import (
+                prepare_indices as imported_prepare,
+            )
+
+            self.assertIs(first, _fake_prepare)
+            self.assertIs(second, _fake_prepare)
+            self.assertIs(imported_prepare, _fake_prepare)
+            self.assertTrue(callable(imported_prepare))
 
     def test_infer_queries_per_req_unequal_short_prefill(self):
         from sglang.kernels.ops.attention.qsa.tilelang.op import _infer_queries_per_req
@@ -385,17 +441,24 @@ class TestQSATileLang(CustomTestCase):
         self.assertEqual(_infer_queries_per_req(16, 4, None), 4)
         self.assertIsNone(_infer_queries_per_req(1024, 2, None))
 
-    def test_split_workspace_in_op_and_exports(self):
+    def test_split_workspace_runtime_ownership_and_exports(self):
         import ast
         from pathlib import Path
 
         from sglang.kernels.ops.attention.qsa import tilelang as tl_pkg
         from sglang.kernels.ops.attention.qsa.tilelang import op
 
+        # Stateless buffer allocation lives in op; stateful workspace ownership
+        # lives in the QSA runtime module (srt/layers/attention/qsa/qsa_tilelang.py).
         self.assertIs(tl_pkg.split_buffers, op.split_buffers)
-        self.assertIs(tl_pkg.SplitWorkspace, op.SplitWorkspace)
-        self.assertIs(tl_pkg.get_split_workspace, op.get_split_workspace)
-        self.assertIs(tl_pkg.clear_split_workspaces, op.clear_split_workspaces)
+        for moved in (
+            "_SPLIT_WORKSPACES",
+            "SplitWorkspace",
+            "get_split_workspace",
+            "clear_split_workspaces",
+        ):
+            self.assertFalse(hasattr(op, moved))
+            self.assertFalse(hasattr(tl_pkg, moved))
 
         kernel_path = Path(op.__file__).with_name("attention_kernel.py")
         tree = ast.parse(kernel_path.read_text())
@@ -421,24 +484,38 @@ class TestQSATileLang(CustomTestCase):
 
         with self.assertRaises(ValueError):
             op.split_buffers(4, 24, 2, 256, 2, 3, torch.device("cpu"))
+        with self.assertRaises(ValueError):
+            op._validate_split_partials(
+                (p_max, p_sum, p_acc, counters.to(torch.float32)),
+                queries=4,
+                num_q_heads=24,
+                num_kv_heads=2,
+                head_dim=256,
+                block_q=2,
+                num_splits=4,
+                device=torch.device("cpu"),
+            )
 
-        op.clear_split_workspaces()
+        qsa_tilelang.clear_split_workspaces()
         try:
             with (
                 patch("torch.cuda.current_device", return_value=0),
                 patch("torch.cuda.current_stream", return_value=NS(cuda_stream=1234)),
                 patch("torch.cuda.is_current_stream_capturing", return_value=False),
             ):
-                ws1 = op.get_split_workspace(
+                ws1 = qsa_tilelang.get_split_workspace(
                     4, 24, 2, 256, 2, 4, torch.device("cpu")
                 )
-                ws2 = op.get_split_workspace(
+                ws2 = qsa_tilelang.get_split_workspace(
                     2, 24, 2, 256, 2, 4, torch.device("cpu")
                 )
                 self.assertEqual(ws1[0].data_ptr(), ws2[0].data_ptr())
                 self.assertEqual(tuple(ws2[0].shape), (1, 2, 4, 24))
+                self.assertIn(
+                    qsa_tilelang._EAGER_SPLIT_WORKSPACES_KEY, get_resources().buffers
+                )
                 self.assertEqual(
-                    op.get_split_workspace(
+                    qsa_tilelang.get_split_workspace(
                         4, 24, 2, 256, 2, 1, torch.device("cpu")
                     ),
                     (None, None, None, None),
@@ -449,9 +526,9 @@ class TestQSATileLang(CustomTestCase):
                 patch("torch.cuda.is_current_stream_capturing", return_value=True),
             ):
                 # Even when the eager cache on the same stream already fits, capture
-                # must return graph-private buffers so later growth/clear/cross-stream
+                # must return graph-private buffers so later growth/reset/cross-stream
                 # replay cannot invalidate or race with captured graph addresses.
-                ws_cap_same = op.get_split_workspace(
+                ws_cap_same = qsa_tilelang.get_split_workspace(
                     2, 24, 2, 256, 2, 4, torch.device("cpu")
                 )
                 self.assertEqual(tuple(ws_cap_same[0].shape), (1, 2, 4, 24))
@@ -462,17 +539,27 @@ class TestQSATileLang(CustomTestCase):
                 patch("torch.cuda.current_stream", return_value=NS(cuda_stream=5678)),
                 patch("torch.cuda.is_current_stream_capturing", return_value=True),
             ):
-                ws_cap = op.get_split_workspace(
+                ws_cap = qsa_tilelang.get_split_workspace(
                     4, 24, 2, 256, 2, 4, torch.device("cpu")
                 )
                 self.assertEqual(tuple(ws_cap[0].shape), (2, 2, 4, 24))
-                self.assertNotIn((0, 5678), op._SPLIT_WORKSPACES)
+                self.assertNotIn(
+                    (0, 5678),
+                    get_resources().buffers.get(
+                        qsa_tilelang._EAGER_SPLIT_WORKSPACES_KEY, {}
+                    ),
+                )
+            # reset_context() releases runtime-owned eager split workspaces.
+            reset_context()
+            self.assertNotIn(
+                qsa_tilelang._EAGER_SPLIT_WORKSPACES_KEY, get_resources().buffers
+            )
         finally:
-            op.clear_split_workspaces()
+            qsa_tilelang.clear_split_workspaces()
 
-        # Caller-owned SplitWorkspace: reuses pre-warmed buffers during capture,
-        # retains superseded buffers on growth, and is unaffected by clear_split_workspaces().
-        ws_owner = op.SplitWorkspace(min_stat_elems=16, min_cnt_elems=4)
+        # Backend-owned SplitWorkspace: reuses pre-warmed buffers during capture,
+        # retains superseded buffers on growth, and is unaffected by reset_context().
+        ws_owner = qsa_tilelang.SplitWorkspace(min_stat_elems=16, min_cnt_elems=4)
         with patch("torch.cuda.is_current_stream_capturing", return_value=False):
             g1 = ws_owner.get(2, 24, 2, 256, 1, 2, torch.device("cpu"))
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
@@ -487,7 +574,7 @@ class TestQSATileLang(CustomTestCase):
             self.assertNotEqual(g2[0].data_ptr(), g1[0].data_ptr())
             self.assertEqual(len(ws_owner._retained), 1)
             self.assertEqual(ws_owner._retained[0][0].data_ptr(), g1[0].data_ptr())
-        op.clear_split_workspaces()
+        reset_context()
         self.assertIsNotNone(ws_owner._current)
         self.assertEqual(len(ws_owner._retained), 1)
 

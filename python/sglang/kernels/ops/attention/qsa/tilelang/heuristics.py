@@ -136,7 +136,16 @@ def _get_optimal_configs_impl(
     if q_per_kv not in (6, 8, 12):
         # Fallback for untuned GQA ratios using the shortcut path (qk_n_warps == 1),
         # which accepts any qk_m_warps for both BF16 and FP8.
-        if num_queries <= 512:
+        if queries_per_req == 1:
+            block_q = 1
+            qk_m_warps = (block_q * q_per_kv + 15) // 16
+            base_grid = num_kv_heads * cdiv(num_queries, block_q)
+            splits = (
+                _decode_num_splits(base_grid, max_splits=8)
+                if kv_queries <= 64
+                else 1
+            )
+        elif num_queries <= 512:
             block_q = 1 if q_per_kv > 32 else max(1, min(2, num_queries))
             qk_m_warps = (block_q * q_per_kv + 15) // 16
             base_grid = num_kv_heads * cdiv(num_queries, block_q)
@@ -162,8 +171,8 @@ def _get_optimal_configs_impl(
             num_splits=splits,
         )
 
-    is_single_query_decode = num_queries <= 512 and (
-        queries_per_req is None or queries_per_req == 1
+    is_single_query_decode = (queries_per_req == 1) or (
+        queries_per_req is None and num_queries <= 512
     )
     is_verify = (
         num_queries <= 512
@@ -171,9 +180,10 @@ def _get_optimal_configs_impl(
         and 2 <= queries_per_req <= 4
     )
 
-    # Pure decode / MTP draft_decode (1 query per request, num_queries <= 512):
-    # adjacent queries belong to unrelated requests (0% KV overlap), so block_q=1
-    # avoids union inflation and uses the parallel _map_slots_kernel.
+    # Pure decode / MTP draft_decode (explicit queries_per_req == 1 at any batch
+    # size, or implicit single-query decode with num_queries <= 512): adjacent
+    # queries belong to unrelated requests (0% KV overlap), so block_q=1 avoids
+    # union inflation and uses the parallel _map_slots_kernel.
     if is_single_query_decode:
         block_q = 1
         qk_m_warps = (q_per_kv + 15) // 16  # 1 for q_per_kv in (6, 8, 12)

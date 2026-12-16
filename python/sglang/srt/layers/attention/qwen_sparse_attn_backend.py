@@ -2654,7 +2654,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.get()
             ):
                 if self._tilelang_graph_split_workspace is None:
-                    from sglang.kernels.ops.attention.qsa.tilelang.op import (
+                    from sglang.srt.layers.attention.qsa.qsa_tilelang import (
                         SplitWorkspace,
                     )
 

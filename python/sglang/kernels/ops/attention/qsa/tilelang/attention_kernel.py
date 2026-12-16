@@ -241,23 +241,21 @@ def sparse_qsa_attention(
                 chunk = (idx % chunks_per_block) * _RING_CHUNK
                 base = (block_base + block) * block_n + chunk
                 ring_idx = block & ring_mask
-                if block < valid_blocks and base < valid_count:
-                    T.ptx_cp_async(
-                        T.access_ptr(
-                            slot_ring[ring_idx, chunk],
-                            "w",
-                            _RING_CHUNK,
-                        ),
-                        T.access_ptr(
-                            UnionedSlots[group_idx, base],
-                            "r",
-                            _RING_CHUNK,
-                        ),
+                in_bounds = block < valid_blocks and base < valid_count
+                src_base = T.if_then_else(in_bounds, base, 0)
+                T.ptx_cp_async(
+                    T.access_ptr(
+                        slot_ring[ring_idx, chunk],
+                        "w",
                         _RING_CHUNK,
-                    )
-                else:
-                    for e in T.unroll(_RING_CHUNK):
-                        slot_ring[ring_idx, chunk + e] = 0
+                    ),
+                    T.access_ptr(
+                        UnionedSlots[group_idx, src_base],
+                        "r",
+                        _RING_CHUNK,
+                    ),
+                    _RING_CHUNK,
+                )
 
     @T.macro
     def load_mask(

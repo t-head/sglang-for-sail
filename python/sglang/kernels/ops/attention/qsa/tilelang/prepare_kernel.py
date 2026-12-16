@@ -83,6 +83,7 @@ def _prepare_indices_kernel(
     capacity = tilelang.cdiv(block_q * topk * 4, _SMEM_ALIGN) * _SMEM_ALIGN // 4
     max_queries = (2**31 - 1) // topk
     slot_mask = (1 << slot_bits) - 1
+    qmask_bits = ((1 << block_q) - 1) << slot_bits
 
     @T.macro
     def slot_bucket(s):
@@ -160,16 +161,15 @@ def _prepare_indices_kernel(
 
     # Keep the split-mode mask array in shared memory only when it does not
     # reduce CTA occupancy per SM (256 KB smem, 2048 threads/SM on ZW-M890P).
-    union_bytes = capacity * 4 + num_union_buckets * 8 + 128
-    shared_mask = side_mask and (
-        min(2048 // threads, 256 * 1024 // union_bytes)
-        == min(2048 // threads, 256 * 1024 // (union_bytes + capacity * 2))
+    shared_mask = side_mask and not _needs_mask_scratch(
+        topk, block_q, threads, num_union_buckets, pack_mask
     )
 
     @T.macro
     def compact_buckets(union_list, counts, cursors, mask_list, mask_scratch, group, tx):
         value = T.alloc_var(T.int32)
         old = T.alloc_var(T.int32)
+        old_mask = T.alloc_var(T.int32)
         leaders = T.alloc_var(T.int32)
         found = T.alloc_var(T.int32)
         hit_index = T.alloc_var(T.int32)
@@ -190,19 +190,27 @@ def _prepare_indices_kernel(
                     bit = T.shift_left(1, (value >> slot_bits) & 15)
                     for y in T.serial(leaders):
                         old = union_list[start + y]
-                        hit = (old & slot_mask) == (value & slot_mask)
-                        found = T.if_then_else(hit, 1, found)
-                        hit_index = T.if_then_else(hit, y, hit_index)
-                        if hit:
+                        if (old & slot_mask) == (value & slot_mask):
                             if shared_mask:
-                                mask_list[start + y] = T.cast(
-                                    mask_list[start + y] | bit, T.int16
-                                )
+                                old_mask = T.cast(mask_list[start + y], T.int32)
                             else:
-                                mask_scratch[group, start + y] = T.cast(
-                                    mask_scratch[group, start + y] | bit, T.int16
+                                old_mask = T.cast(
+                                    mask_scratch[group, start + y], T.int32
                                 )
-                            T.loop_break()
+                            # Only merge across distinct queries so repeated slots
+                            # within the same query retain their multiplicity.
+                            if (old_mask & bit) == 0:
+                                found = 1
+                                hit_index = y
+                                if shared_mask:
+                                    mask_list[start + y] = T.cast(
+                                        old_mask | bit, T.int16
+                                    )
+                                else:
+                                    mask_scratch[group, start + y] = T.cast(
+                                        old_mask | bit, T.int16
+                                    )
+                                T.loop_break()
                     if found == 0:
                         union_list[start + leaders] = value
                         if shared_mask:
@@ -212,9 +220,15 @@ def _prepare_indices_kernel(
                                 bit, T.int16
                             )
                 else:
+                    # Only merge across distinct queries so repeated slots
+                    # within the same query retain their multiplicity:
+                    # ((old ^ value) & (slot_mask | qbit)) == qbit holds iff
+                    # slot bits match and this query's bit is 0 in old.
+                    qbit = value & qmask_bits
+                    match_mask = slot_mask | qbit
                     for y in T.serial(leaders):
                         old = union_list[start + y]
-                        hit = (old & slot_mask) == (value & slot_mask)
+                        hit = ((old ^ value) & match_mask) == qbit
                         found = T.if_then_else(hit, 1, found)
                         hit_index = T.if_then_else(hit, y, hit_index)
                         merged = T.if_then_else(hit, old | value, merged)
@@ -377,11 +391,18 @@ def _prepare_indices_kernel(
             total = scratch[union_warps - 1]
             if tx == 0:
                 valid_counts[group] = total
-            # Zero-pad to an 8-element boundary (16B for int16 masks) so attention
-            # always issues 16-byte cp.async without a scalar tail fallback.
-            pad_end = ((total + 7) // 8) * 8
+            # Pad to an 8-element boundary (at least 8 so slots 0..3 are always
+            # initialized for empty groups) using union_list[0] (already synced
+            # in smem and guaranteed valid when total > 0) so attention never
+            # gathers unused KV slot 0 (which may contain NaN/Inf).
+            pad_end = T.max(((total + 7) // 8) * 8, 8)
             if tx < pad_end - total:
-                unioned_slots[group, total + tx] = 0
+                pad_slot = T.if_then_else(
+                    total > 0,
+                    (union_list[0] & slot_mask) if split else union_list[0],
+                    0,
+                )
+                unioned_slots[group, total + tx] = pad_slot
                 if split:
                     unioned_masks[group, total + tx] = T.cast(0, T.int16)
 
@@ -460,6 +481,7 @@ def _map_slots_kernel(topk: int, threads: int = 256, has_seq_lens: bool = False)
             loaded = T.alloc_var(T.int32)
             val = T.alloc_var(T.int32)
             total = T.alloc_var(T.int32)
+            pad_slot = T.alloc_var(T.int32)
             cnt = T.alloc_var(T.int32)
             offset = T.alloc_var(T.int32)
             pos = T.alloc_var(T.int32)
@@ -515,6 +537,7 @@ def _map_slots_kernel(topk: int, threads: int = 256, has_seq_lens: bool = False)
 
             if flags[0] == 0:
                 total = flags[1]
+                pad_slot = T.if_then_else(total > 0, smem[0], 0)
                 if tx == 0:
                     valid_counts[query] = total
                 for r in T.unroll(tail_rounds):
@@ -522,10 +545,10 @@ def _map_slots_kernel(topk: int, threads: int = 256, has_seq_lens: bool = False)
                     if col < capacity:
                         if r < rounds:
                             unioned_slots[query, col] = T.if_then_else(
-                                col < total, local_vals[r], 0
+                                col < total, local_vals[r], pad_slot
                             )
                         else:
-                            unioned_slots[query, col] = 0
+                            unioned_slots[query, col] = pad_slot
             else:
                 cnt = 0
                 for c in T.unroll(chunk):
@@ -551,13 +574,14 @@ def _map_slots_kernel(topk: int, threads: int = 256, has_seq_lens: bool = False)
                 T.sync_threads()
 
                 total = scratch[num_warps - 1]
+                pad_slot = T.if_then_else(total > 0, smem[0], 0)
                 if tx == 0:
                     valid_counts[query] = total
                 for r in T.serial(tail_rounds):
                     col = tx + r * threads
                     if col < capacity:
                         unioned_slots[query, col] = T.if_then_else(
-                            col < total, smem[col], 0
+                            col < total, smem[col], pad_slot
                         )
 
     return _map_slots

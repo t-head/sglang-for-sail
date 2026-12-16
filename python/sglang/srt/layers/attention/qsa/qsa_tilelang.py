@@ -7,13 +7,203 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.attention.qsa.tilelang.common import cdiv
+from sglang.kernels.ops.attention.qsa.tilelang.op import (
+    resolve_tilelang_qsa_configs,
+    split_buffers,
+)
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_resources
 from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.log_utils import print_warning_once
 
 logger = logging.getLogger(__name__)
 
 _LOGGED_TAGS: set[str] = set()
+_EAGER_SPLIT_WORKSPACES_KEY = "qsa_tilelang_split_workspaces"
+
+
+def _device_matches(buf_device: torch.device, target: torch.device) -> bool:
+    if buf_device.type != target.type:
+        return False
+    if target.index is None or buf_device.index is None:
+        return True
+    return buf_device.index == target.index
+
+
+def _eager_split_workspaces() -> dict[
+    tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+]:
+    """Runtime-context-owned per-(device, stream) eager split-K workspace cache."""
+    return get_resources().buffers.setdefault(_EAGER_SPLIT_WORKSPACES_KEY, {})
+
+
+def clear_split_workspaces() -> None:
+    """Release cached eager split-K workspaces from runtime resources."""
+    get_resources().buffers.pop(_EAGER_SPLIT_WORKSPACES_KEY, None)
+
+
+class SplitWorkspace:
+    """Backend-owned reusable split-K workspace that retains superseded buffers.
+
+    Intended for CUDA-Graph owners (such as ``QwenSparseAttnBackend``) whose
+    captured graphs share one serial replay timeline and must neither alias the
+    eager cache nor lose backing storage on resize or ``reset_context()``.
+    """
+
+    def __init__(self, *, min_stat_elems: int = 4096, min_cnt_elems: int = 128) -> None:
+        self._min_stat_elems = min_stat_elems
+        self._min_cnt_elems = min_cnt_elems
+        self._current: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._retained: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = []
+
+    def get(
+        self,
+        num_queries: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        block_q: int,
+        num_splits: int,
+        device: torch.device,
+    ) -> tuple:
+        if num_splits == 1:
+            return None, None, None, None
+        if num_splits not in (2, 4, 8, 16, 32):
+            raise ValueError(
+                f"num_splits must be one of 1, 2, 4, 8, 16, 32, got {num_splits}"
+            )
+        groups = cdiv(num_queries, block_q)
+        rows = block_q * (num_q_heads // num_kv_heads)
+        stat_shape = (groups, num_kv_heads, num_splits, rows)
+        acc_shape = (*stat_shape, head_dim)
+        cnt_shape = (groups, num_kv_heads)
+        stat_elems = groups * num_kv_heads * num_splits * rows
+        acc_elems = stat_elems * head_dim
+        cnt_elems = groups * num_kv_heads
+
+        cached = self._current
+        fits = (
+            cached is not None
+            and _device_matches(cached[0].device, device)
+            and cached[0].numel() >= stat_elems
+            and cached[2].numel() >= acc_elems
+            and cached[3].numel() >= cnt_elems
+        )
+        if not fits:
+            if torch.cuda.is_current_stream_capturing():
+                return split_buffers(
+                    num_queries,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    block_q,
+                    num_splits,
+                    device,
+                )
+            if cached is not None:
+                # Retain previously allocated buffers so any graph captured
+                # against them stays valid for the lifetime of this workspace.
+                self._retained.append(cached)
+            prev_stat = cached[0].numel() if cached is not None else 0
+            prev_acc = cached[2].numel() if cached is not None else 0
+            prev_cnt = cached[3].numel() if cached is not None else 0
+            new_stat = max(stat_elems, self._min_stat_elems, prev_stat)
+            new_acc = max(acc_elems, new_stat * head_dim, prev_acc)
+            new_cnt = max(cnt_elems, self._min_cnt_elems, prev_cnt)
+            cached = (
+                torch.empty((new_stat,), dtype=torch.float32, device=device),
+                torch.empty((new_stat,), dtype=torch.float32, device=device),
+                torch.empty((new_acc,), dtype=torch.float32, device=device),
+                torch.zeros((new_cnt,), dtype=torch.int32, device=device),
+            )
+            self._current = cached
+
+        p_max, p_sum, p_acc, counters = cached
+        return (
+            p_max[:stat_elems].view(stat_shape),
+            p_sum[:stat_elems].view(stat_shape),
+            p_acc[:acc_elems].view(acc_shape),
+            counters[:cnt_elems].view(cnt_shape),
+        )
+
+
+def get_split_workspace(
+    num_queries: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    block_q: int,
+    num_splits: int,
+    device: torch.device,
+) -> tuple:
+    """Return reusable ``(PartialMax, PartialSum, PartialAcc, Counters)`` views.
+
+    Stored in ``runtime_context.get_resources().buffers`` so ``reset_context()``
+    releases the cached GPU memory. CUDA-Graph safe: allocates graph-private
+    buffers during stream capture so captured graphs never alias the mutable
+    eager cache across resizes, resets, or cross-stream replays.
+    """
+    if num_splits == 1:
+        return None, None, None, None
+    if num_splits not in (2, 4, 8, 16, 32):
+        raise ValueError(
+            f"num_splits must be one of 1, 2, 4, 8, 16, 32, got {num_splits}"
+        )
+    if torch.cuda.is_current_stream_capturing():
+        return split_buffers(
+            num_queries,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            block_q,
+            num_splits,
+            device,
+        )
+    groups = cdiv(num_queries, block_q)
+    rows = block_q * (num_q_heads // num_kv_heads)
+    stat_shape = (groups, num_kv_heads, num_splits, rows)
+    acc_shape = (*stat_shape, head_dim)
+    cnt_shape = (groups, num_kv_heads)
+    stat_elems = groups * num_kv_heads * num_splits * rows
+    acc_elems = stat_elems * head_dim
+    cnt_elems = groups * num_kv_heads
+
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (dev_idx, stream_id)
+    workspaces = _eager_split_workspaces()
+    cached = workspaces.get(key)
+    fits = (
+        cached is not None
+        and cached[0].numel() >= stat_elems
+        and cached[2].numel() >= acc_elems
+        and cached[3].numel() >= cnt_elems
+    )
+    if not fits:
+        new_stat = max(stat_elems, cached[0].numel() if cached is not None else 0)
+        new_acc = max(acc_elems, cached[2].numel() if cached is not None else 0)
+        new_cnt = max(cnt_elems, cached[3].numel() if cached is not None else 0)
+        cached = (
+            torch.empty((new_stat,), dtype=torch.float32, device=device),
+            torch.empty((new_stat,), dtype=torch.float32, device=device),
+            torch.empty((new_acc,), dtype=torch.float32, device=device),
+            torch.zeros((new_cnt,), dtype=torch.int32, device=device),
+        )
+        workspaces[key] = cached
+
+    p_max, p_sum, p_acc, counters = cached
+    return (
+        p_max[:stat_elems].view(stat_shape),
+        p_sum[:stat_elems].view(stat_shape),
+        p_acc[:acc_elems].view(acc_shape),
+        counters[:cnt_elems].view(cnt_shape),
+    )
 
 
 def tilelang_qsa_supported(
@@ -26,6 +216,8 @@ def tilelang_qsa_supported(
 ) -> bool:
     """Shape, runtime, and capability gate for PPU1.5 TileLang QSA."""
     if not envs.SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN.get():
+        return False
+    if is_batch_invariant_mode_enabled():
         return False
     if not is_sail() or not q.is_cuda or has_kv_shard_pool:
         return False
@@ -140,6 +332,41 @@ def forward_tilelang_qsa_sparse(
     from sglang.kernels.ops.attention.qsa.tilelang.op import sparse_qsa_tilelang
 
     try:
+        partials = None
+        if (
+            q.is_cuda
+            and q.ndim == 3
+            and k_buffer.ndim == 3
+            and indices.ndim == 2
+            and req_pool.ndim == 1
+        ):
+            try:
+                configs = resolve_tilelang_qsa_configs(
+                    q.shape[1],
+                    k_buffer.shape[1],
+                    rows,
+                    k_buffer.dtype,
+                    batches=int(req_pool.shape[0]),
+                    head_dim=q.shape[-1],
+                    queries_per_req=queries_per_req,
+                )
+            except ValueError as exc:
+                raise TileLangQSACompileError(str(exc)) from exc
+            if configs.num_splits > 1:
+                workspace_fn = (
+                    split_workspace.get
+                    if split_workspace is not None
+                    else get_split_workspace
+                )
+                partials = workspace_fn(
+                    rows,
+                    q.shape[1],
+                    k_buffer.shape[1],
+                    q.shape[-1],
+                    configs.block_q,
+                    configs.num_splits,
+                    q.device,
+                )
         output = sparse_qsa_tilelang(
             q,
             k_buffer,
@@ -151,7 +378,7 @@ def forward_tilelang_qsa_sparse(
             float(layer.scaling),
             queries_per_req=queries_per_req,
             seq_lens=seq_lens,
-            split_workspace=split_workspace,
+            partials=partials,
         )
     except TileLangQSACompileError as exc:
         print_warning_once(

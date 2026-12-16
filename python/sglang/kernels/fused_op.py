@@ -9,7 +9,7 @@ a proper :class:`torch.nn.Module` and covers **two independent dimensions**:
 - **Kernel backend (provenance)** — where an implementation comes from
   (:class:`~sglang.kernels.spec.KernelBackend`): ``forward_native`` (pure
   torch, required), ``forward_torch_compile``, ``forward_triton``,
-  ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
+  ``forward_tilelang``, ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
   ``forward_flashinfer``, ``forward_deepgemm``, ``forward_aiter``,
   ``forward_torch_npu``. Which *devices* a backend supports is per-``(op,
   backend)`` metadata (:attr:`BaseFusedOp.capabilities`), never implied by the
@@ -455,6 +455,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_triton(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no triton backend")
+
+    def forward_tilelang(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no tilelang backend")
 
     def forward_jit(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no jit backend")
