@@ -10,11 +10,11 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 
-from sglang.benchmark import server_batch
+from sglang.benchmark import endpoint, server_batch
 from sglang.benchmark.endpoint import BenchEndpoint
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -200,6 +200,41 @@ def _server_info(dp_listeners, max_running_requests=64):
     if dp_listeners:
         info["dp_listeners"] = dp_listeners
     return info
+
+
+class TestBenchmarkStartup(CustomTestCase):
+    def test_launched_server_waits_for_warmup(self):
+        args = Mock(host="127.0.0.1", port=30000)
+        with (
+            patch.object(endpoint.multiprocessing, "get_context") as context,
+            patch.object(endpoint.requests, "get") as get,
+            patch.object(endpoint.time, "sleep"),
+        ):
+            get.side_effect = [
+                requests.ConnectionError(),
+                SimpleNamespace(status_code=503),
+                SimpleNamespace(status_code=200),
+            ]
+            proc, url = endpoint.launch_or_reuse_server(args)
+        self.assertIs(proc, context.return_value.Process.return_value)
+        self.assertEqual(
+            [call.args[0] for call in get.call_args_list],
+            [url + "/v1/models", url + "/ready", url + "/ready"],
+        )
+
+    def test_warmup_failure_closes_endpoint(self):
+        target = Mock(base_url="http://127.0.0.1:30000")
+        with (
+            patch.object(server_batch, "acquire_endpoint", return_value=target),
+            patch.object(server_batch, "get_server_info", return_value=_server_info([])),
+            patch.object(server_batch, "get_tokenizer"),
+            patch.object(server_batch, "run_one_case", side_effect=requests.HTTPError),
+            self.assertRaises(requests.HTTPError),
+        ):
+            server_batch.run_benchmark_internal(
+                SimpleNamespace(admin_api_key=None), server_batch.ServerBatchArgs()
+            )
+        target.close.assert_called_once_with()
 
 
 class TestDpListenerSplit(CustomTestCase):

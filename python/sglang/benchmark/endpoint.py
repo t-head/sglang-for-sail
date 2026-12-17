@@ -27,15 +27,15 @@ DEFAULT_TIMEOUT = 600
 _SERVER_ARGS_DEFAULTS = {f.name: f.default for f in msgspec.structs.fields(ServerArgs)}
 
 
-def server_is_up(base_url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
-    """Return True if a server answers /v1/models with 200 at base_url."""
+def server_is_up(
+    base_url: str, timeout: float = DEFAULT_TIMEOUT, *, path: str = "/v1/models"
+) -> bool:
+    """Return True if the requested server endpoint responds with HTTP 200."""
     try:
         headers = {
             "Content-Type": "application/json; charset=utf-8",
         }
-        response = requests.get(
-            f"{base_url}/v1/models", headers=headers, timeout=timeout
-        )
+        response = requests.get(f"{base_url}{path}", headers=headers, timeout=timeout)
         return response.status_code == 200
     except requests.RequestException:
         return False
@@ -81,7 +81,9 @@ def launch_or_reuse_server(server_args: ServerArgs):
                 f"Server process exited during startup (exit code "
                 f"{proc.exitcode}); see the traceback above for the cause."
             )
-        if server_is_up(base_url):
+        # /v1/models is already live during startup warmup. Wait for /ready
+        # before the benchmark asks the scheduler to flush its cache.
+        if server_is_up(base_url, timeout=5, path="/ready"):
             return proc, base_url
         time.sleep(10)
 
