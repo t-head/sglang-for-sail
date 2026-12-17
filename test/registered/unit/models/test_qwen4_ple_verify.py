@@ -197,7 +197,7 @@ class _FailingLayer:
     ple = None
 
     @contextmanager
-    def hc_norms(self, prepared_input, next_reader):
+    def hc_norms(self, prepared_input, next_reader, *, use_mega, next_mixer):
         yield SimpleNamespace(output=None)
 
     def __call__(self, **kwargs):
@@ -221,10 +221,11 @@ class TestQwen4ExpAbortedForward(CustomTestCase):
         model.layers = [_FailingLayer(), SimpleNamespace(ple=ple)]
         model._start_layer, model._end_layer = 0, 2
         model.has_ple = True
+        model._use_hc_mega = False
         model.ple_ngram_size = model.ple_ngram_eos_token_id = None
         model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
         forward_batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_extend=lambda: True)
+            forward_mode=ForwardMode.EXTEND, logical_forward_mode=ForwardMode.EXTEND
         )
         with (
             patch.object(qwen4_exp.residual_batch, "start"),

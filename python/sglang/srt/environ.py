@@ -3023,6 +3023,8 @@ class Envs:
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
+    SGLANG_SAIL_GATED_HC_MEGA = EnvBool(True)
+    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
 
     # ===================================================================
     # Plugin system
