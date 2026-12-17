@@ -1,0 +1,164 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: deepseek-v4.1-flash-1017-810e-w8a8, tokenizer: deepseek-v4.1-flash-1017-810e-w8a8}
+  hf_model_id: T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8
+  golden_model_key: deepseek_v41_flash_1017_w8a8
+  served_name: deepseek-v4.1-flash-1017-810e-w8a8
+  topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+  external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
+model:
+  model_id: deepseek-ai/DeepSeek-V4.1-Flash
+  base_args: []
+variants:
+  # Doc 4.1.3 PD disaggregation: Zhenwu 810E W8A8-INT8 (Prefill single-node TP16+CP16, Decode single-node TP16+DP16+EP16)
+  default:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 16, role: prefill}
+    args:
+      - --trust-remote-code
+      - --engram-config
+      - '{"placement":"cpu","replication":"per_node"}'
+      - --quantization
+      - w8a8_int8
+      - --tp-size
+      - "16"
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "16"
+      - --mem-fraction-static
+      - "0.85"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --page-size
+      - "256"
+      - --chunked-prefill-size
+      - "19968"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --disable-custom-all-reduce
+      - --disable-shared-experts-fusion
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-attention-mode
+      - decode
+      - --speculative-dspark-block-size
+      - "5"
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --enable-cache-report
+      - --decode-log-interval
+      - "1"
+      - --reasoning-parser
+      - auto
+      - --tool-call-parser
+      - auto
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --log-level
+      - info
+    env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      NCCL_CUMEM_ENABLE: "1"
+      SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "1"
+      SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 16, role: decode}
+    args:
+      - --trust-remote-code
+      - --engram-config
+      - '{"placement":"cpu","replication":"per_node"}'
+      - --quantization
+      - w8a8_int8
+      - --tp-size
+      - "16"
+      - --ep-size
+      - "16"
+      - --attn-dp-size
+      - "16"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - low_latency
+      - --moe-dense-tp-size
+      - "1"
+      - --disable-custom-all-reduce
+      - --disable-shared-experts-fusion
+      - --page-size
+      - "256"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-attention-mode
+      - decode
+      - --speculative-dspark-block-size
+      - "5"
+      - --mem-fraction-static
+      - "0.7"
+      - --stream-interval
+      - "128"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --chunked-prefill-size
+      - "8192"
+      - --max-running-requests
+      - "1280"
+      - --reasoning-parser
+      - auto
+      - --tool-call-parser
+      - auto
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --enable-cache-report
+      - --decode-log-interval
+      - "1"
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --log-level
+      - info
+    env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+      NCCL_CUMEM_ENABLE: "1"
+      SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - Doc 4.1.3 Zhenwu 810E W8A8-INT8 PD disaggregation. The doc does not specify KV/IB placeholders or SGLANG_HOST_IP/MOONCAKE_PROTOCOL; {kv_ip}/{kv_port}/{ib_devices} and mooncake protocol are added per schema; Decode does not set --kv-cache-dtype explicitly, so fp8_e4m3 is added to satisfy PD pair validation and match Prefill.
+  - Removed from the doc per schema; --disable-radix-cache/--enable-metrics/--host/--port/--model-path and cache-path/SGLANG_WARMUP_TIMEOUT env vars.

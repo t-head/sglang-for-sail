@@ -1,0 +1,123 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: minimax-m3-mxfp4-fp8, tokenizer: minimax-m3-mxfp4-fp8}
+  hf_model_id: T-HEAD/MiniMax-M3-MXFP4-FP8
+  golden_model_key: minimax_m3_mxfp4_fp8
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: MiniMaxAI/MiniMax-M3
+  base_args: []
+variants:
+  # Doc 2.1.3 PD disaggregation: Zhenwu M890 MXFP4-FP8
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: prefill}
+    args:
+      - --trust-remote-code
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --dist-timeout
+      - "7200"
+      - --watchdog-timeout
+      - "7200"
+      - --tp-size
+      - "8"
+      - --ep-size
+      - "8"
+      - --moe-dense-tp-size
+      - "1"
+      - --enable-dp-lm-head
+      - --attn-dp-size
+      - "8"
+      - --reasoning-parser
+      - minimax-m3
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill=disabled
+      - --mem-fraction-static
+      - "0.92"
+      - --chunked-prefill-size
+      - "16384"
+      - --page-size
+      - "128"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --attention-backend
+      - fa3
+      - --moe-runner-backend
+      - deep_gemm
+      - --tool-call-parser
+      - minimax-m3
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+    env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: decode}
+    args:
+      - --trust-remote-code
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --dist-timeout
+      - "7200"
+      - --watchdog-timeout
+      - "7200"
+      - --tp-size
+      - "8"
+      - --ep-size
+      - "8"
+      - --moe-dense-tp-size
+      - "1"
+      - --enable-dp-lm-head
+      - --attn-dp-size
+      - "8"
+      - --reasoning-parser
+      - minimax-m3
+      - --disable-shared-experts-fusion
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --mem-fraction-static
+      - "0.93"
+      - --attention-backend
+      - fa3
+      - --moe-runner-backend
+      - deep_gemm
+      - --tool-call-parser
+      - minimax-m3
+      - --cuda-graph-max-bs-decode
+      - "32"
+      - --page-size
+      - "128"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --cuda-graph-backend-prefill=disabled
+    env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - Doc 2.1.3 Zhenwu M890 MXFP4-FP8 PD disaggregation. The doc does not specify KV placeholders explicitly; they are filled in per schema (mooncake + {kv_ip}/{kv_port}/{ib_devices}).

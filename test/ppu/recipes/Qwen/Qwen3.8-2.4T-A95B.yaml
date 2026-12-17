@@ -4,96 +4,46 @@ ppu:
   visibility: public
   assets: {model: qwen3.8-2.4t-a95b-mxfp4-fp8, tokenizer: qwen3.8-2.4t-a95b-mxfp4-fp8}
   hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
-  topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+  topology: {kind: multi_node, nodes: 2, devices_per_node: 8}
   external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
 model:
   model_id: Qwen/Qwen3.8-2.4T-A95B
-  base_args:
-    - --trust-remote-code
-    - --attention-backend
-    - fa3
-    - --page-size
-    - "64"
-    - --disable-shared-experts-fusion
-    - --disable-custom-all-reduce
-    - --cuda-graph-backend-prefill
-    - disabled
-    - --moe-dense-tp-size
-    - "1"
-    - --stream-interval
-    - "128"
-    - --mamba-radix-cache-strategy
-    - extra_buffer
-    - --reasoning-parser
-    - qwen3
-    - --tool-call-parser
-    - qwen3_coder
-    - --weight-loader-prefetch-checkpoints
-    - --weight-loader-prefetch-num-threads
-    - "16"
-    - --dist-timeout
-    - "60000"
-    - --watchdog-timeout
-    - "60000"
-  base_env:
-    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-    SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+  base_args: []
 variants:
+  # Doc 2.1.1 Zhenwu M890 MXFP4-FP8 Prefill TP16 (2 nodes, 16 devices)
   default:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
+    topology: {kind: multi_node, nodes: 2, devices_per_node: 8}
     extra_args:
+      - --trust-remote-code
       - --tp-size
       - "16"
-      - --ep-size
-      - "16"
-      - --moe-a2a-backend
-      - deepep
-      - --moe-runner-backend
-      - deep_gemm
       - --mem-fraction-static
       - "0.9"
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --moe-dense-tp-size
+      - "1"
+      - --stream-interval
+      - "128"
       - --max-running-requests
       - "64"
       - --max-mamba-cache-size
       - "68"
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
-  fp8:
-    precision: fp8
-    hardware: zhenwu_m890
-    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    assets: {model: qwen3.8-2.4t-a95b-fp8, tokenizer: qwen3.8-2.4t-a95b-fp8}
-    hf_model_id: Qwen/Qwen3.8-2.4T-A95B-FP8
-    golden_model_key: qwen3.8_2.4t_a95b_fp8
-    served_name: qwen3.8-2.4t-a95b-fp8
-    extra_args:
-      - --tp-size
-      - "32"
-      - --attn-dp-size
-      - "2"
-      - --ep-size
-      - "32"
-      - --moe-a2a-backend
-      - deepep
-      - --deepep-mode
-      - auto
-      - --moe-runner-backend
-      - deep_gemm
-      - --mem-fraction-static
-      - "0.8"
-      - --max-running-requests
-      - "80"
-      - --max-mamba-cache-size
-      - "84"
-      - --cuda-graph-max-bs-decode
-      - "20"
-      - --chunked-prefill-size
-      - "8192"
+      - --reasoning-parser
+      - qwen3
+      - --weight-loader-prefetch-checkpoints
+      - --weight-loader-prefetch-num-threads
+      - "16"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
       - --speculative-algorithm
       - NEXTN
       - --speculative-num-steps
@@ -102,18 +52,26 @@ variants:
       - "1"
       - --speculative-num-draft-tokens
       - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "1"
+  # Doc 2.1.2 Zhenwu M890 MXFP4-FP8 Decode TP32 + AttnDP16 + EP32 (4 nodes, 32 devices)
+  mxfp4_decode:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
       - --nnodes
       - "4"
       - --node-rank
       - "{node_rank}"
       - --dist-init-addr
       - "{master_addr}:{master_port}"
-presets:
-  decode_ep:
-    hardware: zhenwu_m890
-    variants: [default]
-    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    args:
+      - --trust-remote-code
       - --load-balance-method
       - total_requests
       - --tp-size
@@ -130,14 +88,10 @@ presets:
       - deep_gemm
       - --mem-fraction-static
       - "0.8"
-      - --max-running-requests
-      - "320"
-      - --max-mamba-cache-size
-      - "324"
-      - --cuda-graph-max-bs-decode
-      - "20"
-      - --chunked-prefill-size
-      - "8192"
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
       - --speculative-algorithm
       - NEXTN
       - --speculative-num-steps
@@ -146,87 +100,150 @@ presets:
       - "1"
       - --speculative-num-draft-tokens
       - "3"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
       - --enable-linear-replayssm-spec
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --moe-dense-tp-size
+      - "1"
+      - --chunked-prefill-size
+      - "8192"
+      - --max-running-requests
+      - "320"
+      - --max-mamba-cache-size
+      - "324"
+      - --cuda-graph-max-bs-decode
+      - "20"
+      - --stream-interval
+      - "128"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --reasoning-parser
+      - qwen3
+      - --weight-loader-prefetch-checkpoints
+      - --weight-loader-prefetch-num-threads
+      - "16"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "1"
+  # Doc 3.1.1 Zhenwu 810E W8A8-INT8 Prefill TP32 + AttnDP2 (2 nodes, 32 devices, 16 devices per node)
+  w8a8_prefill_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.8-2.4t-a95b-810e-w8a8, tokenizer: qwen3.8-2.4t-a95b-810e-w8a8}
+    hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
+    golden_model_key: qwen3.8_2.4t_a95b_w8a8_810e
+    served_name: qwen3.8-2.4t-a95b-810e-w8a8
+    extra_args:
       - --nnodes
-      - "4"
+      - "2"
       - --node-rank
       - "{node_rank}"
       - --dist-init-addr
       - "{master_addr}:{master_port}"
-  pd_prefill:
-    hardware: zhenwu_m890
-    variants: [default]
-    topology: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 8}
-    args:
-      - --speculative-algorithm
-      - NEXTN
-      - --speculative-num-steps
-      - "3"
-      - --speculative-eagle-topk
-      - "1"
-      - --speculative-num-draft-tokens
-      - "4"
-      - --disaggregation-mode
-      - prefill
-      - --disaggregation-transfer-backend
-      - mooncake
-      - --disaggregation-ib-device
-      - "{ib_devices}"
-      - --disaggregation-bootstrap-port
-      - "{kv_port}"
-    env:
-      MC_NUM_QP_PER_EP: "4"
-      MOONCAKE_PROTOCOL: rdma
-      SGLANG_HOST_IP: "{kv_ip}"
-  pd_decode:
-    hardware: zhenwu_m890
-    variants: [default]
-    topology: {kind: pd_disagg, role: decode, nodes: 4, devices_per_node: 8}
-    args:
+      - --trust-remote-code
       - --tp-size
       - "32"
       - --attn-dp-size
-      - "16"
+      - "2"
       - --ep-size
       - "32"
-      - --moe-a2a-backend
-      - deepep
-      - --deepep-mode
-      - auto
-      - --moe-runner-backend
-      - deep_gemm
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --disable-shared-experts-fusion
+      - --quantization
+      - w8a8_int8
       - --mem-fraction-static
-      - "0.8"
+      - "0.9"
+      - --stream-interval
+      - "128"
       - --max-running-requests
-      - "320"
+      - "32"
       - --max-mamba-cache-size
-      - "324"
-      - --cuda-graph-max-bs-decode
-      - "20"
-      - --chunked-prefill-size
-      - "8192"
-      - --speculative-algorithm
-      - NEXTN
-      - --speculative-num-steps
-      - "2"
-      - --speculative-eagle-topk
-      - "1"
-      - --speculative-num-draft-tokens
-      - "3"
-      - --enable-linear-replayssm-spec
-      - --nnodes
-      - "4"
-      - --node-rank
-      - "{node_rank}"
+      - "36"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "true"
+  # Doc 3.1.2 Zhenwu 810E W8A8-INT8 Decode PP2 + TP16 + EP16 (2 nodes, 32 devices, 16 devices per node)
+  w8a8_decode_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.8-2.4t-a95b-810e-w8a8, tokenizer: qwen3.8-2.4t-a95b-810e-w8a8}
+    hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
+    golden_model_key: qwen3.8_2.4t_a95b_w8a8_810e
+    served_name: qwen3.8-2.4t-a95b-810e-w8a8
+    extra_args:
       - --dist-init-addr
       - "{master_addr}:{master_port}"
-      - --disaggregation-mode
-      - decode
-      - --disaggregation-transfer-backend
-      - mooncake
-      - --disaggregation-ib-device
-      - "{ib_devices}"
-    env:
-      MC_NUM_QP_PER_EP: "4"
-      MOONCAKE_PROTOCOL: rdma
-      SGLANG_HOST_IP: "{kv_ip}"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --trust-remote-code
+      - --tp-size
+      - "16"
+      - --pp-size
+      - "2"
+      - --ep-size
+      - "16"
+      - --moe-a2a-backend
+      - none
+      - --moe-runner-backend
+      - deep_gemm
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --disable-shared-experts-fusion
+      - --quantization
+      - w8a8_int8
+      - --mem-fraction-static
+      - "0.85"
+      - --stream-interval
+      - "128"
+      - --max-running-requests
+      - "32"
+      - --max-mamba-cache-size
+      - "36"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --reasoning-parser
+      - qwen3
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "true"
+notes:
+  - Qwen3.8-2.4T-A95B best-practice doc 2.1.1/2.1.2/3.1.1/3.1.2 covers M890 MXFP4-FP8 and 810E W8A8-INT8 Prefill/Decode; PD disaggregation cases are split into separate files Qwen3.8-2.4T-A95B-pd-mxfp4.yaml and Qwen3.8-2.4T-A95B-pd-w8a8.yaml.
+  - Doc 2.1.1 Prefill is a 2-node 8-device multi_node topology; --nnodes/--node-rank/--dist-init-addr are injected by the runner and not written into the recipe.
+  - Doc 3.1.1 is a multi_node_ep topology with 2 nodes of 16 devices each; the schema requires effective expert parallelism (--ep-size > 1 or --moe-a2a-backend != none). The doc does not specify --ep-size explicitly, so --ep-size 32 is added to match --tp-size 32.
+  - Removed from the doc per schema; --model-path/--host/--port/--disable-radix-cache, SGLANG_WARMUP_TIMEOUT, and optional DeepGemm cache env vars that depend on local paths (SGLANG_JIT_DEEPGEMM_PRECOMPILE/SGLANG_DG_CACHE_DIR/DG_JIT_CACHE_DIR/DG_CACHE_DIR); HGGC_EMBEDDED_COPY_THRESHOLD is declared in ppu.external_env.

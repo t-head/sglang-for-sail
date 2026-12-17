@@ -22,8 +22,51 @@ model:
     - fp8_e4m3
     - --moe-runner-backend
     - deep_gemm
+    - --disable-shared-experts-fusion
+    - --cuda-graph-backend-prefill=disabled
+    - --dist-timeout
+    - "7200"
+    - --watchdog-timeout
+    - "7200"
+    - --tool-call-parser
+    - auto
+    - --reasoning-parser
+    - auto
 variants:
-  default: {precision: fp8}
+  # Doc 2.2.2 Zhenwu M890 FP8-Channelwise Decode TP8
+  default:
+    precision: fp8
+  # Doc 2.2.1 Zhenwu M890 FP8-Channelwise Prefill TP8
+  fp8_prefill:
+    precision: fp8
+    hardware: zhenwu_m890
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --cuda-graph-max-bs-decode
+      - "16"
+  # Doc 2.2.2 Zhenwu M890 FP8-Channelwise Decode TP8 + AttnDP8 + EP8
+  fp8_decode_ep:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --ep-size
+      - "8"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --moe-dense-tp-size
+      - "1"
+      - --enable-dp-lm-head
+      - --attn-dp-size
+      - "8"
+    extra_env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
 
 presets:
   light_perf_prefill:
@@ -55,3 +98,5 @@ presets:
       - "64"
       - --max-total-tokens
       - "360448"
+notes:
+  - The FP8 PD disaggregation case in doc 2.2.3 is split into MiniMax-M3-pd-fp8.yaml.

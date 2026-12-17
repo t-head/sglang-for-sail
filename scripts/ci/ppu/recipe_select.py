@@ -27,8 +27,8 @@ SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_810e": 16,
 }
 SINGLE_NODE_WIDTHS_BY_HARDWARE: dict[str, frozenset[int]] = {
-    "zhenwu_m890": frozenset({2, 4, 8}),
-    "zhenwu_810e": frozenset({1, 4, 8, 16}),
+    "zhenwu_m890": frozenset({1, 2, 4, 8}),
+    "zhenwu_810e": frozenset({1, 2, 4, 8, 16}),
 }
 BOARD_BY_HARDWARE: dict[str, str] = {
     "zhenwu_m890": "ZW-M890P",
@@ -73,7 +73,7 @@ def cluster_allocation(policy_path, tier):
     else:
         width = resolve_recipe(recipe, policy_path=policy_path, tier=tier)["ppu_count"]
         nodes = 1
-        allowed_widths = {topology["devices_per_node"]} & {2, 4, 8}
+        allowed_widths = {topology["devices_per_node"]} & {1, 2, 4, 8, 16}
     if (
         topology["kind"] != "single_node"
         or topology["nodes"] != 1
@@ -90,7 +90,7 @@ def _allowed_cluster_widths(
         base = SINGLE_NODE_WIDTHS_BY_HARDWARE["zhenwu_810e"]
     elif hardware == "zhenwu_m890":
         base = (
-            frozenset({2, 4, 8, 16})
+            frozenset({1, 2, 4, 8, 16})
             if max_devices is not None
             else SINGLE_NODE_WIDTHS_BY_HARDWARE["zhenwu_m890"]
         )

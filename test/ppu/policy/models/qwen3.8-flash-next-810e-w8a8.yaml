@@ -1,7 +1,7 @@
 schema_version: ppu-test-policy/v1
 model_id: Qwen/Qwen3.8-Flash-Next
 recipe: test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml
-variant: bf16_810e
+variant: w8a8_prefill_810e
 hardware: zhenwu_810e
 accuracy_gate:
   method: golden_band

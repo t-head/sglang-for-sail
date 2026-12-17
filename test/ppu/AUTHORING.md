@@ -74,7 +74,7 @@ hardware-specific quantized precisions:
 | Hardware ID | Device Name | Allowed Variant Precisions |
 | --- | --- | --- |
 | `zhenwu_m890` | Zhenwu M890 (`ZW-M890P`) | `bf16`, `mxfp4`, `mxfp4_fp8`, `fp4`, `fp8`, `fp8_channel`, `fp8_block`, `w8a8_fp8`, `w4a4_mxfp4` |
-| `zhenwu_810e` | Zhenwu 810E (`OAM-810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8` |
+| `zhenwu_810e` | Zhenwu 810E (`OAM-810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8`, `mxfp4_w4a16` |
 
 - `bf16` is supported across all Zhenwu hardware families and is permitted for smaller
   or moderate-sized models that fit cleanly in `bf16` (for example, `Qwen/Qwen3.8-27B`).
@@ -85,6 +85,15 @@ hardware-specific quantized precisions:
 - For large flagship models (100B+ / MoE), prefer native quantized precisions
   (`mxfp4`/`fp8` on `zhenwu_m890`, `int8` on `zhenwu_810e`) for serving and performance
   presets.
+- Zhenwu 810E `mxfp4_w4a16` variants serve the model's native `mxfp4` checkpoint: they
+  share top-level `assets`/`hf_model_id` with the `mxfp4` variants (via
+  `allow_shared_fields: [assets, hf_model_id, ...]`) and select the W4A16 DeepGEMM path
+  with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1`. Multi-node 810E layouts remain catalog-only
+  until multi-node 810E CI runners are onboarded.
+- A variant backed by a local-only quantized checkpoint that is not published yet (for
+  example, Qwen4-35B-A3B MXFP4-FP8) must set `requires_assets_map: true`. Runtime
+  `resolve_recipe` then fails with a clear error unless every effective asset name is
+  provided through `--assets-map`; static catalog expansion still resolves without a map.
 - A single model recipe YAML can host `bf16` and multiple quantized variants across both
   hardware families. For multi-variant recipes, every non-default variant must explicitly
   declare distinct `assets`, `hf_model_id`, `golden_model_key`, and `served_name` matching
@@ -137,8 +146,8 @@ runners. Promotion follows three tiers:
    Create or update a `test/ppu/policy/models/<slug>.yaml` `fast_sanity` entry only
    when **both** conditions hold:
    - Hardware is `zhenwu_m890` (`topology.kind == "single_node"`, `nodes == 1`, width in
-     `{2, 4, 8}`) or `zhenwu_810e` (`topology.kind == "single_node"`, `nodes == 1`,
-     width in `{1, 4, 8, 16}`), and the target `hf_model_id` snapshot is confirmed
+     `{1, 2, 4, 8}`) or `zhenwu_810e` (`topology.kind == "single_node"`, `nodes == 1`,
+     width in `{1, 2, 4, 8, 16}`), and the target `hf_model_id` snapshot is confirmed
      present in the runner offline HF cache; and
    - The preset covers a distinct operator, parallelism, or feature execution path.
    The single-node CI selector (`scripts/ci/ppu/recipe_select.py`) automatically skips

@@ -300,32 +300,19 @@ class TestLightPerf(unittest.TestCase):
 
     def test_manual_workflow_selects_the_light_perf_board_and_width(self):
         self.assertEqual(
-            select("light_perf", "qwen3.8-27b"),
+            select("light_perf", "glm-5.3-flash"),
             {
                 "include": [
                     {
-                        "model": "qwen3.8-27b",
-                        "ppu_count": 2,
+                        "model": "glm-5.3-flash",
+                        "ppu_count": 8,
                         "board": "ZW-M890P",
-                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp2_prefill qwen3_8_27b_bf16_tp2_decode",
+                        "light_perf_case_ids": "glm_5_3_flash_mxfp4_fp8_tp_prefill glm_5_3_flash_mxfp4_fp8_tp_decode",
                     }
                 ]
             },
         )
-        self.assertEqual(
-            select("light_perf", "qwen3.8-27b-810e"),
-            {
-                "include": [
-                    {
-                        "model": "qwen3.8-27b-810e",
-                        "ppu_count": 1,
-                        "board": "OAM-810E",
-                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill qwen3_8_27b_bf16_tp1_decode",
-                    }
-                ]
-            },
-        )
-        policy_path = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e.yaml"
+        policy_path = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
         policy = _load_yaml(policy_path)
         for case in policy["tiers"]["light_perf"]["cases"]:
             resolved = resolve_recipe(
@@ -334,8 +321,8 @@ class TestLightPerf(unittest.TestCase):
                 tier="light_perf",
                 case_id=case["id"],
             )
-            self.assertEqual(resolved["ppu_count"], 1)
-            self.assertEqual(resolved["hardware"], "zhenwu_810e")
+            self.assertEqual(resolved["ppu_count"], 8)
+            self.assertEqual(resolved["hardware"], "zhenwu_m890")
             self.assertTrue(resolved["dummy_weights"])
         nightly = yaml.load(
             (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(),
@@ -624,13 +611,13 @@ class TestLightPerf(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "lacks evidence"):
                 validate({**evidence, "case_status": {case_id: False}})
 
-    def test_qwen_tp2_recipe_to_benchmark_results(self):
-        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+    def test_glm_light_perf_recipe_to_benchmark_results(self):
+        policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             assets = root / "assets.json"
-            assets.write_text(json.dumps({"qwen3.8-27b": directory}))
-            for throughput, outcome in [(9500, "pass"), (9000, "fail")]:
+            assets.write_text(json.dumps({"glm-5.3-mxfp4": directory}))
+            for throughput, outcome in [(16000, "pass"), (14000, "fail")]:
                 results = root / outcome
                 results.mkdir()
 
@@ -647,34 +634,32 @@ class TestLightPerf(unittest.TestCase):
 
                     self.assertEqual(argv[4], "sglang.benchmark.one_batch")
                     self.assertEqual(values("--model-path"), [directory])
-                    self.assertEqual(values("--tp-size"), ["2"])
-                    self.assertEqual(values("--dtype"), ["bfloat16"])
+                    self.assertEqual(values("--tp-size"), ["8"])
                     self.assertEqual(values("--load-format"), ["dummy"])
-                    self.assertEqual(values("--attention-backend"), ["fa3"])
-                    self.assertEqual(values("--page-size"), ["64"])
-                    self.assertEqual(values("--mamba-ssm-dtype"), ["bfloat16"])
+                    self.assertEqual(values("--prefill-attention-backend"), ["fa3"])
+                    self.assertEqual(values("--decode-attention-backend"), ["flashmla"])
+                    self.assertEqual(values("--mem-fraction-static"), ["0.75"])
                     for flag in (
                         "--quantization",
                         "--context-length",
                         "--host",
                         "--enable-metrics",
+                        "--page-size",
+                        "--dtype",
                     ):
                         self.assertNotIn(flag, argv)
                     (run_name,) = values("--run-name")
                     input_lengths = list(map(int, values("--input-len")))
                     if run_name.endswith("_prefill"):
-                        self.assertEqual(run_name, "qwen3_8_27b_bf16_tp2_prefill")
+                        self.assertEqual(run_name, "glm_5_3_mxfp4_fp8_tp_prefill")
                         self.assertEqual(input_lengths, [4096, 16384, 65536, 102400])
                         self.assertEqual(values("--batch-size"), ["1"])
                         self.assertEqual(values("--output-len"), ["1"])
-                        self.assertEqual(values("--max-total-tokens"), ["106496"])
-                        self.assertEqual(values("--mem-fraction-static"), ["0.7"])
                     else:
-                        self.assertEqual(run_name, "qwen3_8_27b_bf16_tp2_decode")
+                        self.assertEqual(run_name, "glm_5_3_mxfp4_fp8_tp_decode")
                         self.assertEqual(input_lengths, [4096])
                         self.assertEqual(values("--batch-size"), ["16"])
                         self.assertEqual(values("--output-len"), ["1536"])
-                        self.assertEqual(values("--mem-fraction-static"), ["0.8"])
                     output = Path(*values("--result-filename"))
                     rows = [
                         {
@@ -695,7 +680,7 @@ class TestLightPerf(unittest.TestCase):
 
                 with (
                     patch("recipe_runner.RESULTS", results),
-                    patch.dict(os.environ, {"RECIPE_PPU_COUNT": "2"}),
+                    patch.dict(os.environ, {"RECIPE_PPU_COUNT": "8"}),
                     patch(
                         "recipe_runner.subprocess.Popen", side_effect=benchmark
                     ) as launch,
@@ -728,11 +713,11 @@ class TestLightPerf(unittest.TestCase):
                     )
 
             with (
-                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "1"}),
+                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "4"}),
                 patch("recipe_runner.RESULTS", results),
                 patch("recipe_runner.subprocess.Popen") as launch,
             ):
-                with self.assertRaisesRegex(ValueError, "allocation has 1"):
+                with self.assertRaisesRegex(ValueError, "allocation has 4"):
                     run_light_perf(policy, assets, 0)
                 launch.assert_not_called()
 
@@ -982,19 +967,19 @@ deepgemm_finalize "$3" "$4" ""
                     )
 
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
-        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        policy = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             results = root / "results"
             results.mkdir()
             assets = root / "assets.json"
-            assets.write_text(json.dumps({"qwen3.8-27b": directory}))
+            assets.write_text(json.dumps({"glm-5.3-flash-mxfp4": directory}))
             process = Mock()
 
             process.wait.side_effect = subprocess.TimeoutExpired("one_batch", 3600)
             with (
                 patch("recipe_runner.RESULTS", results),
-                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "2"}),
+                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "8"}),
                 patch("recipe_runner.subprocess.Popen", return_value=process),
                 patch("recipe_runner._stop_process_group") as cleanup,
             ):
@@ -1009,7 +994,7 @@ deepgemm_finalize "$3" "$4" ""
                     os.environ,
                     {
                         "TIER": "light_perf",
-                        "MODEL_KEY": "qwen3.8-27b",
+                        "MODEL_KEY": "glm-5.3-flash",
                         "PPU_CI_SOURCE_SHA": "a" * 40,
                         "PPU_CI_ARTIFACT_DIR": directory,
                         "RECIPE_OUTCOME": "failure",
@@ -1023,7 +1008,7 @@ deepgemm_finalize "$3" "$4" ""
             )
 
     def test_missing_prefill_shape_fails(self):
-        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml")
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml")
         case = policy["tiers"]["light_perf"]["cases"][0]
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.jsonl"
@@ -1032,7 +1017,7 @@ deepgemm_finalize "$3" "$4" ""
                 check_one_batch_results(output, case)
 
     def test_prefill_thresholds_must_cover_every_input_length(self):
-        path = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
         policy = _load_yaml(path)
         case = policy["tiers"]["light_perf"]["cases"][0]
         case["threshold"]["min_tokens_per_s"].pop(4096)
@@ -1220,11 +1205,11 @@ class RecipeContractTest(unittest.TestCase):
             {
                 "include": [
                     {"model": "deepseek-v4-flash-tp8", "ppu_count": 8},
-                    {"model": "deepseek-v4-flash", "ppu_count": 8},
+                    {"model": "deepseek-v4-flash", "ppu_count": 4},
                     {"model": "deepseek-v4-pro", "ppu_count": 8},
                     {"model": "deepseek-v4.1-flash-1017", "ppu_count": 8},
                     {"model": "deepseek-v4.1-flash", "ppu_count": 8},
-                    {"model": "glm-5.3-flash", "ppu_count": 2},
+                    {"model": "glm-5.3-flash", "ppu_count": 8},
                     {"model": "glm-5.3-tp4", "ppu_count": 4},
                     {"model": "glm-5.3", "ppu_count": 8},
                     {
@@ -1238,10 +1223,10 @@ class RecipeContractTest(unittest.TestCase):
                     {"model": "minimax-m3", "ppu_count": 8},
                     {
                         "model": "qwen3.8-27b-810e-bf16",
-                        "ppu_count": 1,
+                        "ppu_count": 2,
                         "board": "OAM-810E",
                     },
-                    {"model": "qwen3.8-27b", "ppu_count": 2},
+                    {"model": "qwen3.8-27b", "ppu_count": 1},
                     {"model": "qwen3.8-flash-next-tp4", "ppu_count": 4},
                     {"model": "qwen3.8-flash-next", "ppu_count": 8},
                 ]
@@ -1324,10 +1309,9 @@ class RecipeContractTest(unittest.TestCase):
             )
             self.assertNotEqual(config["hf_model_id"], legacy["hf_model_id"])
             engram_idx = config["flags"].index("--engram-config")
-            self.assertEqual(config["flags"][engram_idx + 1], '{"lookup":"all_reduce"}')
-            legacy_idx = legacy["flags"].index("--engram-config")
             self.assertEqual(
-                config["flags"][engram_idx + 1], legacy["flags"][legacy_idx + 1]
+                config["flags"][engram_idx + 1],
+                '{"placement":"cpu","replication":"per_node"}',
             )
         self.assertTrue(fast["dummy_weights"])
         self.assertFalse(nightly["dummy_weights"])
@@ -1371,8 +1355,8 @@ class RecipeContractTest(unittest.TestCase):
     def test_kimi_nightly_uses_published_tp8_reference(self):
         self.assert_nightly_reference("kimi-k2.6", width=8, correct=1291)
 
-    def test_glm_flash_nightly_uses_tp2_and_full_gsm8k_reference(self):
-        self.assert_nightly_reference("glm-5.3-flash", width=2, correct=1279)
+    def test_glm_flash_nightly_uses_tp8_and_full_gsm8k_reference(self):
+        self.assert_nightly_reference("glm-5.3-flash", width=8, correct=1279)
 
     def test_glm_nightly_has_separate_tp4_reference(self):
         self.assert_nightly_reference("glm-5.3-tp4", width=4, correct=1282)
@@ -1393,28 +1377,24 @@ class RecipeContractTest(unittest.TestCase):
         for name, value in (
             ("--tp-size", "8"),
             ("--attn-dp-size", "8"),
-            ("--attention-backend", "fa3"),
             ("--moe-a2a-backend", "deepep"),
             ("--speculative-algorithm", "NEXTN"),
             ("--speculative-num-draft-tokens", "3"),
-            ("--dist-timeout", "3600"),
-            ("--watchdog-timeout", "3600"),
             ("--load-format", "dummy"),
         ):
             self.assertEqual(flags[flags.index(name) + 1], value)
         self.assertEqual(
             resolved["server_env"],
-            {
-                "NCCL_CUMEM_ENABLE": "1",
-                "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
-                "SGLANG_SAIL_DEEPEP_RECV_HOOK": "0",
-            },
+            {"SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK": "1"},
         )
         self.assertIn("--disable-radix-cache", flags)
         self.assertIn("--ple-offload-embedding", flags)
         self.assertNotIn("--dp-size", flags)
         self.assertNotIn("--page-size", flags)
         self.assertNotIn("--mamba-radix-cache-strategy", flags)
+        self.assertNotIn("--attention-backend", flags)
+        self.assertNotIn("--dist-timeout", flags)
+        self.assertNotIn("--watchdog-timeout", flags)
 
     def test_qwen_flash_next_dp8_nightly_keeps_nextn_and_enables_paged_cache(self):
         model = "qwen3.8-flash-next"
@@ -1435,7 +1415,6 @@ class RecipeContractTest(unittest.TestCase):
             ("--tp-size", "8"),
             ("--attn-dp-size", "8"),
             ("--moe-a2a-backend", "deepep"),
-            ("--attention-backend", "fa3"),
             ("--linear-attn-prefill-backend", "triton"),
             ("--linear-attn-decode-backend", "triton"),
             ("--linear-attn-verify-backend", "triton"),
@@ -1444,25 +1423,22 @@ class RecipeContractTest(unittest.TestCase):
             ("--speculative-eagle-topk", "1"),
             ("--speculative-num-draft-tokens", "3"),
             ("--speculative-draft-model-quantization", "unquant"),
-            ("--dist-timeout", "3600"),
-            ("--watchdog-timeout", "3600"),
             ("--page-size", "64"),
             ("--mamba-radix-cache-strategy", "extra_buffer"),
         ):
             self.assertEqual(flags[flags.index(name) + 1], value)
         self.assertEqual(
             config["server_env"],
-            {
-                "NCCL_CUMEM_ENABLE": "1",
-                "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
-                "SGLANG_SAIL_DEEPEP_RECV_HOOK": "0",
-            },
+            {"SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK": "1"},
         )
         self.assertIn("--enable-dp-lm-head", flags)
         for name in (
             "--disable-radix-cache",
             "--load-format",
             "--disable-overlap-schedule",
+            "--attention-backend",
+            "--dist-timeout",
+            "--watchdog-timeout",
         ):
             self.assertNotIn(name, flags)
         stages = _load_yaml(policy)["tiers"]["model_sanity"]["stages"]
@@ -1502,9 +1478,6 @@ class RecipeContractTest(unittest.TestCase):
         flags = config["flags"]
         for name, value in (
             ("--tp-size", "4"),
-            ("--context-length", "16384"),
-            ("--attention-backend", "triton"),
-            ("--speculative-algorithm", "NEXTN"),
             ("--load-format", "dummy"),
         ):
             self.assertEqual(flags[flags.index(name) + 1], value)
@@ -1514,6 +1487,9 @@ class RecipeContractTest(unittest.TestCase):
             "--enable-dp-lm-head",
             "--moe-a2a-backend",
             "--moe-dense-tp-size",
+            "--context-length",
+            "--attention-backend",
+            "--speculative-algorithm",
         ):
             self.assertNotIn(name, flags)
         self.assertIn("--disable-radix-cache", flags)
@@ -1599,8 +1575,8 @@ class RecipeContractTest(unittest.TestCase):
         for model, ready_timeout, width in (
             ("glm-5.3", 1350, 8),
             ("glm-5.3-tp4", 1350, 4),
-            ("glm-5.3-flash", 1000, 2),
-            ("deepseek-v4-flash", 1000, 8),
+            ("glm-5.3-flash", 1000, 8),
+            ("deepseek-v4-flash", 1000, 4),
             ("deepseek-v4-flash-tp8", 1000, 8),
             ("deepseek-v4-pro", 1000, 8),
             ("deepseek-v4.1-flash", 1350, 8),
@@ -1608,7 +1584,6 @@ class RecipeContractTest(unittest.TestCase):
             ("kimi-k2.6", 1000, 8),
             ("minimax-m3", 1000, 8),
             ("minimax-m3-fp8", 1000, 8),
-            ("qwen3.8-27b", 1000, 2),
             ("qwen3.8-flash-next", 1350, 8),
             ("qwen3.8-flash-next-tp4", 1350, 4),
         ):
@@ -1641,11 +1616,11 @@ class RecipeContractTest(unittest.TestCase):
 
     def test_model_sanity_startup_budget_accounts_for_slow_weight_loads(self):
         for model, width, expected_timeout, board in (
-            ("glm-5.3-flash", 2, 6600, "ZW-M890P"),
+            ("glm-5.3-flash", 8, 6600, "ZW-M890P"),
             ("minimax-m3", 8, 6600, "ZW-M890P"),
             ("minimax-m3-fp8", 8, 6600, "ZW-M890P"),
             ("deepseek-v4-pro", 8, 6000, "ZW-M890P"),
-            ("deepseek-v4-flash", 8, 6000, "ZW-M890P"),
+            ("deepseek-v4-flash", 4, 6000, "ZW-M890P"),
             ("deepseek-v4-flash-tp8", 8, 6000, "ZW-M890P"),
             ("deepseek-v4-flash-810e-w8a8", 8, 6000, "OAM-810E"),
             ("kimi-k2.6", 8, 6000, "ZW-M890P"),
@@ -1653,7 +1628,6 @@ class RecipeContractTest(unittest.TestCase):
             ("glm-5.3-tp4", 4, 6600, "ZW-M890P"),
             ("qwen3.8-flash-next", 8, 5100, "ZW-M890P"),
             ("qwen3.8-flash-next-tp4", 4, 5100, "ZW-M890P"),
-            ("qwen3.8-27b-810e-bf16", 1, 2400, "OAM-810E"),
         ):
             env = {
                 "PPU_CI_BOARD": board,
@@ -1856,23 +1830,36 @@ class RecipeContractTest(unittest.TestCase):
                     cached_model_path(repo_id, None)
                 self.assertEqual(download.call_count, 1)
 
-    def test_deepseek_attention_parallelism_uses_eight_devices(self):
+    def test_deepseek_attention_parallelism_uses_four_devices(self):
         policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
         recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
         for tier in ("fast_sanity", "model_sanity"):
             with self.subTest(tier=tier):
                 resolved = resolve_recipe(recipe, policy_path=policy, tier=tier)
-                self.assertEqual(resolved["ppu_count"], 8)
+                self.assertEqual(resolved["ppu_count"], 4)
                 flags = resolved["flags"]
                 for name, value in (
-                    ("--attn-dp-size", "8"),
+                    ("--tp-size", "4"),
+                    ("--ep-size", "4"),
                     ("--moe-a2a-backend", "deepep"),
                     ("--deepep-mode", "auto"),
-                    ("--moe-dense-tp-size", "1"),
+                    ("--page-size", "256"),
+                    ("--cuda-graph-max-bs-decode", "64"),
+                    ("--cuda-graph-backend-prefill", "disabled"),
+                    ("--speculative-algorithm", "DSPARK"),
+                    ("--speculative-dspark-block-size", "5"),
                     ("--dist-timeout", "3600"),
                     ("--watchdog-timeout", "3600"),
                 ):
                     self.assertEqual(flags[flags.index(name) + 1], value)
+                self.assertIn("--enable-deepseek-v4-fp4-indexer", flags)
+                self.assertIn("--enable-cache-report", flags)
+                for flag in (
+                    "--attn-dp-size",
+                    "--moe-dense-tp-size",
+                    "--chunked-prefill-size",
+                ):
+                    self.assertNotIn(flag, flags)
                 self.assertEqual(
                     resolved["server_env"],
                     {
@@ -1880,12 +1867,16 @@ class RecipeContractTest(unittest.TestCase):
                         "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
                         "NCCL_CUMEM_ENABLE": "1",
                         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
+                        "SGLANG_DSPARK_ENABLE_MULTI_STREAM": "1",
+                        "SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD": "0",
+                        "SGLANG_DSV4_FP4_EXPERTS": "1",
+                        "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "cublas",
+                        "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL": "1",
+                        "SGLANG_OPT_USE_MULTI_STREAM_OVERLAP": "1",
+                        "SGLANG_RAGGED_VERIFY_MODE": "static",
                         "SGLANG_SAIL_DEEPEP_RECV_HOOK": "0",
                     },
                 )
-                page_size = int(flags[flags.index("--page-size") + 1])
-                chunk_size = int(flags[flags.index("--chunked-prefill-size") + 1])
-                self.assertEqual(chunk_size % (8 * page_size), 0)
 
     def test_deepseek_tp8_uses_same_checkpoint_and_paged_short_prefill(self):
         policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-tp8.yaml"
@@ -1895,31 +1886,45 @@ class RecipeContractTest(unittest.TestCase):
             with self.subTest(tier=tier):
                 resolved = resolve_recipe(recipe, policy_path=policy, tier=tier)
                 default = resolve_recipe(recipe, policy_path=default_policy, tier=tier)
+                self.assertEqual(resolved["variant"], "mxfp4_tp8")
                 self.assertEqual(resolved["preset"], "tp8")
                 self.assertEqual(resolved["ppu_count"], 8)
                 self.assertEqual(resolved["hf_model_id"], default["hf_model_id"])
+                self.assertEqual(resolved["golden_model_key"], "deepseek_v4_mxfp4")
+                self.assertEqual(default["golden_model_key"], "deepseek_v4_mxfp4_tp4")
                 self.assertNotEqual(resolved["config_digest"], default["config_digest"])
                 sparse_prefill = "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"
+                self.assertEqual(resolved["server_env"][sparse_prefill], "0")
+                self.assertEqual(default["server_env"][sparse_prefill], "1")
                 self.assertEqual(
                     resolved["server_env"],
                     {
                         "DG_USE_MOE_DYNAMIC_TILE": "1",
                         "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
+                        "NCCL_CUMEM_ENABLE": "1",
+                        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
+                        "SGLANG_DSPARK_ENABLE_MULTI_STREAM": "1",
+                        "SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD": "0",
+                        "SGLANG_DSV4_FP4_EXPERTS": "1",
+                        "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "cublas",
                         sparse_prefill: "0",
+                        "SGLANG_OPT_USE_MULTI_STREAM_OVERLAP": "1",
+                        "SGLANG_RAGGED_VERIFY_MODE": "static",
+                        "SGLANG_SAIL_DEEPEP_RECV_HOOK": "0",
                     },
                 )
-                self.assertNotIn(sparse_prefill, default["server_env"])
                 flags = resolved["flags"]
                 self.assertEqual(flags[flags.index("--tp-size") + 1], "8")
-                for flag in (
-                    "--attn-dp-size",
-                    "--enable-dp-lm-head",
-                    "--moe-a2a-backend",
-                    "--deepep-mode",
-                    "--moe-dense-tp-size",
-                    "--dist-timeout",
-                    "--watchdog-timeout",
+                for name, value in (
+                    ("--page-size", "256"),
+                    ("--ep-size", "4"),
+                    ("--moe-a2a-backend", "deepep"),
+                    ("--deepep-mode", "auto"),
+                    ("--dist-timeout", "3600"),
+                    ("--watchdog-timeout", "3600"),
                 ):
+                    self.assertEqual(flags[flags.index(name) + 1], value)
+                for flag in ("--attn-dp-size", "--moe-dense-tp-size"):
                     self.assertNotIn(flag, flags)
 
     def test_required_parser_fails_if_runtime_unavailable(self):
@@ -1941,7 +1946,7 @@ class RecipeContractTest(unittest.TestCase):
             resolve_recipe(dsv4_recipe, policy_path=dsv4_policy, tier="fast_sanity")[
                 "enabled_features"
             ],
-            ["deepep"],
+            [],
         )
         self.assertEqual(
             resolve_recipe(
@@ -1971,7 +1976,7 @@ class RecipeContractTest(unittest.TestCase):
         self.assertIn("## PR CI (`fast_sanity`)", actual)
         self.assertIn("## Nightly CI (`model_sanity`)", actual)
         self.assertIn("`default` (none)", actual)
-        self.assertIn("`deepep`", actual)
+        self.assertIn("| Features |", actual)
 
         fast_section, nightly_section = actual.split(
             "## Nightly CI (`model_sanity`)", 1
@@ -4834,6 +4839,15 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--pp-async-batch-depth",
         "--max-total-tokens",
         "--weight-loader-prefetch-num-threads",
+        "--dcp-comm-backend",
+        "--disaggregation-decode-extra-slots",
+        "--dsv4-attn-backend",
+        "--max-mamba-cache-size",
+        "--mm-feature-transport",
+        "--model-loader-extra-config",
+        "--speculative-draft-attention-backend",
+        "--speculative-draft-model-path",
+        "--swa-full-tokens-ratio",
     ):
         parser.add_argument(flag)
     for bflag in (
@@ -4862,6 +4876,12 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--speculative-use-block-verification",
         "--weight-loader-prefetch-checkpoints",
         "--enable-linear-replayssm-spec",
+        "--disable-decode-cuda-graph",
+        "--enable-cache-report",
+        "--enable-decoder-swa-bounded-replay",
+        "--enable-request-time-stats-logging",
+        "--enable-shared-experts-attn-tp",
+        "--enable-w4a4-mxfp4-megamoe",
     ):
         parser.add_argument(bflag, action="store_true")
     return parser
@@ -4899,7 +4919,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
         )
         self.assertIn("`Qwen3.8-27B.yaml`", catalog_section)
-        self.assertIn("`zhenwu_810e` / 1 / `single_node`", catalog_section)
+        self.assertIn("`zhenwu_810e` / 2 / `single_node`", catalog_section)
         self.assertIn("`fp8` (`fp8`)", catalog_section)
         self.assertIn("`bf16_810e` (`bf16`)", catalog_section)
         self.assertIn("`multi_node_ep` (4x8)", catalog_section)
@@ -4935,14 +4955,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             base_rec_path = base_dir / "test/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
             base_rec = _load_yaml(base_rec_path)
             w8a8_args = list(base_rec["variants"]["w8a8_810e"]["extra_args"])
-            self.assertEqual(w8a8_args[-2:], ["--mem-fraction-static", "0.9"])
-            base_rec["variants"]["w8a8_810e"]["extra_args"] = w8a8_args[:-2]
+            self.assertEqual(w8a8_args[-1], "--cuda-graph-backend-prefill=disabled")
             dp_ep_preset = copy.deepcopy(base_rec["presets"]["dp_ep_low_latency"])
             base_rec["presets"] = {
                 "fast_sanity": {
                     "hardware": "zhenwu_810e",
                     "variants": ["w8a8_810e"],
-                    "args": ["--mem-fraction-static", "0.9"],
+                    "args": ["--cuda-graph-backend-prefill=disabled"],
                 },
                 "model_sanity": dp_ep_preset,
             }
@@ -5101,6 +5120,8 @@ class PresetCatalogContractTest(unittest.TestCase):
             small_bf16["model"]["base_args"] = list(
                 qwen_doc["variants"]["default"]["extra_args"]
             )
+            tp_idx = small_bf16["model"]["base_args"].index("--tp-size")
+            small_bf16["model"]["base_args"][tp_idx + 1] = "2"
             small_bf16["hardware_overrides"] = {
                 "zhenwu_810e": {"extra_args": ["--max-running-requests", "64"]}
             }
@@ -5133,7 +5154,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
                 pol_path = root / "test/ppu/policy/models/qwen3.8-27b.yaml"
                 pol_810e = _load_yaml(pol_path)
-                pol_810e["tiers"].pop("light_perf")
+                pol_810e["tiers"].pop("light_perf", None)
                 pol_path.write_text(yaml.safe_dump(pol_810e, sort_keys=False))
                 pol_810e["hardware"] = "zhenwu_810e"
                 pol_810e["tiers"]["fast_sanity"]["preset"] = "decode"
@@ -5514,7 +5535,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             base_pol = _load_yaml(root / "test/ppu/policy/models/glm-5.3.yaml")
             base_pol["tiers"] = {"fast_sanity": base_pol["tiers"]["fast_sanity"]}
 
-            # Add 16-card M890 preset, TP1 M890 preset, and 810E w8a8_int8 variant for selector testing.
+            # Add 16-card M890 preset, TP1 M890 preset, TP3 M890 preset, and 810E w8a8_int8 variant for selector testing.
             glm_rec_path = root / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
             glm_doc = _load_yaml(glm_rec_path)
             glm_doc["variants"]["w8a8_int8"] = {
@@ -5544,6 +5565,11 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 1},
                 "tp": 1,
             }
+            glm_doc["presets"]["prefill_long"] = {
+                "hardware": "zhenwu_m890",
+                "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 3},
+                "tp": 3,
+            }
             glm_rec_path.write_text(yaml.safe_dump(glm_doc, sort_keys=False))
 
             extra_policies = {
@@ -5556,6 +5582,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 },
                 "glm-5.3-tp16": {"preset": "tp8"},
                 "glm-5.3-tp1": {"preset": "eval_longctx"},
+                "glm-5.3-tp3": {"preset": "prefill_long"},
             }
             for slug, overrides in extra_policies.items():
                 pol = copy.deepcopy(base_pol)
@@ -5580,10 +5607,12 @@ class PresetCatalogContractTest(unittest.TestCase):
                 auto_selected = select("fast_sanity", "", hardware="zhenwu_m890")[
                     "include"
                 ]
-                self.assertEqual(len(auto_selected), 15)
+                self.assertEqual(len(auto_selected), 16)
                 auto_keys = {item["model"] for item in auto_selected}
+                self.assertIn("glm-5.3-tp1", auto_keys)
                 for slug in extra_policies:
-                    self.assertNotIn(slug, auto_keys)
+                    if slug != "glm-5.3-tp1":
+                        self.assertNotIn(slug, auto_keys)
 
                 with self.assertRaisesRegex(
                     ValueError, "requires topology 'multi_node_ep'"
@@ -5601,15 +5630,29 @@ class PresetCatalogContractTest(unittest.TestCase):
                     ValueError, "requires 16 devices, exceeding single-node"
                 ):
                     select("fast_sanity", "glm-5.3-tp16", hardware="zhenwu_m890")
-                with self.assertRaisesRegex(
-                    ValueError, "unsupported cluster topology for policy glm-5.3-tp1"
-                ):
-                    select("fast_sanity", "glm-5.3-tp1", hardware="zhenwu_m890")
-                with self.assertRaisesRegex(
-                    ValueError, "unsupported cluster topology for policy glm-5.3-tp1"
-                ):
+                self.assertEqual(
+                    select("fast_sanity", "glm-5.3-tp1", hardware="zhenwu_m890")[
+                        "include"
+                    ],
+                    [{"model": "glm-5.3-tp1", "ppu_count": 1}],
+                )
+                self.assertEqual(
                     cluster_width(
                         root / "test/ppu/policy/models/glm-5.3-tp1.yaml",
+                        "fast_sanity",
+                        max_devices=8,
+                    ),
+                    1,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "unsupported cluster topology for policy glm-5.3-tp3"
+                ):
+                    select("fast_sanity", "glm-5.3-tp3", hardware="zhenwu_m890")
+                with self.assertRaisesRegex(
+                    ValueError, "unsupported cluster topology for policy glm-5.3-tp3"
+                ):
+                    cluster_width(
+                        root / "test/ppu/policy/models/glm-5.3-tp3.yaml",
                         "fast_sanity",
                         max_devices=8,
                     )
@@ -6886,7 +6929,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             d_list[d_list.index("--dcp-size") + 1] = "2"
             with self.assertRaisesRegex(
                 ValidationError,
-                "checkpoint 'Qwen/Qwen3.8-27B' uses non-MLA KV architecture; "
+                "checkpoint 'Qwen/Qwen3.8-27B-FP8' uses non-MLA KV architecture; "
                 "pd_decode --dcp-size > 1 \\(2\\) requires an MLA or hybrid-MLA checkpoint",
             ):
                 validate_serving_recipe_structure(
@@ -6897,7 +6940,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         variant_override_qwen = copy.deepcopy(qwen_pd_base)
         variant_override_qwen["model"]["model_id"] = "moonshotai/Kimi-K2.6"
         variant_override_qwen["ppu"]["hf_model_id"] = "T-HEAD/Kimi-K2.6-MXFP4-FP8"
-        variant_override_qwen["variants"]["default"]["hf_model_id"] = "Qwen/Qwen3.8-27B"
+        variant_override_qwen["variants"]["default"]["hf_model_id"] = "Qwen/Qwen3.8-27B-FP8"
         validate_serving_recipe_structure(
             variant_override_qwen, context="variant_override_qwen_dcp1_ok"
         )
@@ -6906,7 +6949,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         vo_args[vo_args.index("--dcp-size") + 1] = "2"
         with self.assertRaisesRegex(
             ValidationError,
-            "checkpoint 'Qwen/Qwen3.8-27B' uses non-MLA KV architecture",
+            "checkpoint 'Qwen/Qwen3.8-27B-FP8' uses non-MLA KV architecture",
         ):
             validate_serving_recipe_structure(
                 variant_override_qwen_dcp2, context="variant_override_qwen_dcp2_bad"
@@ -7077,6 +7120,11 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "nodes": 1,
                     "devices_per_node": 2,
                 }
+                pp_rec["variants"]["default"]["topology"] = {
+                    "kind": "single_node",
+                    "nodes": 1,
+                    "devices_per_node": 2,
+                }
                 pp_rec["variants"]["default"]["hardware"] = "zhenwu_m890"
                 pp_rec["variants"]["default"]["extra_args"] = [
                     "--tp-size",
@@ -7164,16 +7212,24 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "nodes": 1,
                 "devices_per_node": 8,
             }
+            dup_pp_rec["variants"]["default"]["topology"] = {
+                "kind": "single_node",
+                "nodes": 1,
+                "devices_per_node": 8,
+            }
             dup_pp_rec["variants"]["default"]["hardware"] = "zhenwu_m890"
-            dup_pp_rec["model"]["base_args"] = [
-                "--tp-size",
-                "2",
-                "--pp-size",
-                "2",
-                "--gpu-id-step",
-                "2",
-                "--disable-overlap-schedule",
-            ]
+            dup_extra = dup_pp_rec["variants"]["default"]["extra_args"]
+            dup_extra[dup_extra.index("--tp-size") + 1] = "2"
+            dup_extra.extend(
+                [
+                    "--pp-size",
+                    "2",
+                    "--gpu-id-step",
+                    "2",
+                    "--disable-overlap-schedule",
+                ]
+            )
+            dup_pp_rec["model"]["base_args"] = []
             with self.assertRaisesRegex(ValidationError, "duplicate local GPU IDs"):
                 validate_serving_recipe_structure(dup_pp_rec, context="dup_pp_rec")
 
@@ -7185,13 +7241,16 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "nodes": 1,
                 "devices_per_node": 4,
             }
+            strided_tp_rec["variants"]["default"]["topology"] = {
+                "kind": "single_node",
+                "nodes": 1,
+                "devices_per_node": 4,
+            }
             strided_tp_rec["variants"]["default"]["hardware"] = "zhenwu_m890"
-            strided_tp_rec["model"]["base_args"] = [
-                "--tp-size",
-                "2",
-                "--gpu-id-step",
-                "2",
-            ]
+            strided_extra = strided_tp_rec["variants"]["default"]["extra_args"]
+            strided_extra[strided_extra.index("--tp-size") + 1] = "2"
+            strided_extra.extend(["--gpu-id-step", "2"])
+            strided_tp_rec["model"]["base_args"] = []
             qwen_rec_file.write_text(yaml.safe_dump(strided_tp_rec, sort_keys=False))
             with (
                 patch.dict(
@@ -7603,7 +7662,12 @@ class PresetCatalogContractTest(unittest.TestCase):
             qwen_head = head_dir / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
             qwen_doc = _load_yaml(qwen_head)
             qwen_doc["ppu"]["topology"]["devices_per_node"] = 4
-            qwen_doc["ppu"]["external_env"] = ["SGLANG_NSA_DUAL_STREAM"]
+            qwen_doc["ppu"]["external_env"] = [
+                "HGGC_EMBEDDED_COPY_THRESHOLD",
+                "SGLANG_NSA_DUAL_STREAM",
+            ]
+            qwen_doc["variants"]["default"]["topology"]["devices_per_node"] = 4
+            qwen_doc["variants"]["default"]["extra_env"] = {}
             qwen_doc["variants"]["default"]["extra_args"] = [
                 "--tp-size",
                 "4",
@@ -7634,7 +7698,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             )
             self.assertIn("## Resolved Command Diff (base -> head)", diff_md)
             self.assertIn("test/ppu/recipes/Qwen/Qwen3.8-27B.yaml", diff_md)
-            self.assertIn("--tp-size 2", diff_md)
+            self.assertIn("--tp-size 1", diff_md)
             self.assertIn("--tp-size 4", diff_md)
             self.assertIn("+ SGLANG_NSA_DUAL_STREAM=1", diff_md)
             self.assertIn("`—` -> `model_sanity`", diff_md)
@@ -8168,7 +8232,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 },
                 {
                     "model": "qwen3.8-27b-810e-bf16",
-                    "ppu_count": 1,
+                    "ppu_count": 2,
                     "board": "OAM-810E",
                 },
             ],
@@ -8199,12 +8263,12 @@ class PresetCatalogContractTest(unittest.TestCase):
             "fast_sanity",
             "",
             changed_files=[
-                "test/ppu/golden/accuracy_qwen3.8_flash_next_bf16_810e.json"
+                "test/ppu/golden/accuracy_qwen3.8_flash_next_w8a8_810e.json"
             ],
         )["include"]
         self.assertIn(
             {
-                "model": "qwen3.8-flash-next-810e-bf16",
+                "model": "qwen3.8-flash-next-810e-w8a8",
                 "ppu_count": 4,
                 "board": "OAM-810E",
             },
@@ -8254,6 +8318,10 @@ class PresetCatalogContractTest(unittest.TestCase):
             extra_doc = _load_yaml(extra)
             extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
             extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
+            fifth = root / "test/ppu/policy/models/deepseek-v4.1-flash-810e-w8a8.yaml"
+            fifth_doc = _load_yaml(fifth)
+            fifth_doc["tiers"]["fast_sanity"]["pr_default"] = True
+            fifth.write_text(yaml.safe_dump(fifth_doc, sort_keys=False))
             with (
                 patch("ppu_recipe.REPO_ROOT", root),
                 patch("recipe_select.REPO_ROOT", root),

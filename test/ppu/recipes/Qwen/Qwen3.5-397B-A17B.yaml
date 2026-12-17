@@ -4,161 +4,261 @@ ppu:
   visibility: public
   assets: {model: qwen3.5-397b-a17b-mxfp4-fp8, tokenizer: qwen3.5-397b-a17b-mxfp4-fp8}
   hf_model_id: T-HEAD/Qwen3.5-397B-A17B-MXFP4-FP8
-  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+  served_name: qwen3.5-397b-a17b-mxfp4-fp8
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+  topology: {kind: single_node, nodes: 1, devices_per_node: 16}
 model:
   model_id: Qwen/Qwen3.5-397B-A17B
-  base_args:
-    - --trust-remote-code
-    - --tp-size
-    - "8"
-    - --attention-backend
-    - fa3
-    - --page-size
-    - "64"
-    - --dist-timeout
-    - "6000"
-    - --watchdog-timeout
-    - "6000"
-    - --reasoning-parser
-    - qwen3
+  base_args: []
 variants:
+  # Doc 2.1.2 Zhenwu M890 MXFP4-FP8 Decode TP4 + AttnDP4 + EP4
   default:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
     extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --attn-dp-size
+      - "4"
+      - --ep-size
+      - "4"
       - --mem-fraction-static
       - "0.8"
+      - --max-running-requests
+      - "160"
+      - --max-mamba-cache-size
+      - "164"
+      - --page-size
+      - "64"
       - --disable-shared-experts-fusion
-      - --attn-dp-size
-      - "8"
-      - --moe-dense-tp-size
-      - "1"
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill=disabled
+      - --stream-interval
+      - "128"
+      - --attention-backend
+      - fa3
       - --moe-a2a-backend
       - deepep
       - --deepep-mode
       - auto
       - --moe-runner-backend
       - deep_gemm
-      - --disable-custom-all-reduce
-      - --cuda-graph-backend-prefill
-      - disabled
-      - --mamba-radix-cache-strategy
-      - extra_buffer
+      - --moe-dense-tp-size
+      - "1"
+      - --reasoning-parser
+      - qwen3
       - --tool-call-parser
       - qwen3_coder
       - --speculative-algorithm
       - NEXTN
-      - --speculative-attention-mode
-      - decode
       - --speculative-num-steps
       - "2"
       - --speculative-eagle-topk
       - "1"
       - --speculative-num-draft-tokens
       - "3"
-  fp8:
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 64}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "true"
+  # Doc 2.1.1 Zhenwu M890 MXFP4-FP8 Prefill TP4
+  mxfp4_prefill:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-shared-experts-fusion
+    extra_env:
+      SGLANG_LOG_FORWARD_ITERS: "true"
+  # Doc 2.2.2 Zhenwu M890 FP8-Channelwise Decode TP8 + AttnDP8 + EP8
+  fp8_decode:
     precision: fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
     assets: {model: qwen3.5-397b-a17b-fp8, tokenizer: qwen3.5-397b-a17b-fp8}
     hf_model_id: T-HEAD/Qwen3.5-397B-A17B-FP8-Channelwise
     golden_model_key: qwen3.5_397b_a17b_fp8
     served_name: qwen3.5-397b-a17b-fp8
     extra_args:
-      - --mem-fraction-static
-      - "0.8"
+      - --trust-remote-code
+      - --tp-size
+      - "8"
       - --attn-dp-size
       - "8"
-      - --moe-dense-tp-size
-      - "1"
+      - --ep-size
+      - "8"
+      - --mem-fraction-static
+      - "0.8"
+      - --max-running-requests
+      - "160"
+      - --max-mamba-cache-size
+      - "164"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill=disabled
+      - --stream-interval
+      - "128"
+      - --attention-backend
+      - fa3
       - --moe-a2a-backend
       - deepep
       - --deepep-mode
       - auto
       - --moe-runner-backend
       - deep_gemm
-      - --disable-custom-all-reduce
-      - --cuda-graph-backend-prefill
-      - disabled
-      - --mamba-radix-cache-strategy
-      - extra_buffer
+      - --moe-dense-tp-size
+      - "1"
+      - --reasoning-parser
+      - qwen3
       - --tool-call-parser
       - qwen3_coder
       - --speculative-algorithm
       - NEXTN
-      - --speculative-attention-mode
-      - decode
       - --speculative-num-steps
       - "2"
       - --speculative-eagle-topk
       - "1"
       - --speculative-num-draft-tokens
       - "3"
-  w8a8_810e:
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 64}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "true"
+  # Doc 2.2.1 Zhenwu M890 FP8-Channelwise Prefill TP4
+  fp8_prefill:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.5-397b-a17b-fp8, tokenizer: qwen3.5-397b-a17b-fp8}
+    hf_model_id: T-HEAD/Qwen3.5-397B-A17B-FP8-Channelwise
+    golden_model_key: qwen3.5_397b_a17b_fp8
+    served_name: qwen3.5-397b-a17b-fp8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-shared-experts-fusion
+    extra_env:
+      SGLANG_LOG_FORWARD_ITERS: "true"
+  # Doc 3.1.2 Zhenwu 810E W8A8-INT8 Decode TP16 + AttnDP8
+  w8a8_decode:
     precision: w8a8_int8
     hardware: zhenwu_810e
-    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
     assets: {model: qwen3.5-397b-a17b-810e-w8a8, tokenizer: qwen3.5-397b-a17b-810e-w8a8}
     hf_model_id: T-HEAD/Qwen3.5-397B-A17B-W8A8-INT8
     golden_model_key: qwen3.5_397b_a17b_w8a8_810e
     served_name: qwen3.5-397b-a17b-810e-w8a8
     extra_args:
-      - --quantization
-      - w8a8_int8
+      - --trust-remote-code
+      - --tp-size
+      - "16"
+      - --attention-backend
+      - fa3
       - --mem-fraction-static
-      - "0.85"
-      - --mamba-radix-cache-strategy
-      - extra_buffer
+      - "0.8"
+      - --dist-timeout
+      - "6000"
+      - --watchdog-timeout
+      - "6000"
+      - --soft-watchdog-timeout
+      - "6000"
       - --moe-dense-tp-size
       - "1"
       - --enable-dp-lm-head
       - --attn-dp-size
       - "8"
-      - --moe-a2a-backend
-      - deepep
-      - --deepep-mode
-      - auto
+      - --quantization
+      - w8a8_int8
+      - --reasoning-parser
+      - qwen3
+      - --max-running-requests
+      - "256"
       - --speculative-algorithm
       - NEXTN
-      - --speculative-attention-mode
-      - decode
+      - --mamba-radix-cache-strategy
+      - no_buffer
       - --speculative-num-steps
       - "2"
       - --speculative-eagle-topk
       - "1"
       - --speculative-num-draft-tokens
       - "3"
-presets:
-  prefill:
-    hardware: zhenwu_m890
-    variants: [default, fp8]
-    remove_args:
-      - --attn-dp-size
-      - --moe-dense-tp-size
       - --moe-a2a-backend
+      - deepep
       - --deepep-mode
-      - --moe-runner-backend
-      - --cuda-graph-backend-prefill
-      - --mamba-radix-cache-strategy
-      - --tool-call-parser
-      - --speculative-algorithm
-      - --speculative-attention-mode
-      - --speculative-num-steps
-      - --speculative-eagle-topk
-      - --speculative-num-draft-tokens
-    args:
-      - --mem-fraction-static
-      - "0.9"
-      - --disable-shared-experts-fusion
-  decode:
-    hardware: zhenwu_m890
-    variants: [default, fp8]
-    args:
-      - --ep-size
+      - auto
+    extra_env:
+      SGLANG_LOG_FORWARD_ITERS: "true"
+      MC_TE_METRIC: "1"
+      MC_LOG_LEVEL: TRACE
+  # Doc 3.1.1 Zhenwu 810E W8A8-INT8 Prefill TP8
+  w8a8_prefill:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.5-397b-a17b-810e-w8a8, tokenizer: qwen3.5-397b-a17b-810e-w8a8}
+    hf_model_id: T-HEAD/Qwen3.5-397B-A17B-W8A8-INT8
+    golden_model_key: qwen3.5_397b_a17b_w8a8_810e
+    served_name: qwen3.5-397b-a17b-810e-w8a8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
       - "8"
-      - --max-running-requests
-      - "160"
-      - --max-mamba-cache-size
-      - "164"
-      - --stream-interval
-      - "128"
+      - --attention-backend
+      - fa3
+      - --mem-fraction-static
+      - "0.85"
+      - --dist-timeout
+      - "6000"
+      - --watchdog-timeout
+      - "6000"
+      - --soft-watchdog-timeout
+      - "6000"
+      - --quantization
+      - w8a8_int8
+    extra_env:
+      SGLANG_LOG_FORWARD_ITERS: "true"
+notes:
+  - The PD disaggregation cases in doc 2.1.3 / 2.2.3 / 3.1.3 are split into separate Qwen3.5-397B-A17B-pd-*.yaml files in the same directory per the schema constraint that allows only one pd_prefill/pd_decode pair per file.
+  - The doc's PD commands do not specify kv_ip/kv_port/ib_devices explicitly; the recipe fills in SGLANG_HOST_IP, --disaggregation-bootstrap-port, --disaggregation-transfer-backend mooncake, and --disaggregation-ib-device "{ib_devices}" per the schema placeholder contract.

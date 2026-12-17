@@ -1,0 +1,125 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: qwen4-35b-a3b-mxfp4-fp8, tokenizer: qwen4-35b-a3b-mxfp4-fp8}
+  hf_model_id: Qwen/Qwen4-35B-A3B
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+  topology: {kind: single_node, nodes: 1, devices_per_node: 2}
+model:
+  model_id: Qwen/Qwen4-35B-A3B
+  base_args: []
+variants:
+  # Doc 2.1 Zhenwu M890 MXFP4-FP8 Decode TP1 (MAX_SIZE=256)
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    requires_assets_map: true
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "1"
+      - --mem-fraction-static
+      - "0.85"
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --max-mamba-cache-size
+      - "260"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --attention-backend
+      - fa3
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --stream-interval
+      - "128"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --enable-linear-replayssm-spec
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  # Doc 3.1 Zhenwu 810E BF16 Decode TP2
+  bf16_810e:
+    precision: bf16
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 2}
+    allow_shared_fields: [hf_model_id]
+    assets: {model: qwen4-35b-a3b-bf16, tokenizer: qwen4-35b-a3b-bf16}
+    hf_model_id: Qwen/Qwen4-35B-A3B
+    golden_model_key: qwen4_35b_a3b_bf16
+    served_name: qwen4-35b-a3b-810e-bf16
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "2"
+      - --mem-fraction-static
+      - "0.85"
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --max-mamba-cache-size
+      - "260"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --attention-backend
+      - fa3
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --stream-interval
+      - "128"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --enable-linear-replayssm-spec
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      SGLANG_PPU_MNNVL_FABRIC_SUPPORTED: "0"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+presets:
+  # Doc 2.1.2 / 3.1.2 Prefill; remove all speculative decoding args (including --enable-linear-replayssm-spec / --mamba-ssm-dtype)
+  prefill:
+    variants: [default, bf16_810e]
+    remove_args:
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --speculative-num-draft-tokens
+      - --mamba-radix-cache-strategy
+      - --enable-linear-replayssm-spec
+      - --mamba-ssm-dtype
+notes:
+  - The doc's M890 data comes from a local MXFP4-FP8 quantized artifact (not yet uploaded to shared storage); the default variant requires a local --assets-map entry for qwen4-35b-a3b-mxfp4-fp8 and fails clearly at runtime without it.
+  - Before loading, the config.json architecture tag must be relabeled from qwen4_moe to qwen4_exp (applies to both BF16 and FP8 weights).
+  - The NVIDIA H200 comparison case in doc chapter 4 is outside the Zhenwu hardware schema and is recorded for reference only.

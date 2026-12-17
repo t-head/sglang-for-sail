@@ -1,0 +1,151 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: glm-5.3-fp8-channelwise, tokenizer: glm-5.3-fp8-channelwise}
+  hf_model_id: T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: glm_5_3_fp8_channelwise
+  served_name: glm-5.3-fp8-channelwise
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: zai-org/GLM-5.3
+  base_args: []
+variants:
+  # Doc 2.1.1 Zhenwu M890 FP8-Channelwise Prefill long sequence: single-node 8 devices TP8 EP8 CP8
+  default:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --ep-size
+      - "8"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse_q8
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "8"
+      - --disable-custom-all-reduce
+      - --chunked-prefill-size
+      - "32768"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --disable-overlap-schedule
+      - --disable-prefill-cuda-graph
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --num-continuous-decode-steps
+      - "1"
+      - --enforce-disable-flashinfer-allreduce-fusion
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --max-running-requests
+      - "16"
+    extra_env:
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "1"
+      SGLANG_DSA_TOPK_NO_SIMT: "1"
+      SGLANG_DSA_DEQUANT_PAGED_FAST: "1"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+  # Doc 2.1.1 Zhenwu M890 FP8-Channelwise Prefill short sequence: single-node 8 devices TP8
+  fp8_prefill_short_tp8:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --prefill-attention-backend
+      - fa3
+      - --decode-attention-backend
+      - flashmla
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --num-continuous-decode-steps
+      - "1"
+      - --enforce-disable-flashinfer-allreduce-fusion
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --max-running-requests
+      - "16"
+      - --disable-prefill-cuda-graph
+    extra_env:
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+  # Doc 2.1.2 Zhenwu M890 FP8-Channelwise Decode: single-node 8 devices TP8 + MTP
+  fp8_decode_tp8:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-attention-mode
+      - decode
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+      - --prefill-attention-backend
+      - fa3
+      - --decode-attention-backend
+      - flashmla
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --num-continuous-decode-steps
+      - "1"
+      - --enforce-disable-flashinfer-allreduce-fusion
+      - --cuda-graph-max-bs-decode
+      - "40"
+      - --max-running-requests
+      - "128"
+      - --disable-prefill-cuda-graph
+    extra_env:
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+notes:
+  - All non-PD server cases from doc 2.1 Zhenwu M890 FP8-Channelwise; 2.1.1 Prefill long/short sequence and 2.1.2 Decode TP8+MTP.
+  - Removed from the doc per schema; --host/--port/--disable-radix-cache/--enable-metrics, cache-path env vars, and SGLANG_WARMUP_TIMEOUT.

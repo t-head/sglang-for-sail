@@ -1,0 +1,127 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: kimi-k3-mxfp4, tokenizer: kimi-k3-mxfp4}
+  hf_model_id: moonshotai/Kimi-K3
+  golden_model_key: kimi_k3_mxfp4_w4a16_810e
+  served_name: kimi-k3-810e-w4a16
+  topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+  external_env: [DG_USE_MOE_DYNAMIC_TILE]
+model:
+  model_id: moonshotai/Kimi-K3
+  base_args:
+    - --trust-remote-code
+    - --prefill-attention-backend
+    - fa3
+    - --decode-attention-backend
+    - flashmla
+    - --linear-attn-backend
+    - flashkda
+    - --dist-timeout
+    - "3600"
+    - --watchdog-timeout
+    - "3600"
+variants:
+  # Doc 3.1.3 PD disaggregation: Zhenwu 810E MXFP4-W4A16 (Prefill TP32-PP1 2 nodes x16, Decode TP32-EP32+DSpark 2 nodes x16)
+  default:
+    precision: mxfp4_w4a16
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 2, devices_per_node: 16, role: prefill}
+    args:
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --moe-runner-backend
+      - deep_gemm
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+      - --tp-size
+      - "32"
+      - --pp-size
+      - "1"
+      - --chunked-prefill-size
+      - "4096"
+      - --max-total-tokens
+      - "101024"
+      - --max-running-requests
+      - "96"
+      - --mem-fraction-static
+      - "0.98"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+    env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16: "1"
+      SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED: "1"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3600"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3600"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 2, devices_per_node: 16, role: decode}
+    args:
+      - --tp-size
+      - "32"
+      - --ep-size
+      - "32"
+      - --max-running-requests
+      - "128"
+      - --mem-fraction-static
+      - "0.9"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-draft-model-path
+      - RadixArk/Kimi-K3-DSpark
+      - --speculative-draft-attention-backend
+      - fa3
+      - --speculative-dspark-block-size
+      - "7"
+      - --enable-linear-replayssm-spec
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+    env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16: "1"
+      SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD: "0"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3600"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3600"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - Doc 3.1.3 Zhenwu 810E MXFP4-W4A16 PD disaggregation (Prefill TP32-PP1 2 nodes + Decode TP32-EP32+DSpark 2 nodes, 16 devices per node).
+  - The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and --disaggregation-transfer-backend mooncake, prefill --disaggregation-bootstrap-port {kv_port}, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added per schema.
+  - Removed from the doc per schema; --model-path/--served-model-name/--host/--port/--disable-radix-cache/--enable-metrics, SGLANG_WARMUP_TIMEOUT/PYTHONUNBUFFERED, and the disallowed-prefix GLOO_SOCKET_IFNAME/NCCL_SOCKET_IFNAME/DEEPEP_NUM_MAX_ICN_PEERS/DEEPEP_COMBINE_TOKEN_BALANCED env vars.
+  - The draft model path variable is written as the public HF repo RadixArk/Kimi-K3-DSpark.

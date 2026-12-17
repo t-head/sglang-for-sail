@@ -76,7 +76,9 @@ SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
-_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?)$")
+_810E_PRECISION_RE = re.compile(
+    r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16)$"
+)
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--dist-init-addr",
@@ -713,8 +715,8 @@ def _validate_hardware_precision(
     elif hardware == "zhenwu_810e":
         if not _810E_PRECISION_RE.fullmatch(prec):
             raise ValidationError(
-                f"{context}: hardware 'zhenwu_810e' only allows bf16 or int8 precision "
-                f"variants (e.g. w8a8_int8, w4a8_int8), got {prec!r}"
+                f"{context}: hardware 'zhenwu_810e' only allows bf16 or quantized int8 "
+                f"and mxfp4_w4a16 variants, got {prec!r}"
             )
 
 
@@ -1178,6 +1180,8 @@ _VERIFIED_MLA_CHECKPOINT_PREFIXES: tuple[str, ...] = (
     "t-head/deepseek-r1",
     "moonshotai/kimi-k2",
     "t-head/kimi-k2",
+    "moonshotai/kimi-k3",
+    "t-head/kimi-k3",
     "moonshotai/kimi-linear",
     "t-head/kimi-linear",
     "moonshotai/kimi-vl",
@@ -2136,7 +2140,12 @@ def _validate_resolved_topology_and_placeholders(
                 f"{context}: SGLang pd_decode requires effective --attn-cp-size 1 "
                 f"(and must not set --enable-prefill-cp), got {geom['attn_cp_size']}"
             )
-        if geom["is_dsa"] and geom["dcp_size"] > 1:
+        dsa_family = any(
+            isinstance(candidate, str)
+            and candidate.strip().lower().startswith(_DSA_MODEL_PREFIXES)
+            for candidate in (resolved.get("model_id"), resolved.get("hf_model_id"))
+        )
+        if dsa_family and geom["dcp_size"] > 1:
             raise ValidationError(
                 f"{context}: --dcp-size > 1 ({geom['dcp_size']}) is not supported with "
                 f"PD disaggregation on DeepSeek/GLM DSA models"
@@ -2675,6 +2684,13 @@ def _resolve_recipe_from_doc(
         raise ValidationError(
             f"{recipe_label}: light_perf requires model and tokenizer asset mappings"
         )
+    if var_blk.get("requires_assets_map") and include_runner_flags:
+        missing_assets = sorted(set(eff_assets.values()) - assets_map.keys())
+        if missing_assets:
+            raise ValidationError(
+                f"{recipe_label}: variant {eff_variant!r} requires local asset mapping for "
+                f"{', '.join(missing_assets)}; provide --assets-map with a quantized checkpoint"
+            )
     asset_name = eff_assets["model"]
     bound_hf_model_id = var_blk.get("hf_model_id") or ppu_blk.get("hf_model_id")
     hf_model_id = eff_identity["hf_model_id"]
@@ -2992,11 +3008,6 @@ def _validate_pd_disagg_pair(
                     f"{missing_ckpt!r} to admit pd_decode --dcp-size > 1 ({d_dcp}); "
                     f"logical model.model_id and attention-backend flags cannot stand "
                     f"alone as MLA evidence"
-                )
-            if p_geom["attn_cp_size"] > 1:
-                raise ValidationError(
-                    f"{context}: pd_decode --dcp-size > 1 ({d_dcp}) is incompatible "
-                    f"with pd_prefill --attn-cp-size > 1 ({p_geom['attn_cp_size']})"
                 )
             if p_geom["enable_kv_cache_sharding"]:
                 raise ValidationError(
@@ -3580,10 +3591,15 @@ def validate_serving_recipe_structure(
                 "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
+                "requires_assets_map",
             },
             required={"precision"},
             context=f"{context}.variants.{v_label}",
         )
+        if "requires_assets_map" in vcfg and type(vcfg["requires_assets_map"]) is not bool:
+            raise ValidationError(
+                f"{context}.variants.{v_label}.requires_assets_map must be a boolean"
+            )
         if "allow_shared_fields" in vcfg:
             shared = _check_str_list(
                 vcfg["allow_shared_fields"],
@@ -4894,6 +4910,7 @@ def _collect_all_recipe_flag_sets(
                 cache="enabled",
                 dummy_weights=True,
                 layer_override=2,
+                include_runner_flags=False,
             )
             fs_flags, _ = _validate_resolved_topology_and_placeholders(
                 fs_res, context=f"{recipe_path.name}:{hw}:fast_sanity_2l"
@@ -5169,7 +5186,7 @@ def validate_paths(
                     topo["kind"] == "single_node"
                     and topo["nodes"] == 1
                     and topo["devices_per_node"] == resolved_fast["ppu_count"]
-                    and resolved_fast["ppu_count"] in {1, 4, 8, 16}
+                    and resolved_fast["ppu_count"] in {1, 2, 4, 8, 16}
                 ):
                     default_810e_fast_policies.append(path.stem)
         else:

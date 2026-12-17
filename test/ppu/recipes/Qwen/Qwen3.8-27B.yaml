@@ -2,76 +2,116 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
-  assets: {model: qwen3.8-27b, tokenizer: qwen3.8-27b}
-  hf_model_id: Qwen/Qwen3.8-27B
+  assets: {model: qwen3.8-27b-fp8, tokenizer: qwen3.8-27b-fp8}
+  hf_model_id: Qwen/Qwen3.8-27B-FP8
+  golden_model_key: qwen3.8_27b_fp8
+  served_name: qwen3.8-27b-fp8
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
   topology: {kind: single_node, nodes: 1, devices_per_node: 2}
 model:
   model_id: Qwen/Qwen3.8-27B
   base_args: []
 variants:
+  # Doc M890 FP8 Decode TP1 (MAX_SIZE=64)
   default:
-    precision: bf16
+    precision: fp8
     hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
     extra_args:
       - --tp-size
-      - "2"
-      - --dtype
-      - bfloat16
-      - --context-length
-      - "16384"
-      - --disable-custom-all-reduce
-      - --trust-remote-code
+      - "1"
+      - --mem-fraction-static
+      - "0.95"
+      - --max-running-requests
+      - "64"
+      - --max-mamba-cache-size
+      - "68"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --attention-backend
+      - "fa3"
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --stream-interval
+      - "128"
+      - --reasoning-parser
+      - "qwen3"
+      - --speculative-algorithm
+      - "NEXTN"
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - "extra_buffer"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  # Doc 810E BF16 Decode TP2 (MAX_SIZE=32)
   bf16_810e:
     precision: bf16
     hardware: zhenwu_810e
-    allow_shared_fields: [hf_model_id]
-    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
-    assets: {model: qwen3.8-27b-810e-bf16, tokenizer: qwen3.8-27b-810e-bf16}
+    topology: {kind: single_node, nodes: 1, devices_per_node: 2}
+    assets: {model: qwen3.8-27b-bf16, tokenizer: qwen3.8-27b-bf16}
     hf_model_id: Qwen/Qwen3.8-27B
     golden_model_key: qwen3.8_27b_bf16
     served_name: qwen3.8-27b-810e-bf16
     extra_args:
-      - --trust-remote-code
       - --tp-size
-      - "1"
-      - --attention-backend
-      - "fa3"
+      - "2"
       - --mem-fraction-static
-      - "0.85"
+      - "0.95"
+      - --max-running-requests
+      - "32"
+      - --max-mamba-cache-size
+      - "36"
       - --page-size
       - "64"
-      - --dist-timeout
-      - "60000"
-      - --watchdog-timeout
-      - "60000"
-      - --soft-watchdog-timeout
-      - "60000"
-      - --log-level
-      - "info"
-      - --disable-custom-all-reduce
       - --disable-shared-experts-fusion
+      - --attention-backend
+      - "fa3"
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
       - --stream-interval
       - "128"
-      - --cuda-graph-max-bs-decode
-      - "128"
-      - --decode-log-interval
-      - "1"
       - --reasoning-parser
       - "qwen3"
+      - --speculative-algorithm
+      - "NEXTN"
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - "extra_buffer"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
 
 presets:
   light_perf_prefill:
     variants: [default, bf16_810e]
     remove_args:
-      - --context-length
-      - --dist-timeout
-      - --watchdog-timeout
-      - --soft-watchdog-timeout
-      - --log-level
       - --stream-interval
-      - --cuda-graph-max-bs-decode
-      - --decode-log-interval
       - --reasoning-parser
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --speculative-num-draft-tokens
+      - --mamba-radix-cache-strategy
+      - --mm-feature-transport
+      - --model-loader-extra-config
     args:
       - --attention-backend
       - fa3
@@ -90,15 +130,15 @@ presets:
   light_perf_decode:
     variants: [default, bf16_810e]
     remove_args:
-      - --context-length
-      - --dist-timeout
-      - --watchdog-timeout
-      - --soft-watchdog-timeout
-      - --log-level
       - --stream-interval
-      - --cuda-graph-max-bs-decode
-      - --decode-log-interval
       - --reasoning-parser
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --speculative-num-draft-tokens
+      - --mamba-radix-cache-strategy
+      - --mm-feature-transport
+      - --model-loader-extra-config
     args:
       - --attention-backend
       - fa3

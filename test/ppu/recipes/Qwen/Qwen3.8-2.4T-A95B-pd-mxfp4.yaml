@@ -1,0 +1,178 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: qwen3.8-2.4t-a95b-mxfp4-fp8, tokenizer: qwen3.8-2.4t-a95b-mxfp4-fp8}
+  hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+model:
+  model_id: Qwen/Qwen3.8-2.4T-A95B
+  base_args: []
+variants:
+  # Doc 2.1.3 PD disaggregation: Zhenwu M890 MXFP4-FP8 (Prefill TP16 2 nodes x8, Decode TP32 + AttnDP16 + EP32 4 nodes x8)
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 2, devices_per_node: 8, role: prefill}
+    args:
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --trust-remote-code
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --moe-dense-tp-size
+      - "1"
+      - --stream-interval
+      - "128"
+      - --reasoning-parser
+      - qwen3
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-eagle-topk
+      - "1"
+      - --weight-loader-prefetch-checkpoints
+      - --weight-loader-prefetch-num-threads
+      - "16"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+      - --disaggregation-mode
+      - prefill
+      - --tp-size
+      - "16"
+      - --mem-fraction-static
+      - "0.9"
+      - --max-running-requests
+      - "64"
+      - --max-mamba-cache-size
+      - "68"
+      - --speculative-num-steps
+      - "3"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      MC_TE_METRIC: "1"
+      MC_LOG_LEVEL: TRACE
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 4, devices_per_node: 8, role: decode}
+    args:
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --nnodes
+      - "4"
+      - --node-rank
+      - "{node_rank}"
+      - --trust-remote-code
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --page-size
+      - "64"
+      - --attention-backend
+      - fa3
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --moe-dense-tp-size
+      - "1"
+      - --stream-interval
+      - "128"
+      - --reasoning-parser
+      - qwen3
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-eagle-topk
+      - "1"
+      - --weight-loader-prefetch-checkpoints
+      - --weight-loader-prefetch-num-threads
+      - "16"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+      - --disaggregation-mode
+      - decode
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "16"
+      - --ep-size
+      - "32"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --moe-runner-backend
+      - deep_gemm
+      - --mem-fraction-static
+      - "0.8"
+      - --speculative-num-steps
+      - "2"
+      - --speculative-num-draft-tokens
+      - "3"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --enable-linear-replayssm-spec
+      - --chunked-prefill-size
+      - "8192"
+      - --max-running-requests
+      - "320"
+      - --max-mamba-cache-size
+      - "324"
+      - --cuda-graph-max-bs-decode
+      - "20"
+      - --disaggregation-transfer-backend
+      - mooncake
+    env:
+      MC_TE_METRIC: "1"
+      MC_LOG_LEVEL: TRACE
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_LOG_FORWARD_ITERS: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - Qwen3.8-2.4T-A95B best-practice doc 2.1.3 Zhenwu M890 MXFP4-FP8 PD disaggregation (Prefill TP16 2 nodes x8, Decode TP32 + AttnDP16 + EP32 4 nodes x8).
+  - The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and --disaggregation-transfer-backend mooncake, prefill --disaggregation-bootstrap-port {kv_port}, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added per schema.
+  - Removed from the doc per schema; --model-path/--host/--port/--disable-radix-cache/--enable-metrics and CUDA_VISIBLE_DEVICES.
