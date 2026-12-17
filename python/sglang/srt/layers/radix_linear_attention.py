@@ -92,6 +92,7 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        output_norm=None,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
         if (
@@ -113,11 +114,15 @@ class RadixLinearAttention(nn.Module):
                 device=mixed_qkv.device,
             )
             if is_in_breakable_cuda_graph() and _linear_extend_in_graph():
+                if output_norm is not None:
+                    raise ValueError(
+                        "Chunk output normalization fusion does not support static prefill Graph"
+                    )
                 _linear_attention_with_output_impl(
                     mixed_qkv, a, b, output, self, forward_batch
                 )
             else:
-                self._eager_linear_attention(mixed_qkv, a, b, output)
+                self._eager_linear_attention(mixed_qkv, a, b, output, output_norm)
             return output
 
         # Target verify rebuilds query_start_loc from the physical padded input,
@@ -130,7 +135,9 @@ class RadixLinearAttention(nn.Module):
             if should_trim_padded_extend
             else None
         )
-        if real_num_tokens is not None and real_num_tokens < mixed_qkv.shape[0]:
+        if output_norm is not None or (
+            real_num_tokens is not None and real_num_tokens < mixed_qkv.shape[0]
+        ):
             # DP synchronization may append physical rows beyond the logical varlen
             # layout; compute its real prefix, then restore the downstream shape.
             output = torch.empty(
@@ -145,6 +152,7 @@ class RadixLinearAttention(nn.Module):
                 output=output,
                 attention_layer=self,
                 forward_batch=forward_batch,
+                output_norm=output_norm,
             )
             return output
 
@@ -157,9 +165,11 @@ class RadixLinearAttention(nn.Module):
         )
 
     @eager_on_graph
-    def _eager_linear_attention(self, mixed_qkv, a, b, output):
+    def _eager_linear_attention(self, mixed_qkv, a, b, output, output_norm=None):
         forward_batch = get_forward_batch()
-        _linear_attention_with_output_impl(mixed_qkv, a, b, output, self, forward_batch)
+        _linear_attention_with_output_impl(
+            mixed_qkv, a, b, output, self, forward_batch, output_norm
+        )
 
 
 def _linear_attention_with_output_impl(
@@ -169,16 +179,51 @@ def _linear_attention_with_output_impl(
     output: torch.Tensor,
     attention_layer: RadixLinearAttention,
     forward_batch: ForwardBatch,
+    output_norm=None,
 ) -> None:
-    """Run linear attention on the real prefix and initialize physical padding."""
-    real_num_tokens = min(
-        forward_batch.global_num_token_non_padded_cpu, mixed_qkv.shape[0]
-    )
+    """Run the valid prefix, initialize padding and apply delegated normalization."""
+    real_num_tokens = forward_batch.global_num_token_non_padded_cpu
+    if real_num_tokens is None:
+        real_num_tokens = mixed_qkv.shape[0]
+    real_num_tokens = min(real_num_tokens, mixed_qkv.shape[0])
     if real_num_tokens == 0:
         # A fully masked batch (an idle DP rank) needs no attention or state
         # update, and GDN prefill kernels reject an empty varlen batch.
         output.zero_()
         return
+
+    backend = get_attn_backend()
+    norm_args = {}
+    if output_norm is not None:
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+
+        linear = (
+            backend.linear_attn_backend
+            if isinstance(backend, HybridLinearAttnBackend)
+            else backend
+        )
+        z, norm = output_norm
+        z = z[:real_num_tokens]
+        # Check semantics before reducing the norm object to weight and eps.
+        if (
+            isinstance(linear, GDNAttnBackend)
+            and norm.norm_before_gate
+            and norm.activation == "sigmoid"
+            and norm.group_size is None
+            and norm.bias is None
+            and linear.can_fuse_chunk_output_norm(
+                attention_layer,
+                forward_batch,
+                mixed_qkv[:real_num_tokens],
+                a.narrow(0 if a.ndim == 2 else 1, 0, real_num_tokens),
+                b.narrow(0 if b.ndim == 2 else 1, 0, real_num_tokens),
+                (z, norm.weight, norm.eps),
+            )
+        ):
+            norm_args["output_norm"] = (z, norm.weight, norm.eps)
 
     original_out_cache_loc = forward_batch.out_cache_loc
     # Keep the original ForwardBatch object and only narrow cache locations for
@@ -186,16 +231,20 @@ def _linear_attention_with_output_impl(
     forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
     logical_output = output[:, :real_num_tokens]
     try:
-        ret = get_attn_backend().forward(
+        ret = backend.forward(
             layer=attention_layer,
             forward_batch=forward_batch,
             mixed_qkv=mixed_qkv[:real_num_tokens],
             a=a.narrow(0 if a.ndim == 2 else 1, 0, real_num_tokens),
             b=b.narrow(0 if b.ndim == 2 else 1, 0, real_num_tokens),
             linear_attn_output=logical_output,
+            **norm_args,
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
+
+    if output_norm is not None and not norm_args:
+        ret = norm(ret.reshape(-1, ret.shape[-1]), z).view_as(logical_output)
 
     # FlashInfer GDN can write directly into the physical output's logical
     # prefix. Other backends return their own tensor and keep the copy fallback.

@@ -101,7 +101,10 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
-from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.radix_linear_attention import (
+    RadixLinearAttention,
+    _linear_extend_in_graph,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
@@ -113,7 +116,15 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -1060,11 +1071,32 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        owns_output_norm = (
+            envs.SGLANG_ENABLE_GDN_PREFILL_CHUNK_OUTPUT_NORM_FUSION.get()
+            and not envs.SGLANG_SAIL_PLA_CUDA.get()
+            and use_strided_prefill_z
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and (
+                (
+                    not is_in_prefill_graph_scope()
+                    and not torch.cuda.is_current_stream_capturing()
+                )
+                or (
+                    is_in_breakable_cuda_graph()
+                    and not is_in_full_prefill_graph()
+                    and not _linear_extend_in_graph()
+                )
+            )
+        )
+        # Eager callbacks fuse or fall back using the live batch on replay;
+        # static paths keep normalization in the model.
+        norm_args = {"output_norm": (z, self.norm)} if owns_output_norm else {}
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **norm_args,
         )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
@@ -1105,7 +1137,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             return self.out_proj(fp8)[0]
 
-        core_attn_out = self.norm(core_attn_out, z)
+        if not owns_output_norm:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(
             *core_attn_out.shape[:-2],

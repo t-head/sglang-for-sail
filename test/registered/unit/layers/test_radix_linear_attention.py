@@ -305,6 +305,209 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
 
         self.assertIs(forward_batch.out_cache_loc, original_out_cache_loc)
 
+    def test_norm_ownership_and_strided_z_for_real_prefix(self):
+        from sglang.srt.layers.attention.linear import gdn_backend
+
+        class Norm:
+            weight = torch.ones(4)
+            eps = 1e-6
+            norm_before_gate = True
+            activation = "sigmoid"
+            group_size = None
+            bias = None
+
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, x, z):
+                self.calls += 1
+                return x + z.reshape_as(x)
+
+        class Backend:
+            def __init__(self, fused):
+                self.fused = fused
+                self.calls = 0
+
+            def can_fuse_chunk_output_norm(self, layer, batch, x, a, b, output_norm):
+                z, _, _ = output_norm
+                self.assert_prefix(x, a, b, z)
+                return self.fused
+
+            @staticmethod
+            def assert_prefix(x, a, b, z):
+                assert x.shape[0] == a.shape[0] == b.shape[0] == z.shape[0] == 3
+                assert z.stride(0) == 12
+
+            def forward(self, *, mixed_qkv, a, b, linear_attn_output, **kwargs):
+                self.calls += 1
+                raw = torch.full_like(linear_attn_output, 5.0)
+                if "output_norm" in kwargs:
+                    z, _, _ = kwargs["output_norm"]
+                    self.assert_prefix(mixed_qkv, a, b, z)
+                    raw = raw + z.unsqueeze(0)
+                return raw
+
+        layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
+        for fused in (False, True):
+            for physical, real_count in ((3, None), (5, 3)):
+                backend, norm = Backend(fused), Norm()
+                original = torch.arange(physical)
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    global_num_token_non_padded_cpu=real_count,
+                    out_cache_loc=original,
+                )
+                z = torch.ones(physical, 3, 4)[:, 1:]
+                with (
+                    self.subTest(fused=fused, physical=physical),
+                    patch.object(gdn_backend, "GDNAttnBackend", Backend),
+                    patch.object(
+                        radix_linear_attention, "get_attn_backend", return_value=backend
+                    ),
+                ):
+                    output = layer(
+                        batch,
+                        torch.zeros(physical, 8),
+                        torch.zeros(physical, 2),
+                        torch.zeros(physical, 2),
+                        output_norm=(z, norm),
+                    )
+                torch.testing.assert_close(output[:, :3], torch.full((1, 3, 2, 4), 6.0))
+                torch.testing.assert_close(
+                    output[:, 3:], torch.zeros(1, physical - 3, 2, 4)
+                )
+                self.assertEqual(norm.calls, int(not fused))
+                self.assertEqual(backend.calls, 1)
+                self.assertIs(batch.out_cache_loc, original)
+
+    def test_bcg_eager_callback_rechecks_live_norm_eligibility(self):
+        from sglang.srt.layers.attention.linear import gdn_backend
+
+        class Norm:
+            weight = torch.ones(4)
+            eps = 1e-6
+            norm_before_gate = True
+            activation = "sigmoid"
+            group_size = None
+            bias = None
+
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, x, z):
+                self.calls += 1
+                return x + z.reshape_as(x)
+
+        class Backend:
+            fused = True
+            updates = 0
+
+            def can_fuse_chunk_output_norm(self, layer, batch, x, a, b, norm_args):
+                assert x.shape[0] == batch.global_num_token_non_padded_cpu
+                return self.fused
+
+            def forward(self, *, mixed_qkv, linear_attn_output, **kwargs):
+                self.updates += 1
+                raw = torch.full_like(linear_attn_output, 5.0)
+                if "output_norm" in kwargs:
+                    raw += kwargs["output_norm"][0].unsqueeze(0)
+                return raw
+
+        layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
+        backend, norm = Backend(), Norm()
+        z = torch.ones(5, 3, 4)[:, 1:]
+        output = torch.full((1, 5, 2, 4), float("nan"))
+        for real, fused, norm_calls, updates in (
+            (3, True, 0, 1),
+            (1, False, 1, 2),
+            (0, True, 1, 2),
+            (3, True, 1, 3),
+        ):
+            backend.fused = fused
+            original = torch.arange(5)
+            batch = SimpleNamespace(
+                global_num_token_non_padded_cpu=real, out_cache_loc=original
+            )
+            with (
+                self.subTest(real=real, fused=fused),
+                patch.object(gdn_backend, "GDNAttnBackend", Backend),
+                patch.object(
+                    radix_linear_attention, "get_attn_backend", return_value=backend
+                ),
+                patch.object(
+                    radix_linear_attention, "get_forward_batch", return_value=batch
+                ),
+            ):
+                layer._eager_linear_attention(
+                    torch.zeros(5, 8),
+                    torch.zeros(5, 2),
+                    torch.zeros(5, 2),
+                    output,
+                    (z, norm),
+                )
+            torch.testing.assert_close(
+                output[:, :real], torch.full((1, real, 2, 4), 6.0)
+            )
+            torch.testing.assert_close(output[:, real:], torch.zeros(1, 5 - real, 2, 4))
+            self.assertEqual(norm.calls, norm_calls)
+            self.assertEqual(backend.updates, updates)
+            self.assertIs(batch.out_cache_loc, original)
+
+    def test_fully_masked_norm_request_does_not_call_backend_or_norm(self):
+        layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=0,
+            out_cache_loc=torch.arange(5),
+        )
+
+        def norm(*args):
+            self.fail("An empty batch must not run normalization")
+
+        with patch.object(
+            radix_linear_attention,
+            "get_attn_backend",
+            side_effect=AssertionError("An empty batch must not run the backend"),
+        ):
+            output = layer(
+                batch,
+                torch.zeros(5, 8),
+                torch.zeros(5, 2),
+                torch.zeros(5, 2),
+                output_norm=(torch.zeros(5, 2, 4), norm),
+            )
+        torch.testing.assert_close(output, torch.zeros(1, 5, 2, 4))
+
+    def test_norm_owned_backend_failure_is_not_retried(self):
+        from unittest.mock import Mock
+
+        layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
+        original = torch.arange(5)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=3,
+            out_cache_loc=original,
+        )
+        norm = Mock(weight=torch.ones(4), eps=1e-6)
+        backend = _FailingAttentionBackend()
+        with (
+            patch.object(backend, "forward", wraps=backend.forward) as forward,
+            patch.object(
+                radix_linear_attention, "get_attn_backend", return_value=backend
+            ),
+            self.assertRaisesRegex(RuntimeError, "backend failure"),
+        ):
+            layer(
+                batch,
+                torch.zeros(5, 8),
+                torch.zeros(5, 2),
+                torch.zeros(5, 2),
+                output_norm=(torch.zeros(5, 2, 4), norm),
+            )
+        self.assertEqual(forward.call_count, 1)
+        norm.assert_not_called()
+        self.assertIs(batch.out_cache_loc, original)
+
     def test_padded_output_tail_is_initialized(self):
         for padded_num_tokens in (3, 5):
             with self.subTest(padded_num_tokens=padded_num_tokens):

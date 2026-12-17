@@ -46,6 +46,8 @@ class ForwardMetadata:
     query_start_loc_i64: Optional[torch.Tensor] = None
     mamba_cache_indices: torch.Tensor
     conv_block_table: Optional[torch.Tensor] = None
+    # Shared (request, local_chunk64) table for each Eager GDN forward.
+    gdn_prefill_chunk_indices: Optional[torch.Tensor] = None
     logical_num_tokens: Optional[int] = None
     # Trusted PLA offsets for an unpadded extend batch with live state slots.
     pla_prefill_host_offsets: Optional[tuple[int, ...]] = None

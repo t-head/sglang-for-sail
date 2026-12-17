@@ -68,6 +68,9 @@ def _layer():
 def _backend(conv_pool, ssm_pool):
     """The production backend on test pools: slot of request i is i + 1."""
     backend = GDNAttnBackend.__new__(GDNAttnBackend)
+    backend.fuse_prefill_conv_gates = False
+    backend.fuse_prefill_kkt_wu = False
+    backend.fuse_prefill_chunk_output_norm = False
     backend.state_pool = None
     cache = SimpleNamespace(conv=[conv_pool], temporal=ssm_pool)
     backend.req_to_token_pool = SimpleNamespace(
