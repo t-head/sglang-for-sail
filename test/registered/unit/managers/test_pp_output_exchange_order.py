@@ -34,7 +34,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
+def _posted_output_ops(
+    pp_rank, spec_relay, send_msg, recv_msg, *, last_stage_ordering=False, **server_args
+):
     """Device p2p ops one PP2 rank posts for one output exchange, in stream order.
 
     Fences on this rank's own forward show up as ("wait", "own-forward").
@@ -42,7 +44,10 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
     ops = []
     scheduler = SchedulerPPMixin()
     scheduler._pp_spec_relay = spec_relay
-    scheduler.pp_group = SimpleNamespace(is_first_rank=pp_rank == 0)
+    scheduler.pp_group = SimpleNamespace(
+        is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 1
+    )
+    scheduler.enable_pp_last_stage_stream_ordering = last_stage_ordering
     scheduler.launch_event = "own-forward"
     scheduler.pp_comm_stream_ctx = nullcontext()
     scheduler.schedule_stream = None
@@ -104,6 +109,15 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     )
                     streams[0].popleft()
                     streams[1].popleft()
+
+    def test_last_stage_ordering_fences_the_relay_before_sending_its_output(self):
+        with envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(True):
+            self.assertEqual(
+                _posted_output_ops(
+                    1, False, "output", "relay", last_stage_ordering=True
+                ),
+                [("wait", "own-forward"), ("recv", "relay"), ("send", "output")],
+            )
 
     def test_only_first_rank_fences_output_recv_on_its_forward(self):
         """With the fence on, rank 0 must not post its output recv before its own
