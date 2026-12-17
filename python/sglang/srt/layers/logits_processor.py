@@ -77,6 +77,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_npu,
     is_pin_memory_available,
+    is_sail,
     use_intel_amx_backend,
 )
 
@@ -245,6 +246,7 @@ class LogitsProcessorOutput:
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
+    verify_greedy_ids: Optional[torch.Tensor] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -785,6 +787,22 @@ class LogitsProcessor(nn.Module):
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
+            if (
+                is_sail()
+                and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1", "1") == "1"
+            ):
+                from sglang.kernels.ops.gemm.verify_greedy_top1 import try_head
+
+                greedy_head = try_head(self, pruned_states, lm_head, logits_metadata, sample_indices)
+                if greedy_head is not None:
+                    logits, greedy_ids = greedy_head
+                    return LogitsProcessorOutput(
+                        next_token_logits=logits,
+                        verify_greedy_ids=greedy_ids,
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
             if self.beam_trie_output_head is None:
