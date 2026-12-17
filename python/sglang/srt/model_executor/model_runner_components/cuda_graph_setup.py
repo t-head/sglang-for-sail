@@ -620,6 +620,15 @@ def capture_prefill_graph(
         )
         return result(eager_runner)
 
+    if current_platform.is_sail():
+        from sglang.srt.hardware_backend.sail.attention.minimax_sparse_backend import (
+            requires_eager_msa_prefill,
+        )
+
+        if requires_eager_msa_prefill(model_runner.attn_backend):
+            logger.info("Using eager prefill for SAIL MSA with an FP8 index cache.")
+            return result(eager_runner)
+
     # Resolve the decoder once. Some VLM wrappers (for example Kimi-VL)
     # expose it as ``language_model`` rather than ``model``.
     try:
