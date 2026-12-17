@@ -37,6 +37,7 @@ model:
     - --model-loader-extra-config
     - '{"enable_multithread_load":true,"num_threads":32}'
   base_env:
+    SGLANG_SAIL_PLA_CUDA: "1"
     HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
 variants:

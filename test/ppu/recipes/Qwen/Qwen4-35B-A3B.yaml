@@ -33,6 +33,7 @@ model:
     - bfloat16
     - --trust-remote-code
   base_env:
+    SGLANG_SAIL_PLA_CUDA: "1"
     HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
     SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
