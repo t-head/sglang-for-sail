@@ -1573,9 +1573,15 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _logical_to_physical(
-        logical_indices: torch.Tensor, metadata: QwenSparseAttnMetadata
+        logical_indices: torch.Tensor,
+        metadata: QwenSparseAttnMetadata,
+        query_sequence_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        sequence_ids = metadata.token_to_batch_idx.long()
+        sequence_ids = (
+            metadata.token_to_batch_idx
+            if query_sequence_ids is None
+            else query_sequence_ids
+        ).long()
         if sequence_ids.numel() != logical_indices.shape[0]:
             raise ValueError("QSA top-k rows do not match query rows")
         row_lengths = metadata.sequence_lengths.to(torch.int32).index_select(
@@ -1798,6 +1804,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         max_seqlen_q: int = 1,
         *,
         row_to_batch: Optional[torch.Tensor] = None,
+        query_row_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
@@ -1832,7 +1839,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Logical token indices -> physical pool slots, one row per query row.
         # Eager metadata owns the slot table; graph replay owns a persistent
         # request-pool mapping instead. Reuse both paths' row-length mask.
-        slots = self._logical_to_physical(topk_indices, metadata).contiguous()
+        query_sequence_ids = (
+            metadata.token_to_batch_idx.index_select(0, query_row_indices)
+            if query_row_indices is not None
+            else None
+        )
+        slots = self._logical_to_physical(
+            topk_indices, metadata, query_sequence_ids=query_sequence_ids
+        ).contiguous()
         total_slots, num_kv_heads, head_dim = k_buffer.shape
         output = flash_attn_with_kvcache(
             q=q.contiguous(),
@@ -1876,6 +1890,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        query_row_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -1895,6 +1910,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.kv_layers.layer(layer.layer_id).store(
                 layer, forward_batch.out_cache_loc, k, v
             )
+        if query_row_indices is not None:
+            q = q.index_select(0, query_row_indices)
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         num_output_rows = q.shape[0]
         num_valid_rows = topk_indices.shape[0]
@@ -1934,12 +1951,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         prefix_lens = [
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(
-                0, dtype=torch.int32
-            ),
-            (1, 0),
-        ).contiguous()
+        cu_seqlens_q = (
+            torch.arange(len(extend_lens) + 1, dtype=torch.int32, device=q.device)
+            if query_row_indices is not None
+            else F.pad(
+                forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(
+                    0, dtype=torch.int32
+                ),
+                (1, 0),
+            ).contiguous()
+        )
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
@@ -1959,26 +1980,47 @@ class QwenSparseAttnBackend(AttentionBackend):
                     metadata,
                     topk_indices,
                     cu_seqlens_q,
-                    max(extend_lens, default=1),
+                    1 if query_row_indices is not None else max(extend_lens, default=1),
+                    query_row_indices=query_row_indices,
                 )
                 return self._pad_extend_output(output, num_output_rows)
         if not any(prefix_lens) and fp4_kv is None:
-            output = sparse_gqa_fwd_interface_triton(
-                q.contiguous(),
-                k[:num_valid_rows].contiguous(),
-                v[:num_valid_rows].contiguous(),
-                max(sequence_lens, default=1),
-                topk_indices,
-                cu_seqlens_q,
-                layer.scaling,
-            )
+            if query_row_indices is None:
+                output = sparse_gqa_fwd_interface_triton(
+                    q.contiguous(),
+                    k[:num_valid_rows].contiguous(),
+                    v[:num_valid_rows].contiguous(),
+                    max(sequence_lens, default=1),
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
+            else:
+                metadata = self._resolve_metadata(forward_batch)
+                sequence_lens_tensor = metadata.sequence_lengths.to(dtype=torch.int32)
+                cu_seqlens_k = F.pad(
+                    sequence_lens_tensor.cumsum(0), (1, 0)
+                ).contiguous()
+                output = sparse_gqa_fwd_interface_triton_ck(
+                    q.contiguous(),
+                    k.contiguous(),
+                    v.contiguous(),
+                    topk_indices,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_q=1,
+                )
             return self._pad_extend_output(output, num_output_rows)
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
         k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
+        sequence_lens_tensor = (
+            self._resolve_metadata(forward_batch).sequence_lengths.to(dtype=torch.int32)
+            if query_row_indices is not None
+            else torch.tensor(sequence_lens, dtype=torch.int32, device=q.device)
         )
         if save_kv_cache and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn:
             metadata = self._resolve_metadata(forward_batch)
@@ -1997,7 +2039,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     cu_seqlens_q,
                     sequence_lens_tensor,
                     layer.scaling,
-                    max_q=max(extend_lens),
+                    max_q=1 if query_row_indices is not None else max(extend_lens),
                 )
                 return self._pad_extend_output(output, num_output_rows)
 
@@ -2037,6 +2079,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             cu_seqlens_k,
             sequence_lens_tensor,
             layer.scaling,
+            max_q=1 if query_row_indices is not None else None,
         )
         return self._pad_extend_output(output, num_output_rows)
 

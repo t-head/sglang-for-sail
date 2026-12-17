@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mem_cache_utils import routed
@@ -711,6 +712,268 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
     torch.testing.assert_close(padded, unpadded)
     assert padded.shape[0] == 15
     assert calls == {"token_rows": 15, "logical_rows": 15, "rope_rows": 15}
+
+
+def test_qsa_indexer_compact_queries_keep_full_key_update():
+    rows = torch.tensor([3, 5], dtype=torch.long)
+    calls = {}
+
+    def get_prefill_mqa_inputs(layer_id, logical_positions, query_sequence_ids):
+        calls.update(
+            scoring_positions=logical_positions.clone(),
+            scoring_requests=query_sequence_ids.clone(),
+        )
+        return (
+            torch.zeros(2, 1, 2),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([1, 2], dtype=torch.int32),
+            torch.tensor([4, 2], dtype=torch.int32),
+        )
+
+    metadata = SimpleNamespace(
+        token_to_kv_pool=None,
+        compress_member_rows=None,
+        decode_logical_positions=None,
+        pending_ring_slots=None,
+        get_token_to_batch_idx=lambda: torch.tensor(
+            [0, 0, 0, 0, 1, 1], dtype=torch.int32
+        ),
+        prefill_max_row_keys=lambda *_: None,
+        get_prefill_mqa_inputs=get_prefill_mqa_inputs,
+    )
+
+    def update_key_state_and_compress(
+        token_k, logical_positions, rope_positions, metadata, **kwargs
+    ):
+        calls.update(
+            cache_keys=token_k.clone(),
+            cache_positions=logical_positions.clone(),
+        )
+
+    indexer = SimpleNamespace(
+        layer_id=0,
+        project_qk=lambda hidden, rope_positions, **kwargs: (
+            hidden.reshape(-1, 1, 2),
+            hidden.reshape(-1, 1, 2),
+            False,
+        ),
+        _pending_ring_slots=lambda metadata, logical_positions, is_extend: torch.zeros(
+            logical_positions.numel(), dtype=torch.long
+        ),
+        update_key_state_and_compress=update_key_state_and_compress,
+        select_prefill_tokens=lambda q, *args, **kwargs: q.squeeze(1),
+    )
+    indexer._forward_impl = MethodType(QSAIndexer._forward_impl, indexer)
+    positions = torch.arange(6, dtype=torch.long)
+    hidden = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+    forward_batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        positions=positions,
+        out_cache_loc=torch.arange(6, dtype=torch.int32),
+    )
+
+    actual = QSAIndexer.forward_cuda(
+        indexer,
+        hidden,
+        positions,
+        forward_batch,
+        metadata,
+        query_row_indices=rows,
+    )
+
+    torch.testing.assert_close(actual, hidden.index_select(0, rows))
+    torch.testing.assert_close(calls["cache_keys"], hidden.reshape(6, 1, 2))
+    torch.testing.assert_close(calls["cache_positions"], positions)
+    torch.testing.assert_close(calls["scoring_positions"], positions[rows])
+    assert calls["scoring_requests"].tolist() == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "prefix_lens,cache_dtype",
+    [
+        ([0, 0], torch.bfloat16),
+        ([7, 3], torch.bfloat16),
+        ([7, 3], torch.float8_e4m3fn),
+    ],
+)
+def test_qsa_compact_extend_uses_full_current_kv(monkeypatch, prefix_lens, cache_dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    if cache_dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (
+        8,
+        9,
+    ):
+        pytest.skip("requires FP8")
+    monkeypatch.setattr(
+        qsa_backend_module.envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN, "get", lambda: False
+    )
+    torch.manual_seed(41)
+    lengths = [4, 2]
+    case = _qsa_prefix_case(cache_dtype, prefix_lens, lengths)
+    case.backend.forward_metadata.is_cuda_graph = False
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        out_cache_loc=case.out_cache_loc,
+        req_pool_indices=torch.tensor(
+            case.req_indices, dtype=torch.int32, device="cuda"
+        ),
+        extend_seq_lens=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=lengths,
+        seq_lens_cpu=case.seq_lens,
+    )
+    q = torch.randn(sum(lengths), 4, 64, dtype=torch.bfloat16, device="cuda")
+    positions = torch.cat(
+        [torch.arange(p, n) for p, n in zip(prefix_lens, case.seq_lens)]
+    )
+    topk = _qsa_selection(positions, width=16)
+    rows = batch.extend_seq_lens.cumsum(0) - 1
+    paged_limits = []
+
+    def paged(*args, **kwargs):
+        paged_limits.append(kwargs["max_q"])
+        return sparse_gqa_paged_prefill_triton(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_backend_module, "sparse_gqa_paged_prefill_triton", paged)
+
+    def run(compact):
+        # Poison the write targets before each call so the compact pass cannot
+        # accidentally reuse the preceding full pass's current-chunk rows.
+        for cache in (case.k_cache, case.v_cache):
+            cache.view(torch.uint8)[case.out_cache_loc] = 0
+        out = case.backend.forward_extend(
+            q,
+            case.new_k,
+            case.new_v,
+            case.layer,
+            batch,
+            topk_indices=topk[rows] if compact else topk,
+            query_row_indices=rows if compact else None,
+        )
+        for cache, expected in ((case.k_cache, case.new_k), (case.v_cache, case.new_v)):
+            torch.testing.assert_close(
+                cache.view(torch.uint8)[case.out_cache_loc],
+                expected.to(cache_dtype).view(torch.uint8),
+                rtol=0,
+                atol=0,
+            )
+        return out
+
+    full = run(False)
+    compact = run(True)
+    torch.testing.assert_close(compact, full[rows], rtol=0, atol=0)
+    if cache_dtype == torch.float8_e4m3fn:
+        assert paged_limits == [max(lengths), 1]
+
+
+def test_qsa_compact_fa3_maps_rows_to_original_requests(monkeypatch):
+    captured = {}
+
+    def fake_fa3(**kwargs):
+        captured.update(kwargs)
+        return torch.zeros_like(kwargs["q"])
+
+    monkeypatch.setattr(
+        qsa_backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", lambda: fake_fa3
+    )
+    metadata = SimpleNamespace(
+        sequence_lengths=torch.tensor([4, 2], dtype=torch.int32),
+        token_to_batch_idx=torch.tensor([0, 0, 0, 0, 1, 1], dtype=torch.int32),
+        token_slot_table=torch.tensor([[0, 1, 2, 3], [4, 5, 0, 0]]),
+        is_cuda_graph=False,
+    )
+    q = torch.zeros(2, 1, 256, dtype=torch.bfloat16)
+    kv = torch.zeros(8, 1, 256, dtype=q.dtype)
+    topk = torch.tensor([[3, -1], [1, -1]], dtype=torch.int32)
+    rows = torch.tensor([3, 5], dtype=torch.long)
+
+    output = QwenSparseAttnBackend()._forward_fa3_qsa_sparse(
+        q,
+        kv,
+        kv,
+        SimpleNamespace(scaling=1 / 16),
+        metadata,
+        topk,
+        torch.tensor([0, 1, 2], dtype=torch.int32),
+        1,
+        query_row_indices=rows,
+    )
+
+    expected_slots = torch.tensor([[3, -1], [5, -1]], dtype=torch.int32).unsqueeze(1)
+    torch.testing.assert_close(captured["page_table"], expected_slots)
+    assert captured["cache_seqlens"] is metadata.sequence_lengths
+    assert output.shape == (2, 256)
+
+
+def test_qsa_dynamic_fp8_preserves_full_batch_quantization():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires FP8")
+    from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+    from sglang.srt.models.qwen4_exp import _supports_terminal_qsa_quantization
+
+    # The largest activation belongs to a row that would be dropped.
+    x = (
+        torch.arange(1, 7, dtype=torch.bfloat16, device="cuda")[:, None]
+        .expand(-1, 128)
+        .contiguous()
+    )
+    x[0] = 4096
+    lengths = torch.tensor([4, 2], dtype=torch.int32, device=x.device)
+    rows = lengths.cumsum(0) - 1
+    compact = _supports_terminal_qsa_quantization(
+        Fp8Config(activation_scheme="dynamic")
+    )
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens=lengths,
+        model_output_pruned_to_last=compact,
+    )
+
+    def quantize(values):
+        q, scale = scaled_fp8_quant(values)
+        return q.float() * scale
+
+    expected = quantize(x)[rows]
+    assert not torch.equal(quantize(x[rows]), expected)
+    output = quantize(x[rows] if compact else x)
+    actual = LogitsProcessor._get_pruned_states(None, output, None, None, metadata)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_qsa_pruned_model_output_skips_full_prefill_last_index():
+    hidden_states = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens=torch.tensor([4, 2], dtype=torch.int32),
+        model_output_pruned_to_last=True,
+    )
+
+    pruned, before_norm, aux, sample_indices, input_indices, token_to_seq = (
+        LogitsProcessor._get_pruned_states(None, hidden_states, None, None, metadata)
+    )
+
+    assert pruned is hidden_states
+    assert before_norm is None and aux is None
+    assert sample_indices is None and input_indices is None
+    assert token_to_seq == []
+
+
+def test_pruned_logits_select_only_full_length_auxiliary_rows():
+    hidden = torch.randn(2, 4)
+    full = torch.randn(6, 4)
+    metadata = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens=torch.tensor([4, 2], dtype=torch.int32),
+        model_output_pruned_to_last=True,
+    )
+
+    def prune(aux):
+        return LogitsProcessor._get_pruned_states(None, hidden, None, aux, metadata)[2]
+
+    torch.testing.assert_close(prune(full), full[[3, 5]])
+    mixed = prune([full, hidden])
+    torch.testing.assert_close(mixed[0], full[[3, 5]])
+    assert mixed[1] is hidden
 
 
 def test_qsa_cuda_extend_ignores_dp_attention_padding(monkeypatch):
@@ -2176,6 +2439,7 @@ def _qsa_prefix_case(cache_dtype, prefix_lens, extend_lens, *, heads=(4, 2), dim
         v_cache[loc.long()] = v.reshape(-1, num_kv_heads, dim).to(cache_dtype)
 
     pool = SimpleNamespace(
+        get_kv_buffer=lambda layer_id: (k_cache, v_cache),
         set_kv_buffer=store,
         get_key_buffer=lambda layer_id: k_cache,
         get_value_buffer=lambda layer_id: v_cache,
