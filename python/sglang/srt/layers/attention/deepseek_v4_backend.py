@@ -3392,6 +3392,9 @@ class DeepseekV4AttnBackend(
             query_pos = request_layout.pos.to(torch.int32)
         if query_pos.shape[0] < num_qo_tokens:
             query_pos = _pad_tensor_to_size(query_pos, num_qo_tokens, value=0)
+        # SAIL MegaAttention gets [window | top-k] column order for L2
+        # locality; other platforms keep the default [top-k | window] layout.
+        swa_first = get_platform().is_sail and self.mega_attn
         return SparsePrefillChunkCache.build(
             seq_lens=forward_batch.seq_lens.to(torch.int32),
             extend_seq_lens=extend_seq_lens.to(torch.int32),
@@ -3408,6 +3411,7 @@ class DeepseekV4AttnBackend(
             total_swa=total_swa,
             request_window_layout=request_layout,
             query_lens_cpu=query_lens_cpu,
+            swa_first=swa_first,
         )
 
     @staticmethod

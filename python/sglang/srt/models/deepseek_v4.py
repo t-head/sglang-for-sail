@@ -2100,7 +2100,10 @@ class MQALayer(MqaAttentionBase):
                     self, q, y, y_sf, attn_sink
                 )
                 return deepgemm_mxfp8_linear_input(y, y_sf)
-            o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
+            if self._v41f_tail_output_enabled(rows):
+                o = q.new_empty((rows, 5120))
+            else:
+                o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
             bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)
             return o
         return self._mega_core(
@@ -2109,6 +2112,15 @@ class MQALayer(MqaAttentionBase):
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
         return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+
+    def _v41f_tail_output_enabled(self, rows: int) -> bool:
+        return (
+            get_platform().is_sail
+            and self._v41f_o_weight is not None
+            and self.attn_tp_size == 1
+            and in_replay_tail_graph()
+            and 0 < rows <= 262143
+        )
 
     def _mega_core(
         self,
@@ -2144,11 +2156,17 @@ class MQALayer(MqaAttentionBase):
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
         # The attention kernel returns inverse-rotated, quantized context.
+        v41f_direct_out = (
+            isinstance(out, torch.Tensor)
+            and out.ndim == 2
+            and out.shape == (rows, 5120)
+            and out.dtype == torch.bfloat16
+            and out.is_contiguous()
+        )
         if (
             self._v41f_o_weight is not None
             and self.attn_tp_size == 1
-            and out is None
-            and allow_mxfp8_output
+            and ((out is None and allow_mxfp8_output) or v41f_direct_out)
             and 0 < rows <= 262143
             and o_fp8.shape == (rows, 8, 4096)
             and o_fp8.dtype == torch.float8_e4m3fn
@@ -2159,7 +2177,7 @@ class MQALayer(MqaAttentionBase):
         ):
             import deep_gemm
 
-            y = q.new_empty((rows, 5120))
+            y = out if v41f_direct_out else q.new_empty((rows, 5120))
             deep_gemm.experimental.v41f_wv_o_proj(
                 (o_fp8, o_s.view(rows, 8, 1)),
                 self.mega_wo_a,
@@ -2168,6 +2186,15 @@ class MQALayer(MqaAttentionBase):
             )
             self._log_v41f_projection("v41f_wv_o_proj", forward_batch)
             return y
+        if v41f_direct_out:
+            wo_a = _fp8_wo_a_einsum(
+                o_fp8, o_s, *self.mega_wo_a, recipe=self.mega_wo_a_recipe
+            )
+            out.copy_(self._project_wo_b(wo_a, False))
+            self._log_v41f_projection(
+                "v41f_wv_o_proj", forward_batch, fallback="tail output contract"
+            )
+            return out
         if isinstance(out, tuple):
             y, y_sf = out
             _fp8_wo_a_einsum(
