@@ -868,9 +868,17 @@ def prewarm_mhc_pre(
     if max_num_tokens is None or max_num_tokens <= 0:
         # Chunked prefill disabled: bound by the prefill token budget.
         max_num_tokens = schedule.max_prefill_tokens
-    buckets = get_mhc_pre_token_count_representatives(
-        max_num_tokens, hc_mult * hidden_size
-    )
+    if use_sail_mhc_split_k(hc_mult, hidden_size):
+        # TileLang specializes on the split count and hidden block, not M.
+        # Compile both sides of the 2048-row cutoff without allocating a
+        # full prefill chunk for every model-parallel rank.
+        buckets = (min(64, max_num_tokens),)
+        if max_num_tokens > 2048:
+            buckets += (2049,)
+    else:
+        buckets = get_mhc_pre_token_count_representatives(
+            max_num_tokens, hc_mult * hidden_size
+        )
 
     logger.info("DeepSeek V4 MHC prenorm prewarm: %d n_splits buckets", len(buckets))
     with torch.inference_mode():
@@ -1070,7 +1078,7 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             T.pdl_trigger()
 
 
-def _sail_mhc_split_k(hc_mult: int, hidden_size: int) -> bool:
+def use_sail_mhc_split_k(hc_mult: int, hidden_size: int) -> bool:
     return (
         hc_mult == 4
         and hidden_size == 4096
@@ -1166,7 +1174,7 @@ def mhc_pre(
         gemm_last_dim = hc_mult3
         big_fuse_n_splits = n_splits
     else:
-        if num_tokens <= 2048 or _sail_mhc_split_k(hc_mult, hidden_size):
+        if num_tokens <= 2048 or use_sail_mhc_split_k(hc_mult, hidden_size):
             assert n_splits == 1
             if num_tokens > 2048:
                 # On SM89 the longer prefill grid needs fewer K partitions.
@@ -1759,7 +1767,7 @@ def mhc_fused_post_pre(
     # The scalar-FMA kernel wins only for small batches where launch
     # overhead dominates; beyond the threshold DeepGEMM's tensor-core path wins.
     fma_token_threshold = 32
-    if num_tokens > fma_token_threshold and _sail_mhc_split_k(hc_mult, hidden_size):
+    if num_tokens > fma_token_threshold and use_sail_mhc_split_k(hc_mult, hidden_size):
         # SAIL does not use the TF32 DeepGEMM path. The unsplit fallback
         # launches only two CTAs at 64 rows. Reuse the standalone TileLang
         # split-K projection and its reduction, including optional RMSNorm.
