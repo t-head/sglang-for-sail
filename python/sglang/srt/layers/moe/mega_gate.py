@@ -23,8 +23,6 @@ from sglang.srt.utils.log_utils import print_info_once
 
 _is_sail = is_sail()
 _FALLBACK_MSG = "MegaGate fallback: the regular router keeps routing"
-# DeepGEMM bf16_mega_gate scores one token block per launch.
-_MEGA_GATE_MAX_ROWS = 2048
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
 
@@ -135,18 +133,16 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     if forward_batch is None:
         print_info_once(_FALLBACK_MSG)
         return False
-    # Prefill, decode and verify; draft extend keeps the regular router.
+    # Prefill, decode and verify; draft extend keeps the regular router. The
+    # DeepGEMM kernel covers every row count up to kNumMaxTokens (1 << 20), so
+    # SAIL no longer truncates prefill/mixed batches.
     mode = forward_batch.forward_mode
     if mode.is_idle():
         return False
-    max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
-    if _is_sail:
-        max_rows = min(max_rows, _MEGA_GATE_MAX_ROWS)
-    supported_mode = (
-        (mode.is_decode() or mode.is_target_verify())
-        if _is_sail
-        else (mode.is_decode() or mode.is_extend())
+    max_rows = min(
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(), 1 << 20
     )
+    supported_mode = mode.is_decode() or mode.is_extend()
     use_mega_gate = (
         supported_mode
         and moe.mega_gate_supported
