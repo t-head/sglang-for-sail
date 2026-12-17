@@ -248,6 +248,108 @@ class TestWarmupMemory(CustomTestCase):
         self.assertEqual(len(preprocess_peaks), 1)
         self.assertLessEqual(preprocess_peaks[0], 1 << 30)
 
+    def test_fused_grouped_warmup_propagates_topk(self):
+        """Fused MoE warmup must pass runtime top_k so moe_align_single_block<TOP_K> compiles."""
+        m, n, k, num_groups, top_k = 4, 192, 256, 16, 8
+        align_shapes = []
+        out_shapes = []
+
+        def fake_align(lhs, rhs, topk_ids, **kwargs):
+            align_shapes.append(tuple(topk_ids.shape))
+            return ((), None, None, None, None, None, None)
+
+        def fake_gemm(*args, **kwargs):
+            out_shapes.append(tuple(args[2].shape))
+
+        native = SimpleNamespace(
+            preprocess_mxfp4_scales=lambda scales: scales.clone(),
+            moe_align_block_size=fake_align,
+            m_grouped_gemm_fp4_fp4_bf16_nt_fused=fake_gemm,
+            m_grouped_gemm_fp8_fp8_bf16_nt_fused=fake_gemm,
+            m_grouped_gemm_int8_int8_bf16_nt_fused=fake_gemm,
+            m_grouped_gemm_bf16_bf16_bf16_nt_fused=fake_gemm,
+            m_grouped_gemm_w4a16_fused=fake_gemm,
+        )
+        fused_kernels = (
+            DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_FUSED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_FUSED_CHANNEL,
+            DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_FUSED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16_FUSED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_FUSED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_MMA_FUSED,
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_VALU_FUSED,
+        )
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(compile_utils, "deep_gemm", native, create=True)
+            )
+            for name in ("empty", "ones", "zeros", "full", "randint"):
+                factory = getattr(torch, name)
+                stack.enter_context(
+                    patch.object(
+                        torch, name, side_effect=_allocate_on_meta(factory)
+                    )
+                )
+            for kernel_type in fused_kernels:
+                align_shapes.clear()
+                out_shapes.clear()
+                executor = _BaseWarmupExecutor.create(
+                    kernel_type,
+                    max_m=16,
+                    n=n,
+                    k=k,
+                    num_groups=num_groups,
+                    top_k=top_k,
+                )
+                budget_gib = _BaseWarmupExecutor.get_memory_requirement(
+                    kernel_type,
+                    max_m=16,
+                    n=n,
+                    k=k,
+                    num_groups=num_groups,
+                    top_k=top_k,
+                )
+                allocated_bytes = _storage_bytes(
+                    *(
+                        t
+                        for t in vars(executor).values()
+                        if isinstance(t, torch.Tensor)
+                    )
+                )
+                self.assertGreaterEqual(budget_gib * (1 << 30), allocated_bytes)
+                executor.execute(m)
+                self.assertEqual(align_shapes, [(m, top_k)])
+                self.assertEqual(out_shapes, [(m * top_k, n)])
+
+        # Entrypoint must infer top_k from out.shape[0] // m and pass it to the hook.
+        seen_kwargs = []
+
+        def capture_hook(*args, **kwargs):
+            seen_kwargs.append(kwargs)
+            return nullcontext()
+
+        with (
+            patch.object(entrypoint, "_is_sail", True),
+            patch.object(entrypoint, "deep_gemm", native, create=True),
+            patch.object(
+                compile_utils, "deep_gemm_execution_hook", side_effect=capture_hook
+            ),
+        ):
+            lhs_fp4 = (
+                torch.empty((m, k // 2), dtype=torch.uint8, device="meta"),
+                torch.empty((m, k // 32), dtype=torch.uint16, device="meta"),
+            )
+            rhs_fp4 = (
+                torch.empty((num_groups, n, k // 2), dtype=torch.uint8, device="meta"),
+                torch.empty((num_groups, n, k // 32), dtype=torch.uint8, device="meta"),
+            )
+            out_fp4 = torch.empty((m * top_k, n), dtype=torch.bfloat16, device="meta")
+            entrypoint.grouped_gemm_nt_f4f4bf16_fused(
+                lhs_fp4, rhs_fp4, out_fp4, None, None, None, None, ()
+            )
+        self.assertEqual(seen_kwargs, [{"top_k": top_k}])
+
 
 class TestInt8Int4Contracts(CustomTestCase):
     def test_masked_wrapper_returns_overlap_metadata(self):
