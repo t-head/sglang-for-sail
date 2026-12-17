@@ -614,6 +614,37 @@ class TestSkipPrefilledInputs(CustomTestCase):
         r._copy_replay_inputs(self._batch())
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
 
+    def test_draft_ids_alias_only_a_private_matching_target_slot(self):
+        r = self._runner()
+        r.max_bs, r.captured_req_width = 2, 4
+        self.assertIsNone(r.dspark_verify_ids_output(2, 4))
+        r._private_ppu_verify_ids = True
+        self.assertIsNone(r.dspark_verify_ids_output(1, 4))
+        self.assertIsNone(r.dspark_verify_ids_output(2, 3))
+        view = r.dspark_verify_ids_output(2, 4)
+        self.assertEqual(view.shape, (2, 4))
+        self.assertEqual(view.data_ptr(), r.buffers.input_ids.data_ptr())
+        self.assertTrue(r._verify_ids_already_in_place(view.flatten()[:3], 3))
+        self.assertFalse(r._verify_ids_already_in_place(view.flatten()[1:4], 3))
+        self.assertFalse(r._verify_ids_already_in_place(view.flatten()[:3].clone(), 3))
+
+    def test_replay_copies_positions_but_not_in_place_ids(self):
+        r, fb = self._runner(), self._batch()
+        r._private_ppu_verify_ids = True
+        r.buffers.input_ids[:3].copy_(fb.input_ids)
+        fb.input_ids = r.buffers.input_ids[:3]
+        copy = torch.Tensor.copy_
+        destinations = []
+
+        def record_copy(dst, src):
+            destinations.append(dst.data_ptr())
+            return copy(dst, src)
+
+        with mock.patch.object(torch.Tensor, "copy_", record_copy):
+            r._copy_replay_inputs(fb)
+        self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+        self.assertEqual(destinations, [r.buffers.positions.data_ptr()])
+
 
 class _RecordingGlue(mod.MetadataGlueGraph):
     """SGLang's glue graph, with each key either captured or not yet."""

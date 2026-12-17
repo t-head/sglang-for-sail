@@ -2239,6 +2239,13 @@ class ModelRunner:
                     )
                 return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
+            if forward_batch.forward_mode.is_target_verify() and getattr(
+                self.decode_cuda_graph_runner, "ppu_early_verify_b64", False
+            ):
+                # With deferred Verify planning an eager fallback never reaches
+                # load_batch, which normally consumes or discards the staged work.
+                self.decode_cuda_graph_runner.discard_ppu_early_verify_metadata()
+
             # DP / MLP-sync padding + attn-tp normalization. Only the decode
             # cuda-graph path above pre-pads its static buffers and returns
             # early; the prefill cuda graph and the eager forward both run the

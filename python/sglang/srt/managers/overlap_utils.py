@@ -6,13 +6,17 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 import msgspec
 import torch
 
-from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
+from sglang.kernels.ops.speculative.gather_spec_extras import (
+    gather_seq_lens_and_bonus,
+    gather_spec_extras,
+    scatter_seq_lens_and_bonus,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -312,6 +316,7 @@ class FutureMap:
     """
 
     _relay = None
+    _fused_relay_b64 = False
 
     def __init__(
         self,
@@ -391,6 +396,14 @@ class FutureMap:
             tuple[torch.Tensor, RelayPayload, EagleDraftInput]
         ] = None
         self._relay: Optional[FutureRelayBuffers] = None
+        self._fused_relay_b64 = (
+            envs.SGLANG_EXPERIMENT_PPU_DSPARK_FUSED_RELAY_B64.get()
+            and is_sail()
+            and spec_algo.is_dspark()
+        )
+        self._early_bonus_write: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._ready_pair_indices: Optional[torch.Tensor] = None
+        self._gathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         if (
             _offered_relay is not None
             and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
@@ -618,7 +631,18 @@ class FutureMap:
             if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
         else:
-            draft_input.bonus_tokens = self.output_tokens_buf[indices]
+            pregathered = self._gathered_bonus if self._fused_relay_b64 else None
+            if self._fused_relay_b64:
+                self._gathered_bonus = None
+            if pregathered is not None and pregathered[0] is indices:
+                bonus = pregathered[1]
+                if bonus.device.type != "cpu":
+                    bonus.record_stream(
+                        torch.get_device_module(self.device).current_stream()
+                    )
+                draft_input.bonus_tokens = bonus
+            else:
+                draft_input.bonus_tokens = self.output_tokens_buf[indices]
         if self.need_hidden_states and not self.need_topk:
             draft_input.hidden_states = self.hidden_states_buf[indices]
         if draft_input.future_dsa_topk_indices_available:
@@ -637,6 +661,8 @@ class FutureMap:
         """Write only output_tokens_buf rows; for relays carrying no draft
         extras (stash() would lazy-init the spec bufs from the payload)."""
         self.flush_deferred_relay()
+        if self._fused_relay_b64:
+            self._clear_relay_pair()
         self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
@@ -690,6 +716,10 @@ class FutureMap:
         # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
         # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
         # opt out take the GPU-only path below. A private D2H stream overlaps the copy.
+        ready_indices = None
+        if self._fused_relay_b64:
+            ready_indices, self._ready_pair_indices = self._ready_pair_indices, None
+            self._gathered_bonus = None
         draft_input = batch.spec_info
         if draft_input is None:
             return
@@ -710,7 +740,21 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
-        batch.seq_lens = self.new_seq_lens_buf[fi]
+        if (
+            fi is ready_indices
+            and self.publish_ready is not None
+            and batch.forward_mode.is_decode()
+            and batch.prefill_input_ids_cpu is None
+            and batch.mix_running_indices is None
+            and not draft_input.future_dsa_topk_indices_available
+            and self._can_fuse_relay_pair()
+        ):
+            batch.seq_lens, bonus = gather_seq_lens_and_bonus(
+                fi, self.new_seq_lens_buf, self.output_tokens_buf
+            )
+            self._gathered_bonus = (fi, bonus)
+        else:
+            batch.seq_lens = self.new_seq_lens_buf[fi]
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
@@ -746,17 +790,53 @@ class FutureMap:
             # mirror is not poisoned.
             _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
 
+    def _clear_relay_pair(self) -> None:
+        self._early_bonus_write = None
+        self._ready_pair_indices = None
+        self._gathered_bonus = None
+
+    def _can_fuse_relay_pair(self) -> bool:
+        return (
+            self._fused_relay_b64
+            and not self.relay_bypass
+            and self._deferred_relay is None
+            and self._relay is None
+            and not self.needs_cpu_seq_lens
+            and not self.needs_confidence_relay
+            and not self.need_topk
+            and not self.need_hidden_states
+            and self.draft_probs_buf is None
+            and self.dsa_topk_indices_buf is None
+        )
+
     def publish(
         self,
         future_indices: torch.Tensor,
         new_seq_lens: torch.Tensor,
         confidence: Optional[torch.Tensor] = None,
+        *,
+        bonus_tokens: Optional[torch.Tensor] = None,
     ) -> None:
         indices = future_indices
+        if self._fused_relay_b64:
+            self._clear_relay_pair()
         if indices.shape[0] == 0:
             return  # DP idle
         relay = self._relay
-        if relay is not None and new_seq_lens is relay.published_seq_lens:
+        if (
+            bonus_tokens is not None
+            and indices.shape == new_seq_lens.shape == bonus_tokens.shape == (64,)
+            and self._can_fuse_relay_pair()
+        ):
+            scatter_seq_lens_and_bonus(
+                indices,
+                new_seq_lens,
+                bonus_tokens,
+                self.new_seq_lens_buf,
+                self.output_tokens_buf,
+            )
+            self._early_bonus_write = (indices, bonus_tokens)
+        elif relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None
         else:
             self.new_seq_lens_buf[indices] = new_seq_lens.to(
@@ -783,6 +863,10 @@ class FutureMap:
 
     def _stash(self, future_indices: torch.Tensor, payload: RelayPayload) -> None:
         indices = future_indices
+        early_write = None
+        if self._fused_relay_b64:
+            early_write = self._early_bonus_write
+            self._clear_relay_pair()
         if indices.shape[0] == 0:
             # DP idle: payload is empty stub; lazy-init shape peek would IndexError.
             return
@@ -794,7 +878,15 @@ class FutureMap:
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
         relay = self._relay
-        if relay is not None and payload.bonus_tokens is relay.published_bonus:
+        if (
+            early_write is not None
+            and early_write[0] is indices
+            and early_write[1] is payload.bonus_tokens
+        ):
+            # Only this exact payload is covered by publish_ready. If stash
+            # sees a rebound bonus or the batch changed rows, use the normal path.
+            self._ready_pair_indices = indices
+        elif relay is not None and payload.bonus_tokens is relay.published_bonus:
             relay.published_bonus = None
         else:
             self.output_tokens_buf[indices] = payload.bonus_tokens.to(

@@ -1,5 +1,6 @@
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -21,6 +22,41 @@ def _info(temps):
 
 
 class TestSimulatedBonus(unittest.TestCase):
+    def test_top_k_uses_host_bound_without_scalar_readback(self):
+        device = "cuda"
+        bs, rows, vocab = 3, 4, 2048
+        logits = torch.randn(
+            bs * rows,
+            vocab,
+            device=device,
+            generator=torch.Generator(device=device).manual_seed(8),
+        )
+        for top_ks in ([1024] * bs, [1, 17, 1024]):
+            with self.subTest(top_ks=top_ks):
+                info = _info([0.3] * bs)
+                info.top_ks = torch.tensor(top_ks, device=device, dtype=torch.int32)
+                info.top_ps = torch.full((bs,), 0.95, device=device)
+                info.need_top_k_sampling = True
+                info.need_top_p_sampling = True
+                args = dict(
+                    target_logits=logits,
+                    correct_len=torch.full((bs,), 3, device=device, dtype=torch.int32),
+                    greedy_bonus=torch.zeros(bs, dtype=torch.int64, device=device),
+                    sampling_info=info,
+                    bs=bs,
+                    verify_num_draft_tokens=rows,
+                    seed=0,
+                )
+                torch.manual_seed(9)
+                fallback = sample_simulated_bonus(**args)
+                info.max_top_k = max(top_ks)
+                torch.manual_seed(9)
+                with patch.object(
+                    torch.Tensor, "item", side_effect=AssertionError("scalar readback")
+                ):
+                    bounded = sample_simulated_bonus(**args)
+                torch.testing.assert_close(bounded, fallback)
+
     def test_picks_row_at_correct_len(self):
         torch.manual_seed(0)
         bs, rows, vocab = 3, 6, 1000
