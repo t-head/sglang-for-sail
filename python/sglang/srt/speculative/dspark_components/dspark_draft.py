@@ -247,6 +247,7 @@ def _draft_step(
     *,
     hidden_states: Optional[torch.Tensor],
     state: Optional[torch.Tensor],
+    precomputed_bias: Optional[torch.Tensor],
     temperatures: torch.Tensor,
     noise: DraftNoise,
     step: int,
@@ -270,14 +271,21 @@ def _draft_step(
             return tokens, state
     corrected = None
     project = getattr(markov_head, "step_corrected_logits", None)
-    if force_topk and compact_out is not None and project is not None:
+    if (
+        precomputed_bias is None
+        and force_topk
+        and compact_out is not None
+        and project is not None
+    ):
         corrected = project(prev_tokens, base_logits)
-    if corrected is None:
+    if corrected is not None:
+        bias = None
+    elif precomputed_bias is None:
         bias, state = markov_head.step_bias(
             prev_tokens, hidden_states=hidden_states, state=state
         )
     else:
-        bias = None
+        bias = precomputed_bias
     shard = markov_head.vocab_shard
     if force_topk:
         assert shard is None and (logits_out is not None or compact_out is not None)
@@ -339,6 +347,8 @@ def draft_markov_block(
     sharded_accept: bool = False,
     force_topk: int = 0,
     preselect_topk: bool = False,
+    first_bias: Optional[torch.Tensor] = None,
+    cached_bias=None,
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
     compact_out: Optional[CompactDraftProbs] = None,
@@ -386,12 +396,18 @@ def draft_markov_block(
         return torch.stack(draft_tokens, dim=1), logits_out
     state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
+        bias = first_bias if step == 0 else None
+        if step > 0 and cached_bias is not None:
+            cache, weight = cached_bias
+            latent = markov_head.get_prev_embeddings(prev_tokens).to(weight.dtype)
+            bias, _ = cache.project(prev_tokens, latent, weight)
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
+            precomputed_bias=bias,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
