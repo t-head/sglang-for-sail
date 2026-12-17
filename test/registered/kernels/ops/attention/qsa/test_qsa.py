@@ -555,7 +555,7 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
 def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
     # A captured graph keeps writing the scratch it was captured with; a larger
     # eager batch must not hand that memory back to the allocator.
-    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend = QwenSparseAttnBackend()
     backend._fa2_scratch = {}
     backend._fa2_graph_scratch = {}
     args = (8, 256, torch.bfloat16, torch.device("cuda"))  # 16 MiB per buffer
@@ -577,7 +577,7 @@ def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
 
 
 def test_qsa_target_verify_rejects_branching_speculation():
-    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend = QwenSparseAttnBackend()
     backend.compress_ratio = 4
     backend.token_to_kv_pool = SimpleNamespace(qsa_ring_size=8)
     try:
@@ -1575,7 +1575,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
 
     def run_case(mode, bs, num_rows, seq_lens_list, extend_len, extend_lens=None):
         pool = _Pool()
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        backend = QwenSparseAttnBackend()
         # A page-aligned token table: request r's token i lives in full page
         # (r * max_pages + i // 64) at offset i % 64, mirroring the paged allocator.
         rows = torch.arange(8, dtype=torch.int32, device=device)[:, None]
@@ -1743,7 +1743,7 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
 
     def run_case(mode, bs, num_rows, seq_lens, extend_lens, extend_len, num_padding):
         pool = _Pool()
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        backend = QwenSparseAttnBackend()
         rows = torch.arange(8, dtype=torch.int32, device=device)[:, None]
         cols = torch.arange(4096, dtype=torch.int32, device=device)[None, :]
         backend.req_to_token = (
