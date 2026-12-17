@@ -281,10 +281,23 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    bf16_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse).
+
+    ``bf16_output=True`` selects BF16 native output (num_per_channels=0, out_sf
+    None). Default False keeps the FP8 channel4096 path unchanged.
+    """
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    cast_params = dict(_MEGA_FIXED_PARAMS)
+    if bf16_output:
+        cast_params.update(
+            num_per_channels=0,
+            use_tma_aligned_col_major_sf=False,
+            round_sf=False,
+            use_packed_ue8m0=False,
+        )
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -301,7 +314,7 @@ def flash_mla_mega_decode(
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
         use_legacy=use_legacy,
-        **_MEGA_FIXED_PARAMS,
+        **cast_params,
     )
 
 
