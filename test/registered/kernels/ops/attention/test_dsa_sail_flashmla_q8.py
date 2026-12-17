@@ -52,6 +52,69 @@ def _make_backend_stub(
 
 
 class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
+    def test_mega_q8_dispatch_and_partial_fallback(self):
+        from sglang.srt.hardware_backend.sail.attention import flash_mla as mla
+
+        q = torch.zeros((3, 64, 576), dtype=torch.float8_e4m3fn)
+        kv = torch.zeros((128, 1, 576), dtype=q.dtype)
+        idx = torch.zeros((3, 2048), dtype=torch.int32)
+        args = dict(
+            q_all=q,
+            kv_cache=kv,
+            page_table_1=idx,
+            kv_dim=576,
+            v_head_dim=512,
+            sm_scale=0.0625,
+        )
+        out = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
+        lse = torch.ones(3, 64)
+        with (
+            patch.object(mla, "_load_mega") as load,
+            patch.object(
+                mla, "flash_mla_sparse_quantized_decode_fwd", return_value=(out, lse)
+            ) as plain,
+        ):
+            mega = load.return_value
+            mega.decode.return_value = (out, None, lse)
+            mega.prefill.return_value = (out, None, None, None)
+            decode = mla.forward_sail_flashmla_sparse_q8_decode
+            self.assertIs(decode(**args), out)
+            self.assertIs(decode(**args, use_mega=True, dcp_partial=True)[1], lse)
+            self.assertIs(decode(**args, use_mega=True, attn_sink=torch.zeros(64)), out)
+            self.assertEqual(plain.call_count, 3)
+            load.assert_not_called()
+            self.assertIs(decode(**args, use_mega=True), out)
+            kw = mega.decode.call_args.kwargs
+            self.assertIs(kw["q"], q)
+            self.assertEqual(kw["k_cache"].shape, (2, 64, 1, 576))
+            self.assertEqual(kw["num_per_channels"], 0)
+            self.assertIs(
+                mla.forward_sail_flashmla_sparse_q8_prefill(**args, use_mega=True), out
+            )
+            self.assertTrue(mega.prefill.call_args.kwargs["compute_aux"])
+            args.update(
+                q_all=q[:1].expand(256, -1, -1), page_table_1=idx[:1].expand(256, -1)
+            )
+            mla.forward_sail_flashmla_sparse_q8_prefill(**args, use_mega=True)
+            self.assertFalse(mega.prefill.call_args.kwargs["compute_aux"])
+
+    def test_q8_fused_q_buffer_capacity(self):
+        backend = _make_backend_stub(num_q_heads=64, device="cpu")
+        backend._sail_q8_fuse_q = True
+        buf = torch.empty((3, 64, 576), dtype=torch.float8_e4m3fn)
+        backend._sail_q8_q_graph_buf = buf
+        with patch(
+            "sglang.srt.layers.attention.dsa_backend.concat_and_cast_q_fp8_heads",
+            side_effect=lambda out, nope, rope: out,
+            create=True,
+        ):
+            for rows in (3, 4):
+                q = torch.zeros((rows, 64, 576), dtype=torch.bfloat16)
+                out = backend._prepare_sail_q8_decode_q(q[..., :512], q[..., 512:])
+                self.assertEqual(out.shape, q.shape)
+                self.assertEqual(out.dtype, buf.dtype)
+                self.assertEqual(out.data_ptr() == buf.data_ptr(), rows == 3)
+
     def test_validate_sail_q8_rules(self):
         fake_fm = SimpleNamespace(
             flash_mla_sparse_quantized_fwd=lambda *a, **kw: None,

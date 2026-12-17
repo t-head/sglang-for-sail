@@ -2431,6 +2431,9 @@ class Envs:
     # Serves the wheel selection through a single page-table gather instead of
     # the per-query index_select expansion the dsv4 path pays for.
     SGLANG_DSA_DEEPSELECT_DECODE = EnvBool(False)
+    # Native E4M3 DSA. The raw KV writer is independently selectable on decode nodes.
+    SGLANG_SAIL_Q8_MEGA = EnvBool(False)
+    SGLANG_SAIL_Q8_FUSE_IO = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)

@@ -4917,6 +4917,15 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
+        self._sail_q8_cast_on_write = (
+            use_dsa
+            and dtype == torch.float8_e4m3fn
+            and override_kv_cache_dim is None
+            and kv_lora_rank == 512
+            and qk_rope_head_dim == 64
+            and is_sail()
+            and envs.SGLANG_SAIL_Q8_FUSE_IO.get()
+        )
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
         self.dsa_kv_cache_store_fp8 = (
@@ -5163,7 +5172,18 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # RoPE bytes contain the raw BF16 tail and may have zero width.
             self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
         elif (
-            self.fp8_cast_on_write
+            (
+                self.fp8_cast_on_write
+                or (
+                    getattr(self, "_sail_q8_cast_on_write", False)
+                    and self._write_loc_dcp_span == 1
+                    and dst_buffer.shape[-1] == 576
+                    and cache_k_nope.shape[-1] == 512
+                    and cache_k_rope is not None
+                    and cache_k_rope.shape[-1] == 64
+                    and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
+                )
+            )
             and cache_k_nope.dtype == torch.bfloat16
             and cache_k_rope is not None
             and cache_k_rope.dtype == torch.bfloat16

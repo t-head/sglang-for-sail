@@ -1093,6 +1093,43 @@ class DeepseekSparseAttnBackend(
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._sail_q8_mega = (
+            _is_sail
+            and envs.SGLANG_SAIL_Q8_MEGA.get()
+            and "GlmMoeDsaForCausalLM"
+            in (getattr(hf_config, "architectures", None) or [])
+            and self.kv_cache_dim == 576
+            and self.attn_dcp_size == 1
+            and self.dsa_index_topk == 2048
+            and self.device_capability == (8, 9)
+            and torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            == 39
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.dsa_kv_cache_store_fp8
+        )
+        if self._sail_q8_mega and "flashmla_sparse_q8" in (
+            self.dsa_prefill_impl,
+            self.dsa_decode_impl,
+        ):
+            import flash_mla_cuda
+
+            if not hasattr(
+                flash_mla_cuda, "fused_norm_rope_attn_rope_cast_fwd_fp8_out"
+            ):
+                raise RuntimeError(
+                    "SGLANG_SAIL_Q8_MEGA requires FlashMLA with native FP8 direct BF16 output"
+                )
+        self._sail_q8_fuse_q = (
+            _is_sail
+            and envs.SGLANG_SAIL_Q8_FUSE_IO.get()
+            and self.dsa_decode_impl == "flashmla_sparse_q8"
+            and self.kv_cache_dim == 576
+            and self.attn_dcp_size == 1
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not self.dsa_kv_cache_store_fp8
+        )
         self._sail_q8_q_graph_buf: Optional[torch.Tensor] = None
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
@@ -3318,7 +3355,10 @@ class DeepseekSparseAttnBackend(
             "triton_sparse_mla",
         ):
             if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
+                    q_all = self._prepare_sail_q8_decode_q(q_nope, q_rope)
+                else:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
                 return self._forward_sail_flashmla_sparse_q8_decode(
                     q_all=q_all,
@@ -3456,6 +3496,7 @@ class DeepseekSparseAttnBackend(
                     sm_scale=layer.scaling,
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
+                    use_mega=getattr(self, "_sail_q8_mega", False),
                     attn_sink=attn_sink,
                 )
             if _is_sail:
@@ -3703,7 +3744,7 @@ class DeepseekSparseAttnBackend(
             )
         elif _is_sail and dsa_impl == "flashmla_sparse_q8":
             if q_all is None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                q_all = self._prepare_sail_q8_decode_q(q_nope, q_rope)
             return self._forward_sail_flashmla_sparse_q8_decode(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -4127,6 +4168,29 @@ class DeepseekSparseAttnBackend(
         out[:, :width].copy_(topk_indices)
         return out
 
+    def _prepare_sail_q8_decode_q(
+        self, q_nope: torch.Tensor, q_rope: torch.Tensor
+    ) -> torch.Tensor:
+        """Write post-RoPE split Q straight to the decode input, including verify."""
+        if not (
+            getattr(self, "_sail_q8_fuse_q", False)
+            and q_nope.ndim == q_rope.ndim == 3
+            and q_nope.shape[0] > 0
+            and q_nope.dtype == q_rope.dtype == torch.bfloat16
+            and q_nope.stride(-1) == q_rope.stride(-1) == 1
+            and q_nope.shape[-1] == 512
+            and q_rope.shape[-1] == 64
+            and q_nope.shape[:2] == q_rope.shape[:2]
+        ):
+            return concat_mla_absorb_q_general(q_nope, q_rope)
+        rows, heads, _ = q_nope.shape
+        buf = self._sail_q8_q_graph_buf
+        if buf is not None and rows <= buf.shape[0] and buf.shape[1:] == (heads, 576):
+            out = buf[:rows]
+        else:
+            out = q_nope.new_empty((rows, heads, 576), dtype=torch.float8_e4m3fn)
+        return concat_and_cast_q_fp8_heads(out, q_nope, q_rope)
+
     def _forward_sail_flashmla_sparse_q8_decode(
         self,
         q_all: torch.Tensor,
@@ -4167,6 +4231,7 @@ class DeepseekSparseAttnBackend(
             topk_length=topk_length,
             q_graph_buf=self._sail_q8_q_graph_buf,
             dcp_partial=dcp_partial,
+            use_mega=getattr(self, "_sail_q8_mega", False),
             attn_sink=attn_sink,
         )
 
