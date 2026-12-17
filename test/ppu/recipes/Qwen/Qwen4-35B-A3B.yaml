@@ -34,6 +34,7 @@ model:
     - --trust-remote-code
   base_env:
     SGLANG_SAIL_PLA_CUDA: "1"
+    SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
     HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
     SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
@@ -90,7 +91,6 @@ variants:
       - disabled
     extra_env:
       SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED: "0"
-      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
 presets:
   decode:
     hardware: zhenwu_m890
@@ -106,9 +106,20 @@ presets:
       - "256"
       - --cuda-graph-backend-prefill
       - disabled
-    env:
-      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
   prefill:
+    hardware: zhenwu_m890
+    select:
+      features:
+        spec_decoding: false
+    args:
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --cuda-graph-backend-prefill
+      - disabled
+  prefill_long:
+    hardware: zhenwu_810e
     remove_args:
       - --speculative-algorithm
       - --speculative-num-steps
