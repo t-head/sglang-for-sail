@@ -839,14 +839,17 @@ def fused_sigmoid_gating_delta_rule_update(
             initial_state_source is None or initial_state_source.dtype == torch.bfloat16
         )
 
-    # Keep the full target layout/ReplaySSM guards. Older PLA builds require
-    # FP32 state; unsupported state dtypes continue through the Triton path.
+    # GDN supports native FP32/BF16 state and matching MTP snapshots. KDA
+    # retains its FP32 contract. PLA has no explicit precision controls, so
+    # requests for Triton's rounding semantics must stay on Triton.
     if (
         is_sail()
         and envs.SGLANG_SAIL_PLA_CUDA.get()
         and (is_kda or lower_bound is None)
         and all(
-            t is None or t.dtype == torch.float32
+            t is None
+            or t.dtype
+            in ((torch.float32,) if is_kda else (torch.float32, torch.bfloat16))
             for t in (initial_state_source, intermediate_states_buffer)
         )
         # PLA cannot write the (u, k, g) tuples consumed by lossless GDN
@@ -854,6 +857,11 @@ def fused_sigmoid_gating_delta_rule_update(
         and u_states_buffer is None
         and k_states_buffer is None
         and g_states_buffer is None
+        and (
+            initial_state_source is None
+            or intermediate_states_buffer is None
+            or initial_state_source.dtype == intermediate_states_buffer.dtype
+        )
         and not cache_ring
         and ring_indices is None
         and not match_cutedsl_decode
@@ -914,7 +922,7 @@ def fused_sigmoid_gating_delta_rule_update(
 
     if is_sail() and envs.SGLANG_SAIL_PLA_CUDA.get():
         print_info_once(
-            "PPU PLA does not support this state layout or dtype; "
+            "PPU PLA does not support this layout, state dtype or precision mode; "
             "using the Triton recurrent kernel."
         )
 
