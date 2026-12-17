@@ -15317,6 +15317,41 @@ exit 0
             )
             self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
 
+    def test_truncated_candidate_download_retries_the_same_artifact(self):
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text()
+        )
+        for job in ("recipe-sanity", "recipe-sanity-810e", "recipe-sanity-multinode"):
+            steps = workflow["jobs"][job]["steps"]
+            index = next(
+                i for i, s in enumerate(steps) if s.get("id") == "fetch-candidate"
+            )
+            fetch, verify, retry = steps[index : index + 3]
+            self.assertEqual(fetch["with"], retry["with"])
+            self.assertNotIn("continue-on-error", retry)
+            self.assertIn("steps.verify-candidate.outputs.ok != 'true'", retry["if"])
+            with self.subTest(job=job), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                wheels = root / "wheels"
+                wheels.mkdir()
+                (wheels / "SHA256SUMS").write_text("partial")
+                output = root / "output"
+                command = verify["run"].replace(
+                    "${{ steps.fetch-candidate.outcome }}", "success"
+                )
+                subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", command],
+                    cwd=root,
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(output),
+                        "PPU_CI_SOURCE_SHA": "a" * 40,
+                    },
+                    check=True,
+                )
+                self.assertEqual(output.read_text().strip(), "ok=false")
+                self.assertFalse(wheels.exists())
+
     def test_evalscope_wheels_verification_emits_clear_diagnostics_on_truncation(self):
         import hashlib
 

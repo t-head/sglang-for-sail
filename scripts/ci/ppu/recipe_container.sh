@@ -47,13 +47,17 @@ if [[ "$skip_wheel_install" == false ]]; then
     python3 -I -B -m pip uninstall -y sgl-kernel >/dev/null 2>&1 || true
     python3 -I -B -m pip install --no-deps --no-index --force-reinstall "$wheel_dir/"*.whl
     python3 -I -B "$checker" restore-triton-kernels "$triton_kernels_backup"
-    missing=$(python3 -I -B "$checker" missing-wheels "$wheel_dir/runtime-deps")
+    missing=$(python3 -I -B "$checker" missing-wheels "$wheel_dir/runtime-deps" --recipe)
     if [[ -n "$missing" ]]; then
         mapfile -t extra <<< "$missing"
+        # Remove the old owner of deepseek_recipe before installing its successor.
+        if [[ "$missing" == *"/sgl_deepseek_recipe-"* ]]; then
+            python3 -I -B -m pip uninstall -y deepseek-recipe
+        fi
         python3 -I -B -m pip install --no-deps --no-index "${extra[@]}"
     fi
     python3 -I -B "$checker" snapshot "$artifact_dir/dependencies-after.json"
-    python3 -I -B "$checker" check "$artifact_dir/dependencies-before.json" "$artifact_dir/dependencies-after.json"
+    python3 -I -B "$checker" check "$artifact_dir/dependencies-before.json" "$artifact_dir/dependencies-after.json" --recipe
 fi
 if [[ "${2:-}" == unit_test ]]; then
     python3 -I -B -m pip install --no-index --find-links unit-test-deps pytest tabulate

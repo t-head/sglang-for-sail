@@ -75,15 +75,17 @@ PY
     python3 -m pip wheel --no-deps --no-build-isolation \
         --wheel-dir "$wheel_dir/runtime-deps" \
         git+https://github.com/t-head/sailify.git@f401ecae76d7b4991d44920bde9edaac7e655fd8
-    # The CUDA sgl-kernel wheel vendors triton_kernels from its Triton checkout,
-    # but the SAIL AOT wheel does not; the fp4 MoE tests import
-    # triton_kernels.numerics_details.mxfp. Build the same pinned snapshot
-    # (PyPI publishes a different project under this name).
-    python3 -m pip wheel --no-deps --no-build-isolation \
-        --wheel-dir "$wheel_dir/runtime-deps" \
-        "git+https://github.com/triton-lang/triton.git@c69c3a9544a8d3d4061848fed4e94e43770f9b10#subdirectory=python/triton_kernels"
+    # Recipe uses the kernel wheel's own triton_kernels payload. Only the
+    # standalone dev_sail wheelhouse needs a separate distribution.
+    if [[ "${PPU_CI_RECIPE_ONLY:-false}" == true ]]; then
+        requirements=$(python3 "$checker" requirements --recipe)
+    else
+        python3 -m pip wheel --no-deps --no-build-isolation \
+            --wheel-dir "$wheel_dir/runtime-deps" \
+            "git+https://github.com/triton-lang/triton.git@c69c3a9544a8d3d4061848fed4e94e43770f9b10#subdirectory=python/triton_kernels"
+        requirements=$(python3 "$checker" requirements)
+    fi
     python3 -m pip install --no-deps --force-reinstall "$wheel_dir/runtime-deps/"*.whl
-    requirements=$(python3 "$checker" requirements)
     mapfile -t eval_requirements <<< "$requirements"
     python3 -m pip wheel --index-url https://pypi.org/simple --no-deps --no-build-isolation \
         --wheel-dir "$wheel_dir/runtime-deps" "${eval_requirements[@]}"
@@ -99,7 +101,11 @@ PY
     cd "$work/source/python/sglang/kernels/aot"
     cp pyproject_sail.toml pyproject.toml
     python3 setup_sail.py bdist_wheel --dist-dir "$wheel_dir"
-    python3 "$checker" collect-dev-sail "$wheel_dir"
+    # Recipe workers install only the pinned runtime additions via missing-wheels.
+    # Keep the full dev_sail wheelhouse for the standalone and legacy test paths.
+    if [[ "${PPU_CI_RECIPE_ONLY:-false}" != true ]]; then
+        python3 "$checker" collect-dev-sail "$wheel_dir"
+    fi
     python3 "$checker" check-sail-kernel-wheel "$wheel_dir"
     cd "$wheel_dir"
     printf '%s\n' "$PPU_CI_SOURCE_SHA" > source-sha.txt
