@@ -1083,6 +1083,13 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             with (
                 self.subTest(facts=facts, backend=backend),
                 override_platform(**facts),
+                # The SAIL hook probes the device before Nemotron rejects the
+                # platform. Keep the probe and its environment changes local.
+                patch.dict(os.environ),
+                patch(
+                    "sglang.srt.hardware_backend.sail.acext_utils.get_device_sm",
+                    return_value=facts.get("device_sm", 90),
+                ),
                 patch(
                     "sglang.srt.dllm.algorithm.nemotron_fast_diffuser.get_device_sm",
                     return_value=facts.get("device_sm", 90),
