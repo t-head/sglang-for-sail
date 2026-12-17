@@ -1,0 +1,134 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: qwen3.8-2.4t-a95b-w8a8-int8, tokenizer: qwen3.8-2.4t-a95b-w8a8-int8}
+  # Draft only: unresolved HF alias. Use a staged ModelScope snapshot via assets-map.
+  hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
+  served_name: qwen3.8-2.4t-a95b-w8a8-int8
+  golden_model_key: qwen3_8_2_4t_a95b_w8a8_int8
+  topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+notes: >-
+  ModelScope: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
+  Native hub selection is pending. The HF alias is not a verified download source.
+model:
+  model_id: Qwen/Qwen3.8-2.4T-A95B
+  base_args:
+    - --trust-remote-code
+    - --quantization
+    - w8a8_int8
+    - --attention-backend
+    - fa3
+    - --page-size
+    - "64"
+    - --disable-custom-all-reduce
+    - --disable-shared-experts-fusion
+    - --cuda-graph-backend-prefill
+    - disabled
+    - --stream-interval
+    - "128"
+    - --nnodes
+    - "2"
+    - --node-rank
+    - "{node_rank}"
+    - --dist-init-addr
+    - "{master_addr}:{master_port}"
+    - --model-loader-extra-config
+    - '{"enable_multithread_load":true,"num_threads":32}'
+  base_env:
+    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+    SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+variants:
+  default:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    extra_args:
+      - --tp-size
+      - "16"
+      - --pp-size
+      - "2"
+      - --ep-size
+      - "16"
+      - --moe-a2a-backend
+      - none
+      - --moe-runner-backend
+      - deep_gemm
+      - --mem-fraction-static
+      - "0.85"
+      - --max-running-requests
+      - "32"
+      - --max-mamba-cache-size
+      - "36"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --reasoning-parser
+      - qwen3
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+presets:
+  pd_prefill:
+    topology: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 16}
+    remove_args: [--pp-size, --ep-size, --moe-a2a-backend, --moe-runner-backend, --reasoning-parser, --mamba-radix-cache-strategy]
+    args:
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "2"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "6000"
+      - --watchdog-timeout
+      - "6000"
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      MC_NUM_QP_PER_EP: "4"
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3000"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3000"
+  pd_decode:
+    topology: {kind: pd_disagg, role: decode, nodes: 2, devices_per_node: 16}
+    remove_args: [--pp-size, --reasoning-parser, --mamba-radix-cache-strategy]
+    args:
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "2"
+      - --ep-size
+      - "32"
+      - --moe-a2a-backend
+      - deepep
+      - --weight-loader-prefetch-checkpoints
+      - --weight-loader-prefetch-num-threads
+      - "16"
+      - --mem-fraction-static
+      - "0.87"
+      - --max-running-requests
+      - "16"
+      - --max-mamba-cache-size
+      - "20"
+      - --dist-timeout
+      - "6000"
+      - --watchdog-timeout
+      - "6000"
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+    env:
+      MC_NUM_QP_PER_EP: "4"
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3000"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3000"
