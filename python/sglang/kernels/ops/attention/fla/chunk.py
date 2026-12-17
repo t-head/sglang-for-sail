@@ -93,11 +93,11 @@ def chunk_gated_delta_rule_fwd(
     )
     if output_norm is not None:
         from sglang.kernels.ops.attention.gdn_chunk_output_gated_rmsnorm import (
-            chunk_output_gated_rmsnorm,
+            gdn_chunk_output_gated_rmsnorm,
         )
 
         z, weight, eps = output_norm
-        o = chunk_output_gated_rmsnorm(
+        o = gdn_chunk_output_gated_rmsnorm(
             q,
             k,
             v_new,

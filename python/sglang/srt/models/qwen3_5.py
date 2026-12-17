@@ -1073,6 +1073,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         owns_output_norm = (
             envs.SGLANG_ENABLE_GDN_PREFILL_CHUNK_OUTPUT_NORM_FUSION.get()
+            and not envs.SGLANG_SAIL_PLA_CUDA.get()
             and use_strided_prefill_z
             and forward_batch.forward_mode == ForwardMode.EXTEND
             and (
@@ -1086,11 +1087,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and not _linear_extend_in_graph()
                 )
             )
-            and self.norm.norm_before_gate
-            and self.norm.activation == "sigmoid"
-            and self.norm.group_size is None
-            and self.norm.bias is None
-            and self.head_v_dim == 128
         )
         # Eager callbacks fuse or fall back using the live batch on replay;
         # static paths keep normalization in the model.

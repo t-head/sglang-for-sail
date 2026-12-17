@@ -8,7 +8,7 @@ import pytest
 
 from sglang.test.ci.ci_register import register_ppu_ci
 
-register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=240, suite="extra-test-1-gpu-ppu")
 
 torch = pytest.importorskip("torch")
 from sglang.srt.utils.device import is_sail
@@ -339,12 +339,13 @@ def static_graph_fusion_env(norm):
     [(bool(a), bool(b), bool(c)) for a in range(2) for b in range(2) for c in range(2)],
 )
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("capacity", [64, 160])
 def test_static_graph_replay_keeps_conv_wu_and_ignores_output_norm(
-    static_graph_fusion_env, conv, wu, norm, state_dtype
+    static_graph_fusion_env, conv, wu, norm, state_dtype, capacity
 ):
     """Static Graph fuses conv/WU; output norm flags do not change output or state."""
-    capacity = 160
-    data = inputs([65, 1, 63])
+    long_chunk, tail = (33, 29) if capacity == 64 else (65, 63)
+    data = inputs([long_chunk, 1, tail])
     channels = data.x.shape[1]
     projection = torch.zeros(
         capacity, channels + 2 * data.v_heads, device="cuda", dtype=torch.bfloat16
@@ -357,7 +358,7 @@ def test_static_graph_replay_keeps_conv_wu_and_ignores_output_norm(
     b = projection[:, channels + data.v_heads :]
     meta = GDNPrefillGraphMetadata.allocate(
         num_tokens=capacity,
-        max_seqs_cap=4,
+        max_seqs_cap=128,
         track=False,
         cache_index_dtype=torch.int64,
         device=torch.device("cuda"),
@@ -441,10 +442,12 @@ def test_static_graph_replay_keeps_conv_wu_and_ignores_output_norm(
         output.data_ptr(),
     ]
     for lengths, slots, history in [
-        ([63, 1, 65], [2, 3, 1], [True, False, True]),
+        ([tail, 1, long_chunk], [2, 3, 1], [True, False, True]),
         ([1, 0, 1], [3, 1, 2], [False, True, False]),
         ([0, 0, 0], [1, 3, 2], [False, False, False]),
-        ([1, 65, 0], [3, 2, 1], [True, False, True]),
+        ([1, long_chunk, 0], [3, 2, 1], [True, False, True]),
+        ([capacity, 0, 0], [2, 3, 1], [True, False, True]),
+        ([0, capacity, 0], [3, 2, 1], [False, True, False]),
     ]:
         fresh = inputs(lengths)
         fresh.weight, fresh.A_log, fresh.dt_bias = data.weight, data.A_log, data.dt_bias

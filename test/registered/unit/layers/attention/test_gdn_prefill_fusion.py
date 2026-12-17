@@ -10,7 +10,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -42,6 +42,41 @@ def load_function(path, name, context):
         context,
     )
     return context[name]
+
+
+@pytest.mark.parametrize(
+    "name,runtime_counts",
+    [
+        (
+            "gdn_conv_gates_prefix_unified_cu_kernel",
+            {"NQK", "NV", "NG", "CQK", "CV", "OWNERS"},
+        ),
+        ("_conv_stripes", {"TASKS", "OWNERS"}),
+        ("_gates_prefix_unified", {"TASKS"}),
+    ],
+)
+def test_conv_workload_counts_remain_runtime(name, runtime_counts):
+    """Workload counts must not become exact-value JIT keys anywhere in the call chain."""
+    tree = ast.parse((ATTN / "gdn_conv_gates_prefix_unified.py").read_text())
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    arguments = {arg.arg: arg.annotation for arg in function.args.args}
+    assert runtime_counts <= arguments.keys()
+    assert all(arguments[count] is None for count in runtime_counts)
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.AnnAssign)
+            and ast.unparse(node.annotation) == "gl.constexpr"
+        ):
+            dependencies = {
+                child.id
+                for child in ast.walk(node.value)
+                if isinstance(child, ast.Name)
+            }
+            assert not dependencies & runtime_counts, ast.unparse(node)
 
 
 def install_boundary(monkeypatch, name, **attributes):
@@ -153,7 +188,7 @@ def test_public_chunk_scan_norm_and_state_ownership(monkeypatch, conv, wu, norm_
     install_boundary(
         monkeypatch,
         "sglang.kernels.ops.attention.gdn_chunk_output_gated_rmsnorm",
-        chunk_output_gated_rmsnorm=gated_output,
+        gdn_chunk_output_gated_rmsnorm=gated_output,
     )
     context = dict(
         l2norm_fwd=norm,
@@ -960,7 +995,7 @@ def test_actual_extend_routes_and_updates_state_once(
 @pytest.mark.parametrize("physical,real_count", [(3, None), (5, 3), (5, 0)])
 @pytest.mark.parametrize("static", [False, True])
 def test_actual_helper_preserves_eager_norm_and_static_bucket(
-    monkeypatch, fused, failure, physical, real_count, static
+    monkeypatch, fused, failure, physical, real_count, static, norm_config=None
 ):
     import numpy as np
 
@@ -996,6 +1031,10 @@ def test_actual_helper_preserves_eager_norm_and_static_bucket(
     class Norm:
         weight = np.ones(4)
         eps = 1e-6
+        norm_before_gate = True
+        activation = "sigmoid"
+        group_size = None
+        bias = None
 
         def __init__(self):
             self.calls = 0
@@ -1007,8 +1046,10 @@ def test_actual_helper_preserves_eager_norm_and_static_bucket(
     class Backend:
         def __init__(self):
             self.calls = 0
+            self.probes = 0
 
         def can_fuse_chunk_output_norm(self, layer, batch, x, a, b, norm_args):
+            self.probes += 1
             assert not static
             z, _, _ = norm_args
             assert x.shape[0] == a.shape[0] == b.shape[0] == z.shape[0] == 3
@@ -1018,6 +1059,9 @@ def test_actual_helper_preserves_eager_norm_and_static_bucket(
         def forward(self, *, mixed_qkv, a, b, linear_attn_output, **kwargs):
             self.calls += 1
             assert mixed_qkv.shape[0] == (physical if static else 3)
+            assert ("output_norm" in kwargs) == (
+                not static and fused and norm_config is None
+            )
             if failure:
                 raise RuntimeError("failure after state update")
             raw = np.full(linear_attn_output.shape, 5.0)
@@ -1041,6 +1085,8 @@ def test_actual_helper_preserves_eager_norm_and_static_bucket(
         GDNAttnBackend=Backend,
     )
     backend, norm = Backend(), Norm()
+    for field, value in (norm_config or {}).items():
+        setattr(norm, field, value)
     context = dict(
         get_attn_backend=lambda: backend,
     )
@@ -1089,8 +1135,35 @@ def test_actual_helper_preserves_eager_norm_and_static_bucket(
         output.data[:, real:], np.zeros((1, physical - real, 2, 4))
     )
     assert backend.calls == int(static or real > 0)
-    assert norm.calls == int(not static and real > 0 and not fused)
+    assert norm.calls == int(
+        not static and real > 0 and not (fused and norm_config is None)
+    )
+    assert backend.probes == int(not static and real > 0 and norm_config is None)
     assert batch.out_cache_loc is original
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("norm_before_gate", False),
+        ("activation", "swish"),
+        ("group_size", 2),
+        ("bias", True),
+    ],
+)
+def test_radix_unsupported_norm_semantics_use_original_module(
+    monkeypatch, field, value
+):
+    """Unsupported norm semantics must use the original module exactly once."""
+    test_actual_helper_preserves_eager_norm_and_static_bucket(
+        monkeypatch,
+        fused=True,
+        failure=False,
+        physical=5,
+        real_count=3,
+        static=False,
+        norm_config={field: value},
+    )
 
 
 @pytest.mark.parametrize(
@@ -1225,8 +1298,9 @@ def test_static_extend_uses_fixed_tables_without_repeating_state_updates(
 )
 @pytest.mark.parametrize("conv", [False, True])
 @pytest.mark.parametrize("norm", [False, True])
+@pytest.mark.parametrize("pla", [False, True])
 def test_model_norm_ownership_distinguishes_eager_break_from_static_capture(
-    scope, bcg, static, full, capture, expected, conv, norm
+    scope, bcg, static, full, capture, expected, conv, norm, pla
 ):
     """Only Eager and BCG callbacks delegate norm; static capture keeps model norm."""
     path = ROOT / "python/sglang/srt/models/qwen3_5.py"
@@ -1246,6 +1320,7 @@ def test_model_norm_ownership_distinguishes_eager_break_from_static_capture(
             SGLANG_ENABLE_GDN_PREFILL_CHUNK_OUTPUT_NORM_FUSION=SimpleNamespace(
                 get=lambda: norm
             ),
+            SGLANG_SAIL_PLA_CUDA=SimpleNamespace(get=lambda: pla),
         ),
         use_strided_prefill_z=True,
         forward_batch=SimpleNamespace(forward_mode="extend"),
@@ -1257,15 +1332,10 @@ def test_model_norm_ownership_distinguishes_eager_break_from_static_capture(
         torch=SimpleNamespace(
             cuda=SimpleNamespace(is_current_stream_capturing=lambda: capture)
         ),
-        self=SimpleNamespace(
-            head_v_dim=128,
-            norm=SimpleNamespace(
-                norm_before_gate=True, activation="sigmoid", group_size=None, bias=None
-            ),
-        ),
+        self=SimpleNamespace(),
     )
     assert eval(compile(ast.Expression(node.value), str(path), "eval"), context) == (
-        expected and norm
+        expected and norm and not pla
     )
 
 
@@ -1376,6 +1446,189 @@ def test_bcg_capture_retains_norm_and_callback_reads_live_batch():
         calls[0]()
         assert helper.call_args.args == (x, a, b, output, layer, batch[0], output_norm)
     assert helper.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "tokens,chunks,half",
+    [
+        (16, 17, True),
+        (32, 33, True),
+        (33, 34, False),
+        (64, 65, False),
+        (160, 131, False),
+    ],
+)
+def test_kkt_wu_padded_table_does_not_truncate_live_chunks(tokens, chunks, half):
+    """Padding must not reject valid inputs or truncate live chunks beyond 32 rows."""
+    k = TensorMeta((1, tokens, 2, 128))
+    v = TensorMeta((1, tokens, 4, 128))
+    g = TensorMeta((1, tokens, 4), "fp32")
+    beta = TensorMeta(g.shape, "fp32")
+    cu = TensorMeta((min(tokens, 128) + 1,), "int32")
+    indices = TensorMeta((chunks, 2), "int32")
+    indices.size = lambda dim: indices.shape[dim]
+    k.new_empty = lambda shape: TensorMeta(shape)
+    launch = Mock()
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = launch
+    context = dict(
+        torch=SimpleNamespace(
+            bfloat16="bf16",
+            float32="fp32",
+            int32="int32",
+            int64="int64",
+            empty_like=lambda tensor: TensorMeta(tensor.shape, tensor.dtype),
+            cuda=SimpleNamespace(device=lambda device: nullcontext()),
+        ),
+        gdn_chunk_kkt_solve_wu_kernel=kernel,
+    )
+    run = load_function(
+        ATTN / "fla/gdn_chunk_kkt_solve_wu.py", "gdn_chunk_kkt_solve_wu", context
+    )
+    w, u = run(k, v, g, beta, cu_seqlens=cu, chunk_indices=indices)
+    assert w.shape == u.shape == v.shape
+    kernel.__getitem__.assert_called_once_with((4, chunks))
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["HALF"] is half
+
+
+@pytest.mark.parametrize(
+    "bos,length,chunk",
+    [
+        (350000, 160, 0),
+        (350000, 160, 1),
+        (350000, 80, 1),
+        (350000, 97, 1),
+        (350000, 65, 1),
+        (350000, 64, 1),
+        (350000, 64, 2**32),
+        (350000, 2**31 + 64, 2**25),
+    ],
+)
+def test_kkt_wu_chunk_rebase_preserves_addresses_and_i32_offsets(bos, length, chunk):
+    """Block offsets must be int32 without truncating large chunk base addresses."""
+    import numpy as np
+
+    class Scalar(np.ndarray):
+        def __new__(cls, value, dtype=np.int64):
+            return np.asarray(value, dtype=dtype).view(cls)
+
+        def to(self, dtype):
+            return self.astype(dtype)
+
+    path = ATTN / "fla/gdn_chunk_kkt_solve_wu.py"
+    kernel = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "gdn_chunk_kkt_solve_wu_kernel"
+    )
+    first = next(
+        i
+        for i, node in enumerate(kernel.body)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "start >= T"
+    )
+    last = next(
+        i
+        for i, node in enumerate(kernel.body)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "SHORT_TAILS"
+    )
+    kernel.name = "run"
+    kernel.args = (
+        ast.parse("def run(start, T, bos, k, v, w, u, g, beta): pass").body[0].args
+    )
+    kernel.decorator_list = []
+    kernel.body = (
+        kernel.body[first:last] + ast.parse("return start, T, k, v, w, u, g, beta").body
+    )
+    initial_start = chunk * 64
+    context = dict(
+        start=Scalar(initial_start),
+        T=Scalar(length),
+        bos=Scalar(bos),
+        H=48,
+        Hg=16,
+        D=128,
+        head=5,
+        tl=SimpleNamespace(
+            int32=np.int32,
+            minimum=np.minimum,
+            full=lambda shape, value, dtype: Scalar(value, dtype),
+        ),
+        **dict.fromkeys(("k", "v", "w", "u", "g", "beta"), np.int64(0)),
+    )
+    exec(
+        compile(ast.Module(body=[kernel], type_ignores=[]), str(path), "exec"), context
+    )
+    result = context["run"](
+        **{
+            name: context[name]
+            for name in ("start", "T", "bos", "k", "v", "w", "u", "g", "beta")
+        }
+    )
+    if initial_start >= length:
+        assert result is None
+        return
+    start, remaining, *addresses = result
+    assert start.dtype == remaining.dtype == np.int32
+    assert int(start) == 0 and int(remaining) == min(length - initial_start, 64)
+    base = bos + initial_start
+    gate_address = base * 48 + 5
+    assert [int(address) for address in addresses] == [
+        (base * 16 + 1) * 128,
+        *([gate_address * 128] * 3),
+        gate_address,
+        gate_address,
+    ]
+    assert all(address.dtype == np.int64 for address in addresses)
+    np.testing.assert_array_equal(
+        np.arange(64) + start < remaining,
+        np.arange(64, dtype=np.int64) + initial_start < length,
+    )
+
+
+def test_kkt_wu_registry_declares_cuda_only(monkeypatch):
+    """The KKT/WU entry must not advertise availability on non-CUDA devices."""
+    before = set(sys.modules)
+    kernels = ATTN.parents[1]
+    for name, path in (
+        ("sglang.kernels.spec", kernels / "spec.py"),
+        ("sglang.kernels.registry", kernels / "registry.py"),
+        ("sglang.kernels.selector", kernels / "selector.py"),
+        ("sglang.kernels.ops.attention", ATTN / "__init__.py"),
+    ):
+        install_boundary(monkeypatch, name)
+        exec(compile(path.read_text(), str(path), "exec"), sys.modules[name].__dict__)
+
+    metadata = sys.modules["sglang.kernels.spec"]
+    registry = sys.modules["sglang.kernels.registry"].registry
+    specs = registry.get("attention.gdn_chunk_kkt_solve_wu")
+    assert len(specs) == 1
+    spec = specs[0]
+    assert spec.backend == metadata.KernelBackend.TRITON
+    assert spec.target == (
+        "sglang.kernels.ops.attention.fla.gdn_chunk_kkt_solve_wu:gdn_chunk_kkt_solve_wu"
+    )
+    assert {
+        device: spec.is_available(metadata.PlatformInfo(device_type=device))
+        for device in ("cuda", "cpu", "hip", "npu", "musa", "mlu")
+    } == {
+        "cuda": True,
+        "cpu": False,
+        "hip": False,
+        "npu": False,
+        "musa": False,
+        "mlu": False,
+    }
+    assert spec.capabilities == metadata.CUDA_ONLY
+    assert not any(
+        name == "torch"
+        or name.startswith("torch.")
+        or name == "triton"
+        or name.startswith("triton.")
+        or name == spec.target.split(":")[0]
+        for name in set(sys.modules) - before
+    )
 
 
 def test_three_flags_default_off():

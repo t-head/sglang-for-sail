@@ -207,13 +207,21 @@ def _linear_attention_with_output_impl(
         )
         z, norm = output_norm
         z = z[:real_num_tokens]
-        if isinstance(linear, GDNAttnBackend) and linear.can_fuse_chunk_output_norm(
-            attention_layer,
-            forward_batch,
-            mixed_qkv[:real_num_tokens],
-            a.narrow(0 if a.ndim == 2 else 1, 0, real_num_tokens),
-            b.narrow(0 if b.ndim == 2 else 1, 0, real_num_tokens),
-            (z, norm.weight, norm.eps),
+        # Check semantics before reducing the norm object to weight and eps.
+        if (
+            isinstance(linear, GDNAttnBackend)
+            and norm.norm_before_gate
+            and norm.activation == "sigmoid"
+            and norm.group_size is None
+            and norm.bias is None
+            and linear.can_fuse_chunk_output_norm(
+                attention_layer,
+                forward_batch,
+                mixed_qkv[:real_num_tokens],
+                a.narrow(0 if a.ndim == 2 else 1, 0, real_num_tokens),
+                b.narrow(0 if b.ndim == 2 else 1, 0, real_num_tokens),
+                (z, norm.weight, norm.eps),
+            )
         ):
             norm_args["output_norm"] = (z, norm.weight, norm.eps)
 

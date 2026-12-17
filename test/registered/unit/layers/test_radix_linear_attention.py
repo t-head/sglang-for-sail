@@ -311,6 +311,10 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         class Norm:
             weight = torch.ones(4)
             eps = 1e-6
+            norm_before_gate = True
+            activation = "sigmoid"
+            group_size = None
+            bias = None
 
             def __init__(self):
                 self.calls = 0
@@ -382,6 +386,10 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         class Norm:
             weight = torch.ones(4)
             eps = 1e-6
+            norm_before_gate = True
+            activation = "sigmoid"
+            group_size = None
+            bias = None
 
             def __init__(self):
                 self.calls = 0

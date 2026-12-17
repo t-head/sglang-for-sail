@@ -233,7 +233,7 @@ class TestUnifiedWrapper(unittest.TestCase):
         tree = ast.parse(path.read_text())
         expected = {
             "gdn_conv_gates_prefix_unified": "gdn_conv_gates_prefix_unified",
-            "chunk_output_gated_rmsnorm": "gdn_chunk_output_gated_rmsnorm",
+            "gdn_chunk_output_gated_rmsnorm": "gdn_chunk_output_gated_rmsnorm",
             "gdn_chunk_kkt_solve_wu": "fla.gdn_chunk_kkt_solve_wu",
         }
         specs = []
@@ -279,6 +279,13 @@ class TestUnifiedWrapper(unittest.TestCase):
             self.assertEqual(
                 matches[0].target, f"sglang.kernels.ops.attention.{module}:{name}"
             )
+            target_path = ATTENTION / f"{module.replace('.', '/')}.py"
+            public_functions = {
+                node.name
+                for node in ast.parse(target_path.read_text()).body
+                if isinstance(node, ast.FunctionDef)
+            }
+            self.assertIn(name, public_functions)
 
 
 if __name__ == "__main__":

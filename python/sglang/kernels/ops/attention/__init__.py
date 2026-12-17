@@ -64,7 +64,6 @@ _TRITON_KERNELS = [
     ("fused_qk_rope_reshape_and_cache", "fused_qk_rope_reshape_and_cache"),
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
     ("beam_shared_context", "shared_context_attention"),
-    ("fla.gdn_chunk_kkt_solve_wu", "gdn_chunk_kkt_solve_wu"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
@@ -75,6 +74,18 @@ for _mod, _fn in _TRITON_KERNELS:
         )
     )
 del _mod, _fn
+
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_chunk_kkt_solve_wu",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.fla.gdn_chunk_kkt_solve_wu:"
+            "gdn_chunk_kkt_solve_wu"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
 
 register_kernel(
     KernelSpec(
@@ -90,11 +101,11 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
-        op="attention.chunk_output_gated_rmsnorm",
+        op="attention.gdn_chunk_output_gated_rmsnorm",
         backend=KernelBackend.TRITON,
         target=(
             "sglang.kernels.ops.attention.gdn_chunk_output_gated_rmsnorm:"
-            "chunk_output_gated_rmsnorm"
+            "gdn_chunk_output_gated_rmsnorm"
         ),
         capabilities=CUDA_ONLY,
     )

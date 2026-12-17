@@ -205,12 +205,16 @@ def gdn_chunk_kkt_solve_wu_kernel(
     else:
         head, chunk = tl.program_id(0), tl.program_id(1)
     request = tl.load(chunk_indices + 2 * chunk).to(tl.int32)
-    start = tl.load(chunk_indices + 2 * chunk + 1).to(tl.int32) * 64
-    bos = tl.load(cu_seqlens + request).to(tl.int32)
-    T = tl.load(cu_seqlens + request + 1).to(tl.int32) - bos
+    start = tl.load(chunk_indices + 2 * chunk + 1).to(tl.int64) * 64
+    bos = tl.load(cu_seqlens + request).to(tl.int64)
+    T = tl.load(cu_seqlens + request + 1).to(tl.int64) - bos
     if start >= T:
         return
 
+    # Rebase all pointers in int64 before using Triton block-local offsets.
+    bos = bos + start
+    T = tl.minimum(T - start, 64).to(tl.int32)
+    start = tl.full((), 0, tl.int32)
     offset = bos * H + head
     k += (bos * Hg + head // (H // Hg)) * D
     v += offset * D
@@ -308,8 +312,9 @@ def gdn_chunk_kkt_solve_wu(k, v, g_cumsum, beta, *, cu_seqlens, chunk_indices):
 
     K and V are [1, tokens, heads, 128]. Each V head has one FP32
     beta and log-gate prefix per token. Prefixes restart every 64
-    tokens within each request. chunk_indices must enumerate each
-    nonempty (request, local chunk) exactly once.
+    tokens within each request.
+    chunk_indices must list each valid (request, local chunk) exactly once.
+    Padding rows are allowed if their start is at or beyond the request length.
     """
     if cu_seqlens is None or chunk_indices is None:
         raise ValueError(
@@ -343,17 +348,13 @@ def gdn_chunk_kkt_solve_wu(k, v, g_cumsum, beta, *, cu_seqlens, chunk_indices):
             )
 
     chunks = chunk_indices.size(0)
-    # Input storage can include trailing padding beyond the final offset.
-    if chunks > tokens:
-        raise ValueError("Expected one index pair per nonempty chunk")
     w = k.new_empty((1, tokens, v_heads, dim))
     u = torch.empty_like(v)
     if not chunks:
         return w, u
 
-    # Packed chunks are nonempty. If all but one had a single token,
-    # the remaining chunk would still have at most tokens-chunks+1.
-    max_chunk_bound = tokens - chunks + 1
+    # Fixed-capacity tables may contain padding; capacity cannot bound live chunks.
+    max_chunk_bound = min(tokens, 64)
     # For mixed chunks the extra branch pays off only with enough work
     # to amortize a slower final wave. No device metadata readback.
     short_dominated = tokens <= 16 * chunks and chunks * v_heads >= 512

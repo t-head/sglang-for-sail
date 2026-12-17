@@ -36,7 +36,7 @@ def _gates_prefix_unified(
     Beta,
     G,
     cta,
-    TASKS: gl.constexpr,
+    TASKS,
     HV: gl.constexpr,
     SA: gl.constexpr,
     SB: gl.constexpr,
@@ -212,7 +212,7 @@ def _preceding(X, start, channel, valid, XS: gl.constexpr):
 def _conv_stripes(
     inputs,
     cta,
-    TASKS: gl.constexpr,
+    TASKS,
     HQ: gl.constexpr,
     HV: gl.constexpr,
     IS_QK: gl.constexpr,
@@ -226,7 +226,7 @@ def _conv_stripes(
     PACKED: gl.constexpr,
     NARROW: gl.constexpr,
     TILE: gl.constexpr,
-    OWNERS: gl.constexpr,
+    OWNERS,
     STEPS: gl.constexpr,
 ):
     X, Weight, State, Cu, Slots, Hist, Chunks, Q, K, V = inputs
@@ -244,7 +244,7 @@ def _conv_stripes(
         # Each row is an independent (request stripe, head) pair.
         # Reserve whole CTAs for first stripes. Interior stripes use a binary
         # search over request offsets, including repeated offsets for empty requests.
-        owners: gl.constexpr = (OWNERS * heads + 7) // 8
+        owners = (OWNERS * heads + 7) // 8
         task = cta.to(index) * 8 + row.to(index)
         if cta < owners:
             row_valid = task < OWNERS * heads
@@ -379,11 +379,11 @@ def gdn_conv_gates_prefix_unified_cu_kernel(
     Beta,
     G,
     PLA_MODE: gl.constexpr,
-    NQK: gl.constexpr,
-    NV: gl.constexpr,
-    NG: gl.constexpr,
-    CQK: gl.constexpr,
-    CV: gl.constexpr,
+    NQK,
+    NV,
+    NG,
+    CQK,
+    CV,
     HQ: gl.constexpr,
     HV: gl.constexpr,
     XS: gl.constexpr,
@@ -400,7 +400,7 @@ def gdn_conv_gates_prefix_unified_cu_kernel(
     PACKED: gl.constexpr,
     NARROW: gl.constexpr,
     TILE: gl.constexpr,
-    OWNERS: gl.constexpr,
+    OWNERS,
     STEPS: gl.constexpr,
 ):
     pid = gl.program_id(0)

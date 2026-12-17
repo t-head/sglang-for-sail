@@ -95,7 +95,7 @@ def gdn_chunk_output_gated_rmsnorm_kernel(
     tl.store(p_out + d[None, :], y, row[:, None] < end)
 
 
-def chunk_output_gated_rmsnorm(
+def gdn_chunk_output_gated_rmsnorm(
     q: torch.Tensor,
     k: torch.Tensor,
     v_new: torch.Tensor,
