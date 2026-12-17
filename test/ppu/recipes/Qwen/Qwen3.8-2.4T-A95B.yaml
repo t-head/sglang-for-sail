@@ -3,7 +3,6 @@ ppu:
   framework: sglang
   visibility: public
   assets: {model: qwen3.8-2.4t-a95b-mxfp4-fp8, tokenizer: qwen3.8-2.4t-a95b-mxfp4-fp8}
-  # ModelScope ID. Use a staged snapshot via assets-map pending native hub selection.
   hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
   external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
@@ -60,16 +59,6 @@ variants:
       - "64"
       - --max-mamba-cache-size
       - "68"
-      - --model-loader-extra-config
-      - '{"enable_multithread_load":true,"num_threads":32}'
-      - --speculative-algorithm
-      - NEXTN
-      - --speculative-num-steps
-      - "3"
-      - --speculative-eagle-topk
-      - "1"
-      - --speculative-num-draft-tokens
-      - "4"
       - --nnodes
       - "2"
       - --node-rank
@@ -129,10 +118,6 @@ presets:
     args:
       - --load-balance-method
       - total_requests
-      - --dist-timeout
-      - "3600"
-      - --watchdog-timeout
-      - "3600"
       - --tp-size
       - "32"
       - --attn-dp-size
@@ -174,8 +159,15 @@ presets:
     hardware: zhenwu_m890
     variants: [default]
     topology: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 8}
-    remove_args: [--ep-size, --moe-a2a-backend, --moe-runner-backend]
     args:
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
       - --disaggregation-mode
       - prefill
       - --disaggregation-transfer-backend
