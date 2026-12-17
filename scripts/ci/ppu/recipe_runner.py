@@ -2144,6 +2144,9 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
             str(output),
         ]
         if config["benchmark_engine"] == "one_batch_server":
+            # Cold SAIL DeepGEMM JIT can take 10–20 minutes. Preserve the
+            # per-case deadline and benchmark request timeouts.
+            env.setdefault("SGLANG_BENCH_SERVER_STARTUP_TIMEOUT", "1800")
             argv.extend(["--dataset-name", "random-ids"])
         if os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case":
             worker = REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"
