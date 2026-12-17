@@ -2218,6 +2218,9 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # Opt-in shared Host gather, exact scale LUT, side-stream prefetch and gate.
+    # Set before model construction; incompatible with scheduler staging.
+    SGLANG_OPT_ENGRAM_HOST = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
