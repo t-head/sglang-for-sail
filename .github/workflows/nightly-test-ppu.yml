@@ -488,6 +488,7 @@ jobs:
       wheel-artifact-id: ${{ steps.wheels.outputs.artifact-id }}
     env:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_RECIPE_ONLY: 'true'
       MAX_JOBS: '2'
       SGL_KERNEL_COMPILE_THREADS: '2'
     defaults:
@@ -606,15 +607,46 @@ jobs:
           ref: ${{ needs.plan.outputs.source-sha }}
           persist-credentials: false
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-      - name: Fetch exact candidate bundle
+      - &fetch-candidate
+        name: Fetch exact candidate bundle
+        id: fetch-candidate
+        continue-on-error: true
         if: needs.plan.outputs.skip-wheel-install != 'true'
         uses: actions/download-artifact@v4
-        with:
+        with: &candidate-artifact
           artifact-ids: ${{ needs.plan.outputs.input-artifact-id || needs.ppu-build.outputs.wheel-artifact-id }}
           run-id: ${{ needs.plan.outputs.input-run-id || github.run_id }}
           github-token: ${{ github.token }}
           merge-multiple: true
           path: wheels
+      # A truncated download can report success. The cluster launcher still
+      # verifies the full wheel inventory and recipe digest after any retry.
+      - &verify-candidate
+        name: Check candidate download
+        id: verify-candidate
+        if: needs.plan.outputs.skip-wheel-install != 'true'
+        shell: bash
+        run: |
+          if [[ "${{ steps.fetch-candidate.outcome }}" == success &&
+                -d wheels && ! -L wheels && -s wheels/source-sha.txt &&
+                ! -L wheels/source-sha.txt && "$(<wheels/source-sha.txt)" == "$PPU_CI_SOURCE_SHA" &&
+                -s wheels/recipe-manifest.json && -s wheels/recipes.tar.gz &&
+                -s wheels/SHA256SUMS && ! -L wheels/SHA256SUMS ]] && (
+            cd wheels &&
+            export LC_ALL=C &&
+            sha256sum source-sha.txt ./*.whl ./runtime-deps/*.whl | cmp -s SHA256SUMS -
+          ); then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Incomplete candidate bundle, retrying the same artifact"
+            rm -rf -- wheels
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - &retry-candidate
+        name: Retry fetching the exact candidate bundle
+        if: needs.plan.outputs.skip-wheel-install != 'true' && steps.verify-candidate.outputs.ok != 'true'
+        uses: actions/download-artifact@v4
+        with: *candidate-artifact
       - name: Clean stale evaluator wheelhouse target
         if: env.TIER == 'model_sanity'
         shell: bash
@@ -865,15 +897,9 @@ jobs:
           ref: ${{ needs.plan.outputs.source-sha }}
           persist-credentials: false
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-      - name: Fetch exact candidate bundle
-        if: needs.plan.outputs.skip-wheel-install != 'true'
-        uses: actions/download-artifact@v4
-        with:
-          artifact-ids: ${{ needs.plan.outputs.input-artifact-id || needs.ppu-build.outputs.wheel-artifact-id }}
-          run-id: ${{ needs.plan.outputs.input-run-id || github.run_id }}
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: wheels
+      - *fetch-candidate
+      - *verify-candidate
+      - *retry-candidate
       - name: Clean stale evaluator wheelhouse target
         if: env.TIER == 'model_sanity'
         shell: bash
@@ -1125,15 +1151,9 @@ jobs:
           ref: ${{ needs.plan.outputs.source-sha }}
           persist-credentials: false
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-      - name: Fetch exact candidate bundle
-        if: needs.plan.outputs.skip-wheel-install != 'true'
-        uses: actions/download-artifact@v4
-        with:
-          artifact-ids: ${{ needs.plan.outputs.input-artifact-id || needs.ppu-build.outputs.wheel-artifact-id }}
-          run-id: ${{ needs.plan.outputs.input-run-id || github.run_id }}
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: wheels
+      - *fetch-candidate
+      - *verify-candidate
+      - *retry-candidate
       - name: Clean stale evaluator wheelhouse target
         if: env.TIER == 'model_sanity'
         shell: bash

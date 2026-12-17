@@ -29,6 +29,14 @@ PINNED_ADDITIONS = {
     # PyPI publishes a different project under this name.
     "triton-kernels": "1.0.0",
 }
+# The release runtime predates these v1.0.1 requirements. Only replace an
+# installed distribution if its version falls outside the framework constraint.
+RECIPE_RUNTIME = {
+    "meteorjson": (">=3.13.0,<4", "3.13.0"),
+    "sgl-deepseek-recipe": ("==0.2.3", "0.2.3"),
+    "urllib3": (">=2.3", "2.8.1"),
+    "xgrammar": ("==0.2.9", "0.2.9"),
+}
 # Pinned additions built from git revisions instead of PyPI releases.
 GIT_SOURCED_ADDITIONS = {"sailify", "triton-kernels"}
 SAIL_ALIASES = {
@@ -133,8 +141,28 @@ def snapshot():
     return packages
 
 
-def validate_evaluators(packages):
+def recipe_additions(packages):
+    from packaging.specifiers import SpecifierSet
+
+    # The SAIL kernel now owns triton_kernels. A second distribution would
+    # overwrite its MXFP4 implementation with a different Triton revision.
+    plan = {
+        k: v
+        for k, v in PINNED_ADDITIONS.items()
+        if k != "triton-kernels" and k not in packages
+    }
+    for name, (constraint, pin) in RECIPE_RUNTIME.items():
+        if name not in packages or not SpecifierSet(constraint).contains(
+            packages[name]["version"], prereleases=True
+        ):
+            plan[name] = pin
+    return plan
+
+
+def validate_evaluators(packages, *, recipe=False):
     for name, version in PINNED_ADDITIONS.items():
+        if recipe and name == "triton-kernels":
+            continue
         if name in COMPAT_ADDITIONS or name not in packages:
             continue
         installed = packages[name]["version"]
@@ -145,7 +173,7 @@ def validate_evaluators(packages):
             )
 
 
-def missing_wheels(wheel_dir, packages):
+def missing_wheels(wheel_dir, packages, *, recipe=False):
     if not wheel_dir.is_dir():
         raise ValueError(f"Wheel directory does not exist: {wheel_dir}")
     available = {}
@@ -157,9 +185,12 @@ def missing_wheels(wheel_dir, packages):
             key = (normalize_name(match[1]), match[2])
             available.setdefault(key, []).append(path)
     selected = []
-    for name, version in PINNED_ADDITIONS.items():
-        if name in packages:
-            continue
+    planned = (
+        recipe_additions(packages)
+        if recipe
+        else {k: v for k, v in PINNED_ADDITIONS.items() if k not in packages}
+    )
+    for name, version in planned.items():
         matches = available.get((name, version), [])
         if len(matches) != 1:
             raise ValueError(
@@ -578,9 +609,11 @@ def main():
             action="store_true",
             help="Select ordinary offline wheels without validating dependency requirements",
         )
-    commands.add_parser("requirements")
+    requirements = commands.add_parser("requirements")
     wheels = commands.add_parser("missing-wheels")
     wheels.add_argument("wheel_dir", type=Path)
+    for command in (requirements, wheels, check):
+        command.add_argument("--recipe", action="store_true")
     sail_wheel = commands.add_parser("check-sail-kernel-wheel")
     sail_wheel.add_argument("wheel_dir", type=Path)
     commands.add_parser("check-triton-kernels")
@@ -640,15 +673,16 @@ def main():
             return 1
         return 0
     if args.command == "requirements":
-        for name, version in PINNED_ADDITIONS.items():
+        pins = recipe_additions({}) if args.recipe else PINNED_ADDITIONS
+        for name, version in pins.items():
             if name not in GIT_SOURCED_ADDITIONS:
                 print(f"{name}=={version}")
         return 0
     if args.command == "missing-wheels":
         try:
             packages = snapshot()
-            validate_evaluators(packages)
-            lines = missing_wheels(args.wheel_dir, packages)
+            validate_evaluators(packages, recipe=args.recipe)
+            lines = missing_wheels(args.wheel_dir, packages, recipe=args.recipe)
         except ValueError as error:
             print(error, file=sys.stderr)
             return 1
@@ -659,7 +693,13 @@ def main():
     before = json.loads(args.before.read_text())
     after = json.loads(args.after.read_text())
     additions = {}
-    if not args.protected_only:
+    if args.recipe:
+        additions = recipe_additions(before)
+        # These distributions share the deepseek_recipe import path. Only
+        # permit retiring the old one alongside its pinned replacement.
+        if "sgl-deepseek-recipe" in additions and "deepseek-recipe" not in after:
+            before.pop("deepseek-recipe", None)
+    elif not args.protected_only:
         additions = (
             json.loads(args.additions.read_text())
             if args.additions
