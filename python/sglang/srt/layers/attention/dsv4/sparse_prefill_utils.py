@@ -96,10 +96,13 @@ class SparsePrefillKVBuffer:
         return self._reserve(num_tokens, dtype)
 
     def get_with_head(
-        self, num_tokens: int, head_source: tuple
+        self,
+        num_tokens: int,
+        head_source: tuple,
+        dtype: torch.dtype = torch.bfloat16,
     ) -> Tuple[torch.Tensor, bool]:
         """Returns the rows and whether the head already holds ``head_source``."""
-        buffer = self._reserve(num_tokens, torch.bfloat16)
+        buffer = self._reserve(num_tokens, dtype)
         head_filled = head_source == self._head_source
         self._head_source = head_source
         return buffer, head_filled
@@ -208,6 +211,7 @@ class SparsePrefillChunkCache:
         max_seq_len: int,
         total_swa: int,
         request_window_layout=None,
+        paged_swa: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         seq_lens_cpu: Optional[list[int]] = None,
         query_lens_cpu: Optional[list[int]] = None,
     ) -> "SparsePrefillChunkCache":
@@ -219,7 +223,25 @@ class SparsePrefillChunkCache:
         query_start_loc = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
         query_start_loc[1:] = torch.cumsum(query_lens, dim=0).to(torch.int32)
 
-        if request_window_layout is None:
+        if paged_swa is not None:
+            assert request_window_layout is None
+            slots, swa_lengths = paged_swa
+            assert slots.shape == (num_qo_tokens, swa_window_size)
+            assert swa_lengths.shape == (num_qo_tokens,)
+            # The tail carries physical slots in newest-first order. Compact
+            # the workspace once per eager tail (also run at graph breaks),
+            # retaining that order in the per-query inverse map. Slot 0 is the
+            # dummy cache row for padding; never gather the -1 sentinel.
+            columns = torch.arange(swa_window_size, device=device)
+            valid = (slots >= 0) & (columns < swa_lengths[:, None])
+            swa_token_ids, inverse = torch.unique(
+                torch.where(valid, slots, 0), return_inverse=True
+            )
+            swa_indices = inverse.to(torch.int32).masked_fill_(~valid, -1)
+            swa_first_pos = torch.zeros_like(seq_lens)
+            swa_gather_lens = torch.zeros_like(seq_lens)
+            swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
+        elif request_window_layout is None:
             swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets = (
                 build_swa_token_ids(
                     seq_lens=seq_lens,
