@@ -2408,6 +2408,8 @@ def run(policy_path, tier, queue_s):
         }:
             # Cold graph capture and the first kernel compilation need extra time.
             full_ready_timeout = max(full_ready_timeout, 1350)
+        elif policy_path.stem == "glm-5.3-flash-810e-w8a8":
+            full_ready_timeout = 3600
         try:
             with server(
                 config,
