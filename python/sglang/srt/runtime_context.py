@@ -709,6 +709,9 @@ class Resources(_FlagGroupBase):
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
     attn_tp_push_comm: Any = None
+    # Sail/PPU lock-free symmetric IPC collective manager (created lazily by
+    # hardware_backend.sail.sail_ipc_collectives).
+    sail_ipc_collective_manager: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -1872,6 +1875,12 @@ def reset_context() -> None:
 
     Used for test teardown and runtime lifecycle reset.
     """
+    sail_ipc_manager = _CONTEXT.resources.sail_ipc_collective_manager
+    if sail_ipc_manager is not None and sail_ipc_manager.has_open_workspaces():
+        raise RuntimeError(
+            "Cannot reset_context() while Sail IPC workspaces remain open; "
+            "destroy process groups or call sail_ipc_collective_manager.close_all() first."
+        )
     _CONTEXT._server_args = None
     _CONTEXT._config_bags = None
     _CONTEXT._overrides_log = []
