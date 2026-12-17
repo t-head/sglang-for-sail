@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 from torch.nn.parameter import Parameter
@@ -430,6 +430,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
+    use_deepgemm_mxfp4_w4a8 = False
 
     def __init__(
         self,
@@ -470,11 +471,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
 
             configure_moe_method(self)
-        else:
-            (
-                self.use_deepgemm_mxfp4_w4a16_valu,
-                self.use_deepgemm_mxfp4_w4a16_mma,
-            ) = self._sail_w4a16_modes()
         self.flashinfer_mxfp4_moe_precision = (
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
@@ -511,17 +507,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     "moe_runner_backend=flashinfer_mxfp4 requires SM90, SM100, "
                     "or SM120."
                 )
-
-    @staticmethod
-    def _sail_w4a16_modes() -> Tuple[bool, bool]:
-        """The W4A16 modes this platform resolved; both stay off elsewhere."""
-        if not _is_sail:
-            return False, False
-        from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-            resolved_w4a16_modes,
-        )
-
-        return resolved_w4a16_modes()
 
     @staticmethod
     def is_sail_deepgemm_moe_runner_backend_enabled() -> bool:
@@ -1891,6 +1876,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
                     block_shape=[0, 32],
+                )
+            elif self.use_deepgemm_mxfp4_w4a8:
+                from sglang.srt.hardware_backend.sail.moe.deepgemm_ep import (
+                    SailDeepGemmW4A8QuantInfo,
+                )
+
+                quant_info = SailDeepGemmW4A8QuantInfo(
+                    w13_weight=layer.w13_weight,
+                    w2_weight=layer.w2_weight,
+                    w13_scale=layer.w13_weight_scale,
+                    w2_scale=layer.w2_weight_scale,
+                    inv_scales=layer.w4a8_inv_scales,
                 )
             elif _is_sail:
                 # FP4xFF4: both operands stay MXFP4 and the GEMM applies the

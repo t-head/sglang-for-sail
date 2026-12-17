@@ -18,6 +18,9 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -386,6 +389,65 @@ def mega_moe_buffer_kimi(moe):
     )
 
 
+def can_overlap_kimi_ep_front(moe) -> bool:
+    return (
+        moe.use_latent_moe
+        and moe.routed_expert_down_proj is not None
+        and not is_in_breakable_cuda_graph()
+    )
+
+
+def kimi_routing_tensors(moe, topk_output):
+    if moe._use_mega_moe:
+        return topk_output.topk_weights, topk_output.topk_ids
+    return topk_output
+
+
+class KimiSharedExpertComm:
+    """Overlap shared-expert TP collectives with the routed front and tail."""
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self.stream = stream
+
+    @classmethod
+    def create_if_supported(cls, moe, stream):
+        if (
+            moe._use_mega_moe
+            and moe._sbo_shared_overlap
+            and moe._shared_experts_tp_comm
+            and moe.use_latent_moe
+            and stream is not None
+        ):
+            return cls(stream)
+        return None
+
+    def can_overlap(self, moe, hidden_states, shared_on_stream) -> bool:
+        return (
+            not shared_on_stream
+            and moe._shared_experts_tp_comm
+            and not moe._shared_serial
+            and hidden_states.shape[0] != 0
+            and not is_in_breakable_cuda_graph()
+        )
+
+    def gather(self, moe, hidden_states):
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            gathered = moe._gather_shared_expert_inputs(hidden_states)
+            return gathered, self.stream.record_event()
+
+    def reduce_scatter(self, moe, shared_output, hidden_states):
+        # Follow the shared MLP on its stream and wait for MegaMoE on main.
+        moe.alt_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(moe.alt_stream):
+            output = moe._reduce_scatter_shared_experts(shared_output, hidden_states)
+            return output, moe.alt_stream.record_event()
+
+    def wait_for_consumer(self):
+        # Keep the gathered input alive until main has joined the shared MLP.
+        self.stream.wait_stream(torch.cuda.current_stream())
+
+
 def forward_mega_experts_kimi(
     moe,
     routed_input: torch.Tensor,
@@ -409,25 +471,23 @@ def forward_mega_experts_kimi(
     mma_type = _mega_moe_mma_type(moe.experts)
     buf = moe._mega_moe_buffer()
     if num_tokens > 0:
-        topk_ids_in = topk_output.topk_ids.to(torch.int64)
-        topk_weights_in = topk_output.topk_weights.to(torch.float32)
+        topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights
     else:
-        topk_ids_in = routed_input.new_empty((0, moe._mega_top_k), dtype=torch.int64)
-        topk_weights_in = routed_input.new_empty(
-            (0, moe._mega_top_k), dtype=torch.float32
-        )
+        topk_ids = routed_input.new_empty((0, moe._mega_top_k), dtype=torch.int32)
+        topk_weights = routed_input.new_empty((0, moe._mega_top_k), dtype=torch.float32)
     valid_rows = None
     if valid_token_count is not None:
         valid_rows = (
             torch.arange(num_tokens, device=routed_input.device) < valid_token_count
         )
         routed_input = routed_input.masked_fill(~valid_rows[:, None], 0)
-        topk_ids_in = topk_ids_in.masked_fill(~valid_rows[:, None], -1)
-        topk_weights_in = topk_weights_in.masked_fill(~valid_rows[:, None], 0)
+        topk_ids = topk_ids.masked_fill(~valid_rows[:, None], -1)
+        # DeepGEMM pre-dispatch zeros the weights of invalid expert IDs.
     deep_gemm.mega_moe_pre_dispatch(
         routed_input.contiguous(),
-        topk_ids_in.contiguous(),
-        topk_weights_in.contiguous(),
+        topk_ids.contiguous(),
+        topk_weights.contiguous(),
         buf.x,
         buf.x_sf,
         buf.topk_idx,

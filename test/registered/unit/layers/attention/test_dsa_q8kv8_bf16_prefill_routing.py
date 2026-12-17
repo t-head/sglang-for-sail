@@ -221,6 +221,48 @@ class TestSailSparseQ8Routing(CustomTestCase):
         config.update(extra)
         return config
 
+    def test_q8_prefill_head_padding_depends_on_backend(self):
+        """Keep the SM90 kernel's 64-head input and return only the requested heads."""
+        from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+            SailDeepseekSparseAttnBackend,
+        )
+
+        q = torch.zeros(1, 8, 512, dtype=torch.bfloat16)
+        for cls, heads in (
+            (DeepseekSparseAttnBackend, 64),
+            (SailDeepseekSparseAttnBackend, 8),
+        ):
+            backend = cls.__new__(cls)
+            backend.dsa_shards_index_k = False
+            backend._q8kv8_born_q_stash = None
+            backend._q8kv8_qpad_buf = None
+            backend._q8kv8_identity_scale = None
+            backend._q8kv8_kv_buf = None
+            backend._q8kv8_topk_length_enabled = False
+            backend._q8kv8_out_bufs = None
+
+            with (
+                self.subTest(backend=cls.__name__),
+                patch(
+                    "sglang.srt.layers.attention.dsa_backend.concat_and_cast_q_fp8_pad"
+                ),
+                patch.object(
+                    backend,
+                    "_call_flashmla_sparse_q8kv8_fwd",
+                    side_effect=lambda **kwargs: (kwargs["out"], None, None),
+                ) as kernel,
+            ):
+                out = backend._forward_flashmla_sparse_q8kv8(
+                    q_nope=q,
+                    q_rope=q[..., :64],
+                    kv_bf16=q.new_zeros(1, 576),
+                    v_head_dim=512,
+                    page_table_1=torch.zeros(1, 128, dtype=torch.int32),
+                    sm_scale=1.0,
+                )
+                self.assertEqual(kernel.call_args.kwargs["q"].shape, (1, heads, 576))
+                self.assertEqual(out.shape, q.shape)
+
     def test_raw_decode_and_bf16_prefill_have_distinct_layout_contracts(self):
         self.flash.validate_sail_flashmla_sparse_q8(**self._config())
         self.flash.validate_sail_flashmla_sparse_q8(

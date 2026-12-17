@@ -6,9 +6,6 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.activation import silu_and_mul, situ_and_mul
-from sglang.kernels.ops.activation.silu_mul_quant import (
-    silu_and_mul_post_quant_mxfp4,
-)
 from sglang.kernels.ops.moe.ep_moe_kernels import ep_gather, ep_scatter_sail
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.environ import envs
@@ -17,9 +14,13 @@ from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
     grouped_gemm_nt_bf16bf16bf16_fused,
     grouped_gemm_nt_bf16i4bf16_fused,
     grouped_gemm_nt_f4f4bf16_fused,
+    grouped_gemm_nt_f8f4bf16_fused,
+    grouped_gemm_nt_f8f4bf16_nopad,
     grouped_gemm_nt_f8f8bf16_fused,
     grouped_gemm_nt_i8i8bf16_fused,
 )
+from sglang.srt.hardware_backend.sail.moe.activations import deepgemm_activation_and_mul
+from sglang.srt.hardware_backend.sail.moe.deepgemm_ep import SailDeepGemmW4A8QuantInfo
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
@@ -450,6 +451,7 @@ def deep_moe_impl_fused(
     w2_scale: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    runner_config: MoeRunnerConfig,
     routed_scaling_factor: Optional[float] = None,
     per_channel_quant: bool = False,
     block_shape: Optional[List[int]] = None,
@@ -460,12 +462,8 @@ def deep_moe_impl_fused(
     use_mxfp4_w4a16: bool = False,
     b1: Optional[torch.Tensor] = None,
     b2: Optional[torch.Tensor] = None,
-    gemm1_alpha: Optional[float] = None,
-    gemm1_limit: Optional[float] = None,
-    swiglu_limit: Optional[float] = None,
-    activation: str = "silu",
-    gate_up_interleaved: bool = True,
     out_hidden_states: Optional[torch.Tensor] = None,
+    w4a8_inv_scales: Optional[Tuple[float, float]] = None,
 ):
     block_align = 1
 
@@ -498,7 +496,14 @@ def deep_moe_impl_fused(
     # Only the FP8 block-wise path produces a column-major activation scale.
     act_scale_col_major = False
 
-    if use_int8:
+    if w4a8_inv_scales is not None:
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        hidden_states, hidden_states_scale = sglang_per_token_quant_fp8(hidden_states)
+        block_k = K
+    elif use_int8:
         assert per_channel_quant and block_shape is None, (
             "int8 quantization only supports per-channel quant."
         )
@@ -546,7 +551,19 @@ def deep_moe_impl_fused(
     )
 
     if use_fused_path:
-        if use_int8:
+        if w4a8_inv_scales is not None:
+            num_recv_tokens_per_expert, inv_perm, expert_ids = (
+                grouped_gemm_nt_f8f4bf16_fused(
+                    hidden_states,
+                    hidden_states_scale,
+                    w1,
+                    w1_scale,
+                    out1,
+                    topk_ids,
+                    inv_scale=w4a8_inv_scales[0],
+                )
+            )
+        elif use_int8:
             num_recv_tokens_per_expert, inv_perm, expert_ids = (
                 grouped_gemm_nt_i8i8bf16_fused(
                     hidden_states, hidden_states_scale, w1, w1_scale, out1, topk_ids
@@ -596,7 +613,18 @@ def deep_moe_impl_fused(
         )
         assert a.size(0) == num_tokens_padded
 
-        if use_int8:
+        if w4a8_inv_scales is not None:
+            grouped_gemm_nt_f8f4bf16_nopad(
+                a,
+                a_scale,
+                w1,
+                w1_scale,
+                out1,
+                expert_ids,
+                num_recv_tokens_per_expert,
+                inv_scale=w4a8_inv_scales[0],
+            )
+        elif use_int8:
             grouped_gemm_nt_i8i8bf16_nopad(
                 a, a_scale, w1, w1_scale, out1, expert_ids, num_recv_tokens_per_expert
             )
@@ -627,13 +655,31 @@ def deep_moe_impl_fused(
     if use_w4a16 and not use_fused_path:
         del a
 
-    if (
-        activation != "situ"
-        and gemm1_alpha is None
-        and gemm1_limit is None
-        and use_mxfp4
+    activation = runner_config.activation
+    gemm1_alpha = runner_config.gemm1_alpha
+    gemm1_limit = runner_config.gemm1_clamp_limit
+    swiglu_limit = runner_config.swiglu_limit
+
+    if w4a8_inv_scales is not None:
+        import deep_gemm
+
+        a, a_scale = deepgemm_activation_and_mul(
+            out1, runner_config, deep_gemm.QuantMode.FP8_CHANNEL
+        )
+        down_k_pad = w2.shape[-1] * 2 - a.shape[-1]
+        if down_k_pad:
+            a = F.pad(a, (0, down_k_pad))
+    elif (use_mxfp4 or use_w4a16) and (
+        activation == "situ" or (gemm1_alpha is None and gemm1_limit is None)
     ):
-        a, a_scale = silu_and_mul_post_quant_mxfp4(out1, swiglu_limit=swiglu_limit)
+        if use_mxfp4:
+            from deep_gemm import QuantMode
+
+            a, a_scale = deepgemm_activation_and_mul(
+                out1, runner_config, QuantMode.MXFP4
+            )
+        else:
+            a = deepgemm_activation_and_mul(out1, runner_config)
     else:
         if activation == "situ":
             out2 = situ_and_mul(
@@ -645,7 +691,7 @@ def deep_moe_impl_fused(
         elif gemm1_alpha is not None:
             swiglu_alpha_limit = (
                 swiglu_with_alpha_and_limit
-                if gate_up_interleaved
+                if runner_config.gate_up_interleaved
                 else swiglu_no_interleaved_with_alpha_and_limit
             )
             out2 = swiglu_alpha_limit(
@@ -687,7 +733,18 @@ def deep_moe_impl_fused(
         (num_tokens_padded, K), device=hidden_states.device, dtype=torch.bfloat16
     )
 
-    if use_int8:
+    if w4a8_inv_scales is not None:
+        grouped_gemm_nt_f8f4bf16_nopad(
+            a,
+            a_scale,
+            w2,
+            w2_scale,
+            out3,
+            expert_ids,
+            num_recv_tokens_per_expert,
+            inv_scale=w4a8_inv_scales[1],
+        )
+    elif use_int8:
         grouped_gemm_nt_i8i8bf16_nopad(
             a, a_scale, w2, w2_scale, out3, expert_ids, num_recv_tokens_per_expert
         )
@@ -774,6 +831,7 @@ def fused_experts_none_to_deep_gemm(
         w2_scale=w2_scale,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        runner_config=moe_runner_config,
         routed_scaling_factor=routed_scaling_factor,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
@@ -784,12 +842,12 @@ def fused_experts_none_to_deep_gemm(
         use_mxfp4_w4a16=use_mxfp4_w4a16,
         b1=b1,
         b2=b2,
-        gemm1_alpha=moe_runner_config.gemm1_alpha,
-        gemm1_limit=moe_runner_config.gemm1_clamp_limit,
-        swiglu_limit=moe_runner_config.swiglu_limit,
-        activation=moe_runner_config.activation,
-        gate_up_interleaved=moe_runner_config.gate_up_interleaved,
         out_hidden_states=output,
+        w4a8_inv_scales=(
+            quant_info.inv_scales
+            if isinstance(quant_info, SailDeepGemmW4A8QuantInfo)
+            else None
+        ),
     )
 
     return StandardCombineInput(hidden_states=output)

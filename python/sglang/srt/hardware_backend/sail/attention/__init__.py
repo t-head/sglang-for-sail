@@ -33,7 +33,14 @@ def validate_fp4_indexer():
     indexer_format(fp4_requested=True)
 
 
-def dsa_graph_variants_supported(hf_config):
+def dsa_graph_variants_supported(hf_config, capture_forward_mode=None):
+    # Legacy callers omit the mode for plain decode. Verify always runs the full indexer.
+    if (
+        capture_forward_mode is not None
+        and not capture_forward_mode.is_decode_or_idle()
+    ):
+        return False
+
     from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
 
     return (

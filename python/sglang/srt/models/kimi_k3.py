@@ -822,6 +822,15 @@ class KimiK3MoE(nn.Module):
             and self._shared_experts_tp_group is parallel.attn_tp_group
             else None
         )
+        self._shared_expert_comm = None
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                KimiSharedExpertComm,
+            )
+
+            self._shared_expert_comm = KimiSharedExpertComm.create_if_supported(
+                self, shared_experts_stream
+            )
 
         if self.use_latent_moe:
             latent_quant_config = (
@@ -1088,6 +1097,9 @@ class KimiK3MoE(nn.Module):
 
     def _can_fuse_mega_moe_norm(self) -> bool:
         """Whether `routed_expert_norm` can be fused into MegaMoE's combine epilogue."""
+        # SAIL MegaMoE returns the combined latent without applying RMSNorm.
+        if _is_sail:
+            return False
         cached = getattr(self, "_mega_moe_norm_fusable", None)
         if cached is not None:
             return cached
@@ -1351,18 +1363,26 @@ class KimiK3MoE(nn.Module):
         existing shared-expert overlap, which is deliberately issued later.
         """
         if (
-            not self._ep_front_eligible
+            not (_is_sail or self._ep_front_eligible)
             or self.alt_stream is None
             or hidden_states.shape[0] == 0
         ):
             return None
-        from sglang.kernels.ops.moe import moe_front
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe import mega_moe as sail_mega_moe
 
-        if (
-            moe_front.get_front_strategy(hidden_states.shape[0], hidden_states.device)
-            != "overlap"
-        ):
-            return None
+            if not sail_mega_moe.can_overlap_kimi_ep_front(self):
+                return None
+        else:
+            from sglang.kernels.ops.moe import moe_front
+
+            if (
+                moe_front.get_front_strategy(
+                    hidden_states.shape[0], hidden_states.device
+                )
+                != "overlap"
+            ):
+                return None
 
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
@@ -1375,7 +1395,12 @@ class KimiK3MoE(nn.Module):
         # Top-k tensors were allocated on alt_stream but are consumed by the
         # routed experts on current_stream. Tell the caching allocator about
         # that lifetime before alt_stream is reused for the shared experts.
-        for value in topk_output:
+        consumed = (
+            sail_mega_moe.kimi_routing_tensors(self, topk_output)
+            if _is_sail
+            else topk_output
+        )
+        for value in consumed:
             if isinstance(value, torch.Tensor):
                 value.record_stream(current_stream)
         return topk_output, routed_input
@@ -1496,6 +1521,11 @@ class KimiK3MoE(nn.Module):
         shared_stream = (
             self._shared_experts_stream if shared_on_stream else self.alt_stream
         )
+        shared_comm = self._shared_expert_comm
+        if shared_comm is not None and not shared_comm.can_overlap(
+            self, hidden_states, shared_on_stream
+        ):
+            shared_comm = None
         shared_input = None
         shared_output = None
         shared_event = None
@@ -1527,9 +1557,12 @@ class KimiK3MoE(nn.Module):
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
-                shared_input = hidden_states
-                if self._shared_experts_tp_comm:
-                    shared_input = self._gather_shared_expert_inputs(hidden_states)
+                if shared_gather_event is not None:
+                    current_stream.wait_event(shared_gather_event)
+                else:
+                    shared_input = hidden_states
+                    if self._shared_experts_tp_comm:
+                        shared_input = self._gather_shared_expert_inputs(hidden_states)
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = self._shared_mlp(shared_input)
@@ -1618,6 +1651,8 @@ class KimiK3MoE(nn.Module):
             # still needs to reduce-scatter its TP-partial MLP output here.
             current_stream = torch.cuda.current_stream()
             current_stream.wait_event(shared_event)
+            if shared_comm is not None:
+                return
             # TODO: Remove this workaround once PTA fixes side-stream graph capture.
             if _is_npu:
                 shared_output.record_stream(current_stream)
@@ -1644,6 +1679,8 @@ class KimiK3MoE(nn.Module):
         # hidden_states is the decoder layer's post-attention RMSNorm output.
         if (_is_npu and self._sbo_shared_overlap) or shared_on_stream:
             issue_shared()
+        if shared_comm is not None:
+            shared_input, shared_gather_event = shared_comm.gather(self, hidden_states)
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
@@ -1690,6 +1727,12 @@ class KimiK3MoE(nn.Module):
             else:
                 routed_input, _ = self.routed_expert_down_proj(hidden_states)
         expert_output = run_experts(routed_input, topk_output)
+        if shared_comm is not None:
+            # Queue RS beside the routed RMSNorm and up projection.
+            shared_output, shared_event = shared_comm.reduce_scatter(
+                self, shared_output, hidden_states
+            )
+            shared_alt_output = shared_output
         if expert_output.shape[0] == 0:
             # The EP combine returns one row per source token.  Keep the
             # source-side empty result while avoiding empty RMSNorm/up-proj
@@ -1714,6 +1757,8 @@ class KimiK3MoE(nn.Module):
                 if shared_output is not shared_alt_output:
                     release_shared_output()
             out = _add3(out, shared_output, prefix_sum)
+            if shared_comm is not None:
+                shared_comm.wait_for_consumer()
             release_shared_output()
             return out
         out = out if prefix_sum is None else out + prefix_sum
@@ -2510,6 +2555,19 @@ class KimiK3DeltaAttention(nn.Module):
             return
         if _is_npu:
             return
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.attention.kda_inproj import (
+                prepare_kda_inproj,
+            )
+
+            self._sail_kda_inproj = prepare_kda_inproj(
+                self,
+                getattr(self, "_sail_kda_inproj", None),
+                get_dense_weight=_get_k3_dense_weight,
+                merge_weights_as_views=_merge_weights_as_views,
+            )
+            if self._sail_kda_inproj is not None:
+                return
         if _is_hip and self._merge_kda_inproj_weights_hip():
             # Split-path f_b GEMM still uses this when the fused in-proj
             # is above the token threshold.
@@ -2792,6 +2850,14 @@ class KimiK3DeltaAttention(nn.Module):
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
     ):
         if self.use_full_rank_gate:
+            if _is_sail and hidden_states.dtype == torch.bfloat16:
+                sail_kda_inproj = getattr(self, "_sail_kda_inproj", None)
+                if (
+                    sail_kda_inproj is not None
+                    and hidden_states.numel() > 0
+                    and hidden_states.is_contiguous()
+                ):
+                    return sail_kda_inproj.forward(self, hidden_states, defer_f_b)
             if self._bfa_w is not None:
                 w = self._bfa_w
                 n_fa, n_b = self._bfa_fa_size, self._bfa_b_size

@@ -97,6 +97,12 @@ class SailDeepEPDispatcherImplBase(_DeepEPDispatcherImplBase):
     }
 
     def _validate_and_adjust_dtype(self) -> None:
+        if (
+            self.quant_config
+            and self.quant_config.get("use_mxfp4_w4a8")
+            and self.deepep_output_dtype != DispatcherOutputDtype.FP8
+        ):
+            raise ValueError("SAIL DeepEP MXFP4 W4A8 requires FP8 dispatch.")
         # SAIL dispatches int8 and uint8 natively; only nvfp4 is unsupported.
         if self.deepep_output_dtype == DispatcherOutputDtype.NVFP4:
             raise RuntimeError(
@@ -110,6 +116,20 @@ class SailDeepEPDispatcherImplNormal(
     """Normal dispatch with SAIL's fp8/int8/mxfp4 quantizers."""
 
     def _quantize_dispatch_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.quant_config and self.quant_config.get("use_mxfp4_w4a8"):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_quant_fp8,
+            )
+
+            # DP idle ranks still participate in normal dispatch.
+            if hidden_states.shape[0] == 0:
+                return (
+                    hidden_states.new_empty(
+                        hidden_states.shape, dtype=torch.float8_e4m3fn
+                    ),
+                    hidden_states.new_empty((0, 1), dtype=torch.float32),
+                )
+            return sglang_per_token_quant_fp8(hidden_states)
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and self.use_fp8:
             from sglang.kernels.ops.quantization.fp8_kernel import (
                 sglang_per_token_group_quant_fp8,

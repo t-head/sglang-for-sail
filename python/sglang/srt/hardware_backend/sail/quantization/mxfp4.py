@@ -2,14 +2,14 @@
 
 ``layers/quantization/mxfp4.py`` describes the checkpoint format and is shared
 with the NVIDIA backends. The pieces that depend on SAIL's DeepGEMM build live
-here instead: the dense FP4xFF4 linear method, the W4A16 mode guards and the
+here instead: the dense FP4xFF4 linear method, the MoE precision guards and the
 E8M0 scale preprocessing. The shared module imports them on the SAIL path only,
 so neither the vendor entrypoint nor the platform guards have to appear in a
 file every platform loads.
 
-The W4A16 guards are shared with ``arg_groups/platform_hook``: the hook checks
+The MXFP4 precision guards are shared with ``arg_groups/platform_hook``: the hook checks
 the argument combination before the runtime flags exist, while
-``Mxfp4MoEMethod`` reads both opt-ins and applies that same check plus the
+``Mxfp4MoEMethod`` reads the precision opt-ins and applies that same check plus the
 hardware requirements, because the quant method can also be built on its own.
 """
 
@@ -20,7 +20,12 @@ from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.parameter import GroupQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.runtime_context import get_exec
@@ -147,6 +152,40 @@ def preprocess_sail_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
     return preprocess_mxfp4_scales(scales)
 
 
+def _validate_deepep_w4a8_eplb(backend, enable_eplb: bool) -> None:
+    if enable_eplb and backend in ("deepep", MoeA2ABackend.DEEPEP):
+        raise ValueError(
+            "SAIL MXFP4 W4A8 DeepEP does not support --enable-eplb: bank-local "
+            "inverse scales cannot follow mixed-source expert migration."
+        )
+
+
+def process_mxfp4_w4a8_weights(layer, *, with_bias: bool) -> None:
+    _validate_deepep_w4a8_eplb(get_moe_a2a_backend(), get_exec().moe.enable_eplb)
+    from deep_gemm import PreprocessMode, preprocess_weights_and_scales
+
+    if with_bias:
+        raise ValueError("SAIL MXFP4 W4A8 requires bias-free experts.")
+    down_k_pad = -(layer.w2_weight.shape[-1] * 2) % 128
+    if down_k_pad:
+        layer.w2_weight.data = torch.nn.functional.pad(
+            layer.w2_weight.data, (0, down_k_pad // 2)
+        )
+        layer.w2_weight_scale.data = torch.nn.functional.pad(
+            layer.w2_weight_scale.data, (0, down_k_pad // 32), value=127
+        )
+
+    inv_scales = []
+    for name in ("w13_weight", "w2_weight"):
+        weight = getattr(layer, name)
+        scale = getattr(layer, f"{name}_scale")
+        weight.data, scale.data, inv_scale = preprocess_weights_and_scales(
+            PreprocessMode.W4A8_MXFP4_MMA, False, weight.data, scale.data
+        )
+        inv_scales.append(inv_scale)
+    layer.w4a8_inv_scales = tuple(inv_scales)
+
+
 def mega_moe_precision() -> str:
     """Select SAIL MegaMoE precision using the framework's internal labels."""
     w4a8 = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
@@ -167,21 +206,39 @@ def mixed_fp4_scale_kwargs(method) -> dict:
 
 
 def configure_moe_method(method) -> None:
-    """MegaMoE owns precision selection instead of the ordinary W4A16 runner."""
+    """MegaMoE owns precision selection instead of the ordinary MXFP4 runner."""
     if method.use_mega_moe:
         method._mega_moe_mma_type = mega_moe_precision()
+        method.use_deepgemm_mxfp4_w4a8 = False
         method.use_deepgemm_mxfp4_w4a16_valu = False
         method.use_deepgemm_mxfp4_w4a16_mma = False
     else:
         (
+            method.use_deepgemm_mxfp4_w4a8,
             method.use_deepgemm_mxfp4_w4a16_valu,
             method.use_deepgemm_mxfp4_w4a16_mma,
-        ) = resolved_w4a16_modes()
+        ) = resolved_mxfp4_modes()
 
 
 def prepare_moe_layer(method, layer) -> None:
     if method.use_mega_moe:
         layer._mega_moe_mma_type = method._mega_moe_mma_type
+    elif method.use_deepgemm_mxfp4_w4a8:
+        config = layer.moe_runner_config
+        if config.silu_mul_keep_fp32:
+            raise ValueError("silu_mul_keep_fp32 requires FP8 expert weights")
+        if not config.is_gated or config.activation not in ("silu", "situ"):
+            raise ValueError("SAIL MXFP4 W4A8 requires gated SiLU or SiTU.")
+        if config.activation == "silu" and (
+            config.gemm1_alpha is not None
+            or config.gemm1_beta is not None
+            or config.gemm1_clamp_limit is not None
+        ):
+            raise ValueError(
+                "SAIL MXFP4 W4A8 does not support custom SwiGLU parameters."
+            )
+        if config.activation == "situ" and config.swiglu_limit is not None:
+            raise ValueError("SAIL MXFP4 W4A8 SiTU does not support swiglu_limit.")
 
 
 def process_mixed_mega_moe_weights(method, layer) -> bool:
@@ -203,6 +260,9 @@ def process_mixed_mega_moe_weights(method, layer) -> bool:
 
 
 def process_moe_weights(method, layer) -> bool:
+    if method.use_deepgemm_mxfp4_w4a8:
+        process_mxfp4_w4a8_weights(layer, with_bias=method.with_bias)
+        return True
     if not method.use_mega_moe:
         return False
     process_mega_moe_weights(
@@ -289,59 +349,78 @@ def _is_none_or_deepep(backend) -> bool:
     return backend is None or backend.is_none() or backend.is_deepep()
 
 
-def validate_w4a16_modes(
-    valu_enabled: bool,
-    mma_enabled: bool,
+def validate_mxfp4_modes(
+    w4a8_enabled: bool,
+    w4a16_valu_enabled: bool,
+    w4a16_mma_enabled: bool,
     *,
     runner_backend=None,
     a2a_backend=None,
+    enable_eplb: bool = False,
     check_hardware: bool = True,
 ) -> None:
-    """Reject the W4A16 mode combinations SAIL cannot serve.
+    """Validate optional W4A8 and W4A16 MoE modes on SAIL.
 
-    ``runner_backend`` and ``a2a_backend`` default to the resolved flags. The
-    argument hook passes the values it is still resolving, which the flags do
-    not carry yet, together with ``check_hardware=False``: probing the device and
-    the DeepGEMM build while the arguments are being parsed would fail before
-    the hook could report the combination, so that half of the check stays with
-    ``Mxfp4MoEMethod``.
+    The platform hook supplies startup arguments and skips hardware checks.
+    A standalone quant method uses the resolved backends and checks hardware.
     """
-    # Resolve explicit backends during parsing; do not read flags without W4A16.
-    if not (valu_enabled or mma_enabled):
+    if not (w4a8_enabled or w4a16_valu_enabled or w4a16_mma_enabled):
         return
+    if w4a8_enabled and (w4a16_valu_enabled or w4a16_mma_enabled):
+        raise ValueError("SAIL MXFP4 W4A8 and W4A16 modes are mutually exclusive.")
+
     backend = get_moe_a2a_backend() if a2a_backend is None else a2a_backend
-    if backend == "megamoe" or (
-        backend is not None and not isinstance(backend, str) and backend.is_megamoe()
-    ):
-        mega_moe_precision()
+    if backend in ("megamoe", MoeA2ABackend.MEGAMOE):
         return
-    if valu_enabled and mma_enabled:
+    if w4a8_enabled:
+        _validate_deepep_w4a8_eplb(backend, enable_eplb)
+    if w4a16_valu_enabled and w4a16_mma_enabled:
         raise ValueError("SAIL MXFP4 W4A16 VALU and MMA modes are mutually exclusive.")
-    if check_hardware and mma_enabled and get_device_sm() < 89:
-        raise ValueError("SAIL MXFP4 W4A16 MMA requires SM89+.")
-    if not _uses_deepgemm(
-        get_moe_runner_backend() if runner_backend is None else runner_backend
-    ):
-        raise ValueError("SAIL MXFP4 W4A16 requires --moe-runner-backend deep_gemm.")
-    if not _is_none_or_deepep(
-        get_moe_a2a_backend() if a2a_backend is None else a2a_backend
-    ):
+    mode = "W4A8" if w4a8_enabled else "W4A16"
+    if check_hardware and (w4a8_enabled or w4a16_mma_enabled) and get_device_sm() < 89:
+        hardware_mode = mode if w4a8_enabled else "W4A16 MMA"
+        raise ValueError(f"SAIL MXFP4 {hardware_mode} requires SM89+.")
+
+    runner = get_moe_runner_backend() if runner_backend is None else runner_backend
+    uses_deepgemm = _uses_deepgemm(runner)
+    if w4a8_enabled and runner in ("auto", MoeRunnerBackend.AUTO):
+        uses_deepgemm = (
+            backend in ("deepep", MoeA2ABackend.DEEPEP)
+            or envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
+        )
+    if not uses_deepgemm:
+        raise ValueError(f"SAIL MXFP4 {mode} requires --moe-runner-backend deep_gemm.")
+    if not _is_none_or_deepep(backend):
         raise ValueError(
-            "SAIL MXFP4 W4A16 only supports --moe-a2a-backend none or deepep."
+            f"SAIL MXFP4 {mode} only supports --moe-a2a-backend none or deepep."
         )
     if check_hardware and not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
         raise RuntimeError(
-            "SAIL MXFP4 W4A16 requires an available DeepGEMM; check the "
+            f"SAIL MXFP4 {mode} requires an available DeepGEMM; check the "
             "dependencies and SGLANG_ENABLE_JIT_DEEPGEMM."
         )
 
 
-def resolved_w4a16_modes() -> Tuple[bool, bool]:
-    """Read both W4A16 opt-ins and reject what SAIL cannot serve."""
-    valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
-    mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
-    validate_w4a16_modes(valu_enabled, mma_enabled)
-    return valu_enabled, mma_enabled
+def resolved_mxfp4_modes(
+    *,
+    runner_backend=None,
+    a2a_backend=None,
+    enable_eplb: bool = False,
+    check_hardware: bool = True,
+) -> Tuple[bool, bool, bool]:
+    w4a8_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+    w4a16_valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
+    w4a16_mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
+    validate_mxfp4_modes(
+        w4a8_enabled,
+        w4a16_valu_enabled,
+        w4a16_mma_enabled,
+        runner_backend=runner_backend,
+        a2a_backend=a2a_backend,
+        enable_eplb=enable_eplb,
+        check_hardware=check_hardware,
+    )
+    return w4a8_enabled, w4a16_valu_enabled, w4a16_mma_enabled
 
 
 def deepgemm_moe_runner_backend_enabled() -> bool:
@@ -360,7 +439,7 @@ def deepgemm_moe_runner_backend_enabled() -> bool:
     # Which layers the DeepGEMM engines take -- the DeepEP-family rule and the
     # opt-in one -- is their own knowledge. Imported here rather than at module
     # scope so the argument hook, which imports this module to validate the
-    # W4A16 flags, stays off the engine path.
+    # MXFP4 flags, stays off the engine path.
     from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
         deepgemm_moe_selected_for_a2a,
         deepgemm_moe_selected_for_auto,
