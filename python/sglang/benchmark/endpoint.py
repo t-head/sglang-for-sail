@@ -15,6 +15,7 @@ import msgspec.structs
 import requests
 
 from sglang.srt.entrypoints.http_server import launch_server
+from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.network import resolve_base_url
@@ -71,8 +72,9 @@ def launch_or_reuse_server(server_args: ServerArgs):
     )
     proc.start()
 
-    start_time = time.time()
-    while time.time() - start_time < DEFAULT_TIMEOUT:
+    startup_timeout = envs.SGLANG_BENCH_SERVER_STARTUP_TIMEOUT.get() or DEFAULT_TIMEOUT
+    deadline = time.monotonic() + startup_timeout
+    while time.monotonic() < deadline:
         # Fail fast if the server died during startup (e.g. OOM).
         if not proc.is_alive():
             raise RuntimeError(
@@ -85,7 +87,7 @@ def launch_or_reuse_server(server_args: ServerArgs):
 
     # Timed out: kill the half-started server so it does not linger as an orphan.
     kill_process_tree(proc.pid)
-    raise TimeoutError("Server failed to start within the timeout period.")
+    raise TimeoutError(f"Server failed to start within {startup_timeout} seconds.")
 
 
 @dataclasses.dataclass
