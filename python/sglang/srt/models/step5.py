@@ -714,6 +714,14 @@ class Step5MoE(nn.Module):
             and _step5_keep_bf16_experts(quant_config, f"{self.prefix}.experts")
         )
         self.bf16_trtllm = self.keep_bf16_experts and get_platform().is_sm100
+        self.bf16_deep_gemm = False
+        if self.keep_bf16_experts and is_sail() and get_moe_a2a_backend().is_megamoe():
+            from sglang.srt.layers import deep_gemm_wrapper
+
+            backend = get_moe_runner_backend()
+            self.bf16_deep_gemm = deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and (
+                backend.is_auto() or backend.is_deep_gemm()
+            )
         if self.bf16_trtllm:
             from flashinfer.fused_moe import core as fi_moe
 
@@ -762,6 +770,7 @@ class Step5MoE(nn.Module):
             # and the global runner elsewhere; they never route to CUTLASS.
             quant_method = UnquantizedFusedMoEMethod(
                 use_flashinfer_trtllm_moe=self.bf16_trtllm,
+                use_deep_gemm=self.bf16_deep_gemm,
                 use_flashinfer_cutlass=False,
             )
         elif isinstance(quant_config, Fp8Config):
@@ -870,6 +879,39 @@ class Step5MoE(nn.Module):
         self.dp_alt_stream = get_stream("alt") if self.use_allreduce_dp_gather else None
         self.dp_overlap_max_rows = 128
 
+    def _forward_standard_experts(self, hidden_states, topk, forward_batch):
+        # Target verification is an extend mode but belongs to decode. Keep
+        # it on the masked runner, including during graph capture.
+        if not self.bf16_deep_gemm or (
+            forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+        ):
+            return self.experts(hidden_states, topk)
+
+        from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+        from sglang.srt.layers.moe.moe_runner.ppu_deepgemm_moe import (
+            fused_experts_none_to_deep_gemm,
+        )
+
+        # BF16 layers use StandardDispatcher even under MegaMoE. Map global
+        # expert IDs to local IDs before the fused gather + gate/up GEMM.
+        experts = self.experts
+        dispatch = experts.dispatcher.dispatch(
+            hidden_states=hidden_states, topk_output=topk
+        )
+        combined = fused_experts_none_to_deep_gemm(
+            dispatch,
+            DeepGemmMoeQuantInfo(
+                w13_weight=experts.w13_weight, w2_weight=experts.w2_weight
+            ),
+            experts.moe_runner_config,
+        )
+        return experts.dispatcher.combine(combine_input=combined)
+
     def _can_use_allreduce_dp_gather(self, gathered, forward_batch):
         comm = get_tp_group().ca_comm
         return (
@@ -936,7 +978,9 @@ class Step5MoE(nn.Module):
         if self.use_mega_moe:
             routed = self._forward_mega_moe(gathered)
         else:
-            routed = self.experts(gathered, self.router(gathered))
+            routed = self._forward_standard_experts(
+                gathered, self.router(gathered), forward_batch
+            )
         routed = tensor_model_parallel_all_reduce(routed)
         local = torch.empty_like(hidden_states)
         dp_scatter(local, routed, forward_batch, fuse_zero_copy=use_all_reduce)
@@ -1041,7 +1085,9 @@ class Step5MoE(nn.Module):
                     hidden_states, topk
                 )
             else:
-                routed_output = self.experts(hidden_states, topk)
+                routed_output = self._forward_standard_experts(
+                    hidden_states, topk, forward_batch
+                )
         if overlap:
             with torch.cuda.stream(self.alt_stream):
                 shared_output = self.share_expert(hidden_states)

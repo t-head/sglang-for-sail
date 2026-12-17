@@ -426,7 +426,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if self.config.silu_mul_keep_fp32 and weight_dtype != torch.float8_e4m3fn:
             raise ValueError("silu_mul_keep_fp32 requires FP8 expert weights")
         if self.silu_clamp is not None and weight_dtype == torch.bfloat16:
-            raise ValueError("BF16 post-SiLU clamp must use the Triton MoE runner")
+            if not (
+                _is_sail
+                and runner_input.use_masked_gemm
+                and self.config.silu_clamp_mode == "post"
+            ):
+                raise ValueError(
+                    "BF16 post-SiLU clamp requires SAIL masked DeepGEMM or Triton"
+                )
         alignment = (
             running_state.get("contiguous_layout_alignment")
             if not runner_input.use_masked_gemm
@@ -1656,6 +1663,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             gateup_output,
             down_input,
             masked_m,
+            post_silu_clamp=self.silu_clamp is not None,
             gemm1_alpha=self.config.gemm1_alpha or 0.0,
             gemm1_clamp_limit=self.config.gemm1_clamp_limit or 0.0,
         )

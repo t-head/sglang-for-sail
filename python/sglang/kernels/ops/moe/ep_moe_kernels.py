@@ -818,6 +818,7 @@ def _silu_and_mul_kernel(
     NUM_STAGE: tl.constexpr,
     GEMM1_ALPHA: tl.constexpr,
     GEMM1_CLAMP_LIMIT: tl.constexpr,
+    POST_SILU_CLAMP: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -849,7 +850,11 @@ def _silu_and_mul_kernel(
             mask=offs_in_d < size_n,
             other=0.0,
         ).to(tl.float32)
-        if GEMM1_ALPHA > 0:
+        if POST_SILU_CLAMP:
+            gate = tl.minimum(gate * tl.sigmoid(gate), GEMM1_CLAMP_LIMIT)
+            up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
+            gate_up = gate * up
+        elif GEMM1_ALPHA > 0:
             # oai-swiglu (MiniMax-M3 / gpt-oss), same formula as
             # _silu_and_mul_post_quant_kernel.
             gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
@@ -874,6 +879,8 @@ def silu_and_mul_masked_fwd(
     masked_m: torch.Tensor,
     gemm1_alpha: float = 0.0,
     gemm1_clamp_limit: float = 0.0,
+    *,
+    post_silu_clamp: bool = False,
 ):
     """
     input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
@@ -884,6 +891,8 @@ def silu_and_mul_masked_fwd(
     MiniMax-M3 / gpt-oss: clamp(g,max=L)*sigmoid(clamp(g,max=L)*alpha)*(clamp(u,+-L)+1)
     """
 
+    if post_silu_clamp and (gemm1_alpha or gemm1_clamp_limit <= 0):
+        raise ValueError("Post-SiLU clamp requires a positive limit and no alpha")
     assert input.is_contiguous()
     assert output.dtype == torch.bfloat16
     assert input.dtype == torch.bfloat16
@@ -921,6 +930,7 @@ def silu_and_mul_masked_fwd(
         size_n,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
+        POST_SILU_CLAMP=post_silu_clamp,
         GEMM1_ALPHA=gemm1_alpha if gemm1_alpha is not None else 0.0,
         GEMM1_CLAMP_LIMIT=gemm1_clamp_limit if gemm1_clamp_limit is not None else 0.0,
         num_warps=num_warps,
