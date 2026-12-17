@@ -446,10 +446,16 @@ class WeightUpdater:
     @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
+        from sglang.kernels.ops.attention.fla.pla_gate_weights import (
+            refresh_pla_gate_weights,
+        )
+
         model = self.get_model()
         if run_post_load:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
+        for param in model.parameters():
+            refresh_pla_gate_weights(param)
         err = _unpaired_weight_halves_error(model)
         if err is None:
             model._weights_invalid_error = None
