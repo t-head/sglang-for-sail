@@ -7,20 +7,23 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.attention.msa import (
     _aligned_max_k_tiles,
-    _allocate_eager_plan_workspace,
     _decode_layer,
+    _extend_build,
     _PpuMsaForwardState,
     _PpuMsaSharedState,
     msa_ppu_forward_decode,
     msa_ppu_forward_extend,
+    msa_ppu_warmup,
     ppu_msa_available,
 )
 from sglang.srt.hardware_backend.sail.kernels.msa_metadata import (
     _force_init_local_scores_into,
     _pack_len_meta_into,
 )
+from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.kernels.sail_msa import make_sail_msa_backend
 from sglang.test.test_utils import CustomTestCase
@@ -32,16 +35,160 @@ HEAD_DIM = 128
 HAS_GPU = torch.cuda.is_available()
 
 
+@unittest.skipUnless(is_sail(), "Requires SAIL")
+class TestSailMsaDependency(CustomTestCase):
+    def test_required_api(self):
+        import msa_for_sail
+
+        self.assertTrue(
+            ppu_msa_available(),
+            f"Incompatible graph-safe MSA API in {msa_for_sail.__file__}",
+        )
+
+
 @unittest.skipUnless(
     HAS_GPU and ppu_msa_available(),
     "msa_for_sail/CUDA unavailable",
 )
 class TestPlanWorkspaceIsolation(CustomTestCase):
+    def test_decode_graph_survives_large_prefill(self):
+        import msa_for_sail.api as api
+
+        # Isolate the global cache from earlier tests that may have grown it.
+        cache = [[None] * len(row) for row in api._workspace_cache]
+        with (
+            mock.patch.object(api, "_workspace_cache", cache),
+            envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_MEM_BUDGET_MB.override(16),
+        ):
+            self._check_decode_after_prefill(api)
+
+    def _check_decode_after_prefill(self, api):
+        import weakref
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        backend = make_sail_msa_backend(device, attend=True)
+        backend.max_kv_len = 1048704
+        backend.req_to_token = torch.arange(
+            backend.max_kv_len, dtype=torch.int32, device=device
+        )[None, :]
+        backend.kv_pool.index_kv_pool = None
+        backend._ppu_msa_q_dtype = torch.bfloat16
+        backend._ppu_msa_scale = backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
+        backend._ppu_msa_shared = _PpuMsaSharedState(backend)
+        backend._ppu_msa_dec = _PpuMsaForwardState(backend, device, torch.bfloat16)
+        backend._ppu_msa_ver = backend._ppu_msa_state = None
+        msa_ppu_warmup(backend)
+
+        # FP32 scores at K=128 and T=4096 fill exactly half the 16 MiB budget.
+        n = 4096
+        q = torch.randn(n, 64, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        idx_q = torch.randn_like(q[:, :4])
+        k = torch.randn(n, 4, HEAD_DIM, dtype=q.dtype, device=device)
+        v = torch.randn_like(k)
+        idx_k = torch.randn(n, 1, HEAD_DIM, dtype=q.dtype, device=device)
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([n], device=device, dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([n]),
+            req_pool_indices=torch.zeros(1, device=device, dtype=torch.int64),
+        )
+
+        def decode():
+            return msa_ppu_forward_decode(
+                backend, q[-1:], idx_q[-1:], idx_k, k, v, batch
+            )[1]
+
+        expected = decode().clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = decode()
+        tag = api._BuffTag.sparse_topk_workspace
+        captured = weakref.ref(api._get_workspace_buf(tag, device))
+        lengths = batch.seq_lens
+        msa_ppu_forward_extend(
+            backend,
+            q,
+            idx_q,
+            idx_k,
+            k,
+            v,
+            batch,
+            torch.tensor([0, n], dtype=torch.int32, device=device),
+            lengths,
+            torch.zeros_like(lengths),
+            lengths,
+            [n],
+            n,
+        )
+        self.assertIs(captured(), api._get_workspace_buf(tag, device))
+        # Evict the cache without keeping a strong reference in this test.
+        api._workspace_cache[device.index][tag] = None
+        self.assertIsNotNone(captured())
+        out.zero_()
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_triton_short_decode_replay(self):
+        # With eight real pages and top-k 16, unfiltered padding can send
+        # an entire decode split through a fully masked softmax.
+        for fp8 in (False, True):
+            if fp8 and get_device_sm() < 89:
+                continue
+            with self.subTest(fp8_index=fp8):
+                self._check_triton_short_decode(fp8)
+
+    def _check_triton_short_decode(self, fp8):
+        device = torch.device("cuda")
+        backend = make_sail_msa_backend(device, fp8_index=fp8, attend=False)
+        n = 8 * PAGE
+        backend.max_kv_len = n
+        backend.req_to_token = torch.arange(n, dtype=torch.int32, device=device)[
+            None, :
+        ]
+        backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
+        backend._ppu_msa_shared = _PpuMsaSharedState(backend)
+        backend._ppu_msa_dec = _PpuMsaForwardState(backend, device, torch.bfloat16)
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([n], device=device, dtype=torch.int32),
+            req_pool_indices=torch.zeros(1, device=device, dtype=torch.int64),
+        )
+        q = torch.zeros(1, 64, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        k = torch.zeros(n, 4, HEAD_DIM, dtype=q.dtype, device=device)
+        v = (
+            (torch.arange(n, device=device) // PAGE)
+            .to(q.dtype)[:, None, None]
+            .expand_as(k)
+            .contiguous()
+        )
+        idx_k = torch.zeros(
+            n, 1, HEAD_DIM, dtype=backend.kv_pool.index_k_pool.dtype, device=device
+        )
+
+        def decode():
+            return msa_ppu_forward_decode(backend, q, q[:, :4], idx_k, k, v, batch)[1]
+
+        decode()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = decode()
+        # Zero queries give uniform weights over exactly the visible tokens.
+        for length in (n, 1, PAGE + 1):
+            batch.seq_lens.fill_(length)
+            graph.replay()
+            expected = v[:length, 0, 0].float().mean()
+            torch.testing.assert_close(
+                out.float(), expected.expand_as(out), rtol=0.01, atol=1e-4
+            )
+
     def test_verify_graph_replay_crosses_page_boundary(self):
+        for attend in (False, True):
+            with self.subTest(attend=attend):
+                self._check_verify_replay(attend)
+
+    def _check_verify_replay(self, attend):
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
         device = torch.device("cuda")
-        backend = make_sail_msa_backend(device)
+        backend = make_sail_msa_backend(device, attend=attend)
         self.assertTrue(backend.use_msa_ppu)
         backend._ppu_msa_shared = _PpuMsaSharedState(backend)
         state = backend._ppu_msa_ver = _PpuMsaForwardState(
@@ -53,7 +200,7 @@ class TestPlanWorkspaceIsolation(CustomTestCase):
             req_pool_indices=torch.zeros(1, dtype=torch.int64, device=device),
         )
 
-        backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
+        backend._ppu_msa_scale = backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
         q = torch.randn(4, 64, HEAD_DIM, dtype=torch.bfloat16, device=device)
         idx_q = torch.randn_like(q[:, :4])
         idx_k = torch.randn(4 * PAGE, 1, HEAD_DIM, dtype=q.dtype, device=device)
@@ -79,119 +226,163 @@ class TestPlanWorkspaceIsolation(CustomTestCase):
             graph.replay()
             self.assertEqual(state.kv_buf.tolist(), [prefix + 4])
             self.assertEqual(state.tok_pages_tok.tolist(), expected)
+            if not attend:
+                for row, count in zip(state.topk_buf.tolist(), expected):
+                    self.assertEqual(
+                        row, [list(range(count)) + [-1] * (16 - count)] * 4
+                    )
             self.assertEqual(
                 state.kv_indices[: expected[-1]].tolist(), list(range(expected[-1]))
             )
             state.need_build = True
-            torch.testing.assert_close(output, run_verify(), rtol=0, atol=0)
+            torch.testing.assert_close(output.clone(), run_verify(), rtol=0, atol=0)
 
-    def test_dedicated_workspaces_preserve_plan_metadata(self):
-        from msa_for_sail import allocate_graph_workspace, fmha_sail_plan
+    @mock.patch(
+        "sglang.srt.hardware_backend.sail.attention.msa._prefill_chunk_token_cap",
+        return_value=3,
+    )
+    def test_direct_nhd_against_pytorch(self, _cap):
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            if dtype == torch.float8_e4m3fn and get_device_sm() < 89:
+                continue
+            with self.subTest(dtype=dtype):
+                self._check_direct_nhd(dtype)
 
-        indexer_workspace = allocate_graph_workspace(
-            1,
+    def _check_direct_nhd(self, dtype):
+        device = torch.device("cuda")
+        backend = make_sail_msa_backend(device, attend=True, kv_dtype=dtype)
+        self.assertTrue(backend.use_msa_ppu and backend._ppu_msa_attend)
+        backend._ppu_msa_scale = backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
+        backend._ppu_msa_state = None
+        backend._ppu_msa_shared = _PpuMsaSharedState(backend)
+        # Increasing index scores plus a forced sink select all but page 1
+        # when the last three queries cross from 16 to 17 visible pages.
+        length = 16 * PAGE + 3
+        backend.max_kv_len = 17 * PAGE
+        pages = torch.arange(17, device=device)
+        slots = (
+            (pages * 7 % 17)[:, None] * PAGE + torch.arange(PAGE, device=device)
+        ).flatten()
+        backend.req_to_token = slots.unsqueeze(0)
+        idx_k = torch.empty(
+            slots.numel(), 1, HEAD_DIM, dtype=torch.bfloat16, device=device
+        )
+        idx_k[slots] = pages.repeat_interleave(PAGE)[:, None, None].to(idx_k.dtype)
+        q = torch.randn(4, 64, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        idx_q = torch.ones_like(q[:, :4])
+        k = torch.randn(slots.numel(), 4, HEAD_DIM, device=device, dtype=q.dtype)
+        v = torch.randn_like(k)
+        # Make a dropped-page or future-token leak visible at low precision.
+        v[slots[PAGE : 2 * PAGE]] += 4
+        q[:, :, 0] = 4
+        k[slots[length - 3 : length], :, 0] = 16
+        k, v = k.to(dtype), v.to(dtype)
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([length]),
+            seq_lens=torch.tensor([length], device=device, dtype=torch.int32),
+            req_pool_indices=torch.zeros(1, dtype=torch.int64, device=device),
+        )
+        # Gather in logical order independently of the packed MSA page table.
+        pos = torch.arange(length, device=device)
+        visible = pos[None, :] <= pos[-4:, None]
+        visible[1:, PAGE : 2 * PAGE] = False
+        logits = (
+            torch.einsum(
+                "thgd,shd->thgs",
+                q.to(dtype).float().view(4, 4, 16, HEAD_DIM),
+                k.float()[slots[:length]],
+            )
+            * HEAD_DIM**-0.5
+        )
+        logits.masked_fill_(~visible[:, None, None, :], -torch.inf)
+        expected = torch.einsum(
+            "thgs,shd->thgd", logits.softmax(-1), v.float()[slots[:length]]
+        ).reshape_as(q)
+        tol = 0.025 if dtype == torch.float8_e4m3fn else 0.005
+        cu = torch.tensor([0, 4], device=device, dtype=torch.int32)
+        prefix = batch.seq_lens - 4
+        _, out = msa_ppu_forward_extend(
+            backend,
+            q,
+            idx_q,
+            idx_k,
+            k,
+            v,
+            batch,
+            cu,
+            batch.seq_lens,
+            prefix,
+            cu[1:],
+            [4],
             4,
-            num_kv_heads=1,
-            max_qo_len=186,
-            page_size=PAGE,
-            num_kv_splits=-1,
-            device="cuda",
-            output_maxscore=True,
         )
-        indexer_plan = fmha_sail_plan(
-            torch.tensor([186], dtype=torch.int32),
-            torch.tensor([186], dtype=torch.int32),
-            4,
-            num_kv_heads=1,
-            page_size=PAGE,
-            num_kv_splits=-1,
-            output_maxscore=True,
-            causal=True,
-            given_workspace=indexer_workspace,
-        )
-        before = indexer_plan[3]["qo_segment_lens"].cpu().tolist()
+        self.assertIsNotNone(backend._ppu_msa_state["attend_workspace"])
+        # The two unequal prefill chunks must use the same score storage.
+        first, last = backend._ppu_msa_state["chunks"]
+        self.assertEqual(first["max_score"].data_ptr(), last["max_score"].data_ptr())
+        torch.testing.assert_close(out.float(), expected, atol=tol, rtol=tol)
+        for width in (1, 4):
+            state = _PpuMsaForwardState(backend, device, q.dtype, qo_len=width)
+            if width == 1:
+                backend._ppu_msa_dec = state
+            else:
+                backend._ppu_msa_ver = state
+            _, out = msa_ppu_forward_decode(
+                backend,
+                q[-width:],
+                idx_q[-width:],
+                idx_k,
+                k,
+                v,
+                batch,
+                verify_meta=(prefix, batch.seq_lens, cu) if width == 4 else None,
+            )
+            torch.testing.assert_close(
+                out.float().view_as(q[-width:]), expected[-width:], atol=tol, rtol=tol
+            )
 
-        attend_workspace = allocate_graph_workspace(
-            1,
-            4,
-            num_kv_heads=4,
-            max_qo_len=16,
-            page_size=PAGE,
-            kv_block_num=16,
-            num_kv_splits=-1,
-            device="cuda",
-        )
-        fmha_sail_plan(
-            torch.tensor([16], dtype=torch.int32),
-            torch.tensor([16], dtype=torch.int32),
-            4,
-            num_kv_heads=4,
-            page_size=PAGE,
-            kv_block_num=16,
-            num_kv_splits=-1,
-            causal=True,
-            given_workspace=attend_workspace,
-        )
+    def test_prefill_workspace_isolation(self):
+        from msa_for_sail.api import _prefill_qlen_threshold
 
-        self.assertEqual(before, [186])
-        self.assertEqual(indexer_plan[3]["qo_segment_lens"].cpu().tolist(), [186])
-
-    def test_exact_workspace_handles_skewed_prefill_batch(self):
-        from msa_for_sail import fmha_sail_plan
-
-        qo_lens = torch.tensor([1024] + [1] * 63, dtype=torch.int32)
-        kv_lens = qo_lens + 4096
-        indexer_workspace = _allocate_eager_plan_workspace(
-            qo_lens,
-            4,
-            num_kv_heads=1,
-            page_size=PAGE,
-            kv_block_num=-1,
-            num_kv_splits=-1,
-            output_maxscore=True,
-            use_fp8_kvcache=False,
-            device=torch.device("cuda"),
-        )
-        indexer_plan = fmha_sail_plan(
-            qo_lens,
-            kv_lens,
-            4,
-            num_kv_heads=1,
-            page_size=PAGE,
-            num_kv_splits=-1,
-            output_maxscore=True,
-            causal=True,
-            given_workspace=indexer_workspace,
-        )
-        self.assertEqual(
-            indexer_plan[3]["qo_segment_lens"].cpu().tolist(), qo_lens.tolist()
-        )
-
-        attend_workspace = _allocate_eager_plan_workspace(
-            qo_lens,
-            8,
-            num_kv_heads=8,
-            page_size=PAGE,
-            kv_block_num=16,
-            num_kv_splits=-1,
-            output_maxscore=False,
-            use_fp8_kvcache=False,
-            device=torch.device("cuda"),
-        )
-        attend_plan = fmha_sail_plan(
-            qo_lens,
-            kv_lens,
-            8,
-            num_kv_heads=8,
-            page_size=PAGE,
-            kv_block_num=16,
-            num_kv_splits=-1,
-            causal=True,
-            given_workspace=attend_workspace,
-        )
-        self.assertEqual(
-            attend_plan[3]["qo_segment_lens"].sum().item(), qo_lens.sum().item()
-        )
+        device = torch.device("cuda")
+        backend = make_sail_msa_backend(device, attend=True)
+        backend.max_kv_len = 5120
+        backend.req_to_token = torch.arange(
+            64 * 5120, dtype=torch.int32, device=device
+        ).view(64, 5120)
+        threshold = _prefill_qlen_threshold(True)
+        for lengths in ([1, threshold], [1, threshold + 1], [1024] + [1] * 63):
+            with self.subTest(max_q=max(lengths)):
+                batch = SimpleNamespace(
+                    seq_lens_cpu=torch.tensor(lengths) + 4096,
+                    req_pool_indices=torch.arange(len(lengths), device=device),
+                )
+                state = _extend_build(
+                    backend,
+                    torch.empty(sum(lengths), dtype=torch.bfloat16, device=device),
+                    batch,
+                    batch.seq_lens_cpu.to(device),
+                    None,
+                    lengths,
+                    n_phys_pages=backend.req_to_token.numel() // PAGE,
+                )
+                # Building the attend plan must not overwrite the indexer metadata.
+                indexer = state["chunks"][0]["plan"][3]
+                self.assertEqual(
+                    indexer["qo_segment_lens"].tolist(),
+                    [n * indexer["pack_factor"] for n in lengths],
+                )
+                if max(lengths) <= threshold:
+                    self.assertIsNotNone(state["attend_workspace"])
+                    self.assertNotEqual(
+                        state["attend_workspace"].data_ptr(),
+                        state["indexer_workspace"].data_ptr(),
+                    )
+                else:
+                    self.assertIsNone(state["attend_workspace"])
+                    self.assertEqual(
+                        state["attend_plan"][3]["qo_segment_lens"].tolist(), lengths
+                    )
 
 
 @unittest.skipUnless(HAS_GPU, "CUDA/PPU device unavailable")
@@ -281,54 +472,21 @@ class TestDecodeFp8AttendStaging(CustomTestCase):
         import msa_for_sail
 
         device = torch.device("cuda")
-        bs, max_bs, pages, h_idx, h_q, h_kv = 2, 4, 2, 4, 8, 4
-        backend = SimpleNamespace(
-            _ppu_msa_max_bs=max_bs,
-            max_kv_len=pages * PAGE,
-            kv_pool=SimpleNamespace(main_pool=SimpleNamespace(size=pages * PAGE)),
-            _ppu_msa_num_idx_heads=h_idx,
-            _ppu_msa_num_q_heads=h_q,
-            topk_blocks=16,
-            init_blocks=1,
-            local_blocks=1,
-            _ppu_msa_score_dtype=torch.float32,
-            _ppu_msa_indexer_fp8=False,
-            _ppu_msa_attend=True,
-            _ppu_msa_use_fp8_kvcache=True,
-            idx_head_dim=HEAD_DIM,
-            _ppu_msa_idx_scale=HEAD_DIM**-0.5,
-            _ppu_msa_scale=HEAD_DIM**-0.5,
+        backend = make_sail_msa_backend(
+            device, attend=True, kv_dtype=torch.float8_e4m3fn
         )
+        backend._ppu_msa_scale = backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
         state = _PpuMsaForwardState(backend, device, torch.bfloat16)
-        state.indexer_plan = object()
-        state.attend_plan = object()
-        state.max_score_active = torch.full(
-            (h_idx, state.k_tiles, bs),
-            -float("inf"),
-            dtype=backend._ppu_msa_score_dtype,
-            device=device,
-        )
-        q = torch.randn(bs, h_q, HEAD_DIM, dtype=torch.bfloat16, device=device)
-        idx_q = torch.randn(bs, h_idx, HEAD_DIM, dtype=torch.bfloat16, device=device)
-        idx_k = torch.randn(
-            pages * PAGE, 1, HEAD_DIM, dtype=torch.bfloat16, device=device
-        )
-        k_cache = torch.randn(
-            pages * PAGE, h_kv, HEAD_DIM, dtype=torch.bfloat16, device=device
-        ).to(torch.float8_e4m3fn)
-        v_cache = torch.randn(
-            pages * PAGE, h_kv, HEAD_DIM, dtype=torch.bfloat16, device=device
-        ).to(torch.float8_e4m3fn)
-        run_mock = mock.MagicMock(return_value=(None, None))
+        state.max_score_active = torch.empty(4, state.k_tiles, 1, device=device)
+        q = torch.randn(1, 64, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        idx_q = q[:, :4]
+        idx_k = torch.empty(PAGE, 1, HEAD_DIM, dtype=q.dtype, device=device)
+        kv = torch.empty(PAGE, 4, HEAD_DIM, dtype=torch.float8_e4m3fn, device=device)
         with (
-            mock.patch.object(msa_for_sail, "fmha_sail", run_mock),
-            mock.patch.object(msa_for_sail, "sparse_topk_select", mock.MagicMock()),
-            mock.patch(
-                "sglang.srt.hardware_backend.sail.attention.msa"
-                "._force_init_local_scores_into"
-            ),
+            mock.patch.object(msa_for_sail, "fmha_sail") as run_mock,
+            mock.patch("sglang.srt.hardware_backend.sail.attention.msa._select_topk"),
         ):
-            out = _decode_layer(backend, state, bs, q, idx_q, idx_k, k_cache, v_cache)
+            out = _decode_layer(backend, state, 1, q, idx_q, idx_k, kv, kv)
 
         self.assertEqual(run_mock.call_count, 2)
         self.assertIs(run_mock.call_args_list[0].args[0], idx_q)
@@ -348,144 +506,83 @@ class TestDecodeFp8AttendStaging(CustomTestCase):
     "msa_for_sail/CUDA unavailable",
 )
 class TestPrefillPlanReuse(CustomTestCase):
-    """All sparse layers of one prefill forward share one set of plans.
+    """Single-chunk plans are reusable. Multi-chunk indexers reuse storage."""
 
-    Simulates a multi-layer forward: each layer calls ``msa_ppu_forward_extend``
-    with the same forward batch but a freshly allocated ``cu_seqlens`` (what
-    ``MiniMaxSparseAttnBackend.forward_extend`` does). Only the indexer chunk
-    plans and the whole-batch attend plan may run ``fmha_sail_plan`` — once
-    per forward, never per layer.
-    """
+    def test_multi_chunk_workspace_bytes(self):
+        # Four 128-token chunks with a 1M KV prefix. Build metadata only.
+        device = torch.device("cuda")
+        backend = make_sail_msa_backend(device)
+        backend.max_kv_len = 1 << 20
+        backend._ppu_msa_score_dtype = torch.bfloat16
+        backend.req_to_token = torch.arange(
+            backend.max_kv_len, dtype=torch.int32, device=device
+        )[None, :]
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([backend.max_kv_len]),
+            req_pool_indices=torch.zeros(1, dtype=torch.int64, device=device),
+        )
+        q = torch.empty(512, device=device)
+        kv = batch.seq_lens_cpu.to(device)
+        with envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_MEM_BUDGET_MB.override(16):
+            before = torch.cuda.memory_allocated()
+            state = _extend_build(
+                backend,
+                q,
+                batch,
+                kv,
+                None,
+                [512],
+                n_phys_pages=backend.max_kv_len // PAGE,
+            )
+            live_bytes = torch.cuda.memory_allocated() - before
+        self.assertEqual(len(state["chunks"]), 4)
+        # One adaptive workspace (256 MiB split budget + 32 MiB CUTE),
+        # one 8 MiB score buffer, plus metadata and allocator rounding.
+        self.assertLessEqual(state["indexer_workspace"].nbytes, 300 << 20)
+        self.assertLess(live_bytes, 320 << 20)
 
     def test_fmha_sail_plan_runs_once_per_forward_not_per_layer(self):
         import msa_for_sail
 
         device = torch.device("cuda")
-        h_idx, h_q, h_kv, topk = 4, 8, 4, 16
-        total_q, kv_len, pages = 64, 2 * PAGE, 4
-
-        backend = SimpleNamespace(
-            _ppu_msa_state=None,
-            _ppu_msa_attend=True,
-            _ppu_msa_use_fp8_kvcache=False,
-            _ppu_msa_indexer_fp8=False,
-            _ppu_msa_score_dtype=torch.float32,
-            _ppu_msa_num_idx_heads=h_idx,
-            _ppu_msa_num_q_heads=h_q,
-            num_kv_heads=h_kv,
-            topk_blocks=topk,
-            max_kv_len=pages * PAGE,
-            init_blocks=1,
-            local_blocks=2,
-            req_to_token=torch.arange(
-                pages * PAGE, dtype=torch.int64, device=device
-            ).unsqueeze(0),
-            kv_pool=SimpleNamespace(main_pool=SimpleNamespace(size=pages * PAGE)),
-            _ppu_msa_idx_scale=128**-0.5,
-            _ppu_msa_scale=128**-0.5,
-        )
-        forward_batch = SimpleNamespace(
-            seq_lens=torch.tensor([kv_len], dtype=torch.int32, device=device),
-            seq_lens_cpu=torch.tensor([kv_len], dtype=torch.int64),
+        backend = make_sail_msa_backend(device, attend=True)
+        backend._ppu_msa_scale = backend._ppu_msa_idx_scale = HEAD_DIM**-0.5
+        backend._ppu_msa_state = None
+        n = 64
+        q = torch.randn(n, 64, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        kv = torch.randn(2 * PAGE, 4, HEAD_DIM, dtype=q.dtype, device=device)
+        lens = torch.tensor([2 * PAGE], dtype=torch.int32, device=device)
+        batch = SimpleNamespace(
+            seq_lens=lens,
+            seq_lens_cpu=lens.cpu(),
             req_pool_indices=torch.zeros(1, dtype=torch.int64, device=device),
         )
-        q = torch.randn(total_q, h_q, 128, dtype=torch.bfloat16, device=device)
-        idx_q = torch.randn(total_q, h_idx, 128, dtype=torch.bfloat16, device=device)
-        idx_k_cache = torch.randn(
-            pages * PAGE, 1, 128, dtype=torch.bfloat16, device=device
-        )
-        k_cache = torch.randn(
-            pages * PAGE, h_kv, 128, dtype=torch.bfloat16, device=device
-        )
-        v_cache = torch.randn_like(k_cache)
-        extend_seq_lens = torch.tensor([total_q], dtype=torch.int32, device=device)
-        prefix_lens = torch.tensor([kv_len - total_q], dtype=torch.int32, device=device)
-
-        plan_mock = mock.MagicMock(return_value=None)
-        run_mock = mock.MagicMock(return_value=(None, None))
-        select_mock = mock.MagicMock(return_value=None)
-        with (
-            mock.patch.object(msa_for_sail, "fmha_sail_plan", plan_mock),
-            mock.patch.object(msa_for_sail, "fmha_sail", run_mock),
-            mock.patch.object(msa_for_sail, "sparse_topk_select", select_mock),
-        ):
-            for _ in range(3):
-                # Fresh offsets must not invalidate a plan for the same batch.
-                cu_seqlens = torch.tensor(
-                    [0, total_q], dtype=torch.int32, device=device
-                )
+        new_batch = SimpleNamespace(**vars(batch))
+        with mock.patch.object(
+            msa_for_sail, "fmha_sail_plan", wraps=msa_for_sail.fmha_sail_plan
+        ) as plan:
+            for current, expected in ((batch, 2), (batch, 2), (new_batch, 4)):
+                cu = torch.tensor([0, n], dtype=torch.int32, device=device)
                 msa_ppu_forward_extend(
                     backend,
                     q,
-                    idx_q,
-                    idx_k_cache,
-                    k_cache,
-                    v_cache,
-                    forward_batch,
-                    cu_seqlens,
-                    forward_batch.seq_lens,
-                    prefix_lens,
-                    extend_seq_lens,
-                    [total_q],
-                    max_seqlen_q=total_q,
+                    q[:, :4].contiguous(),
+                    kv[:, :1].contiguous(),
+                    kv,
+                    kv,
+                    current,
+                    cu,
+                    lens,
+                    lens - n,
+                    cu[1:],
+                    [n],
+                    n,
                 )
-
-        # 1 indexer chunk plan + 1 whole-batch attend plan, shared by 3 layers.
-        self.assertEqual(plan_mock.call_count, 2)
-        self.assertNotIn("use_fp8_kvcache", plan_mock.call_args_list[0].kwargs)
-        self.assertFalse(plan_mock.call_args_list[1].kwargs["use_fp8_kvcache"])
-        self.assertGreaterEqual(
-            run_mock.call_count, 3 * 2
-        )  # indexer + attend per layer
-        self.assertIsNotNone(backend._ppu_msa_state)
-        self.assertNotIn("attend_q_fp8", backend._ppu_msa_state)
-
-        # A new forward (init_forward_metadata_out_graph clears the state and a
-        # new ForwardBatch arrives) rebuilds: plan count grows again.
-        forward_batch2 = SimpleNamespace(
-            seq_lens=torch.tensor([kv_len + PAGE], dtype=torch.int32, device=device),
-            seq_lens_cpu=torch.tensor([kv_len + PAGE], dtype=torch.int64),
-            req_pool_indices=torch.zeros(1, dtype=torch.int64, device=device),
-        )
-        backend._ppu_msa_state = None
-        backend._ppu_msa_use_fp8_kvcache = True
-        k_cache_fp8 = k_cache.to(torch.float8_e4m3fn)
-        v_cache_fp8 = v_cache.to(torch.float8_e4m3fn)
-        with (
-            mock.patch.object(msa_for_sail, "fmha_sail_plan", plan_mock),
-            mock.patch.object(msa_for_sail, "fmha_sail", run_mock),
-            mock.patch.object(msa_for_sail, "sparse_topk_select", select_mock),
-        ):
-            cu_seqlens = torch.tensor([0, total_q], dtype=torch.int32, device=device)
-            msa_ppu_forward_extend(
-                backend,
-                q,
-                idx_q,
-                idx_k_cache,
-                k_cache_fp8,
-                v_cache_fp8,
-                forward_batch2,
-                cu_seqlens,
-                forward_batch2.seq_lens,
-                prefix_lens,
-                extend_seq_lens,
-                [total_q],
-                max_seqlen_q=total_q,
+                self.assertEqual(plan.call_count, expected)
+            self.assertTrue(plan.call_args_list[0].kwargs["output_maxscore"])
+            self.assertEqual(
+                plan.call_args_list[1].kwargs["kv_block_num"], backend.topk_blocks
             )
-        self.assertEqual(plan_mock.call_count, 4)
-        self.assertNotIn("use_fp8_kvcache", plan_mock.call_args_list[-2].kwargs)
-        self.assertTrue(plan_mock.call_args_list[-1].kwargs["use_fp8_kvcache"])
-        indexer_call, attend_call = run_mock.call_args_list[-2:]
-        self.assertTrue(torch.equal(indexer_call.args[0], idx_q))
-        attend_q = attend_call.args[0]
-        self.assertEqual(attend_q.dtype, torch.float8_e4m3fn)
-        self.assertEqual(
-            attend_q.data_ptr(), backend._ppu_msa_state["attend_q_fp8"].data_ptr()
-        )
-        self.assertTrue(torch.equal(attend_q, q.to(torch.float8_e4m3fn)))
-        self.assertEqual(attend_call.args[1].dtype, torch.float8_e4m3fn)
-        self.assertEqual(attend_call.args[2].dtype, torch.float8_e4m3fn)
-        self.assertEqual(attend_call.kwargs["out"].dtype, torch.bfloat16)
 
 
 def _table_capacity(bs: int, max_ctx: int) -> int:

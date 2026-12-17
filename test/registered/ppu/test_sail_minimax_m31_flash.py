@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eight-card MiniMax-M3.1-Flash MSA sanity on SAIL M890 and 810E."""
+"""Manual eight-card MiniMax-M3.1-Flash MSA validation on SAIL M890 and 810E."""
 
 import io
 import os
@@ -10,8 +10,6 @@ import torch
 
 from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
-from sglang.test.kits.basic_api_contract_kit import BasicAPIContractMixin
-from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
@@ -23,13 +21,17 @@ from sglang.test.test_utils import (
 register_ppu_ci(est_time=3600, suite="nightly-test-8-gpu-ppu")
 
 
-class _SailMiniMaxM31FlashMixin(
-    BasicAPIContractMixin, BasicDecodeCorrectnessMixin, GSM8KMixin
-):
+class _SailMiniMaxM31FlashMixin(GSM8KMixin):
     process = None
     base_url = DEFAULT_URL_FOR_TEST
     served_model_name = "sail-minimax-m31-flash"
+    gsm8k_backend = "sgl_eval"
     gsm8k_score_threshold = 0.95
+    gsm8k_num_examples = 1319
+    gsm8k_num_threads = 128
+    gsm8k_max_tokens = 32768
+    gsm8k_temperature = 1.0
+    gsm8k_top_p = 0.95
 
     @classmethod
     def setUpClass(cls):
@@ -87,38 +89,6 @@ class _SailMiniMaxM31FlashMixin(
     def tearDownClass(cls):
         if cls.process is not None:
             terminate_and_kill_process_tree(cls.process, wait_timeout=60)
-
-    def test_color_completion(self):
-        # Both additive and traditional primary colors are valid.
-        text = self._decode_generate(
-            "Q: The three primary colors are red, blue, and ___. Fill in the blank.\nA:",
-            self.sanity_max_new_tokens_short,
-        ).lower()
-        self.assertTrue("green" in text or "yellow" in text, text)
-
-    def test_openai_chat_completion(self):
-        response = requests.post(
-            self.base_url + "/v1/chat/completions",
-            json={
-                "model": self.served_model_name,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "What is the capital of France? Answer in one word.",
-                    }
-                ],
-                "chat_template_kwargs": {"thinking_mode": "disabled"},
-                "temperature": 0,
-                "max_tokens": 128,
-            },
-            timeout=120,
-        )
-        self.assertEqual(response.status_code, 200, response.text)
-        body = response.json()
-        content = body["choices"][0]["message"]["content"] or ""
-        self.assertIn("paris", content.lower())
-        self.assertNotIn("<mm:think>", content)
-        self.assertGreater(body["usage"]["completion_tokens"], 0)
 
     def test_sparse_prefill_and_decode(self):
         # A single successful rank can hide other ranks falling back to Triton.

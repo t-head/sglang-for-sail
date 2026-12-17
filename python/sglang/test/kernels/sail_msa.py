@@ -7,7 +7,9 @@ from unittest import mock
 import torch
 
 
-def make_sail_msa_backend(device="cpu", *, fp8_index=False):
+def make_sail_msa_backend(
+    device="cpu", *, fp8_index=False, attend=False, kv_dtype=torch.bfloat16
+):
     from sglang.srt.environ import envs
     from sglang.srt.hardware_backend.sail.attention import minimax_sparse_backend, msa
     from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
@@ -26,7 +28,7 @@ def make_sail_msa_backend(device="cpu", *, fp8_index=False):
     pool = mock.Mock(spec=MiniMaxSparseKVPool)
     pool.page_size = 128
     pool.main_pool = SimpleNamespace(
-        device=device, head_num=4, head_dim=128, dtype=torch.bfloat16, use_hnd=False
+        device=device, head_num=4, head_dim=128, dtype=kv_dtype, use_hnd=False
     )
     pool.index_k_pool = SimpleNamespace(
         dtype=torch.float8_e4m3fn if fp8_index else torch.bfloat16
@@ -38,7 +40,7 @@ def make_sail_msa_backend(device="cpu", *, fp8_index=False):
         envs.SGLANG_SAIL_MINIMAX_M3_MSA.override(True),
         envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8.override(fp8_index),
         envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16.override(False),
-        envs.SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND.override(False),
+        envs.SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND.override(attend),
         mock.patch("sglang.srt.utils.device.get_device_sm", return_value=89),
         mock.patch.object(msa, "ppu_msa_available", return_value=True),
         mock.patch.object(minimax_sparse_backend, "install_msa_jit_cross_process_lock"),
@@ -48,6 +50,7 @@ def make_sail_msa_backend(device="cpu", *, fp8_index=False):
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             req_to_token_pool=SimpleNamespace(
+                size=1,
                 row_width=512,
                 req_to_token=torch.arange(
                     512, device=device, dtype=torch.int32

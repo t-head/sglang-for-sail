@@ -34,7 +34,11 @@ def _is_nhd_layout_unambiguous(num_kv_heads: int) -> bool:
 
 
 def _prefill_chunk_token_cap(
-    num_idx_heads: int, max_kv_len: int, score_itemsize: int = 4
+    num_idx_heads: int,
+    max_kv_len: int,
+    score_itemsize: int = 4,
+    *,
+    round_up: bool = False,
 ) -> int:
     """Max query tokens per prefill chunk given the score-buffer budget (MB)."""
     if num_idx_heads <= 0 or max_kv_len <= 0 or score_itemsize <= 0:
@@ -45,11 +49,14 @@ def _prefill_chunk_token_cap(
         1024 * 1024
     )
     per_token = num_idx_heads * _aligned_max_k_tiles(max_kv_len) * score_itemsize * 2
+    if round_up:
+        # Warmup must cover K*T at every shorter K, not just floor(budget/K)*K.
+        return (budget + per_token - 1) // per_token
     return max(1, budget // per_token)
 
 
-def _allocate_eager_plan_workspace(
-    qo_lens: torch.Tensor,
+def _plan_workspace_bytes(
+    qo_lens: list[int],
     num_qo_heads: int,
     *,
     num_kv_heads: int,
@@ -59,14 +66,14 @@ def _allocate_eager_plan_workspace(
     output_maxscore: bool,
     use_fp8_kvcache: bool,
     device: torch.device,
-) -> torch.Tensor:
-    """Allocate a persistent eager-plan workspace sized from real Q segments."""
+    graph_safe: bool = False,
+) -> int:
+    """Match the planner's metadata rows and split-KV sizing for this shape."""
     import msa_for_sail.api as msa_api
 
-    batch_size = qo_lens.numel()
-    assert batch_size > 0
-    total_q = int(qo_lens.sum().item())
-    max_qo_len = int(qo_lens.max().item())
+    batch_size = len(qo_lens)
+    total_q = sum(qo_lens)
+    max_qo_len = max(qo_lens)
     is_sparse = kv_block_num > 0 and page_size > 0
     cfg_qo_len = 1 if is_sparse and not output_maxscore else max_qo_len
     num_sms = msa_api._get_num_cta(device)
@@ -91,13 +98,13 @@ def _allocate_eager_plan_workspace(
         qo_tile_size,
         num_ctas,
         plan_rows,
-        plan_rows,
+        total_q if graph_safe else plan_rows,
         total_q * pack_factor,
         pack_factor,
         packed_heads,
         num_kv_splits,
     )
-    return torch.empty(total_bytes, dtype=torch.uint8, device=device)
+    return total_bytes
 
 
 @functools.lru_cache(maxsize=1)
@@ -127,6 +134,7 @@ def ppu_msa_available() -> bool:
         return False
     try:
         from msa_for_sail.api import (
+            _BuffTag,
             _compute_pack_factor,
             _detect_paged_kv_layout,
             _fmha_sail,
@@ -134,16 +142,22 @@ def ppu_msa_available() -> bool:
             _get_fmha_qotile_and_occupancy,
             _get_indexer_qotile_and_occupancy,
             _get_num_cta,
+            _get_workspace_buf,
             _plan_splits_and_sizes,
+            _prefill_qlen_threshold,
         )
 
+        if not hasattr(_BuffTag, "sparse_topk_workspace"):
+            return False
         required_helpers = (
+            _get_workspace_buf,
             _detect_paged_kv_layout,
             _get_indexer_qotile_and_occupancy,
             _get_fmha_qotile_and_occupancy,
             _get_num_cta,
             _compute_pack_factor,
             _plan_splits_and_sizes,
+            _prefill_qlen_threshold,
         )
         if not all(callable(helper) for helper in required_helpers):
             return False
@@ -391,13 +405,30 @@ def _decode_attend_triton(
     )
 
 
+def _select_topk(backend, scores, tok_pages, topk):
+    from msa_for_sail import sparse_topk_select
+
+    _force_init_local_scores_into(
+        scores, tok_pages, backend.init_blocks, backend.local_blocks
+    )
+    sparse_topk_select(
+        scores, backend.topk_blocks, num_valid_pages=scores.shape[1], output=topk
+    )
+    if not backend._ppu_msa_attend:
+        # Triton counts nonnegative IDs, then reads that many leading entries.
+        # Pack each query/head independently, preserving the selected page order.
+        invalid = (topk < 0) | (topk >= tok_pages[:, None, None])
+        order = torch.argsort(invalid.int(), dim=-1, stable=True)
+        torch.gather(topk.masked_fill(invalid, -1), -1, order, out=topk)
+
+
 def _decode_layer(backend, st, bs, q, idx_q, idx_k_cache, k_cache, v_cache):
     """Run one sparse layer's indexer and optional direct NHD attend.
 
     ``bs`` counts requests; token-shaped buffers are indexed by
     ``bs * st.qo_len`` (one token for decode, the draft width for verify).
     """
-    from msa_for_sail import fmha_sail, sparse_topk_select
+    from msa_for_sail import fmha_sail
 
     n_q = bs * st.qo_len
     kv_indices = st.kv_indices
@@ -418,16 +449,15 @@ def _decode_layer(backend, st, bs, q, idx_q, idx_k_cache, k_cache, v_cache):
         max_score=max_score,
         sm_scale=backend._ppu_msa_idx_scale,
     )
-    _force_init_local_scores_into(
-        max_score,
-        st.tok_pages_tok[:n_q],
-        backend.init_blocks,
-        backend.local_blocks,
-    )
     topk = st.topk_buf[:n_q]
-    sparse_topk_select(
-        max_score, backend.topk_blocks, num_valid_pages=max_score.shape[1], output=topk
-    )
+    _select_topk(backend, max_score, st.tok_pages_tok[:n_q], topk)
+    if st.capture_built:
+        # A different backend can replace the device-global cache after capture.
+        from msa_for_sail.api import _BuffTag, _get_workspace_buf
+
+        backend._ppu_msa_shared.captured_topk_workspaces.add(
+            _get_workspace_buf(_BuffTag.sparse_topk_workspace, max_score.device)
+        )
 
     if not backend._ppu_msa_attend:
         return None
@@ -523,6 +553,56 @@ def msa_ppu_forward_decode(
 # ============================================================================
 
 
+def _prefill_chunks(ext_lens, kv_lens, cap):
+    """Group whole requests, splitting only those that exceed the score budget."""
+    start = 0
+    while start < len(ext_lens):
+        length = ext_lens[start]
+        if not length:
+            start += 1
+            continue
+        if length > cap:
+            # Every segment still reads the original page table from page zero.
+            # Bottom-right causal alignment uses the KV length at its end.
+            prefix = kv_lens[start] - length
+            for offset in range(0, length, cap):
+                size = min(cap, length - offset)
+                yield start, [size], [prefix + offset + size]
+            start += 1
+            continue
+
+        end = start + 1
+        while end < len(ext_lens) and ext_lens[end] and length + ext_lens[end] <= cap:
+            length += ext_lens[end]
+            end += 1
+        yield start, ext_lens[start:end], kv_lens[start:end]
+        start = end
+
+
+def _plan_indexer_chunk(chunk, num_heads, workspace):
+    from msa_for_sail import fmha_sail_plan
+
+    # Keep adaptive splitting: a short query chunk can still see a very long KV.
+    # Device lengths and explicit bounds avoid host synchronization on replan.
+    return fmha_sail_plan(
+        chunk["qo_lens"],
+        chunk["kv_lens"],
+        num_heads,
+        num_kv_heads=1,
+        page_size=_PAGE_SIZE,
+        num_kv_splits=-1,
+        output_maxscore=True,
+        causal=True,
+        graph_safe=True,
+        max_total_q=chunk["T"],
+        max_qo_len_override=chunk["max_qo"],
+        max_kv_len_override=chunk["max_kv"],
+        qo_len_uniform_override=chunk["uniform"],
+        given_workspace=workspace,
+        device=workspace.device,
+    )
+
+
 def _extend_build(
     backend,
     q,
@@ -586,46 +666,43 @@ def _extend_build(
     for length in kv_list:
         page_offsets.append(page_offsets[-1] + (length + _PAGE_SIZE - 1) // _PAGE_SIZE)
 
-    # Chunk at request boundaries; over-cap single requests stay unsplit.
     cap_tokens = _prefill_chunk_token_cap(
         h_idx,
         max(kv_list),
         backend._ppu_msa_score_dtype.itemsize,
     )
     chunks = []
-    rb = 0
+    indexer_bytes = 0
     token_base = 0
-    while rb < bs:
-        re, acc = rb + 1, ext_list[rb]
-        while re < bs and acc + ext_list[re] <= cap_tokens:
-            acc += ext_list[re]
-            re += 1
-        max_kv_chunk = max(kv_list[rb:re])
-        # Per-token valid page count for causal top-k and local-window scoring.
-        ext_t = torch.tensor(ext_list[rb:re], dtype=torch.int32, device=device)
-        prefix_t = kv_lens_dev[rb:re] - ext_t
-        # per-token absolute position = prefix_r + in-request index.
-        within_req_idx = torch.cat(
-            [torch.arange(e, dtype=torch.int32, device=device) for e in ext_list[rb:re]]
+    for first, qo, kv in _prefill_chunks(ext_list, kv_list, cap_tokens):
+        # Absolute positions include the prefix and any earlier segments.
+        pos = torch.cat(
+            [
+                torch.arange(k - n, k, dtype=torch.int32, device=device)
+                for n, k in zip(qo, kv)
+            ]
         )
-        pos = torch.repeat_interleave(prefix_t, ext_t, output_size=acc) + within_req_idx
+        qo_lens, kv_lens = torch.tensor([qo, kv], dtype=torch.int32).to(
+            device, non_blocking=True
+        )
         chunk = {
-            "T": acc,
+            "T": sum(qo),
             "q_begin": token_base,
-            "qo_lens_cpu": torch.tensor(ext_list[rb:re], dtype=torch.int32),
-            "kv_lens_cpu": torch.tensor(kv_list[rb:re], dtype=torch.int32),
-            "kv_indices": kv_indices[page_offsets[rb] : page_offsets[re]],
+            "qo_lens": qo_lens,
+            "kv_lens": kv_lens,
+            "max_qo": max(qo),
+            "max_kv": max(kv),
+            "uniform": min(qo) == max(qo),
+            "kv_indices": kv_indices[
+                page_offsets[first] : page_offsets[first + len(qo)]
+            ],
             "tok_pages": (pos + _PAGE_SIZE) >> 7,
-            "k_tiles": _aligned_max_k_tiles(max_kv_chunk),
+            "k_tiles": _aligned_max_k_tiles(max(kv)),
         }
-        chunk["max_score"] = torch.full(
-            (h_idx, chunk["k_tiles"], chunk["T"]),
-            -float("inf"),
-            dtype=backend._ppu_msa_score_dtype,
-            device=device,
-        )
-        chunk["workspace"] = _allocate_eager_plan_workspace(
-            chunk["qo_lens_cpu"],
+        # Adaptive split counts depend on the shape, so the longest chunk
+        # does not necessarily need the largest workspace.
+        size = _plan_workspace_bytes(
+            qo,
             h_idx,
             num_kv_heads=1,
             page_size=_PAGE_SIZE,
@@ -634,41 +711,50 @@ def _extend_build(
             output_maxscore=True,
             use_fp8_kvcache=False,
             device=device,
+            graph_safe=True,
         )
-        chunk["plan"] = fmha_sail_plan(
-            chunk["qo_lens_cpu"],
-            chunk["kv_lens_cpu"],
-            h_idx,
-            num_kv_heads=1,
-            page_size=_PAGE_SIZE,
-            num_kv_splits=-1,
-            output_maxscore=True,
-            causal=True,
-            given_workspace=chunk["workspace"],
-            # qo_offset=None: bottom-right alignment == kv-qo == prefix length.
-        )
+        indexer_bytes = max(indexer_bytes, size)
         chunks.append(chunk)
-        token_base += acc
-        rb = re
+        token_base += chunk["T"]
+
+    # A plan aliases its workspace. Only a single chunk can keep its plan
+    # across layers. Multiple chunks plan and execute in order on one stream.
+    indexer_workspace = torch.empty(indexer_bytes, dtype=torch.uint8, device=device)
+    if len(chunks) == 1:
+        chunks[0]["plan"] = _plan_indexer_chunk(chunks[0], h_idx, indexer_workspace)
+
+    scratch = torch.empty(
+        h_idx * max(ch["k_tiles"] * ch["T"] for ch in chunks),
+        dtype=backend._ppu_msa_score_dtype,
+        device=device,
+    )
+    for ch in chunks:
+        size = h_idx * ch["k_tiles"] * ch["T"]
+        ch["max_score"] = scratch[:size].view(h_idx, ch["k_tiles"], ch["T"])
 
     # Whole-batch attend plan (eager; planner consumes CPU lengths, no D2H).
     attend_plan = None
     attend_workspace = None
     if backend._ppu_msa_attend:
-        attend_qo_lens = torch.tensor(ext_list, dtype=torch.int32)
-        attend_workspace = _allocate_eager_plan_workspace(
-            attend_qo_lens,
-            backend._ppu_msa_num_q_heads,
-            num_kv_heads=h_kv,
-            page_size=_PAGE_SIZE,
-            kv_block_num=topk,
-            num_kv_splits=-1,
-            output_maxscore=False,
-            use_fp8_kvcache=backend._ppu_msa_use_fp8_kvcache,
-            device=device,
-        )
+        from msa_for_sail.api import _prefill_qlen_threshold
+
+        # Eager CSR prefill manages its own workspace. Only short queries
+        # need a dedicated buffer to keep the legacy plan alive across layers.
+        if max(ext_list) <= _prefill_qlen_threshold(True):
+            size = _plan_workspace_bytes(
+                ext_list,
+                backend._ppu_msa_num_q_heads,
+                num_kv_heads=h_kv,
+                page_size=_PAGE_SIZE,
+                kv_block_num=topk,
+                num_kv_splits=-1,
+                output_maxscore=False,
+                use_fp8_kvcache=backend._ppu_msa_use_fp8_kvcache,
+                device=device,
+            )
+            attend_workspace = torch.empty(size, dtype=torch.uint8, device=device)
         attend_plan = fmha_sail_plan(
-            attend_qo_lens,
+            torch.tensor(ext_list, dtype=torch.int32),
             torch.tensor(kv_list, dtype=torch.int32),
             backend._ppu_msa_num_q_heads,
             num_kv_heads=h_kv,
@@ -682,6 +768,7 @@ def _extend_build(
 
     state = {
         "chunks": chunks,
+        "indexer_workspace": indexer_workspace,
         "attend_plan": attend_plan,
         "attend_workspace": attend_workspace,
         "kv_indices": kv_indices,
@@ -775,7 +862,7 @@ def msa_ppu_forward_extend(
     max_seqlen_q: int,
 ):
     """SAIL MSA prefill entry. Returns (None, out)."""
-    from msa_for_sail import fmha_sail, sparse_topk_select
+    from msa_for_sail import fmha_sail
 
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
@@ -822,28 +909,27 @@ def msa_ppu_forward_extend(
         if backend._ppu_msa_indexer_fp8:
             # Eager prefill fp8 cast (MSA fp8 OnlyScore uses scale 1.0).
             idx_q_ch = idx_q_ch.to(torch.float8_e4m3fn)
+        # Both padding tiles and the previous chunk's scores must be cleared.
+        scores = ch["max_score"].fill_(-float("inf"))
+        plan = (
+            ch["plan"]
+            if "plan" in ch
+            else _plan_indexer_chunk(
+                ch, backend._ppu_msa_num_idx_heads, state["indexer_workspace"]
+            )
+        )
         fmha_sail(
             idx_q_ch,
             idx_k_paged,
             idx_k_paged,
-            ch["plan"],
+            plan,
             kv_indices=ch["kv_indices"],
             output_o=False,
             output_maxscore=True,
-            max_score=ch["max_score"],
+            max_score=scores,
             sm_scale=backend._ppu_msa_idx_scale,
         )
-        _force_init_local_scores_into(
-            ch["max_score"], ch["tok_pages"], backend.init_blocks, backend.local_blocks
-        )
-        # topk_buf[sl] is a contiguous slice, so select writes straight into
-        # the batch buffer (as in the decode path); no temp + copy-back.
-        sparse_topk_select(
-            ch["max_score"],
-            backend.topk_blocks,
-            num_valid_pages=ch["max_score"].shape[1],
-            output=topk_buf[sl],
-        )
+        _select_topk(backend, scores, ch["tok_pages"], topk_buf[sl])
 
     if not backend._ppu_msa_attend:
         return None, _extend_layer_triton(
@@ -984,6 +1070,21 @@ def _indexer_fp8_enabled() -> bool:
     )
 
 
+def _validate_verify_layout():
+    from sglang.srt.runtime_context import get_spec
+
+    spec = get_spec()
+    # The inherited Triton verifier is linear too, so fallback is unsafe.
+    if (
+        spec.speculative_algorithm is not None
+        and (spec.speculative_eagle_topk or 1) > 1
+    ):
+        raise ValueError(
+            "SAIL MiniMax sparse attention requires linear verification "
+            "(--speculative-eagle-topk 1)"
+        )
+
+
 def get_sail_msa_index_dtype(
     model_config, *, page_size: int, main_dtype: torch.dtype, model_dtype: torch.dtype
 ) -> torch.dtype:
@@ -995,6 +1096,7 @@ def get_sail_msa_index_dtype(
     from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
     from sglang.srt.runtime_context import get_parallel
 
+    _validate_verify_layout()
     if (
         uses_minimax_m3_nvfp4_native_stack(model_config.quantization)
         or not _indexer_fp8_enabled()
@@ -1020,9 +1122,11 @@ def get_sail_msa_index_dtype(
 
 def configure_msa(backend, runner) -> Optional[str]:
     """Configure the SAIL backend or return the first reason for fallback."""
+    from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
     from sglang.srt.runtime_context import get_parallel
     from sglang.srt.utils.device import get_device_sm
 
+    _validate_verify_layout()
     kv_pool = backend.kv_pool
     main_pool = kv_pool.main_pool
     tp = get_parallel().attn_tp_size
@@ -1051,7 +1155,8 @@ def configure_msa(backend, runner) -> Optional[str]:
         return "hisparse loc_mapping enabled"
 
     sm89_plus = get_device_sm() >= 89
-    score_bf16 = _sail_msa_bool_with_arch_default(
+    # The FP8 indexer requires BF16 max_score even with an explicit override.
+    score_bf16 = indexer_fp8 or _sail_msa_bool_with_arch_default(
         "SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16", sm89_plus
     )
     backend._ppu_msa_indexer_fp8 = indexer_fp8
@@ -1061,7 +1166,7 @@ def configure_msa(backend, runner) -> Optional[str]:
     )
     backend._ppu_msa_num_idx_heads = num_idx_heads
     backend._ppu_msa_num_q_heads = runner.model_config.num_attention_heads // tp
-    backend._ppu_msa_max_bs = int(runner.max_running_requests)
+    backend._ppu_msa_max_bs = max_verify_batch_size(runner.req_to_token_pool.size)
     backend._ppu_msa_attend = envs.SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND.get()
     return None
 
@@ -1076,6 +1181,7 @@ class _PpuMsaSharedState:
 
     def __init__(self, backend):
         self._backend = backend
+        self.captured_topk_workspaces = set()
         self._by_qo_len: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
 
     def for_qo_len(self, qo_len: int):
@@ -1183,7 +1289,7 @@ def msa_ppu_warmup(backend) -> None:
     t_max = max(
         st.max_bs * (ver.qo_len if ver is not None else 1),
         _prefill_chunk_token_cap(
-            h_idx, st.max_ctx, backend._ppu_msa_score_dtype.itemsize
+            h_idx, st.max_ctx, backend._ppu_msa_score_dtype.itemsize, round_up=True
         ),
     )
     dummy_ms = torch.full(
@@ -1198,6 +1304,8 @@ def msa_ppu_warmup(backend) -> None:
     sparse_topk_select(
         dummy_ms, backend.topk_blocks, num_valid_pages=st.k_tiles, output=dummy_out
     )
+
+    del dummy_ms, dummy_out
 
     # Mini end-to-end forwards to force-compile decode and prefill kernels.
     pages = 4

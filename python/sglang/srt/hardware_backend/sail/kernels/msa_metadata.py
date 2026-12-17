@@ -75,11 +75,10 @@ def _force_init_local_scores_kernel(
     pages = tl.load(pages_ptr + pid_t)
     base = score_ptr + pid_h * stride_h + pid_t * stride_t
     k = tl.arange(0, BLOCK)
-    # Init blocks [0, min(init_blocks, pages)) at 1e30.
-    n_init = tl.minimum(init_blocks, pages)
-    tl.store(base + k * stride_k, INIT_SCORE, mask=k < n_init)
-    # Local window [max(0, pages - local_blocks), pages) at 1e29.
+    # Local scores take precedence. Keep the two stores disjoint across lanes.
     lo = tl.maximum(pages - local_blocks, 0)
+    n_init = tl.minimum(init_blocks, lo)
+    tl.store(base + k * stride_k, INIT_SCORE, mask=k < n_init)
     lk = lo + k
     tl.store(base + lk * stride_k, LOCAL_SCORE, mask=lk < pages)
 

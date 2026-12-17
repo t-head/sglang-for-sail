@@ -2,6 +2,7 @@ import unittest
 
 import torch
 
+from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     sglang_per_token_quant_fp8,
@@ -26,6 +27,16 @@ class TestPerTokenGroupQuantFP8(TestFP8Base):
 
         self.assertEqual(x_q.shape, x.shape)
         self.assertEqual(x_s.shape, (0, 1))
+
+    def test_zero_tokens_leave_preallocated_outputs_untouched(self):
+        x = torch.empty((0, 3072), dtype=torch.bfloat16, device=device)
+        q_bytes = torch.full((1, 3072), 7, dtype=torch.uint8, device=device)
+        scales = torch.full((1, 1), 3.0, device=device)
+        self.assertIsNone(
+            sgl_per_token_quant_fp8(x, q_bytes.view(self.quant_type), scales)
+        )
+        self.assertTrue((q_bytes == 7).all().item())
+        self.assertEqual(scales.item(), 3.0)
 
     def test_per_token_group_quant_fp8(self):
         if _is_cuda and torch.cuda.get_device_capability()[0] < 9:

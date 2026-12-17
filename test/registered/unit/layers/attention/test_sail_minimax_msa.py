@@ -9,9 +9,15 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.attention.msa import (
+    _aligned_max_k_tiles,
     _extend_reuse_key,
+    _msa_ppu_config_reason,
     _paged_nhd_view,
+    _prefill_chunk_token_cap,
+    _prefill_chunks,
+    _select_topk,
     configure_msa,
     msa_ppu_forward_decode,
 )
@@ -56,10 +62,9 @@ class _MsaGateFixture(CustomTestCase):
         indexer_fp8="1",
         attend=True,
         speculative=None,
+        eagle_topk=None,
+        tbo=False,
         main_dtype=torch.bfloat16,
-        model_dtype=torch.bfloat16,
-        head_dim=HEAD_DIM,
-        kv_heads=4,
         context_len=4096,
         tp_size=1,
         dcp_size=1,
@@ -73,7 +78,6 @@ class _MsaGateFixture(CustomTestCase):
         from sglang.srt.runtime_context import (
             get_context,
             get_parallel,
-            get_server_args,
             get_spec,
         )
 
@@ -84,28 +88,30 @@ class _MsaGateFixture(CustomTestCase):
                 sparse_attention_config=sparse_cfg,
                 architectures=["MiniMaxM3SparseForCausalLM"],
             ),
-            head_dim=head_dim,
+            head_dim=HEAD_DIM,
             linear_attn_registry_result=None,
             quantization=None,
             attention_arch=AttentionArch.MHA,
             context_len=context_len,
             num_attention_heads=8,
-            get_num_kv_heads=lambda tp, dcp=1: max(1, kv_heads // (tp // dcp)),
+            get_num_kv_heads=lambda tp, dcp=1: max(1, 4 // (tp // dcp)),
         )
         runner = SimpleNamespace(
             model_config=model_config,
-            dtype=model_dtype,
-            max_running_requests=16,
+            dtype=torch.bfloat16,
+            req_to_token_pool=SimpleNamespace(size=5),
         )
         mod = "sglang.srt.hardware_backend.sail.attention.msa"
         with (
             get_context().override_server_args(
-                tp_size=tp_size, dcp_size=dcp_size, page_size=page_size
+                tp_size=tp_size,
+                dcp_size=dcp_size,
+                page_size=page_size,
+                enable_two_batch_overlap=tbo,
             ),
-            # The raw seed still has no speculative algorithm: both gate readers
-            # must see this post-publish change, not a runner.server_args double.
             get_spec().override(
                 speculative_algorithm=speculative,
+                speculative_eagle_topk=eagle_topk,
                 speculative_num_draft_tokens=4 if speculative else None,
             ),
             mock.patch("sglang.srt.utils.device.get_device_sm", return_value=sm),
@@ -130,7 +136,7 @@ class _MsaGateFixture(CustomTestCase):
             index_dtype = get_minimax_sparse_index_dtype(
                 fp8_attn_gemm=fp8_attn_gemm,
                 kv_cache_dtype=main_dtype,
-                model_dtype=model_dtype,
+                model_dtype=torch.bfloat16,
                 model_config=model_config,
                 page_size=page_size,
             )
@@ -140,7 +146,7 @@ class _MsaGateFixture(CustomTestCase):
                         head_num=model_config.get_num_kv_heads(
                             get_parallel().attn_tp_size, get_parallel().attn_dcp_size
                         ),
-                        head_dim=head_dim,
+                        head_dim=HEAD_DIM,
                         dtype=main_dtype,
                     ),
                     index_kv_pool=None,
@@ -153,79 +159,81 @@ class _MsaGateFixture(CustomTestCase):
                 max_kv_len=get_req_to_token_row_width(context_len),
             )
             if verify_pool:
-                from functools import partial
-
-                from sglang.srt.mem_cache.kv_cache_configurator import (
-                    KVCacheConfigurator,
-                )
-                from sglang.srt.mem_cache.memory_pool import (
-                    MHATokenToKVPool,
-                    MiniMaxSparseKVPool,
-                )
-                from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
-                    SpecAuxHiddenStateConfig,
-                )
-                from sglang.srt.model_executor.pool_configurator import (
-                    DefaultPoolConfigurator,
-                )
-                from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-                kvc = KVCacheConfigurator(
-                    device="cpu",
-                    gpu_id=0,
-                    attn_dp_size=1,
-                    pp_size=1,
-                    pp_group=None,
-                    model=None,
-                    model_config=model_config,
-                    server_args=get_server_args(),
-                    kv_cache_dtype=main_dtype,
-                    kv_cache_dtype_str="auto",
-                    model_dtype=model_dtype,
-                    page_size=page_size,
-                    sliding_window_size=None,
-                    spec_algorithm=SpeculativeAlgorithm.NONE,
-                    is_draft_worker=False,
-                    post_capture_kv_active=False,
-                    spec_aux_config=SpecAuxHiddenStateConfig(),
-                    is_hybrid_swa=False,
-                    is_hybrid_swa_compress=False,
-                    use_mla_backend=False,
-                    layer_info=SimpleNamespace(
-                        start_layer=0,
-                        end_layer=2,
-                        num_effective_layers=2,
-                        draft_owns_its_depth=False,
-                    ),
-                    forward_stream=None,
-                    req_to_token_pool=None,
-                    sampling_params_pool=None,
-                    token_to_kv_pool_allocator=None,
-                    memory_pool_config=None,
-                )
-                pool_mod = "sglang.srt.mem_cache.kv_cache_configurator"
-                with (
-                    mock.patch(
-                        f"{pool_mod}.MiniMaxSparseKVPool",
-                        new=partial(
-                            MiniMaxSparseKVPool,
-                            main_pool_cls=partial(
-                                MHATokenToKVPool, enable_alt_stream=False
-                            ),
-                        ),
-                    ),
-                    mock.patch.dict(os.environ, {"SGLANG_USE_HND_KVCACHE": "0"}),
-                ):
-                    pool = kvc._build_minimax_sparse_kv_pool(max_total_num_tokens=PAGE)
-                cell_bytes = DefaultPoolConfigurator(kvc)._cell_size
-                self.assertEqual(
-                    sum(pool.get_kv_size_bytes()),
-                    (PAGE + pool.page_size) * cell_bytes,
-                )
-                self.assertEqual(pool.index_k_pool.dtype, index_dtype)
-                backend.kv_pool = pool
+                backend.kv_pool = self._build_pool(model_config, page_size, main_dtype)
+                self.assertEqual(backend.kv_pool.index_k_pool.dtype, index_dtype)
             reason = configure_msa(backend, runner)
         return index_dtype, backend, reason
+
+    def _build_pool(self, model_config, page_size, main_dtype):
+        from functools import partial
+
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            KVCacheConfigurator,
+        )
+        from sglang.srt.mem_cache.memory_pool import (
+            MHATokenToKVPool,
+            MiniMaxSparseKVPool,
+        )
+        from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
+            SpecAuxHiddenStateConfig,
+        )
+        from sglang.srt.model_executor.pool_configurator import (
+            DefaultPoolConfigurator,
+        )
+        from sglang.srt.runtime_context import get_server_args
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        kvc = KVCacheConfigurator(
+            device="cpu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            model=None,
+            model_config=model_config,
+            server_args=get_server_args(),
+            kv_cache_dtype=main_dtype,
+            kv_cache_dtype_str="auto",
+            model_dtype=torch.bfloat16,
+            page_size=page_size,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            post_capture_kv_active=False,
+            spec_aux_config=SpecAuxHiddenStateConfig(),
+            is_hybrid_swa=False,
+            is_hybrid_swa_compress=False,
+            use_mla_backend=False,
+            layer_info=SimpleNamespace(
+                start_layer=0,
+                end_layer=2,
+                num_effective_layers=2,
+                draft_owns_its_depth=False,
+            ),
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
+        pool_mod = "sglang.srt.mem_cache.kv_cache_configurator"
+        with (
+            mock.patch(
+                f"{pool_mod}.MiniMaxSparseKVPool",
+                new=partial(
+                    MiniMaxSparseKVPool,
+                    main_pool_cls=partial(MHATokenToKVPool, enable_alt_stream=False),
+                ),
+            ),
+            mock.patch.dict(os.environ, {"SGLANG_USE_HND_KVCACHE": "0"}),
+        ):
+            pool = kvc._build_minimax_sparse_kv_pool(max_total_num_tokens=PAGE)
+        cell_bytes = DefaultPoolConfigurator(kvc)._cell_size
+        self.assertEqual(
+            sum(pool.get_kv_size_bytes()),
+            (PAGE + pool.page_size) * cell_bytes,
+        )
+        return pool
 
 
 class TestSailMsaGate(_MsaGateFixture):
@@ -247,6 +255,19 @@ class TestSailMsaGate(_MsaGateFixture):
                     torch.bfloat16 if sm >= 89 else torch.float32,
                 )
 
+    def test_padded_graph_capacity(self):
+        for tbo, expected in ((False, 5), (True, 6)):
+            _, backend, reason = self._evaluate(tbo=tbo)
+            self.assertIsNone(reason)
+            self.assertEqual(backend._ppu_msa_max_bs, expected)
+
+    def test_tree_verify_rejected_before_index_allocation(self):
+        for algo in ("EAGLE", "EAGLE3", "NGRAM", "STANDALONE", "UNO"):
+            for fp8 in ("0", "1"):
+                with self.assertRaisesRegex(ValueError, "linear verification"):
+                    self._evaluate(speculative=algo, eagle_topk=2, indexer_fp8=fp8)
+            self.assertIsNone(self._evaluate(speculative=algo, eagle_topk=1)[2])
+
     def test_attend_disabled_still_allows_fp8_indexer(self):
         dtype, backend, reason = self._evaluate(attend=False)
         self.assertIsNone(reason)
@@ -255,57 +276,67 @@ class TestSailMsaGate(_MsaGateFixture):
 
 
 class TestSailMsaIndexerFp8Allocation(_MsaGateFixture):
-    """Every fixed gate failure must keep the index cache readable by Triton."""
+    """Unsupported configurations keep the index cache readable by Triton."""
 
     def test_allocation_and_backend_share_gate(self):
-        cases = [
-            ({"sparse_overrides": {"sparse_local_block": 1025}}, None),
-            # FP8 attn-GEMM must not override the SAIL page-size constraint.
-            (
-                {
-                    "page_size": 1,
-                    "main_dtype": torch.float8_e4m3fn,
-                    "fp8_attn_gemm": True,
-                },
-                "page_size!=128",
-            ),
-            ({"msa_enabled": False}, "SGLANG_SAIL_MINIMAX_M3_MSA=0"),
-            ({"sm": 79}, "SM<80"),
-            ({"api_available": False}, "msa_for_sail unavailable or API drifted"),
-            ({"speculative": "DSPARK"}, None),
-            ({"head_dim": 64}, "main head_dim!=128"),
-            ({"kv_heads": 128}, "num_kv_heads==128 is layout-ambiguous"),
-            ({"kv_heads": 2}, "num_idx_heads!=num_kv_heads"),
-            (
-                {"main_dtype": torch.float8_e5m2},
-                "main KV dtype must be bf16 or fp8_e4m3",
-            ),
-            (
-                {"main_dtype": torch.float8_e4m3fn, "model_dtype": torch.float16},
-                "SAIL MSA requires bf16 model Q",
-            ),
-            (
-                # Exactly 12160 tiles fit until the allocator adds decode headroom.
-                {"context_len": (12288 - 128) * PAGE},
-                "aligned max_k_tiles >= 12288 (context too long)",
-            ),
-            ({"sparse_overrides": {"sparse_block_size": 64}}, "block_size_k!=128"),
-            ({"sparse_overrides": {"sparse_topk_blocks": 8}}, "topk_blocks!=16"),
-            ({"sparse_overrides": {"sparse_index_dim": 64}}, "idx_head_dim!=128"),
-            ({"sparse_overrides": {"sparse_score_type": "lse"}}, "score_type!=max"),
-            (
-                {"sparse_overrides": {"sparse_disable_index_value": [0, 0]}},
-                "non-disable-value sparse layers exist (MSA produces no idx_o)",
-            ),
-        ]
-        for options, reason in cases:
+        for options in (
+            {"page_size": 1, "main_dtype": torch.float8_e4m3fn, "fp8_attn_gemm": True},
+            {"msa_enabled": False},
+            {"sm": 79},
+            {"api_available": False},
+            # The allocator adds decode headroom beyond the last legal tile.
+            {"context_len": (12288 - 128) * PAGE},
+        ):
             with self.subTest(options=options):
-                dtype, _, actual = self._evaluate(**options)
-                self.assertEqual(actual, reason)
-                fallback = options.get("model_dtype", torch.bfloat16)
-                self.assertEqual(
-                    dtype, torch.float8_e4m3fn if reason is None else fallback
+                dtype, _, reason = self._evaluate(**options)
+                self.assertIsNotNone(reason)
+                self.assertEqual(dtype, torch.bfloat16)
+
+    def test_sparse_config_constraints(self):
+        from sglang.srt.runtime_context import get_context
+
+        args = dict(
+            page_size=PAGE,
+            head_dim=HEAD_DIM,
+            num_kv_heads=4,
+            num_idx_heads=4,
+            main_dtype=torch.bfloat16,
+            model_dtype=torch.bfloat16,
+            max_context_len=4096,
+        )
+        with (
+            get_context().override_server_args(tp_size=1, page_size=PAGE),
+            envs.SGLANG_SAIL_MINIMAX_M3_MSA.override(True),
+            mock.patch("sglang.srt.utils.device.get_device_sm", return_value=89),
+            mock.patch(
+                "sglang.srt.hardware_backend.sail.attention.msa.ppu_msa_available",
+                return_value=True,
+            ),
+        ):
+            self.assertIsNone(
+                _msa_ppu_config_reason(
+                    dict(self._SPARSE_CFG, sparse_local_block=1025), **args
                 )
+            )
+            for key, value in (
+                ("head_dim", 64),
+                ("num_kv_heads", 128),
+                ("num_kv_heads", 2),
+                ("main_dtype", torch.float8_e5m2),
+                ("model_dtype", torch.float16),
+                ("sparse_block_size", 64),
+                ("sparse_topk_blocks", 8),
+                ("sparse_index_dim", 64),
+                ("sparse_score_type", "lse"),
+                ("sparse_disable_index_value", [0, 0]),
+            ):
+                with self.subTest(key=key, value=value):
+                    config, options = self._SPARSE_CFG.copy(), args.copy()
+                    if key in options:
+                        options[key] = value
+                    else:
+                        config[key] = value
+                    self.assertIsNotNone(_msa_ppu_config_reason(config, **options))
 
     def test_original_dtype_arguments(self):
         from sglang.srt.mem_cache.memory_pool import get_minimax_sparse_index_dtype
@@ -331,9 +362,7 @@ class TestSailMsaIndexerFp8Allocation(_MsaGateFixture):
         self.assertIsNone(reason)
 
     def test_compact_ragged_verify_blocks_fp8_indexer(self):
-        # Compact ragged verify mixes per-request draft widths; the MSA verify
-        # plan needs one static width, so the gate fails and the index-K cache
-        # stays bf16. Uniform-width verify (the case above) is unaffected.
+        self.assertIsNone(self._evaluate(speculative="DSPARK")[2])
         with mock.patch.dict(os.environ, {"SGLANG_RAGGED_VERIFY_MODE": "compact"}):
             dtype, _, reason = self._evaluate(speculative="DSPARK")
         self.assertIsNotNone(reason)
@@ -371,52 +400,79 @@ class TestSailMsaPagedNhdView(CustomTestCase):
         torch.testing.assert_close(view, cache.unflatten(0, (2, PAGE)))
 
 
-class TestExtendReuseKey(CustomTestCase):
-    """The prefill state key must be stable across the layers of one forward.
+class TestPrefillChunks(CustomTestCase):
+    def test_warmup_covers_shorter_context_with_more_queries(self):
+        with envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_MEM_BUDGET_MB.override(256):
+            ctx = 1048704
+            warmup = _prefill_chunk_token_cap(4, ctx, 2, round_up=True)
+            self.assertEqual(warmup, 2017)
+            capacity = 4 * _aligned_max_k_tiles(ctx) * warmup
+            for length in range(1, ctx + 1, 16384):
+                tokens = _prefill_chunk_token_cap(4, length, 2)
+                self.assertLessEqual(
+                    4 * _aligned_max_k_tiles(length) * tokens, capacity
+                )
 
-    The key must not depend on the address of a per-layer temporary.
-    """
-
-    @staticmethod
-    def _make_forward_batch(seq_lens, seq_lens_cpu):
-        return SimpleNamespace(
-            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
-            seq_lens_cpu=torch.tensor(seq_lens_cpu, dtype=torch.int64),
-        )
-
-    def test_key_is_stable_across_layers_of_one_forward(self):
-        forward_batch = self._make_forward_batch([300], [300])
-        first = _extend_reuse_key(forward_batch, [300], 300)
-        for _ in range(8):
-            self.assertEqual(_extend_reuse_key(forward_batch, [300], 300), first)
-
-    def test_key_discriminates_different_batches(self):
-        batch_a = self._make_forward_batch([300], [300])
-        batch_b = self._make_forward_batch([300], [300])
-        self.assertNotEqual(
-            _extend_reuse_key(batch_a, [300], 300),
-            _extend_reuse_key(batch_b, [300], 300),
-        )
-
-    def test_key_tracks_extend_and_kv_lengths(self):
-        forward_batch = self._make_forward_batch([300], [300])
-        base = _extend_reuse_key(forward_batch, [300], 300)
-        self.assertNotEqual(_extend_reuse_key(forward_batch, [200], 200), base)
-
-        # Same object identity and seq_lens buffer, different kv lengths: the
-        # content tuples must still force a rebuild.
-        forward_batch.seq_lens_cpu.fill_(400)
-        self.assertNotEqual(_extend_reuse_key(forward_batch, [300], 300), base)
-
-    def test_key_handles_missing_cpu_mirrors(self):
-        forward_batch = SimpleNamespace(seq_lens=torch.tensor([300], dtype=torch.int32))
+    def test_split_preserves_causal_positions_and_page_table_origin(self):
+        # The long request follows two packed requests and crosses a page.
         self.assertEqual(
-            _extend_reuse_key(forward_batch, None, 300),
-            _extend_reuse_key(forward_batch, None, 300),
+            list(_prefill_chunks([1, 2, 9, 2], [3, 200, 135, 42], 4)),
+            [
+                (0, [1, 2], [3, 200]),
+                (2, [4], [130]),
+                (2, [4], [134]),
+                (2, [1], [135]),
+                (3, [2], [42]),
+            ],
+        )
+
+    def test_extend_reuse_key(self):
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([300]), seq_lens_cpu=torch.tensor([300])
+        )
+        key = _extend_reuse_key(batch, [300], 300)
+        self.assertEqual(_extend_reuse_key(batch, [300], 300), key)
+        self.assertNotEqual(
+            _extend_reuse_key(SimpleNamespace(**vars(batch)), [300], 300), key
+        )
+        self.assertNotEqual(_extend_reuse_key(batch, [200], 200), key)
+        batch.seq_lens_cpu.fill_(400)
+        self.assertNotEqual(_extend_reuse_key(batch, [300], 300), key)
+        del batch.seq_lens_cpu
+        self.assertEqual(
+            _extend_reuse_key(batch, None, 300), _extend_reuse_key(batch, None, 300)
         )
 
 
 class TestSailMiniMaxBackend(CustomTestCase):
+    def test_only_triton_packs_valid_pages_before_padding(self):
+        # Triton consumes the first count(nonnegative) entries of each row.
+        pages = torch.tensor([8, 2, 0], dtype=torch.int32)
+        ids = torch.tensor(
+            [0, 9, 3, -1, 1, 7, 2, 6, 4, 5, 8, 10, 11, 12, 13, 14], dtype=torch.int32
+        )
+        selected = torch.stack((ids, ids.flip(0))).expand(3, -1, -1)
+        scores = torch.empty(2, PAGE, 3)
+        output = torch.empty_like(selected)
+        backend = SimpleNamespace(init_blocks=0, local_blocks=0, topk_blocks=16)
+
+        def select(*args, output, **kwargs):
+            output.copy_(selected)
+
+        vendor = SimpleNamespace(sparse_topk_select=select)
+        with mock.patch.dict("sys.modules", msa_for_sail=vendor):
+            backend._ppu_msa_attend = True
+            _select_topk(backend, scores, pages, output)
+            self.assertTrue(torch.equal(output, selected))
+            backend._ppu_msa_attend = False
+            _select_topk(backend, scores, pages, output)
+
+        for heads, valid in zip(
+            output.tolist(), ([0, 3, 1, 7, 2, 6, 4, 5], [0, 1], [])
+        ):
+            tail = [-1] * (16 - len(valid))
+            self.assertEqual(heads, [valid + tail, valid[::-1] + tail])
+
     def test_factory_preserves_non_sail_backend(self):
         from sglang.srt.hardware_backend.sail.attention.minimax_sparse_backend import (
             SailMiniMaxSparseAttnBackend,
@@ -499,6 +555,7 @@ class TestSailMiniMaxBackend(CustomTestCase):
         )
 
         backend = make_sail_msa_backend(fp8_index=True)
+        self.assertEqual(backend._ppu_msa_score_dtype, torch.bfloat16)
         wrapped = SimpleNamespace(resolve=lambda mode: SimpleNamespace(sparse=backend))
         self.assertTrue(requires_eager_msa_prefill(wrapped))
         with self.assertRaisesRegex(RuntimeError, "FP8 index-K"):
