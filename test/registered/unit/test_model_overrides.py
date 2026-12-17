@@ -1012,6 +1012,15 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
     def test_nemotron_diffusion_preserves_split_attention_backends(self):
         """Phase backends must survive resolution unless denoising would ignore them."""
+        # Both local and Ray-driver cases simulate SAIL on a CPU host. Model
+        # an SM89 PPU for the ACEXT probe before Nemotron rejects the platform.
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(
+            patch(
+                "sglang.srt.hardware_backend.sail.acext_utils.get_device_sm",
+                return_value=89,
+            )
+        )
         for sm100, global_backend, prefill, decode, expected_global in (
             (True, None, None, None, "flashinfer"),
             (True, "fa4", None, None, "fa4"),
@@ -1083,13 +1092,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             with (
                 self.subTest(facts=facts, backend=backend),
                 override_platform(**facts),
-                # The SAIL hook probes the device before Nemotron rejects the
-                # platform. Keep the probe and its environment changes local.
-                patch.dict(os.environ),
-                patch(
-                    "sglang.srt.hardware_backend.sail.acext_utils.get_device_sm",
-                    return_value=facts.get("device_sm", 90),
-                ),
                 patch(
                     "sglang.srt.dllm.algorithm.nemotron_fast_diffuser.get_device_sm",
                     return_value=facts.get("device_sm", 90),
