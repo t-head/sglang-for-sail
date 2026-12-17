@@ -310,6 +310,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
             out=out,
             ssm_state_indices=cache_indices,
             use_qk_l2norm_in_kernel=True,
+            # Explicit verify precision must match the serial Triton path.
+            allow_pla=not (self._match_packed_verify or self._recurrent_kwargs),
         )
 
         # Convert [B, 1, HV, V] → [1, B, HV, V] to match existing output

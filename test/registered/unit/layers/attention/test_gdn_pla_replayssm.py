@@ -310,6 +310,9 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(
+                torch, "get_device_module", return_value=torch.cuda
+            ) as device_module,
             patch.object(torch.cuda.nvtx, "mark") as marker,
             patch.object(torch.cuda.nvtx, "range") as timed,
         ):
@@ -333,7 +336,9 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             launch(None, layer, batch, "pla")
             marker.assert_not_called()
             timed.assert_not_called()
+            device_module.assert_not_called()
             launch(None, layer, batch, "triton")
+            device_module.assert_called_once_with(q.device)
             marker.assert_not_called()
             self.assertEqual(
                 timed.call_args.args[0],
@@ -387,6 +392,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             patch.object(gdn_nvtx, "_PLA_ENABLED", True),
             patch.object(gdn_nvtx, "_ENABLED", False),
             patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
             patch.dict(
                 sys.modules, {"pla.gdn_nvtx": SimpleNamespace(gdn_metadata=hook)}
             ),
@@ -418,6 +424,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
             patch.object(torch.cuda.nvtx, "range") as timed,
             patch.object(torch.cuda.nvtx, "mark") as marker,
         ):
@@ -452,6 +459,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         with (
             patch.object(gdn_nvtx, "_ENABLED", True),
             patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
             patch.object(torch.cuda.nvtx, "mark") as marker,
             patch.object(torch.cuda.nvtx, "range") as timed,
         ):

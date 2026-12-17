@@ -1842,6 +1842,13 @@ class Envs:
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
+    # Lock-free symmetric IPC AllReduce / AllGather / ReduceScatter fast path
+    # for small/medium intra-node decode collectives (world_size 2..16) on Sail/PPU.
+    SGLANG_OPT_SAIL_IPC_COLLECTIVES = EnvBool(True)
+    # Bounded spin-wait timeout (milliseconds) in Sail IPC peer synchronization.
+    # Exceeding the threshold prints (rank, tile, epoch, peer, observed) and calls
+    # __trap() instead of hanging silently. Set <= 0 to disable timeout trapping.
+    SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS = EnvInt(30000)
 
     # ===================================================================
     # RoPE cache
@@ -2711,6 +2718,8 @@ class Envs:
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
+    SGLANG_SAIL_GATED_HC_MEGA = EnvBool(True)
+    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
 
     # ===================================================================
     # Plugin system
@@ -2788,6 +2797,13 @@ class Envs:
     # `apply()`, so unsetting it only rolls back eager calls; those captured
     # graphs need recapture or a process restart.
     SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
+    # Online channel-wise FP8 W8A8 for eligible BF16 dense projections in the
+    # Kimi-K3/K3.1 text decoder on SAIL/PPU (requires SM >= 89, JIT DeepGEMM,
+    # and non-deterministic inference). Intended for long-context prefill
+    # throughput and weight-memory-bound deployments (~8.8 GB/card saved,
+    # -11.7% 64K prefill TTFT); small-M decode-only workloads may see higher
+    # TPOT than BF16.
+    SGLANG_SAIL_KIMI_DENSE_W8A8 = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 MoE weights into the INT4 layout consumed by the PPU
     # DeepGEMM W4A16 kernel. This is distinct from native MXFP4 W4A4.
@@ -2841,6 +2857,9 @@ class Envs:
     # Vectorized paged k-cache dequant (bit-identical to the legacy Triton kernel,
     # ~6.5x faster); only used by the fp8 KV dequant path.
     SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
+    # Opt-in: shard SAIL DSA TARGET_VERIFY indexer requests across attention-TP ranks,
+    # gather logical TopK indices, and map through each rank's compact page table.
+    SGLANG_SAIL_DSA_VERIFY_TP_SHARD = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 

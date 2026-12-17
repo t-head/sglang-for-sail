@@ -322,13 +322,13 @@ class TestPLAPrefillNumerics(CustomTestCase):
                                     head_v_dim=dim,
                                 )
                             )
-                            # v1.0 deliberately keeps BF16-state packed decode
-                            # on Triton; the PLA prefill port must not undo it.
+                            # The shared PLA master switch controls FP32 and
+                            # BF16-state packed decode alike.
                             self.assertEqual(
                                 implementation.call_count,
-                                int(enabled and dtype == torch.float32),
+                                int(enabled),
                             )
-                    atol, rtol = (2e-2, 1e-2) if dtype == torch.float32 else (0, 0)
+                    atol, rtol = 2e-2, 1e-2
                     torch.testing.assert_close(
                         outputs[0], outputs[1], atol=atol, rtol=rtol
                     )

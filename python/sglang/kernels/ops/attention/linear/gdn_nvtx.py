@@ -166,4 +166,4 @@ def gdn_range(
     case = _operator_tag(
         op, impl, x, state, batch, heads, seqlen, offsets, ring, _LAYER.get()
     )
-    return torch.cuda.nvtx.range(case) if case else _NO_RANGE
+    return torch.get_device_module(x.device).nvtx.range(case) if case else _NO_RANGE
