@@ -29,6 +29,10 @@ fi
 export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
+if [[ "${2:-}" == fast_sanity && -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
+    source "$source_dir/.ppu-deepgemm-runtime/worker.sh"
+    deepgemm_worker_prepare
+fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
 cd "$source_dir"
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
@@ -130,6 +134,7 @@ Path(sys.argv[1]).write_text(json.dumps(versions, sort_keys=True) + "\n", encodi
 PY
 # Reuse the Recipe allocation before loading model weights; keep logs private.
 python3 -I -B - "$source_dir" "$artifact_dir" <<'PY'
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -155,10 +160,30 @@ if torch.cuda.get_device_capability() == (8, 0) and torch.cuda.device_count() >=
         raise SystemExit(result.returncode)
     if "Test Summary: 1/1 passed" not in result.stdout.splitlines():
         raise SystemExit("SM80 INT8 MegaMoE suite did not execute its registered test")
+
+if torch.cuda.is_available() and torch.cuda.device_count() >= 4:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I", "-B", str(Path(sys.argv[1]) / "test/run_suite.py"),
+            "--hw", "ppu",
+            "--suite", "extra-test-4-gpu-ppu",
+            "--timeout-per-file", "1200",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    Path(sys.argv[2], "extra-test-4-gpu-ppu.log").write_text(result.stdout, encoding="utf-8")
+    print(result.stdout, end="", flush=True)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    if not re.search(r"^Test Summary: ([1-9][0-9]*)/\1 passed$", result.stdout, re.MULTILINE):
+        raise SystemExit("4-GPU PPU suite did not execute its registered tests")
 PY
 if [[ "${2:-}" == unit_test ]]; then
     case "${PPU_CI_BOARD:?}:$MODEL_KEY" in
-        ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
+        ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
         *) exit 2 ;;
     esac
     phase model_cache_check
@@ -196,11 +221,19 @@ PY
     export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"
     phase unit_test
     mkdir -p "$artifact_dir/results"
-    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json"
+    # Workflows predating the shard-count handoff dispatch only shards 0 and 1.
+    shard_count=2
+    if [[ -f unit-test-deps/ppu_unit_shard_count ]]; then
+        shard_count=$(<unit-test-deps/ppu_unit_shard_count)
+    fi
+    bash scripts/ci/ppu/run_unit_suite.sh ppu "${MODEL_KEY##*-}" "$artifact_dir/results/summary.json" "$shard_count"
     exit 0
 fi
-# The wrapper adds only the checked-in executor directory to the isolated path.
-python3 -I -B - "$@" <<'PY'
+if declare -F deepgemm_worker_run >/dev/null; then
+    deepgemm_worker_run "$@"
+else
+    # The wrapper adds only the checked-in executor directory to the isolated path.
+    python3 -I -B - "$@" <<'PY'
 import runpy
 import sys
 from pathlib import Path
@@ -208,3 +241,4 @@ executor = Path.cwd() / "scripts/ci/ppu"
 sys.path.insert(0, str(executor))
 runpy.run_path(str(executor / "recipe_runner.py"), run_name="__main__")
 PY
+fi

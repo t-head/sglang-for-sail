@@ -12,6 +12,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
+from sglang.srt.layers.attention.qsa.config import qsa_native_fp8_mqa_supported
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -371,7 +372,9 @@ def test_prepare_qsa_compacts_mapped_slots():
         dtype=torch.int32,
         device=device,
     )
-    table = torch.tensor([[2, 3, -1, 20, 5], [11, 8, 12, -1, 7]], device=device)
+    table = torch.tensor(
+        [[2, 3, -1, 20, 5, -1], [11, 8, 12, -1, 7, -1]], device=device
+    )[:, :5]
     batches = torch.tensor([0, 1, 0, 1], device=device)
     requests = torch.tensor([1, 0], device=device)
     lengths = torch.tensor([3, 5], device=device)
@@ -387,14 +390,16 @@ def test_prepare_qsa_compacts_mapped_slots():
         None,
         slots,
         counts,
-        1,
-        8,
-        table.shape[1],
-        16,
-        True,
-        False,
-        1,
-        8,
+        QWIDTH=1,
+        WIDTH=8,
+        CONTEXT=table.shape[1],
+        TABLE_STRIDE=table.stride(0),
+        CACHE_ROWS=16,
+        MAPPED=True,
+        LIVE_TABLE=True,
+        CAST_Q=False,
+        QBLOCK=1,
+        IBLOCK=8,
     )
     assert counts.tolist() == [4, 3, 0, 3]
     assert slots.tolist() == [
@@ -458,6 +463,8 @@ def test_tilelang_mqa_matches_torch_reference(dtype):
 
     if not HAS_TILELANG:
         pytest.skip("tilelang unavailable")
+    if dtype == torch.float8_e4m3fn and not qsa_native_fp8_mqa_supported():
+        pytest.skip("requires native FP8 QSA MQA")
     device = torch.device("cuda")
     torch.manual_seed(3)
     # Decode: paged compressed cache. qsa_fast_topk only supports the production
@@ -549,6 +556,8 @@ def test_relative_prefill_scores_equal_absolute(dtype, lengths, rows_per_block):
 
     if not HAS_TILELANG:
         pytest.skip("tilelang unavailable")
+    if dtype == torch.float8_e4m3fn and not qsa_native_fp8_mqa_supported():
+        pytest.skip("requires native FP8 QSA MQA")
     q, k, starts, ends, width = _packed_prefill_case(
         lengths, rows_per_block, torch.device("cuda"), dtype, seed=11
     )

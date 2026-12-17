@@ -51,6 +51,97 @@ def test_decode_state_and_gate_kernels_are_discoverable(op, target):
     assert attr in _module_level_names(module)
 
 
+@pytest.mark.parametrize(
+    "op,backend,target,available_with_40_sms",
+    [
+        (
+            "attention.sparse_qsa_flashattn",
+            KernelBackend.AOT,
+            "sglang.kernels.ops.attention.qsa_flashattn:sparse_qsa_flashattn",
+            True,
+        ),
+        (
+            "attention.qsa_fp8_grouped_mqa_decode",
+            KernelBackend.TILELANG,
+            (
+                "sglang.kernels.ops.attention.qsa_fp8_grouped_mqa:"
+                "qsa_fp8_grouped_mqa_decode"
+            ),
+            True,
+        ),
+        (
+            "gemm.run_gated_hc",
+            KernelBackend.TRITON,
+            "sglang.kernels.ops.gemm.hc_gated_mega:run_gated_hc",
+            False,
+        ),
+    ],
+)
+def test_sail_decode_kernel_inventory(op, backend, target, available_with_40_sms):
+    devices = [
+        PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=9,
+            cuda_device_name=name,
+            cuda_sm_count=sms,
+        )
+        for name, sms in (("ZW PPU", 39), ("ZW PPU", 40), ("NVIDIA", 39))
+    ]
+    spec = K.select_kernel(op, backend)
+    assert spec.target == target
+    assert spec.is_available(devices[0])
+    assert spec.is_available(devices[1]) is available_with_40_sms
+    assert not spec.is_available(devices[2])
+    assert not spec.is_available(
+        PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=0,
+            cuda_device_name="ZW PPU",
+            cuda_sm_count=39,
+        )
+    )
+    assert not spec.is_available(_CPU)
+    module, attr = target.split(":")
+    assert attr in _module_level_names(module)
+
+
+@pytest.mark.parametrize(
+    "is_sail,device_sm,is_sm90,expected",
+    [
+        (False, 80, False, False),
+        (True, 80, False, False),
+        (True, 89, False, True),
+        (False, 90, True, True),
+    ],
+)
+def test_qsa_native_fp8_scoring_requires_supported_device(
+    is_sail, device_sm, is_sm90, expected
+):
+    import torch
+
+    from sglang.srt.layers.attention.qsa.mqa import _tilelang_scoring_dtype
+    from sglang.srt.runtime_context import override_platform
+
+    fp8 = SimpleNamespace(dtype=torch.float8_e4m3fn)
+    bf16 = SimpleNamespace(dtype=torch.bfloat16)
+    with override_platform(
+        is_sail=is_sail,
+        is_cuda=True,
+        device_sm=device_sm,
+        is_sm90=is_sm90,
+        is_sm100=False,
+        is_sm120=False,
+    ):
+        assert _tilelang_scoring_dtype(bf16, bf16) == torch.bfloat16
+        if expected:
+            assert _tilelang_scoring_dtype(fp8, fp8) == torch.float8_e4m3fn
+        else:
+            with pytest.raises(ValueError, match="Native FP8 QSA MQA requires"):
+                _tilelang_scoring_dtype(fp8, fp8)
+
+
 def test_single_backend_resolves_without_backend():
     assert (
         K.select_kernel("kvcache.reshape_and_cache_flash").backend
