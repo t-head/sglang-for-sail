@@ -40,6 +40,7 @@ SAIL_ALIASES = {
     "triton-for-sail": "triton",
 }
 PLATFORM_PACKAGES = {
+    "acext",
     "torch",
     "torchvision",
     "torchaudio",

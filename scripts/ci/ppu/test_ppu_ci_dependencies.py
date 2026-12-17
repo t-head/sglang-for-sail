@@ -411,6 +411,9 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
     def test_build_collects_blake3_and_transitive_extras_without_platform_wheels(self):
         from packaging.requirements import Requirement
 
+        self.root_requirements.append('acext>=1.1.0; extra == "srt_sail"')
+        self.write_root()
+        self.installed["acext"] = self.message("acext", "1.1.0")
         for name, version in (("transformers", "5.19.0"), ("peft", "0.18.1")):
             (self.runtime / f"{name}-{version}-py3-none-any.whl").unlink()
         available = {
@@ -885,7 +888,7 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
         self.write_wheel("runtime-helper", "1.2.0")
         with self.assertRaisesRegex(ValueError, "must preinstall nvidia-cublas-cu13"):
             self.checker.missing_dev_sail(self.wheels, self.packages())
-        for name in ("torch", "nvidia-cublas-cu13", "torch-for-sail", "sglang"):
+        for name in ("torch", "acext", "nvidia-cublas-cu13", "torch-for-sail", "sglang"):
             with (
                 self.subTest(name=name),
                 self.assertRaisesRegex(ValueError, "platform or built packages"),
