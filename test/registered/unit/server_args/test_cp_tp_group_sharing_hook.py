@@ -204,7 +204,6 @@ class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
                 is_cuda=False, is_sail=True, device_sm=89, is_sm90=False, is_sm100=False
             ),
             patch.dict(os.environ),
-            envs.SGLANG_SAIL_USE_ACEXT_CUDA.override(False),
             patch(
                 "sglang.srt.arg_groups.mega_moe_hook._require_ppu_mega_moe_deep_gemm_apis",
                 return_value=None,
