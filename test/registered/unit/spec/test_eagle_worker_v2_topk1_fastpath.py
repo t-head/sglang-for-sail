@@ -87,6 +87,9 @@ def _make_backend_factory(decode_backend, draft_extend_backend, captured_kwargs=
         def create_decode_backend(self):
             return decode_backend
 
+        def resolve_decode_backend_type(self):
+            return "triton"
+
         def create_draft_extend_backend(self):
             return draft_extend_backend
 
@@ -328,7 +331,11 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
                 )
                 worker.target_worker = SimpleNamespace(
                     model_runner=SimpleNamespace(
-                        attn_backend=attn_backend, runner_ids=None
+                        attn_backend=attn_backend,
+                        runner_ids=None,
+                        nvtx_profiler=SimpleNamespace(
+                            range=lambda _: contextlib.nullcontext()
+                        ),
                     )
                 )
                 draft_input = SimpleNamespace(
@@ -377,6 +384,7 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         worker.topk = 1
         worker.speculative_num_steps = 2
         worker.seed_dsa_topk_from_draft_extend = False
+        worker.index_share_for_mtp_iteration = False
         real_import = builtins.__import__
 
         def import_without_qsa(name, *args, **kwargs):
@@ -414,6 +422,7 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         worker.topk = 1
         worker.speculative_num_steps = 2
         worker.seed_dsa_topk_from_draft_extend = True
+        worker.index_share_for_mtp_iteration = False
         factory_kwargs = {}
 
         with patch(

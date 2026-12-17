@@ -5,6 +5,9 @@ umask 077
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export SCRIPT_DIR
+# Only the trusted branch publisher needs the read-only branch lookup token.
+ref_lookup_token=${PPU_CI_REF_TOKEN:-}
+unset PPU_CI_REF_TOKEN
 subcmd=${1:-}
 if [[ $# -ne 1 ]] || [[ "$subcmd" != "--prepare" && "$subcmd" != "--finalize" ]]; then
     echo "::error::Usage: run_recipe_cluster.sh --prepare|--finalize" >&2
@@ -226,6 +229,87 @@ finalize_local_cleanup() {
     return 1
 }
 
+verify_evalscope_wheels() {
+    if [[ ! -d evalscope-wheels || -L evalscope-wheels ]]; then
+        echo "evalscope-wheels directory is missing or is a symlink" >&2
+        echo "::error::evalscope-wheels directory is missing or invalid" >&3
+        return 1
+    fi
+    if [[ ! -f evalscope-wheels/SHA256SUMS || -L evalscope-wheels/SHA256SUMS || ! -s evalscope-wheels/SHA256SUMS ]]; then
+        echo "evalscope-wheels/SHA256SUMS is missing, symlinked, or empty" >&2
+        echo "::error::evalscope-wheels SHA256SUMS is missing or empty (likely truncated artifact download)" >&3
+        return 1
+    fi
+    local expected_count actual_count actual_sums=""
+    expected_count=$(wc -l < evalscope-wheels/SHA256SUMS | tr -d '[:space:]')
+    if (
+        cd evalscope-wheels &&
+        shopt -s nullglob &&
+        whls=(*.whl) &&
+        (( ${#whls[@]} > 0 )) &&
+        for w in "${whls[@]}"; do
+            [[ -f "$w" && ! -L "$w" ]] || exit 1
+        done &&
+        sha256sum -- "${whls[@]}" | cmp -s SHA256SUMS -
+    ); then
+        return 0
+    fi
+    actual_sums=$(
+        cd evalscope-wheels &&
+        shopt -s nullglob &&
+        reg_whls=() &&
+        for w in *.whl; do
+            [[ -f "$w" && ! -L "$w" ]] && reg_whls+=("$w")
+        done &&
+        if (( ${#reg_whls[@]} > 0 )); then
+            sha256sum -- "${reg_whls[@]}"
+        fi
+    ) || true
+    actual_count=$(find evalscope-wheels -maxdepth 1 -type f -name '*.whl' | wc -l | tr -d '[:space:]')
+    echo "evalscope-wheels checksum verification failed (expected ${expected_count} entries in SHA256SUMS, found ${actual_count} wheel file(s))" >&2
+    printf '%s\n' "$actual_sums" | python3 -I -B -c '
+from pathlib import Path
+import sys
+
+manifest_path = Path(sys.argv[1])
+actual_map = {}
+for line in sys.stdin.read().splitlines():
+    parts = line.split(None, 1)
+    if len(parts) == 2:
+        actual_map[parts[1].lstrip("*")] = parts[0]
+
+seen = set()
+notes = []
+for raw in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    parts = raw.split(None, 1)
+    if len(parts) != 2:
+        notes.append("malformed SHA256SUMS entry")
+        continue
+    exp_sha, raw_name = parts[0], parts[1].lstrip("*")
+    name = Path(raw_name).name
+    if not raw_name.endswith(".whl") or name != raw_name or "/" in raw_name or "\\" in raw_name:
+        notes.append(f"non-wheel or invalid manifest entry: {name!r}")
+        continue
+    seen.add(name)
+    got_sha = actual_map.get(name)
+    if got_sha is None:
+        notes.append(f"missing wheel: {name}")
+    elif got_sha != exp_sha:
+        notes.append(f"checksum mismatch: {name}")
+
+for extra in sorted(set(actual_map) - seen):
+    notes.append(f"unexpected wheel: {extra}")
+if not notes:
+    notes.append("manifest order, format, symlink, or non-regular wheel mismatch")
+for item in notes[:20]:
+    print(f" - {item}")
+if len(notes) > 20:
+    print(f" - ... and {len(notes) - 20} more issue(s)")
+' evalscope-wheels/SHA256SUMS >&2 || true
+    echo "::error::evalscope-wheels checksum verification failed (expected ${expected_count} entries, found ${actual_count} wheel file(s); likely truncated artifact download)" >&3
+    return 1
+}
+
 record_runtime_image() {
     [[ "${POD_STATUS_COLLECTION_OK:-false}" == true ]] || return 1
     [[ -n "${verified_pods_dir:-}" && -d "$verified_pods_dir" && ! -L "$verified_pods_dir" ]] || return 1
@@ -403,6 +487,7 @@ payload = {
     "skip_wheel_install": os.environ.get("SKIP_WHEEL_INSTALL", "false"),
     "expected_image_repo": os.environ.get("EXPECTED_IMAGE_REPO", ""),
     "expected_image_digest": os.environ.get("EXPECTED_IMAGE_DIGEST", ""),
+    "deepgemm_seed_publish": os.environ.get("deepgemm_seed_publish", ""),
     "recipe_tree_sha256": os.environ.get("RECIPE_TREE_SHA256", ""),
     "scratch_root": os.environ.get("PPU_CI_K8S_HOST_SCRATCH_ROOT", ""),
     "has_scratch_root": "PPU_CI_K8S_HOST_SCRATCH_ROOT" in os.environ,
@@ -558,7 +643,7 @@ PY
             fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
-                    ZW-M890P:ppu-unit-[01]|OAM-810E:ppu-unit-810e-[01]) ;;
+                    ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
                     *) exit 2 ;;
                 esac
                 [[ "${RECIPE_PPU_COUNT:?}" == 1 && "$RECIPE_NNODES" == 1 &&
@@ -591,19 +676,9 @@ PY
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
-                    [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
-                    if [[ "$forward_exec_timeout" == true ]]; then
-                        if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
-                            phase runner_preflight
-                            echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
-                            exit 2
-                        fi
-                        INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
-                    else
-                        INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=""
-                    fi
+                elif [[ "$mode" == model_sanity ]]; then
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
                 fi
             else
                 [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
@@ -613,19 +688,24 @@ PY
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
-                    [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
-                    if [[ "$forward_exec_timeout" == true ]]; then
-                        if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
-                            phase runner_preflight
-                            echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
-                            exit 2
-                        fi
-                        INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
-                    else
-                        INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
-                        OUTPUT_EXEC_TIMEOUT_MINUTES=""
+                elif [[ "$mode" == model_sanity ]]; then
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
+                fi
+            fi
+            if [[ "$mode" == fast_sanity || "$mode" == model_sanity ]]; then
+                [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+                if [[ "$forward_exec_timeout" == true ]]; then
+                    if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
+                        phase runner_preflight
+                        echo "::error::PPU_CI_FORWARD_EXECUTION_TIMEOUT=true requires cluster-run execution_timeout_minutes support" >&3
+                        exit 2
                     fi
+                    INPUT_TIMEOUT_MINUTES=$QUEUE_TIMEOUT_MINUTES
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=$EXEC_TIMEOUT_MINUTES
+                else
+                    INPUT_TIMEOUT_MINUTES=$(( QUEUE_TIMEOUT_MINUTES + EXEC_TIMEOUT_MINUTES ))
+                    OUTPUT_EXEC_TIMEOUT_MINUTES=""
                 fi
             fi
             if [[ "$mode" == e2e_perf ]]; then
@@ -670,7 +750,7 @@ PY
             fi
             export PPU_CI_SKIP_WHEEL_INSTALL="$SKIP_WHEEL_INSTALL"
             if [[ "$mode" == model_sanity ]]; then
-                (cd evalscope-wheels && sha256sum -- *.whl | cmp -s SHA256SUMS -)
+                verify_evalscope_wheels
             fi
             ;;
         legacy)
@@ -699,7 +779,9 @@ PY
         exec_s=$(( EXEC_TIMEOUT_MINUTES * 60 ))
         queue_limit_m=${QUEUE_TIMEOUT_MINUTES:-}
         if [[ -n "$queue_limit_m" ]]; then
-            export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash -c 'if [[ \"\${PPU_DEADLINE:-}\" =~ ^[0-9]+\$ ]] && (( PPU_DEADLINE - \$(date +%s) < ${exec_s} )); then [[ -n \"\${PPU_CI_WORKER_ARTIFACT_DIR:-}\" ]] && printf \"cluster_submit\\n\" > \"\${PPU_CI_WORKER_ARTIFACT_DIR}/worker-phase.txt\" 2>/dev/null || true; echo \"::error::Fast sanity queue time exceeded ${queue_limit_m}m budget; aborting before truncated execution\" >&2; exit 124; fi; exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh'"
+            queue_label="Fast sanity"
+            [[ "$mode" == fast_sanity ]] || queue_label="Model sanity"
+            export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash -c 'if [[ \"\${PPU_DEADLINE:-}\" =~ ^[0-9]+\$ ]] && (( PPU_DEADLINE - \$(date +%s) < ${exec_s} )); then [[ -n \"\${PPU_CI_WORKER_ARTIFACT_DIR:-}\" ]] && printf \"cluster_submit\\n\" > \"\${PPU_CI_WORKER_ARTIFACT_DIR}/worker-phase.txt\" 2>/dev/null || true; echo \"::error::${queue_label} queue time exceeded ${queue_limit_m}m budget; aborting before truncated execution\" >&2; exit 124; fi; exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh'"
         else
             export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
         fi
@@ -708,6 +790,12 @@ PY
     fi
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
+
+    export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
+    if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
+        source "$SCRIPT_DIR/deepgemm/runner.sh"
+        deepgemm_prepare "$mode" "$root"
+    fi
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
@@ -749,6 +837,8 @@ else:
             "PPU_CI_DFLASH_MODEL_PATH", "PPU_CI_EVAL_CACHE",
         ]
 values = {key: os.environ.get(key, "") for key in keys}
+if seed_mode := os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE"):
+    values["PPU_CI_DEEPGEMM_SEED_MODE"] = seed_mode
 stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
 if stop_grace is not None and stop_grace != "":
     if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
@@ -768,6 +858,7 @@ for key, value in values.items():
         raise ValueError(f"missing or invalid worker input: {key}")
     if key.startswith("PPU_CI_") and key not in (
         "PPU_CI_BOARD",
+        "PPU_CI_DEEPGEMM_SEED_MODE",
         "PPU_CI_SOURCE_SHA",
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
@@ -879,6 +970,7 @@ fields = {
     "SKIP_WHEEL_INSTALL": str(doc.get("skip_wheel_install", "false")),
     "EXPECTED_IMAGE_REPO": str(doc.get("expected_image_repo", "")),
     "EXPECTED_IMAGE_DIGEST": str(doc.get("expected_image_digest", "")),
+    "deepgemm_seed_publish": str(doc.get("deepgemm_seed_publish", "")),
     "RECIPE_TREE_SHA256": str(doc.get("recipe_tree_sha256", "")),
     "EXEC_TIMEOUT_MINUTES": str(doc.get("exec_timeout_minutes", "")),
     "QUEUE_TIMEOUT_MINUTES": str(doc.get("queue_timeout_minutes", "")),
@@ -1133,5 +1225,9 @@ if [[ ! -f "$raw/public-candidate.json" ]] ||
         ppu-public/recipe.json "$public_summary" >&3; then
     echo "::error::PPU cluster result could not be published" >&3
     rc=1
+fi
+if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
+    source "$SCRIPT_DIR/deepgemm/runner.sh"
+    deepgemm_finalize "$rc" "$raw" "$ref_lookup_token"
 fi
 exit "$rc"

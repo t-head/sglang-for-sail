@@ -110,7 +110,8 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         self.block_size = config.block_size
         self.num_context_features = len(config.dflash_config["target_layer_ids"])
         norm = GemmaRMSNorm if config.use_gemma_norm else RMSNorm
-        with layer_stack():
+        # Dense draft proposals skip the target's DP padding pass.
+        with layer_stack(allow_unpadded=True):
             self.layers = nn.ModuleList(
                 [
                     DSparkMiniMaxLayer(

@@ -107,6 +107,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
         scheduler.enable_overlap = False
+        scheduler.enable_pp_last_stage_stream_ordering = False
         scheduler.enable_skip_finishing_decode = False
         scheduler.enable_overlap_mlx = False
         scheduler.last_batch = None

@@ -541,6 +541,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
 
     def _new_queue(self, decode_reqs, *, low_priority_values_first: bool = False):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue._aux_states = ()
         queue.pp_size = 1
         queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
         queue.retracted_queue = []

@@ -197,10 +197,37 @@ def _run_prepare_then_finalize(
 
 
 class TestLightPerf(unittest.TestCase):
+    def test_policy_cannot_override_recipe_server_args(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        for level in ("tier", "case"):
+            with self.subTest(level=level):
+                policy = _load_yaml(path)
+                tier = policy["tiers"]["light_perf"]
+                settings = tier if level == "tier" else tier["cases"][0]
+                settings["benchmark"] = {"args": ["--mem-fraction-static", "0.5"]}
+                with self.assertRaisesRegex(
+                    ValidationError,
+                    r"tiers\.light_perf"
+                    + (r"\.cases\[0\]" if level == "case" else "")
+                    + r": unknown key\(s\): benchmark",
+                ):
+                    validate_policy_structure(
+                        policy, context=str(path), tier="light_perf"
+                    )
+
     def test_glm_light_perf_uses_single_node_tp8(self):
         self.assertEqual(
             select("light_perf", "glm-5.3"),
-            {"include": [{"model": "glm-5.3", "ppu_count": 8, "board": "ZW-M890P"}]},
+            {
+                "include": [
+                    {
+                        "model": "glm-5.3",
+                        "ppu_count": 8,
+                        "board": "ZW-M890P",
+                        "light_perf_case_ids": "glm_5_3_mxfp4_fp8_tp_prefill glm_5_3_mxfp4_fp8_tp_decode",
+                    }
+                ]
+            },
         )
 
     def test_multi_node_light_perf_worker_args(self):
@@ -276,7 +303,12 @@ class TestLightPerf(unittest.TestCase):
             select("light_perf", "qwen3.8-27b"),
             {
                 "include": [
-                    {"model": "qwen3.8-27b", "ppu_count": 2, "board": "ZW-M890P"}
+                    {
+                        "model": "qwen3.8-27b",
+                        "ppu_count": 2,
+                        "board": "ZW-M890P",
+                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp2_prefill qwen3_8_27b_bf16_tp2_decode",
+                    }
                 ]
             },
         )
@@ -284,7 +316,12 @@ class TestLightPerf(unittest.TestCase):
             select("light_perf", "qwen3.8-27b-810e"),
             {
                 "include": [
-                    {"model": "qwen3.8-27b-810e", "ppu_count": 1, "board": "OAM-810E"}
+                    {
+                        "model": "qwen3.8-27b-810e",
+                        "ppu_count": 1,
+                        "board": "OAM-810E",
+                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill qwen3_8_27b_bf16_tp1_decode",
+                    }
                 ]
             },
         )
@@ -308,6 +345,36 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(dispatch["tier"]["type"], "choice")
         self.assertEqual(dispatch["tier"]["default"], "model_sanity")
         self.assertIn("light_perf", dispatch["tier"]["options"])
+        self.assertEqual(
+            nightly["jobs"]["plan"]["outputs"]["pr-target-branch"],
+            "${{ needs.pr-gate.outputs.target_branch }}",
+        )
+        for name in ("recipe-sanity", "recipe-sanity-810e"):
+            job = nightly["jobs"][name]
+            self.assertEqual(
+                job["env"]["PPU_CI_PR_TARGET_BRANCH"],
+                "${{ needs.plan.outputs.pr-target-branch }}",
+            )
+            self.assertEqual(
+                job["env"]["PPU_CI_LIGHT_PERF_CASE_IDS"],
+                "${{ matrix.light_perf_case_ids }}",
+            )
+            component = next(
+                step
+                for step in job["steps"]
+                if step.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
+            )
+            self.assertIn("env.TIER == 'light_perf'", component["if"])
+            self.assertIn("env.TIER == 'fast_sanity'", component["if"])
+            finalize = next(
+                step for step in job["steps"] if step.get("id") == "finalize"
+            )
+            self.assertIn(
+                "github.event.pull_request.head.repo.id == github.event.repository.id",
+                finalize["env"]["PPU_CI_REF_TOKEN"],
+            )
+            self.assertNotIn("matrix.model", component["if"])
+            self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
         self.assertIn("model_filter", dispatch)
         self.assertEqual(
             {entry["model"] for entry in select("light_perf", "")["include"]},
@@ -347,10 +414,16 @@ class TestLightPerf(unittest.TestCase):
             (REPO_ROOT / cpu_call["uses"]).read_text(), Loader=yaml.BaseLoader
         )
         cpu_jobs = cpu_workflow["jobs"]
-        self.assertIn("run-ci-cpu-unit", cpu_jobs["cpu-unit-approval"]["with"]["label"])
+        self.assertEqual(set(cpu_workflow["on"]), {"workflow_call"})
+        self.assertEqual(cpu_jobs["cpu-unit-approval"]["with"]["label"], "run-ci-ppu")
+        cpu_shard = cpu_jobs["cpu-unit-shard"]
         self.assertEqual(
-            cpu_jobs["cpu-unit-shard"]["strategy"]["matrix"]["shard"],
-            [str(shard) for shard in range(10)],
+            cpu_shard["strategy"]["matrix"]["shard"],
+            [str(shard) for shard in range(16)],
+        )
+        self.assertEqual(
+            cpu_shard["steps"][-1]["env"]["UNIT_TEST_SHARD_COUNT"],
+            "${{ strategy.job-total }}",
         )
         pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(),
@@ -358,6 +431,21 @@ class TestLightPerf(unittest.TestCase):
         )
         pr_jobs = pr_workflow["jobs"]
         ppu_call = pr_jobs["ppu-unit-test"]
+        pr_cpu_call = pr_jobs["cpu-unit-test"]
+        self.assertEqual(
+            pr_cpu_call["if"],
+            ppu_call["if"].replace(
+                "needs.ppu-build.result == 'success' && "
+                "needs.ppu-cluster-config.result == 'success' && ",
+                "",
+            ),
+        )
+        self.assertEqual(pr_cpu_call["needs"], ["check-changes", "pr-gate"])
+        self.assertEqual(pr_cpu_call["uses"], cpu_call["uses"])
+        self.assertEqual(pr_cpu_call["with"]["ref"], ppu_call["with"]["ref"])
+        cpu_result = cpu_workflow["on"]["workflow_call"]["outputs"]["result"]["value"]
+        self.assertEqual(cpu_result, "${{ jobs.cpu-unit-finish.outputs.result }}")
+        self.assertIn("cpu-unit-test", pr_jobs["pr-test-ppu-finish"]["needs"])
         self.assertEqual(ppu_call["with"]["tier"], "ppu_unit_test")
         self.assertEqual(
             ppu_call["with"]["wheel_artifact_id"],
@@ -370,24 +458,17 @@ class TestLightPerf(unittest.TestCase):
         self.assertEqual(
             light_perf_call["with"], {**ppu_call["with"], "tier": "light_perf"}
         )
-        self.assertEqual(
-            light_perf_call["if"],
-            ppu_call["if"].replace("run_ppu_unit_tests", "run_light_perf"),
-        )
         pr_dispatch = pr_workflow["on"]["workflow_dispatch"]["inputs"]
         for key in ("type", "default"):
             self.assertEqual(
                 pr_dispatch["run_light_perf"][key],
-                pr_dispatch["run_ppu_unit_tests"][key],
+                pr_dispatch["run_unit_tests"][key],
             )
         finish = pr_jobs["pr-test-ppu-finish"]
         self.assertIn("ppu-light-perf", finish["needs"])
         finish_env = finish["steps"][0]["env"]
         self.assertEqual(
-            finish_env["REQUIRE_LIGHT_PERF"],
-            finish_env["REQUIRE_PPU_UNIT"].replace(
-                "run_ppu_unit_tests", "run_light_perf"
-            ),
+            finish_env["CPU_UNIT_RESULT"], "${{ needs.cpu-unit-test.outputs.result }}"
         )
 
     def test_unit_test_summaries_include_only_the_requested_details(self):
@@ -654,6 +735,251 @@ class TestLightPerf(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "allocation has 1"):
                     run_light_perf(policy, assets, 0)
                 launch.assert_not_called()
+
+    def test_every_light_perf_case_uses_its_planned_cache_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for job in select("light_perf")["include"]:
+                policy = DEFAULT_POLICY_ROOT / "models" / (job["model"] + ".yaml")
+                doc = _load_yaml(policy)
+                cases = [case["id"] for case in doc["tiers"]["light_perf"]["cases"]]
+                self.assertEqual(job["light_perf_case_ids"].split(), cases)
+                assets = root / "assets.json"
+                paths = {}
+                for case_id in cases:
+                    config = resolve_recipe(
+                        REPO_ROOT / doc["recipe"],
+                        policy_path=policy,
+                        tier="light_perf",
+                        case_id=case_id,
+                    )
+                    paths.update(dict.fromkeys(config["assets"].values(), directory))
+                assets.write_text(json.dumps(paths))
+                for mode in ("", "per_case"):
+                    with (
+                        self.subTest(model=job["model"], mode=mode),
+                        patch("recipe_runner.RESULTS", root),
+                        patch.dict(
+                            os.environ,
+                            {
+                                "PPU_CI_DEEPGEMM_SEED_MODE": mode,
+                                "RECIPE_PPU_COUNT": str(job["ppu_count"]),
+                            },
+                        ),
+                        patch("recipe_runner.subprocess.Popen") as launch,
+                        patch("recipe_runner._stop_process_group"),
+                        patch(
+                            "recipe_runner.check_one_batch_results",
+                            return_value=(True, []),
+                        ),
+                    ):
+                        launch.return_value.wait.return_value = 0
+                        summary = run_light_perf(policy, assets, 0)
+                        self.assertEqual(list(summary["cases"]), cases)
+                        self.assertEqual(launch.call_count, len(cases))
+                        for case_id, call in zip(cases, launch.call_args_list):
+                            argv = call.args[0]
+                            self.assertEqual(
+                                argv[argv.index("--run-name") + 1], case_id
+                            )
+                            if mode:
+                                self.assertEqual(argv[7], case_id.rsplit("_", 1)[-1])
+                                self.assertEqual(
+                                    argv[8], launch.call_args_list[0].args[0][8]
+                                )
+                                self.assertEqual(
+                                    argv[:3],
+                                    [
+                                        "bash",
+                                        str(
+                                            REPO_ROOT
+                                            / ".ppu-deepgemm-runtime/worker.sh"
+                                        ),
+                                        case_id,
+                                    ],
+                                )
+                            else:
+                                self.assertNotIn(
+                                    str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
+                                    argv,
+                                )
+
+    def _run_deepgemm_case(self, root, artifacts, case, code):
+        return subprocess.check_output(
+            [
+                "bash",
+                str(root / ".ppu-deepgemm-runtime/worker.sh"),
+                case,
+                sys.executable,
+                "-I",
+                "-B",
+                str(REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"),
+                case,
+                str(root / "handoff"),
+                sys.executable,
+                "-c",
+                "import os, pathlib\n"
+                "cache = pathlib.Path(os.environ['DG_JIT_CACHE_DIR']) / 'cache'\n"
+                + code,
+            ],
+            cwd=root,
+            env={
+                **os.environ,
+                "PPU_CI_RECIPE_SOURCE_DIR": str(root),
+                "PPU_CI_ARTIFACT_DIR": str(artifacts),
+                "TMPDIR": str(root),
+            },
+            text=True,
+        )
+
+    def test_decode_borrows_only_missing_prefill_kernels_and_exports_only_hits(self):
+        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not component or not (Path(component) / "worker.sh").is_file():
+            self.skipTest("DeepGEMM component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runtime = root / ".ppu-deepgemm-runtime"
+            shutil.copytree(component, runtime)
+            stage = root / ".ppu-deepgemm-seed"
+            publishing = sys.platform == "linux"
+            for case, mode in (
+                ("prefill", "record" if publishing else "private"),
+                ("decode", "refresh" if publishing else "restore"),
+            ):
+                (stage / case).mkdir(parents=True)
+                (stage / case / "MODE").write_text(mode + "\n")
+            restored = stage / "decode/cache/kernel.shared"
+            restored.mkdir(parents=True)
+            (restored / "kernel.cu").write_text("source")
+            (restored / "kernel.cubin").write_text("decode")
+
+            self._run_deepgemm_case(
+                root,
+                root,
+                "prefill",
+                """
+for name in ("shared", "needed", "unused"):
+    path = cache / ("kernel." + name)
+    path.mkdir(parents=True)
+    (path / "kernel.cu").write_text("source")
+    (path / "kernel.cubin").write_text("prefill")
+""",
+            )
+            output = self._run_deepgemm_case(
+                root,
+                root,
+                "decode",
+                """
+assert (cache / "kernel.shared/kernel.cubin").read_text() == "decode"
+assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
+""",
+            )
+            if publishing:
+                self.assertIn("prefill offered_keys=2 used_keys=1", output)
+                exported = root / "deepgemm-cache-export/decode"
+                self.assertEqual(
+                    json.loads((exported / "USED").read_text()),
+                    ["kernel.needed", "kernel.shared"],
+                )
+                self.assertEqual(
+                    [p.name for p in (exported / "cache").iterdir()], ["kernel.needed"]
+                )
+
+    def test_incomplete_decode_report_preserves_snapshot_and_benchmark_status(self):
+        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not component or not (Path(component) / "worker.sh").is_file():
+            self.skipTest("DeepGEMM component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runtime = root / ".ppu-deepgemm-runtime"
+            shutil.copytree(component, runtime)
+            # Keep the outer worker's trace valid. Vary just the borrowed-kernel report.
+            (runtime / "recipe_deepgemm_usage.py").write_text(
+                """from contextlib import contextmanager
+from pathlib import Path
+import os
+@contextmanager
+def track_usage(cache, output):
+    try:
+        yield
+    finally:
+        if str(output) == os.environ["PPU_CI_DEEPGEMM_HITS"]:
+            output.write_text("[]")
+        else:
+            report = Path(os.environ["PPU_CI_ARTIFACT_DIR"]) / "trace.json"
+            if report.exists():
+                output.write_bytes(report.read_bytes())
+"""
+            )
+            shared = root / "snapshots/decode"
+            for directory in (
+                shared / "cache/kernel.old",
+                root / "handoff/cache/kernel.borrowed",
+            ):
+                directory.mkdir(parents=True)
+                (directory / "kernel.cu").write_text("source")
+                (directory / "kernel.cubin").write_text("binary")
+            current = shared / "CURRENT"
+            current.write_text("kernel.old\n")
+            stage = root / ".ppu-deepgemm-seed/decode"
+            shutil.copytree(shared, stage)
+            (stage / "MODE").write_text("refresh\n")
+            for name, report, status in (
+                ("missing", None, 0),
+                ("corrupt", b"invalid JSON", 0),
+                ("unknown-key", b'["kernel.unknown"]', 0),
+                ("failed-benchmark", None, 23),
+                ("empty", b"[]", 0),
+            ):
+                with self.subTest(name=name):
+                    artifacts = root / name
+                    artifacts.mkdir()
+                    if report is not None:
+                        (artifacts / "trace.json").write_bytes(report)
+                    code = 'assert (cache / "kernel.borrowed/kernel.cubin").read_text() == "binary"'
+                    if name == "empty":
+                        code = (
+                            'assert (cache / "kernel.borrowed/kernel.cubin").exists()'
+                        )
+                    code += f"\nraise SystemExit({status})"
+                    if status:
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            self._run_deepgemm_case(root, artifacts, "decode", code)
+                        self.assertEqual(error.exception.returncode, status)
+                    else:
+                        self._run_deepgemm_case(root, artifacts, "decode", code)
+                    export = artifacts / "deepgemm-cache-export/decode"
+                    self.assertEqual(export.exists(), name == "empty")
+                    (artifacts / "public-candidate.json").write_text(
+                        json.dumps({"case_status": {"decode": status == 0}})
+                    )
+                    subprocess.run(
+                        [
+                            "bash",
+                            "-euc",
+                            """
+exec 3>&1
+source "$1/runner.sh"
+GITHUB_WORKSPACE=$PWD TIER=light_perf PPU_CI_LIGHT_PERF_CASE_IDS=decode
+deepgemm_seed_publish=$2
+deepgemm_finalize "$3" "$4" ""
+""",
+                            "test",
+                            component,
+                            shared.parent,
+                            str(status),
+                            artifacts,
+                        ],
+                        cwd=root,
+                        check=True,
+                    )
+                    self.assertEqual(
+                        current.read_bytes(),
+                        b"" if name == "empty" else b"kernel.old\n",
+                    )
+                    self.assertEqual(
+                        (shared / "cache/kernel.old").exists(), name != "empty"
+                    )
 
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
@@ -3278,8 +3604,8 @@ class ClusterTransportTest(unittest.TestCase):
             ("deepseek-v4.1-flash", 8, False),
             ("qwen3.8-27b", 2, False),
             ("qwen3.8-flash-next-tp4", 4, False),
-            ("ppu-unit-0", 1, False),
-            ("ppu-unit-810e-0", 1, False),
+            ("ppu-unit-2", 1, False),
+            ("ppu-unit-810e-3", 1, False),
             ("glm-5.3", 8, True),
         ):
             with (
@@ -3287,7 +3613,7 @@ class ClusterTransportTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as temp,
             ):
                 tier = "unit_test" if model.startswith("ppu-unit-") else "fast_sanity"
-                board = "OAM-810E" if model == "ppu-unit-810e-0" else "ZW-M890P"
+                board = "OAM-810E" if model.startswith("ppu-unit-810e-") else "ZW-M890P"
                 result = dict(fast_result(), model=model, tier=tier)
                 if board == "OAM-810E":
                     result["board"] = board
@@ -4323,7 +4649,7 @@ exit 1
         strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
         self.assertEqual(
             strategy["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
+            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
@@ -4332,7 +4658,7 @@ exit 1
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 4 || 2 }}",
+            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
             "inputs.tier == 'fast_sanity' && 135 || 360",
@@ -4667,13 +4993,14 @@ class PresetCatalogContractTest(unittest.TestCase):
                     only_when_changed=False,
                 )
 
-    def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
+    def test_glm53_reference_exemplar_expands_all_variants_and_presets(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         entries = iter_recipe_catalog_entries(glm_path)
         self.assertEqual(
             [(e["variant"], e["preset"], e["hardware"]) for e in entries],
             [
                 ("default", None, "zhenwu_m890"),
+                ("default", "light_perf", "zhenwu_m890"),
                 ("default", "prefill", "zhenwu_m890"),
                 ("default", "decode", "zhenwu_m890"),
                 ("default", "decode_ep", "zhenwu_m890"),
@@ -4695,7 +5022,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 14)
+        self.assertEqual(report["checked_combinations"], 15)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -4755,7 +5082,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries],
             [
                 ("default", None, "zhenwu_m890"),
+                ("default", "light_perf_prefill", "zhenwu_m890"),
+                ("default", "light_perf_decode", "zhenwu_m890"),
                 ("bf16_810e", None, "zhenwu_810e"),
+                ("bf16_810e", "light_perf_prefill", "zhenwu_810e"),
+                ("bf16_810e", "light_perf_decode", "zhenwu_810e"),
             ],
         )
 
@@ -12034,16 +12365,27 @@ const policy = req('./ppu_approval.cjs');
         self.assertIn("require hardware_filter", bad_proc.stderr)
 
         for hardware, expected_boards in (
-            ("", ["ZW-M890P", "ZW-M890P", "OAM-810E", "OAM-810E"]),
-            ("zhenwu_m890", ["ZW-M890P", "ZW-M890P"]),
-            ("zhenwu_810e", ["OAM-810E", "OAM-810E"]),
+            ("", ["ZW-M890P", "OAM-810E"]),
+            ("zhenwu_m890", ["ZW-M890P"]),
+            ("zhenwu_810e", ["OAM-810E"]),
         ):
             with self.subTest(unit_test_hardware=hardware):
                 proc, output = exec_plan(hardware, tier="unit_test")
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 unit_jobs = json.loads(output["all_models"])["include"]
-                self.assertEqual([job["board"] for job in unit_jobs], expected_boards)
-                self.assertTrue(all(job["ppu_count"] == 1 for job in unit_jobs))
+                self.assertEqual(output["ppu_unit_shard_count"], "4")
+                prefixes = {"ZW-M890P": "ppu-unit", "OAM-810E": "ppu-unit-810e"}
+                self.assertCountEqual(
+                    [
+                        (job["board"], job["model"], job["ppu_count"])
+                        for job in unit_jobs
+                    ],
+                    [
+                        (board, f"{prefixes[board]}-{shard}", 1)
+                        for board in expected_boards
+                        for shard in range(4)
+                    ],
+                )
 
         # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
         nightly_refs = (
@@ -12424,6 +12766,262 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
+    def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
+        source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not source or not (Path(source) / "runner.sh").is_file():
+            self.skipTest("DeepGEMM component checkout is unavailable")
+        component = Path(source)
+        sys.path.insert(0, str(component))
+        self.addCleanup(sys.path.remove, str(component))
+        from recipe_deepgemm_cache import keys, snapshot
+        from recipe_deepgemm_dispatch import branch_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scratch = root / "scratch"
+            scratch.mkdir(mode=0o700)
+            seeds = scratch / ".deepgemm-seeds-v2"
+            case = Path("a" * 64) / "ZW-M890P/8/glm-5.3"
+            release = "release/cache-test-a"
+            other_release = "release/cache-test-b"
+            formal = seeds / "protected/branches"
+            shared = branch_dir(formal, "refs/heads/" + release) / case
+            other_shared = branch_dir(formal, "refs/heads/" + other_release) / case
+            legacy = seeds / "protected" / case
+            legacy.mkdir(parents=True)
+            (legacy / "CURRENT").write_text("kernel.legacy\n")
+            topic = "topic/fix"
+            target = branch_dir(seeds / "dispatch", "refs/heads/" + topic) / case
+            sequence = itertools.count(1)
+
+            def run(
+                event,
+                mode,
+                restored,
+                used,
+                *,
+                branch=topic,
+                base_branch=release,
+                target_branch=None,
+                valid=True,
+                fork=False,
+                protected=False,
+                stale=False,
+                mismatched=False,
+            ):
+                job = root / str(next(sequence))
+                staging = job / "staging"
+                staging.mkdir(mode=0o700, parents=True)
+                ws, _, tools, _, env, run_id = self._setup_cluster_test_env(
+                    job, staging
+                )
+                scripts = job / "trusted/scripts/ci/ppu"
+                shutil.copytree(ws / "scripts/ci/ppu", scripts)
+                shutil.copytree(component, scripts / "deepgemm")
+                # Each run tests a distinct commit, including the PR fix.
+                subprocess.run(
+                    ["git", "commit", "-q", "--allow-empty", "-m", job.name],
+                    cwd=ws,
+                    check=True,
+                )
+                sha = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+                ).strip()
+                (scripts / "recipe_bundle.py").write_text("# verified separately\n")
+                (ws / "wheels").mkdir()
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": "0" * 64})
+                )
+                (tools / "kubectl").write_text("#!/bin/sh\nexit 0\n")
+                (tools / "kubectl").chmod(0o755)
+                is_pr = event == "pull_request_target"
+                head = {
+                    "ref": branch,
+                    "sha": "f" * 40 if mismatched else sha,
+                    "repo": {"id": 22 if fork else 11},
+                }
+                event_path = job / "github-event.json"
+                event_path.write_text(
+                    json.dumps({"pull_request": {"head": head}} if is_pr else {})
+                )
+                env.update(
+                    PPU_CI_SKIP_WHEEL_INSTALL="false",
+                    PPU_CI_SOURCE_SHA=sha,
+                    PPU_CI_K8S_HOST_SCRATCH_ROOT=str(scratch),
+                    PPU_CI_REF_TOKEN="test-read-only-token",
+                    GITHUB_RUN_ID=run_id + job.name,
+                    GITHUB_EVENT_NAME=event,
+                    GITHUB_REPOSITORY_ID="11",
+                    GITHUB_EVENT_PATH=str(event_path),
+                    GITHUB_BASE_REF=base_branch if is_pr else "",
+                    GITHUB_REF="refs/heads/" + (base_branch if is_pr else branch),
+                    GITHUB_REF_PROTECTED=str(protected or is_pr).lower(),
+                    GITHUB_SHA="f" * 40 if is_pr or mismatched else sha,
+                )
+                if target_branch is not None:
+                    env["PPU_CI_PR_TARGET_BRANCH"] = target_branch
+                # Stub only the remote ref lookup. A PR lookup must use the
+                # source branch and the tested SHA, independently of the base.
+                with (scripts / "deepgemm/recipe_deepgemm_dispatch.py").open(
+                    "a"
+                ) as stream:
+                    stream.write(
+                        f"\ndef branch_head(ref):\n"
+                        f"    assert ref == {'refs/heads/' + branch!r}\n"
+                        "    assert os.environ['PPU_CI_REF_TOKEN'] == 'test-read-only-token'\n"
+                        f"    return {('0' * 40 if stale else sha)!r}\n"
+                    )
+
+                def simulate(outputs, worker, logs):
+                    self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], mode)
+                    self.assertNotIn("PPU_CI_REF_TOKEN", worker)
+                    staged_component = ws / ".ppu-deepgemm-runtime"
+                    for file in (
+                        "worker.sh",
+                        "worker.py",
+                        "recipe_deepgemm_cache.py",
+                        "recipe_deepgemm_dispatch.py",
+                        "recipe_deepgemm_usage.py",
+                    ):
+                        self.assertEqual(
+                            (staged_component / file).read_bytes(),
+                            (scripts / "deepgemm" / file).read_bytes(),
+                        )
+                    self.assertFalse((staged_component / "runner.sh").exists())
+                    stage = ws / ".ppu-deepgemm-seed"
+                    self.assertEqual(keys(stage) if stage.exists() else set(), restored)
+                    raw = next(scratch.glob(f"cluster.{env['GITHUB_RUN_ID']}.1.*"))
+                    export = raw / "deepgemm-cache-export"
+                    export.mkdir()
+                    for key in used - restored:
+                        entry = export / "cache" / key
+                        entry.mkdir(parents=True)
+                        (entry / "kernel.cu").write_text(key)
+                        (entry / "kernel.cubin").write_bytes(b"binary")
+                    (export / "USED").write_text(json.dumps(sorted(used)))
+                    (raw / "results").mkdir()
+                    summary = dict(
+                        outcome="pass",
+                        parser_checked=True,
+                        sse_verified=True,
+                        cold_start_s=3.0,
+                        queue_s=0,
+                        layer_override=None,
+                        config_digest="c" * 64,
+                    )
+                    if not valid:
+                        summary["unexpected"] = "reject this evidence"
+                    (raw / "results/summary.json").write_text(json.dumps(summary))
+                    status = dict(
+                        name="worker",
+                        imageID="docker-pullable://" + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                    )
+                    (logs / "pod-status-worker-0.json").write_text(
+                        json.dumps(
+                            {"kind": "Pod", "status": {"containerStatuses": [status]}}
+                        )
+                    )
+                    return "success", "succeeded"
+
+                prep, _, fin, _ = _run_prepare_then_finalize(
+                    scripts, ws, env, simulate_cluster=simulate
+                )
+                self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                self.assertEqual(
+                    fin.returncode, int(not valid), fin.stdout + fin.stderr
+                )
+
+            base = {"kernel.common", "kernel.base"}
+            first = {"kernel.common", "kernel.pr"}
+            fixed = {"kernel.common", "kernel.fix"}
+            pr = "pull_request_target"
+            manual = "workflow_dispatch"
+
+            run(manual, "record", set(), first, branch="topic/cold")
+            self.assertFalse(shared.exists())
+            run("push", "record", set(), base, branch=release, protected=True)
+            self.assertEqual(snapshot(shared), base)
+            run(pr, "refresh", base, first, valid=False)
+            self.assertFalse(target.exists())
+            # A lock left by an interrupted first publication isn't a snapshot.
+            target.mkdir(parents=True)
+            (target / ".publish.lock").touch()
+            run(
+                pr,
+                "refresh",
+                base,
+                first,
+                base_branch="topic/parent",
+                target_branch=release,
+            )
+            self.assertEqual(keys(target), first)
+            run(pr, "refresh", first, fixed)
+            run(manual, "refresh", fixed, first)
+            run(pr, "refresh", first, first)
+            run(pr, "refresh", first, fixed, stale=True)
+            run(manual, "record", set(), fixed, branch="topic/other")
+            run(pr, "refresh", fixed, set(), branch="topic/other")
+            run(manual, "refresh", set(), set(), branch="topic/other")
+            run(
+                pr,
+                "restore",
+                base,
+                fixed,
+                fork=True,
+                base_branch="topic/parent",
+                target_branch=release,
+            )
+            run(pr, "restore", base, fixed, mismatched=True)
+            run("push", "restore", base, fixed, branch=release)
+            run(
+                "push",
+                "restore",
+                base,
+                fixed,
+                branch=release,
+                protected=True,
+                mismatched=True,
+            )
+            self.assertEqual(snapshot(target), first)
+            self.assertEqual(keys(shared), base)
+            run(
+                "push",
+                "refresh",
+                base,
+                fixed,
+                branch=release,
+                protected=True,
+                valid=False,
+            )
+            self.assertEqual(snapshot(shared), base)
+            run("push", "refresh", base, fixed, branch=release, protected=True)
+            self.assertEqual(snapshot(shared), fixed)
+            next_base = {"kernel.common", "kernel.next"}
+            run(
+                "push", "record", set(), next_base, branch=other_release, protected=True
+            )
+            self.assertEqual(snapshot(shared), fixed)
+            run(pr, "restore", next_base, fixed, base_branch=other_release, fork=True)
+            run(
+                pr,
+                "refresh",
+                next_base,
+                first,
+                base_branch=other_release,
+                branch="topic/next",
+            )
+            run(
+                "push",
+                "refresh",
+                next_base,
+                first,
+                branch=other_release,
+                protected=True,
+            )
+            self.assertEqual(snapshot(other_shared), first)
+            self.assertEqual(snapshot(shared), fixed)
+            self.assertEqual(snapshot(legacy), {"kernel.legacy"})
+
     def test_finalize_failure_preserves_log_dir_and_recovered_job_name_for_failsafe_cleanup(
         self,
     ):
@@ -12658,7 +13256,20 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 "success",
                 0,
                 "330",
-                "exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh",
+                "timeout --signal=TERM --kill-after=30s 7200s ",
+            ),
+            (
+                "multi_model_sanity",
+                {
+                    "TIER": "model_sanity",
+                    "RECIPE_NNODES": "2",
+                    "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                },
+                "succeeded",
+                "success",
+                0,
+                "330",
+                "timeout --signal=TERM --kill-after=30s 7200s ",
             ),
             (
                 "bad_queue_timeout",
@@ -12672,6 +13283,30 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             (
                 "bad_exec_timeout",
                 {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
+                "",
+                "skipped",
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_model_sanity_queue_timeout",
+                {
+                    "TIER": "model_sanity",
+                    "PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "0",
+                },
+                "",
+                "skipped",
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_model_sanity_exec_timeout",
+                {
+                    "TIER": "model_sanity",
+                    "PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "abc",
+                },
                 "",
                 "skipped",
                 1,
@@ -12734,7 +13369,14 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     continue
                 self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
                 self.assertEqual(outputs["timeout_minutes"], exp_queue_min)
+                self.assertEqual(outputs["execution_timeout_minutes"], "")
                 self.assertTrue(outputs["command"].startswith(exp_cmd_prefix))
+                expected_label = (
+                    "Model sanity" if tier == "model_sanity" else "Fast sanity"
+                )
+                self.assertIn(
+                    f"{expected_label} queue time exceeded ", outputs["command"]
+                )
 
                 raw_dir = sorted(
                     Path(env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
@@ -13587,7 +14229,7 @@ exit 0
             root = Path(raw_root).resolve()
             staging = root / "staging"
             staging.mkdir(mode=0o700)
-            ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
+            ws, runner_temp, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
             shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
@@ -13683,6 +14325,85 @@ exit 0
             out3 = _parse_github_output(gh_out)
             self.assertEqual(out3["timeout_minutes"], "90")
             self.assertEqual(out3["execution_timeout_minutes"], "30")
+
+            # model_sanity reuses the same split forwarding contract with single/multi-node budgets.
+            import hashlib
+
+            ew = ws / "evalscope-wheels"
+            ew.mkdir(parents=True, exist_ok=True)
+            (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8")
+            whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
+            (ew / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n", encoding="utf-8")
+            for extra_env, exp_queue, exp_exec in (
+                ({}, "210", "120"),
+                (
+                    {
+                        "PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "200",
+                        "PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "130",
+                    },
+                    "200",
+                    "130",
+                ),
+                (
+                    {
+                        "RECIPE_NNODES": "2",
+                        "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                        "PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "180",
+                        "PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES": "150",
+                    },
+                    "180",
+                    "150",
+                ),
+            ):
+                (ws / ".ppu-infra/cluster-run/scripts").mkdir(
+                    parents=True, exist_ok=True
+                )
+                (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
+                    f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
+                    encoding="utf-8",
+                )
+                action_yml.write_text(
+                    "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
+                    encoding="utf-8",
+                )
+                gh_out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                        "--prepare",
+                    ],
+                    cwd=ws,
+                    env={
+                        **env,
+                        "TIER": "model_sanity",
+                        "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true",
+                        **extra_env,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = _parse_github_output(gh_out)
+                self.assertEqual(out["timeout_minutes"], exp_queue)
+                self.assertEqual(out["execution_timeout_minutes"], exp_exec)
+                self.assertTrue(
+                    out["command"].startswith(
+                        f"timeout --signal=TERM --kill-after=30s {int(exp_exec) * 60}s "
+                    )
+                )
+                self.assertIn(
+                    f"Model sanity queue time exceeded {exp_queue}m budget",
+                    out["command"],
+                )
+                ctx = json.loads(
+                    (runner_temp / "ppu-cluster-context.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(ctx["queue_timeout_minutes"], exp_queue)
+                self.assertEqual(ctx["exec_timeout_minutes"], exp_exec)
 
     def test_interrupted_finalize_cleanup_preserves_logs_and_context_for_retry(self):
         result = dict(fast_result(), model="glm-5.3")
@@ -14595,6 +15316,195 @@ exit 0
                 timeout=20,
             )
             self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+
+    def test_evalscope_wheels_verification_emits_clear_diagnostics_on_truncation(self):
+        import hashlib
+
+        result = dict(fast_result(), model="glm-5.3")
+        truncated_line = hashlib.sha256(b"full\n").hexdigest() + "  dummy.whl\n"
+        for (
+            case,
+            setup_fn,
+            expected_err,
+            expected_log_lines,
+            forbidden_log_lines,
+            forbidden_stdout_tokens,
+        ) in (
+            (
+                "missing_sha256sums",
+                lambda ew: (ew / "dummy.whl").write_text("wheel\n", encoding="utf-8"),
+                "evalscope-wheels SHA256SUMS is missing or empty",
+                (),
+                (),
+                (),
+            ),
+            (
+                "truncated_wheel",
+                lambda ew: (
+                    (ew / "dummy.whl").write_text("partial\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+                ("- checksum mismatch: dummy.whl",),
+                ("missing wheel: dummy.whl",),
+                (),
+            ),
+            (
+                "missing_and_unexpected_wheel",
+                lambda ew: (
+                    (ew / "extra.whl").write_text("extra\n", encoding="utf-8"),
+                    (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8"),
+                ),
+                "expected 1 entries, found 1 wheel file(s)",
+                ("- missing wheel: dummy.whl", "- unexpected wheel: extra.whl"),
+                (),
+                (),
+            ),
+            (
+                "non_wheel_manifest_entry_not_opened",
+                lambda ew: (
+                    (ew / "dummy.whl").write_text("full\n", encoding="utf-8"),
+                    (ew / "non_wheel_probe.txt").write_text(
+                        "secret\n", encoding="utf-8"
+                    ),
+                    (ew / "non_wheel_probe.txt").chmod(0o000),
+                    (ew / "SHA256SUMS").write_text(
+                        truncated_line + "0" * 64 + "  non_wheel_probe.txt\n",
+                        encoding="utf-8",
+                    ),
+                ),
+                "expected 2 entries, found 1 wheel file(s)",
+                ("non-wheel or invalid manifest entry",),
+                ("open or read", "Permission denied", "missing wheel: dummy.whl"),
+                ("non_wheel_probe.txt",),
+            ),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw_root:
+                root = Path(raw_root).resolve()
+                staging = root / "staging"
+                staging.mkdir(mode=0o700)
+                ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
+                    root, staging
+                )
+                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
+                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
+                (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
+                    "# stub\n", encoding="utf-8"
+                )
+                (ws / "wheels").mkdir(parents=True, exist_ok=True)
+                (ws / "wheels/recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]}),
+                    encoding="utf-8",
+                )
+                ew = ws / "evalscope-wheels"
+                ew.mkdir(parents=True, exist_ok=True)
+                setup_fn(ew)
+                (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+                (fake_bin / "kubectl").chmod(0o755)
+                try:
+                    prep = subprocess.run(
+                        [
+                            "bash",
+                            str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"),
+                            "--prepare",
+                        ],
+                        cwd=ws,
+                        env={
+                            **env,
+                            "TIER": "model_sanity",
+                            "PPU_CI_SKIP_WHEEL_INSTALL": "false",
+                            "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                finally:
+                    probe = ew / "non_wheel_probe.txt"
+                    if probe.exists():
+                        probe.chmod(0o600)
+                self.assertNotEqual(prep.returncode, 0)
+                self.assertIn(expected_err, prep.stdout)
+                for token in forbidden_stdout_tokens:
+                    self.assertNotIn(token, prep.stdout)
+                if expected_log_lines or forbidden_log_lines:
+                    launcher_logs = list((root / "scratch").glob("**/launcher.log"))
+                    self.assertTrue(launcher_logs)
+                    log_text = launcher_logs[0].read_text(encoding="utf-8")
+                    for line in expected_log_lines:
+                        self.assertIn(line, log_text)
+                    for line in forbidden_log_lines:
+                        self.assertNotIn(line, log_text)
+                self.assertNotIn("ready", _parse_github_output(gh_out))
+
+        wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        checked_jobs = 0
+        verify_scripts = set()
+        for job_name in (
+            "recipe-sanity",
+            "recipe-sanity-810e",
+            "recipe-sanity-multinode",
+        ):
+            steps = wf["jobs"][job_name]["steps"]
+            names = [s.get("name") for s in steps]
+            idx = names.index("Fetch the isolated evaluator wheelhouse")
+            self.assertEqual(names[idx - 1], "Clean stale evaluator wheelhouse target")
+            self.assertEqual(steps[idx - 1].get("if"), "env.TIER == 'model_sanity'")
+            self.assertEqual(steps[idx].get("id"), "fetch-evalscope-wheels")
+            self.assertEqual(steps[idx].get("if"), "env.TIER == 'model_sanity'")
+            self.assertIn(steps[idx].get("continue-on-error"), (True, "true"))
+            self.assertEqual(names[idx + 1], "Verify evaluator wheelhouse download")
+            self.assertEqual(steps[idx + 1].get("id"), "verify-evalscope-wheels")
+            self.assertEqual(steps[idx + 1].get("if"), "env.TIER == 'model_sanity'")
+            verify_run = steps[idx + 1].get("run", "")
+            self.assertIn("steps.fetch-evalscope-wheels.outcome", verify_run)
+            verify_scripts.add(verify_run)
+            self.assertEqual(
+                names[idx + 2], "Retry fetching the isolated evaluator wheelhouse"
+            )
+            self.assertNotIn(steps[idx + 2].get("continue-on-error"), (True, "true"))
+            self.assertEqual(
+                steps[idx + 2].get("if"),
+                "env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'",
+            )
+            checked_jobs += 1
+        self.assertEqual(checked_jobs, 3)
+        self.assertEqual(len(verify_scripts), 1)
+        verify_tpl = next(iter(verify_scripts))
+        for outcome, expect_ok, expect_exists in (
+            ("failure", "false", False),
+            ("success", "true", True),
+        ):
+            with (
+                self.subTest(verify_outcome=outcome),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                td_path = Path(td)
+                ew = td_path / "evalscope-wheels"
+                ew.mkdir()
+                (ew / "dummy.whl").write_text("full\n", encoding="utf-8")
+                (ew / "SHA256SUMS").write_text(truncated_line, encoding="utf-8")
+                gh_out = td_path / "gh_out.txt"
+                gh_out.write_text("", encoding="utf-8")
+                script = verify_tpl.replace(
+                    "${{ steps.fetch-evalscope-wheels.outcome }}", outcome
+                )
+                res = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=td_path,
+                    env={**os.environ, "GITHUB_OUTPUT": str(gh_out)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(_parse_github_output(gh_out).get("ok"), expect_ok)
+                self.assertEqual(ew.exists(), expect_exists)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_ssm_state,
 )
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -378,8 +379,16 @@ class GDNKernelDispatcher:
         decode_backend: LinearAttnKernelBackend,
         prefill_backend: LinearAttnKernelBackend,
         verify_backend: Optional[LinearAttnKernelBackend] = None,
+        *,
+        round_beta_to_input_dtype: bool = False,
+        match_packed_verify: bool = False,
     ):
-        triton_kernel = TritonGDNKernel()
+        triton_kernel = TritonGDNKernel(
+            round_beta_to_input_dtype=round_beta_to_input_dtype,
+            match_packed_verify=match_packed_verify
+            and decode_backend.is_triton()
+            and is_cuda(),
+        )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
@@ -681,7 +690,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
     def _create_kernel_dispatcher(self, backends):
-        return GDNKernelDispatcher(backends.decode, backends.prefill, backends.verify)
+        self._round_beta_to_input_dtype = (
+            not is_cpu()
+            and not is_npu()
+            and backends.decode.is_triton()
+            and getattr(
+                self._model_runner.model_config.hf_config,
+                "gdn_round_beta_to_input_dtype",
+                False,
+            )
+        )
+        return GDNKernelDispatcher(
+            backends.decode,
+            backends.prefill,
+            backends.verify,
+            round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            match_packed_verify=(
+                is_qwen4_exp(self._model_runner.model_config.hf_config)
+                and not get_exec().mamba.enable_linear_replayssm
+                and not get_exec().mamba.enable_linear_replayssm_spec
+            ),
+        )
 
     def __init__(self, model_runner: ModelRunner):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)

@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
+from sglang.kernels.ops.attention.fla.pla_gate_weights import get_pla_gate_weight
 from sglang.kernels.ops.attention.fla.utils import input_guard
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda
@@ -281,6 +282,8 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
+    *,
+    allow_pla: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if mixed_qkv.ndim != 2:
         raise ValueError(
@@ -389,10 +392,11 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     NV = triton.cdiv(V, BV)
     grid = (NV, B * HV)
     if (
-        is_sail()
+        allow_pla
+        and is_sail()
         and envs.SGLANG_SAIL_PLA_CUDA.get()
         and initial_state.is_contiguous()
-        and initial_state.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.bfloat16)
     ):
         from pla.decode import (
             fused_sigmoid_gating_delta_rule_forward_k_last_packed,
@@ -402,8 +406,8 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv,
             a,
             b,
-            A_log.to(mixed_qkv.dtype),
-            dt_bias.to(mixed_qkv.dtype),
+            get_pla_gate_weight(A_log, mixed_qkv.dtype),
+            get_pla_gate_weight(dt_bias, mixed_qkv.dtype),
             1.0,
             20.0,
             scale,

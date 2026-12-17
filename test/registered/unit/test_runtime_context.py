@@ -1175,6 +1175,33 @@ class TestResources(_IsolatedServerArgs):
         reset_context()
         self.assertIsNone(get_global_expert_location_metadata())
 
+    def test_sail_ipc_collective_manager_reset_guard(self):
+        from sglang.srt.runtime_context import get_resources
+
+        class _StubSailIpcManager:
+            def __init__(self, has_open: bool):
+                self._has_open = has_open
+
+            def has_open_workspaces(self) -> bool:
+                return self._has_open
+
+        reset_context()
+        self.assertIsNone(get_resources().sail_ipc_collective_manager)
+
+        open_mgr = _StubSailIpcManager(has_open=True)
+        get_resources().sail_ipc_collective_manager = open_mgr
+        try:
+            with self.assertRaises(RuntimeError):
+                reset_context()
+            # Guard must abort before mutating or clearing resources.
+            self.assertIs(get_resources().sail_ipc_collective_manager, open_mgr)
+        finally:
+            open_mgr._has_open = False
+
+        # Once workspaces are closed, reset_context() succeeds and clears the slot.
+        reset_context()
+        self.assertIsNone(get_resources().sail_ipc_collective_manager)
+
 
 class TestNamedStreams(_IsolatedServerArgs):
     """ctx.get_stream(name): keyed get-or-create (the persistent-buffer

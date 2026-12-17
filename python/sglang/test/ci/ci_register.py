@@ -1,8 +1,9 @@
 import ast
+import os
 import warnings
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 __all__ = [
     "HWBackend",
@@ -156,7 +157,7 @@ def register_mlx_ci(
 
 
 def register_ppu_ci(
-    est_time: float,
+    est_time: Union[float, dict[str, float]],
     suite: Optional[str] = None,
     nightly: bool = False,
     disabled: Optional[str] = None,
@@ -164,7 +165,7 @@ def register_ppu_ci(
     stage: Optional[str] = None,
     runner_config: Optional[str] = None,
 ):
-    """Marker for PPU CI registration (parsed via AST; runtime no-op)."""
+    """Estimated seconds shared across PPUs, or a literal mapping for sm89 and sm80."""
     return None
 
 
@@ -214,9 +215,29 @@ class RegistryVisitor(ast.NodeVisitor):
         self.registries: list[CIRegistry] = []
         self.has_main_entry: bool = False
 
-    def _constant_value(self, node: ast.AST) -> object:
+    def _argument_value(self, func_name: str, name: str, node: ast.AST) -> object:
         if isinstance(node, ast.Constant):
             return node.value
+        if (
+            func_name == "register_ppu_ci"
+            and name == "est_time"
+            and isinstance(node, ast.Dict)
+        ):
+            estimates = {
+                key.value: value.value
+                for key, value in zip(node.keys, node.values)
+                if isinstance(key, ast.Constant)
+                and isinstance(key.value, str)
+                and isinstance(value, ast.Constant)
+                and type(value.value) in (int, float)
+            }
+            if len(node.keys) != 2 or estimates.keys() != {"sm89", "sm80"}:
+                raise ValueError(
+                    f"{self.filename}: PPU est_time needs numeric literals for sm89 and sm80"
+                )
+            return estimates[
+                "sm80" if os.environ.get("PPU_CI_BOARD") == "OAM-810E" else "sm89"
+            ]
         return _UNSET
 
     def _parse_call_args(self, func_call: ast.Call) -> dict:
@@ -234,7 +255,7 @@ class RegistryVisitor(ast.NodeVisitor):
 
         for name, arg in zip(_PARAM_ORDER, func_call.args):
             seen.add(name)
-            args[name] = self._constant_value(arg)
+            args[name] = self._argument_value(func_call.func.id, name, arg)
 
         for kw in func_call.keywords:
             if kw.arg is None:
@@ -250,7 +271,7 @@ class RegistryVisitor(ast.NodeVisitor):
                     f"{self.filename}: duplicated argument '{kw.arg}' in {func_call.func.id}()"
                 )
             seen.add(kw.arg)
-            args[kw.arg] = self._constant_value(kw.value)
+            args[kw.arg] = self._argument_value(func_call.func.id, kw.arg, kw.value)
 
         if args["est_time"] is _UNSET:
             raise ValueError(

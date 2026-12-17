@@ -112,7 +112,8 @@ class TestMooncakeAbortNotification(
         manager.is_hybrid_mla_backend = False
         manager.bootstrap_port = 8998
         manager.attn_tp_rank = manager.pp_rank = manager.attn_cp_rank = 0
-        manager.pp_size = manager.attn_cp_size = 1
+        manager.pp_size = manager.attn_cp_size = manager.attn_tp_size = 1
+        manager.dcp_size = 1
         manager._staging_outstanding = defaultdict(int)
         manager.session_lock = threading.Lock()
         manager.session_failures = defaultdict(int)
@@ -130,6 +131,9 @@ class TestMooncakeAbortNotification(
             session = f"decode-session-{i}"
             manager.decode_kv_args_table[session] = MagicMock(
                 requires_dcp_relayout=False,
+                dst_attn_tp_size=1,
+                dst_dcp_size=1,
+                step5_layout=b"",
                 dst_aux_ptrs=[0] * 8,
                 dst_aux_item_lens=None,
             )

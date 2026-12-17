@@ -17,7 +17,7 @@ from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=180, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 42.5, "sm80": 10}, suite="extra-test-1-gpu-ppu")
 
 
 def data(lengths=(65, 37), hq=4, hv=16):
@@ -448,13 +448,13 @@ class TestPLAPrefillNumerics(CustomTestCase):
                                     head_v_dim=dim,
                                 )
                             )
-                            # v1.0 deliberately keeps BF16-state packed decode
-                            # on Triton; the PLA prefill port must not undo it.
+                            # The shared PLA master switch controls FP32 and
+                            # BF16-state packed decode alike.
                             self.assertEqual(
                                 implementation.call_count,
-                                int(enabled and dtype == torch.float32),
+                                int(enabled),
                             )
-                    atol, rtol = (2e-2, 1e-2) if dtype == torch.float32 else (0, 0)
+                    atol, rtol = 2e-2, 1e-2
                     torch.testing.assert_close(
                         outputs[0], outputs[1], atol=atol, rtol=rtol
                     )

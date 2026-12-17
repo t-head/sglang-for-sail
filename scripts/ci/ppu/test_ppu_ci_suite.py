@@ -49,6 +49,37 @@ def load_runner(path=RUNNER):
 
 
 class TestPPUCISuite(unittest.TestCase):
+    def test_single_ppu_registration_selects_board_estimate(self):
+        suite = "extra-test-1-gpu-ppu"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test_case.py"
+            path.write_text(
+                f'register_ppu_ci(est_time={{"sm89": 114, "sm80": 443}}, suite="{suite}")\n'
+                f'register_cpu_ci(17, "base-a-test-cpu")\n'
+            )
+            for board, expected in (("", 114), ("ZW-M890P", 114), ("OAM-810E", 443)):
+                with (
+                    self.subTest(board=board),
+                    patch.dict(os.environ, PPU_CI_BOARD=board),
+                ):
+                    tests, _ = registry.ut_parse_one_file(str(path))
+                    self.assertEqual(
+                        [(t.effective_suite, t.est_time) for t in tests],
+                        [(suite, expected), ("base-a-test-cpu", 17)],
+                    )
+            path.write_text(f'register_ppu_ci(15, "{suite}")\n')
+            with patch.dict(os.environ, PPU_CI_BOARD="OAM-810E"):
+                self.assertEqual(
+                    registry.ut_parse_one_file(str(path))[0][0].est_time, 15
+                )
+            for value in ('{"sm89": 114}', '{"sm89": 114, "sm80": duration}'):
+                path.write_text(f'register_ppu_ci({value}, "{suite}")\n')
+                with (
+                    self.subTest(value=value),
+                    self.assertRaisesRegex(ValueError, "PPU est_time"),
+                ):
+                    registry.ut_parse_one_file(str(path))
+
     def test_manual_checks_are_not_ci_registered(self):
         files = list(Path(__file__).parent.glob("test_ppu_ci_*.py"))
         self.assertCountEqual(
@@ -432,7 +463,14 @@ class TestPPUCIWorkflow(unittest.TestCase):
         ]
         self.assertCountEqual(
             self.jobs["pr-test-ppu-finish"]["needs"],
-            common + ["pr-gate", "ppu-fast-sanity", "ppu-unit-test", "ppu-light-perf"],
+            common
+            + [
+                "pr-gate",
+                "ppu-fast-sanity",
+                "cpu-unit-test",
+                "ppu-unit-test",
+                "ppu-light-perf",
+            ],
         )
         self.assertCountEqual(
             self.jobs["pr-test-ppu-e2e-perf-finish"]["needs"],
@@ -685,7 +723,10 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                     PERF_APPROVED=str(gate == "pr-gate-perf").lower(),
                                     SANITY_RESULT=needs[execution]["result"],
                                     PERF_RESULT=needs[execution]["result"],
-                                    REQUIRE_PPU_UNIT="true",
+                                    REQUIRE_UNIT_TESTS="true",
+                                    CPU_UNIT_RESULT=needs.get("cpu-unit-test", {}).get(
+                                        "result", ""
+                                    ),
                                     PPU_UNIT_RESULT=needs.get("ppu-unit-test", {}).get(
                                         "result", ""
                                     ),
@@ -716,7 +757,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
     def test_finish_requires_evidence_for_selected_workloads(self):
         job = self.jobs["pr-test-ppu-finish"]
         for dependency, requirement_key, evidence_key in (
-            ("ppu-unit-test", "REQUIRE_PPU_UNIT", "PPU_UNIT_RESULT"),
+            ("cpu-unit-test", "REQUIRE_UNIT_TESTS", "CPU_UNIT_RESULT"),
+            ("ppu-unit-test", "REQUIRE_UNIT_TESTS", "PPU_UNIT_RESULT"),
             ("ppu-light-perf", "REQUIRE_LIGHT_PERF", "LIGHT_PERF_RESULT"),
         ):
             for required, status, evidence, expected in (
@@ -739,7 +781,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
                         PREFLIGHT_ONLY="false",
                         FAST_APPROVED="true",
                         SANITY_RESULT="success",
-                        REQUIRE_PPU_UNIT="true",
+                        REQUIRE_UNIT_TESTS="true",
+                        CPU_UNIT_RESULT="success",
                         PPU_UNIT_RESULT="success",
                         REQUIRE_LIGHT_PERF="true",
                         LIGHT_PERF_RESULT="success",
@@ -756,6 +799,44 @@ class TestPPUCIWorkflow(unittest.TestCase):
                     )
                     self.assertEqual(
                         result.returncode == 0, expected, result.stdout + result.stderr
+                    )
+
+    def test_cpu_unit_workflow_rejects_unapproved_or_incomplete_shards(self):
+        path = RUNNER.parent.parent / self.jobs["cpu-unit-test"]["uses"]
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        finish = workflow["jobs"]["cpu-unit-finish"]
+        self.assertCountEqual(finish["needs"], ["cpu-unit-approval", "cpu-unit-shard"])
+        self.assertEqual(finish["if"], "always()")
+        step = finish["steps"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            for approved, shard_result in (
+                ("true", "success"),
+                ("true", "failure"),
+                ("true", "cancelled"),
+                ("true", "skipped"),
+                ("false", "skipped"),
+                ("false", "success"),
+                ("", "skipped"),
+            ):
+                with self.subTest(approved=approved, shard_result=shard_result):
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", step["run"]],
+                        env=dict(
+                            os.environ,
+                            APPROVED=approved,
+                            SHARD_RESULT=shard_result,
+                            GITHUB_OUTPUT=str(output),
+                        ),
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    expected = (approved, shard_result) == ("true", "success")
+                    self.assertEqual(result.returncode == 0, expected, result.stdout)
+                    self.assertEqual(
+                        output.read_text(), "result=success\n" if expected else ""
                     )
 
 

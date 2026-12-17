@@ -83,6 +83,12 @@ def test_aiter_paged_rows_and_restored_padding(
     indexer = dsa_indexer.Indexer.__new__(dsa_indexer.Indexer)
     torch.nn.Module.__init__(indexer)
     indexer.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.AITER
+    indexer.fp4_index_k = False
+    indexer.use_fp4 = False
+    indexer.use_int8 = False
+    indexer.bf16_indexer = False
+    indexer.head_dim = q.shape[-1]
+    indexer._hist_topk = None
     indexer.index_topk = 2
     indexer.num_init_tokens = 0
     indexer.num_local_tokens = 0
@@ -90,6 +96,7 @@ def test_aiter_paged_rows_and_restored_padding(
         mock.patch.object(dsa_indexer, "_is_hip", True),
         mock.patch.object(dsa_indexer, "_is_cuda", False),
         mock.patch.object(dsa_indexer, "_is_xpu", False),
+        mock.patch.object(dsa_indexer, "is_sail", return_value=False),
         mock.patch.object(dsa_indexer, "_use_aiter_preshuffle", preshuffle),
         mock.patch.object(dsa_indexer, "get_token_to_kv_pool", return_value=pool),
         mock.patch.object(

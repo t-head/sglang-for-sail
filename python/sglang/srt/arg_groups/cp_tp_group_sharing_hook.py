@@ -71,9 +71,11 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     # target's gathered hidden states and runs its draft with ordinary TP.
     # Both integrated and PD prefill consume the CP-gathered target states.
     if cfg.speculative_algorithm is not None:
-        if qwen_interleave_moe:
+        # Native MTP with interleave CP and MegaMoE requires Mooncake PD prefill.
+        if qwen_interleave_moe and cfg.disaggregation_mode != "prefill":
             raise ValueError(
-                "--speculative-algorithm is not supported with interleave CP and MegaMoE."
+                "--speculative-algorithm is not supported with interleave CP and MegaMoE "
+                "unless running in disaggregation prefill mode."
             )
         if arch == "KimiK31ForConditionalGeneration":
             if cfg.speculative_algorithm.upper() != "DFLASH":
@@ -135,6 +137,16 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             }
     elif arch == "Glm5NextForConditionalGeneration":
         if cfg.disaggregation_mode != "null":
+            # PPU-only exemption mirroring the Qwen4Exp interleave-MegaMoE gate
+            # and the upstream NPU ep-size carve-out: under interleave CP the
+            # MoE keeps its MegaMoE EP expert partition instead of running TP
+            # experts on TP-gathered rows, on the PD prefill worker only.
+            glm_megamoe_ep = (
+                get_platform().is_sail
+                and cfg.cp_strategy == "interleave"
+                and view.moe_a2a_backend == "megamoe"
+                and cfg.disaggregation_mode == "prefill"
+            )
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
@@ -144,7 +156,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1,
+                "ep-size > 1": view.ep_size > 1 and not glm_megamoe_ep,
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).
@@ -157,6 +169,31 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
     if cfg.disaggregation_mode == "prefill" and envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         raise ValueError(
             "SGLANG_DISAGG_STAGING_BUFFER is not supported with CP-TP group sharing."
+        )
+
+    if (
+        qwen_interleave_moe
+        and cfg.speculative_algorithm is not None
+        and view.speculative_moe_a2a_backend in (None, "megamoe", "mooncake", "pplx")
+    ):
+        raise ValueError(
+            "Native MTP with interleave CP and MegaMoE on PD prefill requires "
+            "a compatible draft MoE backend. "
+            "Set --speculative-moe-a2a-backend deepep."
+        )
+
+    if (
+        qwen_interleave_moe
+        and cfg.speculative_algorithm is not None
+        and view.speculative_moe_a2a_backend == "deepep"
+        and cfg.deepep_mode == "normal"
+    ):
+        declare_resolution(
+            server_args,
+            "resolve_cp_tp_group_sharing",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
         )
 
     linear_config = mambaish_config(model)

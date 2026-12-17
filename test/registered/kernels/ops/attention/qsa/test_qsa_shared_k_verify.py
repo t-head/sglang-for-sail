@@ -5,12 +5,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.layers.attention.qsa.config import qsa_native_fp8_mqa_supported
 from sglang.srt.layers.attention.qsa.mqa import tilelang_qsa_mqa_decode
 from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 # backend-specific: PPU SM89 shared-K TileLang dispatch does not run in NVIDIA CI.
-register_ppu_ci(est_time=35, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 87, "sm80": 129}, suite="extra-test-1-gpu-ppu")
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
 
@@ -175,6 +176,87 @@ def test_shared_verify_preserves_cache_dtype_conversion(dtype, width):
     """The ordinary scorer accepts FP16/FP32 caches by converting to BF16."""
     q, cache, table, lens, capacity = _inputs(width)
     _compare((q, cache.to(dtype), table, lens, capacity), width)
+
+
+def _fp8_verify_inputs(width, page_size, padded):
+    q, k, table, lens, capacity = _inputs(width, page_size, padded)
+    lens[:width] = torch.arange(511, 511 + width, device=q.device, dtype=lens.dtype)
+    return q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn), table, lens, capacity
+
+
+def _assert_fp8_consumed_scores(actual, expected, lengths, min_scored_len):
+    for row, length in enumerate(lengths.tolist()):
+        if length <= min_scored_len:
+            continue
+        a, b = actual[row, :length], expected[row, :length]
+        torch.testing.assert_close(a, b, rtol=2e-4, atol=2e-4)
+        # Compare the scores selected by the top-k consumer, allowing tied IDs.
+        torch.testing.assert_close(
+            a.topk(min(512, length)).values,
+            b.topk(min(512, length)).values,
+            rtol=2e-4,
+            atol=2e-4,
+        )
+
+
+@cuda
+@pytest.mark.skipif(
+    not is_sail() or not qsa_native_fp8_mqa_supported(),
+    reason="requires SAIL SM89 grouped FP8 MQA",
+)
+@pytest.mark.parametrize(
+    "width,page_size,padded",
+    [(3, 8, False), (3, 32, True), (4, 16, False), (4, 64, True)],
+)
+def test_fp8_grouped_dispatch_parity_and_partial_group_fallback(
+    width, page_size, padded
+):
+    from sglang.kernels.ops.attention import qsa_fp8_grouped_mqa as grouped
+
+    args = _fp8_verify_inputs(width, page_size, padded)
+    ref = tilelang_qsa_mqa_decode(*args)
+    with patch.object(
+        grouped,
+        "qsa_fp8_grouped_mqa_decode",
+        wraps=grouped.qsa_fp8_grouped_mqa_decode,
+    ) as launch:
+        actual = tilelang_qsa_mqa_decode(
+            *args, verify_query_group_size=width, min_scored_len=512
+        )
+        assert launch.call_count == 1
+        _assert_fp8_consumed_scores(actual, ref, args[3], min_scored_len=512)
+
+        q, k, table, lens, capacity = args
+        partial = (q[:-1], k, table[:-1], lens[:-1], capacity)
+        fallback = tilelang_qsa_mqa_decode(*partial, verify_query_group_size=width)
+        assert launch.call_count == 1
+        torch.testing.assert_close(fallback, tilelang_qsa_mqa_decode(*partial))
+
+
+@cuda
+@pytest.mark.skipif(
+    not is_sail() or not qsa_native_fp8_mqa_supported(),
+    reason="requires SAIL SM89 grouped FP8 MQA",
+)
+@pytest.mark.parametrize("width", [3, 4])
+def test_fp8_grouped_graph_reads_new_queries_lengths_and_pages(width):
+    args = _fp8_verify_inputs(width, 16, True)
+    q, k, table, lens, capacity = args
+    tilelang_qsa_mqa_decode(*args, verify_query_group_size=width, min_scored_len=512)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = tilelang_qsa_mqa_decode(
+            *args, verify_query_group_size=width, min_scored_len=512
+        )
+    for change in (1, 2):
+        next_q = torch.randn(q.shape, device=q.device, dtype=torch.bfloat16)
+        next_q[:, 4:] = 0
+        q.copy_(next_q.to(q.dtype))
+        table.copy_((table + change) % k.shape[0])
+        lens.add_(change)
+        graph.replay()
+        ref = tilelang_qsa_mqa_decode(q, k, table, lens, capacity)
+        _assert_fp8_consumed_scores(actual, ref, lens, min_scored_len=512)
 
 
 if __name__ == "__main__":

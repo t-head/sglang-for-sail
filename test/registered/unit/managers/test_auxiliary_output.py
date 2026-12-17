@@ -29,6 +29,7 @@ from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata
 from sglang.srt.managers.utils import GenerationBatchResult, get_logprob_from_pp_outputs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner_utils.nvtx_profile import RunnerNvtxProfiler
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleDraftInput
@@ -99,6 +100,7 @@ def _model_runner_for_sampling_path(
     runner = object.__new__(ModelRunner)
     runner.server_args = SimpleNamespace()
     runner.spec_algorithm = spec_algorithm
+    runner.nvtx_profiler = RunnerNvtxProfiler(is_draft_worker=False)
     runner._sampling_observer = None
     return runner
 

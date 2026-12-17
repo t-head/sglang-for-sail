@@ -37,10 +37,14 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
 select the workflow branch, and set `tier` to `cpu_unit_test` or
-`ppu_unit_test`. The CPU suite starts ten shards on hosted Linux runners.
-PPU CI starts two single-card shards on each board. Both boards use
-`extra-test-1-gpu-ppu` and the same file partitioning. Tests with chip
-requirements use their existing device checks to skip unsupported cases.
+`ppu_unit_test`. The CPU suite starts 16 shards on hosted Linux runners.
+PPU CI starts four single-card shards on each board. Both boards use
+`extra-test-1-gpu-ppu`. In a test file's `register_ppu_ci` call, use a single
+`est_time` in seconds when the boards share an estimate, or a mapping such as
+`est_time={"sm89": 114, "sm80": 443}` when their timings differ. The worker
+uses `sm89` on 890P and `sm80` on 810E for partitioning and logs the selected
+estimate for each file.
+Tests with chip requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
 on manual runs. Raw logs are kept in the private results archive under
 `unit_test`. Use `target_ref` to test
@@ -61,14 +65,14 @@ ID and links it into the private offline cache used by the test.
 
 | PR labels | Unit tests |
 | --- | --- |
-| `run-ci` + `run-ci-cpu-unit` | CPU suite via PR CPU Unit Tests |
-| `run-ci-ppu` | PPU suite alongside Fast Sanity, reusing the candidate wheel |
+| `run-ci-ppu` | CPU and PPU suites via PR Test (PPU), alongside Fast Sanity |
 
-The same maintainer approval rules apply to both label combinations. For GitHub
-to dispatch the standalone CPU PR workflow, the default branch must contain
-`.github/workflows/pr-test-cpu-unit.yml` and its approval logic must accept
-`run-ci-cpu-unit`. PR Test (PPU) uses the workflow from the protected target
-branch.
+Both PR suites use the same approval for the current head and the workflow from
+the protected target branch. The CPU suite uses GitHub-hosted runners, and the
+PPU suite reuses the candidate wheel. When unit tests are selected,
+`pr-test-ppu-finish` requires both suites to pass. To run both suites from the **PR Test (PPU)**
+manual form, enable `run_unit_tests`. **Nightly Test (PPU)** still offers
+`cpu_unit_test` and `ppu_unit_test` as separate tiers.
 
 The Actions job summaries list failed tests. CPU summaries also include a short
 diagnostic, and PPU summaries list the test names while retaining the diagnostics
@@ -83,12 +87,14 @@ runtime.
 
 ```bash
 PYTHONPATH=python python3 test/run_suite.py --hw cpu --suite base-a-test-cpu \
-  --auto-partition-id 0 --auto-partition-size 10
+  --auto-partition-id 0 --auto-partition-size 16
 PYTHONPATH=python python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-ppu \
-  --auto-partition-id 0 --auto-partition-size 2
+  --auto-partition-id 0 --auto-partition-size 4
 ```
 
-Run CPU partition IDs 0 through 9 and PPU partition IDs 0 and 1 for full suite
+For 810E, set `PPU_CI_BOARD=OAM-810E` when running the same PPU command.
+The default estimate is for 890P.
+Run CPU partition IDs 0 through 15 and PPU partition IDs 0 through 3 for full suite
 coverage. For 890P hardware coverage in the indexer API tests, set
 `SGLANG_TEST_INDEXER_GPU=1`.
 For W4A8 coverage with a compatible DeepGEMM build, set
@@ -132,14 +138,14 @@ cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
 | `glm-5.3` | 890P | 8 cards, TP8 |
 
 On a PR, `run-ci-ppu` schedules all Light Perf policies
-alongside Fast Sanity and PPU Unit Tests after approval of the current head.
+alongside Fast Sanity and both unit test suites after approval of the current head.
 Light Perf reuses the PR's candidate wheel and must pass the PR PPU check.
 
 To add Light Perf to a manual PR workflow run, open **PR Test (PPU)**,
 click **Run workflow**, select the branch, and enable `run_light_perf`.
 The job runs all eight Light Perf policies and shares the wheel with the
 selected sanity workload. `model_filter` on this workflow applies to sanity.
-`run_ppu_unit_tests` can be enabled in the same run.
+`run_unit_tests` can be enabled in the same run.
 
 For standalone Light Perf runs, open **Nightly Test (PPU)** and click **Run workflow**.
 Select a branch with the Light Perf changes, set `tier` to `light_perf`,
@@ -195,7 +201,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the single-device PPU unit suite (PR Fast has no `model_filter` and stays single-node) |
+| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the CPU and single-device PPU unit suites (PR Fast has no `model_filter` and stays single-node) |
 | Re-run PR CI after push / force-push | Post `/approve-ci` with `run-ci-ppu` present or reapply the label. Refresh nightly and multi-node labels separately. | Approve the new revision for each selected workload |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
@@ -247,7 +253,7 @@ The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests 
 | `PPU_CI_GSM8K_PATH` | Offline EvalScope GSM8K dataset directory |
 | `PPU_CI_JIT_ROOT` | Node-local persistent JIT cache root |
 | `PPU_CI_K8S_STAGE_ROOT` | Cluster Run's shared source staging directory in the CPU runner view |
-| `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view; Recipe runs are archived under `sglang/logs/sglang-for-sail/<run_id>-<attempt>/<source_sha_12>/<tier>/<model_key>` |
+| `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view. |
 | `PPU_CI_K8S_PRIVATE_WORKER_ROOT` | Worker view of the task-scoped private scratch directory (`PPU_CI_K8S_HOST_SCRATCH_ROOT`) |
 | `PPU_CI_K8S_RUNTIME_DIGEST` | Optional manifest reference for the designated release runtime tag |
 | `PPU_CI_RUNTIME_IMAGE` | Existing single-device test image |
@@ -256,6 +262,71 @@ The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests 
 The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_HUB_CACHE` at the shared cache. The Recipe's `hf_model_id` resolves the checkpoint offline before server launch. Models without an explicit runner pin use the cache's local `refs/main`; the worker resolves it once to a concrete snapshot and includes that revision in the configuration digest. The Pod must see the cache and the targets of its snapshot links. Besides standard `tokenizer.json` snapshots, `kimi_k25` checkpoints can use their complete TikToken files.
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
+
+### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
+
+The cache component is maintained on `sail_ci_cd` under
+`scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
+trusted runner directory, then stages the worker files from that checkout into
+the Pod source bundle. The runner uses that same checkout to publish after
+result validation. Release workflow triggers accept `release/**`; protected
+pushes publish only for their own ref.
+
+With a pinned runtime digest, the runner looks under its private scratch root
+in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/` for Fast Sanity.
+For Light Perf the path is
+`.deepgemm-seeds-v2/<scope>/light_perf/<digest>/<board>/<card-count>/<model>/<case-id>/`.
+The planner takes the case IDs from the model policy. Each prefill and decode
+benchmark gets its own private cache and export. After the full job passes,
+the runner refreshes each case's snapshot from its own observed keys.
+Each worker gets a private copy. DeepGEMM checks each generated kernel key
+and compiles missing keys locally.
+
+| Run | Restore from | Publish to on success |
+| --- | --- | --- |
+| Protected push testing the pushed commit | Pushed branch's `protected/branches/<hash-of-ref>` | Same protected branch scope |
+| Approved same-repository PR | Source branch's `dispatch/<hash-of-ref>`, falling back to its target branch's protected scope | Source branch's dispatch scope |
+| Fork PR | PR target branch's protected scope | Worker-private cache only |
+| Manual dispatch testing its own branch commit | Source branch's dispatch scope. A protected branch may seed it from its own protected scope | Source branch's dispatch scope |
+
+Protected scopes hash the full branch ref, even if releases use the same
+runtime digest, board, card count and model. The old unscoped protected seed
+has no release attribution and is ignored. The first qualifying push for a
+release can record a fresh scoped snapshot. A manual dispatch on an ordinary
+branch without a snapshot starts cold because it has no PR target.
+
+Once a source branch publishes, later manual runs and PR updates on that
+branch use its snapshot, including a committed empty snapshot. Branch caches
+use the approved head repository, ref and commit. Fork PRs cannot publish.
+
+For each publication, the Linux worker uses inotify to observe which restored
+kernel binaries the recipe opens across all ranks. It exports the names of
+those hits and any new compilations, copying only the new source/binary pairs.
+A successful case can retire unused keys even when it compiled nothing. A
+verified empty set clears the case. Missing or incomplete usage data, including
+an inotify queue overflow, leaves the previous snapshot in place.
+
+After result validation the runner takes the case lock, installs new keys,
+atomically replaces `CURRENT`, then removes unreferenced kernel directories.
+Readers hold a shared lock while copying. Each running Pod keeps its private
+copy. If another publisher retired a needed key during the run, the runner
+can recover it from that run's staged copy. Older PRs may recompile retired
+keys locally. The policy applies separately to each image, board, card count
+and model. It does not remove other image directories.
+
+The default branch also handles GitHub branch deletion events through
+`ppu-deepgemm-cleanup.yml`. The cleanup job hashes the
+full `refs/heads/...` name and removes only the matching dispatch directory
+across all images and models. It skips tags and branches that already exist
+again. Branch lookup errors stop cleanup. A branch publisher checks that
+the ref still points at its tested commit under the same lifecycle lock, so
+a late job cannot recreate a deleted branch's cache. This requires shared
+storage supporting cross-runner file locks and atomic rename.
+
+Existing v2 dispatch snapshots are read directly. Cache publication failures
+leave the Fast Sanity result intact.
+
+### Local structure checks
 
 For local structure checks, install PyYAML and use these commands. `test/ppu/README.md` is generated from the recipes and policies by `render-matrix` and checked in `test_recipe_ci.py`. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
