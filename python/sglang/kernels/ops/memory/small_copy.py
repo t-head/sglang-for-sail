@@ -2,7 +2,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 _ENCODE_MAX_INT = (1 << 27) - 1  # 16 * v + 3 must fit in signed int32.
 
 
@@ -143,12 +142,10 @@ def try_small_copy(dsts, srcs):
             tuple(_encode_tuple_int(v) for v in sizes),
             tuple(_encode_tuple_int(v) for v in cols),
             tuple(
-                (_encode_tuple_int(s0), _encode_tuple_int(s1))
-                for s0, s1 in src_strides
+                (_encode_tuple_int(s0), _encode_tuple_int(s1)) for s0, s1 in src_strides
             ),
             tuple(
-                (_encode_tuple_int(d0), _encode_tuple_int(d1))
-                for d0, d1 in dst_strides
+                (_encode_tuple_int(d0), _encode_tuple_int(d1)) for d0, d1 in dst_strides
             ),
             tuple(bit_widths),
             BLOCK=256,
