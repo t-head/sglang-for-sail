@@ -9,10 +9,20 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.sampling.topk import ppu_deepselect_topk
+from sglang.kernels.ops.speculative.dspark.compact_draft import (
+    CompactDraftProbs,
+    filter_markov_and_save_probs,
+)
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
-from sglang.srt.utils import is_npu
+from sglang.kernels.ops.speculative.dspark.draft_unsorted_candidates import (
+    _filter_unsorted_weights,
+)
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_npu, is_sail
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 # Measured fastest for 1-64 rows, where the per-block Philox work sets latency.
 _BLOCK = 1024
@@ -21,6 +31,322 @@ _NO_INDEX = tl.constexpr(2147483647)
 _UNIFORM_SCALE = tl.constexpr(2.3283064365386963e-10)
 _PHILOX_ROUNDS = 10
 _ROUND_CODE = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+
+
+def markov_sample_topk(
+    *,
+    base_logits: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    force_topk: int,
+    key: int,
+    offset: torch.Tensor,
+    step: int,
+    logits_out: Optional[torch.Tensor],
+    compact_out: Optional[CompactDraftProbs] = None,
+    step_dtype: Optional[torch.dtype] = None,
+    corrected_logits: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Sample from a vocab-wide TopK, then truncate the temperature-scaled mass.
+
+    Store either masked dense logits or the normalized compact distribution
+    that Verify will use. The output shapes are fixed for graph replay.
+    """
+    assert bias is not None or corrected_logits is not None
+    width = bias.shape[1] if corrected_logits is None else corrected_logits.shape[1]
+    assert 0 < width <= base_logits.shape[1] and force_topk > 0
+    assert (logits_out is None) != (compact_out is None)
+    if logits_out is not None:
+        assert logits_out.shape == base_logits.shape
+        step_dtype = logits_out.dtype
+    assert step_dtype is not None
+    # Match MarkovSampleStep's rounding before selecting candidates.
+    if corrected_logits is None:
+        if (
+            _is_sail
+            and compact_out is not None
+            and base_logits.is_cuda
+            and base_logits.stride(1) == bias.stride(1) == 1
+        ):
+            corrected = torch.empty(
+                (base_logits.shape[0], width),
+                device=base_logits.device,
+                dtype=step_dtype,
+            )
+            _add_markov_bias[(base_logits.shape[0], triton.cdiv(width, 1024))](
+                base_logits,
+                bias,
+                corrected,
+                base_logits.stride(0),
+                bias.stride(0),
+                width,
+                1024,
+            )
+        else:
+            corrected = (base_logits[:, :width].float() + bias.float()).to(step_dtype)
+    else:
+        assert corrected_logits.shape == base_logits.shape
+        assert corrected_logits.device == base_logits.device
+        assert corrected_logits.dtype == step_dtype
+        corrected = corrected_logits
+    k = min(force_topk, width)
+    compact_ppu = (
+        _is_sail
+        and compact_out is not None
+        and corrected.is_cuda
+        and corrected.dtype == torch.float32
+        and k == 1024
+    )
+    use_deepselect = (
+        _is_sail
+        and corrected.is_cuda
+        and corrected.dtype == torch.float32
+        and k == 1024
+        and envs.SGLANG_DSPARK_PPU_DEEPSELECT_DRAFT_TOP5.get()
+    )
+    unsorted = (
+        compact_ppu
+        and use_deepselect
+        and envs.SGLANG_DSPARK_PPU_UNSORTED_DRAFT_TOPK.get()
+    )
+    if use_deepselect:
+        values, indices = ppu_deepselect_topk(corrected, k, sorted=not unsorted)
+    else:
+        values, indices = torch.topk(corrected, k, dim=-1, sorted=True)
+    if compact_ppu:
+        tokens = torch.empty((len(values),), device=values.device, dtype=torch.int64)
+        _filter_and_sample_compact[(len(values),)](
+            corrected,
+            values,
+            indices,
+            temperatures,
+            top_ks,
+            top_ps,
+            offset,
+            compact_out.token_ids,
+            compact_out.probs,
+            tokens,
+            corrected.stride(0),
+            corrected.shape[1],
+            values.stride(0),
+            indices.stride(0),
+            compact_out.probs.stride(0),
+            key,
+            step,
+            k,
+            triton.next_power_of_2(k),
+            UNSORTED=unsorted,
+            num_warps=4,
+        )
+        return tokens
+    indices = indices.long()
+    greedy = (temperatures == 0).unsqueeze(1)
+
+    # Preserve the lowest-token-ID tie rule and a one-hot proposal for greedy
+    # rows, even if topk chose a different tied token at the cutoff.
+    greedy_ids = corrected.argmax(dim=-1, keepdim=True)
+
+    if compact_out is not None:
+        values = filter_markov_and_save_probs(
+            values, indices, temperatures, top_ks, top_ps, greedy_ids, compact_out
+        )
+    else:
+        assert logits_out is not None
+        values = filter_markov_topk(values, temperatures, top_ks, top_ps)
+        logits_out.fill_(-torch.inf)
+        logits_out.scatter_(1, indices, values.masked_fill(greedy, -torch.inf))
+        logits_out.scatter_(
+            1,
+            greedy_ids,
+            torch.where(
+                greedy,
+                corrected.gather(1, greedy_ids),
+                logits_out.gather(1, greedy_ids),
+            ),
+        )
+
+    picked = MarkovSampleStep.execute(
+        base_logits=values,
+        bias=torch.zeros_like(values),
+        temperatures=temperatures,
+        key=key,
+        offset=offset,
+        step=step,
+        step_dtype=step_dtype,
+        has_sampled_rows=True,
+    )
+    return torch.where(
+        greedy, greedy_ids, indices.gather(1, picked.unsqueeze(1))
+    ).squeeze(1)
+
+
+@triton.jit
+def _add_markov_bias(
+    Base,
+    Bias,
+    Out,
+    BS: tl.constexpr,
+    WS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    base = tl.load(Base + row * BS + i, i < WIDTH, 0).to(tl.float32)
+    bias = tl.load(Bias + row * WS + i, i < WIDTH, 0).to(tl.float32)
+    tl.store(Out + row * WIDTH + i, base + bias, i < WIDTH)
+
+
+@triton.jit
+def _filter_and_sample_compact(
+    Corrected,
+    Values,
+    Ids,
+    Temps,
+    Ks,
+    Ps,
+    Offset,
+    OutIds,
+    OutProbs,
+    Tokens,
+    CS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    VS: tl.constexpr,
+    IS: tl.constexpr,
+    OS: tl.constexpr,
+    KEY: tl.constexpr,
+    STEP: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    UNSORTED: tl.constexpr = False,
+):
+    row = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    valid = i < K
+    temp = tl.load(Temps + row)
+    v = tl.load(Values + row * VS + i, valid, -float("inf")).to(tl.float32)
+    ids = tl.load(Ids + row * IS + i, valid, -1).to(tl.int32)
+    # Non-greedy rows never read the full vocabulary again. Greedy rows
+    # preserve lowest-vocabulary-ID ties even when TopK omits the winner.
+    if temp == 0.0:
+        best = tl.full((), -float("inf"), tl.float32)
+        best_id = tl.full((), 2147483647, tl.int32)
+        found_nan = tl.full((), False, tl.int1)
+        for start in range(tl.cdiv(WIDTH, BLOCK)):
+            j = start * BLOCK + i
+            x = tl.load(Corrected + row * CS + j, j < WIDTH, -float("inf"))
+            nan = (j < WIDTH) & (x != x)
+            has_nan = tl.sum(nan.to(tl.int32), 0) > 0
+            maximum = tl.max(tl.where(nan, -float("inf"), x), 0)
+            winner = tl.min(
+                tl.where(
+                    tl.where(has_nan, nan, x == maximum) & (j < WIDTH), j, 2147483647
+                ),
+                0,
+            )
+            take = (has_nan & ~found_nan) | (~found_nan & ~has_nan & (maximum > best))
+            best_id = tl.where(
+                take,
+                winner,
+                tl.where(
+                    (has_nan == found_nan) & (has_nan | (maximum == best)),
+                    tl.minimum(best_id, winner),
+                    best_id,
+                ),
+            )
+            best = tl.where(take, maximum, best)
+            found_nan = found_nan | has_nan
+        tl.store(OutIds + row * OS + i, tl.where(i == 0, best_id, -1), valid)
+        tl.store(OutProbs + row * OS + i, tl.where(i == 0, 1.0, 0.0), valid)
+        tl.store(Tokens + row, best_id.to(tl.int64))
+    else:
+        scaled = tl.div_rn(v, temp)
+        request_k, request_p = tl.load(Ks + row), tl.load(Ps + row)
+        if UNSORTED:
+            _, _, q, _ = _filter_unsorted_weights(
+                scaled, request_p, request_k, i, K, BLOCK, DRAFT_RADIX4=True
+            )
+        else:
+            weights = tl.exp(scaled - tl.max(scaled, 0))
+            probs = tl.div_rn(weights, tl.sum(weights, 0))
+            cdf = tl.cumsum(probs, 0)
+            prev = tl.gather(cdf, tl.maximum(i - 1, 0), 0)
+            keep = valid & (
+                (i == 0)
+                | (
+                    ((request_p >= 1.0) | (prev < request_p))
+                    & ((request_k <= 0) | (i < request_k))
+                )
+            )
+            q = tl.where(keep, weights, 0.0)
+        total = tl.sum(q, 0)
+        tl.store(OutIds + row * OS + i, ids, valid)
+        tl.store(OutProbs + row * OS + i, tl.div_rn(q, total), valid)
+        if UNSORTED:
+            # One categorical draw over unsorted slots. Keep the existing
+            # row/step/replay Philox coordinates, but no per-slot Gumbel pass.
+            bits, _, _, _ = tl.philox(
+                KEY,
+                tl.full((), 0, tl.uint32),
+                row.to(tl.uint32),
+                tl.full((), STEP, tl.uint32),
+                (tl.load(Offset) & 0xFFFFFFFF).to(tl.uint32),
+                10,
+            )
+            draw = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            cdf = tl.cumsum(q, 0)
+            target = draw * total
+            support = valid & (q > 0.0)
+            slot = tl.min(tl.where(support & (cdf > target), i, 2147483647), 0)
+            # float32 rounding may put a draw exactly on the upper endpoint.
+            slot = tl.where(slot < K, slot, tl.max(tl.where(support, i, 0), 0))
+        else:
+            # Preserve the legacy shortlist-position Gumbel sampling exactly.
+            quad = tl.arange(0, BLOCK // 4)
+            lane = tl.zeros([BLOCK // 4], tl.int64)
+            w0, w1, w2, w3 = tl.philox(
+                KEY,
+                quad.to(tl.uint32),
+                (lane + row).to(tl.uint32),
+                (lane + STEP).to(tl.uint32),
+                ((lane + tl.load(Offset)) & 0xFFFFFFFF).to(tl.uint32),
+                10,
+            )
+            bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+            uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            noise = -libdevice.log1p(-uniform)
+            score = tl.where(keep, v, -float("inf")) / temp - tl.log(noise)
+            nan = valid & (score != score)
+            has_nan = tl.sum(nan.to(tl.int32), 0) > 0
+            maximum = tl.max(tl.where(valid & ~nan, score, -float("inf")), 0)
+            wins = tl.where(has_nan, nan, valid & (score == maximum))
+            slot = tl.min(tl.where(wins, i, 2147483647), 0)
+        token = tl.sum(tl.where(i == slot, ids, 0), 0)
+        tl.store(Tokens + row, token.to(tl.int64))
+
+
+def filter_markov_topk(
+    values: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> torch.Tensor:
+    """Mask score-ordered candidates with the request's TopK and nucleus."""
+    greedy = (temperatures == 0).unsqueeze(1)
+    scaled = values.float() / torch.where(greedy, 1.0, temperatures.unsqueeze(1))
+    probs = torch.softmax(scaled, dim=-1)
+    # Keep the first candidate that brings the cumulative mass up to top-p.
+    preceding_mass = probs.cumsum(dim=-1)[:, :-1]
+    drop = (top_ps < 1).unsqueeze(1) & (preceding_mass >= top_ps.unsqueeze(1))
+    # Request top-k intersects top-p; it does not change the mass used to
+    # find the nucleus within the forced shortlist.
+    ranks = torch.arange(1, values.shape[1], device=values.device)
+    drop |= (top_ks > 0).unsqueeze(1) & (ranks >= top_ks.unsqueeze(1))
+    return torch.cat(
+        (values[:, :1], values[:, 1:].masked_fill(drop, -torch.inf)), dim=1
+    )
 
 
 @triton.jit

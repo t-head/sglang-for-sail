@@ -65,6 +65,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="speculative.draw_compact_bonus",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.simulated_bonus:draw_compact_bonus",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="speculative.dflash_simulated_accept",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.speculative.dflash_simulated_accept:dflash_simulated_accept",
