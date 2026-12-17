@@ -76,6 +76,8 @@ variants:
       - --dist-init-addr
       - "{master_addr}:{master_port}"
   fp8:
+    extra_env:
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
     precision: fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
@@ -122,6 +124,8 @@ variants:
       - "{master_addr}:{master_port}"
 presets:
   decode_ep:
+    env:
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
     hardware: zhenwu_m890
     variants: [default]
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
@@ -236,6 +240,7 @@ presets:
       - --disaggregation-ib-device
       - "{ib_devices}"
     env:
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
       MC_NUM_QP_PER_EP: "4"
       MOONCAKE_PROTOCOL: rdma
       SGLANG_HOST_IP: "{kv_ip}"

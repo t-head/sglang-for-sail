@@ -90,6 +90,7 @@ variants:
       - disabled
     extra_env:
       SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED: "0"
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
 presets:
   decode:
     hardware: zhenwu_m890
@@ -105,11 +106,15 @@ presets:
       - "256"
       - --cuda-graph-backend-prefill
       - disabled
-    env: {}
+    env:
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
   prefill:
-    hardware: zhenwu_m890
-    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
-    tp: 1
+    remove_args:
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --speculative-num-draft-tokens
+      - --enable-linear-replayssm-spec
     select:
       features:
         spec_decoding: false
@@ -120,4 +125,5 @@ presets:
       - "256"
       - --cuda-graph-backend-prefill
       - disabled
-    env: {}
+    env:
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
