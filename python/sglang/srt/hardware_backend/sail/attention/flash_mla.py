@@ -260,9 +260,20 @@ def flash_mla_mega_prefill(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
-    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    """Return FP8 output, scales, max logits and LSE for BF16 or native FP8 prefill."""
     _mega = _load_mega()
+    native_params = {}
+    if fp8_compute:
+        if not getattr(_mega, "NATIVE_FP8_PREFILL", False):
+            raise RuntimeError(
+                "Native FP8 prefill requires a compatible FlashMLA wheel"
+            )
+        # Direct E4M3 gathers can reuse their workspace without a copy.
+        if kv.dtype != torch.float8_e4m3fn:
+            kv = kv.to(torch.float8_e4m3fn)
+        native_params["use_fp8_compute"] = True
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
     return _mega.prefill(
         token_positions=positions,
@@ -276,6 +287,7 @@ def flash_mla_mega_prefill(
         topk_length=topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
+        **native_params,
         **_SAIL_MEGA_FIXED_PARAMS,
     )
 

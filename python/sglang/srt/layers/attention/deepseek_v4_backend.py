@@ -4906,8 +4906,7 @@ class DeepseekV4AttnBackend(
         cos_sin_cache: Optional[torch.Tensor] = None,
         use_cutedsl_h16: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """Gathers each request's SWA window and c4/c128 cache into a flat bf16
-        workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
+        """Gather SWA and compressed KV into a flat workspace for sparse prefill."""
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
@@ -4918,17 +4917,12 @@ class DeepseekV4AttnBackend(
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
-        # Resolve the workspace + indices for this ratio, then dequant
-        # SWA + compressed regions directly into the workspace (no torch.cat).
-        compressed_slice = None
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
-            swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
@@ -4939,6 +4933,35 @@ class DeepseekV4AttnBackend(
                 combined_indices, combined_lens = cache.get_c128_combined(
                     self._cutedsl_h16_c128_combined_topk
                 )
+
+        # Select the kernel from the final sparse shape before choosing a
+        # workspace dtype: a BF16 kernel must not consume direct FP8 gathers.
+        native_fp8 = cos_sin_cache is not None and self._can_use_native_fp8_prefill(
+            q_flat.shape[1], combined_indices.shape[-1]
+        )
+        workspace_dtype = torch.bfloat16
+        if native_fp8:
+            parallel = get_parallel()
+            if (
+                parallel.attn_dp_size == parallel.moe_ep_size == 8
+                and parallel.attn_tp_size == parallel.attn_cp_size == 1
+                and token_to_kv_pool.get_swa_key_layout() is KVLayout.UNIFORM_FP8
+                and (
+                    compress_ratio == 0
+                    or token_to_kv_pool.get_extra_key_layout(layer_id)
+                    is KVLayout.UNIFORM_FP8
+                )
+            ):
+                workspace_dtype = torch.float8_e4m3fn
+
+        # Gather SWA and compressed regions directly into the workspace.
+        compressed_slice = None
+        if compress_ratio == 0:
+            workspace = self.sparse_prefill_kv_buffer.get(
+                cache.swa_token_ids.shape[0], dtype=workspace_dtype
+            )
+            swa_slice = workspace
+        else:
             n_compressed = flat_token_ids.shape[0]
             reuse_compressed = compress_ratio in (1, 2) and is_cp_active(forward_batch)
             if reuse_compressed:
@@ -4955,6 +4978,7 @@ class DeepseekV4AttnBackend(
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        dtype=workspace_dtype,
                     )
                 )
                 if not compressed_filled:
@@ -5001,6 +5025,7 @@ class DeepseekV4AttnBackend(
                 cos_sin_cache=cos_sin_cache,
                 attn_sink=attn_sink,
                 topk_length=combined_lens,
+                native_fp8=native_fp8,
             )
 
         if use_cutedsl_h16:
