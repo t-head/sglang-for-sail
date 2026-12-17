@@ -779,6 +779,15 @@ class TestLightPerf(unittest.TestCase):
                         self.assertEqual(launch.call_count, len(cases))
                         for case_id, call in zip(cases, launch.call_args_list):
                             argv = call.args[0]
+                            if "sglang.benchmark.one_batch_server" in argv:
+                                self.assertEqual(
+                                    call.kwargs["env"][
+                                        "SGLANG_BENCH_SERVER_STARTUP_TIMEOUT"
+                                    ],
+                                    os.environ.get(
+                                        "SGLANG_BENCH_SERVER_STARTUP_TIMEOUT", "1800"
+                                    ),
+                                )
                             self.assertEqual(
                                 argv[argv.index("--run-name") + 1], case_id
                             )
