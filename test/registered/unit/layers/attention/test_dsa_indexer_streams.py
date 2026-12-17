@@ -70,7 +70,9 @@ class TestDsaIndexerStreams(CustomTestCase):
             )
             active_stream.pending_writes.append(lambda: cache[1].copy_(key))
 
-        def select_from_cache(batch, layer_id, quantized_query, weights, metadata):
+        def select_from_cache(
+            batch, layer_id, quantized_query, weights, metadata, full_query_rows=None
+        ):
             logits = quantized_query[0].to(torch.int32) * cache.T
             return logits.argmax(dim=-1, keepdim=True)
 
@@ -91,6 +93,7 @@ class TestDsaIndexerStreams(CustomTestCase):
             _get_q_k_bf16=lambda *args, **kwargs: (query, key, None),
             _store_index_k_cache=store_key,
             _get_logits_head_gate_no_q_scale=lambda x: None,
+            _get_verify_projection_shard=lambda *args, **kwargs: None,
             _get_topk_paged=select_from_cache,
         )
         batch = SimpleNamespace(

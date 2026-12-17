@@ -165,6 +165,7 @@ class TestPaddedExtendAttention(CustomTestCase):
 
     def test_per_row_inputs_follow_the_rows_they_belong_to(self):
         per_row = dict(
+            output_gate=torch.zeros(8, 2),
             rel_bias=torch.zeros(8, 2, 4),
             aux_tensors=[torch.zeros(8, 3)],
             q_descale=torch.zeros(8, 1),
@@ -193,6 +194,7 @@ class TestPaddedExtendAttention(CustomTestCase):
                 self.assertEqual(
                     {name: call[name] for name in per_row},
                     dict(
+                        output_gate=5,
                         rel_bias=5,
                         aux_tensors=[5],
                         q_descale=5,
