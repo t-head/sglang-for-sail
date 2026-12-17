@@ -408,6 +408,31 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
             for name, message in self.installed.items()
         }
 
+    def test_recipe_upgrades_only_incompatible_runtime_dependencies(self):
+        before = self.packages()
+        before.update(
+            {
+                "blake3": {"version": "1.0.11"},
+                "deepseek-recipe": {"version": "0.2.0"},
+                "xgrammar": {"version": "0.2.7"},
+                "urllib3": {"version": "1.26.16"},
+            }
+        )
+        before.pop("triton-kernels", None)
+        pins = self.checker.recipe_additions(before)
+        self.assertEqual(
+            set(pins), {"meteorjson", "sgl-deepseek-recipe", "urllib3", "xgrammar"}
+        )
+        with self.assertRaisesRegex(ValueError, "Expected exactly one wheel"):
+            self.checker.missing_wheels(self.runtime, before, recipe=True)
+        expected = {self.write_wheel(k, v) for k, v in pins.items()}
+        selected = self.checker.missing_wheels(self.runtime, before, recipe=True)
+        self.assertEqual(set(map(Path, selected)), expected)
+        after = {**before, **{k: {"version": v} for k, v in pins.items()}}
+        after.pop("deepseek-recipe")
+        after["urllib3"] = {"version": "2.4.0"}
+        self.assertEqual(self.checker.recipe_additions(after), {})
+
     def test_build_collects_blake3_and_transitive_extras_without_platform_wheels(self):
         from packaging.requirements import Requirement
 
