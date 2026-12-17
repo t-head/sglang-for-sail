@@ -53,6 +53,7 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    _HCPreparedMix,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -118,6 +119,8 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
     get_forward,
     get_memory,
     get_model,
@@ -128,11 +131,13 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_npu,
+    is_sail,
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
+_is_sail = is_sail()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 
@@ -1721,10 +1726,12 @@ class _MixStreams:
 class _HCNorms:
     """Prepared norms for one layer invocation; never carried across PLE or PP."""
 
-    attn_input: Optional[torch.Tensor]
+    attn_input: Optional[torch.Tensor | _HCPreparedMix]
     next_norm: Optional[GroupedGemmaRMSNorm]
-    ffn_input: Optional[torch.Tensor] = None
-    output: Optional[torch.Tensor] = None
+    next_mixer: Optional[GatedResidual] = None
+    use_mega: bool = False
+    ffn_input: Optional[torch.Tensor | _HCPreparedMix] = None
+    output: Optional[torch.Tensor | _HCPreparedMix] = None
 
 
 def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
@@ -1912,19 +1919,28 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, prepared_norm, next_norm):
-        norms = _HCNorms(prepared_norm, next_norm)
-        # A prepared norm can only follow its residual without row movement.
+    def hc_norms(self, prepared_norm, next_norm, *, use_mega=False, next_mixer=None):
+        parallel = get_parallel()
+        local_rows = (
+            parallel.attn_cp_size == 1 and not get_attn_tp_context().input_scattered
+        )
+        # DP attention with TP1 can keep each rank's HC rows through MegaMoE.
+        # The consumer also checks tensor identity before using a prepared mix.
+        use_mega = use_mega and local_rows and parallel.attn_tp_size == 1
+        norms = _HCNorms(prepared_norm, next_norm, next_mixer, use_mega)
         self._hc_norms = (
             norms
-            if get_parallel().attn_dp_size == 1
-            and get_parallel().attn_cp_size == 1
-            and (
-                sail_hc_fusion.enabled()
-                or (
-                    get_parallel().moe_ep_size == 1
-                    and not get_attn_tp_context().input_scattered
-                    and get_moe_a2a_backend().is_none()
+            if use_mega
+            or (
+                parallel.attn_dp_size == 1
+                and parallel.attn_cp_size == 1
+                and (
+                    sail_hc_fusion.enabled()
+                    or (
+                        local_rows
+                        and parallel.moe_ep_size == 1
+                        and get_moe_a2a_backend().is_none()
+                    )
                 )
             )
             else None
@@ -1960,7 +1976,12 @@ class Qwen4ExpLayerExtensionMixin:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.ffn_input = (
             self.attn_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self.mlp_hyper_connection.hc_norm
+                hidden_states,
+                residuals,
+                self.mlp_hyper_connection.hc_norm,
+                next_mixer=(
+                    self.mlp_hyper_connection if self._hc_norms.use_mega else None
+                ),
             )
         )
         return hidden_states
@@ -1974,7 +1995,12 @@ class Qwen4ExpLayerExtensionMixin:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.output = (
             self.mlp_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self._hc_norms.next_norm
+                hidden_states,
+                residuals,
+                self._hc_norms.next_norm,
+                next_mixer=(
+                    self._hc_norms.next_mixer if self._hc_norms.use_mega else None
+                ),
             )
         )
         return hidden_states
@@ -2356,6 +2382,22 @@ ALL_DECODER_LAYER_TYPES = {
 }
 
 
+def _hc_mega_devices_supported() -> bool:
+    from sglang.kernels.ops.gemm.hc_gated_mega import gated_hc_device_supported
+
+    supported = gated_hc_device_supported(torch.cuda.current_device())
+    world = get_parallel().world_group
+    if world.world_size == 1:
+        return supported
+
+    # All workers must make the same decision before an online weight update.
+    all_supported = torch.tensor(int(supported), dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(
+        all_supported, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group
+    )
+    return bool(all_supported.item())
+
+
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
     capture_final_mix = False
@@ -2392,6 +2434,29 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self._use_hc_mega = (
+            _is_sail
+            and not is_nextn
+            and get_exec().moe.elastic_ep_backend is None
+            and envs.SGLANG_SAIL_GATED_HC_MEGA.get()
+            and get_disagg().disaggregation_mode != "prefill"
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not get_exec().features.enable_memory_saver
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().attn_cp_size == 1
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and config.hc_lowrank == 320
+            and config.rms_norm_eps == 1e-6
+            and _hc_mega_devices_supported()
+        )
+        if self._use_hc_mega:
+            # Keep this decision independent of per-rank warmup and graph shapes.
+            self._derived_weight_cache_error = (
+                "Online weight updates are unsupported with SAIL Gated HC Mega: "
+                "captured graphs retain packed up-projection weights. Restart with "
+                "SGLANG_SAIL_GATED_HC_MEGA=0 to update weights online."
+            )
         self.has_ple = any(
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
@@ -2487,6 +2552,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
         aux_hidden_states = AuxHiddenStateList()
         prepared_norm = None
+        logical_mode = forward_batch.logical_forward_mode
+        use_hc_mega = self._use_hc_mega and (
+            logical_mode.is_decode() or logical_mode.is_target_verify()
+        )
         try:
             for i in range(self.start_layer, self.end_layer):
                 layer = self.layers[i]
@@ -2500,10 +2569,12 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                                 batch=ple_batch, forward_batch=forward_batch
                             )
                 next_norm = None
+                next_mixer = None
                 if i + 1 < self.end_layer:
                     next_layer = self.layers[i + 1]
                     if next_layer.ple is None:
-                        next_norm = next_layer.attn_hyper_connection.hc_norm
+                        next_mixer = next_layer.attn_hyper_connection
+                        next_norm = next_mixer.hc_norm
                 elif (
                     self.pp_group.is_last_rank
                     and get_parallel().moe_ep_size == 1
@@ -2512,7 +2583,12 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_norm = self.hyper_connection_mixer.hc_norm
                 with (
                     get_global_expert_distribution_recorder().with_current_layer(i),
-                    layer.hc_norms(prepared_norm, next_norm) as norms,
+                    layer.hc_norms(
+                        prepared_norm,
+                        next_norm,
+                        use_mega=use_hc_mega,
+                        next_mixer=next_mixer,
+                    ) as norms,
                 ):
                     hidden_states = layer(
                         positions=positions,

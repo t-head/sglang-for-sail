@@ -602,6 +602,20 @@ _register_op(
 _register_op(
     "gemm.fused_hc_mix", KernelBackend.TRITON, module="hc_mix", capabilities=CUDA_ONLY
 )
+register_kernel(
+    KernelSpec(
+        op="gemm.run_gated_hc",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.hc_gated_mega:run_gated_hc",
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), name_contains="ZW", sm_count=39
+                )
+            }
+        ),
+    )
+)
 for _fn in ("hc_fused_mix", "hc_apply_inject"):
     _register_op(
         f"gemm.{_fn}",

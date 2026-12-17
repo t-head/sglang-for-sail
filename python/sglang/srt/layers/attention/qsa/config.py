@@ -33,6 +33,18 @@ class QSAProfile(msgspec.Struct, frozen=True):
         return self.budget // self.compress_ratio
 
 
+def qsa_native_fp8_mqa_supported() -> bool:
+    """Whether the current platform supports native TileLang E4M3 scoring."""
+    from sglang.srt.runtime_context import get_platform
+
+    platform = get_platform()
+    if platform.is_sail:
+        return platform.device_sm == 89
+    return platform.is_cuda and (
+        platform.is_sm90 or platform.is_sm100 or platform.is_sm120
+    )
+
+
 def _text_config(config):
     return getattr(config, "text_config", config)
 
