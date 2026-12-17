@@ -1,0 +1,181 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets:
+    model: deepseek-v4.1-flash-1017-810e-w8a8
+    tokenizer: deepseek-v4.1-flash-1017-810e-w8a8
+  hf_model_id: T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8
+  golden_model_key: deepseek_v41_flash_1017_w8a8_810e
+  served_name: deepseek-v4.1-flash-1017-810e-w8a8
+  topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+  external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
+model:
+  model_id: deepseek-ai/DeepSeek-V4.1-Flash
+  base_args:
+    - --trust-remote-code
+    - --engram-config
+    - '{"placement":"cpu","replication":"per_node"}'
+    - --quantization
+    - w8a8_int8
+    - --tp-size
+    - "16"
+    - --mem-fraction-static
+    - "0.9"
+    - --page-size
+    - "256"
+    - --cuda-graph-backend-prefill
+    - disabled
+    - --cuda-graph-max-bs-decode
+    - "64"
+    - --disable-custom-all-reduce
+    - --disable-shared-experts-fusion
+    - --enable-cache-report
+    - --decode-log-interval
+    - "1"
+    - --reasoning-parser
+    - auto
+    - --tool-call-parser
+    - auto
+    - --dist-timeout
+    - "60000"
+    - --watchdog-timeout
+    - "60000"
+    - --log-level
+    - info
+  base_env:
+    DG_USE_MOE_DYNAMIC_TILE: "1"
+    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+    NCCL_CUMEM_ENABLE: "1"
+    SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "1"
+    SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+features:
+  spec_dspark:
+    args:
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-attention-mode
+      - decode
+      - --speculative-dspark-block-size
+      - "5"
+  pd_serving:
+    args:
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+    env:
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+variants:
+  default:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+presets:
+  prefill:
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    tp: 16
+    args:
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "16"
+      - --mem-fraction-static
+      - "0.9"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --chunked-prefill-size
+      - "19968"
+  decode:
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    tp: 16
+    select:
+      features: {spec_dspark: true}
+    args:
+      - --ep-size
+      - "16"
+      - --attn-dp-size
+      - "16"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - low_latency
+      - --moe-dense-tp-size
+      - "1"
+      - --mem-fraction-static
+      - "0.7"
+      - --stream-interval
+      - "128"
+      - --chunked-prefill-size
+      - "8192"
+      - --max-running-requests
+      - "1280"
+    env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+  pd_prefill:
+    hardware: zhenwu_810e
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 16, role: prefill}
+    tp: 16
+    select:
+      features: {spec_dspark: true, pd_serving: true}
+    args:
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "16"
+      - --mem-fraction-static
+      - "0.85"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --chunked-prefill-size
+      - "19968"
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER: "1"
+  pd_decode:
+    hardware: zhenwu_810e
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 16, role: decode}
+    tp: 16
+    select:
+      features: {spec_dspark: true, pd_serving: true}
+    args:
+      - --ep-size
+      - "16"
+      - --attn-dp-size
+      - "16"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - low_latency
+      - --moe-dense-tp-size
+      - "1"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --mem-fraction-static
+      - "0.7"
+      - --stream-interval
+      - "128"
+      - --chunked-prefill-size
+      - "8192"
+      - --max-running-requests
+      - "1280"
+      - --disaggregation-mode
+      - decode
+    env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+notes: >-
+  Zhenwu 810E W8A8-INT8 serving recipe for DeepSeek-V4.1-Flash-1017 (1x16
+  single-node) covering prefill (TP16 CP16), decode (TP16 EP16 AttnDP16 DSPARK
+  DeepEP low_latency), and paired Mooncake pd_prefill / pd_decode disaggregation
+  presets. Split into a dedicated 810E recipe so both Zhenwu M890 and Zhenwu
+  810E expose canonical prefill and pd_prefill/pd_decode slots without modifying
+  the ppu-serving/v1 schema.
