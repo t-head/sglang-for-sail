@@ -4834,6 +4834,8 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--pp-async-batch-depth",
         "--max-total-tokens",
         "--weight-loader-prefetch-num-threads",
+        "--swa-prefix-tails",
+        "--prefill-decode-interval",
     ):
         parser.add_argument(flag)
     for bflag in (
@@ -4862,6 +4864,8 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--speculative-use-block-verification",
         "--weight-loader-prefetch-checkpoints",
         "--enable-linear-replayssm-spec",
+        "--enable-cache-report",
+        "--enable-decoder-swa-bounded-replay",
     ):
         parser.add_argument(bflag, action="store_true")
     return parser
