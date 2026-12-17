@@ -21,8 +21,12 @@ def stated_tp_group():
         yield
 
 
-@pytest.mark.parametrize("hidden_size", [4096, 7168])
-@pytest.mark.parametrize("num_tokens", [0, 1, 6, 8, 17, 32, 64])
+@pytest.mark.parametrize(
+    "hidden_size,num_tokens",
+    [(h, n) for h in (4096, 7168) for n in (0, 1, 6, 8, 17, 32, 64)]
+    # Partial token blocks in the decode and prefill split-K paths.
+    + [(4096, 33), (4096, 2049)],
+)
 @pytest.mark.parametrize("use_norm", [False, True])
 def test_mhc_fused_post_pre_matches_unfused(
     monkeypatch, hidden_size, num_tokens, use_norm, stated_tp_group

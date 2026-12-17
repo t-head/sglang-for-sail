@@ -1070,6 +1070,15 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             T.pdl_trigger()
 
 
+def _sail_mhc_split_k(hc_mult: int, hidden_size: int) -> bool:
+    return (
+        hc_mult == 4
+        and hidden_size == 4096
+        and is_sail()
+        and get_platform().device_sm == 89
+    )
+
+
 def mhc_pre(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -1157,9 +1166,14 @@ def mhc_pre(
         gemm_last_dim = hc_mult3
         big_fuse_n_splits = n_splits
     else:
-        if num_tokens <= 2048:
+        if num_tokens <= 2048 or _sail_mhc_split_k(hc_mult, hidden_size):
             assert n_splits == 1
-            if hc_hidden_size == 16384:
+            if num_tokens > 2048:
+                # On SM89 the longer prefill grid needs fewer K partitions.
+                # Bound the reduction work and temporary storage per token.
+                n_splits_pre = 4
+                hidden_block = 128
+            elif hc_hidden_size == 16384:
                 hidden_block = 256
             elif hc_hidden_size in (20480, 28672):
                 # V4.1 uses 4 * 5120 channels. With 32 splits each slice
@@ -1745,6 +1759,30 @@ def mhc_fused_post_pre(
     # The scalar-FMA kernel wins only for small batches where launch
     # overhead dominates; beyond the threshold DeepGEMM's tensor-core path wins.
     fma_token_threshold = 32
+    if num_tokens > fma_token_threshold and _sail_mhc_split_k(hc_mult, hidden_size):
+        # SAIL does not use the TF32 DeepGEMM path. The unsplit fallback
+        # launches only two CTAs at 64 rows. Reuse the standalone TileLang
+        # split-K projection and its reduction, including optional RMSNorm.
+        residual_cur = mhc_post(
+            x_flat,
+            residual_flat,
+            post_layer_mix.view(num_tokens, hc_mult),
+            comb_res_mix.view(num_tokens, hc_mult, hc_mult),
+        ).view_as(residual)
+        return residual_cur, *mhc_pre(
+            residual_cur,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+
     if num_tokens <= fma_token_threshold:
         tile_n = 2 if num_tokens < 8 else 3
         n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
