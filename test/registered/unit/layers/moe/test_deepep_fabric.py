@@ -55,6 +55,7 @@ class TestDeepEPFabric(CustomTestCase):
         with ExitStack() as stack:
             for context in (
                 patch.dict(get_resources().buffers, {}, clear=True),
+                patch.object(deepep, "use_deepep", True),
                 patch.object(deepep, "Buffer", buffer_type, create=True),
                 patch.object(deepep, "_is_npu", False),
                 patch.object(deepep, "_set_nvshmem_qp_depth"),
