@@ -515,6 +515,8 @@ class _GenerationStreamAccumulator:
     has_input_top_logprobs_flat: bool = False
     output_top_logprobs_val: Optional[list] = None
     output_top_logprobs_idx: Optional[list] = None
+    output_top_logprobs_packed: Optional[list] = None
+    has_packed_output_top_logprobs: bool = False
     input_token_ids_logprobs_val: Optional[list] = None
     input_token_ids_logprobs_idx: Optional[list] = None
     output_token_ids_logprobs_val: Optional[list] = None
@@ -562,6 +564,7 @@ class _GenerationStreamAccumulator:
             self.input_top_logprobs_flat_null_prefix = []
             self.output_top_logprobs_val = []
             self.output_top_logprobs_idx = []
+            self.output_top_logprobs_packed = []
             self.input_token_ids_logprobs_val = []
             self.input_token_ids_logprobs_idx = []
             self.output_token_ids_logprobs_val = []
@@ -791,6 +794,14 @@ class _GenerationStreamAccumulator:
                         send_output_token_logprobs_offset:logprob_end
                     ]
                 )
+                history = req.logprob.packed_output_top_logprobs
+                chunks = (
+                    history.take(send_output_token_logprobs_offset, logprob_end)
+                    if history is not None
+                    else None
+                )
+                self.output_top_logprobs_packed.append(chunks)
+                self.has_packed_output_top_logprobs |= chunks is not None
                 self.output_token_ids_logprobs_val.append(
                     req.logprob.output_token_ids_logprobs_val[
                         send_output_token_logprobs_offset:logprob_end
@@ -807,6 +818,7 @@ class _GenerationStreamAccumulator:
                 self.output_token_logprobs_idx.append([])
                 self.output_top_logprobs_val.append([])
                 self.output_top_logprobs_idx.append([])
+                self.output_top_logprobs_packed.append(None)
                 self.output_token_ids_logprobs_val.append([])
                 self.output_token_ids_logprobs_idx.append([])
 
@@ -939,6 +951,11 @@ class _GenerationStreamAccumulator:
             ),
             output_top_logprobs_val=self.output_top_logprobs_val,
             output_top_logprobs_idx=self.output_top_logprobs_idx,
+            output_top_logprobs_packed=(
+                self.output_top_logprobs_packed
+                if self.has_packed_output_top_logprobs
+                else None
+            ),
             input_token_ids_logprobs_val=self.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=self.input_token_ids_logprobs_idx,
             output_token_ids_logprobs_val=self.output_token_ids_logprobs_val,

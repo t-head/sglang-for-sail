@@ -51,6 +51,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.graph_variants import (
     DSV41_EARLY_VERIFY_VARIANTS,
+    DSV41_PPU_EARLY_VERIFY_B64,
     AttentionGraphVariants,
     Dsv41CandidateGraphVariants,
     create_attention_graph_variants,
@@ -76,6 +77,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     GraphSlot,
     PaddingPolicy,
     build_decode_registry,
+    same_tensor_view,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -93,9 +95,11 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     get_batch_sizes_to_capture,
 )
 from sglang.srt.model_executor.runner.early_verify_metadata import (
+    PPU_VERIFY_WIDTH,
     STAGED_SLOTS,
     EarlyVerifyMetadata,
     VerifyInputSources,
+    is_full_ppu_verify_batch,
 )
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_speculative_draft,
@@ -107,6 +111,9 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
 )
 from sglang.srt.model_executor.runner_backend.capture_profile import (
     CaptureProfileOptions,
+)
+from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+    FullCudaGraphBackend,
 )
 from sglang.srt.model_executor.runner_backend.utils import resolve_decode_backend
 from sglang.srt.model_executor.runner_backend_utils import CUDA_GRAPH_CAPTURE_FAILED_MSG
@@ -132,7 +139,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
-from sglang.srt.utils import empty_context, get_available_gpu_memory
+from sglang.srt.utils import empty_context, get_available_gpu_memory, is_sail
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 try:
@@ -311,6 +318,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _verify_checkpoint_ids: Optional[torch.Tensor] = None
     _metadata_prep_fork_resolved = False
     _early_verify_metadata = None
+    ppu_early_verify_bs = 0
+    _private_ppu_verify_ids = False
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
@@ -561,6 +570,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Select device capabilities before allocating static inputs.
         self.backend = resolve_decode_backend(self)
+        self.ppu_early_verify_bs = self._resolve_ppu_early_verify_bs()
 
         # --- buffers ---------------------------------------------------
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
@@ -603,9 +613,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         # The early verify metadata writes these slots beside the draft graph, which
         # must not share their storage through the process-wide pool.
-        self.buffers.share_buffers(
-            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
+        self._private_ppu_verify_ids = (
+            self.ppu_early_verify_bs != 0
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_IDS_IN_PLACE.get()
+            and envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
         )
+        private_slots = (
+            STAGED_SLOTS if self._wants_early_verify_metadata() else frozenset()
+        )
+        if self._private_ppu_verify_ids:
+            # Draft may produce the target's IDs, but must never write its own inputs.
+            private_slots |= {"input_ids"}
+        self.buffers.share_buffers(exclude=private_slots)
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -863,6 +882,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _resolve_attention_variant(
         self, forward_batch: ForwardBatch, capture_batch_size: int
     ) -> Optional[str]:
+        if (
+            self._uses_ppu_early_verify_bucket(capture_batch_size)
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.can_run_decode_cuda_graph
+            and not forward_batch.dp_spec_prefill_coordination_applied
+            and is_full_ppu_verify_batch(
+                local_bs=forward_batch.batch_size,
+                captured_bs=capture_batch_size,
+                dp_size=get_parallel().attn_dp_size,
+                request_counts=forward_batch.original_global_num_tokens_cpu,
+            )
+        ):
+            return DSV41_PPU_EARLY_VERIFY_B64
         if not self._attention_varies_at(capture_batch_size):
             return None
         return self.attention_graph_variants.select(forward_batch)
@@ -1413,6 +1445,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 if self._attention_varies_at(bs)
                 else (None,)
             )
+            if self._uses_ppu_early_verify_bucket(bs):
+                attention_variants += (DSV41_PPU_EARLY_VERIFY_B64,)
             if get_parallel().tp_rank == 0:
                 avail_mem = get_available_gpu_memory(
                     self.model_runner.device,
@@ -1732,6 +1766,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
         )
+        skip_slots = STAGED_SLOTS if early_staged else frozenset()
+        if (
+            self._private_ppu_verify_ids
+            and raw_bs == bs
+            and not is_ragged
+            and self._verify_ids_already_in_place(
+                forward_batch.input_ids, raw_num_token
+            )
+        ):
+            # The registry's skip also skips padding; keep its policy even when
+            # the draft has already written the real rows.
+            self.buffer_registry.get_slot("input_ids").reset_padding(
+                raw_num_token, padded_num_tokens
+            )
+            skip_slots |= {"input_ids"}
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1739,7 +1788,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raw_num_tokens=raw_num_token,
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+            skip_slots=skip_slots,
         )
         if self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
@@ -1959,10 +2008,85 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 
+    def _resolve_ppu_early_verify_bs(self) -> int:
+        if not (
+            envs.SGLANG_EXPERIMENT_PPU_DSV41_EARLY_VERIFY_B64.get()
+            and is_sail()
+            and isinstance(self.backend, FullCudaGraphBackend)
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not self.model_runner.is_draft_worker
+            and self.model_runner.spec_algorithm.is_dspark()
+            and self.attention_graph_variants is None
+            and not self.ragged_verify_mode
+            and self.captured_req_width == PPU_VERIFY_WIDTH
+            and self.pp_size == 1
+            and not self.enable_two_batch_overlap
+            and self.model_runner.lora_manager is None
+            and get_parallel().attn_dp_enabled
+            and get_parallel().attn_tp_size == 1
+            and torch.device(self.device).type == "cuda"
+            and torch.cuda.get_device_capability(self.device) == (8, 9)
+        ):
+            return 0
+        if not self._glues_target_verify_metadata():
+            return 0
+        # Keep the original preferred bucket as the feature and buffer-ownership
+        # anchor. Additional eligible buckets still use separate glue keys.
+        if 64 in self.capture_bs:
+            return 64
+        return self.max_bs if self.max_bs in (8, 16, 32, 128, 256) else 0
+
+    def _uses_ppu_early_verify_bucket(self, bs: int) -> bool:
+        return (
+            self.ppu_early_verify_bs != 0
+            and bs in self.capture_bs
+            and (bs == self.ppu_early_verify_bs or bs in (16, 32))
+        )
+
+    def want_ppu_full_verify_stage(self, batch) -> bool:
+        # Do not stage the mixed prefill/Decode plan: that phase rewrites counts.
+        if (
+            self.ppu_early_verify_bs == 0
+            or not batch.forward_mode.is_decode()
+            or not batch.can_run_decode_cuda_graph
+        ):
+            return False
+        bs = batch.seq_lens.shape[0]
+        return (
+            self._uses_ppu_early_verify_bucket(bs)
+            and is_full_ppu_verify_batch(
+                local_bs=bs,
+                captured_bs=bs,
+                dp_size=get_parallel().attn_dp_size,
+                request_counts=batch.global_num_tokens,
+            )
+        )
+
+    def want_ppu_verify_ids_in_place(self, batch) -> bool:
+        if (
+            not self._private_ppu_verify_ids
+            or not batch.forward_mode.is_decode()
+            or not batch.can_run_decode_cuda_graph
+            or batch.dp_spec_prefill_coordination_applied
+            or batch.is_extend_in_batch
+        ):
+            return False
+        bs = batch.seq_lens.shape[0]
+        return bs in self.capture_bs and is_full_ppu_verify_batch(
+            local_bs=bs,
+            captured_bs=bs,
+            dp_size=get_parallel().attn_dp_size,
+            request_counts=batch.global_num_tokens,
+        )
+
+    def discard_ppu_early_verify_metadata(self) -> None:
+        if self.ppu_early_verify_bs and self._early_verify_metadata is not None:
+            self._early_verify_metadata.discard()
+
     def _wants_early_verify_metadata(self) -> bool:
         """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
         are shared."""
-        return (
+        return self.ppu_early_verify_bs != 0 or (
             envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not self.model_runner.is_draft_worker
@@ -1997,6 +2121,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return _attention_variant_during_prep(attention_variant)
 
     def _early_variant_for(self, max_seq_len: Optional[int]) -> Optional[str]:
+        if self.ppu_early_verify_bs:
+            return DSV41_PPU_EARLY_VERIFY_B64
         variants = self.attention_graph_variants
         if not isinstance(variants, Dsv41CandidateGraphVariants):
             return None
@@ -2023,7 +2149,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
         if (
             bs not in self.capture_bs
-            or variant not in DSV41_EARLY_VERIFY_VARIANTS
+            or (
+                variant not in DSV41_EARLY_VERIFY_VARIANTS
+                and not (
+                    variant == DSV41_PPU_EARLY_VERIFY_B64
+                    and self._uses_ppu_early_verify_bucket(bs)
+                )
+            )
             or positions.shape[0] != num_tokens
             or out_cache_loc is None
             or out_cache_loc.shape[0] != num_tokens
@@ -2056,6 +2188,31 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return early.take(key=key, forward_batch=forward_batch)
 
+    def dspark_verify_ids_output(
+        self, max_bs: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """The privately owned target graph input that the folded Draft may write."""
+        if (
+            not self._private_ppu_verify_ids
+            or max_bs != self.max_bs
+            or width != self.captured_req_width
+        ):
+            return None
+        ids = self.buffers.input_ids
+        if ids.dtype != torch.int64 or not ids.is_contiguous() or ids.ndim != 1:
+            return None
+        n = max_bs * width
+        return ids[:n].view(max_bs, width) if ids.numel() >= n else None
+
+    def _verify_ids_already_in_place(
+        self, ids: Optional[torch.Tensor], num_tokens: int
+    ) -> bool:
+        return (
+            self._private_ppu_verify_ids
+            and ids is not None
+            and same_tensor_view(self.buffers.input_ids[:num_tokens], ids)
+        )
+
     def _copy_replay_inputs(self, forward_batch: ForwardBatch) -> None:
         prefilled = self._prefilled_inputs
         self._prefilled_inputs = None
@@ -2066,9 +2223,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return
         # The plan-time load (or the early stage it took) filled these from the very
         # same tensors.
+        input_ids_in_place = (
+            self._private_ppu_verify_ids
+            and self._verify_ids_already_in_place(
+                forward_batch.input_ids, self.raw_num_token
+            )
+        )
         if (
             prefilled is None
             and self._batched_small_copy
+            and not input_ids_in_place
             and try_small_copy(
                 [
                     self.buffers.input_ids[: self.raw_num_token],
@@ -2078,7 +2242,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
         ):
             return
-        if prefilled is None or forward_batch.input_ids is not prefilled[0]:
+        if not input_ids_in_place and (
+            prefilled is None or forward_batch.input_ids is not prefilled[0]
+        ):
             self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
         if prefilled is None or forward_batch.positions is not prefilled[1]:
             self.buffers.positions[: self.raw_num_token].copy_(forward_batch.positions)

@@ -135,6 +135,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.packed_output_logprobs import materialize_top_logprobs
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
     get_request_return_hidden_states_mode,
@@ -3435,12 +3436,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     recv_obj.input_top_logprobs_flat_null_prefix[recv_obj_index],
                 )
             if recv_obj.output_top_logprobs_val is not None:
-                state.output_top_logprobs_val.extend(
-                    recv_obj.output_top_logprobs_val[recv_obj_index]
-                )
-                state.output_top_logprobs_idx.extend(
-                    recv_obj.output_top_logprobs_idx[recv_obj_index]
-                )
+                values = recv_obj.output_top_logprobs_val[recv_obj_index]
+                ids = recv_obj.output_top_logprobs_idx[recv_obj_index]
+                if recv_obj.output_top_logprobs_packed is not None and (
+                    chunks := recv_obj.output_top_logprobs_packed[recv_obj_index]
+                ):
+                    values, ids = list(values), list(ids)
+                    materialize_top_logprobs(chunks, values, ids)
+                state.output_top_logprobs_val.extend(values)
+                state.output_top_logprobs_idx.extend(ids)
 
         if token_ids_logprob is not None:
             if (
