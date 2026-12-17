@@ -24,7 +24,7 @@ import threading
 import time
 import warnings
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from functools import lru_cache
 from typing import ClassVar, List, Optional, Tuple
 
@@ -1215,9 +1215,13 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
     np.random.seed(bench_args.seed)
 
     # Resolve the benchmark target: launch a server, or connect to --base-url.
-    endpoint = acquire_endpoint(server_args, bench_args.base_url)
-    base_url = endpoint.base_url
+    with closing(acquire_endpoint(server_args, bench_args.base_url)) as endpoint:
+        return _run_benchmark_on_server(server_args, bench_args, endpoint.base_url)
 
+
+def _run_benchmark_on_server(
+    server_args: ServerArgs, bench_args: ServerBatchArgs, base_url: str
+):
     # Get tokenizer and server info
     server_info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
     tokenizer_path = bench_args.local_tokenizer_path or _server_info_field(
@@ -1351,66 +1355,63 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
 
     results = []
     profile_results = []
-    try:
-        # Benchmark all cases
-        cases = []
-        for bs, il, ol in itertools.product(
-            bench_args.batch_size, bench_args.input_len, bench_args.output_len
+    # Benchmark all cases
+    cases = []
+    for bs, il, ol in itertools.product(
+        bench_args.batch_size, bench_args.input_len, bench_args.output_len
+    ):
+        kv_footprint_bs = (
+            bs if effective_running_cap is None else min(bs, effective_running_cap)
+        )
+        if should_skip_due_to_max_running_requests(
+            bs, skip_max_running_requests_threshold
+        ) or should_skip_due_to_token_capacity(
+            kv_footprint_bs,
+            il,
+            ol,
+            skip_token_capacity_threshold,
+            bench_args.input_len_list,
+            num_dp_ranks,
         ):
-            kv_footprint_bs = (
-                bs if effective_running_cap is None else min(bs, effective_running_cap)
-            )
-            if should_skip_due_to_max_running_requests(
-                bs, skip_max_running_requests_threshold
-            ) or should_skip_due_to_token_capacity(
-                kv_footprint_bs,
+            continue
+        cases.append((bs, il, ol))
+        results.append(
+            run_one_case(
+                base_url,
+                bench_args,
+                bs,
                 il,
                 ol,
-                skip_token_capacity_threshold,
-                bench_args.input_len_list,
-                num_dp_ranks,
-            ):
-                continue
-            cases.append((bs, il, ol))
-            results.append(
-                run_one_case(
-                    base_url,
-                    bench_args,
-                    bs,
-                    il,
-                    ol,
-                    tokenizer,
-                    admin_api_key=server_args.admin_api_key,
-                    listener_urls=listener_urls,
-                )
+                tokenizer,
+                admin_api_key=server_args.admin_api_key,
+                listener_urls=listener_urls,
             )
+        )
 
-        # Profile all cases
-        if bench_args.profile:
-            try:
-                for bs, il, ol in cases:
-                    profile_results.append(
-                        run_one_case(
-                            base_url,
-                            bench_args,
-                            bs,
-                            il,
-                            ol,
-                            tokenizer,
-                            admin_api_key=server_args.admin_api_key,
-                            listener_urls=listener_urls,
-                            trace_prefix=(bench_args.profile_prefix or "")
-                            + f"bs-{bs}-il-{il}",
-                        )
+    # Profile all cases
+    if bench_args.profile:
+        try:
+            for bs, il, ol in cases:
+                profile_results.append(
+                    run_one_case(
+                        base_url,
+                        bench_args,
+                        bs,
+                        il,
+                        ol,
+                        tokenizer,
+                        admin_api_key=server_args.admin_api_key,
+                        listener_urls=listener_urls,
+                        trace_prefix=(bench_args.profile_prefix or "")
+                        + f"bs-{bs}-il-{il}",
                     )
-            except Exception as e:
-                print(f"Error profiling, some profile traces may not be dumped: {e}")
+                )
+        except Exception as e:
+            print(f"Error profiling, some profile traces may not be dumped: {e}")
 
-            # Replace the profile link for any successful profile results
-            for res, profile_res in zip(results, profile_results, strict=False):
-                res.profile_link = profile_res.profile_link
-    finally:
-        endpoint.close()
+        # Replace the profile link for any successful profile results
+        for res, profile_res in zip(results, profile_results, strict=False):
+            res.profile_link = profile_res.profile_link
 
     print(f"\nResults are saved to {bench_args.result_filename}")
 
