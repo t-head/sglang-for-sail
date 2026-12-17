@@ -3,142 +3,196 @@ ppu:
   framework: sglang
   visibility: public
   assets: {model: kimi-k3.1-mxfp4, tokenizer: kimi-k3.1-mxfp4}
-  hf_model_id: moonshotai/Kimi-K3.1
+  hf_model_id: moonshotai/Kimi-K3.1-Pro
   golden_model_key: kimi_k31_mxfp4
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+  default_features: [prefill, prefill_m890, prefill_810e]
 model:
   model_id: moonshotai/Kimi-K3.1
   base_args:
     - --trust-remote-code
     - --attention-backend
     - dsa
-    - --dsa-prefill-backend
-    - flashmla_sparse
-    - --dsa-decode-backend
-    - flashmla_kv
     - --linear-attn-backend
     - flashkda
-    - --max-total-tokens
-    - "101024"
-    - --max-running-requests
-    - "96"
-    - --mem-fraction-static
-    - "0.98"
+    - --reasoning-parser
+    - kimi_k3
+    - --tool-call-parser
+    - kimi_k3
+    - --nnodes
+    - "2"
+    - --node-rank
+    - "{node_rank}"
+    - --dist-init-addr
+    - "{master_addr}:{master_port}"
     - --dist-timeout
     - "3600"
     - --watchdog-timeout
     - "3600"
+  base_env:
+    SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+    SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
 variants:
   default:
     precision: mxfp4
     hardware: zhenwu_m890
     extra_args:
+      - --moe-a2a-backend
+      - megamoe
+      - --dsa-prefill-backend
+      - flashmla_sparse_q8
+      - --dsa-decode-backend
+      - flashmla_sparse_q8
+      - --kv-cache-dtype
+      - fp8_e4m3
+    extra_env:
+      SGLANG_K3_FUSED_FRONT: "0"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "2048"
+  mxfp4_w4a16_810e:
+    precision: mxfp4_w4a16
+    hardware: zhenwu_810e
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    allow_shared_fields: [assets, hf_model_id]
+    golden_model_key: kimi_k31_mxfp4_w4a16_810e
+    served_name: kimi-k3.1-mxfp4-w4a16-810e
+    extra_args:
+      - --dsa-prefill-backend
+      - flashmla_sparse
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --moe-runner-backend
+      - deep_gemm
+    extra_env:
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16: "1"
+features:
+  prefill:
+    args:
+      - --pp-size
+      - "2"
+      - --pp-async-batch-depth
+      - "1"
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --max-total-tokens
+      - "101024"
+      - --max-running-requests
+      - "96"
+      - --mem-fraction-static
+      - "0.98"
+    env:
+      SGLANG_PP_LAYER_PARTITION: "47,46"
+      SGLANG_PP_LAST_STAGE_STREAM_ORDERING: "1"
+  prefill_m890:
+    variants: [default]
+    args: [--tp-size, "8", --ep-size, "8", --attn-cp-size, "8"]
+  prefill_810e:
+    variants: [mxfp4_w4a16_810e]
+    args:
       - --tp-size
       - "16"
       - --ep-size
+      - "16"
+      - --attn-cp-size
       - "16"
       - --moe-a2a-backend
       - deepep
-      - --moe-runner-backend
-      - deep_gemm
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
-  mxfp4_pro:
-    precision: mxfp4
-    hardware: zhenwu_m890
-    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
-    assets: {model: kimi-k3.1-pro-mxfp4, tokenizer: kimi-k3.1-pro-mxfp4}
-    hf_model_id: moonshotai/Kimi-K3.1-Pro
-    golden_model_key: kimi_k31_pro_mxfp4
-    served_name: kimi-k3.1-pro-mxfp4
-    extra_args:
-      - --tp-size
-      - "8"
-      - --pp-size
-      - "2"
-      - --pp-async-batch-depth
-      - "1"
-      - --ep-size
-      - "8"
-      - --attn-cp-size
-      - "8"
-      - --enable-prefill-cp
-      - --cp-strategy
-      - interleave
-      - --moe-a2a-backend
-      - megamoe
-      - --moe-runner-backend
-      - deep_gemm
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
-  w4a8_810e:
-    precision: w4a8_int8
-    hardware: zhenwu_810e
-    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
-    assets: {model: kimi-k3.1-pro-810e-w4a8, tokenizer: kimi-k3.1-pro-810e-w4a8}
-    hf_model_id: T-HEAD/Kimi-K3.1-Pro-W4A8
-    golden_model_key: kimi_k31_pro_w4a8_810e
-    served_name: kimi-k3.1-pro-810e-w4a8
-    extra_args:
-      - --tp-size
-      - "8"
-      - --pp-size
-      - "4"
-      - --pp-async-batch-depth
-      - "1"
-      - --ep-size
-      - "8"
-      - --attn-cp-size
-      - "8"
-      - --enable-prefill-cp
-      - --cp-strategy
-      - interleave
-      - --mamba-radix-cache-strategy
-      - extra_buffer
-      - --reasoning-parser
-      - kimi_k3
-      - --tool-call-parser
-      - kimi_k3
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
-presets:
-  decode_ep:
-    hardware: zhenwu_m890
-    variants: [default]
-    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+      - --disable-decode-cuda-graph
+  decode:
     args:
       - --tp-size
       - "32"
+      - --ep-size
+      - "32"
+      - --max-running-requests
+      - "128"
+      - --cuda-graph-backend-prefill
+      - disabled
+  decode_m890:
+    variants: [default]
+    args:
+      - --nnodes
+      - "4"
       - --attn-dp-size
       - "4"
       - --enable-dp-lm-head
-      - --ep-size
-      - "32"
-      - --moe-a2a-backend
-      - deepep
-      - --moe-runner-backend
-      - deep_gemm
-      - --max-running-requests
-      - "128"
+      - --dcp-size
+      - "8"
+      - --dcp-comm-backend
+      - a2a
+      - --enable-shared-experts-attn-tp
       - --mem-fraction-static
-      - "0.88"
-      - --cuda-graph-backend-prefill
-      - disabled
-      - --nnodes
-      - "4"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
+      - "0.7"
+    env:
+      SGLANG_OPT_USE_TOPK_V2: "1"
+  decode_810e:
+    variants: [mxfp4_w4a16_810e]
+    args: [--mem-fraction-static, "0.75"]
+  dflash:
+    args: &dflash_args
+      - --speculative-algorithm
+      - DFLASH
+      - --speculative-draft-model-path
+      - RadixArk/Kimi-K3.1-Dflash2-Preview
+      - --speculative-draft-attention-backend
+      - flashmla
+      - --speculative-num-draft-tokens
+      - "6"
+  pd_dflash:
+    variants: [default]
+    args: *dflash_args
+  pd_decode_m890:
+    variants: [default]
+    args: [--enable-linear-replayssm-spec]
+  pd_decode_810e:
+    variants: [mxfp4_w4a16_810e]
+    args: [--attn-dp-size, "4", --enable-dp-lm-head, --max-running-requests, "32"]
+  pd_serving:
+    args: [--disaggregation-ib-device, "{ib_devices}"]
+    env:
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3600"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3600"
+presets:
+  decode_ep:
+    topology: &decode_topology {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+    topology_by_variant: &decode_overrides
+      mxfp4_w4a16_810e: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    select:
+      features: &decode_features
+        prefill: false
+        prefill_m890: false
+        prefill_810e: false
+        decode: true
+        decode_m890: true
+        decode_810e: true
+  light_perf_decode:
+    topology: *decode_topology
+    topology_by_variant: *decode_overrides
+    select:
+      features: {<<: *decode_features, dflash: true}
+    args: [--enable-linear-replayssm-spec]
+  pd_prefill:
+    topology: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 8}
+    topology_by_variant:
+      mxfp4_w4a16_810e: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 16}
+    select:
+      features: {pd_dflash: true, pd_serving: true}
+    args:
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+  pd_decode:
+    topology: {kind: pd_disagg, role: decode, nodes: 4, devices_per_node: 8}
+    topology_by_variant:
+      mxfp4_w4a16_810e: {kind: pd_disagg, role: decode, nodes: 2, devices_per_node: 16}
+    select:
+      features:
+        <<: *decode_features
+        pd_dflash: true
+        pd_decode_m890: true
+        pd_decode_810e: true
+        pd_serving: true
+    args: [--disaggregation-mode, decode]

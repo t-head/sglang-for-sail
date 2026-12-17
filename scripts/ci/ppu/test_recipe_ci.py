@@ -27,6 +27,7 @@ from ppu_recipe import (
     REPO_ROOT,
     SGLANG_SENSITIVE_DEST_NAMES,
     ValidationError,
+    _effective_pd_page_size,
     _format_flags_and_env,
     _is_credential_flag,
     _is_mla_model,
@@ -4778,6 +4779,8 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--speculative-num-steps",
         "--speculative-eagle-topk",
         "--speculative-num-draft-tokens",
+        "--speculative-draft-model-path",
+        "--speculative-draft-attention-backend",
         "--speculative-draft-model-quantization",
         "--linear-attn-prefill-backend",
         "--linear-attn-decode-backend",
@@ -4801,6 +4804,7 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--moe-dp-size",
         "--moe-data-parallel-size",
         "--dcp-size",
+        "--dcp-comm-backend",
         "--decode-context-parallel-size",
         "--shared-experts-tp-size",
         "--decoupled-spec-role",
@@ -4842,6 +4846,9 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--disable-custom-all-reduce",
         "--disable-shared-experts-fusion",
         "--disable-prefill-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--enable-cache-report",
+        "--enable-shared-experts-attn-tp",
         "--disable-overlap-schedule",
         "--disable-radix-cache",
         "--enable-metrics",
@@ -5073,6 +5080,91 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ValidationError, "variants must be a non-empty mapping"
             ):
                 validate_serving_recipe_structure(bad, context="bad_variants")
+
+    def test_kimi_serving_roles_and_variant_isolation(self):
+        root = REPO_ROOT / "test/ppu/recipes/moonshotai"
+        k3 = root / "Kimi-K3.yaml"
+        k31 = root / "Kimi-K3.1.yaml"
+        validate_paths(
+            [k3, k31],
+            sglang_parser_mode="required",
+            parser=_sample_sglang_parser(),
+        )
+        for path, variant, pd_algo in (
+            (k3, "default", None),
+            (k3, "mxfp4_w4a16_810e", "DSPARK"),
+            (k31, "default", "DFLASH"),
+            (k31, "mxfp4_w4a16_810e", None),
+        ):
+            with self.subTest(recipe=path.name, variant=variant):
+                prefill = resolve_recipe(path, variant=variant, preset="pd_prefill")
+                decode = resolve_recipe(path, variant=variant, preset="pd_decode")
+                devices = 8 if variant == "default" else 16
+                self.assertEqual(prefill["topology"]["nodes"], 2)
+                self.assertEqual(decode["topology"]["nodes"], 32 // devices)
+                for role in (prefill, decode):
+                    self.assertEqual(role["topology"]["devices_per_node"], devices)
+                    flags = role["flags"]
+                    for option in ("--reasoning-parser", "--tool-call-parser"):
+                        self.assertEqual(flags[flags.index(option) + 1], "kimi_k3")
+                    env = role["server_env"]
+                    self.assertEqual(
+                        env.get("SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8"),
+                        "1" if variant == "default" else None,
+                    )
+                    self.assertEqual(
+                        env.get("SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16"),
+                        "1" if variant == "mxfp4_w4a16_810e" else None,
+                    )
+                self.assertNotIn("SGLANG_PP_LAYER_PARTITION", decode["server_env"])
+                self.assertNotIn("--max-total-tokens", decode["flags"])
+                self.assertNotIn("--enable-prefill-cp", decode["flags"])
+                if pd_algo:
+                    self.assertIn(pd_algo, decode["flags"])
+                else:
+                    self.assertNotIn("--speculative-algorithm", decode["flags"])
+
+        native = resolve_recipe(k3)
+        for preset in (None, "decode_ep", "pd_prefill", "pd_decode"):
+            with self.subTest(recipe=k3.name, preset=preset):
+                config = resolve_recipe(k3, variant="mxfp4_w4a16_810e", preset=preset)
+                env = config["server_env"]
+                flags = config["flags"]
+                self.assertEqual(config["resolved_model"], "moonshotai/Kimi-K3")
+                self.assertEqual(config["assets"], native["assets"])
+                self.assertEqual(config["precision"], "mxfp4_w4a16")
+                self.assertEqual(env["SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16"], "1")
+                self.assertNotIn("SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8", env)
+                self.assertIn("deep_gemm", flags)
+                self.assertNotIn("--attn-dp-size", flags)
+                self.assertEqual(
+                    "DSPARK" in flags, preset in ("decode_ep", "pd_decode")
+                )
+        self.assertIn("--dcp-size", resolve_recipe(k31, preset="decode_ep")["flags"])
+        k31_decode = resolve_recipe(k31, preset="pd_decode")
+        self.assertEqual(_effective_pd_page_size(k31_decode, [], context="kimi"), 64)
+        non_mooncake = _load_yaml(k31)
+        non_mooncake["presets"]["pd_decode"]["args"].extend(
+            ["--disaggregation-transfer-backend", "nixl"]
+        )
+        with self.assertRaisesRegex(ValidationError, "only over Mooncake"):
+            validate_serving_recipe_structure(non_mooncake, context="kimi")
+        checkpoint = _load_yaml(k31)
+        checkpoint["ppu"]["hf_model_id"] = "moonshotai/Kimi-K3.1"
+        validate_serving_recipe_structure(checkpoint, context="kimi")
+        checkpoint["ppu"]["hf_model_id"] = "moonshotai/Kimi-K3"
+        with self.assertRaisesRegex(ValidationError, "DeepSeek/GLM DSA"):
+            validate_serving_recipe_structure(checkpoint, context="kimi")
+        invalid = _load_yaml(k31)
+        invalid["features"]["prefill_m890"]["variants"] = ["unknown"]
+        with self.assertRaisesRegex(ValidationError, "invalid variants"):
+            validate_serving_recipe_structure(invalid, context="kimi")
+        invalid = _load_yaml(k31)
+        invalid["presets"]["pd_decode"]["topology_by_variant"]["mxfp4_w4a16_810e"][
+            "role"
+        ] = "prefill"
+        with self.assertRaisesRegex(ValidationError, "role"):
+            validate_serving_recipe_structure(invalid, context="kimi")
 
     def test_hardware_precision_binding_and_portable_bf16(self):
         qwen_path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"

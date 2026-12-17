@@ -56,8 +56,9 @@ following violations:
   `HF_HOME`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `CUDA_VISIBLE_DEVICES`,
   `SGLANG_USE_MODELSCOPE`, `SGLANG_WARMUP_TIMEOUT`, `VLLM_SERVER_DEV_MODE`, or
   `VLLM_USE_MODELSCOPE` are forbidden in recipes. Lower-level runtime/SDK variables
-  (`DG_*`, `HGGC_*`, and `SGLANG_NSA_DUAL_STREAM`) are allowed only when explicitly
-  declared in `ppu.external_env`.
+  (`DG_*`, `HGGC_*`, `DEEPEP_NUM_MAX_ICN_PEERS`, `DEEPEP_COMBINE_TOKEN_BALANCED`,
+  and `SGLANG_NSA_DUAL_STREAM`) are allowed only when explicitly declared in
+  `ppu.external_env`.
 - **No private infrastructure, credentials, or unreleased models**: Public recipes must
   never contain local/shared filesystem paths, internal domains or mirrors, IPv4
   literals, physical hostnames, physical RDMA/IB NIC interface names, credential-bearing
@@ -74,7 +75,7 @@ hardware-specific quantized precisions:
 | Hardware ID | Device Name | Allowed Variant Precisions |
 | --- | --- | --- |
 | `zhenwu_m890` | Zhenwu M890 (`ZW-M890P`) | `bf16`, `mxfp4`, `mxfp4_fp8`, `fp4`, `fp8`, `fp8_channel`, `fp8_block`, `w8a8_fp8`, `w4a4_mxfp4` |
-| `zhenwu_810e` | Zhenwu 810E (`OAM-810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8` |
+| `zhenwu_810e` | Zhenwu 810E (`OAM-810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8`, `mxfp4_w4a16` |
 
 - `bf16` is supported across all Zhenwu hardware families and is permitted for smaller
   or moderate-sized models that fit cleanly in `bf16` (for example, `Qwen/Qwen3.8-27B`).
@@ -94,6 +95,14 @@ hardware-specific quantized precisions:
 - Every preset must match at least one compatible variant by hardware (and optional
   `variants:` allowlist). Cross-binding a `zhenwu_m890` preset/policy to an `int8`
   variant or a `zhenwu_810e` preset/policy to an `mxfp4`/`fp8` variant is rejected.
+- An `args`/`env` feature can set `variants:` to limit its effect to the listed
+  variants, including when enabled by `ppu.default_features` or a shared preset.
+- Use `presets.<slot>.topology_by_variant` to override the preset topology for
+  a variant with a different node layout. The topology kind and PD role must match.
+- Kimi-K3 and Kimi-K3.1 use MXFP4 with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1`
+  in the M890 `default` variant. Both models reuse their native MXFP4 checkpoint
+  with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1` in the `mxfp4_w4a16_810e` variant.
+  The multi-node 810E layouts are catalog-only.
 
 ## 4. Standard Preset Slot Vocabulary & Topology Placeholders
 

@@ -76,7 +76,7 @@ SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
-_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?)$")
+_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16)$")
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--dist-init-addr",
@@ -211,7 +211,13 @@ _CREDENTIAL_ENV_RE = re.compile(
     re.I,
 )
 EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
-EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
+EXTERNAL_ENV_EXACT = frozenset(
+    {
+        "SGLANG_NSA_DUAL_STREAM",
+        "DEEPEP_NUM_MAX_ICN_PEERS",
+        "DEEPEP_COMBINE_TOKEN_BALANCED",
+    }
+)
 JSON_FLAGS = frozenset(
     {
         "--attention-config",
@@ -713,8 +719,8 @@ def _validate_hardware_precision(
     elif hardware == "zhenwu_810e":
         if not _810E_PRECISION_RE.fullmatch(prec):
             raise ValidationError(
-                f"{context}: hardware 'zhenwu_810e' only allows bf16 or int8 precision "
-                f"variants (e.g. w8a8_int8, w4a8_int8), got {prec!r}"
+                f"{context}: hardware 'zhenwu_810e' only allows bf16 or quantized "
+                f"int8 and mxfp4_w4a16 variants, got {prec!r}"
             )
 
 
@@ -777,9 +783,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node" and (nodes < 2 or devices != 8):
+    if kind == "multi_node" and (nodes < 2 or devices not in (8, 16)):
         raise ValidationError(
-            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node == 8"
+            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node in (8, 16)"
         )
     if kind == "multi_node_ep" and nodes < 2:
         raise ValidationError(
@@ -1178,6 +1184,7 @@ _VERIFIED_MLA_CHECKPOINT_PREFIXES: tuple[str, ...] = (
     "t-head/deepseek-r1",
     "moonshotai/kimi-k2",
     "t-head/kimi-k2",
+    "moonshotai/kimi-k3",
     "moonshotai/kimi-linear",
     "t-head/kimi-linear",
     "moonshotai/kimi-vl",
@@ -1312,12 +1319,18 @@ def _is_mla_model(
     )
 
 
+def _is_kimi_k31_checkpoint(hf_model_id: str | None) -> bool:
+    return bool(re.match(r"moonshotai/kimi-k3\.1(?:-|$)", hf_model_id or "", re.I))
+
+
 def _is_deepseek_dsa_model(
     model_id: str | None,
     hf_model_id: str | None,
     entries: Sequence[tuple[str, str | None, bool]],
 ) -> bool:
-    """Return True when the target model uses SGLang DeepSeek/GLM DSA overrides."""
+    """Return True when the target model uses SGLang's DSA attention path."""
+    if _is_kimi_k31_checkpoint(hf_model_id):
+        return True
     for candidate in (model_id, hf_model_id):
         if isinstance(candidate, str):
             lowered = candidate.strip().lower()
@@ -2137,10 +2150,15 @@ def _validate_resolved_topology_and_placeholders(
                 f"(and must not set --enable-prefill-cp), got {geom['attn_cp_size']}"
             )
         if geom["is_dsa"] and geom["dcp_size"] > 1:
-            raise ValidationError(
-                f"{context}: --dcp-size > 1 ({geom['dcp_size']}) is not supported with "
-                f"PD disaggregation on DeepSeek/GLM DSA models"
-            )
+            if not _is_kimi_k31_checkpoint(resolved.get("bound_hf_model_id")):
+                raise ValidationError(
+                    f"{context}: --dcp-size > 1 ({geom['dcp_size']}) is not supported with "
+                    f"PD disaggregation on DeepSeek/GLM DSA models"
+                )
+            if transfer_backend != "mooncake":
+                raise ValidationError(
+                    f"{context}: Kimi-K3.1 DCP supports PD only over Mooncake on SAIL"
+                )
 
         alloc_policy = (
             _flag_value(entries, "--disaggregation-decode-allocation-policy") or "early"
@@ -2589,8 +2607,10 @@ def _resolve_recipe_from_doc(
             continue
         if feat_name not in features_blk:
             raise ValidationError(f"{recipe_label}: unknown feature {feat_name!r}")
-        active_features.append(feat_name)
         feat = features_blk[feat_name]
+        if "variants" in feat and eff_variant not in feat["variants"]:
+            continue
+        active_features.append(feat_name)
         if "modes" in feat:
             mode_name = feat.get("default_mode") or next(iter(feat["modes"]))
             mode_cfg = feat["modes"][mode_name]
@@ -2612,7 +2632,10 @@ def _resolve_recipe_from_doc(
         server_env.update(preset_blk.get("env", {}))
 
     eff_topology = copy.deepcopy(
-        preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
+        preset_blk.get("topology_by_variant", {}).get(eff_variant)
+        or preset_blk.get("topology")
+        or var_blk.get("topology")
+        or ppu_blk["topology"]
     )
     if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
         if eff_preset == "pd_prefill":
@@ -2910,6 +2933,15 @@ def _validate_pd_disagg_pair(
         hf_model_id=decode_res.get("hf_model_id"),
         context=f"{context}.pd_decode",
     )
+    # K3.1 shares CP and TP groups. The bootstrap server sees TP=CP size and CP=1.
+    if (
+        _is_kimi_k31_checkpoint(prefill_res.get("bound_hf_model_id"))
+        and p_geom["enable_prefill_cp"]
+        and p_geom["attn_cp_size"] == p_geom["tp_size"]
+        and _flag_value(p_entries, "--cp-strategy") == "interleave"
+    ):
+        p_geom["attn_tp_size"] = p_geom["attn_cp_size"]
+        p_geom["attn_cp_size"] = 1
     if d_geom["attn_cp_size"] != 1 or d_geom["enable_prefill_cp"]:
         raise ValidationError(
             f"{context}: pd_decode requires effective --attn-cp-size 1, got {d_geom['attn_cp_size']}"
@@ -3292,7 +3324,7 @@ def _validate_env_block(
             raise ValidationError(
                 f"{context}: runtime-mode env {name!r} must not be set in recipe"
             )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
+        if not name.startswith(ALLOWED_ENV_PREFIXES) and name not in EXTERNAL_ENV_EXACT:
             raise ValidationError(
                 f"{context}: env {name!r} does not match allowed prefixes"
             )
@@ -3541,7 +3573,9 @@ def validate_serving_recipe_structure(
                 )
         else:
             _check_keys(
-                fcfg, allowed={"args", "env"}, context=f"{context}.features.{fname}"
+                fcfg,
+                allowed={"args", "env", "variants"},
+                context=f"{context}.features.{fname}",
             )
             _validate_flag_list(
                 fcfg.get("args", []), context=f"{context}.features.{fname}.args"
@@ -3563,6 +3597,14 @@ def validate_serving_recipe_structure(
         variants_blk = recipe.get("variants", {})
         if not isinstance(variants_blk, dict):
             raise ValidationError(f"{context}.variants must be mapping")
+
+    for fname, fcfg in features.items():
+        if "variants" in fcfg:
+            targets = _check_str_list(
+                fcfg["variants"], context=f"{context}.features.{fname}.variants"
+            )
+            if not targets or set(targets) - variants_blk.keys():
+                raise ValidationError(f"{context}.features.{fname}: invalid variants")
 
     variant_compat_hw_map: dict[str, frozenset[str]] = {}
     for vname, vcfg in variants_blk.items():
@@ -3753,6 +3795,7 @@ def validate_serving_recipe_structure(
                 "hardware",
                 "variants",
                 "topology",
+                "topology_by_variant",
                 "tp",
                 "select",
                 "args",
@@ -3793,6 +3836,23 @@ def validate_serving_recipe_structure(
             else ("decode" if pname == "pd_decode" else None)
         )
         expected_topo_kind = CANONICAL_PRESET_TOPOLOGY_KIND.get(pname)
+        if "topology_by_variant" in pcfg:
+            overrides = _check_keys(
+                pcfg["topology_by_variant"],
+                allowed=set(pcfg.get("variants", variants_blk)),
+                context=f"{context}.presets.{pname}.topology_by_variant",
+            )
+            for vname, override in overrides.items():
+                _validate_topology_block(
+                    override,
+                    context=f"{context}.presets.{pname}.topology_by_variant.{vname}",
+                    allow_role=True,
+                    expected_role=expected_role,
+                )
+                if override["kind"] != pcfg.get("topology", {}).get("kind"):
+                    raise ValidationError(
+                        f"{context}.presets.{pname}: variant topology must match preset topology kind"
+                    )
         if "topology" in pcfg:
             ptopo = _validate_topology_block(
                 pcfg["topology"],
