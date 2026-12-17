@@ -6023,6 +6023,14 @@ class DeepseekV4ForCausalLM(
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
+        # Dummy and sharded-state loaders call post_load_weights directly,
+        # bypassing the mHC prewarm at the end of load_weights.
+        if _is_sail and weight_names is None:
+            from sglang.kernels.ops.layernorm.mhc import use_sail_mhc_split_k
+
+            if use_sail_mhc_split_k(self.config.hc_mult, self.config.hidden_size):
+                self._prewarm_mhc_kernels()
+
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,

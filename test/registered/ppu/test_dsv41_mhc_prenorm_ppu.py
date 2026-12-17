@@ -110,6 +110,42 @@ class TestMhcPrenormPPU(CustomTestCase):
                         out.float(), ref_out, rtol=2e-2, atol=2e-2
                     )
 
+    def test_sm89_splitk_prewarm_covers_prefill_cutoff(self):
+        from sglang.kernels.ops.layernorm import mhc as kernels
+
+        torch = self.torch
+        template = torch.empty((1, HC, 4096), dtype=torch.bfloat16, device="cuda")
+        for chunk, expected in ((32, [32]), (2048, [64]), (8192, [64, 2049])):
+            with (
+                self.subTest(chunk=chunk),
+                patch.object(
+                    kernels, "get_platform", return_value=SimpleNamespace(device_sm=89)
+                ),
+                patch(
+                    "sglang.srt.runtime_context.get_schedule",
+                    return_value=SimpleNamespace(chunked_prefill_size=chunk),
+                ),
+                patch.object(kernels, "mhc_pre") as project,
+            ):
+                kernels.prewarm_mhc_pre(
+                    template,
+                    None,
+                    None,
+                    None,
+                    RMS_EPS,
+                    EPS,
+                    EPS,
+                    2.0,
+                    ITERS,
+                    n_splits=1,
+                    n_splits_pre=32,
+                    norm_weight=None,
+                    norm_eps=None,
+                )
+                self.assertEqual(
+                    [call.args[0].shape[0] for call in project.call_args_list], expected
+                )
+
     def test_upstream_guard_avoids_tf32_parts(self):
         from sglang.srt.hardware_backend.sail.attention import (
             ppu_mhc_prenorm_hooks as hooks,
