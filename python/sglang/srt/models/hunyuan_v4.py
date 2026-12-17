@@ -36,7 +36,7 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV2MLP,
     DeepseekV2MoE,
 )
-from sglang.srt.runtime_context import get_parallel, get_stream
+from sglang.srt.runtime_context import get_parallel, get_stream, get_platform
 from sglang.srt.utils import BumpAllocator, get_device_capability, is_cuda
 
 logger = logging.getLogger(__name__)
@@ -794,7 +794,7 @@ class HYV4ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 )
                 if name.endswith((".hc_fn", ".hc_head_fn")):
                     name += ".weight"
-                if name.endswith(".weight_scale"):
+                if name.endswith(".weight_scale") and not get_platform().is_sail:
                     name += "_inv"
                 yield name, loaded_weight
 
