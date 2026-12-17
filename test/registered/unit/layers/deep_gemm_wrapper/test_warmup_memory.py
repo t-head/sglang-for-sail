@@ -287,9 +287,7 @@ class TestWarmupMemory(CustomTestCase):
             for name in ("empty", "ones", "zeros", "full", "randint"):
                 factory = getattr(torch, name)
                 stack.enter_context(
-                    patch.object(
-                        torch, name, side_effect=_allocate_on_meta(factory)
-                    )
+                    patch.object(torch, name, side_effect=_allocate_on_meta(factory))
                 )
             for kernel_type in fused_kernels:
                 align_shapes.clear()
@@ -311,11 +309,7 @@ class TestWarmupMemory(CustomTestCase):
                     top_k=top_k,
                 )
                 allocated_bytes = _storage_bytes(
-                    *(
-                        t
-                        for t in vars(executor).values()
-                        if isinstance(t, torch.Tensor)
-                    )
+                    *(t for t in vars(executor).values() if isinstance(t, torch.Tensor))
                 )
                 self.assertGreaterEqual(budget_gib * (1 << 30), allocated_bytes)
                 executor.execute(m)
