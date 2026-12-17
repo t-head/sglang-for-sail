@@ -29,7 +29,6 @@ from sglang.srt.layers.quantization.gptq import (
 )
 from sglang.srt.layers.quantization.humming import HummingConfig
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4Config
-from sglang.srt.layers.quantization.mixed_precision_w4 import MixedPrecisionW4Config
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -52,19 +51,16 @@ from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_device_sm,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_mps,
     is_npu,
-    is_sail,
     is_xpu,
 )
 
 _is_gfx95_supported = is_gfx95_supported()
-_is_sail_sm89_or_newer = is_sail() and get_device_sm() >= 89
 
 # Base quantization methods
 BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
@@ -98,9 +94,6 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "humming": HummingConfig,
     "mxfp_w4a8": Mxfp4W4A8Config,
 }
-
-if not _is_sail_sm89_or_newer:
-    BASE_QUANTIZATION_METHODS["mixed_precision_w4"] = MixedPrecisionW4Config
 
 
 # On XPU the OCP-MoE `Mxfp4Config` path is served by the sgl-kernel-xpu grouped
@@ -178,17 +171,18 @@ CPU_QUANTIZATION_METHODS = {
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 
-def validate_quantization_platform(quantization: str) -> None:
-    """Explain platform exclusions before the generic registry lookup."""
-    if quantization == "mixed_precision_w4" and _is_sail_sm89_or_newer:
+def validate_removed_quantization(quantization: str) -> None:
+    """Explain retired quantization methods before the generic registry lookup."""
+    if quantization == "mixed_precision_w4":
         raise ValueError(
-            "The acext-based mixed_precision_w4 quantization method is not "
-            "supported on PPU SM89 or newer."
+            "The acext-based mixed_precision_w4 quantization method has been "
+            "removed. Use the DeepGEMM-based w4a8_int8 quantization method "
+            "instead."
         )
 
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
-    validate_quantization_platform(quantization)
+    validate_removed_quantization(quantization)
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "

@@ -6,7 +6,7 @@
 # The upstream cherry-pick only shipped the NPU-specific
 # NPUCompressedTensorsW8A8Int8DynamicMoE; on PPU/CUDA the dynamic-token
 # W8A8 MoE branch raised NotImplementedError.  This file adds a portable
-# (Triton / DeepGEMM / acext) counterpart validated on PPU GLM-5.3-Flash
+# (Triton / DeepGEMM) counterpart validated on PPU GLM-5.3-Flash
 # INT8 W8A8 MoE workloads.
 #
 # API drift from v0.5.18 → v0.5.21:
@@ -184,21 +184,13 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
                 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             ):
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
-            elif _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
-                moe_runner_backend = MoeRunnerBackend.ACEXT
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
-        if moe_runner_backend.is_acext():
-            import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401
         if moe_runner_backend.is_deep_gemm():
             import sglang.srt.layers.moe.moe_runner.ppu_deepgemm_moe  # noqa: F401
 
-        if (
-            moe_runner_backend.is_acext()
-            or moe_runner_backend.is_triton()
-            or moe_runner_backend.is_deep_gemm()
-        ):
+        if moe_runner_backend.is_triton() or moe_runner_backend.is_deep_gemm():
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         else:
             # Fall back to triton for any unsupported auto-resolved backend.

@@ -17,9 +17,8 @@ export CUDA_VISIBLE_DEVICES=$card
 # export FUSEDMOE_DIVERSE_RATIO=0.1
 
 # export CUDA_LAUNCH_BLOCKING=1
-# export USE_ACEXT_CUDA=1
 export SGLANG_SAIL_FUSEDMOE_OPT=1
-# optimal_moe, reference_fused_moe, reference_acext_impl, actual_fused_moe
+# optimal_moe, reference_fused_moe, actual_fused_moe
 func_opts="--func actual_fused_moe"
 # base_opts="--num-tokens 192 --num-experts 160 --topk 6 --immediate-size 208 --hidden-size 5120 --dtype bfloat16"
 # base_opts="--num-tokens 200 --num-experts 160 --topk 6 --immediate-size 208 --hidden-size 5120 --dtype float16"

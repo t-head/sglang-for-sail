@@ -2314,7 +2314,7 @@ class ModelConfig:
         # Deferred: the registry imports every quantization method's kernels.
         from sglang.srt.layers.quantization import (
             QUANTIZATION_METHODS,
-            validate_quantization_platform,
+            validate_removed_quantization,
         )
 
         supported_quantization = [*QUANTIZATION_METHODS]
@@ -2471,7 +2471,7 @@ class ModelConfig:
                     )
 
         if self.quantization is not None:
-            validate_quantization_platform(self.quantization)
+            validate_removed_quantization(self.quantization)
             if self.quantization not in supported_quantization:
                 raise ValueError(
                     f"Unknown quantization method: {self.quantization}. Must "

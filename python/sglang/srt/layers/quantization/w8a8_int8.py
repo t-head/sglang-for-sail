@@ -287,7 +287,6 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
             and _is_sail
             and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and bias is None
         ):
             out = torch.empty(
                 (x_q_2d.shape[0], layer.weight.t().shape[0]),
@@ -297,14 +296,10 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             gemm_nt_i8i8bf16(
                 x_q_2d, x_scale_2d, layer.weight.t(), layer.weight_scale, out
             )
-            return out.view(*output_shape).to(out_dtype)
-
-        if _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
-            from acext import int8_gemm as acext_int8_gemm
-
-            return acext_int8_gemm(
-                x_q, layer.weight.t(), layer.weight_scale, x_scale, bias, out_dtype
-            )
+            out = out.view(*output_shape).to(out_dtype)
+            if bias is not None:
+                out = out + bias
+            return out
 
         output = int8_scaled_mm(
             x_q_2d,
@@ -473,19 +468,11 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
                 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             ):
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
-            elif _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
-                moe_runner_backend = MoeRunnerBackend.ACEXT
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
-        if moe_runner_backend.is_acext():
-            import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401 – triggers @register_fused_func
         if moe_runner_backend.is_deep_gemm():
             import sglang.srt.layers.moe.moe_runner.ppu_deepgemm_moe  # noqa: F401 – triggers @register_fused_func
-        if (
-            moe_runner_backend.is_acext()
-            or moe_runner_backend.is_triton()
-            or moe_runner_backend.is_deep_gemm()
-        ):
+        if moe_runner_backend.is_triton() or moe_runner_backend.is_deep_gemm():
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         else:
             # TODO(cwan): refactor other backends

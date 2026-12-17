@@ -2771,8 +2771,6 @@ class Envs:
     # SAIL
     SGLANG_SAIL_FUSEDMOE_OPT = EnvBool(False)
     SGLANG_SAIL_FUSEDMOE_MAX_TOKENS = EnvInt(32768)
-    SGLANG_SAIL_USE_ACEXT_CUDA = EnvBool(False)
-    SGLANG_SAIL_ACEXT_MOE_DEBUG = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
     # Route unquantized (BF16) dense GEMM to PPU DeepGEMM. DEFAULT OFF on
     # purpose: on 810E the DeepGEMM path is slower than the acblas/vendor GEMM
@@ -2913,7 +2911,14 @@ class _DeprecatedEnv:
 # ad-hoc warnings. For a rename where the old name must keep working through a
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
-_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {}
+_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SGLANG_SAIL_USE_ACEXT_CUDA": _DeprecatedEnv(
+        note="The ACEXT backend has been removed; PPU INT8/INT4 paths use DeepGEMM or Triton.",
+    ),
+    "SGLANG_SAIL_ACEXT_MOE_DEBUG": _DeprecatedEnv(
+        note="The ACEXT backend has been removed; this debug flag has no effect.",
+    ),
+}
 
 
 def _handle_deprecated_envs():

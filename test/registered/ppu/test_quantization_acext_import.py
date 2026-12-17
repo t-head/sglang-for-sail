@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import textwrap
@@ -5,6 +6,7 @@ import unittest
 
 import torch
 
+from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -14,18 +16,19 @@ register_ppu_ci(est_time=65, suite="extra-test-1-gpu-ppu")
 class TestQuantizationAcExtImport(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        if not (
-            torch.cuda.is_available()
-            and "ZW" in torch.cuda.get_device_name()
-            and torch.cuda.get_device_capability() == (8, 9)
-        ):
-            raise unittest.SkipTest("Requires a PPU M890 device")
+        super().setUpClass()
+        if not (torch.cuda.is_available() and is_sail()):
+            raise unittest.SkipTest("Requires a SAIL PPU device")
 
-    def run_isolated(self, code):
+    def run_isolated(self, code, extra_env=None):
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(
             [sys.executable, "-c", textwrap.dedent(code)],
             capture_output=True,
             text=True,
+            env=env,
             timeout=180,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -37,23 +40,29 @@ class TestQuantizationAcExtImport(CustomTestCase):
             sys.modules["acext"] = None
             from sglang.srt.layers import quantization
             assert "mixed_precision_w4" not in quantization.QUANTIZATION_METHODS
+            assert not hasattr(quantization, "MixedPrecisionW4Config")
             assert quantization.get_quantization_config("w8a8_int8").get_name() == "w8a8_int8"
             assert quantization.get_quantization_config("w4a8_int8").get_name() == "w4a8_int8"
-            assert quantization.MixedPrecisionW4Config.__name__ == "MixedPrecisionW4Config"
             assert sys.modules["acext"] is None
             """
         )
 
-    def test_http_entrypoint_imports_without_acext(self):
+    def test_http_entrypoint_and_models_import_without_acext(self):
         self.run_isolated(
             """
             import sys
             sys.modules["acext"] = None
             import sglang.srt.entrypoints.http_server
+            import sglang.srt.models.deepseek_v2
+            import sglang.srt.models.deepseek_v4
+            import sglang.srt.models.kimi_k25
+            import sglang.srt.multimodal.processors.kimi_k25
+            import sglang.srt.multimodal.processors.kimi_k3
+            assert sys.modules["acext"] is None
             """
         )
 
-    def test_acext_quantization_has_explicit_platform_error(self):
+    def test_removed_mixed_precision_w4_reports_migration_error(self):
         self.run_isolated(
             """
             import argparse
@@ -64,82 +73,102 @@ class TestQuantizationAcExtImport(CustomTestCase):
 
             sys.modules["acext"] = None
             from sglang.srt.configs.model_config import ModelConfig
+            from sglang.srt.layers.moe.utils import MoeRunnerBackend
             from sglang.srt.layers.quantization import get_quantization_config
             from sglang.srt.server_args import ServerArgs
 
             method = "mixed_precision_w4"
-            message = "acext.*mixed_precision_w4.*PPU SM89"
+            message = "mixed_precision_w4.*removed.*w4a8_int8"
             check = unittest.TestCase()
+            assert not hasattr(MoeRunnerBackend, "ACEXT")
             with check.assertRaisesRegex(ValueError, message):
                 get_quantization_config(method)
 
-            # Both CLI and checkpoint selection must reach the platform error.
+            # Checkpoint selection must report the migration error to w4a8_int8.
+            with TemporaryDirectory() as path:
+                config = ModelConfig.__new__(ModelConfig)
+                config.model_path = path
+                config.is_draft_model = False
+                config.quantization = None
+                config.hf_config = SimpleNamespace(
+                    quantization_config={"quant_method": method}
+                )
+                with check.assertRaisesRegex(ValueError, message):
+                    config._verify_quantization()
+
+            # Removed quantization methods must not stay advertised in CLI choices.
             parser = argparse.ArgumentParser()
             ServerArgs.add_cli_args(parser)
-            with TemporaryDirectory() as path:
-                args = parser.parse_args(["--model-path", path, "--quantization", method])
-                for explicit, checkpoint in (
-                    (args.quantization, None),
-                    (None, {"quant_method": method}),
-                ):
-                    config = ModelConfig.__new__(ModelConfig)
-                    config.model_path = path
-                    config.is_draft_model = False
-                    config.quantization = explicit
-                    config.hf_config = SimpleNamespace(quantization_config=checkpoint)
-                    with check.assertRaisesRegex(ValueError, message):
-                        config._verify_quantization()
+            with check.assertRaises(SystemExit):
+                parser.parse_args(["--model-path", "dummy", "--quantization", method])
             """
         )
 
-    def test_model_imports_keep_quantization_type_exports(self):
+    def test_deprecated_acext_env_vars_warn_without_failing(self):
         self.run_isolated(
             """
             import sys
+            import warnings
+
             sys.modules["acext"] = None
-            import sglang.srt.models.kimi_k25
-            import sglang.srt.multimodal.processors.kimi_k25
-            import sglang.srt.multimodal.processors.kimi_k3
-            from sglang.srt.layers.quantization.mixed_precision_w4 import W4AInt8MoEMethod
-            try:
-                W4AInt8MoEMethod(None)
-            except ValueError as error:
-                assert "acext" in str(error) and "PPU SM89" in str(error), str(error)
-            else:
-                raise AssertionError("Unsupported acext MoE method was accepted")
-            """
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                from sglang.srt.environ import Envs, _DEPRECATED_ENVS
+
+            messages = [str(w.message) for w in caught]
+            for name in ("SGLANG_SAIL_USE_ACEXT_CUDA", "SGLANG_SAIL_ACEXT_MOE_DEBUG"):
+                assert name in _DEPRECATED_ENVS, name
+                assert not hasattr(Envs, name), name
+                assert any(name in msg and "deprecated" in msg for msg in messages), messages
+            assert sys.modules["acext"] is None
+            """,
+            extra_env={
+                "SGLANG_SAIL_USE_ACEXT_CUDA": "1",
+                "SGLANG_SAIL_ACEXT_MOE_DEBUG": "1",
+            },
         )
 
-    def test_legacy_ppu_import_registry_and_moe_construction(self):
-        for sm in (75, 80):
-            with self.subTest(sm=sm):
-                self.run_isolated(
-                    f"""
-                    import importlib
-                    import sys
-                    import types
-                    from unittest.mock import patch
-                    sys.modules["acext"] = None
-                    from sglang.srt.layers import quantization
-                    from sglang.srt import utils
-                    from sglang.srt.layers.quantization import mixed_precision_w4 as w4
-                    from sglang.srt.utils import device
+    def test_w8a8_int8_dense_bias_uses_deepgemm_without_acext(self):
+        self.run_isolated(
+            """
+            import sys
+            from types import SimpleNamespace
+            from unittest.mock import patch
 
-                    acext = types.ModuleType("acext")
-                    sys.modules["acext"] = acext
-                    # W4 imports from device directly, the registry uses the re-export.
-                    with (
-                        patch.object(device, "get_device_sm", return_value={sm}),
-                        patch.object(utils, "get_device_sm", return_value={sm}),
-                    ):
-                        importlib.reload(w4)
-                        importlib.reload(quantization)
-                        assert w4.acext is acext
-                        config_cls = quantization.get_quantization_config("mixed_precision_w4")
-                        assert config_cls is w4.MixedPrecisionW4Config
-                        w4.W4AInt8MoEMethod(config_cls())
-                    """
-                )
+            import torch
+
+            sys.modules["acext"] = None
+            from sglang.srt.environ import envs
+            from sglang.srt.layers.quantization import w8a8_int8
+
+            def fake_gemm(a, a_scale, b, b_scale, out):
+                out.fill_(2.0)
+
+            layer = SimpleNamespace(
+                weight=torch.zeros((4, 3), dtype=torch.int8),
+                weight_scale=torch.ones((3, 1), dtype=torch.float32),
+            )
+            x_q = torch.zeros((2, 4), dtype=torch.int8)
+            x_scale = torch.ones((2, 1), dtype=torch.float32)
+            bias = torch.tensor([1.0, 2.0, 3.0], dtype=torch.bfloat16)
+
+            with (
+                envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
+                patch.object(w8a8_int8, "_is_sail", True),
+                patch.object(w8a8_int8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(w8a8_int8, "gemm_nt_i8i8bf16", side_effect=fake_gemm) as gemm,
+            ):
+                method = w8a8_int8.W8A8Int8LinearMethod(w8a8_int8.W8A8Int8Config({}))
+                out_no_bias = method.apply(layer, (x_q, x_scale, torch.bfloat16), bias=None)
+                out_with_bias = method.apply(layer, (x_q, x_scale, torch.bfloat16), bias=bias)
+
+            assert gemm.call_count == 2
+            assert torch.equal(out_no_bias, torch.full((2, 3), 2.0, dtype=torch.bfloat16))
+            expected_bias = torch.tensor([[3.0, 4.0, 5.0], [3.0, 4.0, 5.0]], dtype=torch.bfloat16)
+            assert torch.equal(out_with_bias, expected_bias)
+            assert sys.modules["acext"] is None
+            """
+        )
 
 
 if __name__ == "__main__":
