@@ -74,7 +74,8 @@ from sglang.srt.models.step3p7 import (
     step3p7_vision_weight_name,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+from sglang.srt.utils.device import is_sail
 
 
 class Step5RMSNorm(GemmaRMSNorm):
@@ -144,6 +145,7 @@ class Step5Indexer(nn.Module):
         self.region_size = region_size
         self.topk = topk
         self.index_head_dim = index_head_dim
+        self.register_buffer("packed_projection", None, persistent=False)
         self.num_heads = num_index_heads // index_tp_size
         self.weight_scale = self.num_heads**-0.5
         self.sparse_indexer_q = ColumnParallelLinear(
@@ -199,6 +201,36 @@ class Step5Indexer(nn.Module):
             index_head_dim, eps=eps, dtype=torch.bfloat16
         )
 
+    @torch.no_grad()
+    def pack_projections(self):
+        projections = (
+            self.sparse_indexer_q,
+            self.sparse_indexer_k,
+            self.sparse_indexer_z,
+            self.sparse_indexer_w,
+        )
+        if not all(
+            type(proj) in (ReplicatedLinear, ColumnParallelLinear)
+            and proj.weight.is_cuda
+            and proj.weight.dtype == torch.bfloat16
+            and proj.weight.is_contiguous()
+            and not proj._forward_hooks
+            and not proj._forward_pre_hooks
+            for proj in projections
+        ):
+            self.packed_projection = None
+            return
+        # Keep registered parameter views live for partial checkpoint updates.
+        if self.packed_projection is None:
+            self.packed_projection = torch.cat([proj.weight for proj in projections])
+        offset = 0
+        for proj in projections:
+            view = self.packed_projection.narrow(0, offset, proj.weight.shape[0])
+            if view.data_ptr() != proj.weight.data_ptr():
+                view.copy_(proj.weight)
+                proj.weight.data = view
+            offset += view.shape[0]
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -206,10 +238,17 @@ class Step5Indexer(nn.Module):
         metadata: Step5IndexerMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tokens = hidden_states.shape[0]
-        index_q, _ = self.sparse_indexer_q(hidden_states)
-        index_key, _ = self.sparse_indexer_k(hidden_states)
-        compression_logits, _ = self.sparse_indexer_z(hidden_states)
-        index_weights, _ = self.sparse_indexer_w(hidden_states)
+        if self.packed_projection is not None and hidden_states.dtype == torch.bfloat16:
+            projected = F.linear(hidden_states, self.packed_projection)
+            d = self.index_head_dim
+            index_q, index_key, compression_logits, index_weights = projected.split(
+                (self.num_heads * d, d, d, self.num_heads), dim=-1
+            )
+        else:
+            index_q, _ = self.sparse_indexer_q(hidden_states)
+            index_key, _ = self.sparse_indexer_k(hidden_states)
+            compression_logits, _ = self.sparse_indexer_z(hidden_states)
+            index_weights, _ = self.sparse_indexer_w(hidden_states)
         index_weights = index_weights.float() * self.weight_scale
         index_q = index_q.view(tokens, self.num_heads, self.index_head_dim)
         index_key = index_key.view(tokens, 1, self.index_head_dim)
@@ -944,6 +983,10 @@ class Step5ForCausalLM(nn.Module):
         return set(loaded_shards)
 
     def post_load_weights(self) -> None:
+        if is_sail() and not get_exec().deterministic.enable_deterministic_inference:
+            for module in self.modules():
+                if isinstance(module, Step5Indexer):
+                    module.pack_projections()
         self._checkpoint_loaded = True
 
 
