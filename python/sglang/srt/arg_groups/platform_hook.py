@@ -83,6 +83,9 @@ def handle_ppu_backends(server_args: Any):
     # Disable DeepSeek-V4 topk_v2 on PPU by default.
     if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
         envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+    # Enable fused inverse RoPE + FP8 wo_a quantization on PPU by default.
+    if not envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.is_set():
+        envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.set(True)
     # K3's Blackwell-specific fused paths cannot run on PPU. Keep the
     # flags false so an explicit environment setting cannot re-enable them.
     for field in (

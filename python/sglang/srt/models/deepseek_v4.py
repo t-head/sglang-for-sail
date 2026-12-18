@@ -1612,10 +1612,15 @@ class MQALayer(MqaAttentionBase):
             and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
             and can_use_fused_wo_a(self.n_local_groups, self.o_lora_rank)
         )
+        _sail_block128_wo_a = (
+            _is_sail
+            and isinstance(self.wo_a.quant_method, Fp8LinearMethod)
+            and getattr(self.quant_config, "weight_block_size", None) == [128, 128]
+        )
         self.use_fused_rope_quant = (
             envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.get()
             and self.wo_a_fp8
-            and _FP8_WO_A_UE8M0
+            and (_FP8_WO_A_UE8M0 or _sail_block128_wo_a)
             and not _is_npu
             and not _is_hip
             and self.qk_rope_head_dim == 64
@@ -3310,14 +3315,37 @@ class MQALayer(MqaAttentionBase):
                 if isinstance(self.wo_a.quant_method, Fp8LinearMethod) and (
                     self.quant_config.weight_block_size is not None
                 ):
-                    o_fp8, o_s = sglang_per_token_group_quant_fp8(
-                        o.reshape(T * G, D).contiguous(),
-                        group_size=128,
-                    )
+                    if fuse_rope_quant:
+                        o_fp8, o_s = (
+                            sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
+                                o, self.freqs_cis, positions, scale_ue8m0=False
+                            )
+                        )
+                    elif (
+                        not torch.compiler.is_compiling()
+                        and self.quant_config.weight_block_size == [128, 128]
+                        and (T * G <= 1024 or not o.is_contiguous())
+                        and D % 128 == 0
+                        and o.dtype in (torch.bfloat16, torch.float16)
+                        and o.stride(-1) == 1
+                        and o.stride(1) == D
+                        and o.stride(0) % 8 == 0
+                        and o.data_ptr() % 16 == 0
+                    ):
+                        o_fp8, o_s = sglang_per_token_group_quant_fp8_dsv4_wo_a(
+                            o, scale_ue8m0=False
+                        )
+                    else:
+                        o_fp8, o_s = sglang_per_token_group_quant_fp8(
+                            o.reshape(T * G, D).contiguous(),
+                            group_size=128,
+                        )
+                        o_fp8 = o_fp8.view(T, G, D)
+                        o_s = o_s.view(T, G, -1)
                     output = torch.empty(T, G, R, device=o.device, dtype=torch.bfloat16)
                     deep_gemm.fp8_einsum(
                         "bhr,hdr->bhd",
-                        (o_fp8.view(T, G, D), o_s.view(T, G, -1)),
+                        (o_fp8, o_s),
                         (
                             self.wo_a.weight.view(G, R, D),
                             self.wo_a.weight_scale_inv.data.view(G, R // 128, D // 128),
