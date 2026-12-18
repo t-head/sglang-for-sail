@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import indent
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -60,6 +61,7 @@ from recipe_cluster_diagnostics import (
     diagnostic_codes,
     recent_failures,
 )
+from recipe_publish import _performance_contract
 from recipe_publish import main as publish_recipe
 from recipe_publish import publish, validate, validate_legacy
 from recipe_report import legacy_result
@@ -76,6 +78,20 @@ from recipe_runner import (
     run_light_perf,
 )
 from recipe_select import cluster_width, select
+from test_recipe_pd_config import (
+    FIXTURE_STAGE,
+    FIXTURE_STAGES,
+)
+from test_recipe_pd_config import GOLDEN as PERFORMANCE_GOLDEN
+from test_recipe_pd_config import (
+    INVALID_LENGTHS,
+    INVALID_WORKLOAD_VALUES,
+)
+from test_recipe_pd_config import POLICY as PERFORMANCE_POLICY
+from test_recipe_pd_config import (
+    performance_fixture_golden,
+)
+from test_recipe_pd_config import replace as replace_fixture_value
 from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
@@ -1061,6 +1077,24 @@ def fast_result():
 
 
 class RecipeContractTest(unittest.TestCase):
+    def test_isolated_cli_loads_shared_performance_contract(self):
+        scripts = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as cwd:
+            for name, flags in (
+                ("ppu_recipe.py", ["-I", "-B"]),
+                ("recipe_publish.py", ["-I", "-S", "-B"]),
+            ):
+                with self.subTest(script=name):
+                    result = subprocess.run(
+                        [sys.executable, *flags, str(scripts / name), "--help"],
+                        cwd=cwd,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("usage:", result.stdout)
+
     def test_e2e_perf_rejects_case_id_before_policy_resolution(self):
         policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
         recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
@@ -1144,11 +1178,11 @@ class RecipeContractTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validate_policy_structure(policy, context=str(path))
 
-    def test_e2e_selector_preserves_four_node_allocation_and_failure_entries(self):
+    def test_e2e_selector_returns_single_node_allocation_and_failure_entries(self):
         model = "deepseek-v4.1-flash-1017"
         self.assertEqual(
             select("e2e_perf", model, hardware="zhenwu_m890"),
-            {"include": [{"model": model, "ppu_count": 8, "nnodes": 4}]},
+            {"include": [{"model": model, "ppu_count": 8}]},
         )
         policy_path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
         policy = _load_yaml(policy_path)
@@ -2095,56 +2129,89 @@ class RecipeContractTest(unittest.TestCase):
 
 
 class RunEvidenceTest(unittest.TestCase):
-    def performance_result(self):
+    performance_policy = """\
+recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml
+hardware: zhenwu_m890
+tiers:
+  e2e_perf:
+    pd:
+      nodes:
+        pd-0: {rank: 0, devices: 8}
+""" + indent(FIXTURE_STAGES, "    ")
+
+    def performance_result(self, policy=None, golden=None):
+        if policy is None:
+            policy = self.performance_policy
+        if golden is None:
+            golden = performance_fixture_golden()
+        tier = yaml.safe_load(policy)["tiers"]["e2e_perf"]
         result = fast_result()
         result.pop("layer_override")
         result.pop("sse_verified")
-        golden = json.loads(
-            (
-                REPO_ROOT
-                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-            ).read_text()
-        )
-        stage_id, reference = next(iter(golden["performance"].items()))
         result.update(
             model="deepseek-v4.1-flash-1017",
             tier="e2e_perf",
             collection="e2e_perf",
-            ppu_count=32,
+            ppu_count=8,
             bench_s=15,
             performance=[
                 {
                     "id": stage_id,
-                    "concurrency": 128,
-                    "requests": 1280,
-                    "repeat": 1,
+                    "concurrency": concurrency,
+                    "requests": reference["workload"]["request_count"],
+                    "repeat": repeat,
                     "workload": copy.deepcopy(reference["workload"]),
                     "metrics": {
                         key: rule["value"] for key, rule in reference["metrics"].items()
                     },
                     "golden_passed": True,
                 }
+                for stage in tier["stages"]
+                for stage_id in (stage["id"],)
+                for reference in (golden["performance"][stage_id],)
+                for concurrency in stage["concurrencies"]
+                for repeat in range(1, stage["repeats"] + 1)
             ],
         )
         return result
 
-    def validate_performance_policy(self, result, policy_text, golden=None):
-        policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        golden_path = (
-            REPO_ROOT
-            / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-        )
+    @contextlib.contextmanager
+    def performance_contract_fixture(self, policy_text=None, golden=None):
+        if policy_text is None:
+            policy_text = self.performance_policy
+        if golden is None:
+            golden = performance_fixture_golden()
         read = Path.read_text
 
         def patched(path, *args, **kwargs):
-            if path == policy_path:
+            if path == PERFORMANCE_POLICY:
                 return policy_text
-            if path == golden_path and golden is not None:
+            if path == PERFORMANCE_GOLDEN:
                 return json.dumps(golden)
             return read(path, *args, **kwargs)
 
         with patch.object(Path, "read_text", patched):
+            yield
+
+    def validate_performance_policy(self, result, policy_text=None, golden=None):
+        with self.performance_contract_fixture(policy_text, golden):
             validate(result)
+
+    def test_checked_in_performance_policy_and_golden(self):
+        stages = yaml.safe_load(PERFORMANCE_POLICY.read_text())["tiers"]["e2e_perf"][
+            "stages"
+        ]
+        _, expected, golden, _ = _performance_contract(PERFORMANCE_POLICY)
+        self.assertEqual(set(golden), {stage["id"] for stage in stages})
+        self.assertEqual(
+            expected,
+            {
+                (stage["id"], concurrency, stage["request_count"], repeat)
+                for stage in stages
+                for concurrency in stage["concurrencies"]
+                for repeat in range(1, stage["repeats"] + 1)
+            },
+        )
 
     def test_publication_cli_preserves_tier_specific_size_limits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2194,6 +2261,7 @@ class RunEvidenceTest(unittest.TestCase):
                                 ),
                                 contextlib.redirect_stdout(io.StringIO()),
                                 contextlib.redirect_stderr(stderr),
+                                self.performance_contract_fixture(),
                             ):
                                 status = publish_recipe()
                             self.assertEqual(
@@ -2266,7 +2334,7 @@ class RunEvidenceTest(unittest.TestCase):
 
     def test_performance_publication_rechecks_workload_and_golden(self):
         result = self.performance_result()
-        validate(result)
+        self.validate_performance_policy(result)
         for field, value in (
             ("requests", 128),
             ("concurrency", 1),
@@ -2278,14 +2346,14 @@ class RunEvidenceTest(unittest.TestCase):
                 changed = copy.deepcopy(result)
                 changed["performance"][0][field] = value
                 with self.assertRaises(ValueError):
-                    validate(changed)
+                    self.validate_performance_policy(changed)
         for metric in result["performance"][0]["metrics"]:
             for value in (float("nan"), 0, -1):
                 with self.subTest(metric=metric, value=value):
                     changed = copy.deepcopy(result)
                     changed["performance"][0]["metrics"][metric] = value
                     with self.assertRaises(ValueError):
-                        validate(changed)
+                        self.validate_performance_policy(changed)
         for field, value in (
             ("ppu_count", 16),
             ("performance", []),
@@ -2294,11 +2362,11 @@ class RunEvidenceTest(unittest.TestCase):
             ("private_retention", False),
         ):
             with self.subTest(field=field), self.assertRaises(ValueError):
-                validate({**result, field: value})
+                self.validate_performance_policy({**result, field: value})
         changed = copy.deepcopy(result)
-        changed["performance"][0]["metrics"]["ttft_mean_ms"] *= 1.2
-        with self.assertRaisesRegex(ValueError, "golden gate failed"):
-            validate(changed)
+        changed["performance"][0]["metrics"].pop("ttft_mean_ms")
+        with self.assertRaisesRegex(ValueError, "invalid performance metrics"):
+            self.validate_performance_policy(changed)
         with (
             patch(
                 "recipe_publish._performance_contract",
@@ -2338,10 +2406,7 @@ class RunEvidenceTest(unittest.TestCase):
             (("timeout_s",), 1800),
         ):
             changed = copy.deepcopy(result)
-            workload = changed["performance"][0]["workload"]
-            for key in path[:-1]:
-                workload = workload[key]
-            workload[path[-1]] = value
+            replace_fixture_value(changed["performance"][0]["workload"], path, value)
             for outcome in ("pass", "fail"):
                 changed["outcome"] = outcome
                 if outcome == "fail":
@@ -2350,16 +2415,14 @@ class RunEvidenceTest(unittest.TestCase):
                     self.subTest(path=path, value=value, outcome=outcome),
                     self.assertRaises(ValueError),
                 ):
-                    validate(changed)
+                    self.validate_performance_policy(changed)
         changed = copy.deepcopy(result)
         changed["performance"][0].pop("workload")
         with self.assertRaises(ValueError):
-            validate(changed)
+            self.validate_performance_policy(changed)
 
     def test_performance_budget_and_repeat_coverage(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
+        original = self.performance_policy
         result = self.performance_result()
         self.validate_performance_policy(
             result, original.replace("timeout_s: 1800", "timeout_s: 1801")
@@ -2368,11 +2431,11 @@ class RunEvidenceTest(unittest.TestCase):
             result,
             original.replace("concurrencies: [128]", "concurrencies:\n          - 128"),
         )
-        policy = original.replace("repeats: 1", "repeats: 2")
+        policy = original.replace("repeats: 1", "repeats: 2", 1)
         with self.assertRaisesRegex(ValueError, "lacks configured samples"):
             self.validate_performance_policy(result, policy)
-        result["performance"].append(
-            {**copy.deepcopy(result["performance"][0]), "repeat": 2}
+        result["performance"].insert(
+            1, {**copy.deepcopy(result["performance"][0]), "repeat": 2}
         )
         self.validate_performance_policy(result, policy)
         result["performance"][1]["repeat"] = 1
@@ -2380,13 +2443,7 @@ class RunEvidenceTest(unittest.TestCase):
             self.validate_performance_policy(result, policy)
 
     def test_performance_policy_changes_require_matching_golden_and_samples(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
-        golden_path = (
-            REPO_ROOT
-            / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-        )
+        original = self.performance_policy
         for path, before, after, value in (
             (("request_count",), "request_count: 1280", "request_count: 1281", 1281),
             (("seed",), "seed: 42", "seed: 43", 43),
@@ -2399,21 +2456,19 @@ class RunEvidenceTest(unittest.TestCase):
             (
                 ("input", "prefix_length"),
                 "prefix_length: 99328",
-                "prefix_length: 99327",
-                99327,
+                "prefix_length: 99264",
+                99264,
             ),
         ):
             result = self.performance_result()
             policy = original.replace(before, after)
-            golden = json.loads(golden_path.read_text())
+            golden = performance_fixture_golden()
             sample = result["performance"][0]
             for workload in (
                 sample["workload"],
                 golden["performance"][sample["id"]]["workload"],
             ):
-                for key in path[:-1]:
-                    workload = workload[key]
-                workload[path[-1]] = value
+                replace_fixture_value(workload, path, value)
             if path == ("request_count",):
                 sample["requests"] = value
             with self.subTest(path=path):
@@ -2428,57 +2483,54 @@ class RunEvidenceTest(unittest.TestCase):
                     )
 
     def test_performance_total_sample_limit_and_concurrency_coverage(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
-        golden = json.loads(
-            (
-                REPO_ROOT
-                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-            ).read_text()
+        golden = performance_fixture_golden()
+        reference = golden["performance"][FIXTURE_STAGE]
+        golden["performance"]["bench-extra"] = copy.deepcopy(reference)
+        concurrencies = [1, 2, 4, 8, 128]
+        reference["workload"]["concurrencies"] = concurrencies
+        extra = indent(FIXTURE_STAGES.split("\n", 1)[1], "    ").replace(
+            FIXTURE_STAGE, "bench-extra"
         )
-        result = self.performance_result()
-        sample = result["performance"][0]
-        concurrencies = [1, 2, 4, 128]
-        sample["workload"]["concurrencies"] = concurrencies
-        golden["performance"][sample["id"]]["workload"]["concurrencies"] = concurrencies
-        policy = original.replace(
-            "concurrencies: [128]", "concurrencies: [1, 2, 4, 128]"
-        ).replace("repeats: 1", "repeats: 8")
-        result["performance"] = [
-            {**copy.deepcopy(sample), "concurrency": concurrency, "repeat": repeat}
-            for concurrency in concurrencies
-            for repeat in range(1, 9)
-        ]
+        policy = self.performance_policy.replace(
+            "concurrencies: [128]", f"concurrencies: {concurrencies}"
+        ).replace("repeats: 1", "repeats: 6") + extra.replace(
+            "repeats: 1", "repeats: 2"
+        )
+        result = self.performance_result(policy, golden)
+        self.assertEqual(len(result["performance"]), 32)
         self.validate_performance_policy(result, policy, golden)
         with self.assertRaisesRegex(ValueError, "invalid performance sample count"):
             self.validate_performance_policy(
-                result, policy.replace("repeats: 8", "repeats: 9"), golden
+                result, policy.replace("repeats: 2", "repeats: 3"), golden
             )
-        result["performance"].pop()
+        del result["performance"][0]
         with self.assertRaisesRegex(ValueError, "lacks configured samples"):
             self.validate_performance_policy(result, policy, golden)
 
-    def test_performance_publication_absolute_latency_and_throughput_gates(self):
+    def test_performance_publication_directional_latency_and_throughput_gates(self):
         result = self.performance_result()
-        metrics = result["performance"][0]["metrics"]
-        metrics.update(ttft_mean_ms=3000.0, tpot_mean_ms=30.0)
-        validate(result)
+        sample = result["performance"][0]
+        sample["metrics"].update(ttft_mean_ms=3000, tpot_mean_ms=30)
+        policy = self.performance_policy
+        golden = performance_fixture_golden()
+        rules = golden["performance"][sample["id"]]["metrics"]
+        for metric, limit in (("ttft_mean_ms", 3000), ("tpot_mean_ms", 30)):
+            rules[metric]["max_value"] = limit
+        self.validate_performance_policy(result, policy, golden)
         for metric in ("ttft_mean_ms", "tpot_mean_ms"):
             changed = copy.deepcopy(result)
             changed["performance"][0]["metrics"][metric] += 0.01
-            with (
-                self.subTest(metric=metric),
-                self.assertRaisesRegex(ValueError, "golden gate failed"),
-            ):
-                validate(changed)
+            with self.subTest(metric=metric):
+                self.validate_performance_policy(changed)
+                with self.assertRaisesRegex(ValueError, "golden gate failed"):
+                    self.validate_performance_policy(changed, policy, golden)
         changed = copy.deepcopy(result)
         metrics = changed["performance"][0]["metrics"]
-        metrics["output_throughput"] *= 0.86
+        metrics["output_throughput"] *= 0.85
         metrics["output_throughput_per_ppu"] = (
             metrics["output_throughput"] / changed["ppu_count"]
         )
-        validate(changed)
+        self.validate_performance_policy(changed)
         metrics["output_throughput"] = (
             result["performance"][0]["metrics"]["output_throughput"] * 0.84
         )
@@ -2486,21 +2538,21 @@ class RunEvidenceTest(unittest.TestCase):
             metrics["output_throughput"] / changed["ppu_count"]
         )
         with self.assertRaisesRegex(ValueError, "golden gate failed"):
-            validate(changed)
+            self.validate_performance_policy(changed)
 
     def test_performance_policy_rejects_ambiguous_allocation_and_stages(self):
-        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        original = policy.read_text()
-        read_text = Path.read_text
+        original = self.performance_policy
+        result = self.performance_result()
+        node = "pd-0: {rank: 0, devices: 8}"
         for before, after in (
-            ("prefill-0: {rank: 0, devices: 8}", 'prefill-0: {rank: 0, devices: "8"}'),
-            ("prefill-0: {rank: 0, devices: 8}", "prefill-0: {rank: 0, devices: 8.5}"),
-            ("prefill-1: {rank: 1, devices: 8}", "prefill-0: {rank: 1, devices: 8}"),
-            ("prefill-1: {rank: 1, devices: 8}", "prefill-1: {rank: 0, devices: 8}"),
-            ("decode-1: {rank: 3, devices: 8}", "decode-1: {rank: 4, devices: 8}"),
+            (node, 'pd-0: {rank: 0, devices: "8"}'),
+            (node, "pd-0: {rank: 0, devices: 8.5}"),
+            (node, f"{node}\n        pd-0: {{rank: 1, devices: 8}}"),
+            (node, f"{node}\n        pd-1: {{rank: 0, devices: 8}}"),
+            (node, "pd-0: {rank: 1, devices: 8}"),
             (
-                "- id: bench-100k-1k-c128-prefix97",
-                "- kind: bench\n        id: bench-100k-1k-c128-prefix97",
+                f"- id: {FIXTURE_STAGE}",
+                f"- kind: bench\n        id: {FIXTURE_STAGE}",
             ),
             (
                 "concurrencies: [128]",
@@ -2516,65 +2568,55 @@ class RunEvidenceTest(unittest.TestCase):
             ("  e2e_perf:\n", "  e2e_perf: {}\n  e2e_perf:\n"),
             ("request_count: 1280", "request_count: 1280\n          seed: 43"),
             ("ignore_eos: true", "ignore_eos: true\n        cache_mode: extra"),
-            ("engine: sglang_bench", 'engine: "sglang_bench"garbage'),
+            ("engine: sglang_chat_bench", 'engine: "sglang_chat_bench"garbage'),
             (
-                "- id: bench-100k-1k-c128-prefix97",
-                '- id: "bench-100k-1k-c128-prefix97"garbage',
+                f"- id: {FIXTURE_STAGE}",
+                f'- id: "{FIXTURE_STAGE}"garbage',
             ),
         ):
-            changed = original.replace(before, after)
-            self.assertNotEqual(changed, original)
-            with (
-                self.subTest(after=after),
-                patch.object(
-                    Path,
-                    "read_text",
-                    autospec=True,
-                    side_effect=lambda path, *args, **kwargs: (
-                        changed if path == policy else read_text(path, *args, **kwargs)
-                    ),
-                ),
-                self.assertRaises(ValueError),
-            ):
-                validate(self.performance_result())
+            with self.subTest(after=after):
+                changed = original.replace(before, after)
+                self.assertNotEqual(changed, original)
+                with self.assertRaises(ValueError):
+                    self.validate_performance_policy(result, changed)
 
     def test_performance_policy_rejects_malformed_workload_values(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
+        original = self.performance_policy
         result = self.performance_result()
-        for key, current, values in (
-            ("input_length", "102400", ("0", "1048577", "true", '"102400"')),
-            ("output_length", "1024", ("0", "1024.0", "NaN")),
-            ("prefix_length", "99328", ("0", "102401", "true")),
-            ("range_ratio", "1.0", ("0.5", "NaN", "true", '"1.0"')),
+        workload = result["performance"][0]["workload"]
+        fields = {**workload, **workload["input"], "timeout_s": 1800, "repeats": 1}
+        cases = [
+            (path[-1], tuple(map(json.dumps, values)), error)
+            for path, values, error in INVALID_WORKLOAD_VALUES
+        ]
+        stage_error = "invalid performance timeout or repeats"
+        cases.extend(
             (
-                "concurrencies",
-                "[128]",
-                ("[]", "[128, 128]", "[true]", "[128.0]", "[0]", "[4097]"),
-            ),
-            ("request_count", "1280", ("127", "100001", "true", '"1280"', "1280.0")),
-            ("warmup_count", "32", ("0", "100001", "true")),
-            ("seed", "42", ("-1", "4294967296", "true", "42.0")),
-            ("ignore_eos", "true", ("false", '"true"', "yes", "1")),
-            ("timeout_s", "1800", ("0", "true", "1800.0", '"1800"')),
-            ("repeats", "1", ("0", "11", "true", "1.0")),
-        ):
+                ("prefix_length", ("true",), INVALID_LENGTHS),
+                ("range_ratio", ('"1.0"',), INVALID_LENGTHS),
+                (
+                    "request_count",
+                    ('"1280"', "1280.0"),
+                    "invalid performance request_count",
+                ),
+                ("ignore_eos", ("yes", "1"), INVALID_LENGTHS),
+                ("timeout_s", ("0", "true", "1800.0", '"1800"'), stage_error),
+                ("repeats", ("0", "11", "true", "1.0"), stage_error),
+            )
+        )
+        for key, values, error in cases:
             for value in values:
-                policy = original.replace(f"{key}: {current}", f"{key}: {value}")
-                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                    self.validate_performance_policy(result, policy)
+                with self.subTest(key=key, value=value):
+                    policy = original.replace(
+                        f"{key}: {json.dumps(fields[key])}", f"{key}: {value}"
+                    )
+                    self.assertNotEqual(policy, original)
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.validate_performance_policy(result, policy)
 
     def test_performance_golden_requires_exact_workload_structure(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
-        baseline = json.loads(
-            (
-                REPO_ROOT
-                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-            ).read_text()
-        )
+        original = self.performance_policy
+        baseline = performance_fixture_golden()
         result = self.performance_result()
         stage_id = result["performance"][0]["id"]
         for field in ("workload", "metrics"):
@@ -2594,7 +2636,7 @@ class RunEvidenceTest(unittest.TestCase):
 
     def test_failed_performance_report_cannot_claim_unverified_samples(self):
         result = {**self.performance_result(), "outcome": "fail"}
-        validate(result)
+        self.validate_performance_policy(result)
         for field, value in (
             ("id", "unconfigured"),
             ("requests", 128),
@@ -2604,14 +2646,18 @@ class RunEvidenceTest(unittest.TestCase):
                 changed = copy.deepcopy(result)
                 changed["performance"][0][field] = value
                 with self.assertRaises(ValueError):
-                    validate(changed)
+                    self.validate_performance_policy(changed)
         with self.assertRaises(ValueError):
-            validate({**result, "ppu_count": 24})
-        result["performance"][0]["metrics"]["ttft_mean_ms"] *= 1.2
+            self.validate_performance_policy({**result, "ppu_count": 24})
+        metrics = result["performance"][0]["metrics"]
+        metrics["output_throughput"] *= 0.84
+        metrics["output_throughput_per_ppu"] = (
+            metrics["output_throughput"] / result["ppu_count"]
+        )
         with self.assertRaisesRegex(ValueError, "golden gate failed"):
-            validate(result)
+            self.validate_performance_policy(result)
         result["performance"][0]["golden_passed"] = False
-        validate(result)
+        self.validate_performance_policy(result)
 
     def test_performance_report_preserves_failure_without_runner_summary(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -4651,22 +4697,10 @@ exit 1
             strategy["max-parallel"],
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
         )
-        self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
-            workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
-        )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
-        )
-        self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
-            workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
-        )
-        self.assertEqual(
-            workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 195 || 360 }}",
         )
         conc_group = workflow["concurrency"]["group"]
         self.assertIn("sglang-ppu-nightly-m890", conc_group)
@@ -6178,11 +6212,12 @@ class PresetCatalogContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "--page-size mismatch"):
             validate_serving_recipe_structure(bad_dsa_kpool, context="bad_dsa_kpool")
 
-        # Non-DSA models still reject raw or omitted page-size mismatches.
-        dsv41_doc = _load_yaml(
+        # Models without a page-size override still reject raw or omitted mismatches.
+        non_dsa_pd = _load_yaml(
             REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml"
         )
-        non_dsa_pd = copy.deepcopy(dsv41_doc)
+        non_dsa_pd["model"]["model_id"] = "test/non-dsa-model"
+        non_dsa_pd["ppu"]["hf_model_id"] = "test/non-dsa-model"
         non_dsa_pd["presets"] = {
             "pd_prefill": copy.deepcopy(glm_doc["presets"]["pd_prefill"]),
             "pd_decode": copy.deepcopy(glm_doc["presets"]["pd_decode"]),
@@ -9086,6 +9121,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     scripts_dir.mkdir(parents=True)
                     for mod in (
                         "recipe_publish.py",
+                        "recipe_performance.py",
                         "recipe_diagnostics.py",
                         "unit_test_summary.py",
                     ):
@@ -9938,7 +9974,6 @@ class MultiNodeRecipeTest(unittest.TestCase):
         single = workflow["jobs"]["recipe-sanity"]
         single_810e = workflow["jobs"]["recipe-sanity-810e"]
         self.assertEqual(single["env"]["RECIPE_NNODES"], "1")
-        self.assertEqual(single["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "false")
         self.assertEqual(single_810e["env"]["RECIPE_NNODES"], "1")
         self.assertEqual(
             single_810e["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "false"
@@ -10435,6 +10470,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 "recipe_bundle.py",
                 "recipe_report.py",
                 "recipe_publish.py",
+                "recipe_performance.py",
                 "recipe_retention.py",
                 "recipe_diagnostics.py",
                 "unit_test_summary.py",
@@ -11095,7 +11131,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             hca_block = pod_text[
                 pod_text.index('if [[ -s "$hca_list_file"') : pod_text.index(
-                    "    GLOO_SOCKET_IFNAME="
+                    "    if (( nnodes > 1 )); then\n        GLOO_SOCKET_IFNAME="
                 )
             ]
 
@@ -11976,7 +12012,7 @@ const policy = req('./ppu_approval.cjs');
         )
         hca_block = pod_text[
             pod_text.index('if [[ -s "$hca_list_file"') : pod_text.index(
-                "    GLOO_SOCKET_IFNAME="
+                "    if (( nnodes > 1 )); then\n        GLOO_SOCKET_IFNAME="
             )
         ]
         with tempfile.TemporaryDirectory() as raw_root:
@@ -12224,16 +12260,6 @@ const policy = req('./ppu_approval.cjs');
                 0,
                 f"{script.name}: {res.stdout}{res.stderr}",
             )
-
-        pod_text = (REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn(
-            "if (( nnodes > 1 )); then\n"
-            '    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]\n'
-            "    printf '%s\\n' multinode_network > \"$PPU_CI_ARTIFACT_DIR/worker-phase.txt\"",
-            pod_text,
-        )
 
     @unittest.skipUnless(shutil.which("jq"), "jq is required")
     def test_hardware_filter_selector_plan_and_finish_isolation(self):
@@ -15505,6 +15531,561 @@ exit 0
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertEqual(_parse_github_output(gh_out).get("ok"), expect_ok)
                 self.assertEqual(ew.exists(), expect_exists)
+
+
+class ConfigurablePDLauncherTest(unittest.TestCase):
+    """Execute the launchers offline with the existing transport/shim patterns."""
+
+    def _prepare(self, root, **updates):
+        workspace = root / "checkout"
+        scripts = workspace / "scripts/ci/ppu"
+        shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
+        shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+        tools = root / "bin"
+        tools.mkdir()
+        source_sha = "a" * 40
+        (tools / "git").write_text(
+            '#!/bin/bash\ncase "$1" in -C) '
+            f'printf "%s\\n" "${{STUB_INFRA_SHA:-{CI_INFRA_PIN}}}";; '
+            f'*) printf "%s\\n" "${{STUB_SOURCE_SHA:-{source_sha}}}";; esac\n'
+        )
+        # No cluster command may escape to a real client during prepare.
+        (tools / "kubectl").write_text("#!/bin/bash\nexit 99\n")
+        for tool in tools.iterdir():
+            tool.chmod(0o700)
+        staging = root / "staging"
+        scratch = root / "scratch"
+        for directory in (staging, scratch):
+            directory.mkdir(mode=0o700)
+        backend = workspace / ".ppu-infra/cluster-run/scripts"
+        backend.mkdir(parents=True)
+        (backend / "stage-source.sh").write_text(
+            f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
+        )
+        (backend.parent / "action.yml").write_text(
+            "inputs:\n  execution_timeout_minutes:\n    default: ''\n"
+        )
+        # Bundle contents are checked independently; image resolution and board checks are real.
+        (scripts / "recipe_bundle.py").write_text(
+            "import sys\nif sys.argv[1] == 'checkout-digest':\n    print('"
+            + "b" * 64
+            + "')\n"
+        )
+        out = root / "gha-output"
+        env = {
+            **os.environ,
+            "PATH": f"{tools}:{Path(sys.executable).parent}:{os.environ['PATH']}",
+            "TIER": "e2e_perf",
+            "MODEL_KEY": "glm-5.3",
+            "RECIPE_PPU_COUNT": "8",
+            "RECIPE_NNODES": "1",
+            "PPU_CI_BOARD": "ZW-M890P",
+            "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+            "PPU_CI_SKIP_WHEEL_INSTALL": "true",
+            "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true",
+            "PPU_CI_RUNTIME_IMAGE_TAG": "",
+            "PPU_CI_RUNTIME_IMAGE_DIGEST": "sha256:" + "c" * 64,
+            "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang@sha256:"
+            + "c" * 64,
+            "PPU_CI_RECIPE_IMAGE_REPO": "registry.internal/team/sglang",
+            "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": "registry.internal/team/",
+            "GITHUB_WORKSPACE": str(workspace),
+            "GITHUB_OUTPUT": str(out),
+            "RUNNER_TEMP": str(root / "runner-temp"),
+            "GITHUB_RUN_ID": "77",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "PPU_CI_K8S_CONFIG_SHA256": "",
+            "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+            "PPU_CI_K8S_HOST_SCRATCH_ROOT": str(scratch),
+            "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(scratch),
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(scratch),
+            "PPU_CI_JIT_ROOT": str(root / "jit"),
+            "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+            "PPU_CI_GLM53_MODEL_REVISION": "d" * 40,
+            "PPU_CI_SOURCE_SHA": source_sha,
+        }
+        env.update(updates)
+        for key in tuple(env):
+            if env[key] is None:
+                del env[key]
+        if env["PPU_CI_SKIP_WHEEL_INSTALL"] == "false":
+            (workspace / "wheels").mkdir()
+        proc = subprocess.run(
+            ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return proc, _parse_github_output(out), env
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_prepare_configurable_pd_full_host_and_node_boundaries(self):
+        width = 8
+        for nodes in (1, 2, 3, 4, 64):
+            with (
+                self.subTest(nodes=nodes, width=width),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                proc, outputs, env = self._prepare(
+                    Path(temp).resolve(),
+                    RECIPE_NNODES=str(nodes),
+                    RECIPE_PPU_COUNT=str(width),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(outputs["ready"], "true")
+                self.assertEqual(outputs["nnodes"], "0" if nodes == 1 else str(nodes))
+                self.assertEqual(outputs["nproc_per_node"], str(width))
+                self.assertEqual(outputs["launch_mode"], "each-node")
+                self.assertEqual(outputs["node_selector"], "board-type=ZW-M890P")
+                self.assertEqual(outputs["timeout_minutes"], "330")
+                self.assertEqual(outputs["execution_timeout_minutes"], "330")
+                self.assertTrue(
+                    outputs["command"].startswith(
+                        "timeout --signal=TERM --kill-after=30s 19800s "
+                    )
+                )
+                self.assertEqual(
+                    outputs["container_options"],
+                    'privileged: true\nhost_ipc: true\nhost_network: true\nshm_size: "128Gi"',
+                )
+                worker_env = _parse_extra_env(outputs["extra_env"])
+                raw = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
+                self.assertEqual(worker_env["RECIPE_NNODES"], str(nodes))
+                self.assertEqual(worker_env["RECIPE_PPU_COUNT"], str(width))
+                self.assertEqual(worker_env["PPU_CI_RECIPE_TREE_SHA256"], "b" * 64)
+                self.assertEqual(
+                    worker_env["PPU_CI_HF_CACHE_ROOT"], env["PPU_CI_HF_CACHE_ROOT"]
+                )
+                for directory in (raw, raw / "ranks", raw / "ranks/barrier"):
+                    self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+                self.assertEqual(len(list((raw / "ranks").glob("rank-*"))), nodes - 1)
+                for rank in range(1, nodes):
+                    self.assertEqual(
+                        stat.S_IMODE(
+                            (raw / f"ranks/rank-{rank}/results").stat().st_mode
+                        ),
+                        0o700,
+                    )
+                context = json.loads(
+                    (Path(env["RUNNER_TEMP"]) / "ppu-cluster-context.json").read_text()
+                )
+                self.assertEqual(context["worker_pod_count"], nodes)
+                self.assertEqual(context["input_nnodes"], 0 if nodes == 1 else nodes)
+                self.assertEqual(context["expected_image_digest"], "sha256:" + "c" * 64)
+                self.assertFalse(
+                    (Path(env["GITHUB_WORKSPACE"]) / ".ppu-infra").exists()
+                )
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_prepare_pd_host_authorization_is_explicit_even_one_node(self):
+        for nodes, allow in itertools.product(
+            ("1", "4", "64"), (None, "false", "TRUE")
+        ):
+            with (
+                self.subTest(nodes=nodes, allow=allow),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                proc, outputs, _ = self._prepare(
+                    Path(temp).resolve(),
+                    RECIPE_NNODES=nodes,
+                    PPU_CI_ALLOW_MULTINODE_HOST_ACCESS=allow,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertNotIn("ready", outputs)
+                self.assertNotIn("container_options", outputs)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_prepare_pd_invalid_allocations_and_provenance_fail_closed(self):
+        cases = [
+            {"RECIPE_NNODES": value}
+            for value in ("0", "65", "01", "999999999999999999999", "1+1")
+        ]
+        cases += [
+            {"RECIPE_PPU_COUNT": value} for value in ("1", "2", "3", "4", "16", "2,4")
+        ]
+        cases += [
+            {"PPU_CI_BOARD": "OAM-810E"},
+            {"STUB_SOURCE_SHA": "e" * 40},
+            {"STUB_INFRA_SHA": "e" * 40},
+            {"PPU_CI_RUNTIME_IMAGE_DIGEST": "invalid"},
+            {"PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": "other.registry/team/"},
+        ]
+        for updates in cases:
+            with self.subTest(updates=updates), tempfile.TemporaryDirectory() as temp:
+                proc, outputs, _ = self._prepare(Path(temp).resolve(), **updates)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("ready", outputs)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_prepare_worker_env_scopes_host_authorization_and_recipe_tree_digest(self):
+        for tier, overlay in (
+            ("e2e_perf", False),
+            ("e2e_perf", True),
+            ("fast_sanity", False),
+        ):
+            with (
+                self.subTest(tier=tier, overlay=overlay),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                proc, outputs, _ = self._prepare(
+                    Path(temp).resolve(),
+                    TIER=tier,
+                    RECIPE_PPU_COUNT="8",
+                    PPU_CI_ALLOW_MULTINODE_HOST_ACCESS="true"
+                    if tier == "e2e_perf"
+                    else "false",
+                    PPU_CI_SKIP_WHEEL_INSTALL="false" if overlay else "true",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                worker_env = _parse_extra_env(outputs["extra_env"])
+                self.assertNotIn("PPU_CI_ALLOW_MULTINODE_HOST_ACCESS", worker_env)
+                if overlay:
+                    self.assertNotIn("PPU_CI_RECIPE_TREE_SHA256", worker_env)
+                else:
+                    self.assertEqual(worker_env["PPU_CI_RECIPE_TREE_SHA256"], "b" * 64)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_prepare_ordinary_single_and_multinode_behavior_is_unchanged(self):
+        cases = (
+            ("1", "2", "ZW-M890P", "false", True),
+            ("1", "16", "OAM-810E", "false", True),
+            ("1", "8", "ZW-M890P", "true", False),
+            ("2", "8", "ZW-M890P", "true", True),
+            ("2", "4", "ZW-M890P", "true", False),
+            ("2", "8", "ZW-M890P", "false", False),
+        )
+        for nodes, width, board, allow, ok in cases:
+            with (
+                self.subTest(case=(nodes, width, board, allow)),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                proc, outputs, _ = self._prepare(
+                    Path(temp).resolve(),
+                    TIER="fast_sanity",
+                    RECIPE_NNODES=nodes,
+                    RECIPE_PPU_COUNT=width,
+                    PPU_CI_BOARD=board,
+                    MODEL_KEY="qwen3.8-27b-810e" if board == "OAM-810E" else "glm-5.3",
+                    PPU_CI_ALLOW_MULTINODE_HOST_ACCESS=allow,
+                )
+                self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
+                if ok:
+                    self.assertEqual(outputs["nnodes"], "0" if nodes == "1" else nodes)
+                    self.assertEqual(
+                        "privileged" in outputs["container_options"], nodes != "1"
+                    )
+                    worker_env = _parse_extra_env(outputs["extra_env"])
+                    raw = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
+                    self.assertEqual((raw / "ranks").exists(), nodes != "1")
+                    self.assertEqual(
+                        outputs["execution_timeout_minutes"],
+                        "30" if nodes == "1" else "60",
+                    )
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_pd_private_pod_image_verification_checks_every_allocated_worker(self):
+        for nodes, tamper in ((1, False), (3, False), (64, False), (3, True)):
+            with (
+                self.subTest(nodes=nodes, tamper=tamper),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                root = Path(temp).resolve()
+                proc, outputs, env = self._prepare(root, RECIPE_NNODES=str(nodes))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                context = json.loads(
+                    (Path(env["RUNNER_TEMP"]) / "ppu-cluster-context.json").read_text()
+                )
+                # Execute the unchanged finalize helpers without invoking publication.
+                launcher = (
+                    Path(env["GITHUB_WORKSPACE"])
+                    / "scripts/ci/ppu/run_recipe_cluster.sh"
+                )
+                definitions = launcher.read_text().split(
+                    'if [[ "$subcmd" == "--prepare" ]]; then', 1
+                )[0]
+                (root / "bin/kubectl").write_text(
+                    f"#!{sys.executable}\nimport json, os, sys\n"
+                    "rank = int(sys.argv[5].rsplit('-', 1)[1])\n"
+                    f"assert 0 <= rank < {nodes}\n"
+                    f"digest = {'e' * 64!r} if {tamper!r} and rank == {nodes - 1} else {'c' * 64!r}\n"
+                    "print(json.dumps({'kind': 'Pod', 'status': {'containerStatuses': ["
+                    "{'name': 'worker', 'imageID': 'docker-pullable://registry.internal/team/sglang@sha256:' + digest}]}}))\n"
+                )
+                check_env = {
+                    **env,
+                    "SCRIPT_DIR": str(launcher.parent),
+                    "raw": context["raw"],
+                    "log_dir": context["log_dir"],
+                    "WORKER_POD_COUNT": str(context["worker_pod_count"]),
+                    "INPUT_NAMESPACE": "ppu-sched",
+                    "JOB_NAME": "sglang-pd-offline",
+                    "SKIP_WHEEL_INSTALL": "true",
+                    "RECIPE_TREE_SHA256": "b" * 64,
+                    "EXPECTED_IMAGE_REPO": context["expected_image_repo"],
+                    "EXPECTED_IMAGE_DIGEST": context["expected_image_digest"],
+                }
+                # Restore finalized context after the normal launcher defaults are loaded.
+                checks = '\nSCRIPT_DIR="$TEST_SCRIPT_DIR"\nWORKER_POD_COUNT="$TEST_WORKER_POD_COUNT"\n'
+                checks += "collect_pod_statuses || exit 2\nrecord_runtime_image\n"
+                check_env["TEST_SCRIPT_DIR"] = str(launcher.parent)
+                check_env["TEST_WORKER_POD_COUNT"] = str(nodes)
+                helper_script = root / "check_pods.sh"
+                helper_script.write_text(definitions + checks)
+                checked = subprocess.run(
+                    ["bash", str(helper_script), "--finalize"],
+                    cwd=Path(env["GITHUB_WORKSPACE"]),
+                    env=check_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(checked.returncode == 0, not tamper, checked.stderr)
+                raw = Path(context["raw"])
+                self.assertEqual(len(list(raw.glob("pod-status-worker-*.json"))), nodes)
+                if not tamper:
+                    provenance = json.loads((raw / "provenance.json").read_text())
+                    self.assertEqual(provenance["runtime_image"], "@sha256:" + "c" * 64)
+                    self.assertEqual(provenance["recipe_tree_sha256"], "b" * 64)
+
+    def _pod_sandbox(self, root, *, nodes=1, rank=0, tier="e2e_perf", exit_code=0):
+        from test_recipe_pod_retention import _install_shims
+
+        workspace = root / "workspace"
+        scripts = workspace / "scripts/ci/ppu"
+        scripts.mkdir(parents=True)
+        artifacts = root / "artifacts"
+        artifacts.mkdir(mode=0o700)
+        hf_cache = root / "hf"
+        (hf_cache / "hub").mkdir(parents=True)
+        jit = root / "jit"
+        jit.mkdir()
+        tools = root / "bin"
+        _install_shims(tools)
+        (tools / "git").write_text('#!/bin/bash\nprintf "%s\\n" "' + "a" * 40 + '"\n')
+        (tools / "git").chmod(0o700)
+        (scripts / "recipe_bundle.py").write_text("print('" + "b" * 64 + "')\n")
+        shutil.copy2(
+            REPO_ROOT / "scripts/ci/ppu/recipe_multinode_gid_index.sh", scripts
+        )
+        for name, result in (
+            ("rendezvous", "198.51.100.10:29517"),
+            ("gloo_iface", "eth0"),
+        ):
+            (scripts / f"recipe_multinode_{name}.sh").write_text(
+                f'#!/bin/bash\nprintf called > "{root / name}"\nprintf "%s\\n" "{result}"\n'
+            )
+        port = root / "sysfs/mlx5_bond_0/ports/1"
+        (port / "gids").mkdir(parents=True)
+        (port / "gid_attrs/types").mkdir(parents=True)
+        (port / "state").write_text("4: ACTIVE\n")
+        (port / "gids/3").write_text("fd03:0000:0000:0000:0000:0000:0000:0001\n")
+        (port / "gid_attrs/types/3").write_text("RoCE v2\n")
+        # A management rail lacks the chosen fabric GID, exercising HCA filtering.
+        management = root / "sysfs/mlx5_0/ports/1"
+        (management / "gids").mkdir(parents=True)
+        (management / "gids/1").write_text("0000:0000:0000:0000:0000:ffff:c000:0201\n")
+        keys = [
+            "PPU_CI_ARTIFACT_DIR",
+            "PPU_CI_RANKS_DIR",
+            "PPU_CI_NNODES",
+            "PPU_CI_NODE_RANK",
+            "PPU_CI_DIST_INIT_ADDR",
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "GLOO_SOCKET_IFNAME",
+            "NCCL_SOCKET_IFNAME",
+            "NCCL_IB_GID_INDEX",
+            "PCCL_IB_GID_INDEX",
+            "NCCL_IB_HCA",
+            "PCCL_IB_HCA",
+            "PPU_CI_RECIPE_JIT_DIR",
+            "PPU_CI_HF_CACHE_ROOT",
+        ]
+        (scripts / "recipe_container.sh").write_text(
+            "#!/bin/bash\npython3 -I -B - <<'PY'\nimport json, os\nfrom pathlib import Path\n"
+            "out = Path(os.environ['PPU_CI_ARTIFACT_DIR']) / 'results'\nout.mkdir(exist_ok=True)\n"
+            f"(out / 'snapshot.json').write_text(json.dumps({{key: os.environ.get(key) for key in {keys!r}}}))\nPY\n"
+            f"exit {exit_code}\n"
+        )
+        pod = root / "run_recipe_pod_test.sh"
+        pod.write_text(
+            (REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh")
+            .read_text()
+            .replace("/workspace/source", str(workspace))
+            .replace("/recipe-jit", str(jit))
+        )
+        env = {
+            **{key: value for key, value in os.environ.items() if key not in keys},
+            "PATH": f"{tools}:{Path(sys.executable).parent}:{os.environ['PATH']}",
+            "TIER": tier,
+            "MODEL_KEY": "glm-5.3",
+            "PPU_CI_BOARD": "ZW-M890P",
+            "RECIPE_NNODES": str(nodes),
+            "NODE_RANK": str(rank),
+            "RECIPE_PPU_COUNT": "2" if tier == "e2e_perf" else "8",
+            "PPU_CI_SOURCE_SHA": "a" * 40,
+            "PPU_CI_SKIP_WHEEL_INSTALL": "true",
+            "PPU_CI_RECIPE_TREE_SHA256": "b" * 64,
+            "PPU_CI_RECIPE_IMAGE_KEY": "c" * 64,
+            "PPU_CI_WORKER_ARTIFACT_DIR": str(artifacts),
+            "PPU_CI_HF_CACHE_ROOT": str(hf_cache),
+            "RECIPE_GID_SYSFS_ROOT": str(root / "sysfs"),
+            "MASTER_PORT": "29517",
+            "SHIM_ARTIFACT_ROOT": str(artifacts),
+            "SHIM_ARTIFACT_OWNER_UID": str(os.getuid() + 1000),
+            "SHIM_CHOWN_LOG": str(root / "chown.log"),
+            "PPU_CI_POD_STOP_GRACE_SECONDS": "0",
+        }
+        return pod, artifacts, env
+
+    def test_pod_pd_single_and_multi_rank_layout_rdma_and_exit_barriers(self):
+        for nodes, rank, code in ((1, 0, 0), (1, 0, 7), (3, 0, 0), (3, 2, 0)):
+            with (
+                self.subTest(nodes=nodes, rank=rank, code=code),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                root = Path(temp).resolve()
+                pod, artifacts, env = self._pod_sandbox(
+                    root, nodes=nodes, rank=rank, exit_code=code
+                )
+                proc = subprocess.run(
+                    ["bash", str(pod)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                rank_artifacts = (
+                    artifacts if rank == 0 else artifacts / f"ranks/rank-{rank}"
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    code,
+                    proc.stdout
+                    + proc.stderr
+                    + (rank_artifacts / "runtime.log").read_text(),
+                )
+                snapshot = json.loads(
+                    (rank_artifacts / "results/snapshot.json").read_text()
+                )
+                self.assertEqual(snapshot["PPU_CI_RANKS_DIR"], str(artifacts / "ranks"))
+                self.assertEqual(snapshot["PPU_CI_ARTIFACT_DIR"], str(rank_artifacts))
+                self.assertEqual(snapshot["PPU_CI_NNODES"], str(nodes))
+                self.assertEqual(snapshot["PPU_CI_NODE_RANK"], str(rank))
+                self.assertEqual(
+                    snapshot["PPU_CI_DIST_INIT_ADDR"],
+                    "127.0.0.1:29517" if nodes == 1 else "198.51.100.10:29517",
+                )
+                self.assertEqual(
+                    snapshot["MASTER_ADDR"],
+                    "127.0.0.1" if nodes == 1 else "198.51.100.10",
+                )
+                self.assertEqual(snapshot["MASTER_PORT"], "29517")
+                self.assertEqual(
+                    snapshot["GLOO_SOCKET_IFNAME"], "lo" if nodes == 1 else "eth0"
+                )
+                self.assertEqual(
+                    snapshot["NCCL_SOCKET_IFNAME"], "=lo" if nodes == 1 else "=eth0"
+                )
+                self.assertEqual(snapshot["NCCL_IB_GID_INDEX"], "3")
+                self.assertEqual(snapshot["PCCL_IB_GID_INDEX"], "3")
+                self.assertEqual(snapshot["NCCL_IB_HCA"], "=mlx5_bond_0")
+                self.assertEqual(snapshot["PCCL_IB_HCA"], "=mlx5_bond_0")
+                self.assertTrue(
+                    snapshot["PPU_CI_RECIPE_JIT_DIR"].endswith(f"/rank-{rank}")
+                )
+                self.assertTrue(
+                    (Path(snapshot["PPU_CI_HF_CACHE_ROOT"]) / "hub").is_dir()
+                )
+                self.assertEqual((root / "rendezvous").exists(), nodes > 1)
+                self.assertEqual((root / "gloo_iface").exists(), nodes > 1)
+                if nodes == 1:
+                    self.assertEqual(
+                        (artifacts / "ranks/rendezvous").read_text().strip(),
+                        "127.0.0.1:29517",
+                    )
+                barrier = artifacts / "ranks/barrier"
+                self.assertEqual(stat.S_IMODE(barrier.stat().st_mode), 0o700)
+                self.assertEqual(
+                    (artifacts / f"ranks/rank-{rank}.status").read_text().strip(),
+                    str(code),
+                )
+                if rank == 0:
+                    self.assertEqual(
+                        json.loads((barrier / "rank0.done").read_text())["status"],
+                        "ok" if code == 0 else "error",
+                    )
+                else:
+                    self.assertEqual(
+                        json.loads((barrier / f"exit-rank-{rank}.json").read_text())[
+                            "exit_code"
+                        ],
+                        code,
+                    )
+                self.assertIn(
+                    f"--reference={artifacts}", (root / "chown.log").read_text()
+                )
+
+    def test_pod_single_pd_rejects_invalid_port_missing_rdma_and_nonprivate_barrier(
+        self,
+    ):
+        for scenario in (
+            "bad_port",
+            "missing_rdma",
+            "public_barrier",
+            "symlink_barrier",
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                pod, artifacts, env = self._pod_sandbox(root)
+                if scenario == "bad_port":
+                    env["MASTER_PORT"] = "65536"
+                elif scenario == "missing_rdma":
+                    shutil.rmtree(root / "sysfs")
+                else:
+                    (artifacts / "ranks").mkdir(mode=0o700)
+                    barrier = artifacts / "ranks/barrier"
+                    if scenario == "public_barrier":
+                        barrier.mkdir(mode=0o755)
+                        barrier.chmod(0o755)
+                    else:
+                        barrier.symlink_to(root / "hf", target_is_directory=True)
+                proc = subprocess.run(
+                    ["bash", str(pod)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse((artifacts / "results/snapshot.json").exists())
+                self.assertFalse((root / "rendezvous").exists())
+                if scenario in ("bad_port", "missing_rdma"):
+                    self.assertEqual(
+                        json.loads(
+                            (artifacts / "ranks/barrier/rank0.done").read_text()
+                        )["status"],
+                        "error",
+                    )
+
+    def test_pod_ordinary_single_does_not_create_rank_layout_or_select_rdma(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            pod, artifacts, env = self._pod_sandbox(root, tier="fast_sanity")
+            shutil.rmtree(root / "sysfs")
+            proc = subprocess.run(
+                ["bash", str(pod)], env=env, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            snapshot = json.loads((artifacts / "results/snapshot.json").read_text())
+            self.assertFalse((artifacts / "ranks").exists())
+            self.assertIsNone(snapshot["PPU_CI_RANKS_DIR"])
+            self.assertIsNone(snapshot["PPU_CI_DIST_INIT_ADDR"])
+            self.assertIsNone(snapshot["NCCL_IB_GID_INDEX"])
+            self.assertFalse(snapshot["PPU_CI_RECIPE_JIT_DIR"].endswith("/rank-0"))
+            self.assertFalse((root / "rendezvous").exists())
 
 
 if __name__ == "__main__":

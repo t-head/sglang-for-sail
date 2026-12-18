@@ -428,6 +428,11 @@ jobs:
                   '[.[].artifacts[] | select(.expired | not) | select(.name | startswith($prefix))] |
                     max_by(.id).id')
             else
+              if [[ "$TIER" == e2e_perf ]] &&
+                  ! jq -e 'all(.include[]; .generate_only == true)' <<< "$all_models" >/dev/null; then
+                echo "::error::Image-only e2e_perf requires confirmed Generate-only stages. Build the target wheel or supply its wheel artifact for Chat or older selectors." >&2
+                exit 1
+              fi
               if [[ -n "$INPUT_TARGET_REF" && ( "$TIER" == light_perf || "$TIER" == unit_test ) ]]; then
                 echo "::error::Testing target_ref requires building its wheel or supplying its wheel artifact" >&2
                 exit 1
@@ -569,7 +574,7 @@ jobs:
   recipe-sanity:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
-    name: ${{ inputs.tier == 'ppu_unit_test' && 'PPU Unit Tests' || inputs.tier == 'light_perf' && 'Light Performance' || inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }})
+    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || inputs.tier == 'ppu_unit_test' && 'PPU Unit Tests' || inputs.tier == 'light_perf' && 'Light Performance' || inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }})
     needs: [plan, ppu-build, evalscope-wheels]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
@@ -583,7 +588,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
+    timeout-minutes: ${{ needs.plan.outputs.tier == 'light_perf' && 140 || needs.plan.outputs.tier == 'unit_test' && 110 || needs.plan.outputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}
@@ -596,7 +601,7 @@ jobs:
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
-      PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
+      PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'true' || 'false' }}
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
@@ -843,8 +848,9 @@ jobs:
     container:
       image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: >-
-      ${{ inputs.tier == 'fast_sanity' && matrix.model == 'glm-5.3-flash-810e-w8a8' && 180 ||
-          inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
+      ${{ needs.plan.outputs.tier == 'fast_sanity' && matrix.model == 'glm-5.3-flash-810e-w8a8' && 180 ||
+          needs.plan.outputs.tier == 'light_perf' && 140 || needs.plan.outputs.tier == 'unit_test' && 110 ||
+          needs.plan.outputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
@@ -1090,7 +1096,7 @@ jobs:
   recipe-sanity-multinode:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
-    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || needs.plan.outputs.tier == 'light_perf' && 'Light Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x8)
+    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || needs.plan.outputs.tier == 'light_perf' && 'Light Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x${{ matrix.ppu_count || 8 }})
     needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels, recipe-sanity]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
@@ -1107,7 +1113,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 195 || 360 }}
+    timeout-minutes: ${{ needs.plan.outputs.tier == 'fast_sanity' && 195 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: 1

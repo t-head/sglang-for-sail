@@ -13,10 +13,17 @@ node_rank=${NODE_RANK:-0}
 
 ranks_dir=""
 barrier_dir=""
-if (( nnodes > 1 )); then
+if (( nnodes > 1 )) || [[ "${TIER:-}" == e2e_perf ]]; then
     ranks_dir="$root_artifact_dir/ranks"
     barrier_dir="$ranks_dir/barrier"
+    if [[ "${TIER:-}" == e2e_perf ]]; then
+        [[ ! -L "$ranks_dir" && ! -L "$barrier_dir" ]] || exit 2
+    fi
     mkdir -p "$ranks_dir" "$barrier_dir"
+    if [[ "${TIER:-}" == e2e_perf ]]; then
+        [[ $(stat -c %a -- "$ranks_dir") == 700 &&
+           $(stat -c %a -- "$barrier_dir") == 700 ]] || exit 2
+    fi
     if (( node_rank == 0 )); then
         export PPU_CI_ARTIFACT_DIR="$root_artifact_dir"
     else
@@ -465,7 +472,7 @@ finish() {
     fi
     write_barrier_fallback "$code"
     if [[ "$(stat -c %u -- "$root_artifact_dir")" != "$(id -u)" ]]; then
-        if (( nnodes > 1 )); then
+        if [[ -n "$ranks_dir" ]]; then
             if (( node_rank > 0 )); then
                 chown -Rh --reference="$root_artifact_dir" "$PPU_CI_ARTIFACT_DIR" 2>/dev/null || code=1
                 for _owned in \
@@ -520,10 +527,24 @@ else
     run_pod_capture cache_key python3 -B scripts/ci/ppu/recipe_bundle.py cache-key "$PPU_CI_WHEEL_DIR" "$PPU_CI_SOURCE_SHA"
 fi
 [[ -d "${PPU_CI_HF_CACHE_ROOT:?}/hub" && -d /recipe-jit ]]
-if (( nnodes > 1 )); then
-    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]
+if (( nnodes > 1 )) || [[ "$TIER" == e2e_perf ]]; then
+    if [[ "$TIER" == e2e_perf ]]; then
+        [[ "$nnodes" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ &&
+           "${PPU_CI_BOARD:?}" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] || exit 2
+    else
+        [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]
+    fi
     printf '%s\n' multinode_network > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"
-    run_pod_capture PPU_CI_DIST_INIT_ADDR bash scripts/ci/ppu/recipe_multinode_rendezvous.sh "$ranks_dir"
+    if (( nnodes > 1 )); then
+        run_pod_capture PPU_CI_DIST_INIT_ADDR bash scripts/ci/ppu/recipe_multinode_rendezvous.sh "$ranks_dir"
+    else
+        # Collocated PD still selects RDMA rails, but has no peer to rendezvous with.
+        local_port="${MASTER_PORT:-29500}"
+        [[ "$local_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( local_port <= 65535 )) || exit 2
+        PPU_CI_DIST_INIT_ADDR="127.0.0.1:$local_port"
+        printf '%s\n' "$PPU_CI_DIST_INIT_ADDR" > "$ranks_dir/rendezvous.partial.$$"
+        mv -- "$ranks_dir/rendezvous.partial.$$" "$ranks_dir/rendezvous"
+    fi
     export PPU_CI_DIST_INIT_ADDR
     hca_list_file="$PPU_CI_ARTIFACT_DIR/roce-hca-list.txt"
     run_pod_capture NCCL_IB_GID_INDEX bash scripts/ci/ppu/recipe_multinode_gid_index.sh --hca-list-file "$hca_list_file"
@@ -760,8 +781,13 @@ PY
         export NCCL_IB_HCA="$effective_hcas"
         export PCCL_IB_HCA="$effective_hcas"
     fi
-    GLOO_SOCKET_IFNAME=""
-    run_pod_capture GLOO_SOCKET_IFNAME bash scripts/ci/ppu/recipe_multinode_gloo_iface.sh "$PPU_CI_DIST_INIT_ADDR"
+    if (( nnodes > 1 )); then
+        GLOO_SOCKET_IFNAME=""
+        run_pod_capture GLOO_SOCKET_IFNAME bash scripts/ci/ppu/recipe_multinode_gloo_iface.sh "$PPU_CI_DIST_INIT_ADDR"
+    else
+        # The multi-node helper deliberately rejects loopback interfaces.
+        GLOO_SOCKET_IFNAME=lo
+    fi
     export GLOO_SOCKET_IFNAME
     # Align MASTER_ADDR/MASTER_PORT with the resolved rendezvous IP so nothing
     # in the runtime or PCCL stack tries to resolve the cluster-internal
@@ -804,7 +830,7 @@ if [[ "$TIER" == model_sanity ]] && (( node_rank == 0 )); then
 fi
 [[ "${PPU_CI_RECIPE_IMAGE_KEY:?}" =~ ^[0-9a-f]{64}$ ]]
 export PPU_CI_SKIP_WHEEL_INSTALL="$skip_wheel_install"
-if (( nnodes > 1 )); then
+if [[ -n "$ranks_dir" ]]; then
     export PPU_CI_RECIPE_JIT_DIR="/recipe-jit/sglang-ci/$PPU_CI_RECIPE_IMAGE_KEY/$cache_key/$MODEL_KEY/rank-$node_rank"
 else
     export PPU_CI_RECIPE_JIT_DIR="/recipe-jit/sglang-ci/$PPU_CI_RECIPE_IMAGE_KEY/$cache_key/$MODEL_KEY"

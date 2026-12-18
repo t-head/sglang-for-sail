@@ -142,6 +142,15 @@ def cluster_topology(
     kind = topology["kind"]
     nodes = topology["nodes"]
     devices_per_node = topology["devices_per_node"]
+    # Fixed host-network ports require enough PPUs to reserve the whole M890P host.
+    if tier == "e2e_perf" and (
+        hw != "zhenwu_m890"
+        or devices_per_node != 8
+        or (max_devices is not None and max_devices < 8)
+    ):
+        raise ValueError(
+            f"e2e_perf requires eight M890P devices per node: {policy_path.stem}"
+        )
     allowed_widths = _allowed_cluster_widths(max_devices, hardware=hw)
     if (
         kind == "single_node"
@@ -156,10 +165,17 @@ def cluster_topology(
             )
         return (1, devices_per_node)
     if (
-        (
-            kind in {"multi_node", "multi_node_ep"}
-            or (tier == "e2e_perf" and kind == "pd_disagg" and "pd_config" in resolved)
-        )
+        tier == "e2e_perf"
+        and kind == "pd_disagg"
+        and "pd_config" in resolved
+        and type(nodes) is int
+        and 1 <= nodes <= 64
+        and type(devices_per_node) is int
+        and nodes * devices_per_node == total_width
+    ):
+        return (nodes, devices_per_node)
+    if (
+        kind in {"multi_node", "multi_node_ep"}
         and type(nodes) is int
         and nodes >= 2
         and devices_per_node == 8
@@ -284,7 +300,12 @@ def select(
                     continue
                 if topology == "multi_node" and nodes < 2:
                     continue
-                include.append(_matrix_entry(key, nodes, width, resolved["hardware"]))
+                entry = _matrix_entry(key, nodes, width, resolved["hardware"])
+                if all(
+                    stage["engine"] == "sglang_bench" for stage in resolved["stages"]
+                ):
+                    entry["generate_only"] = True
+                include.append(entry)
             except (ValueError, TypeError, KeyError, OSError, OverflowError):
                 include.append({"model": key, "validation_error": True})
         if not include and topology == "all":
