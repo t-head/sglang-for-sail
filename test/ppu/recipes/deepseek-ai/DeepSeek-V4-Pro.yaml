@@ -22,7 +22,7 @@ variants:
       - --page-size
       - "256"
       - --context-length
-      - "16384"
+      - "40960"
       - --mem-fraction-static
       - "0.9"
       - --chunked-prefill-size

@@ -17,7 +17,7 @@ variants:
       - --tp-size
       - "2"
       - --context-length
-      - "16384"
+      - "40960"
       - --page-size
       - "64"
       - --dsa-prefill-backend
