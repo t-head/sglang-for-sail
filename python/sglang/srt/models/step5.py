@@ -708,24 +708,81 @@ class Step5Attention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         gate, _ = self.g_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k, _ = fused_qk_gemma_rmsnorm_rope_gate(
-            q,
-            k,
-            q_weight=self.q_norm.weight,
-            k_weight=self.k_norm.weight,
-            cos_sin_cache=self.rotary_emb.cos_sin_cache_as(torch.bfloat16),
-            positions=positions,
-            eps=self.eps,
-            num_q_heads=self.num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            rotary_dim=self.rotary_emb.rotary_dim,
-            has_gate=False,
-        )
-        q = q.view(-1, self.num_heads, self.head_dim)
-        k = k.view(-1, self.num_kv_heads, self.head_dim)
-        v = v.contiguous().view(-1, self.num_kv_heads, self.head_dim)
+        stored = False
+        if (
+            is_sail()
+            and self.is_dsa
+            and forward_batch.forward_mode.is_decode()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and self.head_dim == 192
+            and self.num_kv_heads == 1
+            and qkv.shape[0] > 0
+            and qkv.dtype == torch.bfloat16
+            and qkv.is_contiguous()
+            and positions.is_contiguous()
+            and positions.numel() == qkv.shape[0]
+            and forward_batch.out_cache_loc.numel() == qkv.shape[0]
+            and forward_batch.out_cache_loc.is_contiguous()
+            and self.rotary_emb.rotary_dim in (64, 96, 128, 192)
+            and torch.cuda.get_device_capability(qkv.device) == (8, 9)
+        ):
+            from sglang.kernels.ops.attention.step5.qknorm_rope_triton import launch
+
+            backend = get_attn_backend()
+            pool = getattr(backend, "token_to_kv_pool", None)
+            if pool is not None and pool.full_kv_pool.dtype == torch.bfloat16:
+                keys, values = pool.get_kv_buffer(self.attn.layer_id)
+                cache = self.rotary_emb.cos_sin_cache_as(torch.bfloat16)
+                if (
+                    cache.ndim == 2
+                    and cache.shape[1] == self.rotary_emb.rotary_dim
+                    and cache.is_contiguous()
+                    and keys.shape == values.shape
+                    and keys.shape[1:] == (1, 192)
+                    and keys.is_contiguous()
+                    and values.is_contiguous()
+                ):
+                    q = qkv.new_empty((qkv.shape[0], self.num_heads, 192))
+                    k = qkv.new_empty((qkv.shape[0], 1, 192))
+                    v = torch.empty_like(k)
+                    launch(
+                        qkv,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        *cache.chunk(2, dim=-1),
+                        positions,
+                        q,
+                        k,
+                        v,
+                        None,
+                        keys,
+                        values,
+                        forward_batch.out_cache_loc,
+                        heads=self.num_heads,
+                        gated=False,
+                        store_cache=True,
+                        eps=self.eps,
+                    )
+                    stored = True
+        if not stored:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q, k, _ = fused_qk_gemma_rmsnorm_rope_gate(
+                q,
+                k,
+                q_weight=self.q_norm.weight,
+                k_weight=self.k_norm.weight,
+                cos_sin_cache=self.rotary_emb.cos_sin_cache_as(torch.bfloat16),
+                positions=positions,
+                eps=self.eps,
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                rotary_dim=self.rotary_emb.rotary_dim,
+                has_gate=False,
+            )
+            q = q.view(-1, self.num_heads, self.head_dim)
+            k = k.view(-1, self.num_kv_heads, self.head_dim)
+            v = v.contiguous().view(-1, self.num_kv_heads, self.head_dim)
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
             output = q.new_empty((q.shape[0], self.num_heads * self.head_dim))
             self._eager_attention(
@@ -746,6 +803,7 @@ class Step5Attention(nn.Module):
                 positions=positions,
                 output=output,
                 forward_batch=forward_batch,
+                stored=stored,
             )
         else:
             if (
@@ -796,6 +854,7 @@ class Step5Attention(nn.Module):
         positions: torch.Tensor,
         output: torch.Tensor,
         forward_batch: ForwardBatch,
+        stored: bool = False,
     ) -> None:
         backend = get_attn_backend()
         num_tokens = forward_batch.global_num_token_non_padded_cpu
@@ -821,7 +880,7 @@ class Step5Attention(nn.Module):
             v[:num_tokens],
             self.attn,
             batch_view,
-            save_kv_cache=True,
+            save_kv_cache=not stored,
             **kwargs,
         )
         if not self.is_dsa:
