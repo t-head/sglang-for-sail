@@ -67,6 +67,18 @@ def prepare_history_lengths(positions, row_to_req, out, *, skip_short=False):
 
 
 @triton.jit
+def _store_region(
+    Packed, Starts, offset, physical, logical, active, mask, PLANAR: tl.constexpr
+):
+    if PLANAR:
+        tl.store(Packed + offset, tl.where(active, physical // 8, -1), mask)
+        tl.store(Starts + offset, tl.where(active, logical, -1), mask)
+    else:
+        word = ((physical // 8) << 32) | logical
+        tl.store(Packed + offset, tl.where(active, word, -1), mask)
+
+
+@triton.jit
 def _pack_regions(
     Indices,
     Positions,
@@ -75,12 +87,14 @@ def _pack_regions(
     Counts,
     Mapping,
     Packed,
+    Starts,
     Lengths,
     K: tl.constexpr,
     MAP_STRIDE: tl.constexpr,
     PACKED_WIDTH: tl.constexpr,
     SORT_HISTORY: tl.constexpr,
     DEEPSELECT: tl.constexpr,
+    PLANAR: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 512)
@@ -117,8 +131,16 @@ def _pack_regions(
         physical = tl.load(
             Mapping + request * MAP_STRIDE + logical, active, other=0
         ).to(tl.int64)
-        value = ((physical // 8) << 32) | logical
-        tl.store(Packed + row * PACKED_WIDTH + lane, tl.where(active, value, -1))
+        _store_region(
+            Packed,
+            Starts,
+            row * PACKED_WIDTH + lane,
+            physical,
+            logical,
+            active,
+            lane < 512,
+            PLANAR,
+        )
 
         # The current region occupies slot 512 when all history slots are used.
         # Clear the remaining ABI padding for widths 513, 514 and 516 as well.
@@ -130,11 +152,15 @@ def _pack_regions(
             active_tail,
             other=0,
         ).to(tl.int64)
-        value_tail = ((physical_tail // 8) << 32) | logical_tail
-        tl.store(
-            Packed + row * PACKED_WIDTH + 512 + tail,
-            tl.where(active_tail, value_tail, -1),
+        _store_region(
+            Packed,
+            Starts,
+            row * PACKED_WIDTH + 512 + tail,
+            physical_tail,
+            logical_tail,
+            active_tail,
             512 + tail < PACKED_WIDTH,
+            PLANAR,
         )
         tl.store(Lengths + row, tl.where(live, position + 1, 0))
 
@@ -153,6 +179,7 @@ def launch(
     sort_history=False,
     deepselect=False,
 ):
+    planar = packed is not None and packed.ndim == 3
     _pack_regions[(out.shape[0],)](
         indices,
         positions,
@@ -160,12 +187,14 @@ def launch(
         out,
         counts,
         req_to_token,
-        packed,
+        packed[0] if planar else packed,
+        packed[1] if planar else None,
         causal_lengths,
         selected_k,
         req_to_token.stride(0) if packed is not None else 0,
-        packed.shape[1] if packed is not None else 0,
+        packed.shape[-1] if packed is not None else 0,
         sort_history,
         deepselect,
+        planar,
         num_warps=1 if packed is not None and out.shape[0] >= 512 else 4,
     )

@@ -37,7 +37,7 @@ from sglang.srt.layers.attention.step5.metadata import (
     query_group_spans,
     selection_tile_rows,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.runtime_context import get_exec
 
 
@@ -119,6 +119,7 @@ def allocate_selection_workspace(
     score_group_rows,
     device,
     prefill=False,
+    region_planes=None,
     max_score_width=None,
     prefill_spans=None,
     score_lengths=None,
@@ -252,11 +253,16 @@ def allocate_selection_workspace(
             )
             topk_lengths_ready = True
     return Step5SelectionWorkspace(
-        packed=torch.empty((rows, 513), dtype=torch.int64, device=device),
+        packed=(
+            region_planes
+            if region_planes is not None and not use_cute and not use_deepselect
+            else torch.empty((rows, 513), dtype=torch.int64, device=device)
+        ),
         counts=torch.empty(rows, dtype=torch.int32, device=device),
         lengths=torch.empty(rows, dtype=torch.int32, device=device),
         region_scores=region_scores,
         use_cute=use_cute,
+        ppu_decode_scoring=not prefill and is_sail(),
         scoring_workspace=scoring_workspace,
         scoring_metadata_ready=scoring_metadata_ready,
         ids=(
@@ -418,7 +424,7 @@ def select_step5_regions(
                     else None
                 ),
                 req_to_token=req_to_token,
-                packed=packed[start:end],
+                packed=packed[:, start:end] if packed.ndim == 3 else packed[start:end],
                 causal_lengths=lengths[start:end],
             )
     return packed, counts, lengths

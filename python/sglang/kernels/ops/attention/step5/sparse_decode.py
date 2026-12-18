@@ -463,10 +463,10 @@ def step5_sparse_decode_selected(
     """
     if (
         lse is not None
-        and packed.ndim == 2
+        and packed.ndim in (2, 3)
         and (
             ppu_workspace is None
-            or packed.shape[1] == ppu_workspace.physical_regions.shape[2]
+            or packed.shape[-1] == ppu_workspace.region_planes.shape[2]
         )
         and head_gate is None
         and k_scale is None
@@ -478,7 +478,10 @@ def step5_sparse_decode_selected(
             step5_sparse_decode_ppu,
         )
 
-        if can_use_step5_decode_ppu(q, k):
+        native = partial is not None and partial.ndim == 4
+        if (native or ppu_workspace is not None) and can_use_step5_decode_ppu(
+            q, k, native=native
+        ):
             step5_sparse_decode_ppu(
                 q,
                 k,
@@ -496,6 +499,10 @@ def step5_sparse_decode_selected(
                 partial_lse=partial_lse,
             )
             return
+    if packed.ndim == 3:
+        # A layer using the portable ABI (e.g. FP8 KV) consumes packed words.
+        physical, logical = packed.unbind(0)
+        packed = (physical.long() << 32) | (logical.long() & 0xFFFFFFFF)
     rows = q.shape[0]
     dynamic = dynamic_splits
     work = work_rows

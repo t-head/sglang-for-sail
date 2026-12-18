@@ -15,6 +15,7 @@ import msgspec
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.ops.attention.step5 import is_ppu_device
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
 STEP5_SELECTOR_REGION_BLOCK = 8
 STEP5_SELECTOR_PAGE_SIZE = 64
 STEP5_SELECTOR_TOPK = 512
+# use_fixed_radix() accepts unaligned FP32 score row strides only up to this
+# width; its generic path requires the usual 1024-byte row-stride alignment.
+STEP5_PPU_DEEPSELECT_MAX_WIDTH = 131072
 # The selector streams above this width and needs a chunk-candidate workspace.
 STEP5_SELECTOR_STREAMING_REGIONS = 16384
 
@@ -60,6 +64,18 @@ def _load_ppu_deepselect():
     return topk
 
 
+@functools.cache
+def _warn_deepselect_fallback(width: int) -> None:
+    logging.getLogger(__name__).warning(
+        "Step5 PPU DeepSelect score width %d exceeds the use_fixed_radix() "
+        "fast-path limit %d; falling back to the SGLang JIT radix selector. "
+        "The generic DeepSelect path requires 1024-byte-aligned FP32 score "
+        "row strides and is not used here.",
+        width,
+        STEP5_PPU_DEEPSELECT_MAX_WIDTH,
+    )
+
+
 def ppu_selector_chunks(width: int) -> int:
     return (width + STEP5_SELECTOR_STREAMING_REGIONS - 1) // (
         STEP5_SELECTOR_STREAMING_REGIONS
@@ -71,20 +87,22 @@ def allocate_step5_ppu_selector_workspace(
 ) -> Step5PpuSelectorWorkspace | _Step5PpuDeepSelectWorkspace:
     if rows <= 0 or width <= 0:
         raise ValueError("Step5 PPU selector requires positive rows and width")
-    if (
+    use_deepselect = (
         allow_deepselect
         and envs.SGLANG_SAIL_USE_DEEPSELECT.get()
-        and STEP5_SELECTOR_TOPK < width <= 131072
-        and torch.device(device).type == "cuda"
-        and _is_ppu_device(torch.device(device).index)
+        and width > STEP5_SELECTOR_TOPK
+        and is_ppu_device(device)
         and torch.cuda.get_device_capability(device) == (8, 9)
-        and _load_ppu_deepselect() is not None
-    ):
-        return _Step5PpuDeepSelectWorkspace(
-            history=torch.empty(
-                (rows, STEP5_SELECTOR_TOPK), dtype=torch.int32, device=device
+    )
+    if use_deepselect:
+        if width > STEP5_PPU_DEEPSELECT_MAX_WIDTH:
+            _warn_deepselect_fallback(width)
+        elif _load_ppu_deepselect() is not None:
+            return _Step5PpuDeepSelectWorkspace(
+                history=torch.empty(
+                    (rows, STEP5_SELECTOR_TOPK), dtype=torch.int32, device=device
+                )
             )
-        )
     chunks = ppu_selector_chunks(width)
     return Step5PpuSelectorWorkspace(
         history=torch.empty((rows, 513), dtype=torch.int32, device=device),
@@ -117,23 +135,9 @@ def _selector_op_available() -> bool:
     return True
 
 
-@functools.cache
-def _is_ppu_device(device_index: int | None) -> bool:
-    """Whether the device reports the PPU vendor string."""
-    return "ZW" in torch.cuda.get_device_name(device_index)
-
-
 def can_use_step5_selection_ppu(scores: torch.Tensor) -> bool:
-    """Whether the JIT radix selector can rank this score tile on this device."""
-    if scores.device.type != "cuda" or torch.version.hip is not None:
-        return False
-    if scores.dtype != torch.float32 or scores.ndim != 2 or not scores.is_contiguous():
-        return False
-    if not 1 <= scores.shape[1] < 2**31:
-        return False
-    if not _is_ppu_device(scores.device.index):
-        return False
-    return _selector_op_available()
+    """Whether the PPU JIT radix selector is available on this score device."""
+    return is_ppu_device(scores.device) and _selector_op_available()
 
 
 def step5_select_regions_ppu(
