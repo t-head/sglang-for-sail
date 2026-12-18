@@ -346,6 +346,60 @@ def _admit_kernel(
 
 
 @triton.jit
+def _write_ring_row(
+    row,
+    index_key,
+    compression_logits,
+    slots,
+    bases,
+    sources,
+    lengths,
+    enabled,
+    index_key_ring,
+    compression_logits_ring,
+    tags,
+    REGION: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    Z_ROW: tl.constexpr,
+    D: tl.constexpr,
+):
+    if tl.load(enabled + row):
+        slot = tl.load(slots + row).to(tl.int64)
+        base = tl.load(bases + row)
+        end = base + tl.load(lengths + row)
+        source = tl.load(sources + row).to(tl.int64)
+        # One lane per ring cell, selecting the newest input with that residue.
+        cell = tl.arange(0, BLOCK)
+        pos = end - 1 - (end - 1 + CAPACITY - cell) % CAPACITY
+        write = (cell < CAPACITY) & (pos >= base)
+        ch = tl.arange(0, D)
+        src = (source + pos - base)[:, None] * D + ch[None, :]
+        dst = (slot * CAPACITY + cell)[:, None] * D + ch[None, :]
+        ik = tl.load(index_key.to(tl.pointer_type(tl.uint16)) + src, write[:, None], 0)
+        iz = tl.load(
+            compression_logits.to(tl.pointer_type(tl.uint16))
+            + (source + pos - base)[:, None] * Z_ROW
+            + ch[None, :],
+            write[:, None],
+            0,
+        )
+        tl.store(
+            index_key_ring.to(tl.pointer_type(tl.uint16)) + dst, ik, write[:, None]
+        )
+        tl.store(
+            compression_logits_ring.to(tl.pointer_type(tl.uint16)) + dst,
+            iz,
+            write[:, None],
+        )
+        previous = tl.load(tags + slot * CAPACITY + cell, cell < CAPACITY, -1)
+        # At a compression boundary no earlier input can be needed again.
+        # Invalidate unwritten cells, including stale tags from a reused slot.
+        tag = tl.where(write, pos, tl.where(base == 0, -1, previous))
+        tl.store(tags + slot * CAPACITY + cell, tag, cell < CAPACITY)
+
+
+@triton.jit
 def _compress_kernel(
     index_key,
     compression_logits,
@@ -365,6 +419,8 @@ def _compress_kernel(
     success,
     PORTABLE: tl.constexpr,
     ADMIT: tl.constexpr,
+    FUSE_RING: tl.constexpr,
+    RING_BLOCK: tl.constexpr,
     REGION: tl.constexpr,
     CAPACITY: tl.constexpr,
     ROWS: tl.constexpr,
@@ -434,6 +490,28 @@ def _compress_kernel(
             )
             dest = tl.load(physical + block_offset * ROWS + row).to(tl.int64)
             tl.store(paged + dest * D + ch, packed)
+    if FUSE_RING:
+        # One program owns this request. Finish reading the old ring before
+        # publishing replacements, including steps without a completed block.
+        tl.debug_barrier()
+        _write_ring_row(
+            row,
+            index_key,
+            compression_logits,
+            slots,
+            bases,
+            sources,
+            lengths,
+            enabled,
+            index_key_ring,
+            compression_logits_ring,
+            tags,
+            REGION,
+            CAPACITY,
+            RING_BLOCK,
+            Z_ROW,
+            D,
+        )
 
 
 @triton.jit
@@ -454,40 +532,24 @@ def _write_ring_kernel(
     Z_ROW: tl.constexpr,
     D: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    if tl.load(enabled + row):
-        slot = tl.load(slots + row).to(tl.int64)
-        base = tl.load(bases + row)
-        end = base + tl.load(lengths + row)
-        source = tl.load(sources + row).to(tl.int64)
-        # One lane per ring cell, selecting the newest input with that residue.
-        cell = tl.arange(0, BLOCK)
-        pos = end - 1 - (end - 1 + CAPACITY - cell) % CAPACITY
-        write = (cell < CAPACITY) & (pos >= base)
-        ch = tl.arange(0, D)
-        src = (source + pos - base)[:, None] * D + ch[None, :]
-        dst = (slot * CAPACITY + cell)[:, None] * D + ch[None, :]
-        ik = tl.load(index_key.to(tl.pointer_type(tl.uint16)) + src, write[:, None], 0)
-        iz = tl.load(
-            compression_logits.to(tl.pointer_type(tl.uint16))
-            + (source + pos - base)[:, None] * Z_ROW
-            + ch[None, :],
-            write[:, None],
-            0,
-        )
-        tl.store(
-            index_key_ring.to(tl.pointer_type(tl.uint16)) + dst, ik, write[:, None]
-        )
-        tl.store(
-            compression_logits_ring.to(tl.pointer_type(tl.uint16)) + dst,
-            iz,
-            write[:, None],
-        )
-        previous = tl.load(tags + slot * CAPACITY + cell, cell < CAPACITY, -1)
-        # At a compression boundary no earlier input can be needed again.
-        # Invalidate unwritten cells, including stale tags from a reused slot.
-        tag = tl.where(write, pos, tl.where(base == 0, -1, previous))
-        tl.store(tags + slot * CAPACITY + cell, tag, cell < CAPACITY)
+    _write_ring_row(
+        tl.program_id(0),
+        index_key,
+        compression_logits,
+        slots,
+        bases,
+        sources,
+        lengths,
+        enabled,
+        index_key_ring,
+        compression_logits_ring,
+        tags,
+        REGION,
+        CAPACITY,
+        BLOCK,
+        Z_ROW,
+        D,
+    )
 
 
 def step5_dsa_append_ring(
@@ -533,6 +595,7 @@ def step5_dsa_append_ring(
             capacity,
             debug=True,
         )
+    fused_ring = max_blocks == 1 and is_ppu_device(index_key.device)
     if max_blocks:
         _compress_kernel[(max_blocks, rows)](
             index_key,
@@ -553,6 +616,8 @@ def step5_dsa_append_ring(
             success,
             torch.cuda.get_device_capability(index_key.device) < (8, 9),
             max_blocks == 1,
+            fused_ring,
+            triton.next_power_of_2(capacity),
             region_size,
             capacity,
             rows,
@@ -562,6 +627,8 @@ def step5_dsa_append_ring(
             enable_fp_fusion=True,
             debug=True,
         )
+    if fused_ring:
+        return
     _write_ring_kernel[(rows,)](
         index_key,
         compression_logits,
