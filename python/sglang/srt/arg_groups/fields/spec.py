@@ -80,6 +80,11 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
     ] = None
+    speculative_dspark_num_redundant_experts: A[
+        int,
+        "Allocate this many static replica slots for the PPU DSV4.1 DSpark draft "
+        "with MegaMoE. The total draft expert count must be divisible by EP size.",
+    ] = 0
     speculative_dspark_sps_table_path: A[
         Optional[str],
         "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "

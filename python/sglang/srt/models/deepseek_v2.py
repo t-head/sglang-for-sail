@@ -696,6 +696,7 @@ class DeepseekV2MoE(nn.Module):
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
         reduce_results: bool = True,
+        draft_redundant_experts: int = 0,
     ):
         super().__init__()
         # False when a stage boundary completes this output's sum.
@@ -783,8 +784,11 @@ class DeepseekV2MoE(nn.Module):
 
         uses_expert_location = not (is_nextn and is_deepseek_v4)
         num_redundant_experts = (
-            get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
+            get_exec().moe.ep_num_redundant_experts
+            if uses_expert_location
+            else draft_redundant_experts
         )
+        self.draft_redundant_experts = draft_redundant_experts
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=num_experts_for_moe + num_redundant_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
@@ -1146,6 +1150,10 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 forward_batch,
                 input_ids_global=input_ids_global,
+            )
+        if self.draft_redundant_experts:
+            raise RuntimeError(
+                "DSpark draft expert replicas require the MegaMoE forward path."
             )
 
         use_vision_topk = (

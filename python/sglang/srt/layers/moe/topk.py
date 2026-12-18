@@ -727,6 +727,7 @@ class TopK(BaseFusedOp):
         self.is_draft = (
             get_flags().moe.in_speculative_scope if is_draft is None else is_draft
         )
+        self.draft_expert_dispatch_info: Optional[ExpertLocationDispatchInfo] = None
         self._runner_backend_bound = False
         self.replicated_inputs = replicated_inputs
 
@@ -775,6 +776,9 @@ class TopK(BaseFusedOp):
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
         )
+        if self.is_draft:
+            # Never use the target's global metadata for draft-local replicas.
+            info = self.draft_expert_dispatch_info
         if self.replicated_inputs and info is not None:
             # The local partial-output path requires the same replica selection across ranks.
             if info.ep_dispatch_algorithm == "fake":
