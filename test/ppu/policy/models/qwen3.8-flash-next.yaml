@@ -23,7 +23,6 @@ tiers:
       - id: sanity
         kind: sanity
         cache: enabled
-        preset: decode
         probe:
           prompt: "Compute 6 * 7 and reply with the integer only."
           expected_substring: "42"
@@ -33,7 +32,6 @@ tiers:
       - id: eval-gsm8k
         kind: evalscope
         cache: enabled
-        preset: decode
         dataset: gsm8k@2026-11
         limit: null
         seed: 42
@@ -49,7 +47,6 @@ tiers:
       - id: bench-micro
         kind: bench
         cache: enabled
-        preset: decode
         cache_mode: sanity_throughput_guard
         engine: sglang_bench
         input:

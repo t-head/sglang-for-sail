@@ -52,7 +52,6 @@ MODEL_SANITY_READY_TIMEOUTS = {
     "deepseek-ai/DeepSeek-V4-Pro": 6000,
     # DeepSeek V4 Flash 810E W8A8 DSPARK TP8 cold load + warmup hit 2396s against the 2400s default.
     "deepseek-ai/DeepSeek-V4-Flash": 6000,
-    "moonshotai/Kimi-K2.6": 6000,
     # DeepSeek V4.1 Flash 810E W8A8 TP16 cold load + warmup headroom.
     "deepseek-ai/DeepSeek-V4.1-Flash": 5100,
     # The first Qwen TP4 run loaded 93 of 131 shards in 39 minutes.
@@ -2266,7 +2265,7 @@ def run(policy_path, tier, queue_s):
             )
         eff_launched = resolve_launched_gpu_ids(effective, context=policy_path.stem)
         allowed_widths = (
-            {1, 4, 8, 16} if effective["hardware"] == "zhenwu_810e" else {2, 4, 8}
+            {1, 2, 4, 8, 16} if effective["hardware"] == "zhenwu_810e" else {1, 2, 4, 8}
         )
         if (
             eff_topo["devices_per_node"] != expected_width
@@ -2294,10 +2293,7 @@ def run(policy_path, tier, queue_s):
         default_hf_id = recipe_doc.get("ppu", {}).get("hf_model_id") or recipe_doc.get(
             "model", {}
         ).get("model_id")
-        if (
-            effective["variant"] != "default"
-            or effective["hf_model_id"] != default_hf_id
-        ):
+        if effective["hf_model_id"] != default_hf_id:
             raise ValueError(
                 "container model mount only supports the default recipe checkpoint"
             )

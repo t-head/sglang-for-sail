@@ -1,7 +1,7 @@
 schema_version: ppu-test-policy/v1
-model_id: deepseek-ai/DeepSeek-V4-Pro
-recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4-Pro.yaml
-variant: w4a8_810e
+model_id: Qwen/Qwen3.8-Flash-Next
+recipe: test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml
+variant: w8a8_prefill_810e
 hardware: zhenwu_810e
 accuracy_gate:
   method: golden_band
@@ -22,6 +22,7 @@ tiers:
       - id: sanity
         kind: sanity
         cache: enabled
+        preset: dp_ep_low_latency
         probe:
           prompt: "Compute 6 * 7 and reply with the integer only."
           expected_substring: "42"
@@ -31,21 +32,24 @@ tiers:
       - id: eval-gsm8k
         kind: evalscope
         cache: enabled
+        preset: dp_ep_low_latency
         dataset: gsm8k@2026-11
         limit: null
         seed: 42
         eval_batch_size: 128
         generation:
-          max_tokens: 128000
-          temperature: 1.0
-          top_p: 1.0
+          max_tokens: 32768
+          temperature: 1
+          top_p: 0.95
+          top_k: 20
           n: 1
-          extra_body:
-            chat_template_kwargs: {thinking: true}
-            reasoning_effort: high
+          min_p: 0
+          presence_penalty: 0
+          repetition_penalty: 1
       - id: bench-micro
         kind: bench
         cache: enabled
+        preset: dp_ep_low_latency
         cache_mode: sanity_throughput_guard
         engine: sglang_bench
         input:

@@ -5,84 +5,95 @@ ppu:
   assets: {model: qwen3.8-flash-next-mxfp4, tokenizer: qwen3.8-flash-next-mxfp4}
   hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: qwen3.8_flash_next_mxfp4_tp4
+  served_name: qwen3.8-flash-next-mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 4}
 model:
   model_id: Qwen/Qwen3.8-Flash-Next
-  base_args:
-    - --tp-size
-    - "4"
-    - --context-length
-    - "16384"
-    - --attention-backend
-    - triton
-    - --mem-fraction-static
-    - "0.9"
-    - --max-running-requests
-    - "128"
-    - --chunked-prefill-size
-    - "8192"
-    - --speculative-algorithm
-    - NEXTN
-    - --speculative-num-steps
-    - "2"
-    - --speculative-eagle-topk
-    - "1"
-    - --linear-attn-prefill-backend
-    - triton
-    - --linear-attn-decode-backend
-    - triton
-    - --linear-attn-verify-backend
-    - triton
-    - --mamba-ssm-dtype
-    - bfloat16
-    - --ple-offload-embedding
-    - --reasoning-parser
-    - auto
-    - --trust-remote-code
+  base_args: []
 variants:
-  default: {precision: mxfp4}
+  # Doc 2.2.1 Zhenwu M890 MXFP4-FP8 Prefill (single-node 4 devices TP4)
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.9"
+      - --chunked-prefill-size
+      - "8192"
+      - --linear-attn-prefill-backend
+      - triton
+      - --linear-attn-decode-backend
+      - triton
+      - --linear-attn-verify-backend
+      - triton
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --max-running-requests
+      - "16"
+      - --reasoning-parser
+      - auto
+      - --ple-offload-embedding
+    extra_env:
+      SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
+  # Doc 2.1.1 Zhenwu M890 FP8-Channelwise Prefill (single-node 4 devices TP4)
+  fp8_prefill:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.8-flash-next-fp8, tokenizer: qwen3.8-flash-next-fp8}
+    hf_model_id: T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: qwen3.8_flash_next_fp8_tp4
+    served_name: qwen3.8-flash-next-fp8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.9"
+      - --chunked-prefill-size
+      - "8192"
+      - --linear-attn-prefill-backend
+      - triton
+      - --linear-attn-decode-backend
+      - triton
+      - --linear-attn-verify-backend
+      - triton
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --max-running-requests
+      - "16"
+      - --reasoning-parser
+      - auto
+      - --ple-offload-embedding
+    extra_env:
+      SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
 presets:
   light_perf_prefill:
     hardware: zhenwu_m890
     variants: [default]
     remove_args:
-      - --context-length
-      - --attention-backend
       - --max-running-requests
-      - --speculative-algorithm
-      - --speculative-num-steps
-      - --speculative-eagle-topk
       - --reasoning-parser
       - --chunked-prefill-size
     args:
       - --max-total-tokens
       - "106496"
-
   light_perf_decode:
     hardware: zhenwu_m890
     variants: [default]
     remove_args:
-      - --context-length
-      - --attention-backend
       - --max-running-requests
-      - --speculative-algorithm
-      - --speculative-num-steps
-      - --speculative-eagle-topk
       - --reasoning-parser
     args:
       - --cuda-graph-max-bs-decode
       - "64"
       - --max-total-tokens
       - "360448"
-  prefill:
-    remove_args:
-      - --speculative-algorithm
-      - --speculative-num-steps
-      - --speculative-eagle-topk
-      - --linear-attn-verify-backend
-    args:
-      - --page-size
-      - "64"
-      - --mamba-radix-cache-strategy
-      - extra_buffer
-      - --disable-overlap-schedule
+notes:
+  - Qwen3.8-Flash-Next best-practice doc 2.1.1 FP8-Channelwise Prefill TP4 and 2.2.1 MXFP4-FP8 Prefill TP4.
+  - Removed from the doc per schema; --host/--port/--disable-radix-cache/--model-path and CUDA_VISIBLE_DEVICES; the doc's export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 is kept.

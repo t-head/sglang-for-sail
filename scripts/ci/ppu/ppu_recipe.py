@@ -76,7 +76,9 @@ SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
-_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?)$")
+_810E_PRECISION_RE = re.compile(
+    r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16|int4_w4a16)$"
+)
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--dist-init-addr",
@@ -211,7 +213,16 @@ _CREDENTIAL_ENV_RE = re.compile(
     re.I,
 )
 EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
-EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
+EXTERNAL_ENV_EXACT = frozenset(
+    {
+        "DEEPEP_COMBINE_TOKEN_BALANCED",
+        "DEEPEP_NUM_MAX_ICN_PEERS",
+        "SAIL_SGL_DEEPEP_ICN",
+        "SGLANG_NSA_DUAL_STREAM",
+        "TORCHINDUCTOR_WORKER_START",
+        "TRITON_PRINT_AUTOTUNING",
+    }
+)
 JSON_FLAGS = frozenset(
     {
         "--attention-config",
@@ -713,8 +724,8 @@ def _validate_hardware_precision(
     elif hardware == "zhenwu_810e":
         if not _810E_PRECISION_RE.fullmatch(prec):
             raise ValidationError(
-                f"{context}: hardware 'zhenwu_810e' only allows bf16 or int8 precision "
-                f"variants (e.g. w8a8_int8, w4a8_int8), got {prec!r}"
+                f"{context}: hardware 'zhenwu_810e' only allows bf16 or quantized int8, "
+                f"mxfp4_w4a16, and int4_w4a16 variants, got {prec!r}"
             )
 
 
@@ -777,9 +788,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node" and (nodes < 2 or devices != 8):
+    if kind == "multi_node" and (nodes < 2 or devices not in {8, 16}):
         raise ValidationError(
-            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node == 8"
+            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node in (8, 16)"
         )
     if kind == "multi_node_ep" and nodes < 2:
         raise ValidationError(
@@ -1178,6 +1189,8 @@ _VERIFIED_MLA_CHECKPOINT_PREFIXES: tuple[str, ...] = (
     "t-head/deepseek-r1",
     "moonshotai/kimi-k2",
     "t-head/kimi-k2",
+    "moonshotai/kimi-k3",
+    "t-head/kimi-k3",
     "moonshotai/kimi-linear",
     "t-head/kimi-linear",
     "moonshotai/kimi-vl",
@@ -2136,7 +2149,12 @@ def _validate_resolved_topology_and_placeholders(
                 f"{context}: SGLang pd_decode requires effective --attn-cp-size 1 "
                 f"(and must not set --enable-prefill-cp), got {geom['attn_cp_size']}"
             )
-        if geom["is_dsa"] and geom["dcp_size"] > 1:
+        dsa_family = any(
+            isinstance(candidate, str)
+            and candidate.strip().lower().startswith(_DSA_MODEL_PREFIXES)
+            for candidate in (resolved.get("model_id"), resolved.get("hf_model_id"))
+        )
+        if dsa_family and geom["dcp_size"] > 1:
             raise ValidationError(
                 f"{context}: --dcp-size > 1 ({geom['dcp_size']}) is not supported with "
                 f"PD disaggregation on DeepSeek/GLM DSA models"
@@ -2610,6 +2628,8 @@ def _resolve_recipe_from_doc(
             ordered = _merge_json_flag(ordered, json_flag, json_patch)
         ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
         server_env.update(preset_blk.get("env", {}))
+        for env_key in preset_blk.get("remove_env", []):
+            server_env.pop(env_key, None)
 
     eff_topology = copy.deepcopy(
         preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
@@ -2675,6 +2695,13 @@ def _resolve_recipe_from_doc(
         raise ValidationError(
             f"{recipe_label}: light_perf requires model and tokenizer asset mappings"
         )
+    if var_blk.get("requires_assets_map") and include_runner_flags:
+        missing_assets = sorted(set(eff_assets.values()) - assets_map.keys())
+        if missing_assets:
+            raise ValidationError(
+                f"{recipe_label}: variant {eff_variant!r} requires local asset mapping for "
+                f"{', '.join(missing_assets)}; provide --assets-map with a quantized checkpoint"
+            )
     asset_name = eff_assets["model"]
     bound_hf_model_id = var_blk.get("hf_model_id") or ppu_blk.get("hf_model_id")
     hf_model_id = eff_identity["hf_model_id"]
@@ -2993,11 +3020,6 @@ def _validate_pd_disagg_pair(
                     f"logical model.model_id and attention-backend flags cannot stand "
                     f"alone as MLA evidence"
                 )
-            if p_geom["attn_cp_size"] > 1:
-                raise ValidationError(
-                    f"{context}: pd_decode --dcp-size > 1 ({d_dcp}) is incompatible "
-                    f"with pd_prefill --attn-cp-size > 1 ({p_geom['attn_cp_size']})"
-                )
             if p_geom["enable_kv_cache_sharding"]:
                 raise ValidationError(
                     f"{context}: pd_decode --dcp-size > 1 ({d_dcp}) is incompatible "
@@ -3039,13 +3061,16 @@ def _validate_pd_disagg_pair(
                     f"local GPU IDs {overlap}"
                 )
 
-    p_kv_dtype = (_flag_value(p_entries, "--kv-cache-dtype") or "auto").strip().lower()
-    d_kv_dtype = (_flag_value(d_entries, "--kv-cache-dtype") or "auto").strip().lower()
-    if p_kv_dtype != d_kv_dtype:
-        raise ValidationError(
-            f"{context}: pd_prefill and pd_decode --kv-cache-dtype mismatch "
-            f"({p_kv_dtype!r} vs {d_kv_dtype!r})"
-        )
+    p_kv_dtype_raw = _flag_value(p_entries, "--kv-cache-dtype")
+    d_kv_dtype_raw = _flag_value(d_entries, "--kv-cache-dtype")
+    if p_kv_dtype_raw is not None and d_kv_dtype_raw is not None:
+        p_kv_dtype = p_kv_dtype_raw.strip().lower()
+        d_kv_dtype = d_kv_dtype_raw.strip().lower()
+        if p_kv_dtype != d_kv_dtype:
+            raise ValidationError(
+                f"{context}: pd_prefill and pd_decode --kv-cache-dtype mismatch "
+                f"({p_kv_dtype!r} vs {d_kv_dtype!r})"
+            )
 
     p_dsv4_attn = (
         (_flag_value(p_entries, "--dsv4-attn-backend") or "auto").strip().lower()
@@ -3292,7 +3317,7 @@ def _validate_env_block(
             raise ValidationError(
                 f"{context}: runtime-mode env {name!r} must not be set in recipe"
             )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
+        if name not in EXTERNAL_ENV_EXACT and not name.startswith(ALLOWED_ENV_PREFIXES):
             raise ValidationError(
                 f"{context}: env {name!r} does not match allowed prefixes"
             )
@@ -3580,10 +3605,18 @@ def validate_serving_recipe_structure(
                 "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
+                "requires_assets_map",
             },
             required={"precision"},
             context=f"{context}.variants.{v_label}",
         )
+        if (
+            "requires_assets_map" in vcfg
+            and type(vcfg["requires_assets_map"]) is not bool
+        ):
+            raise ValidationError(
+                f"{context}.variants.{v_label}.requires_assets_map must be a boolean"
+            )
         if "allow_shared_fields" in vcfg:
             shared = _check_str_list(
                 vcfg["allow_shared_fields"],
@@ -3758,6 +3791,7 @@ def validate_serving_recipe_structure(
                 "args",
                 "env",
                 "remove_args",
+                "remove_env",
                 "json_args",
             },
             context=f"{context}.presets.{pname}",
@@ -3845,6 +3879,10 @@ def validate_serving_recipe_structure(
         _check_str_list(
             pcfg.get("remove_args", []),
             context=f"{context}.presets.{pname}.remove_args",
+        )
+        _check_str_list(
+            pcfg.get("remove_env", []),
+            context=f"{context}.presets.{pname}.remove_env",
         )
         for jflag, jval in pcfg.get("json_args", {}).items():
             if jflag not in JSON_FLAGS or not isinstance(jval, dict):
@@ -4894,6 +4932,7 @@ def _collect_all_recipe_flag_sets(
                 cache="enabled",
                 dummy_weights=True,
                 layer_override=2,
+                include_runner_flags=False,
             )
             fs_flags, _ = _validate_resolved_topology_and_placeholders(
                 fs_res, context=f"{recipe_path.name}:{hw}:fast_sanity_2l"
@@ -5169,7 +5208,7 @@ def validate_paths(
                     topo["kind"] == "single_node"
                     and topo["nodes"] == 1
                     and topo["devices_per_node"] == resolved_fast["ppu_count"]
-                    and resolved_fast["ppu_count"] in {1, 4, 8, 16}
+                    and resolved_fast["ppu_count"] in {1, 2, 4, 8, 16}
                 ):
                     default_810e_fast_policies.append(path.stem)
         else:
@@ -5681,7 +5720,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "## Configuration Resolution Rules",
         "",
-        "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
+        "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `remove_env`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",

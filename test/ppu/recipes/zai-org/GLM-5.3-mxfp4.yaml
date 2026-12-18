@@ -1,0 +1,124 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: glm-5.3-mxfp4-fp8, tokenizer: glm-5.3-mxfp4-fp8}
+  hf_model_id: T-HEAD/GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: glm_5_3_mxfp4_fp8
+  served_name: glm-5.3-mxfp4-fp8
+  topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+model:
+  model_id: zai-org/GLM-5.3
+  base_args: []
+variants:
+  # Doc 2.2.1 Zhenwu M890 MXFP4-FP8 Prefill long sequence: single-node 4 devices TP4 EP4 CP4 [recommended]
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --disable-custom-all-reduce
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse_q8
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --mem-fraction-static
+      - "0.9"
+      - --watchdog-timeout
+      - "24000"
+      - --dist-timeout
+      - "24000"
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --max-running-requests
+      - "16"
+      - --num-continuous-decode-steps
+      - "1"
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "4"
+      - --disable-prefill-cuda-graph
+      - --disable-overlap-schedule
+      - --chunked-prefill-size
+      - "32768"
+      - --moe-a2a-backend
+      - megamoe
+      - --enable-w4a4-mxfp4-megamoe
+      - --ep-size
+      - "4"
+    extra_env:
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "1"
+      SGLANG_DSA_TOPK_NO_SIMT: "1"
+      SGLANG_DSA_DEQUANT_PAGED_FAST: "1"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  # Doc 2.2.1 Zhenwu M890 MXFP4-FP8 Prefill long sequence: single-node 8 devices TP8 EP8 CP8
+  mxfp4_prefill_long_tp8:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --disable-custom-all-reduce
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse_q8
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --mem-fraction-static
+      - "0.9"
+      - --watchdog-timeout
+      - "24000"
+      - --dist-timeout
+      - "24000"
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --max-running-requests
+      - "16"
+      - --num-continuous-decode-steps
+      - "1"
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "8"
+      - --disable-prefill-cuda-graph
+      - --disable-overlap-schedule
+      - --chunked-prefill-size
+      - "32768"
+      - --moe-a2a-backend
+      - megamoe
+      - --enable-w4a4-mxfp4-megamoe
+      - --ep-size
+      - "8"
+    extra_env:
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "1"
+      SGLANG_DSA_TOPK_NO_SIMT: "1"
+      SGLANG_DSA_DEQUANT_PAGED_FAST: "1"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+notes:
+  - Doc 2.2.1 MXFP4-FP8 long Prefill on TP4 and TP8. Short Prefill uses GLM-5.3-TP4.yaml (TP4) or GLM-5.3.yaml (TP8). Both Decode layouts are in GLM-5.3.yaml.

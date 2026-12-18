@@ -12,7 +12,6 @@ tiers:
   fast_sanity:
     dummy_weights: true
     cache: enabled
-    preset: decode
     pr_default: false
     probe:
       prompt: "Compute 6 * 7 and reply with the integer only."

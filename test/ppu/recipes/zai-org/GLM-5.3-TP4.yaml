@@ -6,26 +6,40 @@ ppu:
   hf_model_id: T-HEAD/GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: glm_5_3_mxfp4_tp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 4}
-  external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
 model:
   model_id: zai-org/GLM-5.3
+  # Doc 2.2.1 Zhenwu M890 MXFP4-FP8 Prefill short sequence: single-node 4 devices TP4 [recommended]
   base_args:
+    - --trust-remote-code
     - --tp-size
     - "4"
-    - --context-length
-    - "16384"
-    - --page-size
-    - "64"
     - --mem-fraction-static
-    - "0.85"
-    - --chunked-prefill-size
-    - "8192"
+    - "0.9"
+    - --max-running-requests
+    - "16"
+    - --watchdog-timeout
+    - "3600"
+    - --dist-timeout
+    - "3600"
+    - --reasoning-parser
+    - glm45
+    - --tool-call-parser
+    - glm47
+    - --decode-attention-backend
+    - flashmla
+    - --prefill-attention-backend
+    - fa3
+    - --enforce-disable-flashinfer-allreduce-fusion
     - --cuda-graph-max-bs-decode
-    - "64"
+    - "16"
     - --disable-custom-all-reduce
-    - --trust-remote-code
+    - --num-continuous-decode-steps
+    - "1"
+    - --disable-prefill-cuda-graph
   base_env:
-    DG_USE_MOE_DYNAMIC_TILE: "1"
-    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+    SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
 variants:
   default: {precision: mxfp4}
+notes:
+  - "Doc 2.2.1 Zhenwu M890 MXFP4-FP8 Prefill short sequence: single-node 4 devices TP4 [recommended]."
+  - "Removed from the doc per schema: --host/--port/--disable-radix-cache/--enable-metrics and SGLANG_WARMUP_TIMEOUT."

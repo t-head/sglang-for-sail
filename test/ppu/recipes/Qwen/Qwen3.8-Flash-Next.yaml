@@ -5,40 +5,25 @@ ppu:
   assets: {model: qwen3.8-flash-next-mxfp4, tokenizer: qwen3.8-flash-next-mxfp4}
   hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: qwen3.8-flash-next-dp8-ep
+  served_name: qwen3.8-flash-next-mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:
   model_id: Qwen/Qwen3.8-Flash-Next
   base_args: []
 variants:
+  # Doc 2.2.2 Zhenwu M890 MXFP4-FP8 Decode (single-node 8 devices TP8 + DP8 + DeepEP + NEXTN)
   default:
-    precision: mxfp4
+    precision: mxfp4_fp8
     hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
     extra_args:
+      - --trust-remote-code
       - --tp-size
       - "8"
-      - --attn-dp-size
-      - "8"
-      - --enable-dp-lm-head
-      - --moe-a2a-backend
-      - deepep
-      - --moe-dense-tp-size
-      - "1"
-      - --attention-backend
-      - fa3
       - --mem-fraction-static
       - "0.9"
-      - --max-running-requests
-      - "128"
       - --chunked-prefill-size
       - "8192"
-      - --speculative-algorithm
-      - NEXTN
-      - --speculative-num-steps
-      - "2"
-      - --speculative-eagle-topk
-      - "1"
-      - --speculative-num-draft-tokens
-      - "3"
       - --linear-attn-prefill-backend
       - triton
       - --linear-attn-decode-backend
@@ -47,66 +32,121 @@ variants:
       - triton
       - --mamba-ssm-dtype
       - bfloat16
-      - --ple-offload-embedding
+      - --max-running-requests
+      - "256"
       - --reasoning-parser
       - auto
-      - --dist-timeout
-      - "3600"
-      - --watchdog-timeout
-      - "3600"
-      - --trust-remote-code
+      - --moe-a2a-backend
+      - deepep
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --moe-dense-tp-size
+      - "1"
+      - --ple-offload-embedding
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
     extra_env:
-      NCCL_CUMEM_ENABLE: "1"
-      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
-      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
-  bf16_810e:
-    precision: bf16
-    hardware: zhenwu_810e
-    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
-    assets: {model: qwen3.8-flash-next-810e-bf16, tokenizer: qwen3.8-flash-next-810e-bf16}
-    hf_model_id: Qwen/Qwen3.8-Flash-Next
-    golden_model_key: qwen3.8_flash_next_bf16
-    served_name: qwen3.8-flash-next-810e-bf16
+      SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
+  # Doc 2.1.2 Zhenwu M890 FP8-Channelwise Decode (single-node 8 devices TP8 + DP8 + DeepEP + NEXTN)
+  fp8_decode:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.8-flash-next-fp8, tokenizer: qwen3.8-flash-next-fp8}
+    hf_model_id: T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: qwen3.8_flash_next_fp8_dp8_ep
+    served_name: qwen3.8-flash-next-fp8
     extra_args:
       - --trust-remote-code
       - --tp-size
-      - "4"
-      - --max-running-requests
-      - "16"
+      - "8"
       - --mem-fraction-static
       - "0.9"
       - --chunked-prefill-size
       - "8192"
       - --linear-attn-prefill-backend
-      - "triton"
+      - triton
       - --linear-attn-decode-backend
-      - "triton"
+      - triton
       - --linear-attn-verify-backend
-      - "triton"
+      - triton
       - --mamba-ssm-dtype
-      - "bfloat16"
+      - bfloat16
+      - --max-running-requests
+      - "256"
       - --reasoning-parser
-      - "auto"
+      - auto
+      - --moe-a2a-backend
+      - deepep
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --moe-dense-tp-size
+      - "1"
       - --ple-offload-embedding
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+    extra_env:
+      SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
+  # Doc 3.1.1 Zhenwu 810E W8A8-INT8 Prefill (single-node 4 devices TP4)
+  w8a8_prefill_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 4}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: qwen3.8-flash-next-810e-w8a8, tokenizer: qwen3.8-flash-next-810e-w8a8}
+    hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    golden_model_key: qwen3.8_flash_next_w8a8
+    served_name: qwen3.8-flash-next-810e-w8a8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "4"
+      - --mem-fraction-static
+      - "0.85"
+      - --chunked-prefill-size
+      - "8192"
+      - --linear-attn-prefill-backend
+      - triton
+      - --linear-attn-decode-backend
+      - triton
+      - --linear-attn-verify-backend
+      - triton
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --max-running-requests
+      - "16"
+      - --reasoning-parser
+      - auto
+      - --ple-offload-embedding
+      - --quantization
+      - w8a8_int8
+    extra_env:
+      SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
 presets:
-  decode:
-    hardware: zhenwu_m890
-    variants: [default]
-    args:
-      - --page-size
-      - "64"
-      - --mamba-radix-cache-strategy
-      - extra_buffer
-      - --speculative-draft-model-quantization
-      - unquant
+  # Doc 3.1.2 W8A8-INT8 Decode TP8 + DP8 + DeepEP + NEXTN
   dp_ep_low_latency:
     hardware: zhenwu_810e
-    variants: [bf16_810e]
+    variants: [w8a8_prefill_810e]
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}
     tp: 8
     args:
       - --max-running-requests
-      - "64"
+      - "128"
       - --moe-a2a-backend
       - "deepep"
       - --enable-dp-lm-head
@@ -114,6 +154,15 @@ presets:
       - "1"
       - --attn-dp-size
       - "8"
-    env:
-      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
-      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "128"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+notes:
+  - In the Qwen3.8-Flash-Next best-practice doc, Zhenwu M890 FP8-Channelwise / MXFP4-FP8 Prefill TP4 is in Qwen3.8-Flash-Next-TP4.yaml; Decode TP8-DP8-EP is this file's default (MXFP4) and fp8_decode (FP8); PD disaggregation (2.1.3/2.2.3) is in Qwen3.8-Flash-Next-pd-fp8.yaml and Qwen3.8-Flash-Next-pd-mxfp4.yaml respectively.
+  - On 810E, w8a8_prefill_810e runs TP4 Prefill (3.1.1). Select dp_ep_low_latency for TP8 Decode (3.1.2). The PD pair is in Qwen3.8-Flash-Next-pd-w8a8.yaml.
+  - Removed from the doc per schema; --host/--port/--disable-radix-cache/--model-path/--enable-metrics and CUDA_VISIBLE_DEVICES/PYTHONUNBUFFERED; the doc's export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 is kept.
