@@ -3,15 +3,11 @@ ppu:
   framework: sglang
   visibility: public
   assets: {model: qwen3.8-2.4t-a95b-w8a8-int8, tokenizer: qwen3.8-2.4t-a95b-w8a8-int8}
-  # Draft only: unresolved HF alias. Use a staged ModelScope snapshot via assets-map.
   hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
   served_name: qwen3.8-2.4t-a95b-w8a8-int8
   golden_model_key: qwen3_8_2_4t_a95b_w8a8_int8
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
   external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
-notes: >-
-  ModelScope: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
-  Native hub selection is pending. The HF alias is not a verified download source.
 model:
   model_id: Qwen/Qwen3.8-2.4T-A95B
   base_args:
