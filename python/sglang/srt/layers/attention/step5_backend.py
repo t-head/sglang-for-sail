@@ -1014,7 +1014,8 @@ class Step5AttnBackend(AttentionBackend):
                         v_cache,
                         packed,
                         counts,
-                        lengths,
+                        # TC01 prefill consumes an inclusive query position.
+                        lengths - 1 if prefill else lengths,
                         valid,
                         partial,
                         stats,
