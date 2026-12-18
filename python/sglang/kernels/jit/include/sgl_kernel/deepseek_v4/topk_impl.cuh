@@ -144,6 +144,11 @@ constexpr float infinity_value() {
 template <uint32_t kBits>
 SGL_DEVICE uint32_t extract_coarse_bin(float x) {
   static_assert(0 < kBits && kBits < 15);
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  // HGCC can use different fp16 NaN payloads for constant and runtime
+  // conversions. Keep padding in bin zero in both cases.
+  if (isnan(x)) return 0;
+#endif
   const auto bits = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(x))) << 16;
   const auto sign = static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31);
   return (bits ^ (sign | 0x80000000u)) >> (32 - kBits);
