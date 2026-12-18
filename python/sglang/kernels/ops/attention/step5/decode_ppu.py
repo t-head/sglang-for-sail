@@ -264,6 +264,7 @@ def step5_sparse_decode_ppu(
     valid_rows: torch.Tensor | None = None,
     partial: torch.Tensor | None = None,
     partial_lse: torch.Tensor | None = None,
+    head_gate: torch.Tensor | None = None,
 ) -> None:
     """Run one fused sparse decode launch for the whole batch.
 
@@ -288,7 +289,7 @@ def step5_sparse_decode_ppu(
     packed_rows, regions = packed.shape[-2:]
     if packed_rows < rows:
         raise ValueError("Step5 PPU decode selection does not match the batch")
-    if not planar and _can_use_decode_native(
+    if head_gate is None and not planar and _can_use_decode_native(
         q, packed, counts, causal_lengths, valid_rows, partial, partial_lse
     ):
         _jit_step5_decode_native_module().run(
@@ -338,4 +339,6 @@ def step5_sparse_decode_ppu(
         workspace.split_denom[:rows],
         workspace.split_acc[:rows],
         float(scale),
+        head_gate if head_gate is not None else q,
+        head_gate is not None,
     )
