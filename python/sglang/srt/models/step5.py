@@ -2166,6 +2166,11 @@ class Step5ForCausalLM(nn.Module):
             },
         }
 
+        from sglang.srt.layers.moe.mega_moe_sm80 import Sm80Int8ExpertCheckpointValidator
+
+        int8_validator = Sm80Int8ExpertCheckpointValidator(
+            self.named_modules() if is_sail() and get_moe_a2a_backend().is_megamoe() else ()
+        )
         params_dict = dict(self.named_parameters())
         config = self.config
         # Expand actual parameters into external shards to detect partial QKV/MLP loads.
@@ -2320,7 +2325,9 @@ class Step5ForCausalLM(nn.Module):
                         )
                     seen.add(generated_scale)
                 for expert_id in range(config.moe_num_experts):
-                    weight = loaded_weight[expert_id]
+                    weight = int8_validator.validate(
+                        name, loaded_weight[expert_id], expert_id, shard_id
+                    )
                     if quantize_bf16:
                         local_id = experts._map_global_expert_id_to_local_expert_id(
                             expert_id
@@ -2376,6 +2383,7 @@ class Step5ForCausalLM(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
 
+        int8_validator.finish()
         missing = expected - seen
         if missing and not getattr(self, "_checkpoint_loaded", False):
             for target, shards in fused_shards.items():
