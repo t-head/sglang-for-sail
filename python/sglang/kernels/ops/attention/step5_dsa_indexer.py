@@ -848,7 +848,22 @@ def step5_dsa_select_blocks(
             if ppu_selector is not None:
                 from sglang.kernels.ops.attention.step5.selection_ppu import (
                     step5_select_regions_ppu,
+                    try_select_and_pack,
                 )
+
+                if try_select_and_pack(
+                    scores,
+                    topk_lengths[rows],
+                    positions[rows],
+                    row_to_req[rows],
+                    ids[: end - start],
+                    counts[rows],
+                    req_to_token,
+                    packed[rows],
+                    lengths[rows],
+                    ppu_selector,
+                ):
+                    continue
 
                 selected = step5_select_regions_ppu(
                     scores, history_lengths=topk_lengths[rows], workspace=ppu_selector
