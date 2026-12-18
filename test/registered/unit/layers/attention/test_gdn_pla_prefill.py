@@ -24,6 +24,52 @@ def inputs(tokens=5, hq=4, hv=16):
 
 
 class TestPLAPrefillContract(CustomTestCase):
+    def test_direct_indices_require_unpadded_distinct_host_requests(self):
+        slots = torch.tensor([4, 2], dtype=torch.int32)
+        pool = torch.zeros(5, 16, 128, 128)
+        meta = SimpleNamespace(mamba_cache_indices=slots, pla_prefill_host_offsets=None)
+        choose = gdn_pla.pla_direct_indices
+        offsets = (0, 3, 5)
+        for rows in (None, [1], [1, 1], [0, 3], [-1, 3]):
+            host = torch.tensor(rows) if rows is not None else None
+            self.assertIsNone(choose(meta, host, offsets, slots, pool))
+        rows = torch.tensor([7, 1])
+        self.assertIsNone(choose(None, rows, offsets, slots, pool))
+        self.assertIsNone(choose(meta, rows, (0, 0, 5), slots, pool))
+        self.assertIsNone(choose(meta, rows, offsets, slots.clone(), pool))
+        self.assertIsNone(choose(meta, rows, offsets, slots, pool[:, :8]))
+        self.assertIs(choose(meta, rows, offsets, slots, pool), slots)
+        with patch.object(torch.Tensor, "tolist", side_effect=AssertionError):
+            self.assertIs(choose(meta, rows, offsets, slots, pool), slots)
+
+    def test_direct_prefill_passes_pool_and_slots_without_staging(self):
+        packed, a, b, a_log, bias = inputs()
+        pool = torch.zeros(5, 16, 128, 128)
+        slots = torch.tensor([4, 2], dtype=torch.int32)
+        native = Mock(return_value=(None, None, packed, None, None))
+        module = SimpleNamespace(gdn_prefill_packed_qkv_fwd=native)
+        with (
+            patch.dict(sys.modules, {"pla.prefill.flashqla": module}),
+            patch.object(gdn_pla, "gather_pool_states", side_effect=AssertionError),
+            patch.object(gdn_pla, "scatter_pool_states", side_effect=AssertionError),
+        ):
+            gdn_pla.pla_gdn_prefill(
+                packed,
+                a,
+                b,
+                A_log=a_log,
+                dt_bias=bias,
+                num_qk_heads=4,
+                num_v_heads=16,
+                ssm_states=pool,
+                cache_indices=slots,
+                query_start_loc=torch.tensor([0, 3, 5]),
+                raw_cu_seqlens=(0, 3, 5),
+                direct_indices=slots,
+            )
+        self.assertIs(native.call_args.kwargs["initial_state"], pool)
+        self.assertIs(native.call_args.kwargs["initial_state_indices"], slots)
+
     def test_raw_inputs_are_aliases_and_strided_pool_writes_back(self):
         packed, a, b, a_log, bias = inputs()
         expected = torch.randn(1, 5, 16, 128, dtype=packed.dtype)
@@ -92,6 +138,41 @@ class TestPLAPrefillContract(CustomTestCase):
                         torch.testing.assert_close(pool, before, atol=0, rtol=0)
                         for x, copy in zip((packed, a, b, a_log, bias), original):
                             torch.testing.assert_close(x, copy, atol=0, rtol=0)
+
+    def test_fallback_masks_repeated_padding_even_with_dirty_sink(self):
+        packed, a, b, a_log, bias = inputs()
+        pool = torch.zeros(4, 16, 128, 128)
+        pool[0].fill_(19)
+        pool[1].fill_(7)
+        module = ModuleType("pla.prefill.flashqla")
+
+        def native(**kw):
+            scratch = kw["initial_state"]
+            torch.testing.assert_close(scratch[1:], torch.zeros_like(scratch[1:]))
+            scratch[0].add_(1)
+            scratch[1].fill_(13)
+            scratch[2].fill_(27)
+            return None, None, packed, None, None
+
+        module.gdn_prefill_packed_qkv_fwd = native
+        with patch.dict(sys.modules, {"pla.prefill.flashqla": module}):
+            for step in (1, 2):
+                gdn_pla.pla_gdn_prefill(
+                    packed,
+                    a,
+                    b,
+                    A_log=a_log,
+                    dt_bias=bias,
+                    num_qk_heads=4,
+                    num_v_heads=16,
+                    ssm_states=pool,
+                    cache_indices=torch.tensor([3, 0, -1], dtype=torch.int32),
+                    query_start_loc=torch.tensor([0, 2, 4, 5]),
+                    raw_cu_seqlens=(0, 2, 4, 5),
+                )
+                self.assertEqual(pool[0].count_nonzero().item(), 0)
+                torch.testing.assert_close(pool[1], torch.full_like(pool[1], 7))
+                torch.testing.assert_close(pool[3], torch.full_like(pool[3], step))
 
     def test_transposed_state_pool_is_packed_before_native_entry(self):
         packed, a, b, a_log, bias = inputs()
@@ -365,6 +446,8 @@ class TestPLAPrefillContract(CustomTestCase):
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
+            req_pool_indices_cpu=torch.tensor([1]),
+            tbo_parent_token_range=None,
             extend_seq_lens_cpu=[tokens],
             extend_prefix_lens=torch.tensor([0]),
         )
@@ -397,6 +480,14 @@ class TestPLAPrefillContract(CustomTestCase):
         self.assertIs(packed_call.call_args.kwargs["A_log"], a_log)
         self.assertIs(packed_call.call_args.kwargs["dt_bias"], bias)
         self.assertIs(packed_call.call_args.kwargs["ssm_states"], pool)
+        self.assertIs(
+            packed_call.call_args.kwargs["pla_prefill_metadata"],
+            backend.forward_metadata,
+        )
+        self.assertIs(
+            packed_call.call_args.kwargs["req_pool_indices_cpu"],
+            batch.req_pool_indices_cpu,
+        )
         backend._prefill_gates.assert_not_called()
 
 
