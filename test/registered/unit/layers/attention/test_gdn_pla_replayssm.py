@@ -1,5 +1,6 @@
 """CPU routing, ABI-compatibility and fallback contracts for GDN ReplaySSM PLA."""
 
+import contextlib
 import sys
 import unittest
 from contextlib import ExitStack
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear import gdn_nvtx
 from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn_mod
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -300,6 +302,185 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": None})
             )
         return stack
+
+    def test_operator_tag_follows_dispatch(self):
+        q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
+        state = torch.empty(2, 4, 32, 64)
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 4))
+        with (
+            patch.object(gdn_nvtx, "_ENABLED", True),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(
+                torch, "get_device_module", return_value=torch.cuda
+            ) as device_module,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
+        ):
+
+            @gdn_nvtx.profile_gdn_layer
+            def launch(self, layer, batch, backend, mode="verify"):
+                with gdn_nvtx.gdn_range(
+                    "verify",
+                    backend,
+                    q,
+                    state,
+                    2,
+                    impl="replayssm",
+                    seqlen=4,
+                    ring=torch.empty(2, 4, 16, 32),
+                    launch_mode=mode,
+                ):
+                    pass
+
+            batch = SimpleNamespace(forward_mode=None)
+            launch(None, layer, batch, "pla")
+            marker.assert_not_called()
+            timed.assert_not_called()
+            device_module.assert_not_called()
+            launch(None, layer, batch, "triton")
+            device_module.assert_called_once_with(q.device)
+            marker.assert_not_called()
+            self.assertEqual(
+                timed.call_args.args[0],
+                "[GDN]:[D][2]gdn_attn:seqlen_q:4,head_dim_qk:64,head_dim_v:32,"
+                "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:4,"
+                "batch_size:2,dtype:bf16,ssm_dtype:fp32,replayssm_mode:verify_commit,replayssm_cache_len:16.",
+            )
+            timed.return_value.__exit__.assert_called_once()
+            for mode in ("flush", "both"):
+                launch(None, layer, batch, "triton", mode)
+            q = q[:6]
+            launch(None, layer, batch, "triton")
+            with patch.object(gdn_nvtx, "_pla_metadata") as metadata:
+                launch(None, layer, batch, "pla")
+                metadata.assert_not_called()
+            timed.assert_called_once()
+            marker.assert_not_called()
+
+        tag = gdn_nvtx._operator_tag(
+            "prefill", "chunk", q, state, 2, 2, None, (0, 3, 8), None, layer
+        )
+        self.assertTrue(tag.startswith("[GDN]:[P][2,200]gdn_attn:"))
+        self.assertTrue(tag.endswith("cu_seqlens_q:[0,3,8]."))
+
+    def test_pla_and_triton_case_contract(self):
+        # Golden strings also exercised by PLA's native serializer tests.
+        q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
+        state = torch.empty(2, 4, 32, 64)
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
+        self.assertEqual(
+            gdn_nvtx._operator_tag(
+                "prefill", "chunk", q, state, 2, 2, None, (0, 3, 8), None, layer
+            ),
+            "[GDN]:[P][2,200]gdn_attn:head_dim_qk:64,head_dim_v:32,"
+            "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+            "batch_size:2,dtype:bf16,ssm_dtype:fp32,cu_seqlens_q:[0,3,8].",
+        )
+        self.assertEqual(
+            gdn_nvtx._operator_tag(
+                "decode", "recurrent", q, state.bfloat16(), 2, 2, 1, None, None, layer
+            ),
+            "[GDN]:[D][2]gdn_attn:seqlen_q:1,head_dim_qk:64,head_dim_v:32,"
+            "num_heads_qk:2,num_heads_v:4,hidden_act:silu,conv_kdim:3,"
+            "batch_size:2,dtype:bf16,ssm_dtype:bf16.",
+        )
+
+    def test_pla_metadata_without_framework_tracing(self):
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
+        hook = Mock(return_value=contextlib.nullcontext())
+        with (
+            patch.object(gdn_nvtx, "_PLA_ENABLED", True),
+            patch.object(gdn_nvtx, "_ENABLED", False),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
+            patch.dict(
+                sys.modules, {"pla.gdn_nvtx": SimpleNamespace(gdn_metadata=hook)}
+            ),
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
+        ):
+
+            @gdn_nvtx.profile_gdn_layer
+            def launch(self, layer, forward_batch):
+                with gdn_nvtx.gdn_range(
+                    "prefill",
+                    "pla",
+                    torch.empty(8, 2, 64),
+                    torch.empty(2, 4, 32, 64),
+                    2,
+                    impl="flashqla",
+                    offsets=(0, 3, 8),
+                ):
+                    pass
+
+            launch(None, layer, SimpleNamespace(forward_mode=None))
+            hook.assert_called_once_with("flashqla", "silu", 3, (0, 3, 8))
+            marker.assert_not_called()
+            timed.assert_not_called()
+
+    def test_skip_incomplete_or_unsupported_cases(self):
+        q = torch.empty(1, 7, 2, 64, dtype=torch.bfloat16)
+        state = torch.empty(5, 4, 32, 64)
+        with (
+            patch.object(gdn_nvtx, "_ENABLED", True),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
+            patch.object(torch.cuda.nvtx, "range") as timed,
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+        ):
+            gdn_nvtx.gdn_range(
+                "decode", "triton", q, state, 2, impl="recurrent", seqlen=1
+            )
+            token = gdn_nvtx._LAYER.set(
+                SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
+            )
+            try:
+                gdn_nvtx.gdn_range(
+                    "prefill", "triton", q, state, 2, impl="chunk", lengths=[5, 9]
+                )
+                gdn_nvtx.gdn_range("commit", "triton", q, state, 2, impl="replayssm")
+                gdn_nvtx.gdn_range(
+                    "decode", "triton", q, state, 2, impl="recurrent", is_kda=True
+                )
+                with patch.object(gdn_nvtx, "_ENABLED", False):
+                    gdn_nvtx.gdn_range(
+                        "decode", "triton", q, state, 2, impl="recurrent", seqlen=1
+                    )
+            finally:
+                gdn_nvtx._LAYER.reset(token)
+            timed.assert_not_called()
+            marker.assert_not_called()
+
+    def test_nvtx_layer_metadata_is_scoped_even_on_error(self):
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 3))
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_draft_extend_v2=lambda: True)
+        )
+        with (
+            patch.object(gdn_nvtx, "_ENABLED", True),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
+            patch.object(torch.cuda.nvtx, "mark") as marker,
+            patch.object(torch.cuda.nvtx, "range") as timed,
+        ):
+
+            @gdn_nvtx.profile_gdn_layer
+            def launch(self, layer, forward_batch):
+                with gdn_nvtx.gdn_range(
+                    "prefill",
+                    "pla",
+                    torch.empty(1, 5, 2, 64),
+                    torch.empty(3, 4, 32, 64),
+                    1,
+                    impl="flashqla",
+                ):
+                    raise ValueError("launch failed")
+
+            with self.assertRaisesRegex(ValueError, "launch failed"):
+                launch(None, layer, batch)
+            marker.assert_not_called()
+            timed.assert_not_called()
+            self.assertIsNone(gdn_nvtx._LAYER.get())
 
     def test_verify_routes_to_pla_widens_bf16_params_and_respects_env_switch(self):
         pla_mod, calls = _make_fake_pla_module()
