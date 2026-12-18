@@ -833,6 +833,14 @@ class Envs:
     # Order the last PP stage's next-slot schedule-stream work after the prior
     # forward launch. This is opt-in until the ordering change is generalized.
     SGLANG_PP_LAST_STAGE_STREAM_ORDERING = EnvBool(False)
+    # Overlap PP disaggregated prefill RDMA KV transfer with the next microbatch's
+    # GPU forward (non-last ranks send non-final chunks; last rank sends the final
+    # chunk + first token once the prior microbatch output event completes).
+    SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV = EnvBool(False)
+    # Allow the last PP stage to advance grammar during early KV send.
+    # Requires SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV. If grammar
+    # advancement fails, defer to the standard abort path.
+    SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
@@ -2934,7 +2942,14 @@ class _DeprecatedEnv:
 # ad-hoc warnings. For a rename where the old name must keep working through a
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
-_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {}
+_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SGLANG_PP2_EARLY_SEND_KV": _DeprecatedEnv(
+        "SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV"
+    ),
+    "SGLANG_PP2_EARLY_SEND_GRAMMAR": _DeprecatedEnv(
+        "SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR"
+    ),
+}
 
 
 def _handle_deprecated_envs():

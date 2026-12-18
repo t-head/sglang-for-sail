@@ -1222,6 +1222,13 @@ class CommonKVManager(BaseKVManager):
         except Exception as e:
             logger.debug(f"Failed to send drained ABORT_ACK for room {room}: {e}")
 
+    def failed_sends_drained(self, room: int) -> bool:
+        """Can a failed room's source pages and metadata be moved or reused?"""
+        return (
+            self._staging_outstanding.get(room, 0) <= 0
+            and room not in self._deferred_ack_poisoned_rooms
+        )
+
     def _maybe_ack_drained_abort(self, room: int) -> None:
         """Send the deferred ack once an aborted room's chunks have drained
         (outstanding == 0). pop() makes it fire at most once."""
@@ -2698,6 +2705,26 @@ class CommonKVSender(BaseKVSender):
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
+
+    def drain_failed_sends(self) -> None:
+        """Stop queued reads and wait for workers already using the source row."""
+        manager, room = self.kv_mgr, self.bootstrap_room
+        # A peer may have failed while this rank was still transferring.
+        # Workers count a chunk before checking Failed, including on retries.
+        # abort() discards the send record, so send_counts() cannot fence it.
+        manager.update_status(room, KVPoll.Failed)
+        deadline = (
+            time.monotonic()
+            + envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+        )
+        while not manager.failed_sends_drained(room):
+            # A failed transport can lose the handle to a still-running write.
+            # Never recycle its source pages or metadata in that case.
+            if room in manager._deferred_ack_poisoned_rooms:
+                raise RuntimeError(f"KV transfer may still be reading room {room}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"KV sends did not drain for room {room}")
+            time.sleep(0.001)
 
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
