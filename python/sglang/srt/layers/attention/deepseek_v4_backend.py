@@ -57,6 +57,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     ComputeDsparkWindowGather,
     swa_ring_rows,
 )
+from sglang.srt.arg_groups.choices import DSV4_MEGA_Q8_PREFILL_BACKEND
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -1508,6 +1509,10 @@ class DeepseekV4AttnBackend(
                     "cutedsl_h16 requires DeepSeek-V4 (not V4.1), SM90, BF16, "
                     "FlashMLA, and 16 TP-local query heads with width 512."
                 )
+        if self.mega_attn and self.dsv4_prefill_backend == DSV4_MEGA_Q8_PREFILL_BACKEND:
+            if not _q8kv8_ppu_supported() or self.head_dim_v != 512:
+                raise ValueError("flashmla_mega_q8 requires PPU sm89+ and d_v=512.")
+            _require_q8kv8_flashmla_interface()
         if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
             if not (get_platform().is_sm90 or _q8kv8_ppu_supported()):
                 raise ValueError(
@@ -4616,6 +4621,8 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        mega_q_head_major: bool = False,
+        mega_q8_ordinary_output: bool = False,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4770,12 +4777,22 @@ class DeepseekV4AttnBackend(
                     core_attn_metadata=core_attn_metadata,
                     attn_sink=attn_sink,
                     cos_sin_cache=cos_sin_cache,
+                    mega_q_head_major=mega_q_head_major,
+                    mega_q8_ordinary_output=mega_q8_ordinary_output,
                     use_cutedsl_h16=_use_dsv4_cutedsl_h16_forward(
                         self.dsv4_prefill_backend, forward_batch
                     ),
                 )
 
             if cos_sin_cache is not None:
+                if mega_q_head_major:
+                    from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+                        pack_query,
+                    )
+
+                    num_heads = q.shape[-2]
+                    packed_q = self.packed_query_buffer(q.shape[0], num_heads, q.dtype)
+                    q = pack_query(q.squeeze(1), num_heads, out=packed_q).unsqueeze(1)
                 return self._forward_mega_decode(
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
@@ -4905,6 +4922,8 @@ class DeepseekV4AttnBackend(
         attn_sink: torch.Tensor,
         cos_sin_cache: Optional[torch.Tensor] = None,
         use_cutedsl_h16: bool = False,
+        mega_q_head_major: bool = False,
+        mega_q8_ordinary_output: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
@@ -4993,6 +5012,25 @@ class DeepseekV4AttnBackend(
         kv = workspace
 
         if cos_sin_cache is not None:
+            if mega_q_head_major:
+                from sglang.kernels.ops.attention.dsv4.mega_q8_prefill import (
+                    flash_mla_mega_q8_prefill,
+                )
+
+                positions = core_attn_metadata.positions[: q_flat.shape[0]]
+                if positions.shape[0] < q_flat.shape[0]:
+                    positions = _pad_tensor_to_size(positions, q_flat.shape[0])
+                return flash_mla_mega_q8_prefill(
+                    q=q_flat,
+                    kv=kv,
+                    indices=combined_indices.unsqueeze(1),
+                    positions=positions,
+                    cos_sin_cache=cos_sin_cache,
+                    attn_sink=attn_sink,
+                    topk_length=combined_lens,
+                    sm_scale=self.softmax_scale,
+                    ordinary_output_layout=mega_q8_ordinary_output,
+                )
             return self._forward_mega_prefill(
                 q=q_flat,
                 kv=kv,

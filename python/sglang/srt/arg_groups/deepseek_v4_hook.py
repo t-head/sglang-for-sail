@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from sglang.srt.arg_groups.choices import DSV4_MEGA_Q8_PREFILL_BACKEND
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
@@ -178,6 +179,16 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         ), (
             "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on "
             "SM100/SM103 or SAIL (PPU) SM89."
+        )
+
+    if cfg.dsv4_prefill_backend == DSV4_MEGA_Q8_PREFILL_BACKEND and (
+        cfg.dsv4_attn_backend != "flashmla_mega"
+        or not get_platform().is_sail
+        or (cfg.enable_prefill_cp and cfg.cp_strategy != "interleave")
+    ):
+        raise ValueError(
+            "flashmla_mega_q8 requires flashmla_mega on PPU and supports only "
+            "interleave when Prefill CP is enabled."
         )
 
     if cfg.dsv4_attn_backend == "trtllm":
