@@ -55,7 +55,11 @@ from sglang.srt.disaggregation.checksum import (
     is_health_check_req,
     page_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVReceiver,
+    QSAAttentionModeMismatch,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -1608,7 +1612,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
-            if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
+            try:
+                ensured = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
+            except QSAAttentionModeMismatch as exc:
+                logger.error(
+                    "Rejecting incompatible prefill %s: %s", bootstrap_addr, exc
+                )
+                for decode_req in reqs:
+                    prepare_abort(
+                        decode_req.req,
+                        str(exc),
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    decode_req.awaiting_prefill_dp_rank = False
+                    decode_req.kv_receiver.abort()
+                    self.kv_manager.record_failure(
+                        decode_req.req.bootstrap_room, str(exc)
+                    )
+                self._ensure_last_attempt_time.pop(bootstrap_addr, None)
+                continue
+
+            if ensured:
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs

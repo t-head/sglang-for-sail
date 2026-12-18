@@ -96,3 +96,4 @@ class KVArgsRegisterInfo:
     dst_unified_layout: Optional[dict] = None
     unified_layout_error: Optional[str] = None
     step5_layout: bytes = b""
+    qsa_attention_mode: Optional[str] = None

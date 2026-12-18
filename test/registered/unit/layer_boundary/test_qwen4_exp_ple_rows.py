@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.layers import layernorm_sp
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpPLELayer,
     Qwen4ExpVLModel,
@@ -65,15 +66,22 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
                 return_value=SimpleNamespace(tp_group=group),
             ),
             patch(
-                "sglang.srt.models.qwen4_exp.layernorm_sp.runs_sp",
+                "sglang.srt.models.qwen4_exp.layernorm_sp.layernorm_sp_enabled",
                 return_value=True,
+            ),
+            patch.object(
+                layernorm_sp,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_group=group, layernorm_sp_min_tokens=20
+                ),
             ),
         ):
             output = layer(
                 torch.ones(local_rows, 1),
                 SimpleNamespace(
                     _original_forward_mode=None,
-                    forward_mode=SimpleNamespace(),
+                    forward_mode=ForwardMode.EXTEND,
                 ),
                 self._batch(embedding_rows, physical_tokens),
             )
@@ -89,15 +97,17 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
     def test_returned_hc_hidden_states_gather_all_tp4_rows(self):
         local_hc = torch.arange(2, dtype=torch.float32).unsqueeze(-1)
         forward_batch = SimpleNamespace(
-            forward_mode=object(),
+            forward_mode=ForwardMode.EXTEND,
             capture_hidden_mode=SimpleNamespace(need_capture=lambda: True),
         )
         with (
-            patch.object(layernorm_sp, "runs_sp", return_value=True),
+            patch.object(layernorm_sp, "layernorm_sp_enabled", return_value=True),
             patch.object(
                 layernorm_sp,
                 "get_parallel",
-                return_value=SimpleNamespace(tp_group=_FakeTPGroup()),
+                return_value=SimpleNamespace(
+                    tp_group=_FakeTPGroup(), layernorm_sp_min_tokens=0
+                ),
             ),
         ):
             hidden_states = Qwen4ExpVLModel._captured_hc_hidden_states(

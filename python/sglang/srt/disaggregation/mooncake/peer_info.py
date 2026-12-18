@@ -67,3 +67,4 @@ class KVArgsRegisterInfo:
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
     step5_layout: bytes = b""
+    qsa_attention_mode: Optional[str] = None

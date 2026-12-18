@@ -39,7 +39,11 @@ from sglang.srt.disaggregation.common.messages import (
     StagingReq,
     WireAuxData,
 )
-from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -2991,7 +2995,30 @@ def _describe_wire_struct(struct):
     return lines
 
 
-class TestMooncakeWireHv1Tv1(CustomTestCase):
+class _QsaWireTests:
+    def test_qsa_registration_negotiates_transport_version(self):
+        manager = self._manager()
+        versions = manager.supported_versions
+        tv2 = negotiate_versions(local=versions, remote=versions)
+        self.assertEqual(tv2, WireVersion(header_ver=1, transport_ver=2))
+        for mode in ("dense", "sparse", None):
+            with self.subTest(mode=mode):
+                manager.qsa_attention_mode = mode
+                frames = manager.build_registration_frames(version=tv2)
+                info = manager._parse_prefill_inbound(frames)
+                self.assertEqual(info.qsa_attention_mode, mode)
+
+        tv1 = negotiate_versions(local=versions, remote={1: (1, 1)})
+        self.assertEqual(tv1, self.HV1_TV1)
+        manager.qsa_attention_mode = "sparse"
+        frames = manager.build_registration_frames(version=tv1)
+        self.assertIsNone(manager._parse_prefill_inbound(frames).qsa_attention_mode)
+        manager.qsa_attention_mode = "dense"
+        with self.assertRaisesRegex(ValueError, "Dense QSA requires"):
+            manager.build_registration_frames(version=tv1)
+
+
+class TestMooncakeWireHv1Tv1(_QsaWireTests, CustomTestCase):
     """Mooncake's (hv1, tv1) frames parse to what its frozen legacy frames do."""
 
     HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
@@ -3302,7 +3329,7 @@ class _StopServing(Exception):
     pass
 
 
-class TestNixlWireHv1Tv1(CustomTestCase):
+class TestNixlWireHv1Tv1(_QsaWireTests, CustomTestCase):
     """NIXL's (hv1, tv1) frames parse to what its frozen legacy frames do."""
 
     HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
@@ -3538,7 +3565,10 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         """NIXL's Transport Ver 1 (tv1) is on the wire: it speaks exactly the
         shared tv1 bodies, whose schema the Mooncake test pins, plus its own
         export. Change either with a new Transport Ver."""
-        self.assertEqual(NixlKVManager.wire_bodies, common_v1.shared_bodies(1))
+        self.assertEqual(
+            {k: v for k, v in NixlKVManager.wire_bodies.items() if k[1] == 1},
+            common_v1.shared_bodies(1),
+        )
         self.assertEqual(
             {
                 "export": _describe_wire_struct(NixlExport),
