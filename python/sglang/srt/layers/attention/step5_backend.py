@@ -916,6 +916,7 @@ class Step5AttnBackend(AttentionBackend):
         *,
         index_selection: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         out: torch.Tensor,
+        head_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if save_kv_cache:
             self.token_to_kv_pool.set_kv_buffer(
@@ -1021,10 +1022,11 @@ class Step5AttnBackend(AttentionBackend):
                         lse,
                         layer.scaling,
                         prefill=prefill,
+                        gate=head_gate,
                     )
                     return out
 
-        return step5_dsa_sparse_attention(
+        result = step5_dsa_sparse_attention(
             q,
             k_cache,
             v_cache,
@@ -1037,3 +1039,6 @@ class Step5AttnBackend(AttentionBackend):
             k_scale=layer.k_scale_float,
             v_scale=layer.v_scale_float,
         )
+        if head_gate is not None:
+            out.mul_(head_gate.sigmoid().unsqueeze(-1))
+        return result

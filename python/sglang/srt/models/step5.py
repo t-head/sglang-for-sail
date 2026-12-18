@@ -783,6 +783,7 @@ class Step5Attention(nn.Module):
             q = q.view(-1, self.num_heads, self.head_dim)
             k = k.view(-1, self.num_kv_heads, self.head_dim)
             v = v.contiguous().view(-1, self.num_kv_heads, self.head_dim)
+        head_gate = None
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
             output = q.new_empty((q.shape[0], self.num_heads * self.head_dim))
             self._eager_attention(
@@ -795,7 +796,17 @@ class Step5Attention(nn.Module):
             )
         elif self.is_dsa:
             output = q.new_empty((q.shape[0], self.num_heads * self.head_dim))
+            if (
+                is_sail()
+                and forward_batch.forward_mode.is_decode()
+                and gate.is_contiguous()
+                and gate.dtype == torch.bfloat16
+                and gate.shape == q.shape[:2]
+                and torch.cuda.get_device_capability(q.device) == (8, 0)
+            ):
+                head_gate = gate
             self._attention(
+                head_gate=head_gate,
                 q=q,
                 k=k,
                 v=v,
@@ -819,7 +830,8 @@ class Step5Attention(nn.Module):
                         return output
             output = self.attn(q, k, v, forward_batch)
         output = output.view(-1, self.num_heads, self.head_dim)
-        output = output * gate.sigmoid().unsqueeze(-1)
+        if head_gate is None:
+            output = output * gate.sigmoid().unsqueeze(-1)
         output, _ = self.o_proj(output.flatten(1))
         return output
 
@@ -855,6 +867,7 @@ class Step5Attention(nn.Module):
         output: torch.Tensor,
         forward_batch: ForwardBatch,
         stored: bool = False,
+        head_gate: torch.Tensor | None = None,
     ) -> None:
         backend = get_attn_backend()
         num_tokens = forward_batch.global_num_token_non_padded_cpu
@@ -869,6 +882,8 @@ class Step5Attention(nn.Module):
                 hidden_states[:num_tokens], positions[:num_tokens], metadata
             )
             live_q = q[:num_tokens]
+            if head_gate is not None:
+                kwargs["head_gate"] = head_gate[:num_tokens]
             kwargs["out"] = output[:num_tokens].view_as(live_q)
         else:
             live_q = q[:num_tokens]
