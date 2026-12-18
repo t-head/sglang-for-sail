@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -88,10 +88,12 @@ class MambaComponent(TreeComponent):
             "MambaComponent requires a request table with state slots, got "
             f"{type(params.req_to_token_pool)}"
         )
-        # Without the extra buffer only the sequence-end state exists, so a cached
-        # state needs page 1; a disabled tree caches none.
+        # Without an extra buffer we can only donate a state at its exact
+        # boundary. The server-argument validator limits paged SAIL support.
         if not params.enable_mamba_extra_buffer and not params.disable:
-            assert params.page_size == 1, (
+            assert params.page_size == 1 or (
+                params.page_size == 64 and get_platform().is_sail
+            ), (
                 f"MambaComponent requires page_size=1 when mamba_extra_buffer is disabled, got {params.page_size}"
             )
         super().__init__(cache, params, slot)
@@ -1058,7 +1060,7 @@ class MambaComponent(TreeComponent):
             # slot's unflushed ring depth (`write_pos`), so on request finish cap
             # the donate to the last flush boundary (where temporal is current)
             # and reset the cursor, keeping the donated checkpoint consistent with
-            # its key length. page_size is asserted == 1, so no realign.
+            # its key length. Check the resulting boundary before donating.
             replay_lag = 0
             if is_finished:
                 storage, sub_pool = self._state()
@@ -1066,6 +1068,14 @@ class MambaComponent(TreeComponent):
                     sub_pool=sub_pool, slot=req.kv.mamba_pool_idx
                 )
                 cache_len -= replay_lag
+            # The radix tree rounds keys down to full pages. A live state
+            # cannot be rounded back to a shorter prefix. Keep the request's
+            # slot until a later aligned chunk, or release it on finish via
+            # cleanup_after_caching_req without publishing a checkpoint.
+            if cache_len % self.tree_core.page_size:
+                if not is_finished:
+                    insert_params.mamba_checkpoint_deferred = True
+                return 0
             # ReplaySSM advances conv on decode; lag leaves conv ahead of temporal.
             if req.bidir_prefix_len >= 0 and (
                 replay_lag > 0 or cache_len > token_ids_len

@@ -159,7 +159,16 @@ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_
 
 
 def validate_mamba_no_buffer(view, model_arch: str):
-    assert view.page_size in (1, None), "no_buffer only supports page_size=1."
+    # A no-buffer checkpoint contains the exact sequence-end state. SAIL's
+    # Qwen3.5 cache can publish it on complete pages and defer partial ones.
+    paged_sail = (
+        view.page_size == 64
+        and get_platform().is_sail
+        and model_arch == "Qwen3_5MoeForConditionalGeneration"
+    )
+    assert view.page_size in (1, None) or paged_sail, (
+        "no_buffer only supports page_size=1 outside SAIL Qwen3.5 MoE with page_size=64."
+    )
     assert view.disable_overlap_schedule, (
         "no_buffer do not support overlap schedule. Try to set disable_overlap_schedule=True."
     )

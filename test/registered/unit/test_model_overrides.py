@@ -1566,6 +1566,90 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
+    def test_sail_explicit_no_buffer_schedule(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _mamba_radix_cache_resolution
+
+        hf = SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"])
+        args = SimpleNamespace(
+            _model_config=SimpleNamespace(hf_config=hf),
+            disable_radix_cache=False,
+            mamba_radix_cache_strategy="no_buffer",
+            disable_overlap_schedule=False,
+        )
+        view = ResolvedView(args)
+        with override_platform(is_sail=True):
+            self.assertEqual(
+                _mamba_radix_cache_resolution(view),
+                {"uses_mamba_radix_cache": True, "disable_overlap_schedule": True},
+            )
+            with patch(
+                "sglang.srt.arg_groups.overrides.decode_state_free_radix_of",
+                return_value=True,
+            ):
+                self.assertNotIn(
+                    "disable_overlap_schedule", _mamba_radix_cache_resolution(view)
+                )
+        with override_platform(is_sail=False):
+            self.assertNotIn(
+                "disable_overlap_schedule", _mamba_radix_cache_resolution(view)
+            )
+
+    def test_sail_no_buffer_paged_checkpoint(self):
+        from unittest.mock import Mock
+
+        import torch
+
+        from sglang.srt.arg_groups.mamba_hook import validate_mamba_no_buffer
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+
+        arch = "Qwen3_5MoeForConditionalGeneration"
+        view = SimpleNamespace(
+            page_size=64, disable_overlap_schedule=True, attention_backend="fa3"
+        )
+        with override_platform(is_sail=False), self.assertRaises(AssertionError):
+            validate_mamba_no_buffer(view, arch)
+        with override_platform(is_sail=True):
+            validate_mamba_no_buffer(view, arch)
+            with self.assertRaises(AssertionError):
+                validate_mamba_no_buffer(view, "OtherModel")
+            view.disable_overlap_schedule = False
+            with self.assertRaises(AssertionError):
+                validate_mamba_no_buffer(view, arch)
+
+        storage = Mock()
+        storage.quantizes_checkpoints.return_value = False
+        storage.settle_replay.return_value = 0
+        component = object.__new__(MambaComponent)
+        component.tree_core = SimpleNamespace(page_size=64)
+        component.cache = SimpleNamespace(enable_mamba_extra_buffer=False)
+        component._state = lambda: (storage, "mamba")
+        component._mamba_host_only_checkpoint = lambda: False
+        req = SimpleNamespace(
+            bidir_prefix_len=-1, kv=SimpleNamespace(mamba_pool_idx=torch.tensor(7))
+        )
+        for length in (1, 63, 65, 127):
+            params = InsertParams()
+            self.assertEqual(
+                component.prepare_for_caching_req(req, params, length, False), 0
+            )
+            self.assertTrue(params.mamba_checkpoint_deferred)
+            self.assertIsNone(params.mamba_value)
+            component.cleanup_after_caching_req(req, False, insert_params=params)
+        storage.release_state.assert_not_called()
+        params = InsertParams()
+        self.assertEqual(component.prepare_for_caching_req(req, params, 65, True), 0)
+        self.assertIsNone(params.mamba_value)
+        component.cleanup_after_caching_req(req, True, insert_params=params)
+        storage.release_state.assert_called_once_with("mamba", req)
+        for length in (64, 128):
+            params = InsertParams()
+            self.assertEqual(
+                component.prepare_for_caching_req(req, params, length, True), length
+            )
+            self.assertEqual(params.mamba_value.item(), 7)
+
     def test_mamba_radix_cache_resolution_flashkda(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import (

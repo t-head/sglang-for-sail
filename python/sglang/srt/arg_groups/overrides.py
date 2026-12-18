@@ -40,6 +40,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _invoke_provider,
     _register_for,
     attention_backends_of,
+    decode_state_free_radix_of,
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
@@ -624,6 +625,16 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
         else:
             declared["mamba_radix_cache_strategy"] = "no_buffer"
             declared["disable_overlap_schedule"] = True
+    elif (
+        get_platform().is_sail
+        and view.mamba_radix_cache_strategy == "no_buffer"
+        and not view.disable_overlap_schedule
+        and not decode_state_free_radix_of(view)
+    ):
+        # Explicit no_buffer needs the same synchronous schedule as the
+        # auto-selected strategy. A state-free PD decode tree stores no SSM state.
+        logger.warning("Disabling overlap for SAIL Mamba no_buffer radix caching.")
+        declared["disable_overlap_schedule"] = True
     return declared
 
 

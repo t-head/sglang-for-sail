@@ -424,10 +424,20 @@ class Mxfp4Config(QuantizationConfig):
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
             if self.is_checkpoint_mxfp4_serialized:
-                # Some SAIL checkpoints store the MTP experts in BF16. Only
-                # exclude a whole fused module, never an individual expert.
-                if _is_sail and self.ignored_layers and prefix in self.ignored_layers:
-                    return None
+                if _is_sail and self.ignored_layers:
+                    if prefix in self.ignored_layers:
+                        return None
+                    # Qwen3.5 lists each BF16 MTP projection separately. A
+                    # partial exclusion must not change the fused allocation.
+                    if prefix.startswith("mtp.") and prefix.endswith(".mlp.experts"):
+                        ignored = set(self.ignored_layers)
+                        count = layer.num_experts
+                        if count > 0 and all(
+                            f"{prefix}.{expert}.{proj}_proj" in ignored
+                            for expert in range(count)
+                            for proj in ("down", "gate", "up")
+                        ):
+                            return None
                 return Mxfp4MoEMethod(prefix=prefix)
             elif _is_hip:
                 return Mxfp4DynamicQuantMoEMethod()
