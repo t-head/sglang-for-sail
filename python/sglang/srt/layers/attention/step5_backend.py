@@ -871,6 +871,23 @@ class Step5AttnBackend(AttentionBackend):
             prefill = not (mode.is_decode() or mode.is_target_verify())
             rows, heads, _ = q.shape
             key = (rows, heads, prefill)
+            if prefill and torch.cuda.get_device_capability(q.device) == (8, 9):
+                from sglang.kernels.ops.attention.step5.prefill_ppu import try_prefill
+
+                if try_prefill(
+                    q,
+                    k_cache,
+                    v_cache,
+                    packed,
+                    counts,
+                    lengths,
+                    out,
+                    layer.scaling,
+                    scratch,
+                    key,
+                    forward_batch.extend_seq_lens_cpu,
+                ):
+                    return out
             if not prefill and torch.cuda.get_device_capability(q.device) == (8, 9):
                 from sglang.kernels.ops.attention.step5.decode_ppu import try_decode
 
