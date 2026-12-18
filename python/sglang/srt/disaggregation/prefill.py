@@ -1118,6 +1118,51 @@ class SchedulerDisaggregationPrefillMixin:
             raise RuntimeError("Prefill result copy must be submitted before polling")
         return state == 2
 
+    @staticmethod
+    def _can_ack_prefill_handoff(req: Req) -> bool:
+        return (
+            not req.pending_bootstrap
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+            and not req.finished()
+            and req.to_finish is None
+            and not req.finished_output
+            and req.finished_len is None
+            and not req.defer_output
+            and req.beam_group is None
+            and not req.return_logprob
+            and not req.return_hidden_states
+            and not req.return_routed_experts
+            and not req.return_indexer_topk
+            and not req.return_sampling_mask
+        )
+
+    def _ack_prefill_handoffs(self: Scheduler, reqs: List[Req]) -> None:
+        """Unblock a gateway waiting for PP0 without retiring the transfers.
+
+        Only the output stream sees a terminal response. Keep its finished_output
+        marker for deduplication, but let PP consensus decide success or failure,
+        completion time and KV release. A late failure cannot change the HTTP
+        response, so the gateway must also observe the decode result.
+        """
+        # A failed or cleared room may have rejected the enqueue without an
+        # exception. Leave these requests on the normal consensus output path.
+        reqs = [
+            req
+            for req in reqs
+            if self._can_ack_prefill_handoff(req)
+            and req.disagg_kv_sender.can_ack_handoff()
+        ]
+        if not reqs:
+            return
+        try:
+            for req in reqs:
+                req.finish_outside_step(FINISH_LENGTH(length=0))
+            self.output_streamer.stream_output(reqs, False)
+        finally:
+            for req in reqs:
+                req.finished_reason = None
+                req.finished_len = None
+
     def process_batch_result_disagg_prefill(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1157,6 +1202,14 @@ class SchedulerDisaggregationPrefillMixin:
             record.finalize(tracker=self.kv_weight_version_tracker)
             result.kv_weight_version_record = None
 
+        early_handoffs = (
+            []
+            if envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.get()
+            and get_parallel().pp_size > 1
+            and get_parallel().pp_rank == 0
+            and get_disagg().disaggregation_decode_allocation_policy == "early"
+            else None
+        )
         logprob_pt = 0
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
@@ -1293,6 +1346,10 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
+                # Collect candidates here. Check the final enqueue and any
+                # synchronous abort only after the whole batch has submitted.
+                if early_handoffs is not None:
+                    early_handoffs.append(req)
                 if (
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
@@ -1355,6 +1412,9 @@ class SchedulerDisaggregationPrefillMixin:
                 auxiliary_output,
                 auxiliary_output_starts,
             )
+
+        if early_handoffs:
+            self._ack_prefill_handoffs(early_handoffs)
 
         if aborted_reqs:
             self.output_streamer.stream_output(

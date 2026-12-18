@@ -810,7 +810,7 @@ class MoriKVManager(CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx=None,
-    ) -> None:
+    ) -> bool:
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
@@ -821,10 +821,10 @@ class MoriKVManager(CommonKVManager):
             logger.debug(
                 "Request with bootstrap_room=%s already failed", bootstrap_room
             )
-            return
+            return False
 
         if bootstrap_room not in self.transfer_infos:
-            return
+            return False
 
         shard_idx = bootstrap_room % self._num_shards
         self._transfer_queues[shard_idx].put(
@@ -839,6 +839,7 @@ class MoriKVManager(CommonKVManager):
                 wait_event=wait_event,
             )
         )
+        return True
 
     def _connect_threadsafe(self, endpoint: str, is_ipv6: bool = False):
         """Thread-local ZMQ socket cache with shared Context.

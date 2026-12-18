@@ -3503,7 +3503,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         wait_event=None,
         indices_event=None,
         trace_ctx=None,
-    ):
+    ) -> bool:
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
@@ -3516,7 +3516,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         if bootstrap_room not in self.transfer_infos:
             # Dummy rank or already cleared; nothing to enqueue.
-            return None
+            return False
 
         # Shard by destination (mirror mooncake): same dst endpoint(s) -> same
         # worker, keeping a room's chunks on one private staging buffer.
@@ -3536,7 +3536,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 wait_event=wait_event,
             )
         )
-        return None
+        return True
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
