@@ -87,6 +87,18 @@ def _unsupported_derived_weight_cache_error(
             "bf16xfp32 GEMM optimization is enabled: the cached weight "
             "split would keep serving the old weights."
         )
+    from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+        is_sail_12bit_bf16_enabled,
+    )
+
+    if is_sail_12bit_bf16_enabled():
+        return (
+            "Online weight updates are not supported while "
+            "SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS is enabled: cached 12-bit "
+            "packed weights and captured CUDA graphs would keep serving "
+            "stale weights. Restart with SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS=0 "
+            "to use online weight updates."
+        )
     return None
 
 

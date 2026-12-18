@@ -2833,6 +2833,14 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # Opt-in near-lossless (rel_L2 <= 1e-4, max_abs_drop <= 1e-3) 12-bit
+    # PRMT-LUT8 BF16 weight compression on PPU SM89+ (25% HBM weight read
+    # bandwidth reduction). When enabled, accelerates eligible BF16 dense/GDN
+    # linear projections and lm_head (co-resident 12-bit cache alongside BF16
+    # weights), plus BF16 MoE layers in UnquantizedFusedMoEMethod (with
+    # in-place raw BF16 release for ~25% net MoE weight VRAM savings when
+    # headroom is tight, unpacking into reusable scratch on large-M prefill).
+    SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)
