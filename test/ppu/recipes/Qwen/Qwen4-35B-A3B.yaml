@@ -103,7 +103,8 @@ variants:
       - --model-loader-extra-config
       - '{"enable_multithread_load": true, "num_threads": 32}'
     extra_env:
-      SGLANG_PPU_MNNVL_FABRIC_SUPPORTED: "0"
+      # Use the runtime's SAIL variable for the 810E fabric override in the guide.
+      SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED: "0"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
