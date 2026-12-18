@@ -1690,11 +1690,16 @@ class SchedulerDisaggregationPrefillMixin:
         for ack in unfinished_acks:
             if not ack.node_ids:
                 return None
-            anchor_ids.extend(ack.node_ids)
+            # buffer_only uses negative load IDs, not tree anchors. Even one
+            # in a merged ack requires fencing all requests. Rust expects usize.
+            for node_id in ack.node_ids:
+                if not isinstance(node_id, int) or node_id < 0:
+                    return None
+                anchor_ids.append(node_id)
         try:
             paths = tree_core.collect_path_info(anchor_ids)
         except (KeyError, TypeError):
-            # Anchor was evicted or belongs to a synthetic buffer-pipeline ack ID.
+            # The anchor may have been evicted.
             return None
         return {node.node_id for path in paths for node in path}
 

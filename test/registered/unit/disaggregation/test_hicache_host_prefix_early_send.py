@@ -358,6 +358,29 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             self.assertIsNone(inflight_nodes)
             self.assertEqual(cur_sched.recorded_streams, [cur_sched.cur_stream])
 
+    def test_buffer_only_load_ids_fence_all_without_tree_lookup(self):
+        """Synthetic load IDs cannot name a tree path, even in a merged ACK."""
+        req = _FakeReq(host_hit_length=0, host_loaded_length=0, last_node=20)
+        for node_ids in ([-1], [10, -2]):
+            with (
+                self.subTest(node_ids=node_ids),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_HICACHE_PREFIX.override(True),
+            ):
+                tree_core = Mock()
+                tree_core.collect_path_info.side_effect = OverflowError(
+                    "negative load ID cannot be converted to usize"
+                )
+                sched = _HiCacheEarlySendScheduler(
+                    ack_queue=[_FakeAck(node_ids)], tree_core=tree_core
+                )
+                ev, nodes = sched._record_hicache_prefix_early_send_event(False)
+                self.assertIsNotNone(ev)
+                self.assertEqual(sched.recorded_streams, [sched.h2d_stream])
+                self.assertIsNone(nodes)
+                self.assertTrue(sched._req_depends_on_inflight_hicache_load(req, nodes))
+                tree_core.collect_path_info.assert_not_called()
+
     def test_per_request_dependency_skips_unrelated_device_prefix_and_fences_overlap(
         self,
     ):
@@ -390,9 +413,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
         split_ancestor = _FakeReq(host_hit_length=0, host_loaded_length=0, last_node=1)
         descendant = _FakeReq(host_hit_length=0, host_loaded_length=0, last_node=11)
         host_loaded = _FakeReq(host_hit_length=0, host_loaded_length=64, last_node=20)
-        missing_node = _FakeReq(
-            host_hit_length=0, host_loaded_length=0, last_node=999
-        )
+        missing_node = _FakeReq(host_hit_length=0, host_loaded_length=0, last_node=999)
 
         self.assertFalse(
             sched._req_depends_on_inflight_hicache_load(independent, inflight_nodes)
@@ -401,9 +422,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             sched._req_depends_on_inflight_hicache_load(same_node, inflight_nodes)
         )
         self.assertTrue(
-            sched._req_depends_on_inflight_hicache_load(
-                split_ancestor, inflight_nodes
-            )
+            sched._req_depends_on_inflight_hicache_load(split_ancestor, inflight_nodes)
         )
         self.assertTrue(
             sched._req_depends_on_inflight_hicache_load(descendant, inflight_nodes)
@@ -416,9 +435,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             sched._req_depends_on_inflight_hicache_load(missing_node, inflight_nodes)
         )
         # Missing inflight node set (e.g. evicted ack anchor or no tree_core) fences conservatively.
-        self.assertTrue(
-            sched._req_depends_on_inflight_hicache_load(independent, None)
-        )
+        self.assertTrue(sched._req_depends_on_inflight_hicache_load(independent, None))
 
     def test_run_batch_fences_delayed_h2d_sender_without_blocking_independent_req(self):
         # Simulated device KV pages (page_size=64):
@@ -507,9 +524,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
         # Host-loaded request must wait on the H2D event before reading KV.
         self.assertFalse(kv_mgr.chunk_done[101].is_set())
         self.assertEqual(len(kv_mgr.received_wait_events[101]), 1)
-        self.assertIs(
-            kv_mgr.received_wait_events[101][0].recorded_stream, h2d_stream
-        )
+        self.assertIs(kv_mgr.received_wait_events[101][0].recorded_stream, h2d_stream)
         # Sender event slot must be cleared after submission.
         self.assertIsNone(req_host.disagg_kv_sender._early_send_wait_event)
 
@@ -552,9 +567,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
         )
         self.assertEqual(kv_mgr.received_wait_events[404], [None])
         self.assertFalse(kv_mgr.chunk_done[303].is_set())
-        self.assertIs(
-            kv_mgr.received_wait_events[303][0].recorded_stream, h2d_stream
-        )
+        self.assertIs(kv_mgr.received_wait_events[303][0].recorded_stream, h2d_stream)
 
         # Simulate delayed H2D completion writing the real prefix KV pages, then signal the event.
         page_kv_storage[0] = 5000
