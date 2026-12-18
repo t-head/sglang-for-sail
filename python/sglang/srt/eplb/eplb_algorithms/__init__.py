@@ -13,7 +13,7 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
-    # TODO may have more algorithm later
+    cost_aware = auto()
 
 
 def rebalance_experts(
@@ -23,7 +23,26 @@ def rebalance_experts(
     num_groups: Optional[int],
     num_nodes: int,
     algorithm: EplbAlgorithm,
+    *,
+    old_map: Optional[torch.Tensor] = None,
+    static_dispatch: bool = True,
+    prefer_same_node: bool = True,
+    rebalance_interval: int = 1000,
 ):
+    if algorithm == EplbAlgorithm.cost_aware:
+        from . import cost_aware
+
+        return cost_aware.rebalance_experts(
+            tokens_per_expert,
+            num_physical_experts,
+            num_local_physical_experts,
+            num_nodes,
+            old_map=old_map,
+            static_dispatch=static_dispatch,
+            prefer_same_node=prefer_same_node,
+            rebalance_interval=rebalance_interval,
+        )
+
     if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
         return deepseek.rebalance_experts(
             weight=tokens_per_expert.sum(dim=0),
@@ -77,6 +96,8 @@ def compute_algorithm(
     num_groups: Optional[int],
     num_nodes: int,
 ) -> EplbAlgorithm:
+    if raw_algorithm == "cost-aware":
+        return EplbAlgorithm.cost_aware
     if raw_algorithm != "auto":
         return EplbAlgorithm[raw_algorithm]
 

@@ -36,6 +36,7 @@ class PlannerConfig:
     static_dispatch: bool
     prefer_same_node: bool
     active_ranks: Optional[tuple[int, ...]] = None
+    rebalance_interval: int = 1000
 
     @classmethod
     def from_runtime(cls, model_config):
@@ -69,6 +70,7 @@ class PlannerConfig:
             static_dispatch=get_exec().moe.ep_dispatch_algorithm == "static",
             prefer_same_node=_prefer_same_node_experts(),
             active_ranks=active_ranks,
+            rebalance_interval=get_exec().moe.eplb_rebalance_num_iterations,
         )
 
 
@@ -299,6 +301,10 @@ def compute_plan(
             num_groups=config.num_groups,
             num_nodes=config.num_nodes,
             algorithm=algorithm,
+            old_map=old_map,
+            static_dispatch=config.static_dispatch,
+            prefer_same_node=config.prefer_same_node,
+            rebalance_interval=config.rebalance_interval,
         )
     dispatch = None
     if config.static_dispatch:
@@ -309,6 +315,9 @@ def compute_plan(
             config.rank % config.ep_size,
             prefer_same_node=config.prefer_same_node,
             num_nodes=config.num_nodes,
+            first_layer=(
+                0 if algorithm == algorithms.EplbAlgorithm.cost_aware else None
+            ),
         )
     physical_cpu = physical.clone()
     logical_cpu = F.pad(
