@@ -4302,6 +4302,14 @@ class DeepseekV4Model(nn.Module):
             else None
         )
         self.engram_layout = EngramLayout.from_config(config)
+        self.engram_wkv_stream = (
+            device_module.Stream()
+            if _is_sail
+            and self.engram_layout is not None
+            and envs.SGLANG_OPT_PPU_ENGRAM_WKV_BF16.get()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD.get()
+            else None
+        )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: DeepseekV4DecoderLayer(
@@ -4561,6 +4569,27 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        eng_prefetch_stream = self.engram_wkv_stream
+        eng_first = eng_later = None
+        eng_later_kv = None
+        if (
+            eng_prefetch_stream is not None
+            and not cp_extend
+            and hash_ids is not None
+            and hash_ids.shape[0] == 256
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.batch_size == 64
+            and forward_batch.engram_staged_rows is None
+        ):
+            layer_ids = tuple(
+                i
+                for i in sorted(self.engram_layout.layer_ids)
+                if self.start_layer <= i < self.end_layer
+            )
+            if len(layer_ids) == 2 and layer_ids[1] > layer_ids[0] + 1:
+                later = self.layers[layer_ids[1]].engram
+                if later.supports_wkv_lookahead():
+                    eng_first, eng_later = layer_ids
         for i in range(self.start_layer, self.end_layer):
             if _is_cuda:
                 layer = self.layers[i]
@@ -4701,13 +4730,31 @@ class DeepseekV4Model(nn.Module):
             if engram is not None:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
+                prepared_kv = None
+                if i == eng_later and eng_later_kv is not None:
+                    consumer = torch.cuda.current_stream()
+                    consumer.wait_stream(eng_prefetch_stream)
+                    eng_later_kv.record_stream(consumer)
+                    prepared_kv = eng_later_kv
                 hidden_states = engram(
                     state.residual,
                     hash_ids[:, engram.layer_hash_index],
                     forward_batch,
                     input_ids=local_input_ids,
                     cp_all_tokens=cp_extend,
+                    prepared_kv=prepared_kv,
                 )
+                if i == eng_first:
+                    later = self.layers[eng_later].engram
+                    eng_prefetch_stream.wait_stream(torch.cuda.current_stream())
+                    # Hash IDs and the table are ready before the next residual.
+                    with torch.cuda.stream(eng_prefetch_stream):
+                        rows = later.embed_rows(
+                            hash_ids[:, later.layer_hash_index],
+                            forward_batch,
+                            cp_all_tokens=False,
+                        )
+                        eng_later_kv = later.project_lookahead_wkv(rows.flatten(-2))
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -5749,6 +5796,10 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+            engram = getattr(layer, "engram", None)
+            cache = getattr(engram, "_wkv_row_cache", None)
+            if cache is not None:
+                cache.reset()
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
