@@ -9,7 +9,7 @@ a proper :class:`torch.nn.Module` and covers **two independent dimensions**:
 - **Kernel backend (provenance)** — where an implementation comes from
   (:class:`~sglang.kernels.spec.KernelBackend`): ``forward_native`` (pure
   torch, required), ``forward_torch_compile``, ``forward_triton``,
-  ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
+  ``forward_tilelang``, ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
   ``forward_flashinfer``, ``forward_deepgemm``, ``forward_aiter``,
   ``forward_torch_npu``. Which *devices* a backend supports is per-``(op,
   backend)`` metadata (:attr:`BaseFusedOp.capabilities`), never implied by the
@@ -137,6 +137,7 @@ DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.DEEPGEMM,
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
+    KernelBackend.TILELANG,
     KernelBackend.AITER,
     KernelBackend.TORCH_NPU,
     KernelBackend.TRITON,
