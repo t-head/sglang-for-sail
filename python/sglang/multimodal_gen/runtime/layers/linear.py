@@ -44,8 +44,9 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # yapf: enable
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+from sglang.srt.environ import envs as srt_envs
 from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
-from sglang.srt.utils import cpu_has_amx_support, use_intel_amx_backend
+from sglang.srt.utils import cpu_has_amx_support, is_sail, use_intel_amx_backend
 
 logger = init_logger(__name__)
 
@@ -259,6 +260,37 @@ def apply_unquantized_linear(
 
     if _use_flydsl_linear(x, weight, bias):
         return _flydsl_linear(x, weight, bias)
+
+    if (
+        x.is_cuda
+        and is_sail()
+        and srt_envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.ndim >= 2
+        and weight.shape in ((15360, 5120), (5120, 5120), (5120, 13824))
+        and x.shape[-1] == weight.shape[1]
+        and x.numel() >= 1024 * x.shape[-1]
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.device == weight.device
+        and (
+            bias is None
+            or (
+                bias.shape == (weight.shape[0],)
+                and bias.device == x.device
+                and bias.dtype == x.dtype
+                and bias.is_contiguous()
+            )
+        )
+    ):
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if not is_batch_invariant_mode_enabled():
+            from sglang.kernels.ops.diffusion import sail_bf16_linear
+
+            return sail_bf16_linear(x, weight, bias)
 
     if (
         _USE_AITER_TGEMM

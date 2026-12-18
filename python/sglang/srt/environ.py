@@ -1333,6 +1333,7 @@ class Envs:
     # Diffusion fused normalization
     SGLANG_DIFFUSION_NORM_BACKEND = EnvStr("cutedsl")
     SGLANG_DIFFUSION_NORM_DEBUG = EnvBool(False)
+    SGLANG_SAIL_DIFFUSION_RING2 = EnvBool(False)
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)

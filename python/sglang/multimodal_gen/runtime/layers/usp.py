@@ -17,6 +17,8 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_sail
 from sglang.srt.utils.common import torch_release
 
 _cp_options.enable_load_balance = False
@@ -607,6 +609,19 @@ def _usp_input_all_to_all_qkv(
             .contiguous()
             .view(b, world_size * s_local, h_local, 3 * d)
         )
+    if (
+        b == 1
+        and is_sail()
+        and envs.SGLANG_SAIL_DIFFUSION_RING2.get()
+        and get_ring_ctx()[0] == 2
+    ):
+        # Copy all three views out of the reusable staging buffer at once.
+        return (
+            packed.unflatten(-1, (3, d))
+            .movedim(-2, 0)
+            .clone(memory_format=torch.contiguous_format)
+            .unbind(0)
+        )
     q, k, v = packed.split(d, dim=-1)
     # Copy out before the staging buffer is recycled by the next collective.
     return q.contiguous(), k.contiguous(), v.contiguous()
@@ -841,6 +856,30 @@ def _usp_output_all_to_all_varlen(
     return x
 
 
+def _sail_ring_pair(q, k, v, attn_impl, group):
+    """Exchange KV once, retaining FA3's native BSHD layout throughout."""
+    from sglang.kernels.ops.diffusion import merge_ring_pair
+
+    peer = dist.get_global_rank(group, 1 - dist.get_rank(group))
+    shape = (2, *k.shape)
+    send = _a2a_staging_buffer("ring_pair_send", shape, k.dtype, k.device)
+    recv = _a2a_staging_buffer("ring_pair_recv", shape, k.dtype, k.device)
+    torch.stack((k, v), out=send)
+    pending = dist.batch_isend_irecv(
+        [
+            dist.P2POp(dist.isend, send, peer, group=group),
+            dist.P2POp(dist.irecv, recv, peer, group=group),
+        ]
+    )
+    a, la = attn_impl.forward(q, k, v, attn_metadata=None, return_softmax_lse=True)
+    for work in pending:
+        work.wait()
+    b, lb = attn_impl.forward(
+        q, recv[0], recv[1], attn_metadata=None, return_softmax_lse=True
+    )
+    return merge_ring_pair(a, la, b, lb)
+
+
 def ring_attn(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -873,6 +912,28 @@ def ring_attn(
 
     ring_pg = get_sp_group().ring_group
     assert ring_pg is not None, "Ring process group is not initialized."
+
+    if (
+        query.is_cuda
+        and is_sail()
+        and envs.SGLANG_SAIL_DIFFUSION_RING2.get()
+        and not (is_causal or dropout_p or return_softmax_lse)
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and query.ndim == 4
+        and query.shape[-1] == 128
+        and query.numel()
+        and query.shape == key.shape == value.shape
+        and query.dtype == key.dtype == value.dtype == torch.bfloat16
+        and dist.get_world_size(ring_pg) == 2
+        and _cp_options.convert_to_f32
+    ):
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+            FlashAttentionImpl,
+        )
+
+        if type(attn_impl) is FlashAttentionImpl:
+            return _sail_ring_pair(query, key, value, attn_impl, ring_pg)
 
     # Ring attention primitives expect tensors in [B, H, S, D] layout.
     # We permute the inputs here.
