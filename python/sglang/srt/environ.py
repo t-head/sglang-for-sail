@@ -2245,6 +2245,9 @@ class Envs:
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
+    # Use native E4M3 QK/PV for DSV4.1 Mega prefill on SAIL with a compatible
+    # FlashMLA wheel. The persistent KV cache and decode path are unchanged.
+    SGLANG_OPT_DSV41_MEGA_FP8 = EnvBool(False)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
