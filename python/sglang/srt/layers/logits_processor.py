@@ -667,6 +667,7 @@ class LogitsProcessor(nn.Module):
         return_full_logits: bool = False,
         *,
         valid_vocab_size: Optional[int] = None,
+        use_sail_deepgemm_lm_head: bool = False,
         enable_multimem_all_gather: bool = True,
     ):
         super().__init__()
@@ -679,6 +680,7 @@ class LogitsProcessor(nn.Module):
             raise ValueError("valid_vocab_size must be in (0, physical vocab_size]")
         # An explicit output width (Step5) trims the physical vocabulary.
         # Inkling2 instead masks its padding while preserving the full buffer.
+        self.use_sail_deepgemm_lm_head = use_sail_deepgemm_lm_head
         self._output_vocab_size = valid_vocab_size
         self.valid_vocab_size = (
             self.vocab_size if valid_vocab_size is None else valid_vocab_size
@@ -1985,7 +1987,13 @@ class LogitsProcessor(nn.Module):
                 if out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                    logits = None
+                    if self.use_sail_deepgemm_lm_head:
+                        from sglang.srt.layers.quantization.unquant import try_sail_bf16_linear
+
+                        logits = try_sail_bf16_linear(lhs, lm_head.weight)
+                    if logits is None:
+                        logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
