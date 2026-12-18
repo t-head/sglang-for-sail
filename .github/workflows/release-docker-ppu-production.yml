@@ -1,9 +1,9 @@
-name: Release Docker Images (PPU CUDA-Free Packages)
+name: Release Docker Images (SAIL Packages)
 
-# Manually build and publish a CUDA-Free (hggcrt3) PPU image to GitHub Packages
+# Manually build and publish a SAIL (hggcrt3) PPU image to GitHub Packages
 # (ghcr.io) under the current organization using prebuilt PPU wheels/artifacts
 # (SGLANG_INSTALL_MODE=packages). Publishes to a separate image repository
-# (sglang-ppu) so nightly images (sglang-ppu-nightly) are never overwritten.
+# (sglang-sail) so nightly images (sglang-sail-nightly) are never overwritten.
 on:
   workflow_dispatch:
     inputs:
@@ -108,7 +108,7 @@ jobs:
           if [[ "${base_image}" =~ [:-](hggcrt[0-9]+)(-|$) ]]; then
             runtime_tag="${BASH_REMATCH[1]}"
           else
-            echo "::error::Cannot parse CUDA-Free runtime from PPU_BASE_IMAGE: ${base_image}"
+            echo "::error::Cannot parse SAIL runtime from PPU_BASE_IMAGE: ${base_image}"
             exit 1
           fi
           if [[ "${base_image}" =~ [:-]sdk([0-9]+\.[0-9]+\.[0-9]+)(-|$) ]]; then
@@ -134,7 +134,7 @@ jobs:
           echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
           echo "target=${target}" >> "$GITHUB_OUTPUT"
           echo "sha=${full_sha}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${owner_lc}/sglang-ppu" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${owner_lc}/sglang-sail" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "rolling=packages-${branch}-${runtime_tag}${suffix}" >> "$GITHUB_OUTPUT"
 
@@ -146,7 +146,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and optionally push CUDA-Free PPU image
+      - name: Build and optionally push SAIL image
         id: build
         uses: docker/build-push-action@v6
         with:
@@ -171,9 +171,9 @@ jobs:
       - name: Write image address to job summary
         run: |
           {
-            echo "### PPU CUDA-Free Packages Image"
+            echo "### SAIL Packages Image"
             echo "- Image: \`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}\`"
             echo "- Rolling tag: \`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}\`"
             echo "- Base image: \`${{ steps.meta.outputs.base_image }}\`"
-            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo "- Digest: \`${{ steps.build.outputs.digest || '(dry-run, not pushed)' }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

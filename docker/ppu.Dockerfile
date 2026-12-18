@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
-# CUDA-Free (hggcrt3 / SAIL native) PPU Docker image for SGLang.
+# SAIL (hggcrt3 native) PPU Docker image for SGLang.
 #
-# Built on top of the pre-assembled CUDA-Free SGLang base image hosted on
+# Built on top of the pre-assembled SAIL SGLang base image hosted on
 # download.t-head.cn, which already bundles PPU SDK 2.2.1, PCCL 2.3.0,
-# sailSHMEM, FFmpeg 7, CUDA-Free PyTorch/Triton, FlashAttn/FlashMLA/FlashInfer,
+# sailSHMEM, FFmpeg 7, SAIL PyTorch/Triton, FlashAttn/FlashMLA/FlashInfer,
 # DeepGEMM/DeepEP/DeepSelect, PLA, TileLang, MSA, Mooncake, TorchCodec,
 # sailify, sglang-router, ray, and build tooling (hgcc, ninja, ccache, uv).
 #
@@ -12,21 +12,21 @@
 # PPU packages so they are never overwritten.
 #
 # Modes (controlled via SGLANG_INSTALL_MODE):
-#   - source (default for nightly): builds sglang & CUDA-Free sglang-kernel
+#   - source (default for nightly): builds sglang & SAIL sglang-kernel
 #     from the repository checkout using hgcc + sailify.
 #   - packages (default for production): installs prebuilt sglang and/or
 #     sglang-kernel wheels from SGLANG_VER_OR_URL / SGL_KERNEL_VER_OR_URL.
 #
 # Examples:
 #   docker buildx build -f docker/ppu.Dockerfile --target runtime \
-#     --build-arg SGLANG_INSTALL_MODE=source -t sglang-ppu-nightly:local .
+#     --build-arg SGLANG_INSTALL_MODE=source -t sglang-sail-nightly:local .
 #   docker buildx build -f docker/ppu.Dockerfile --target runtime \
 #     --build-arg SGLANG_INSTALL_MODE=packages \
 #     --build-arg SGLANG_VER_OR_URL=https://.../sglang-1.0.0-py3-none-any.whl \
 #     --build-arg SGL_KERNEL_VER_OR_URL=https://.../sglang_kernel-0.4.11-cp310-abi3-linux_x86_64.whl \
-#     -t sglang-ppu:local .
+#     -t sglang-sail:local .
 #   docker buildx build -f docker/ppu.Dockerfile --target framework \
-#     -t sglang-ppu-dev:local .
+#     -t sglang-sail-dev:local .
 
 ARG PPU_BASE_IMAGE=download.t-head.cn/docker_release/sglang:1.0.0-pytorch2.13.0-ubuntu24.04-hggcrt3-py312-sdk2.2.1-202612150024
 ARG PPU_SDK_BUILD=2.2.1-184ee6
@@ -44,7 +44,7 @@ ARG MAX_JOBS=8
 ARG SGL_KERNEL_COMPILE_THREADS=8
 
 # ==============================================================================
-# STAGE 0: Validate preinstalled CUDA-Free base image & snapshot PPU package pins
+# STAGE 0: Validate preinstalled SAIL base image & snapshot PPU package pins
 # ==============================================================================
 FROM ${PPU_BASE_IMAGE} AS base
 
@@ -58,7 +58,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_ROOT_USER_ACTION=ignore \
     PIP_BREAK_SYSTEM_PACKAGES=1
 
-# Verify that the base image provides the expected CUDA-Free PPU toolchain,
+# Verify that the base image provides the expected SAIL PPU toolchain,
 # communication libraries, FFmpeg 7, and PPU-native Torch/sailify, and freeze
 # all non-sglang PPU package versions so later dependency resolution cannot
 # downgrade or replace them.
@@ -80,7 +80,7 @@ import torch
 from torch.utils import cpp_extension
 
 assert getattr(cpp_extension, "IS_PPU_EXTENSION", False) is True, (
-    "CUDA-Free PPU PyTorch (IS_PPU_EXTENSION=True) is required"
+    "SAIL native PPU PyTorch (IS_PPU_EXTENSION=True) is required"
 )
 assert getattr(torch.version, "sail", None), "torch.version.sail must be present"
 print("Base Torch:", torch.__version__, "SAIL:", torch.version.sail)
@@ -173,7 +173,7 @@ if [ "${SGLANG_INSTALL_MODE}" = "source" ]; then
     SGLANG_BUILD_RUST_EXTS="${SGLANG_BUILD_RUST_EXTS}" \
         python3 -m build --wheel --no-isolation --outdir /out/wheels .
 
-    # 2. Build CUDA-Free sglang-kernel wheel via hgcc + sailify.
+    # 2. Build SAIL sglang-kernel wheel via hgcc + sailify.
     cd /build/sglang/python/sglang/kernels/aot
     set +u
     source "${PPU_SDK}/envsetup.sh"
@@ -205,7 +205,7 @@ ls -lh /out/wheels
 EOF
 
 # ==============================================================================
-# STAGE 2: Install rebuilt/overridden wheels & verify CUDA-Free runtime
+# STAGE 2: Install rebuilt/overridden wheels & verify SAIL runtime
 # ==============================================================================
 FROM base AS sglang_install
 
@@ -294,7 +294,7 @@ python3 -m pip list --format=freeze > /sgl-workspace/constraints.txt
 python3 -m pip freeze > /sgl-workspace/installed-packages.txt
 EOF
 
-# 1. Verify no preinstalled PPU package was overwritten, CUDA-Free Torch intact,
+# 1. Verify no preinstalled PPU package was overwritten, SAIL Torch intact,
 #    and core runtime imports work.
 RUN python3 - <<'PY'
 import os
@@ -314,7 +314,7 @@ assert version("deepseek-recipe") == os.environ["DEEPSEEK_RECIPE_VERSION"]
 
 import torch
 from torch.utils import cpp_extension
-assert getattr(cpp_extension, "IS_PPU_EXTENSION", False) is True, "cuda-free PPU torch required"
+assert getattr(cpp_extension, "IS_PPU_EXTENSION", False) is True, "SAIL native PPU torch required"
 assert torch.__version__.split("+")[0] == "2.13.0", torch.__version__
 print("torch:", torch.__version__, "cuda:", torch.version.cuda,
       "sail:", getattr(torch.version, "sail", None))
@@ -410,17 +410,17 @@ FROM sglang_install AS runtime
 ARG PCCL_VERSION
 ARG SGLANG_BUILD_COMMIT=unknown
 ARG SGLANG_BUILD_URL=
-ARG SGLANG_IMAGE_TAG=local/sglang-ppu:release-v1.0.0
+ARG SGLANG_IMAGE_TAG=local/sglang-sail:release-v1.0.0
 
 ENV SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:-unknown} \
     SGLANG_BUILD_URL=${SGLANG_BUILD_URL:-} \
-    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang-ppu:release-v1.0.0}
+    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang-sail:release-v1.0.0}
 
 LABEL org.opencontainers.image.source="https://github.com/t-head/sglang-for-sail" \
       org.opencontainers.image.version="1.0.0" \
       org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
       org.opencontainers.image.url="${SGLANG_BUILD_URL}" \
-      ai.sglang.sdk.kind="cuda_free" \
+      ai.sglang.sdk.kind="sail" \
       ai.sglang.runtime="hggcrt3" \
       ai.sglang.pccl.batch="${PCCL_VERSION}" \
       ai.sglang.build.commit="${SGLANG_BUILD_COMMIT}" \
