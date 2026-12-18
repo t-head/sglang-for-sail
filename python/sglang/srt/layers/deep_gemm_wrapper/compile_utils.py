@@ -676,7 +676,8 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             _BLOCK_M_MAX = (
                 256  # max block_m config, used for conservative upper bound of s_total
             )
-            _numel = max_m  # warmup topk=1
+            _top_k = max(1, int(executor_kwargs.get("top_k", 1)))
+            _numel = max_m * _top_k
             _n_align = _numel + 1 - num_groups
             _max_blocks_ub = num_groups - 1 + ceil_div(_n_align, _BLOCK_M_MIN)
             _s_total_ub = (
@@ -696,6 +697,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                 + _numel * 4  # m_indices
                 + (2 * _num_blocks_pad + 2) * num_groups * 4  # intermediate_buffer
             )
+            _out_and_topk_bytes = _numel * (n * 2 + 4)
             if kernel_type in [
                 DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_FUSED,
                 DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_VALU_FUSED,
@@ -710,7 +712,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     max_m * k * 2
                     + num_groups * (k // 16) * (n * 2) * 4
                     + num_groups * (k // 32) * n * scale_bytes
-                    + max_m * n * 2
+                    + _out_and_topk_bytes
                     + _moe_align_mem
                 ) / _GB
             elif kernel_type in [
@@ -720,7 +722,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     max_m * k * 2
                     + num_groups * n * (k // 2)
                     + num_groups * n * (k // 32)
-                    + max_m * n * 2
+                    + _out_and_topk_bytes
                     + _moe_align_mem
                 ) / _GB
             elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_FUSED]:
@@ -733,7 +735,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     * ceil_div(n, _BLOCK_SIZE)
                     * ceil_div(k, _BLOCK_SIZE)
                     * 4
-                    + max_m * n * 2
+                    + _out_and_topk_bytes
                     + scale_workspace
                     + _moe_align_mem
                 ) / _GB
@@ -747,7 +749,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                     + max_m * 4
                     + num_groups * n * k
                     + num_groups * n * 4
-                    + max_m * n * 2
+                    + _out_and_topk_bytes
                     + _moe_align_mem
                 ) / _GB
             elif kernel_type in [DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED]:
@@ -759,14 +761,14 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
                 )
                 # The raw RHS scales are freed before allocating the output and top-k IDs.
                 preprocessing_peak = resident_bytes + rhs_scale_bytes
-                execution_peak = resident_bytes + max_m * (2 * n + 4) + _moe_align_mem
+                execution_peak = resident_bytes + _out_and_topk_bytes + _moe_align_mem
                 return max(preprocessing_peak, execution_peak) / _GB
             else:  # BF16_FUSED
                 # lhs(bf16) + rhs(bf16) + out(bf16)
                 return (
                     max_m * k * 2
                     + num_groups * n * k * 2
-                    + max_m * n * 2
+                    + _out_and_topk_bytes
                     + _moe_align_mem
                 ) / _GB
         else:
@@ -1616,7 +1618,8 @@ class _GroupedNopadWarmupExecutor_int4_mma(_GroupedNopadWarmupExecutor_int4):
 class _GroupedFusedWarmupExecutor_int4(_BaseWarmupExecutor):
     scale_dtype = torch.bfloat16
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int = 1):
+        self.top_k = max(1, int(top_k))
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
@@ -1624,9 +1627,11 @@ class _GroupedFusedWarmupExecutor_int4(_BaseWarmupExecutor):
         self.rhs_q, self.rhs_s = _empty_marlin_int4(
             (num_groups, n, k), self.scale_dtype
         )
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
     def execute(self, m):
@@ -1644,7 +1649,7 @@ class _GroupedFusedWarmupExecutor_int4(_BaseWarmupExecutor):
         deep_gemm.m_grouped_gemm_w4a16_fused(
             self.lhs[:m],
             (self.rhs_q, self.rhs_s),
-            self.out[:m],
+            self.out[: m * self.top_k],
             m_rows,
             expert_ids_and_cumsum,
             sorted_token_ids,
@@ -1657,9 +1662,11 @@ class _GroupedFusedWarmupExecutor_int4_mma(_GroupedFusedWarmupExecutor_int4):
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs = _empty_token_bf16((max_m, k))
         self.rhs_q, self.rhs_s = _empty_mxfp4_w4a16_mma((num_groups, n, k))
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
 
@@ -1670,15 +1677,18 @@ class _GroupedFusedWarmupExecutor_mxfp4_valu(_GroupedFusedWarmupExecutor_int4):
 class _GroupedFusedWarmupExecutor(_BaseWarmupExecutor):
     """Warmup executor for GROUPED_GEMM_NT_F8F8BF16_FUSED."""
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int = 1):
+        self.top_k = max(1, int(top_k))
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs_q, self.lhs_s = _empty_token_fp8((max_m, k))
         self.rhs_q, self.rhs_s = _empty_block_fp8((num_groups, n, k))
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
     def execute(self, m):
@@ -1696,7 +1706,7 @@ class _GroupedFusedWarmupExecutor(_BaseWarmupExecutor):
         deep_gemm.m_grouped_gemm_fp8_fp8_bf16_nt_fused(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
-            self.out[:m],
+            self.out[: m * self.top_k],
             m_rows,
             expert_ids_and_cumsum,
             sorted_token_ids,
@@ -1708,15 +1718,18 @@ class _GroupedFusedWarmupExecutor(_BaseWarmupExecutor):
 class _GroupedFusedWarmupExecutor_int8(_BaseWarmupExecutor):
     """Warmup executor for GROUPED_GEMM_NT_I8I8BF16_FUSED."""
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int = 1):
+        self.top_k = max(1, int(top_k))
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs_q, self.lhs_s = _empty_token_int8((max_m, k))
         self.rhs_q, self.rhs_s = _empty_block_int8((num_groups, n, k))
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
     def execute(self, m):
@@ -1734,7 +1747,7 @@ class _GroupedFusedWarmupExecutor_int8(_BaseWarmupExecutor):
         deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_fused(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
-            self.out[:m],
+            self.out[: m * self.top_k],
             m_rows,
             expert_ids_and_cumsum,
             sorted_token_ids,
@@ -1746,15 +1759,18 @@ class _GroupedFusedWarmupExecutor_int8(_BaseWarmupExecutor):
 class _GroupedFusedWarmupExecutor_bf16(_BaseWarmupExecutor):
     """Warmup executor for GROUPED_GEMM_NT_BF16_FUSED."""
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int = 1):
+        self.top_k = max(1, int(top_k))
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs_q = _empty_token_bf16((max_m, k))
         self.rhs_q = _empty_block_bf16((num_groups, n, k))
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
     def execute(self, m):
@@ -1772,7 +1788,7 @@ class _GroupedFusedWarmupExecutor_bf16(_BaseWarmupExecutor):
         deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_fused(
             self.lhs_q[:m],
             self.rhs_q,
-            self.out[:m],
+            self.out[: m * self.top_k],
             m_rows,
             expert_ids_and_cumsum,
             sorted_token_ids,
@@ -1784,15 +1800,18 @@ class _GroupedFusedWarmupExecutor_bf16(_BaseWarmupExecutor):
 class _GroupedFusedWarmupExecutor_fp8_channel(_BaseWarmupExecutor):
     """Warmup executor for GROUPED_GEMM_NT_F8F8BF16_FUSED_CHANNEL."""
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int = 1):
+        self.top_k = max(1, int(top_k))
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
         self.lhs_q, self.lhs_s = _empty_token_fp8_channel((max_m, k))
         self.rhs_q, self.rhs_s = _empty_block_fp8_channel((num_groups, n, k))
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
     def execute(self, m):
@@ -1810,7 +1829,7 @@ class _GroupedFusedWarmupExecutor_fp8_channel(_BaseWarmupExecutor):
         deep_gemm.m_grouped_gemm_fp8_fp8_bf16_nt_fused(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
-            self.out[:m],
+            self.out[: m * self.top_k],
             m_rows,
             expert_ids_and_cumsum,
             sorted_token_ids,
@@ -1822,7 +1841,8 @@ class _GroupedFusedWarmupExecutor_fp8_channel(_BaseWarmupExecutor):
 class _GroupedFusedWarmupExecutor_fp4(_BaseWarmupExecutor):
     """Warmup executor for GROUPED_GEMM_NT_F4F4BF16_FUSED."""
 
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int, top_k: int = 1):
+        self.top_k = max(1, int(top_k))
         super().__init__(max_m, n, k, num_groups)
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
@@ -1831,9 +1851,11 @@ class _GroupedFusedWarmupExecutor_fp4(_BaseWarmupExecutor):
         ### lhs_s is uint16 k major(contiguous) for DG fused_moe
         self.lhs_s = self.lhs_s.view(torch.uint16)
         self.rhs_s = deep_gemm.preprocess_mxfp4_scales(self.rhs_s)
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.out = torch.empty(
+            (max_m * self.top_k, n), device="cuda", dtype=torch.bfloat16
+        )
         self.topk_ids = torch.randint(
-            0, num_groups, (max_m, 1), device="cuda", dtype=torch.int32
+            0, num_groups, (max_m, self.top_k), device="cuda", dtype=torch.int32
         )
 
     def execute(self, m):
@@ -1851,7 +1873,7 @@ class _GroupedFusedWarmupExecutor_fp4(_BaseWarmupExecutor):
         deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
-            self.out[:m],
+            self.out[: m * self.top_k],
             m_rows,
             expert_ids_and_cumsum,
             sorted_token_ids,
