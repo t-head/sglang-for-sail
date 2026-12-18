@@ -340,7 +340,7 @@ class Mxfp4Config(QuantizationConfig):
                 )
 
         if _is_sail:
-            # Only SAIL's dense MXFP4 path honors the checkpoint's skip lists;
+            # SAIL honors the checkpoint's dense and expert skip lists;
             # elsewhere they keep being ignored, as upstream always did.
             return cls(
                 packed_modules_mapping=config.get("packed_modules_mapping"),
@@ -424,6 +424,10 @@ class Mxfp4Config(QuantizationConfig):
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
             if self.is_checkpoint_mxfp4_serialized:
+                # Some SAIL checkpoints store the MTP experts in BF16. Only
+                # exclude a whole fused module, never an individual expert.
+                if _is_sail and self.ignored_layers and prefix in self.ignored_layers:
+                    return None
                 return Mxfp4MoEMethod(prefix=prefix)
             elif _is_hip:
                 return Mxfp4DynamicQuantMoEMethod()
