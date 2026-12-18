@@ -32,7 +32,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import is_cuda
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, is_sail
 
 # 512 MiB FP32 score budget, independent of packed prefill length.
 STEP5_SCORE_WORKSPACE_ELEMENTS = 128 * 1024 * 1024
@@ -379,8 +379,8 @@ def wrap_step5_attention_backend(runner, full_attn_backend: AttentionBackend):
 
 
 def _validate_config(*, kv_pool, context_len: int, max_context_len: int) -> None:
-    if not is_cuda():
-        raise ValueError("Step5 sparse attention requires NVIDIA CUDA")
+    if not (is_cuda() or is_sail()):
+        raise ValueError("Step5 sparse attention requires CUDA or SAIL")
     if not isinstance(kv_pool, SWAKVPool):
         raise ValueError("Step5 sparse attention requires the hybrid SWA KV pool")
     if kv_pool.page_size != STEP5_PAGE_SIZE:
@@ -389,7 +389,7 @@ def _validate_config(*, kv_pool, context_len: int, max_context_len: int) -> None
         raise ValueError("Step5 sparse attention requires BF16 or FP8 E4M3 KV cache")
     if kv_pool.post_capture_active:
         raise ValueError("Step5 indexer state requires an allocated full KV pool")
-    if not is_deep_select_supported():
+    if not is_sail() and not is_deep_select_supported():
         raise ValueError("Step5 block selection requires a DeepSelect-capable GPU")
     if context_len > max_context_len:
         raise ValueError(f"Step5 context length must be at most {max_context_len}")

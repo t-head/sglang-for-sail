@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.deep_select import topk
+from sglang.kernels.ops.attention.step5 import is_ppu_device
 
 STEP5_PAGE_SIZE = 64
 
@@ -842,13 +843,21 @@ def step5_dsa_select_blocks(
                 out=indexer_logits[: end - start],
                 region_size=region_size,
             )
-            topk(
-                indexer_logits[: end - start],
-                topk_size,
-                end=topk_lengths[rows],
-                output_idx=topk_ids[: end - start],
-                idx_oob_fill_value=-1,
-            )
+            scores = indexer_logits[: end - start]
+            if is_ppu_device(scores.device):
+                # Invalid columns have -inf scores. The packer filters them by
+                # history length and restores the current region separately.
+                topk_ids[: end - start].copy_(
+                    torch.topk(scores, topk_size, sorted=False).indices
+                )
+            else:
+                topk(
+                    indexer_logits[: end - start],
+                    topk_size,
+                    end=topk_lengths[rows],
+                    output_idx=topk_ids[: end - start],
+                    idx_oob_fill_value=-1,
+                )
         _launch_block_pack(
             indices=topk_ids[: end - start] if use_deepselect else ids[: end - start],
             positions=positions[rows],
