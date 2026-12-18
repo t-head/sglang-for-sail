@@ -128,6 +128,27 @@ def get_storage_hash_str(
         prior_hash = storage_namespace_seed(
             getattr(key, "extra_key", None), getattr(key, "cache_salt", None)
         )
+        if envs.SGLANG_SAIL_QSA_FA3_DENSE_ATTN.get():
+            from sglang.srt.layers.attention.qsa.config import (
+                is_qwen_qsa,
+                use_dense_fa3,
+            )
+            from sglang.srt.runtime_context import (
+                attention_backends,
+                process_model_config,
+            )
+
+            if use_dense_fa3(*attention_backends()) and is_qwen_qsa(
+                process_model_config().hf_config
+            ):
+                # Seed only the first page; later pages continue the same
+                # chain. Scope all backends and sidecars, even those that do
+                # not include model identity in their keys. Sparse keys stay
+                # byte-for-byte compatible with existing storage.
+                seed = bytes.fromhex(prior_hash) if prior_hash is not None else b""
+                prior_hash = hashlib.sha256(
+                    b"sglang-qsa-dense-fa3-v1" + seed
+                ).hexdigest()
     return get_hash_str(key, prior_hash, page_size=page_size)
 
 
@@ -157,7 +178,7 @@ def compute_node_hash_values(node: Any, page_size: int) -> List[str]:
 def compute_node_event_hash_values(node: Any, page_size: int) -> List[str]:
     """Hash tokens with the legacy salt seed; omit extra_key."""
     namespace = (node.key.extra_key, node.key.cache_salt)
-    if namespace == (None, None):
+    if namespace == (None, None) and not envs.SGLANG_SAIL_QSA_FA3_DENSE_ATTN.get():
         return compute_node_hash_values(node, page_size)
 
     if node.event_hash_value is not None:

@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    qsa_attention_mode_mismatch,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_WATERMARK_WAIT_S,
@@ -204,6 +205,7 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     dst_aux_item_lens: Optional[List[int]] = None
     staging: Optional[StagingRegisterInfo] = None
+    qsa_attention_mode: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -246,6 +248,7 @@ class KVArgsRegisterInfo:
                 int(msg[16].decode("ascii")) if len(msg) > 16 and msg[16] != b"" else 0
             ),
             step5_layout=msg[22] if len(msg) > 22 else b"",
+            qsa_attention_mode=msg[23].decode("ascii") if len(msg) > 23 else None,
             dst_dcp_size=(
                 int(msg[17].decode("ascii")) if len(msg) > 17 and msg[17] != b"" else 1
             ),
@@ -1145,7 +1148,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = kv_layout_mismatch or state_mismatch
+        mismatch = (
+            qsa_attention_mode_mismatch(
+                getattr(self, "qsa_attention_mode", None),
+                getattr(decode_kv_args, "qsa_attention_mode", None),
+            )
+            or kv_layout_mismatch
+            or state_mismatch
+        )
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -3995,7 +4005,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 *self.kv_args.kv_item_lens,
             ),
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
-            *([layout] if (layout := encode_step5_pd_layout(self.kv_args)) else []),
+            *self._receiver_registration_tail(encode_step5_pd_layout(self.kv_args)),
         ]
 
     def build_receiver_metadata_message(
