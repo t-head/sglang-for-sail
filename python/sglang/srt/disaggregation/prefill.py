@@ -460,6 +460,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         StateType.QSA_COMPRESSED: _full_kv_pages_payload,
         StateType.SWA: _swa_payload,
         StateType.DSA: _dsa_pages_payload,
+        StateType.STEP5_INDEX: _dsa_pages_payload,
         StateType.DSA_TAIL: _dsa_tail_payload,
         StateType.MINIMAX_INDEX_K: _minimax_payload,
         StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,

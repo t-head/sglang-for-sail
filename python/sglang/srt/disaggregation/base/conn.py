@@ -42,6 +42,7 @@ class StateType(str, enum.Enum):
     # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's and
     # corrector window's floors.
     REQUEST_ROW = "request_row"
+    STEP5_INDEX = "step5_index"
     # A block-scaled KV dtype keeps its per-block scales in buffers parallel to
     # K/V, one component per sub-pool so each carries the index payload of the
     # KV it describes (whole sequence for full attention, window for SWA).

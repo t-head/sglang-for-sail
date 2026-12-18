@@ -44,6 +44,42 @@ def _hybrid_pool(*, start_layer: int) -> HybridLinearKVPool:
     return pool
 
 
+class TestStep5Transfer(CustomTestCase):
+    def test_stage_pages_and_request_rows(self):
+        from sglang.srt.mem_cache.static_kv_storage import _step5_kv_ids, _step5_regions
+
+        pool = SimpleNamespace(
+            layers_mapping={9: (1, False), 6: (0, True), 7: (0, False), 8: (1, True)}
+        )
+        self.assertEqual(_step5_kv_ids(pool, window=False, count=4), [7, 9, 7, 9])
+        self.assertEqual(_step5_kv_ids(pool, window=True, count=4), [6, 8, 6, 8])
+        states = {
+            lid: SimpleNamespace(
+                compressed_index_keys=torch.empty(24, 8, 128, dtype=torch.uint8),
+                index_key_ring=torch.empty(3, 16, 128, dtype=torch.bfloat16),
+                compression_logits_ring=torch.empty(3, 16, 128, dtype=torch.bfloat16),
+                index_positions=torch.empty(3, 16, dtype=torch.int64),
+            )
+            for lid in [9, 7]
+        }
+        pages, rows = _step5_regions(states)
+        self.assertEqual(pages[2], [1024, 1024])
+        self.assertEqual(rows[2], [4096] * 4 + [128] * 2)
+        for region, groups in ((pages, 1), (rows, 3)):
+            dst = [1, 3, 5, 7, 9] * groups
+            pairs = build_transfer_entry_pairs(
+                region[3],
+                dst,
+                len(region[0]),
+                len(dst),
+                allow_positional_fallback=False,
+            )
+            self.assertEqual(
+                [j for _, j in pairs],
+                [g * 5 + i for g in range(groups) for i in (3, 4)],
+            )
+
+
 class TestTransferStartLayer(CustomTestCase):
     """Bug regression: with prefill pp_size=2 on a 60-layer hybrid-linear model
     (full_attention_interval=4), stage 1's pool.start_layer is 30 — a global

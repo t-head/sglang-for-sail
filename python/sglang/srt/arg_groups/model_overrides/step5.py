@@ -26,7 +26,16 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
     if cfg.enable_hierarchical_cache:
         raise ValueError("Step5 does not support --enable-hierarchical-cache yet")
     if cfg.disaggregation_mode != "null":
-        raise ValueError("Step5 does not support PD disaggregation yet")
+        if (
+            cfg.disaggregation_transfer_backend != "mooncake"
+            or cfg.kv_cache_dtype == "fp8_e4m3"
+            or algorithm is not None
+            or getattr(cfg, "enable_unified_memory", False)
+            or getattr(cfg, "enable_kv_cache_sharding", False)
+        ):
+            raise ValueError(
+                "Step5 PD requires Mooncake and static BF16 KV without MTP or KV sharding"
+            )
     if cfg.pp_size > 1 and algorithm is not None:
         raise ValueError("Step5 pipeline parallelism does not support MTP")
     if cfg.attn_dp_size > 1 and (

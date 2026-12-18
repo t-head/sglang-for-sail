@@ -948,6 +948,42 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
     wire_entries: Tuple[WireEntry, ...]
 
 
+def _step5_kv_ids(pool, *, window, count):
+    # The two physical pools each register all keys followed by all values.
+    ids = [
+        lid
+        for lid, (index, swa) in sorted(
+            pool.layers_mapping.items(), key=lambda item: item[1][0]
+        )
+        if swa == window
+    ]
+    if 2 * len(ids) != count:
+        raise ValueError("Step5 PD expects separate K and V buffers per layer")
+    return ids + ids
+
+
+def _step5_regions(states):
+    # Compressed keys are addressed by full KV page. The three ring fields
+    # follow request slots, including absolute positions for admission checks.
+    for fields in (
+        ("compressed_index_keys",),
+        ("index_key_ring", "compression_logits_ring", "index_positions"),
+    ):
+        buffers = [
+            (lid, getattr(state, field))
+            for field in fields
+            for lid, state in sorted(states.items())
+        ]
+        if not all(t.is_contiguous() and t.size(0) > 0 for _, t in buffers):
+            raise ValueError("Step5 PD requires contiguous index buffers")
+        yield (
+            [t.data_ptr() for _, t in buffers],
+            [t.numel() * t.element_size() for _, t in buffers],
+            [t.stride(0) * t.element_size() for _, t in buffers],
+            [lid for lid, _ in buffers],
+        )
+
+
 def _static_owner_region(token_to_kv_pool) -> Region:
     """The KV entries a static pool registers."""
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
@@ -966,6 +1002,8 @@ def _static_owner_region(token_to_kv_pool) -> Region:
         or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
         else ()
     )
+    if getattr(token_to_kv_pool, "step5_indexer_states", None):
+        layer_ids = _step5_kv_ids(token_to_kv_pool, window=False, count=len(ptrs))
     return Region(
         ptrs=tuple(ptrs),
         lens=tuple(lens),
@@ -1119,6 +1157,10 @@ def _static_state_entries(
             ):
                 swa_kv_layout = router.view(IdSpaceKind.SLIDING_WINDOW).kv_cache_layout
             swa_layer_ids = None
+            if getattr(token_to_kv_pool, "step5_indexer_states", None):
+                swa_layer_ids = _step5_kv_ids(
+                    token_to_kv_pool, window=True, count=len(data_ptrs)
+                )
             if is_npu() and _is_dsv4_npu(token_to_kv_pool):
                 swa_layer_ids = token_to_kv_pool.get_swa_state_layer_ids()
             add(
@@ -1458,6 +1500,12 @@ def _static_state_entries(
             layer_ids=owner_view.model_layer_ids,
         )
 
+    states = getattr(owner_view, "step5_indexer_states", None)
+    if states:
+        for kind, (ptrs, lens, items, ids) in zip(
+            (StateType.STEP5_INDEX, StateType.REQUEST_ROW), _step5_regions(states)
+        ):
+            add(kind, ptrs, lens, items, layer_ids=ids)
     regions = {}
     views = {}
     wire_entries = []

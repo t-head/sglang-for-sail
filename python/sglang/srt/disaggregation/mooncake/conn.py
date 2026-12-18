@@ -146,6 +146,7 @@ logger = logging.getLogger(__name__)
 
 _REPLICATED_STATE_TYPES = frozenset(
     {
+        StateType.STEP5_INDEX,
         StateType.QSA_PENDING,
         StateType.QSA_COMPRESSED,
         StateType.DRAFT_RING,
@@ -2672,6 +2673,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING,
             StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
+            StateType.STEP5_INDEX,
             StateType.REQUEST_ROW,
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
@@ -2687,6 +2689,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING,
             StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
+            StateType.STEP5_INDEX,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
         )

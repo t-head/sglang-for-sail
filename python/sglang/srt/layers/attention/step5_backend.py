@@ -511,15 +511,33 @@ class Step5AttnBackend(AttentionBackend):
         self.topk = profile.topk
         self.verify_tokens = verify_tokens
         self.full_num_pages = kv_pool.full_kv_pool.size // kv_pool.page_size + 1
-        self.indexer_states = _allocate_indexer_states(
-            kv_pool=kv_pool,
-            num_req_slots=req_to_token_pool.req_to_token.shape[0],
-            region_size=profile.region_size,
-            ring_capacity=step5_ring_capacity(
-                region_size=profile.region_size, tokens_per_forward=verify_tokens
-            ),
-            index_head_dim=profile.index_head_dim,
-        )
+        from sglang.srt.runtime_context import get_disagg, get_memory
+
+        disaggregated = get_disagg().disaggregation_mode != "null"
+        if disaggregated and (
+            get_memory().enable_unified_memory or kv_pool.dtype != torch.bfloat16
+        ):
+            raise ValueError("Step5 PD requires a static BF16 KV pool")
+        # Multiple backend instances using one pool must publish and update
+        # exactly the same pages and request rings for remote transfer.
+        states = getattr(kv_pool, "step5_indexer_states", None)
+        if states is None:
+            states = _allocate_indexer_states(
+                kv_pool=kv_pool,
+                num_req_slots=req_to_token_pool.req_to_token.shape[0],
+                region_size=profile.region_size,
+                ring_capacity=step5_ring_capacity(
+                    region_size=profile.region_size, tokens_per_forward=verify_tokens
+                ),
+                index_head_dim=profile.index_head_dim,
+            )
+            if disaggregated:
+                if not states or not kv_pool.swa_layer_nums:
+                    raise ValueError(
+                        "Step5 PD requires full and sliding-window layers on each stage"
+                    )
+                kv_pool.step5_indexer_states = states
+        self.indexer_states = states
         self.dsa_layer_ids = frozenset(self.indexer_states)
         # Metadata storage only. CUDA graph objects belong to the public runner.
         self._cuda_graph_metadata: dict[int, Step5IndexerMetadata] = {}

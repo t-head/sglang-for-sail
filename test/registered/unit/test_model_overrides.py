@@ -1976,6 +1976,15 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
 
 class TestStep5Overrides(CustomTestCase):
+    def test_step5_mooncake(self):
+        for mode in ("prefill", "decode"):
+            args = dict(
+                disaggregation_mode=mode, disaggregation_transfer_backend="mooncake"
+            )
+            self._overrides(**args, kv_cache_dtype="bf16")
+            with self.assertRaisesRegex(ValueError, "Step5 PD"):
+                self._overrides(**args, kv_cache_dtype="fp8_e4m3")
+
     def test_attention_dp_topologies(self):
         for tp, dp in ((8, 2), (16, 2), (16, 4)):
             self._overrides(tp_size=tp, attn_dp_size=dp)
