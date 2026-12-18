@@ -563,22 +563,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
             # Use the backend tag and model name as a prefix to isolate tenants
             # and models sharing one store.
-            self.config_prefix = None
-            config_prefix_parts = []
-            if extra_config and extra_config.get("extra_backend_tag") is not None:
-                config_prefix_parts.append(str(extra_config["extra_backend_tag"]))
-            if storage_config is not None and storage_config.model_name:
-                model_name = "-".join(storage_config.model_name.split("/"))
-                config_prefix_parts.append(model_name)
-            if self.dcp_size > 1:
-                # DCP reuse is limited to matching topologies and logical pages.
-                config_prefix_parts.append(
-                    f"tp{storage_config.tp_size}_dcp{self.dcp_size}"
-                    f"_page{storage_config.logical_page_size}"
-                    f"_pp{storage_config.pp_size}_cp{storage_config.attn_cp_size}"
-                )
-            if config_prefix_parts:
-                self.config_prefix = "_".join(config_prefix_parts)
+            self.config_prefix = self._build_config_prefix(
+                storage_config, extra_config, self.dcp_size
+            )
+            if self.config_prefix:
                 logger.info(f"Using Mooncake config prefix: {self.config_prefix}")
 
             # Check server status
@@ -923,6 +911,37 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return None
         return [group_ids[i] for i in indices]
 
+    @staticmethod
+    def _build_config_prefix(
+        storage_config: Optional[HiCacheStorageConfig],
+        extra_config: Optional[dict],
+        dcp_size: int,
+    ) -> Optional[str]:
+        config_prefix_parts = []
+        if extra_config and extra_config.get("extra_backend_tag") is not None:
+            config_prefix_parts.append(str(extra_config["extra_backend_tag"]))
+        if storage_config is not None and storage_config.model_name:
+            model_name = "-".join(storage_config.model_name.split("/"))
+            config_prefix_parts.append(model_name)
+        if dcp_size > 1 and storage_config is not None:
+            # DCP reuse is limited to matching topologies and logical pages.
+            config_prefix_parts.append(
+                f"tp{storage_config.tp_size}_dcp{dcp_size}"
+                f"_page{storage_config.logical_page_size}"
+                f"_pp{storage_config.pp_size}_cp{storage_config.attn_cp_size}"
+            )
+        if (
+            storage_config is not None
+            and getattr(storage_config, "layer_shard_size", 1) > 1
+        ):
+            # LayerSplit shards own disjoint layer slices; scope keys by shard
+            # so each CP owner reads/writes only its own layers.
+            config_prefix_parts.append(
+                f"layershard-{storage_config.layer_shard_size}"
+                f"-{storage_config.layer_shard_rank}"
+            )
+        return "_".join(config_prefix_parts) if config_prefix_parts else None
+
     def describe_l3_object_layout(
         self,
         *,
@@ -966,6 +985,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             layout.update(
                 enabled=False,
                 reason="External L3 lookup requires rank-replicated/MLA pools",
+            )
+            return layout
+        if (
+            self.storage_config is not None
+            and getattr(self.storage_config, "layer_shard_size", 1) > 1
+        ):
+            layout["hicache_object_layout"]["key_prefix"] = None
+            layout.update(
+                enabled=False,
+                reason="External L3 lookup does not support layer-sharded pools",
             )
             return layout
 
@@ -1189,6 +1218,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         )
         return {k: ed[k] for k in keys if ed.get(k) is not None}
 
+    @staticmethod
+    def _has_zero_active_layers(host_pool: Any) -> bool:
+        if host_pool is None:
+            return False
+        if getattr(host_pool, "layer_num", None) == 0:
+            return True
+        active_layers = getattr(host_pool, "_active_host_layer_ids", None)
+        if callable(active_layers) and len(active_layers()) == 0:
+            return True
+        return False
+
     def batch_exists_v2(
         self,
         keys: List[str],
@@ -1215,6 +1255,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         prepared = []
         all_component_keys = []
         for transfer in pool_transfers or []:
+            host_pool = self.registered_pools.get(transfer.name)
+            if self._has_zero_active_layers(host_pool):
+                continue
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
                 keys, transfer
             )
@@ -1292,6 +1335,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
         prepared = []
+        empty_results: dict = {}
         all_key_strs = []
         all_ptrs = []
         all_sizes = []
@@ -1302,6 +1346,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             keys = transfer.keys
             if host_pool is None:
                 raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
+            if self._has_zero_active_layers(host_pool):
+                empty_results[transfer.name] = [True] * len(keys or [])
+                continue
             page_size = l3_page_span(host_pool)
             host_indices = transfer.host_indices
             assert len(keys) > 0
@@ -1324,7 +1371,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             prepared.append((transfer.name, key_multiplier, start, len(all_key_strs)))
 
         if not prepared:
-            return {}
+            return empty_results
 
         exist_result = self._batch_exist(all_key_strs) if is_set else None
         for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
@@ -1376,7 +1423,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 all_key_strs, all_ptrs, all_sizes
             )
 
-        results: dict = {}
+        results: dict = dict(empty_results)
         for name, key_multiplier, start, end in prepared:
             results[name] = self._batch_postprocess(
                 io_results[start:end],
@@ -1490,6 +1537,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         assert len(ptr_list) % len(key_strs) == 0
 
         nbuf = len(ptr_list) // len(key_strs)
+        if nbuf == 0:
+            raise ValueError(
+                f"Empty buffer metadata for {len(key_strs)} non-empty Mooncake keys"
+            )
         return [ptr_list[i : i + nbuf] for i in range(0, len(ptr_list), nbuf)], [
             element_size_list[i : i + nbuf]
             for i in range(0, len(element_size_list), nbuf)
@@ -1572,8 +1623,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        if self.mem_pool_host.kv_buffer is None:
-            # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
+        if self.mem_pool_host.kv_buffer is None or self._has_zero_active_layers(
+            self.mem_pool_host
+        ):
+            # Logical anchor or empty layer-split shard owns no primary KV bytes.
             return [True] * len(keys)
 
         # Apply config prefix if available.
@@ -1602,8 +1655,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        if self.mem_pool_host.kv_buffer is None:
-            # DeepSeek V4's KV anchor is logical only; v2 side pools carry data.
+        if self.mem_pool_host.kv_buffer is None or self._has_zero_active_layers(
+            self.mem_pool_host
+        ):
+            # Logical anchor or empty layer-split shard owns no primary KV bytes.
             return [True] * len(keys)
 
         # Write path carries the request context: the backup op's
@@ -1787,6 +1842,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
+        if self._has_zero_active_layers(getattr(self, "mem_pool_host", None)):
+            return len(keys)
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 

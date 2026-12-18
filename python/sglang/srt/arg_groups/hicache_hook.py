@@ -319,6 +319,28 @@ def resolve_layout_io_compatibility(server_args: Any):
 
 def resolve_storage_layout_compatibility(server_args: Any):
     cfg = resolving_view(server_args)
+    layer_split_active = (
+        getattr(cfg, "enable_dsa_cache_layer_split", False)
+        and getattr(cfg, "enable_prefill_cp", False)
+        and (getattr(cfg, "attn_cp_size", 1) or 1) > 1
+    )
+    if cfg.hicache_storage_backend == "mooncake" and layer_split_active:
+        # LayerSplit DSA pages use per-layer backup/restore (layer_first only)
+        # and Mooncake multi-buffer transfers. Normalize startup and runtime
+        # attachment onto layer_first even when the default layout is page_first.
+        if cfg.hicache_mem_layout != "layer_first":
+            old_layout = cfg.hicache_mem_layout
+            declare_resolution(
+                server_args,
+                "_resolve_storage_layout_compatibility",
+                hicache_mem_layout="layer_first",
+            )
+            logger.warning(
+                "DSA cache layer split with Mooncake requires layer_first "
+                "layout, switching from %s to layer_first",
+                old_layout,
+            )
+        return
     if cfg.hicache_storage_backend == "mooncake" and cfg.dcp_size > 1:
         # DCP MLA pages support Mooncake multi-buffer transfers. Keep startup
         # and runtime attachment on the same requested host layout.
