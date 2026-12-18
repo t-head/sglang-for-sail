@@ -338,6 +338,27 @@ class TestMxfp4Attention(CustomTestCase):
 
 
 class TestMxfp4FusedCheckpointExclusion(CustomTestCase):
+    def test_sail_ignored_mtp_experts_keep_native_weights(self):
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization import mxfp4
+
+        mtp = "mtp.layers.0.mlp.experts"
+        target = "model.layers.0.mlp.experts"
+        layer = Mock(spec=FusedMoE)
+        with (
+            patch.object(mxfp4, "_is_sail", True),
+            patch.object(mxfp4, "Mxfp4MoEMethod") as packed,
+        ):
+            config = mxfp4.Mxfp4Config.from_config(
+                {"quant_method": "mxfp4", "ignore": [mtp, target + ".0.down_proj"]}
+            )
+            self.assertIsNone(config.get_quant_method(layer, mtp))
+            packed.assert_not_called()
+            self.assertIs(config.get_quant_method(layer, target), packed.return_value)
+            packed.assert_called_once_with(prefix=target)
+
     def test_mapped_bf16_vision_qkv_loads_without_packing(self):
         import torch
 
