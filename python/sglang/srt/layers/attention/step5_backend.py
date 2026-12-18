@@ -871,6 +871,22 @@ class Step5AttnBackend(AttentionBackend):
             prefill = not (mode.is_decode() or mode.is_target_verify())
             rows, heads, _ = q.shape
             key = (rows, heads, prefill)
+            if not prefill and torch.cuda.get_device_capability(q.device) == (8, 9):
+                from sglang.kernels.ops.attention.step5.decode_ppu import try_decode
+
+                if try_decode(
+                    q,
+                    k_cache,
+                    v_cache,
+                    packed,
+                    counts,
+                    lengths,
+                    out,
+                    layer.scaling,
+                    scratch,
+                    key,
+                ):
+                    return out
             if attention_810e.is_810e(q.device):
                 if key not in scratch:
                     partial, stats = attention_810e.allocate_splits(
