@@ -12,7 +12,7 @@ model:
     - --tp-size
     - "4"
     - --context-length
-    - "16384"
+    - "40960"
     - --attention-backend
     - triton
     - --mem-fraction-static

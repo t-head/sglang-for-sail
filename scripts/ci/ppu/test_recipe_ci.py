@@ -1502,7 +1502,7 @@ class RecipeContractTest(unittest.TestCase):
         flags = config["flags"]
         for name, value in (
             ("--tp-size", "4"),
-            ("--context-length", "16384"),
+            ("--context-length", "40960"),
             ("--attention-backend", "triton"),
             ("--speculative-algorithm", "NEXTN"),
             ("--load-format", "dummy"),
