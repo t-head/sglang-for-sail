@@ -2118,6 +2118,8 @@ class Scheduler(
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
+        if self.server_args.enable_eplb:
+            self.tp_worker.model_runner.close_eplb()
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
         self.tree_cache.release_host_resources()

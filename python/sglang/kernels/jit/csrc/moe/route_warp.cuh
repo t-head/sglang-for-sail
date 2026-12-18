@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 
@@ -64,8 +65,9 @@ struct Params {
   bool renormalize;
   bool apply_scale;
   // kMuseSpark only
-  float logit_scale;                       // router_output_multiplier, applied before the sigmoid
-  const int32_t* __restrict__ expert_map;  // optional [E]: EP global -> local expert id
+  float logit_scale;                    // router_output_multiplier, applied before the sigmoid
+  const void* __restrict__ expert_map;  // optional [E]: remap selected routed IDs
+  int64_t expert_map_stride;
   // kTokenBias only: rows whose input id is `bias_alt_token_id` rank with `bias_alt`
   const int32_t* __restrict__ input_ids;  // int32 or the low words of int64 ids
   const void* __restrict__ bias_alt;      // [E], same dtype as `bias`
@@ -122,6 +124,7 @@ template <
     bool kUsePDL,
     bool kMuseSpark,
     bool kTokenBias,
+    typename MapT,
     uint32_t kNumWarps>
 __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
   using namespace device;
@@ -295,7 +298,6 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
       sum += __shfl_sync(0xffffffffu, w, k);
     }
     w *= ptx::div_full(p.scale, sum + p.renorm_eps);
-    if (lane_id < K && p.expert_map != nullptr) expert = static_cast<uint32_t>(p.expert_map[expert]);
   } else if constexpr (kSoftmax) {
     const auto mx = key_to_float(top_key);
     if (lane_id < K) w = softmax_exp(w, mx);
@@ -314,6 +316,10 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     w = ptx::div_full(w, norm);
   }
   if (!kMuseSpark && p.apply_scale) w *= p.scale;
+  if constexpr (!std::is_void_v<MapT>) {
+    if (lane_id < K)
+      expert = static_cast<uint32_t>(static_cast<const MapT*>(p.expert_map)[expert * p.expert_map_stride]);
+  }
   if (lane_id >= K) {
     expert = E + (lane_id - K);
     w = p.shared_weight;
@@ -341,7 +347,8 @@ template <
     bool kBias,
     bool kUsePDL,
     bool kMuseSpark,
-    bool kTokenBias>
+    bool kTokenBias,
+    typename MapT>
 struct RouteWarpKernel {
   static void
   run(const tvm::ffi::TensorView logits,
@@ -421,15 +428,14 @@ struct RouteWarpKernel {
     if constexpr (kMuseSpark) {
       CHECK_HOST(num_shared == 0) << "route_warp: MuseSpark routing has no fused shared experts";
       p.logit_scale = logit_scale;
-      if (expert_map.has_value()) {
-        TensorMatcher({E})  //
-            .with_dtype<int32_t>()
-            .with_device(device_sym)
-            .verify(expert_map.value());
-        p.expert_map = static_cast<const int32_t*>(expert_map.value().data_ptr());
-      }
-    } else {
-      CHECK_HOST(!expert_map.has_value()) << "route_warp: the expert map is MuseSpark only";
+    }
+    if constexpr (!std::is_void_v<MapT>) {
+      static_assert(std::is_same_v<MapT, int32_t> || std::is_same_v<MapT, int64_t>);
+      CHECK_HOST(expert_map.has_value()) << "route_warp: missing expert map";
+      const auto& map = expert_map.value();
+      TensorMatcher({E}).with_strides({-1}).with_dtype<MapT>().with_device(device_sym).verify(map);
+      p.expert_map = map.data_ptr();
+      p.expert_map_stride = map.stride(0);
     }
     if constexpr (kTokenBias) {
       CHECK_HOST(input_ids.has_value() && bias_alt.has_value())
@@ -455,8 +461,10 @@ struct RouteWarpKernel {
     }
     if (p.num_tokens == 0) return;
     const auto device = device_sym.unwrap();
-    const auto kernel_1 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 1>;
-    const auto kernel_4 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 4>;
+    const auto kernel_1 =
+        route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, MapT, 1>;
+    const auto kernel_4 =
+        route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, MapT, 4>;
     // One warp per CTA (64 registers under a 32-thread bound, vs 40) while all tokens
     // fit in one wave; past that, four warps per CTA (B200 sweep, 256..16384 tokens).
     static const uint32_t s_single_warp_occupancy = runtime::get_blocks_per_sm(kernel_1, 32);

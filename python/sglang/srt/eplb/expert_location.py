@@ -830,19 +830,21 @@ def _compute_logical_to_rank_dispatch_physical_map_python(
     num_physical_experts: int,
     ep_rank: int,
     seed: int = 42,
+    *,
+    num_nodes: Optional[int] = None,
+    prefer_same_node: Optional[bool] = None,
 ):
-    from sglang.srt.runtime_context import get_parallel
-
     r = random.Random(seed)
 
     device = logical_to_all_physical_map.device
     logical_to_all_physical_map = logical_to_all_physical_map.cpu()
 
     num_local_gpu_physical_experts = num_physical_experts // ep_size
-    prefer_same_node = _prefer_same_node_experts()
-    num_gpus_per_node = (
-        get_parallel().ep_size // get_parallel().nnodes if prefer_same_node else None
-    )
+    if prefer_same_node is None:
+        prefer_same_node = _prefer_same_node_experts()
+    if num_nodes is None and prefer_same_node:
+        num_nodes = get_parallel().nnodes
+    num_gpus_per_node = ep_size // num_nodes if prefer_same_node else None
     num_local_node_physical_experts = (
         num_local_gpu_physical_experts * num_gpus_per_node
         if num_gpus_per_node is not None
