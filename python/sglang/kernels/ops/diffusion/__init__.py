@@ -643,6 +643,18 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     ),
     (
+        "diffusion.merge_ring_pair",
+        KernelBackend.TRITON,
+        "merge_ring_pair",
+        CUDA_ONLY,
+    ),
+    (
+        "diffusion.sail_bf16_linear",
+        KernelBackend.DEEPGEMM,
+        "sail_bf16_linear",
+        CUDA_ONLY,
+    ),
+    (
         "diffusion.pack_qkv_destination_major",
         KernelBackend.TRITON,
         "pack_qkv_destination_major",
@@ -927,6 +939,8 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
+    "merge_ring_pair": "attention.ring_merge_triton",
+    "sail_bf16_linear": "gemm.sail_bf16",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
