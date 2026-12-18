@@ -455,8 +455,8 @@ def step5_sparse_decode_selected(
     ForwardBatch, speculative mode or indexer metadata is consulted here.
 
     When the SAIL JIT paged kernel is available and ``SGLANG_SAIL_STEP5_ATTN_CUDA``
-    stays on, the whole batch runs in that one launch instead: it cannot fuse a
-    head gate or read FP8 KV, so those features keep the portable schedule.
+    stays on, the PPU paged path handles the whole batch. Its scalar split
+    merge can also write gated BF16 output and LSE. FP8 KV uses the portable schedule.
     ``decode_ppu`` picks between its two builds there; the native one merges its
     splits on device and needs no query positions, so it is recognised by the
     four-dimensional partial block its caller allocated.
@@ -468,7 +468,7 @@ def step5_sparse_decode_selected(
             ppu_workspace is None
             or packed.shape[-1] == ppu_workspace.region_planes.shape[2]
         )
-        and head_gate is None
+        and (head_gate is None or ppu_workspace is not None)
         and k_scale is None
         and v_scale is None
         and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
@@ -497,6 +497,7 @@ def step5_sparse_decode_selected(
                 valid_rows=valid_rows,
                 partial=partial,
                 partial_lse=partial_lse,
+                head_gate=head_gate,
             )
             return
     if packed.ndim == 3:
