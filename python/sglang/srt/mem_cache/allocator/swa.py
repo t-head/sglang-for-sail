@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from typing import Dict
 
 import torch
@@ -40,6 +41,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     # Per-request SWA ring (BaseSWAKVPool.swa_req_ring_size). Class default so
     # subclasses that bypass this __init__ read False.
     _swa_req_ring = False
+    _decode_swa_page_reps: list[torch.Tensor] | None = None
 
     @property
     def has_window_pool(self) -> bool:
@@ -554,6 +556,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
         full_page_representatives = free_index[::ps]
+        if self._decode_swa_page_reps is not None and free_index.is_cuda:
+            self._decode_swa_page_reps.append(full_page_representatives)
+            return
         # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
         if not _is_npu and free_index.is_cuda:
             swa_pages = self._free_swa_pages_cuda(full_page_representatives)
@@ -572,6 +577,37 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         self.swa_attn_allocator.free_page_ids(swa_pages)
         assert self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+
+    def can_batch_decode_swa_retirement(self) -> bool:
+        return (
+            not self._swa_req_ring
+            and self.page_size > 1
+            and self.full_to_swa_index_mapping.is_cuda
+            and not self.swa_attn_allocator.debug_mode
+        )
+
+    @contextmanager
+    def batch_decode_swa_retirement(self):
+        """Resolve disjoint expired Decode pages before returning them to the pool.
+
+        Only the scheduler's single-window retirement loop may use this scope:
+        its active requests retire private, page-aligned spans beyond their
+        protected prefixes, and no allocation or tree remapping can interleave.
+        Other grouped frees must still clear mappings immediately.
+        """
+        assert self.free_group is not None and self._decode_swa_page_reps is None
+        representatives = self._decode_swa_page_reps = []
+        try:
+            yield
+        finally:
+            self._decode_swa_page_reps = None
+            if representatives:
+                pages = (
+                    representatives[0]
+                    if len(representatives) == 1
+                    else torch.cat(representatives)
+                )
+                self.swa_page_ids_group.append(self._free_swa_pages_cuda(pages))
 
     def _free_swa_pages_none_cuda(
         self, full_page_representatives: torch.Tensor
