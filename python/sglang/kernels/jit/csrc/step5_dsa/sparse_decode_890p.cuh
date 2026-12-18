@@ -442,8 +442,7 @@ void run(
   if (n == 64 && h == 16 && selected == 513 && s > 0 && c >= kStreamSplits) {
     constexpr int warps = 4;
     host::LaunchKernel(n * kStreamSplits / warps, 32 * warps, target)(stream_attention, p);
-    host::LaunchKernel(n * (kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, target)(
-        merge_attention_fragments, p);
+    host::LaunchKernel(n * (kHeadMmaTiles / kMergeWarps), 32 * kMergeWarps, target)(merge_attention_fragments, p);
   } else if (n >= kDirectRows)
     launch<2, true>(p, target);
   else if (n <= kSingleWarpRows)

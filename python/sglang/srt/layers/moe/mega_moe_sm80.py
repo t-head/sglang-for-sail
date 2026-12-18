@@ -92,7 +92,8 @@ def build_sm80_mega_moe_experts_weights(experts) -> None:
 
     kwargs = (
         {"activation": "swiglu_step"}
-        if getattr(getattr(experts, "moe_runner_config", None), "silu_clamp_mode", None) == "post"
+        if getattr(getattr(experts, "moe_runner_config", None), "silu_clamp_mode", None)
+        == "post"
         else {}
     )
     l1, l2 = transform_weights_for_mega_moe(

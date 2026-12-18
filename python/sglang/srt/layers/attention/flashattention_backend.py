@@ -1912,7 +1912,8 @@ class FlashAttentionBackend(AttentionBackend):
             from sglang.kernels.ops.attention.step5 import is_ppu_device
 
             if (
-                is_ppu_device(device) and seqlens_in_batch.ndim == 1
+                is_ppu_device(device)
+                and seqlens_in_batch.ndim == 1
                 and seqlens_in_batch.numel() <= 128
                 and (q_lens is None or q_lens.shape == seqlens_in_batch.shape)
             ):
@@ -1927,7 +1928,9 @@ class FlashAttentionBackend(AttentionBackend):
                     torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
                 )
                 metadata.cu_seqlens_q = (
-                    metadata.cu_seqlens_k if q_lens is None else torch.nn.functional.pad(
+                    metadata.cu_seqlens_k
+                    if q_lens is None
+                    else torch.nn.functional.pad(
                         torch.cumsum(q_lens, dim=0, dtype=torch.int32), (1, 0)
                     )
                 )

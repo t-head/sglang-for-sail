@@ -295,8 +295,12 @@ def step5_sparse_decode_ppu(
     packed_rows, regions = packed.shape[-2:]
     if packed_rows < rows:
         raise ValueError("Step5 PPU decode selection does not match the batch")
-    if head_gate is None and not planar and _can_use_decode_native(
-        q, packed, counts, causal_lengths, valid_rows, partial, partial_lse
+    if (
+        head_gate is None
+        and not planar
+        and _can_use_decode_native(
+            q, packed, counts, causal_lengths, valid_rows, partial, partial_lse
+        )
     ):
         _jit_step5_decode_native_module().run(
             q,

@@ -58,10 +58,16 @@ def build_prefill_compression_inputs(
             raw, bases, lengths, req_to_token, compressed_index_key_pages, max_regions
         )
         return dict(
-            request_slots=slots, input_start_positions=bases, input_start_rows=sources,
-            input_lengths=lengths, request_active=active, request_mapping_valid=admitted,
-            request_count_valid=count, compressed_key_write_indices=writes,
-            num_input_tokens=source, region_aligned_prefill=all(base % 8 == 0 for base in prefix_lengths),
+            request_slots=slots,
+            input_start_positions=bases,
+            input_start_rows=sources,
+            input_lengths=lengths,
+            request_active=active,
+            request_mapping_valid=admitted,
+            request_count_valid=count,
+            compressed_key_write_indices=writes,
+            num_input_tokens=source,
+            region_aligned_prefill=all(base % 8 == 0 for base in prefix_lengths),
         )
     raw_slots = torch.as_tensor(request_slots, dtype=torch.int64, device=device)
     slots = raw_slots.clamp(0, req_to_token.shape[0] - 1)

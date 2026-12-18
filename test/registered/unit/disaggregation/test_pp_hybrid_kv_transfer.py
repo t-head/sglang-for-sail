@@ -16,11 +16,11 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     _step5_state_layer_ids,
-    encode_step5_pd_layout,
-    validate_step5_pd_peer,
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    encode_step5_pd_layout,
     setup_state_kv_args,
+    validate_step5_pd_peer,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -56,18 +56,29 @@ class TestStep5PipelineTransfer(CustomTestCase):
 
         pool = SimpleNamespace(
             dsa_layer_ids=tuple(full_layers),
-            layers_mapping={layer: (index, True) for index, layer in enumerate(swa_layers)},
+            layers_mapping={
+                layer: (index, True) for index, layer in enumerate(swa_layers)
+            },
         )
         args = SimpleNamespace(
-            page_size=64, kv_cache_dtype_str="bfloat16",
-            state_types=[StateType.SWA, StateType.STEP5_COMPRESSED_INDEX_KEY, StateType.STEP5_DSA_TAIL],
+            page_size=64,
+            kv_cache_dtype_str="bfloat16",
+            state_types=[
+                StateType.SWA,
+                StateType.STEP5_COMPRESSED_INDEX_KEY,
+                StateType.STEP5_DSA_TAIL,
+            ],
             kv_layer_ids=list(full_layers) * 2,
         )
-        args.state_layer_ids = [_step5_state_layer_ids(pool, st) for st in args.state_types]
-        args.state_data_ptrs, args.state_data_lens, args.state_item_lens = zip(*(
-            buffers(len(ids), stride)
-            for ids, stride in zip(args.state_layer_ids, (64, 8, 16))
-        ))
+        args.state_layer_ids = [
+            _step5_state_layer_ids(pool, st) for st in args.state_types
+        ]
+        args.state_data_ptrs, args.state_data_lens, args.state_item_lens = zip(
+            *(
+                buffers(len(ids), stride)
+                for ids, stride in zip(args.state_layer_ids, (64, 8, 16))
+            )
+        )
         return args
 
     def test_stage1_maps_full_kv_and_state_to_tp8_decode(self):
@@ -108,19 +119,33 @@ class TestStep5PipelineTransfer(CustomTestCase):
             np.array([4], dtype=np.int32),
             dst_attn_tp_size=8,
             dst_tp_rank=1,
-            entry_pairs=build_transfer_entry_pairs(prefill.state_layer_ids[0], decode.state_layer_ids[0], 2, 6),
+            entry_pairs=build_transfer_entry_pairs(
+                prefill.state_layer_ids[0], decode.state_layer_ids[0], 2, 6
+            ),
         )
-        for (src, dst, size), (start, target) in zip(blocks, [(1, 259), (2, 262)], strict=True):
+        for (src, dst, size), (start, target) in zip(
+            blocks, [(1, 259), (2, 262)], strict=True
+        ):
             np.testing.assert_array_equal(src, np.arange(start, start + 64))
             np.testing.assert_array_equal(dst, np.arange(target, target + 64))
             self.assertEqual(size, 1)
 
         with self.assertRaisesRegex(RuntimeError, "missing a transfer entry"):
             validate_step5_pd_peer(
-                prefill, encode_step5_pd_layout(decode), decode.state_data_ptrs,
-                decode.state_item_lens, src_tp=4, dst_tp=8, pp_size=2,
-                src_dcp=1, dst_dcp=1,
-                dst_layer_ids=[decode.state_layer_ids[0], [0, 1], decode.state_layer_ids[2]],
+                prefill,
+                encode_step5_pd_layout(decode),
+                decode.state_data_ptrs,
+                decode.state_item_lens,
+                src_tp=4,
+                dst_tp=8,
+                pp_size=2,
+                src_dcp=1,
+                dst_dcp=1,
+                dst_layer_ids=[
+                    decode.state_layer_ids[0],
+                    [0, 1],
+                    decode.state_layer_ids[2],
+                ],
             )
 
 

@@ -11,7 +11,6 @@ from sglang.kernels.ops.moe.step5_router_topk_triton import step5_fused_router
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-
 register_ppu_ci(est_time=20, suite="extra-test-1-gpu-ppu")
 
 

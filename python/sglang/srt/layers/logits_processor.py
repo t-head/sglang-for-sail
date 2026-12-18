@@ -1989,7 +1989,9 @@ class LogitsProcessor(nn.Module):
                 else:
                     logits = None
                     if self.use_sail_deepgemm_lm_head:
-                        from sglang.srt.layers.quantization.unquant import try_sail_bf16_linear
+                        from sglang.srt.layers.quantization.unquant import (
+                            try_sail_bf16_linear,
+                        )
 
                         logits = try_sail_bf16_linear(lhs, lm_head.weight)
                     if logits is None:

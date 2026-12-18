@@ -1787,13 +1787,17 @@ def validate_step5_pd_peer(
     local = json.loads(local_frame)
     peer = json.loads(peer_layout)
     remap_layers = src_tp != dst_tp or pp_size != 1
-    if src_dcp != 1 or dst_dcp != 1 or (
-        remap_layers
-        and (
-            dst_layer_ids is None
-            or local["kv_dtype"] not in ("bf16", "bfloat16")
-            or dst_tp < src_tp
-            or dst_tp % src_tp
+    if (
+        src_dcp != 1
+        or dst_dcp != 1
+        or (
+            remap_layers
+            and (
+                dst_layer_ids is None
+                or local["kv_dtype"] not in ("bf16", "bfloat16")
+                or dst_tp < src_tp
+                or dst_tp % src_tp
+            )
         )
     ):
         raise RuntimeError(
@@ -1823,9 +1827,7 @@ def validate_step5_pd_peer(
         ):
             raise RuntimeError("Step5 PD state entry count mismatch")
         src_ids, dst_ids = (
-            (kv_args.state_layer_ids[i], dst_layer_ids[i])
-            if remap_layers
-            else ([], [])
+            (kv_args.state_layer_ids[i], dst_layer_ids[i]) if remap_layers else ([], [])
         )
         if remap_layers and items and not (src_ids and dst_ids):
             raise RuntimeError("Step5 PD state needs explicit model layer IDs")
@@ -2344,7 +2346,8 @@ def setup_state_kv_args(
             list(region.dim_per_tensor),
             list(region.conv_shard_groups),
             list(region.slice_outer_counts),
-            list(region.layer_ids) or (
+            list(region.layer_ids)
+            or (
                 _step5_state_layer_ids(owner_view, state_type)
                 if isinstance(owner_view, Step5TokenToKVPool)
                 else []

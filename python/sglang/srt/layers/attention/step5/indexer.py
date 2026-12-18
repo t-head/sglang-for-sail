@@ -23,7 +23,10 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     ReplicatedParallelGroup,
 )
-from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch, try_sail_bf16_linear
+from sglang.srt.layers.quantization.unquant import (
+    bf16_gemm_dispatch,
+    try_sail_bf16_linear,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_exec, get_lora, get_model

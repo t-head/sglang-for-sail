@@ -73,7 +73,10 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.mega_moe import forward_mega_moe_local_experts, mega_moe_mma_type
+from sglang.srt.layers.moe.mega_moe import (
+    forward_mega_moe_local_experts,
+    mega_moe_mma_type,
+)
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmDeferredFinalizeOutput,
     finalize_flashinfer_trtllm_deferred_output,
@@ -140,13 +143,20 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.device import is_sail
 
-
 # M890P BF16 NT GEMM tactics. Other geometries keep the configured linear op.
 # Each measured (rows, output columns) issues a single FP32 partial GEMM.
 _STEP5_SWIGLU_SPLITS = {
-    (4, 384): 8, (8, 384): 8, (16, 384): 8, (32, 384): 4,
-    (64, 384): 8, (128, 384): 4, (32, 3456): 2,
-    (2048, 384): 2, (4096, 384): 2, (8135, 384): 2, (8192, 384): 2,
+    (4, 384): 8,
+    (8, 384): 8,
+    (16, 384): 8,
+    (32, 384): 4,
+    (64, 384): 8,
+    (128, 384): 4,
+    (32, 3456): 2,
+    (2048, 384): 2,
+    (4096, 384): 2,
+    (8135, 384): 2,
+    (8192, 384): 2,
 }
 
 
@@ -217,8 +227,12 @@ class Step5MLP(nn.Module):
             and hidden_states.is_contiguous()
             and proj.weight.is_contiguous()
             and proj.weight.shape[1] == hidden_states.shape[1] == 4096
-            and not (proj._forward_hooks or proj._forward_pre_hooks
-                     or self.act_fn._forward_hooks or self.act_fn._forward_pre_hooks)
+            and not (
+                proj._forward_hooks
+                or proj._forward_pre_hooks
+                or self.act_fn._forward_hooks
+                or self.act_fn._forward_pre_hooks
+            )
         ):
             from sglang.kernels.ops.activation.silu_clamp_and_mul_triton import (
                 step5_split_swiglu,
@@ -747,7 +761,9 @@ class Step5MoE(nn.Module):
         )
         if standard_810e:
             self.bf16_deep_gemm = _step5_810e_bf16_deep_gemm_available()
-        elif self.keep_bf16_experts and is_sail() and get_moe_a2a_backend().is_megamoe():
+        elif (
+            self.keep_bf16_experts and is_sail() and get_moe_a2a_backend().is_megamoe()
+        ):
             from sglang.srt.layers import deep_gemm_wrapper
 
             backend = get_moe_runner_backend()
@@ -932,10 +948,10 @@ class Step5MoE(nn.Module):
         ):
             return self.experts(hidden_states, topk)
 
-        from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
         from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
             fused_experts_none_to_deep_gemm,
         )
+        from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 
         # BF16 layers use StandardDispatcher even under MegaMoE. Map global
         # expert IDs to local IDs before the fused gather + gate/up GEMM.
@@ -1094,7 +1110,8 @@ class Step5MoE(nn.Module):
             if (
                 num_token_non_padded is not None
                 and forward_batch is not None
-                and forward_batch.forward_mode in (
+                and forward_batch.forward_mode
+                in (
                     ForwardMode.EXTEND,
                     ForwardMode.DECODE,
                     ForwardMode.TARGET_VERIFY,
@@ -1448,7 +1465,10 @@ class Step5Attention(nn.Module):
             and not get_exec().deterministic.enable_deterministic_inference
             # TODO(yhyang201): frozen SGLANG_OPT_STEP5_HEAD_GATE; prune dead paths.
             and step5_options.HEAD_GATE
-            and (forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify())
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
             and hidden_states.dtype == torch.bfloat16
             and backend.supports_dsa_head_gate()
         )
@@ -1960,10 +1980,14 @@ class Step5Model(nn.Module):
             residual_batch.start(forward_batch)
         else:
             if pp_proxy_tensors is None:
-                raise ValueError("Step5 non-first pipeline stage requires proxy tensors")
-            hidden_states = self.layers[
-                self.start_layer
-            ].attn_boundary.from_pp(pp_proxy_tensors, forward_batch).bfloat16()
+                raise ValueError(
+                    "Step5 non-first pipeline stage requires proxy tensors"
+                )
+            hidden_states = (
+                self.layers[self.start_layer]
+                .attn_boundary.from_pp(pp_proxy_tensors, forward_batch)
+                .bfloat16()
+            )
         share_gate_mask = is_sail() and forward_batch.forward_mode in (
             ForwardMode.EXTEND,
             ForwardMode.DECODE,
@@ -2166,10 +2190,14 @@ class Step5ForCausalLM(nn.Module):
             },
         }
 
-        from sglang.srt.layers.moe.mega_moe_sm80 import Sm80Int8ExpertCheckpointValidator
+        from sglang.srt.layers.moe.mega_moe_sm80 import (
+            Sm80Int8ExpertCheckpointValidator,
+        )
 
         int8_validator = Sm80Int8ExpertCheckpointValidator(
-            self.named_modules() if is_sail() and get_moe_a2a_backend().is_megamoe() else ()
+            self.named_modules()
+            if is_sail() and get_moe_a2a_backend().is_megamoe()
+            else ()
         )
         params_dict = dict(self.named_parameters())
         config = self.config

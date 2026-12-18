@@ -71,7 +71,9 @@ def prepare_tree_spec_metadata(
 
 
 @triton.jit
-def _extend_lengths(K, Q, Cache, CuK, CuQ, BATCH, KS, QS, HAS_Q: tl.constexpr, BLOCK: tl.constexpr):
+def _extend_lengths(
+    K, Q, Cache, CuK, CuQ, BATCH, KS, QS, HAS_Q: tl.constexpr, BLOCK: tl.constexpr
+):
     row = tl.arange(0, BLOCK)
     k = tl.load(K + row * KS, row < BATCH, other=0).to(tl.int32)
     tl.store(Cache + row, k, row < BATCH)
@@ -90,16 +92,33 @@ def build_extend_lengths(k, q):
     cu_k = cache.new_empty(batch + 1)
     cu_q = cu_k if q is None else torch.empty_like(cu_k)
     _extend_lengths[(1,)](
-        k, q, cache, cu_k, cu_q, batch, k.stride(0), q.stride(0) if q is not None else 0,
-        q is not None, triton.next_power_of_2(max(1, batch)),
+        k,
+        q,
+        cache,
+        cu_k,
+        cu_q,
+        batch,
+        k.stride(0),
+        q.stride(0) if q is not None else 0,
+        q is not None,
+        triton.next_power_of_2(max(1, batch)),
     )
     return cache, cu_k, cu_q
 
 
 @triton.jit
 def _compact_page_pair(
-    Full, Swa, FullPages, SwaPages, N, FR, FC, SR, SC,
-    PAGE_SHIFT: tl.constexpr, BLOCK: tl.constexpr,
+    Full,
+    Swa,
+    FullPages,
+    SwaPages,
+    N,
+    FR,
+    FC,
+    SR,
+    SC,
+    PAGE_SHIFT: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(1)
     col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -117,8 +136,15 @@ def compact_page_pair(full, swa, page_size):
     swa_pages = swa.new_empty((rows, pages))
     if rows and pages:
         _compact_page_pair[(triton.cdiv(pages, 128), rows)](
-            full, swa, full_pages, swa_pages, pages, *full.stride(), *swa.stride(),
-            page_size.bit_length() - 1, 128,
+            full,
+            swa,
+            full_pages,
+            swa_pages,
+            pages,
+            *full.stride(),
+            *swa.stride(),
+            page_size.bit_length() - 1,
+            128,
         )
     return full_pages, swa_pages
 

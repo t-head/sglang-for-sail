@@ -421,7 +421,14 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             draft_step=self.step,
         )
 
-    def _run_step_body(self, forward_batch: ForwardBatch, num_tokens: int, bs: int, *, defer_topk: bool = False):
+    def _run_step_body(
+        self,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+        bs: int,
+        *,
+        defer_topk: bool = False,
+    ):
         """One draft step's body: model forward + chain-hidden write + top-k.
         Shared by the per-step capture and the single-CG multi-step capture."""
         buffers = self.buffers
@@ -1110,11 +1117,15 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
             and buffers.draft_probs is None
             and buffers.next_token_logits_buffer.dtype == torch.float32
             and buffers.next_token_logits_buffer.shape[-1] == 128815
-            and all(type(r) is MultiLayerEagleDraftExtendCudaGraphRunner for r in runners)
-            and runners[0].model_runner.model_config.hf_config.architectures[0] == "Step5MTP"
+            and all(
+                type(r) is MultiLayerEagleDraftExtendCudaGraphRunner for r in runners
+            )
+            and runners[0].model_runner.model_config.hf_config.architectures[0]
+            == "Step5MTP"
             and runners[0].topk == 1
             and not self.eagle_worker.use_rejection_sampling
-            and runners[0].speculative_num_draft_tokens == self.speculative_num_steps + 1
+            and runners[0].speculative_num_draft_tokens
+            == self.speculative_num_steps + 1
         )
         if ppu_top1:
             from sglang.kernels.ops.speculative.topk1 import step5_draft_top1_ppu
@@ -1128,7 +1139,9 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
                     forward_batch=forward_batch,
                 ):
                     if ppu_top1:
-                        ret = r._run_step_body(forward_batch, num_tokens, bs, defer_topk=True)
+                        ret = r._run_step_body(
+                            forward_batch, num_tokens, bs, defer_topk=True
+                        )
                         rotation = None
                         if i < n - 1:
                             rotation = (

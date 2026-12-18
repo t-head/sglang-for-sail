@@ -418,7 +418,9 @@ def run_fused_packing_equivalence():
             assert torch.equal(lengths_split, lengths_fused), (
                 f"{tag}/{packed_width}: causal lengths differ"
             )
-            assert (packed_fused >= -1).all(), "tail slots must be -1, not uninitialised"
+            assert (packed_fused >= -1).all(), (
+                "tail slots must be -1, not uninitialised"
+            )
             if packed_width == 513:
                 storage = torch.full(
                     (2, rows + 2, 513), -5, dtype=torch.int32, device=DEV

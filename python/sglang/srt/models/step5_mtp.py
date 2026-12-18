@@ -10,7 +10,6 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.attention.step5 import is_ppu_device
-
 from sglang.srt.configs.step5 import (
     Step5Config,
     resolve_step5_layer_selection,
@@ -104,7 +103,11 @@ class Step5DraftModel(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
         )
         self.eh_proj = ReplicatedLinear(
-            config.hidden_size * 2, config.hidden_size, bias=False, params_dtype=torch.bfloat16, prefix=add_prefix("eh_proj", prefix)
+            config.hidden_size * 2,
+            config.hidden_size,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            prefix=add_prefix("eh_proj", prefix),
         )
         layer_prefix = add_prefix(f"layers.{layer_id}", prefix)
         with layer_stack():
@@ -162,15 +165,20 @@ class Step5DraftModel(nn.Module):
             and embedded.device == previous.device
             and self.enorm.weight.dtype == self.hnorm.weight.dtype == torch.float32
             and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
-            and self.enorm.weight.is_contiguous() and self.hnorm.weight.is_contiguous()
+            and self.enorm.weight.is_contiguous()
+            and self.hnorm.weight.is_contiguous()
             and not any(
-                norm._forward_hooks or norm._forward_pre_hooks for norm in (self.enorm, self.hnorm)
+                norm._forward_hooks or norm._forward_pre_hooks
+                for norm in (self.enorm, self.hnorm)
             )
         ):
             from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import mtp_norm_pair
 
             projected_input = mtp_norm_pair(
-                embedded, previous, self.enorm.weight, self.hnorm.weight,
+                embedded,
+                previous,
+                self.enorm.weight,
+                self.hnorm.weight,
                 self.enorm.variance_epsilon,
             )
         else:

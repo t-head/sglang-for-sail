@@ -17,7 +17,9 @@ from sglang.test.test_utils import CustomTestCase
 class TestStep5PpuDeepSelectWide(CustomTestCase):
     def test_unsupported_width_falls_back(self):
         workspace = allocate_step5_ppu_selector_workspace(
-            rows=16, width=262145, device=torch.device("cuda"),
+            rows=16,
+            width=262145,
+            device=torch.device("cuda"),
         )
         self.assertFalse(workspace.deepselect)
 
@@ -42,20 +44,27 @@ class TestStep5PpuDeepSelectWide(CustomTestCase):
             for shifted in (False, True):
                 with self.subTest(width=width, shifted=shifted):
                     storage = torch.randn(rows * width + int(shifted), device="cuda")
-                    scores = storage[int(shifted):].view(rows, width)
+                    scores = storage[int(shifted) :].view(rows, width)
                     lengths = torch.tensor(
                         [0, 1, 511, 512, 513, 621, 4096, 10241] * 2,
-                        device="cuda", dtype=torch.int32,
+                        device="cuda",
+                        dtype=torch.int32,
                     )
                     workspace = allocate_step5_ppu_selector_workspace(
-                        rows=rows, width=width, device=scores.device,
+                        rows=rows,
+                        width=width,
+                        device=scores.device,
                     )
                     self.assertTrue(workspace.deepselect, "unexpected radix fallback")
                     # Invalid tails may contain stale NaNs; only end[row] is live.
                     columns = torch.arange(width, device="cuda")
-                    scores.masked_fill_(columns[None, :] >= lengths[:, None], float("nan"))
+                    scores.masked_fill_(
+                        columns[None, :] >= lengths[:, None], float("nan")
+                    )
                     select = lambda: step5_select_regions_ppu(
-                        scores, history_lengths=lengths, workspace=workspace,
+                        scores,
+                        history_lengths=lengths,
+                        workspace=workspace,
                     )
                     output = select()
                     self.check_result(scores, lengths, output)
