@@ -112,12 +112,13 @@ def pla_gdn_prefill(
 
     # Indexed PLA reads and writes the same rows. Only use the original pool
     # when this forward has distinct live slots and a packed state layout.
-    direct = direct_indices is not None and ssm_states.is_contiguous()
-    if direct:
+    if direct_indices is not None and ssm_states.is_contiguous():
         state, indices = ssm_states, direct_indices
+        writeback = None
     else:
         # Preserve masked padding and pack transposed or strided state views.
         pool_rows, live_rows, state = gather_pool_states(ssm_states, cache_indices)
+        writeback = (pool_rows, live_rows)
         state = state.contiguous()
         indices = torch.arange(
             cache_indices.numel(), dtype=torch.int32, device=cache_indices.device
@@ -140,6 +141,6 @@ def pla_gdn_prefill(
         output_final_state=False,
         final_state_dtype=ssm_states.dtype,
     )
-    if not direct:
-        scatter_pool_states(ssm_states, pool_rows, live_rows, state)
+    if writeback is not None:
+        scatter_pool_states(ssm_states, *writeback, state)
     return output, None, None

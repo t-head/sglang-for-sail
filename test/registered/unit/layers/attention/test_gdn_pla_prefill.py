@@ -42,6 +42,34 @@ class TestPLAPrefillContract(CustomTestCase):
         with patch.object(torch.Tensor, "tolist", side_effect=AssertionError):
             self.assertIs(choose(meta, rows, offsets, slots, pool), slots)
 
+    def test_direct_prefill_passes_pool_and_slots_without_staging(self):
+        packed, a, b, a_log, bias = inputs()
+        pool = torch.zeros(5, 16, 128, 128)
+        slots = torch.tensor([4, 2], dtype=torch.int32)
+        native = Mock(return_value=(None, None, packed, None, None))
+        module = SimpleNamespace(gdn_prefill_packed_qkv_fwd=native)
+        with (
+            patch.dict(sys.modules, {"pla.prefill.flashqla": module}),
+            patch.object(gdn_pla, "gather_pool_states", side_effect=AssertionError),
+            patch.object(gdn_pla, "scatter_pool_states", side_effect=AssertionError),
+        ):
+            gdn_pla.pla_gdn_prefill(
+                packed,
+                a,
+                b,
+                A_log=a_log,
+                dt_bias=bias,
+                num_qk_heads=4,
+                num_v_heads=16,
+                ssm_states=pool,
+                cache_indices=slots,
+                query_start_loc=torch.tensor([0, 3, 5]),
+                raw_cu_seqlens=(0, 3, 5),
+                direct_indices=slots,
+            )
+        self.assertIs(native.call_args.kwargs["initial_state"], pool)
+        self.assertIs(native.call_args.kwargs["initial_state_indices"], slots)
+
     def test_raw_inputs_are_aliases_and_strided_pool_writes_back(self):
         packed, a, b, a_log, bias = inputs()
         expected = torch.randn(1, 5, 16, 128, dtype=packed.dtype)

@@ -1,5 +1,7 @@
 """Fixed-shape state I/O for kernels without a masked pool-index interface."""
 
+from itertools import pairwise
+
 import msgspec
 import torch
 
@@ -16,7 +18,7 @@ def validate_pla_prefill_rows(metadata, req_pool_indices_cpu, offsets) -> bool:
         not isinstance(req_pool_indices_cpu, torch.Tensor)
         or req_pool_indices_cpu.device.type != "cpu"
         or req_pool_indices_cpu.shape != (len(offsets) - 1,)
-        or any(a >= b for a, b in zip(offsets, offsets[1:]))
+        or any(a >= b for a, b in pairwise(offsets))
     ):
         return False
     rows = req_pool_indices_cpu.tolist()
