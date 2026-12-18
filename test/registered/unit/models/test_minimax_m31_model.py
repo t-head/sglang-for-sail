@@ -340,7 +340,9 @@ class TestMiniMaxM31Forward(CustomTestCase):
         )
         moe = SimpleNamespace(
             experts=experts,
-            alt_stream=None,
+            # During capture INT8 must never wait on the alternate stream.
+            alt_stream=object() if sm == 80 else None,
+            shared_experts=object(),
             mega_moe_fused_routing=None,
             _add_shared=lambda output, shared, forked: (
                 minimax_m3.MiniMaxM3MoE._add_shared(None, output, shared, forked)
@@ -365,6 +367,7 @@ class TestMiniMaxM31Forward(CustomTestCase):
         hidden = torch.tensor([[8, 3, 0, 0], [-2, 0.5, 0, 0]], dtype=torch.bfloat16)
         with (
             patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+            patch.object(minimax_m3, "get_is_capture_mode", return_value=True),
             patch.object(mega_moe, "_is_sail", True),
             patch.object(mega_moe, "_device_sm", sm),
             patch.object(mega_moe, "_mega_moe_max_num_sms", return_value=None),
