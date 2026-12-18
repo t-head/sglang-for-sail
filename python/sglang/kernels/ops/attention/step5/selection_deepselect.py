@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
-import triton
-import triton.language as tl
 
 from sglang.kernels.ops.attention.deep_select import (
     STREAMING_FP32_INPUT_STRIDE_ALIGNMENT,
@@ -9,17 +7,12 @@ from sglang.kernels.ops.attention.deep_select import (
     topk,
 )
 from sglang.kernels.ops.attention.step5 import options as step5_options
-from sglang.kernels.ops.attention.step5.selection_triton import launch as pack_regions
+from sglang.kernels.ops.attention.step5.selection_triton import (
+    launch as pack_regions,
+)
+from sglang.kernels.ops.attention.step5.selection_triton import prepare_history_lengths
 
 STEP5_HISTORY_REGIONS = 512
-
-
-@triton.jit
-def _prepare_history_lengths(Positions, Requests, Lengths, ROWS: tl.constexpr):
-    row = tl.program_id(0) * 128 + tl.arange(0, 128)
-    position = tl.load(Positions + row, row < ROWS, other=0)
-    request = tl.load(Requests + row, row < ROWS, other=0)
-    tl.store(Lengths + row, tl.where(request > 0, position // 8, 0), row < ROWS)
 
 
 def can_use_step5_selection_deepselect(device: torch.device) -> bool:
@@ -49,9 +42,7 @@ def step5_select_regions_deepselect(
     history_ready: bool = False,
 ) -> None:
     if not history_ready:
-        _prepare_history_lengths[(triton.cdiv(positions.numel(), 128),)](
-            positions, row_to_req, history_lengths, positions.numel(), num_warps=4
-        )
+        prepare_history_lengths(positions, row_to_req, history_lengths)
     topk(
         scores,
         STEP5_HISTORY_REGIONS,
