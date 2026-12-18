@@ -1074,7 +1074,16 @@ class Step5Attention(nn.Module):
             not self.is_dsa
             # TODO(yhyang201): frozen SGLANG_OPT_STEP5_SWA_FA4_GATE_EPILOGUE; prune dead paths.
             and step5_options.SWA_FA4_GATE_EPILOGUE
-            and backend.supports_swa_head_gate()
+            and (
+                backend.supports_swa_head_gate()
+                or (
+                    getattr(backend, "ppu_swa_decode", False)
+                    and (
+                        forward_batch.forward_mode.is_decode()
+                        or forward_batch.forward_mode.is_target_verify()
+                    )
+                )
+            )
         )
         use_dsa_gate_epilogue = (
             self.is_dsa
