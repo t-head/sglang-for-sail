@@ -173,11 +173,12 @@ QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 def validate_removed_quantization(quantization: str) -> None:
     """Explain retired quantization methods before the generic registry lookup."""
-    if quantization == "mixed_precision_w4":
+    if quantization.lower() == "mixed_precision_w4":
         raise ValueError(
             "The acext-based mixed_precision_w4 quantization method has been "
-            "removed. Use the DeepGEMM-based w4a8_int8 quantization method "
-            "instead."
+            "removed. Migrate to a checkpoint exported in the DeepGEMM-based "
+            "w4a8_int8 format; switching --quantization alone does not convert "
+            "an existing mixed_precision_w4 checkpoint."
         )
 
 

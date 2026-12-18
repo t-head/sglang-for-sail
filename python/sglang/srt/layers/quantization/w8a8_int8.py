@@ -212,6 +212,19 @@ class W8A8Int8LinearMethod(LinearMethodBase):
     def __init__(self, quantization_config: W8A8Int8Config):
         self.quantization_config = quantization_config
 
+    @staticmethod
+    def _ensure_sail_deepgemm_dense_available() -> None:
+        if not (
+            envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        ):
+            raise RuntimeError(
+                "W8A8Int8LinearMethod on SAIL requires DeepGEMM dense GEMM "
+                "(sgl_kernel.int8_scaled_mm is not built on SAIL). Ensure "
+                "deep_gemm is installed and both SGLANG_SAIL_DEEPGEMM_DENSE "
+                "and SGLANG_ENABLE_JIT_DEEPGEMM are enabled."
+            )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu:
             if _is_cpu_amx_available:
@@ -221,6 +234,8 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             else:
                 assert False, "W8A8Int8LinearMethod on CPU only works on AMX or Arm64"
         else:
+            if _is_sail:
+                self._ensure_sail_deepgemm_dense_available()
             layer.weight = Parameter(layer.weight.t(), requires_grad=False)
         layer.weight_scale = Parameter(layer.weight_scale.data, requires_grad=False)
 
@@ -283,11 +298,8 @@ class W8A8Int8LinearMethod(LinearMethodBase):
         x_scale_2d = x_scale.view(-1, x_scale.shape[-1])
         output_shape = [*x_q.shape[:-1], layer.weight.shape[1]]
 
-        if (
-            envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-            and _is_sail
-            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-        ):
+        if _is_sail:
+            self._ensure_sail_deepgemm_dense_available()
             out = torch.empty(
                 (x_q_2d.shape[0], layer.weight.t().shape[0]),
                 dtype=torch.bfloat16,
@@ -296,10 +308,10 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             gemm_nt_i8i8bf16(
                 x_q_2d, x_scale_2d, layer.weight.t(), layer.weight_scale, out
             )
-            out = out.view(*output_shape).to(out_dtype)
+            out = out.view(*output_shape)
             if bias is not None:
                 out = out + bias
-            return out
+            return out.to(out_dtype)
 
         output = int8_scaled_mm(
             x_q_2d,

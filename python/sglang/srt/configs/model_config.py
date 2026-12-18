@@ -2378,6 +2378,7 @@ class ModelConfig:
         }
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
+            validate_removed_quantization(self.quantization)
 
         # Parse quantization method from the HF and ModelSlim model config, if available.
         # Only one function should return config, other should return None.
@@ -2400,6 +2401,7 @@ class ModelConfig:
             quant_method = quant_cfg.get(
                 "quant_method", "" if not self.quantization else self.quantization
             ).lower()
+            validate_removed_quantization(quant_method)
 
             # ModelOpt FP4 and mixed checkpoints can quantize only the target
             # model; an embedded MTP draft may stay unquantized, so an explicit
@@ -2471,7 +2473,6 @@ class ModelConfig:
                     )
 
         if self.quantization is not None:
-            validate_removed_quantization(self.quantization)
             if self.quantization not in supported_quantization:
                 raise ValueError(
                     f"Unknown quantization method: {self.quantization}. Must "

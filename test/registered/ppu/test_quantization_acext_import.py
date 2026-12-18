@@ -3,14 +3,22 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+from sglang.srt.layers.quantization.w8a8_int8 import (
+    W8A8Int8Config,
+    W8A8Int8LinearMethod,
+)
 from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time=65, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time=90, suite="extra-test-1-gpu-ppu")
 
 
 class TestQuantizationAcExtImport(CustomTestCase):
@@ -78,23 +86,33 @@ class TestQuantizationAcExtImport(CustomTestCase):
             from sglang.srt.server_args import ServerArgs
 
             method = "mixed_precision_w4"
-            message = "mixed_precision_w4.*removed.*w4a8_int8"
+            message = (
+                "mixed_precision_w4.*removed.*exported.*w4a8_int8.*"
+                "does not convert"
+            )
             check = unittest.TestCase()
             assert not hasattr(MoeRunnerBackend, "ACEXT")
             with check.assertRaisesRegex(ValueError, message):
                 get_quantization_config(method)
+            with check.assertRaisesRegex(ValueError, message):
+                get_quantization_config(method.upper())
 
-            # Checkpoint selection must report the migration error to w4a8_int8.
+            # Validate normalized request and checkpoint method before overrides
+            # and mismatch reconciliation.
             with TemporaryDirectory() as path:
-                config = ModelConfig.__new__(ModelConfig)
-                config.model_path = path
-                config.is_draft_model = False
-                config.quantization = None
-                config.hf_config = SimpleNamespace(
-                    quantization_config={"quant_method": method}
-                )
-                with check.assertRaisesRegex(ValueError, message):
-                    config._verify_quantization()
+                for requested_quant, ckpt_cfg in (
+                    (None, {"quant_method": method}),
+                    ("w4a8_int8", {"quant_method": method}),
+                    ("humming", {"quant_method": method}),
+                    (method.upper(), None),
+                ):
+                    config = ModelConfig.__new__(ModelConfig)
+                    config.model_path = path
+                    config.is_draft_model = False
+                    config.quantization = requested_quant
+                    config.hf_config = SimpleNamespace(quantization_config=ckpt_cfg)
+                    with check.assertRaisesRegex(ValueError, message):
+                        config._verify_quantization()
 
             # Removed quantization methods must not stay advertised in CLI choices.
             parser = argparse.ArgumentParser()
@@ -128,10 +146,11 @@ class TestQuantizationAcExtImport(CustomTestCase):
             },
         )
 
-    def test_w8a8_int8_dense_bias_uses_deepgemm_without_acext(self):
+    def test_w8a8_int8_dense_bias_routing_fp16_cancellation_and_sail_guard(self):
         self.run_isolated(
             """
             import sys
+            import unittest
             from types import SimpleNamespace
             from unittest.mock import patch
 
@@ -141,8 +160,11 @@ class TestQuantizationAcExtImport(CustomTestCase):
             from sglang.srt.environ import envs
             from sglang.srt.layers.quantization import w8a8_int8
 
+            check = unittest.TestCase()
+            fill_value = 2.0
+
             def fake_gemm(a, a_scale, b, b_scale, out):
-                out.fill_(2.0)
+                out.fill_(fill_value)
 
             layer = SimpleNamespace(
                 weight=torch.zeros((4, 3), dtype=torch.int8),
@@ -150,7 +172,9 @@ class TestQuantizationAcExtImport(CustomTestCase):
             )
             x_q = torch.zeros((2, 4), dtype=torch.int8)
             x_scale = torch.ones((2, 1), dtype=torch.float32)
-            bias = torch.tensor([1.0, 2.0, 3.0], dtype=torch.bfloat16)
+            bias_bf16 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.bfloat16)
+
+            method = w8a8_int8.W8A8Int8LinearMethod(w8a8_int8.W8A8Int8Config({}))
 
             with (
                 envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
@@ -158,17 +182,138 @@ class TestQuantizationAcExtImport(CustomTestCase):
                 patch.object(w8a8_int8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
                 patch.object(w8a8_int8, "gemm_nt_i8i8bf16", side_effect=fake_gemm) as gemm,
             ):
-                method = w8a8_int8.W8A8Int8LinearMethod(w8a8_int8.W8A8Int8Config({}))
                 out_no_bias = method.apply(layer, (x_q, x_scale, torch.bfloat16), bias=None)
-                out_with_bias = method.apply(layer, (x_q, x_scale, torch.bfloat16), bias=bias)
+                out_with_bias = method.apply(
+                    layer, (x_q, x_scale, torch.bfloat16), bias=bias_bf16
+                )
 
-            assert gemm.call_count == 2
+                # FP16 bias cancellation: 65536 (BF16) + (-32768) (FP16) must stay finite 32768.
+                fill_value = 65536.0
+                bias_fp16 = torch.full((3,), -32768.0, dtype=torch.float16)
+                out_fp16 = method.apply(
+                    layer, (x_q, x_scale, torch.float16), bias=bias_fp16
+                )
+
+            assert gemm.call_count == 3
             assert torch.equal(out_no_bias, torch.full((2, 3), 2.0, dtype=torch.bfloat16))
             expected_bias = torch.tensor([[3.0, 4.0, 5.0], [3.0, 4.0, 5.0]], dtype=torch.bfloat16)
             assert torch.equal(out_with_bias, expected_bias)
+            assert out_fp16.dtype == torch.float16
+            assert torch.isfinite(out_fp16).all(), out_fp16
+            assert torch.equal(out_fp16, torch.full((2, 3), 32768.0, dtype=torch.float16))
+
+            # On SAIL, disabling dense DeepGEMM or JIT DeepGEMM must fail fast
+            # with actionable guidance rather than falling through to int8_scaled_mm.
+            for dense_enabled, jit_enabled in ((False, True), (True, False)):
+                init_layer = SimpleNamespace(
+                    weight=torch.zeros((3, 4), dtype=torch.int8),
+                    weight_scale=torch.ones((3, 1), dtype=torch.float32),
+                )
+                with (
+                    envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(dense_enabled),
+                    patch.object(w8a8_int8, "_is_cpu", False),
+                    patch.object(w8a8_int8, "_is_sail", True),
+                    patch.object(
+                        w8a8_int8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", jit_enabled
+                    ),
+                ):
+                    with check.assertRaisesRegex(
+                        RuntimeError, "SAIL requires DeepGEMM dense GEMM"
+                    ):
+                        method.process_weights_after_loading(init_layer)
+                    with check.assertRaisesRegex(
+                        RuntimeError, "SAIL requires DeepGEMM dense GEMM"
+                    ):
+                        method.apply(layer, (x_q, x_scale, torch.bfloat16), bias=None)
+
             assert sys.modules["acext"] is None
             """
         )
+
+    def test_w8a8_int8_dense_deepgemm_numerics_with_bias(self):
+        """Real PPU DeepGEMM numerical check for BF16/FP16 with and without bias."""
+        if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+            self.skipTest("Requires JIT DeepGEMM enabled on SAIL PPU")
+
+        generator = torch.Generator(device="cuda").manual_seed(42)
+        method = W8A8Int8LinearMethod(W8A8Int8Config({}))
+
+        for m, n, k in ((1, 256, 512), (16, 256, 1280)):
+            w_int8 = torch.randint(
+                -127, 128, (n, k), generator=generator, device="cuda", dtype=torch.int8
+            )
+            w_scale = (
+                torch.rand(
+                    (n, 1), generator=generator, device="cuda", dtype=torch.float32
+                )
+                * 0.02
+                + 0.005
+            )
+            layer = torch.nn.Module()
+            layer.register_parameter(
+                "weight", torch.nn.Parameter(w_int8.clone(), requires_grad=False)
+            )
+            layer.register_parameter(
+                "weight_scale", torch.nn.Parameter(w_scale.clone(), requires_grad=False)
+            )
+
+            with (
+                envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
+                patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", False),
+            ):
+                method.process_weights_after_loading(layer)
+
+                x_q = torch.randint(
+                    -127,
+                    128,
+                    (m, k),
+                    generator=generator,
+                    device="cuda",
+                    dtype=torch.int8,
+                )
+                x_scale = (
+                    torch.rand(
+                        (m, 1), generator=generator, device="cuda", dtype=torch.float32
+                    )
+                    * 0.02
+                    + 0.005
+                )
+
+                base_ref = (
+                    torch.matmul(x_q.to(torch.float32), w_int8.t().to(torch.float32))
+                    * x_scale
+                    * w_scale.view(1, -1)
+                )
+
+                for out_dtype in (torch.bfloat16, torch.float16):
+                    for with_bias in (False, True):
+                        bias = (
+                            (
+                                torch.randn(
+                                    (n,),
+                                    generator=generator,
+                                    device="cuda",
+                                    dtype=out_dtype,
+                                )
+                                * 2.0
+                            )
+                            if with_bias
+                            else None
+                        )
+                        with self.subTest(
+                            shape=(m, n, k), out_dtype=out_dtype, with_bias=with_bias
+                        ):
+                            out = method.apply(
+                                layer, (x_q, x_scale, out_dtype), bias=bias
+                            )
+                            ref = (
+                                base_ref + bias.to(torch.float32)
+                                if bias is not None
+                                else base_ref
+                            ).to(out_dtype)
+                            self.assertEqual(out.dtype, out_dtype)
+                            self.assertEqual(out.shape, (m, n))
+                            torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
