@@ -145,7 +145,7 @@ jobs:
     if: >-
       github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
       github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
-      vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && vars.PPU_NIGHTLY_TARGET_REF != ''
+      vars.PPU_NIGHTLY_TARGET_REF != ''
     uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v1.0.0
     with:
       tier: e2e_perf
@@ -160,20 +160,15 @@ jobs:
     if: >-
       always() && github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
       github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
-      vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true'
+      vars.PPU_NIGHTLY_TARGET_REF != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require a configured target and completed performance evidence
+      - name: Require completed performance evidence
         env:
-          TARGET_REF: ${{ vars.PPU_NIGHTLY_TARGET_REF }}
           JOB_RESULT: ${{ needs.performance.result }}
           PERFORMANCE_RESULT: ${{ needs.performance.outputs.sanity-result }}
         run: |
-          if [[ -z "$TARGET_REF" ]]; then
-            echo "::error::Set the PPU_NIGHTLY_TARGET_REF repository variable before running this workflow."
-            exit 1
-          fi
           if [[ "$JOB_RESULT" != success || "$PERFORMANCE_RESULT" != success ]]; then
             echo "::error::The PPU performance run did not produce successful evidence."
             exit 1

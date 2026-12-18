@@ -461,63 +461,55 @@ console.log(JSON.stringify(Object.fromEntries(
                 self.assertEqual(values["sanity"], sanity)
                 self.assertEqual(values["performance"], perf)
                 self.assertEqual(values["finish"], perf)
-        for override in (
-            {"disabled": "true"},
-            {"repository": "contributor/fork"},
-            {"branch": "release/v1.0.0"},
+        for override, perf in (
+            ({"disabled": "true"}, True),
+            ({"target": ""}, False),
+            ({"target": "", "disabled": "true"}, False),
+            ({"repository": "contributor/fork"}, False),
+            ({"branch": "release/v1.0.0"}, False),
         ):
             with self.subTest(**override):
                 values = self.evaluate_workflow(
                     expressions, self.nightly_scope(**override)
                 )
+                self.assertFalse(values["sanity"])
+                self.assertEqual(values["performance"], perf)
+                self.assertEqual(values["finish"], perf)
+        for cron in ("0 16 * * *", "5 16 * * *"):
+            with self.subTest(cron=cron, disabled="true"):
+                values = self.evaluate_workflow(
+                    expressions, self.nightly_scope(cron, disabled="true")
+                )
+                self.assertFalse(values["sanity"])
                 self.assertFalse(values["performance"])
                 self.assertFalse(values["finish"])
 
-    def test_nightly_performance_requires_target_and_successful_evidence(self):
-        jobs = self.dispatch["jobs"]
-        finish = jobs["performance-finish"]
+    def test_nightly_performance_requires_successful_evidence(self):
+        finish = self.dispatch["jobs"]["performance-finish"]
         self.assertEqual(finish["needs"], "performance")
         step = finish["steps"][0]
-        expressions = {
-            "performance": jobs["performance"]["if"],
-            "finish": finish["if"],
-            **step["env"],
-        }
-        for target, result, evidence in (
-            ("", "skipped", ""),
-            ("release/v1.0.0", "skipped", ""),
-            ("release/v1.0.0", "failure", "success"),
-            ("release/v1.0.0", "cancelled", ""),
-            ("release/v1.0.0", "success", ""),
-            ("release/v1.0.0", "success", "failure"),
-            ("release/v1.0.0", "success", "success"),
+        for result, evidence in (
+            ("skipped", ""),
+            ("failure", "success"),
+            ("cancelled", ""),
+            ("success", ""),
+            ("success", "failure"),
+            ("success", "success"),
         ):
-            with self.subTest(target=target, result=result, evidence=evidence):
+            with self.subTest(result=result, evidence=evidence):
                 values = self.evaluate_workflow(
-                    expressions,
-                    self.nightly_scope(
-                        target=target, job_result=result, evidence=evidence
-                    ),
+                    step["env"],
+                    self.nightly_scope(job_result=result, evidence=evidence),
                 )
-                self.assertEqual(values["performance"], bool(target))
-                self.assertTrue(values["finish"])
                 checked = subprocess.run(
                     ["bash", "-e", "-c", step["run"]],
-                    env={
-                        "PATH": os.environ["PATH"],
-                        **{key: values[key] for key in step["env"]},
-                    },
+                    env={"PATH": os.environ["PATH"], **values},
                     text=True,
                     capture_output=True,
                 )
                 self.assertEqual(
-                    checked.returncode == 0,
-                    bool(target) and result == evidence == "success",
+                    checked.returncode == 0, result == evidence == "success"
                 )
-                if not target:
-                    self.assertIn(
-                        "PPU_NIGHTLY_TARGET_REF repository variable", checked.stdout
-                    )
 
     def cancel_runs(
         self,
