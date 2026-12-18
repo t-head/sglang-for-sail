@@ -65,6 +65,19 @@ def _load_ppu_deepselect():
 
 
 @functools.cache
+def _ppu_deepselect_max_width() -> int:
+    from deep_select import deep_select_ppu
+
+    # Older wheels only support unaligned FP32 rows through the default width.
+    get_max_width = getattr(deep_select_ppu, "get_fixed_radix_max_width", None)
+    return (
+        int(get_max_width())
+        if callable(get_max_width)
+        else STEP5_PPU_DEEPSELECT_MAX_WIDTH
+    )
+
+
+@functools.cache
 def _warn_deepselect_fallback(width: int) -> None:
     logging.getLogger(__name__).warning(
         "Step5 PPU DeepSelect score width %d exceeds the use_fixed_radix() "
@@ -72,7 +85,7 @@ def _warn_deepselect_fallback(width: int) -> None:
         "The generic DeepSelect path requires 1024-byte-aligned FP32 score "
         "row strides and is not used here.",
         width,
-        STEP5_PPU_DEEPSELECT_MAX_WIDTH,
+        _ppu_deepselect_max_width(),
     )
 
 
@@ -93,11 +106,12 @@ def allocate_step5_ppu_selector_workspace(
         and width > STEP5_SELECTOR_TOPK
         and is_ppu_device(device)
         and torch.cuda.get_device_capability(device) == (8, 9)
+        and _load_ppu_deepselect() is not None
     )
     if use_deepselect:
-        if width > STEP5_PPU_DEEPSELECT_MAX_WIDTH:
+        if width > _ppu_deepselect_max_width():
             _warn_deepselect_fallback(width)
-        elif _load_ppu_deepselect() is not None:
+        else:
             return _Step5PpuDeepSelectWorkspace(
                 history=torch.empty(
                     (rows, STEP5_SELECTOR_TOPK), dtype=torch.int32, device=device
