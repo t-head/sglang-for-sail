@@ -1107,6 +1107,12 @@ class KimiK3MoE(nn.Module):
             and self.routed_expert_norm.weight.is_contiguous()
             and self.routed_expert_norm.weight.data_ptr() % 16 == 0
         )
+        if fusable and is_sail():
+            import deep_gemm
+
+            # Some SAIL builds expose the SiTU collective without the optional
+            # combine epilogue. Keep normalization in the existing latent tail.
+            fusable = hasattr(deep_gemm, "MegaMoECombineEpilogue")
         self._mega_moe_norm_fusable = fusable
         return fusable
 

@@ -60,6 +60,36 @@ class TestKimiK3PackedModulesMapping(CustomTestCase):
         )
 
 
+class TestKimiK3MegaMoENorm(CustomTestCase):
+    def test_optional_sail_combine_epilogue(self):
+        import sys
+
+        norm = torch.nn.RMSNorm(128, dtype=torch.bfloat16)
+        for available in (False, True):
+            with self.subTest(available=available):
+                binding = SimpleNamespace()
+                if available:
+                    binding.MegaMoECombineEpilogue = object
+                moe = SimpleNamespace(
+                    routed_expert_norm=norm,
+                    experts=SimpleNamespace(should_fuse_routed_scaling_factor_in_topk=True),
+                    _routed_needs_reduce=False,
+                    _latent_norm=norm,
+                )
+                with (
+                    patch.object(kimi_k3, "is_sail", return_value=True),
+                    patch.dict(sys.modules, {"deep_gemm": binding}),
+                ):
+                    self.assertEqual(
+                        kimi_k3.KimiK3MoE._can_fuse_mega_moe_norm(moe), available
+                    )
+                    if not available:
+                        x = torch.full((2, 128), 2.0, dtype=torch.bfloat16)
+                        y = kimi_k3.KimiK3MoE._reduce_latent(moe, x)
+                        torch.testing.assert_close(y, norm(x))
+                        self.assertFalse(torch.equal(y, x))
+
+
 class TestKimiK3PackedExpertLoader(CustomTestCase):
     """WNA16 packed parameters must actually be written; they must not be silently
     dropped after the name remapping."""
