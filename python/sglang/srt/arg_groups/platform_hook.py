@@ -464,6 +464,8 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     # kernels also only support a 64-wide rope layout, so configurations
     # with any other qk_rope_head_dim (e.g. 128) keep the bf16 fallback
     # instead of crashing on the first KV write.
+    hf_config = model_config_of(view).hf_config
+    text_config = getattr(hf_config, "text_config", None) or hf_config
     if (
         view.kv_cache_dtype == "fp8_e4m3"
         and get_platform().device_sm == 89
@@ -471,7 +473,7 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         and not getattr(view, "enable_mixed_chunk", False)
         and not getattr(view, "enable_hisparse", False)
         and not getattr(view, "enable_pdmux", False)
-        and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+        and getattr(text_config, "qk_rope_head_dim", None) == 64
         and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
         and view.dsa_decode_backend == "flashmla_kv"
         # The draft-flashmla incompatibility below stays in force: SailFlashMLA
