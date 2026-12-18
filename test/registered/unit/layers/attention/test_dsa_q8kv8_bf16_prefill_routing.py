@@ -12,8 +12,13 @@ from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
+    _needs_ppu_eager_draft_cpu_seq_lens,
+    _normalize_inactive_q8_impl_for_role,
+    _scope_dsa_impls_for_role,
     _validate_flashmla_sparse_q8_backend,
+    _validate_ppu_native_q8_geometry,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -197,6 +202,147 @@ def test_topk_transform_method(prefill_impl, fp8_kv_cache, forward_mode, expecte
     assert backend.get_topk_transform_method(forward_mode) == expected
 
 
+def test_ppu_native_q8_uses_absolute_paged_ids():
+    backend = _make_backend("flashmla_sparse_q8", fp8_kv_cache=False)
+    backend._ppu_native_flat_fp8 = True
+    assert (
+        backend.get_topk_transform_method(ForwardMode.EXTEND)
+        == TopkTransformMethod.PAGED
+    )
+
+
+def test_ppu_native_q8_empty_batch_accepts_none_rope_and_preserves_dtype():
+    backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+    q_nope = torch.empty((0, 2, 512), dtype=torch.float32)
+
+    output = backend._forward_ppu_native_q8(
+        q_nope=q_nope,
+        q_rope=None,
+        kv_cache=None,
+        page_table_1=None,
+        sm_scale=1.0,
+        v_head_dim=512,
+        topk_length=None,
+    )
+
+    assert output.shape == (0, 2, 512)
+    assert output.dtype == q_nope.dtype
+
+
+def test_ppu_native_q8_eager_buffers_are_cached_without_graph_capacity():
+    backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+    backend._ppu_q8_max_num_tokens = 0
+    backend._ppu_q8_buffers = {}
+    backend._ppu_q8_buffers_eager = {}
+
+    first = backend._acquire_ppu_q8_buffer(
+        ("query", 2), (2, 4, 3), torch.float32, torch.device("cpu"), True, fill=0
+    )
+    second = backend._acquire_ppu_q8_buffer(
+        ("query", 2), (1, 4, 3), torch.float32, torch.device("cpu"), True, fill=0
+    )
+
+    assert second.data_ptr() == first.data_ptr()
+    assert backend._ppu_q8_buffers == {}
+    assert torch.equal(second, torch.zeros_like(second))
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("prefill", ("flashmla_sparse_q8", None)),
+        ("decode", (None, "flashmla_kv")),
+        ("null", ("flashmla_sparse_q8", "flashmla_kv")),
+    ],
+)
+def test_pd_backend_scope_ignores_the_inactive_role(mode, expected):
+    assert (
+        _scope_dsa_impls_for_role("flashmla_sparse_q8", "flashmla_kv", mode) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,prefill,decode,expected",
+    [
+        (
+            "prefill",
+            "flashmla_sparse",
+            "flashmla_sparse_q8",
+            ("flashmla_sparse", "flashmla_sparse"),
+        ),
+        (
+            "decode",
+            "flashmla_sparse_q8",
+            "flashmla_sparse",
+            ("flashmla_sparse", "flashmla_sparse"),
+        ),
+        (
+            "prefill",
+            "flashmla_sparse_q8",
+            "flashmla_sparse",
+            ("flashmla_sparse_q8", "flashmla_sparse"),
+        ),
+        (
+            "null",
+            "flashmla_sparse",
+            "flashmla_sparse_q8",
+            ("flashmla_sparse", "flashmla_sparse_q8"),
+        ),
+    ],
+)
+def test_inactive_pd_q8_impl_cannot_reach_local_graph_capture(
+    mode, prefill, decode, expected
+):
+    assert _normalize_inactive_q8_impl_for_role(prefill, decode, mode) == expected
+
+
+@pytest.mark.parametrize(
+    "disable_draft,graph_disabled,expected",
+    [
+        (False, False, False),
+        (True, False, True),
+        (False, True, True),
+    ],
+)
+def test_ppu_eager_draft_cpu_lengths_follow_graph_disable(
+    monkeypatch, disable_draft, graph_disabled, expected
+):
+    runner = SimpleNamespace(
+        is_draft_worker=True,
+        spec_algorithm=SimpleNamespace(is_eagle=lambda: True),
+    )
+    graph_checks = []
+
+    def check_graph_backend(phase, backend):
+        graph_checks.append((phase, backend))
+        return graph_disabled
+
+    monkeypatch.setattr(dsa_backend, "check_cuda_graph_backend", check_graph_backend)
+    with dsa_backend.envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(
+        disable_draft
+    ):
+        assert _needs_ppu_eager_draft_cpu_seq_lens(runner, True) is expected
+        assert _needs_ppu_eager_draft_cpu_seq_lens(runner, False) is False
+    if disable_draft:
+        assert graph_checks == []
+    else:
+        assert graph_checks == [(Phase.DECODE, Backend.DISABLED)]
+
+
+def test_inactive_pd_q8_backend_is_not_locally_validated():
+    prefill_impl, decode_impl = _scope_dsa_impls_for_role(
+        "flashmla_sparse_q8", "flashmla_kv", "decode"
+    )
+    _validate_flashmla_sparse_q8_backend(
+        prefill_impl=prefill_impl,
+        decode_impl=decode_impl,
+        kv_cache_dtype=torch.float16,
+        kv_cache_store_fp8=False,
+        qk_rope_head_dim=64,
+        device_sm_major=8,
+    )
+
+
 @pytest.mark.parametrize("kv_cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_q8_validator_accepts_bf16_and_fp8_kv_on_sm90(kv_cache_dtype):
     _validate_flashmla_sparse_q8_backend(
@@ -220,8 +366,15 @@ def test_q8_validator_accepts_bf16_and_fp8_kv_on_sm90(kv_cache_dtype):
     ],
 )
 def test_q8_validator_rejects_unsupported_configs(
-    prefill_impl, decode_impl, kv_cache_dtype, store_fp8, rope, device_sm_major
+    monkeypatch,
+    prefill_impl,
+    decode_impl,
+    kv_cache_dtype,
+    store_fp8,
+    rope,
+    device_sm_major,
 ):
+    monkeypatch.setattr(dsa_backend, "_is_sail", False)
     with pytest.raises(ValueError):
         _validate_flashmla_sparse_q8_backend(
             prefill_impl=prefill_impl,
@@ -263,6 +416,29 @@ def test_q8_validator_rejects_an_unpacked_fp8_pool():
             qk_rope_head_dim=64,
             device_sm_major=9,
         )
+
+
+def test_ppu_native_q8_geometry_accepts_only_raw_e4m3_nope_512():
+    valid = dict(
+        kv_lora_rank=512,
+        qk_rope_head_dim=0,
+        kv_cache_dtype=torch.float8_e4m3fn,
+        pool_dtype=torch.float8_e4m3fn,
+        kv_cache_dim=512,
+        packed_fp8=False,
+    )
+    _validate_ppu_native_q8_geometry(**valid)
+    for field, value in (
+        ("kv_lora_rank", 576),
+        ("qk_rope_head_dim", 64),
+        ("kv_cache_dtype", torch.bfloat16),
+        ("pool_dtype", torch.bfloat16),
+        ("kv_cache_dim", 528),
+        ("packed_fp8", True),
+    ):
+        invalid = valid | {field: value}
+        with pytest.raises(ValueError):
+            _validate_ppu_native_q8_geometry(**invalid)
 
 
 def _make_padder():
@@ -370,6 +546,296 @@ def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():
         DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend(
             backend, indices, "flashmla_sparse_q8", "prefill"
         )
+
+
+def test_ppu_native_q8_geometry_accepts_512_and_576():
+    from sglang.srt.layers.attention.dsa_backend import _validate_ppu_native_q8_geometry
+
+    for rope_dim, kv_dim in ((0, 512), (64, 576)):
+        _validate_ppu_native_q8_geometry(
+            kv_lora_rank=512,
+            qk_rope_head_dim=rope_dim,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            pool_dtype=torch.float8_e4m3fn,
+            kv_cache_dim=kv_dim,
+            packed_fp8=False,
+        )
+    with pytest.raises(ValueError):
+        _validate_ppu_native_q8_geometry(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            pool_dtype=torch.float8_e4m3fn,
+            kv_cache_dim=656,
+            packed_fp8=True,
+        )
+
+
+def test_ppu_native_q8_role_switch_keeps_both_phases_active():
+    from sglang.srt.layers.attention.dsa_backend import (
+        _normalize_inactive_q8_impl_for_role,
+        _scope_dsa_impls_for_role,
+    )
+
+    assert _scope_dsa_impls_for_role(
+        "flashmla_sparse_q8", "flashmla_kv", "prefill", enable_pd_role_switch=True
+    ) == ("flashmla_sparse_q8", "flashmla_kv")
+    assert _normalize_inactive_q8_impl_for_role(
+        "flashmla_sparse_q8", "flashmla_kv", "decode", enable_pd_role_switch=True
+    ) == ("flashmla_sparse_q8", "flashmla_kv")
+
+
+def test_ppu_flash_mla_startup_validation_checks_sail_signatures_and_decode(
+    monkeypatch,
+):
+    from sglang.kernels.ops.attention import ppu_flash_mla
+
+    class _GoodCfg:
+        def __init__(self, *, q_scale, kv_scale):
+            self.q_scale = q_scale
+            self.kv_scale = kv_scale
+
+    def _good_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        *,
+        quantization,
+        d_v,
+        attn_sink,
+        topk_length,
+        out,
+        compute_aux,
+    ):
+        return q, None, None
+
+    def _good_decode(
+        q, kv, indices, sm_scale, *, quantization, d_v, attn_sink, topk_length, out
+    ):
+        return q, None
+
+    def _reset():
+        monkeypatch.setattr(ppu_flash_mla, "_validated", False)
+        monkeypatch.setattr(ppu_flash_mla, "_validated_decode", False)
+        monkeypatch.setattr(ppu_flash_mla, "_import_error", None)
+        monkeypatch.setattr(ppu_flash_mla, "_is_sail_runtime", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+
+    # Accepts valid SAIL build + valid fwd/decode exports.
+    _reset()
+    monkeypatch.setattr(
+        ppu_flash_mla,
+        "_flashmla",
+        SimpleNamespace(
+            QuantizedAttentionConfig=_GoodCfg,
+            flash_mla_sparse_quantized_fwd=_good_fwd,
+            flash_mla_sparse_quantized_decode_fwd=_good_decode,
+        ),
+    )
+    ppu_flash_mla.require_sparse_fp8_attention(require_decode=True)
+
+    # Rejects missing decode export when 576-wide decode is required.
+    _reset()
+    monkeypatch.setattr(
+        ppu_flash_mla,
+        "_flashmla",
+        SimpleNamespace(
+            QuantizedAttentionConfig=_GoodCfg,
+            flash_mla_sparse_quantized_fwd=_good_fwd,
+        ),
+    )
+    ppu_flash_mla.require_sparse_fp8_attention(require_decode=False)
+    with pytest.raises(RuntimeError, match="flash_mla_sparse_quantized_decode_fwd"):
+        ppu_flash_mla.require_sparse_fp8_attention(require_decode=True)
+
+    # Rejects incompatible forward signature.
+    _reset()
+    monkeypatch.setattr(
+        ppu_flash_mla,
+        "_flashmla",
+        SimpleNamespace(
+            QuantizedAttentionConfig=_GoodCfg,
+            flash_mla_sparse_quantized_fwd=lambda q, kv, indices, sm_scale: None,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="compatible flash_mla_sparse_quantized_fwd"):
+        ppu_flash_mla.require_sparse_fp8_attention()
+
+    # Rejects incompatible QuantizedAttentionConfig constructor.
+    _reset()
+    monkeypatch.setattr(
+        ppu_flash_mla,
+        "_flashmla",
+        SimpleNamespace(
+            QuantizedAttentionConfig=lambda: None,
+            flash_mla_sparse_quantized_fwd=_good_fwd,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="QuantizedAttentionConfig"):
+        ppu_flash_mla.require_sparse_fp8_attention()
+
+
+def test_ppu_native_q8_propagates_and_pads_attn_sink(monkeypatch):
+    from sglang.kernels.ops import attention as attn_ops
+    from sglang.srt.layers.attention import dsa_backend
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+    recorded = {}
+
+    def _fake_q_pad(dst, q_nope, q_rope, heads):
+        dst.zero_()
+
+    def _fake_fwd(q, kv, indices, sm_scale, d_v, topk_length, attn_sink=None):
+        recorded["fwd_sink"] = attn_sink
+        return torch.zeros((q.shape[0], q.shape[1], d_v), dtype=torch.bfloat16)
+
+    def _fake_decode(q, kv, indices, sm_scale, d_v, topk_length, attn_sink=None):
+        recorded["decode_sink"] = attn_sink
+        return torch.zeros((q.shape[0], q.shape[1], d_v), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(dsa_backend, "concat_and_cast_q_fp8_pad", _fake_q_pad)
+    monkeypatch.setattr(attn_ops, "flash_mla_sparse_quantized_fwd", _fake_fwd)
+    monkeypatch.setattr(attn_ops, "flash_mla_sparse_quantized_decode_fwd", _fake_decode)
+
+    backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+    backend.dsa_index_kpool = 1
+    backend.flashmla_padding = 64
+    backend._ppu_q8_topk_capacity = 2048
+    backend._ppu_q8_max_num_tokens = 0
+    backend._ppu_q8_buffers = {}
+    backend._ppu_q8_buffers_eager = {}
+
+    # 512+0 with 8 heads -> padded to 64 heads; sink must be padded with -inf.
+    sink8 = torch.linspace(-1.0, 1.0, 8)
+    out = backend._forward_ppu_native_q8(
+        q_nope=torch.zeros((2, 8, 512), dtype=torch.bfloat16),
+        q_rope=torch.zeros((2, 8, 0), dtype=torch.bfloat16),
+        kv_cache=torch.zeros((64, 1, 512), dtype=torch.float8_e4m3fn),
+        page_table_1=torch.zeros((2, 64), dtype=torch.int32),
+        sm_scale=0.1,
+        v_head_dim=512,
+        topk_length=None,
+        attn_sink=sink8,
+        reuse_buffers=False,
+    )
+    assert out.shape == (2, 8, 512)
+    assert recorded["fwd_sink"].shape == (64,)
+    assert torch.equal(recorded["fwd_sink"][:8], sink8)
+    assert torch.isneginf(recorded["fwd_sink"][8:]).all()
+
+    # 512+64 decode with <=2048 columns -> routes to decode wrapper with exact sink.
+    sink16 = torch.linspace(-2.0, 2.0, 16)
+    out_dec = backend._forward_ppu_native_q8(
+        q_nope=torch.zeros((2, 16, 512), dtype=torch.bfloat16),
+        q_rope=torch.zeros((2, 16, 64), dtype=torch.bfloat16),
+        kv_cache=torch.zeros((64, 1, 576), dtype=torch.float8_e4m3fn),
+        page_table_1=torch.zeros((2, 64), dtype=torch.int32),
+        sm_scale=0.1,
+        v_head_dim=512,
+        topk_length=None,
+        attn_sink=sink16,
+        reuse_buffers=True,
+    )
+    assert out_dec.shape == (2, 16, 512)
+    assert torch.equal(recorded["decode_sink"], sink16)
+
+
+def test_ppu_pd_layout_and_fp8_fallback_symmetry(monkeypatch):
+    from sglang.srt.arg_groups import platform_hook
+    from sglang.srt.mem_cache import kv_cache_configurator
+
+    model_cfg = SimpleNamespace(
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        hf_config=SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            architectures=["GlmMoeDsaForCausalLM"],
+            index_topk=2048,
+        ),
+    )
+    monkeypatch.setattr(
+        kv_cache_configurator,
+        "current_platform",
+        SimpleNamespace(is_sail=lambda: True),
+    )
+    monkeypatch.setattr(
+        kv_cache_configurator,
+        "get_platform",
+        lambda: SimpleNamespace(is_sail=True, device_sm=89),
+    )
+
+    def _row_dim(mode, prefill_be, decode_be, role_switch=False):
+        monkeypatch.setattr(
+            kv_cache_configurator,
+            "get_exec",
+            lambda: SimpleNamespace(
+                kernel=SimpleNamespace(
+                    dsa_prefill_backend=prefill_be,
+                    dsa_decode_backend=decode_be,
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            kv_cache_configurator,
+            "get_disagg",
+            lambda: SimpleNamespace(
+                disaggregation_mode=mode,
+                enable_pd_role_switch=role_switch,
+            ),
+        )
+        return kv_cache_configurator.calculate_mla_kv_cache_dim(
+            model_config=model_cfg,
+            kv_cache_dtype=torch.float8_e4m3fn,
+        )
+
+    # 1) Decode-only Q8 keeps raw 576 bytes regardless of inactive prefill setting.
+    assert _row_dim("decode", "flashmla_sparse", "flashmla_sparse_q8") == 576
+    assert _row_dim("decode", "flashmla_sparse_q8", "flashmla_sparse_q8") == 576
+    # 2) Paired mixed Q8 prefill + flashmla_kv decode shares packed 656 bytes.
+    assert _row_dim("prefill", "flashmla_sparse_q8", "flashmla_kv") == 656
+    assert _row_dim("decode", "flashmla_sparse_q8", "flashmla_kv") == 656
+    assert _row_dim("null", "flashmla_sparse_q8", "flashmla_kv") == 656
+    # 3) Paired Q8 prefill + Q8 decode uses raw 576 bytes on both workers.
+    assert _row_dim("prefill", "flashmla_sparse_q8", "flashmla_sparse_q8") == 576
+
+    # 4) Mixed Q8 prefill + flashmla_kv decode resolves identical KV dtype on both PD workers.
+    monkeypatch.setattr(
+        platform_hook,
+        "get_platform",
+        lambda: SimpleNamespace(is_sail=True, device_sm=89),
+    )
+    monkeypatch.setattr(platform_hook, "model_config_of", lambda _v: model_cfg)
+    for extra, expected in (
+        ({}, {}),
+        (
+            {"speculative_draft_attention_backend": "flashmla"},
+            {"kv_cache_dtype": "auto"},
+        ),
+        ({"enable_mixed_chunk": True}, {"kv_cache_dtype": "auto"}),
+        ({"enable_pdmux": True}, {"kv_cache_dtype": "auto"}),
+        ({"enable_hisparse": True}, {"kv_cache_dtype": "auto"}),
+    ):
+        for mode in ("prefill", "decode"):
+            view_kwargs = {
+                "kv_cache_dtype": "fp8_e4m3",
+                "attention_backend": "dsa",
+                "prefill_attention_backend": None,
+                "decode_attention_backend": None,
+                "dsa_prefill_backend": "flashmla_sparse_q8",
+                "dsa_decode_backend": "flashmla_kv",
+                "disaggregation_mode": mode,
+                "enable_pd_role_switch": False,
+                "enable_mixed_chunk": False,
+                "enable_hisparse": False,
+                "enable_pdmux": False,
+                "speculative_draft_attention_backend": None,
+            }
+            view_kwargs.update(extra)
+            view = SimpleNamespace(**view_kwargs)
+            assert platform_hook._sail_flashmla_fp8_kv_cache_fallback(view) == expected
 
 
 if __name__ == "__main__":

@@ -226,6 +226,7 @@ def concat_and_cast_q_fp8_pad_kernel(
     rope_s0,
     rope_s1,
     H: tl.constexpr,
+    H_TILE: tl.constexpr,
     NOPE: tl.constexpr,
     ROPE: tl.constexpr,
 ):
@@ -234,27 +235,30 @@ def concat_and_cast_q_fp8_pad_kernel(
     # two strided copy_() it replaces; ~3.7x faster because copy_ into the
     # 64-head-padded buffer is strided (~4.5x off memory-bound).  Strides are passed in,
     # so q_nope/q_rope may be views of a [T, H, NOPE+ROPE] q (head-stride != last-dim).
-    pid = tl.program_id(0)
-    hr = tl.arange(0, H)
+    pid = tl.program_id(0).to(tl.int64)
+    hr = tl.arange(0, H_TILE)
+    head_mask = hr[:, None] < H
     qpad_head = qpad_ptr + pid * qpad_s0 + hr[:, None] * qpad_s1
     no = tl.arange(0, NOPE)
-    src_n = tl.load(q_nope_ptr + pid * nope_s0 + hr[:, None] * nope_s1 + no[None, :])
-    tl.store(qpad_head + no[None, :], src_n)
+    src_n = tl.load(
+        q_nope_ptr + pid * nope_s0 + hr[:, None] * nope_s1 + no[None, :],
+        mask=head_mask,
+        other=0,
+    )
+    tl.store(qpad_head + no[None, :], src_n, mask=head_mask)
     # NoPE models pass ROPE=0; tl.arange rejects empty ranges, so skip statically.
     if ROPE > 0:
         ro = tl.arange(0, ROPE)
         src_r = tl.load(
-            q_rope_ptr + pid * rope_s0 + hr[:, None] * rope_s1 + ro[None, :]
+            q_rope_ptr + pid * rope_s0 + hr[:, None] * rope_s1 + ro[None, :],
+            mask=head_mask,
+            other=0,
         )
-        tl.store(qpad_head + NOPE + ro[None, :], src_r)
+        tl.store(qpad_head + NOPE + ro[None, :], src_r, mask=head_mask)
 
 
 def concat_and_cast_q_fp8_pad(q_fp8_pad, q_nope, q_rope, num_heads):
-    """fused bf16->fp8 concat-cast of q_nope/q_rope into the active
-    [:, :num_heads, :] slice of the padded fp8 q buffer.  Bit-exact replacement for the
-    two strided converting copy_() in the Q8KV8 prefill q-prep, ~3.7x faster.  Requires
-    num_heads / nope_dim / rope_dim to be powers of two (always true for DeepSeek: 128
-    heads / any TP, 512 nope, 64 rope); rope_dim may also be 0 for NoPE models."""
+    """Concat-cast real query heads while leaving padded heads untouched."""
     num_tokens = q_nope.shape[0]
     nope_dim = q_nope.shape[-1]
     rope_dim = q_rope.shape[-1]
@@ -269,6 +273,7 @@ def concat_and_cast_q_fp8_pad(q_fp8_pad, q_nope, q_rope, num_heads):
         q_rope.stride(0),
         q_rope.stride(1),
         H=num_heads,
+        H_TILE=triton.next_power_of_2(num_heads),
         NOPE=nope_dim,
         ROPE=rope_dim,
     )
