@@ -2487,13 +2487,11 @@ class CommonKVManager(BaseKVManager):
         dst_page_indices: npt.NDArray[np.int32],
         dst_attn_tp_size: int,
         dst_tp_rank: int,
+        entry_pairs=None,
     ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
-        # The pairing below places both lists by the KV list's stage offset, which
-        # misplaces sliding-window state, and no PP prefill has run this path.
-        if self.pp_size > 1:
+        if self.pp_size > 1 and entry_pairs is None:
             raise RuntimeError(
-                "PD Disaggregation does NOT support PD different TP sizes for "
-                "non-MLA SWA hybrid models with pipeline parallelism yet."
+                "Head-sliced SWA transfer with pipeline parallelism needs layer IDs"
             )
         # The addresses below assume NHD pages [page_size, heads, head_dim]; HND
         # and vectorized_5d pages have the same size in another element order.
@@ -2507,20 +2505,27 @@ class CommonKVManager(BaseKVManager):
             resolve_total_kv_heads,
         )
 
-        src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
-            self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
-        )
-        _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
-            src_item_lens, dst_item_lens
-        )
-        entries = list(
-            zip(
-                src_k_ptrs + src_v_ptrs,
-                dst_k_ptrs + dst_v_ptrs,
-                src_item_lens,
-                dst_k_lens + dst_v_lens,
+        if entry_pairs is not None:
+            num_layers = len(src_ptrs) // 2
+            entries = [
+                (src_ptrs[i], dst_ptrs[j], src_item_lens[i], dst_item_lens[j])
+                for i, j in entry_pairs
+            ]
+        else:
+            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
+                self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
             )
-        )
+            _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
+                src_item_lens, dst_item_lens
+            )
+            entries = list(
+                zip(
+                    src_k_ptrs + src_v_ptrs,
+                    dst_k_ptrs + dst_v_ptrs,
+                    src_item_lens,
+                    dst_k_lens + dst_v_lens,
+                )
+            )
         # A single page-envelope region (unified memory) has no per-layer K/V
         # split to slice heads from.
         if len(entries) != len(src_ptrs) or 2 * num_layers != len(src_ptrs):
