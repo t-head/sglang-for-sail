@@ -18,11 +18,13 @@ from prometheus_client import Counter
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
+from sglang.srt.disaggregation.common import v2 as common_v2
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    qsa_attention_mode_mismatch,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -425,8 +427,8 @@ class _KVHeadSlicePackBuffer:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
-    wire_bodies = mooncake_v1.BODIES
+    supported_versions = {0: (0, 0), 1: (1, 2)}
+    wire_bodies = common_v2.with_tv2_bodies(mooncake_v1.BODIES)
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -1174,7 +1176,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = pack_failure or kv_layout_mismatch or state_mismatch
+        mismatch = (
+            pack_failure
+            or qsa_attention_mode_mismatch(
+                getattr(self, "qsa_attention_mode", None),
+                getattr(decode_kv_args, "qsa_attention_mode", None),
+            )
+            or kv_layout_mismatch
+            or state_mismatch
+        )
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -4516,6 +4526,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ],
             dst_kv_layer_ids=list(self.kv_args.kv_layer_ids),
             step5_layout=encode_step5_pd_layout(self.kv_args),
+            qsa_attention_mode=getattr(self, "qsa_attention_mode", None),
             dst_state_layer_ids=[list(ids) for ids in self.kv_args.state_layer_ids],
             dst_dcp_size=self.dcp_size,
             dst_dcp_rank=self.dcp_rank,
@@ -4537,7 +4548,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        info = self._registration()
+        body, blobs = mooncake_v1.encode_register(info)
+        body = common_v2.registration_body(body, version, info.qsa_attention_mode)
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(
