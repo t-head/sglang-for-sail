@@ -90,6 +90,31 @@ def test_per_token_quant_fp8_midpoints_are_bit_exact(dtype, dispatch):
     _assert_bitwise_equal(actual_output, expected_output)
 
 
+@pytest.mark.parametrize("dispatch", ["small_batch", "warp", "persistent"])
+def test_per_token_quant_fp8_scale_rounding(dispatch):
+    """Fast math must preserve an exact scale at an E4M3 rounding boundary."""
+    if dispatch == "small_batch":
+        num_tokens, hidden_dim = 1, 1024
+    elif dispatch == "warp":
+        # A width not divisible by 16 bypasses the persistent kernel.
+        num_tokens, hidden_dim = _warp_dispatch_num_tokens(), 1076
+    else:
+        num_tokens, hidden_dim = _persistent_num_tokens(), 1024
+
+    # Both values are exact in BF16.
+    pair = torch.tensor(
+        [0.30078125, 0.061767578125], dtype=torch.bfloat16, device="cuda"
+    )
+    input = pair.repeat(num_tokens, hidden_dim // 2)
+    output, scale = _run_impl(input, use_jit=True)
+
+    # amax / 448 = 11 / 16384 exactly. The second value scales to 92, halfway
+    # between 88 and 96. Ties-to-even selects 96 (0x6C). The maximum maps to 448 (0x7E).
+    _assert_bitwise_equal(scale, torch.full_like(scale, 0.00067138671875))
+    expected = torch.tensor([0x7E, 0x6C], dtype=torch.uint8, device="cuda")
+    _assert_bitwise_equal(output, expected.repeat(num_tokens, hidden_dim // 2))
+
+
 @pytest.mark.parametrize("hidden_dim", [1024, 1536])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_per_token_quant_fp8_persistent_paths_are_bit_exact(hidden_dim, dtype):

@@ -294,7 +294,7 @@ __global__ void per_token_quant_fp8_warp_kernel(
 
   // NOTE: one CTA has multiple warps (each warp handles one token), so `scale`
   // must be per-warp/per-thread (register) instead of a single shared variable.
-  const float scale = warp_max / device::math::FP8_E4M3_MAX;
+  const float scale = __fdiv_rn(warp_max, device::math::FP8_E4M3_MAX);
   // Broadcast scale
   if (lane_id == 0) {
     token_scale[0] = scale;
@@ -474,7 +474,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
       warp_max_result = device::warp::reduce_max(max_value);
     }
 
-    const float scale = warp_max_result / device::math::FP8_E4M3_MAX;
+    const float scale = __fdiv_rn(warp_max_result, device::math::FP8_E4M3_MAX);
     if (lane_id == 0) {
       output_s[token_id] = scale;
     }
@@ -539,7 +539,7 @@ __global__ void per_token_quant_fp8_small_batch_kernel(
 
   __shared__ float scale;
   if (tid == 0) {
-    scale = max_value / device::math::FP8_E4M3_MAX;
+    scale = __fdiv_rn(max_value, device::math::FP8_E4M3_MAX);
     output_s[token_idx] = scale;
   }
   __syncthreads();
@@ -943,7 +943,7 @@ __global__ void rmsnorm_per_token_quant_persistent_kernel(
     // Int8 floors the absmax and rounds half to even; FP8 uses E4M3's 448.
     const float quant_range = kInt8 ? 127.0f : device::math::FP8_E4M3_MAX;
     const float denom = kInt8 ? fmaxf(row_absmax, 1e-10f) : row_absmax;
-    const float scale = denom / quant_range;
+    const float scale = kInt8 ? denom / quant_range : __fdiv_rn(denom, quant_range);
     if (lane_id == 0) {
       output_s[token_id] = scale;
     }
