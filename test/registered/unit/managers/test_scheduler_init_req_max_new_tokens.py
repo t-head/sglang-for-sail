@@ -7,8 +7,8 @@ import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -301,6 +301,69 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler.init_req_max_new_tokens(req)
         self.assertEqual(req.sampling_params.max_new_tokens, 1)
         self.assertEqual(req.sampling_params.min_new_tokens, 0)
+
+
+class TestColdPrefillInputLimit(CustomTestCase):
+    def test_paged_swa_overlap_ceiling(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.max_req_input_len = scheduler.max_req_len = 48
+        scheduler.max_total_num_tokens = 256
+        scheduler.page_size = 4
+        scheduler.kv_shard_widening = 1
+        scheduler.sliding_window_size = 16
+        scheduler.chunked_prefill_size = 8
+        scheduler.truncation_align_size = None
+        scheduler.tree_cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: False,
+            window_checkpoint_interval=lambda: 0,
+        )
+        pool = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
+        pool.page_size = 4
+        pool._size_full = 256
+        scheduler.token_to_kv_pool_allocator = pool
+        with (
+            get_parallel().override(attn_dcp_size=1),
+            patch(
+                "sglang.srt.managers.scheduler.window_retirement",
+                return_value=WindowRetirement(8, 0, 1),
+            ),
+        ):
+            for capacity, expected in ((24, 20), (40, 48)):
+                with self.subTest(capacity=capacity):
+                    pool._size_swa = capacity
+                    self.assertEqual(scheduler.get_cold_prefill_input_limit(), expected)
+
+    def test_empty_pool_reserves_one_output_or_handoff_token(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.max_req_input_len = 128
+        scheduler.max_req_len = 128
+        scheduler.max_total_num_tokens = 32
+        scheduler.page_size = 1
+        scheduler.kv_shard_widening = 1
+        scheduler.sliding_window_size = None
+        scheduler.chunked_prefill_size = None
+        scheduler.tree_cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: True,
+            window_checkpoint_interval=lambda: 0,
+        )
+        scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            size=32,
+            dtype=torch.int64,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        scheduler.token_to_kv_pool_allocator.page_size = 1
+        for mode, expected in (
+            (DisaggregationMode.NULL, 29),
+            (DisaggregationMode.PREFILL, 29),
+        ):
+            with (
+                self.subTest(mode=mode),
+                get_parallel().override(attn_dcp_size=1),
+            ):
+                scheduler.disaggregation_mode = mode
+                self.assertEqual(scheduler.get_cold_prefill_input_limit(), expected)
 
 
 if __name__ == "__main__":

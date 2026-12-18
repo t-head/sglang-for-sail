@@ -1176,6 +1176,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
         chunk_align: int | None = None,
+        allow_cached_prefill: bool = False,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool, within
@@ -1183,8 +1184,16 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         `DemandPurpose.CEILING`: all of its decode, a fresh request's state
         slots and request row, window retirement (`demand.window_retirement`),
         and the smallest chunk admission may cut its prompt to
-        (`smallest_admissible_chunk`)."""
+        (`smallest_admissible_chunk`).
+
+        Before online prefix matching, a cold prefill window is not a hard
+        lower bound. `allow_cached_prefill` keeps the FULL, state, request
+        and decode-only window bounds, leaving the actual extend window to
+        prefill admission after the cache match. Startup warmup must use
+        the default cold bound.
+        """
         windows = self._ceiling_windows(sliding_window_size)
+        allow_cached_prefill = bool(allow_cached_prefill and windows)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots
         )
@@ -1203,6 +1212,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             eviction_interval,
             checkpoint_interval,
             decode_retire_lag,
+            allow_cached_prefill,
         )
         memo = self._max_new_tokens_memo
         if key in memo:
@@ -1218,24 +1228,32 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         # request at the configured chunk or not at all.
         chunk = smallest_admissible_chunk(chunk_size, page, chunk_align) or chunk_size
 
+        def ceiling(prompt_tokens, new_tokens):
+            return demand_inputs(
+                DemandPurpose.CEILING,
+                prompt_tokens,
+                new_tokens,
+                windows=windows,
+                page_size=page,
+                chunk_limit=chunk,
+                prefill_retire_lag=prefill_retire_lag,
+                eviction_interval=eviction_interval,
+                checkpoint_interval=checkpoint_interval,
+                decode_retire_lag=decode_retire_lag,
+                state_slots=state_slots,
+                request_rows=int(bool(self.request_allocators)),
+            ).demand()
+
         def fits(new_tokens):
-            return self.admits(
-                demand_inputs(
-                    DemandPurpose.CEILING,
-                    input_tokens,
-                    new_tokens,
-                    windows=windows,
-                    page_size=page,
-                    chunk_limit=chunk,
-                    prefill_retire_lag=prefill_retire_lag,
-                    eviction_interval=eviction_interval,
-                    checkpoint_interval=checkpoint_interval,
-                    decode_retire_lag=decode_retire_lag,
-                    state_slots=state_slots,
-                    request_rows=int(bool(self.request_allocators)),
-                ).demand(),
-                empty_pool=True,
-            )
+            demand = ceiling(input_tokens, new_tokens)
+            if allow_cached_prefill:
+                demand = KVDemand(
+                    full_tokens=demand.full_tokens,
+                    window_tokens=ceiling(0, new_tokens).window_tokens,
+                    state_slots=demand.state_slots,
+                    request_rows=demand.request_rows,
+                )
+            return self.admits(demand, empty_pool=True)
 
         # A request that fits with all of its decode fits with less of it.
         if fits(max_new_tokens):
