@@ -32,6 +32,7 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
         )
         backend = SimpleNamespace(
             speculative_num_draft_tokens=3,
+            token_to_kv_pool=SimpleNamespace(),
             req_to_token=table,
             req_to_token_pool=SimpleNamespace(req_to_token=table),
             _kv_shard_pool=None,
