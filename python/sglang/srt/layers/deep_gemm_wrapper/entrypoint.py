@@ -699,6 +699,7 @@ def grouped_gemm_nt_bf16_nopad(
     m_indices: torch.Tensor,
     m_rows: torch.Tensor = None,
     configs=None,
+    warmup_top_k: int = 1,
 ):
     assert _is_sail, f"only ppu deepgemm support grouped_gemm_nt_bf16_nopad"
 
@@ -713,7 +714,9 @@ def grouped_gemm_nt_bf16_nopad(
         )
     )
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, nopad_top_k=warmup_top_k
+    ):
         deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_nopad(
             lhs, rhs, out, m_indices, m_rows, configs=best_config
         )
