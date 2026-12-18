@@ -458,6 +458,13 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 self.config.gemm1_clamp_limit,
                 self.config.gate_up_interleaved,
             )
+        elif self.config.gemm1_clamp_limit is not None and self.swiglu_limit is None:
+            from sglang.srt.layers.moe.moe_runner.deep_gemm import _silu_and_mul_clamp
+
+            down_input = gateup_output.new_empty((all_tokens, N // 2))
+            _silu_and_mul_clamp(
+                gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
+            )
         else:
             if self.swiglu_limit is not None:
                 gateup_output = _apply_swiglu_limit(
@@ -1485,6 +1492,22 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
         if self.config.activation == "situ":
             self._apply_situ_and_mul(
                 gateup_output, down_input, masked_m, expected_m=expected_m
+            )
+        elif (
+            self.config.gemm1_alpha is None
+            and self.config.gemm1_clamp_limit is not None
+            and self.swiglu_limit is None
+        ):
+            # Limit-only experts clamp after SiLU, unlike the OAI variant.
+            from sglang.kernels.ops.moe.ep_moe_kernels import (
+                silu_and_mul_masked_fwd as masked_post_silu,
+            )
+
+            masked_post_silu(
+                gateup_output,
+                down_input,
+                masked_m,
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
             )
         else:
             silu_and_mul_masked_fwd(
