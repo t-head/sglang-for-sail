@@ -631,6 +631,28 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
+        elif (
+            _is_sail
+            and self.use_deep_gemm
+            and not self.use_mega_moe
+            and layer.moe_tp_size > 1
+            and not layer.use_presharded_weights
+            and intermediate_size_per_partition % mxfp4_block
+        ):
+            # E.g. 640 / TP8 = 80 values, but down_proj has just 20 scales
+            # for the full expert. Slicing weights and scales independently
+            # would lose four scales and split groups between ranks. Partition
+            # all projections on the same whole-block boundaries instead.
+            intermediate_size_per_partition_after_pad = round_up(
+                intermediate_size_per_partition, 128
+            )
+            layer._sail_mxfp4_padded_tp = True
+            layer.intermediate_size_per_partition = (
+                intermediate_size_per_partition_after_pad
+            )
+            layer.moe_runner_config.intermediate_size_per_partition = (
+                intermediate_size_per_partition_after_pad
+            )
         elif self.use_deep_gemm or self.use_mega_moe:
             # Every DeepGEMM flavor consumes the checkpoint layout directly
             # (packed e2m1 K-major + ue8m0 g32 scales); SAIL's grouped GEMM is

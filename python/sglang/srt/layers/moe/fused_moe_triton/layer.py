@@ -839,7 +839,12 @@ class FusedMoE(torch.nn.Module):
             and getattr(self.w2_weight, "weight_padded", False)
         )
 
-        return _is_cpu or self.use_flashinfer_trtllm_moe or aiter_padded
+        return (
+            _is_cpu
+            or self.use_flashinfer_trtllm_moe
+            or aiter_padded
+            or getattr(self, "_sail_mxfp4_padded_tp", False)
+        )
 
     def _load_per_tensor_weight_scale(
         self,
