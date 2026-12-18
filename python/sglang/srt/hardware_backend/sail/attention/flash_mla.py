@@ -499,16 +499,26 @@ def _q8_mega(q, kv, indices, sm_scale, topk_length, *, decode):
         topk_length=topk_length,
         use_fp8_compute=True,
     )
+    # FlashMLA #169 keeps the statistics on both paths. Request BF16 with
+    # num_per_channels=0 and consume only the head-major output.
     if decode:
-        return mega.decode(
+        out, scale, _ = mega.decode(
             k_cache=kv.view(-1, 64, 1, 576), indices_in_kvcache=indices, **kwargs
-        )[0]
-    return mega.prefill(
-        kv=kv.view(-1, 1, 576),
-        indices=indices.unsqueeze(1),
-        compute_aux=q.shape[0] < 256,
-        **kwargs,
-    )[0]
+        )
+    else:
+        out, scale, _, _ = mega.prefill(
+            kv=kv.view(-1, 1, 576), indices=indices.unsqueeze(1), **kwargs
+        )
+    if (
+        scale is not None
+        or out.dtype != torch.bfloat16
+        or out.shape != (q.shape[0], 64, 512)
+        or not out.is_contiguous()
+    ):
+        raise RuntimeError(
+            "Q8 Mega requires FlashMLA #169 head-major BF16 output without scales"
+        )
+    return out
 
 
 def forward_sail_flashmla_sparse_q8_prefill(
@@ -562,7 +572,7 @@ def forward_sail_flashmla_sparse_q8_decode(
     use_mega: bool = False,
     attn_sink: Optional[torch.Tensor] = None,
 ):
-    """Run native PPU SM89 split-KV quantized sparse decode/verify over raw FP8 KV."""
+    """Run native PPU SM89 quantized sparse decode/verify over raw FP8 KV."""
     rows = q_all.shape[0]
     if q_all.dtype == torch.float8_e4m3fn and q_all.is_contiguous():
         q_fp8 = q_all

@@ -1109,18 +1109,6 @@ class DeepseekSparseAttnBackend(
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
         )
-        if self._sail_q8_mega and "flashmla_sparse_q8" in (
-            self.dsa_prefill_impl,
-            self.dsa_decode_impl,
-        ):
-            import flash_mla_cuda
-
-            if not hasattr(
-                flash_mla_cuda, "fused_norm_rope_attn_rope_cast_fwd_fp8_out"
-            ):
-                raise RuntimeError(
-                    "SGLANG_SAIL_Q8_MEGA requires FlashMLA with native FP8 direct BF16 output"
-                )
         self._sail_q8_fuse_q = (
             _is_sail
             and envs.SGLANG_SAIL_Q8_FUSE_IO.get()
