@@ -308,6 +308,21 @@ class Step5Indexer(nn.Module):
         return workspace.packed, workspace.counts, workspace.lengths
 
 
+_STEP5_SWIGLU_SPLITS = {
+    (4, 384): 8,
+    (8, 384): 8,
+    (16, 384): 8,
+    (32, 384): 4,
+    (64, 384): 8,
+    (128, 384): 4,
+    (32, 3456): 2,
+    (2048, 384): 2,
+    (4096, 384): 2,
+    (8135, 384): 2,
+    (8192, 384): 2,
+}
+
+
 class Step5MLP(nn.Module):
     def __init__(
         self,
@@ -338,11 +353,46 @@ class Step5MLP(nn.Module):
         self.limit = swiglu_limit
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        gate, up = gate_up.float().chunk(2, dim=-1)
-        activation = F.silu(gate).clamp(max=self.limit) * up.clamp(
-            min=-self.limit, max=self.limit
-        )
+        if (
+            is_sail()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > 0
+            and hidden_states.shape[1] == 4096
+            and hidden_states.is_contiguous()
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            from sglang.kernels.ops.activation.silu_clamp_and_mul_triton import (
+                _silu_clamp_and_mul,
+                step5_split_swiglu,
+            )
+
+            weight = self.gate_up_proj.weight
+            rows = hidden_states.shape[0]
+            splits = _STEP5_SWIGLU_SPLITS.get((rows, weight.shape[0]))
+            if (
+                splits
+                and torch.cuda.get_device_capability(hidden_states.device) == (8, 9)
+                and weight.is_contiguous()
+                and weight.dtype == hidden_states.dtype
+                and weight.shape[1] == 4096
+                and not self.gate_up_proj._forward_hooks
+                and not self.gate_up_proj._forward_pre_hooks
+            ):
+                activation = step5_split_swiglu(
+                    hidden_states, weight, self.limit, splits
+                )
+            else:
+                gate_up, _ = self.gate_up_proj(hidden_states)
+                activation = gate_up.new_empty((rows, gate_up.shape[1] // 2))
+                _silu_clamp_and_mul(gate_up.contiguous(), activation, limit=self.limit)
+        else:
+            gate_up, _ = self.gate_up_proj(hidden_states)
+            gate, up = gate_up.float().chunk(2, dim=-1)
+            activation = F.silu(gate).clamp(max=self.limit) * up.clamp(
+                min=-self.limit, max=self.limit
+            )
         output, _ = self.down_proj(activation.to(hidden_states.dtype))
         return output
 
