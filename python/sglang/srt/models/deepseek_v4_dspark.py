@@ -1140,6 +1140,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        cache = getattr(self.markov_head, "_draft_w2_cache", None)
+        if cache is not None:
+            cache.reset()
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
 
