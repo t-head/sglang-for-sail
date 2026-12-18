@@ -737,6 +737,17 @@ class Step5Attention(nn.Module):
                 forward_batch=forward_batch,
             )
         else:
+            if (
+                is_sail()
+                and forward_batch.forward_mode.is_decode()
+                and not get_exec().deterministic.enable_deterministic_inference
+            ):
+                fused = getattr(get_attn_backend(), "try_gated_swa", None)
+                if fused is not None:
+                    gated = fused(q, k, v, gate, self.attn, forward_batch)
+                    if gated is not None:
+                        output, _ = self.o_proj(gated.flatten(1))
+                        return output
             output = self.attn(q, k, v, forward_batch)
         output = output.view(-1, self.num_heads, self.head_dim)
         output = output * gate.sigmoid().unsqueeze(-1)

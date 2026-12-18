@@ -822,6 +822,71 @@ class Step5AttnBackend(AttentionBackend):
                 output[real_tokens:].zero_()
         return output
 
+    def try_gated_swa(self, q, k, v, gate, layer, batch):
+        pool = self.token_to_kv_pool
+        metadata = self.forward_metadata
+        page = pool.page_size
+        if (
+            metadata is None
+            or not envs.SGLANG_SAIL_STEP5_SWA_DECODE.get()
+            or not batch.forward_mode.is_decode()
+            or q.shape[0] == 0
+            or q.shape[0] != batch.seq_lens.numel()
+            or gate.shape != q.shape[:2]
+            or q.shape[2] != 192
+            or q.shape[1] % k.shape[1]
+            or q.shape[1] // k.shape[1] > 16
+            or torch.cuda.get_device_capability(q.device) != (8, 9)
+            or pool.swa_kv_pool.dtype != torch.bfloat16
+            or pool.full_to_swa_index_mapping is None
+            or not all(
+                t.dtype == torch.bfloat16 and t.stride(-1) == 1 for t in (q, k, v, gate)
+            )
+            or not hasattr(self.swa_backend, "_window_write_locs")
+        ):
+            return None
+        locs = self.swa_backend._window_write_locs()
+        if not locs or pool.WINDOW_SUB_POOL not in locs:
+            return None
+        from sglang.kernels.ops.attention.step5.swa_decode import step5_swa_decode_gated
+
+        keys, values = pool.get_kv_buffer(layer.layer_id)
+        if (
+            keys.shape[0] % page
+            or not keys.is_contiguous()
+            or not values.is_contiguous()
+        ):
+            return None
+        scratch = metadata.attention_scratch
+        if "swa_pages" not in scratch:
+            # Unused request slots can contain stale token IDs. Never gather
+            # a mapping for slots past the current sequence length.
+            pages = metadata.req_to_token[batch.req_pool_indices.long(), ::page]
+            offsets = torch.arange(pages.shape[1], device=q.device) * page
+            pages = torch.where(offsets[None, :] < batch.seq_lens[:, None], pages, 0)
+            scratch["swa_pages"] = (
+                (pool.translate_loc_from_full_to_swa(pages.long()) // page)
+                .int()
+                .contiguous()
+            )
+        pool.set_kv_buffer(
+            layer, KVWriteLoc(batch.out_cache_loc, window_locs=locs), k, v
+        )
+        output = torch.empty_like(q, memory_format=torch.contiguous_format)
+        step5_swa_decode_gated(
+            q,
+            keys.view(-1, page, *keys.shape[1:]),
+            values.view(-1, page, *values.shape[1:]),
+            scratch["swa_pages"],
+            batch.seq_lens,
+            gate,
+            output,
+            scale=layer.scaling,
+            window=layer.sliding_window_size + 1,
+            query_len=1,
+        )
+        return output
+
     def _forward_dsa(
         self,
         q: torch.Tensor,
