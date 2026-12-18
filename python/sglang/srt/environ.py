@@ -2718,8 +2718,8 @@ class Envs:
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
-    SGLANG_SAIL_GATED_HC_MEGA = EnvBool(True)
-    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
+    SGLANG_SAIL_GATED_HC_MEGA = EnvBool(False)
+    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(False)
 
     # ===================================================================
     # Plugin system
