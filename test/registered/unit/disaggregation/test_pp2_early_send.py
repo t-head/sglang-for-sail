@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import torch
 from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.environ import envs
+from sglang.srt.environ import _handle_deprecated_envs, envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -22,7 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -166,13 +167,23 @@ def _make_batch_and_result(reqs, next_token_ids):
 class TestPP2EarlySendAndGrammar(CustomTestCase):
     def test_env_flags_default_false(self):
         for flag in (
-            envs.SGLANG_PP2_EARLY_SEND_KV,
-            envs.SGLANG_PP2_EARLY_SEND_GRAMMAR,
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV,
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR,
         ):
             self.assertFalse(flag.get())
             with flag.override(True):
                 self.assertTrue(flag.get())
             self.assertFalse(flag.get())
+
+    def test_legacy_pp2_flags_enable_the_corresponding_options(self):
+        with patch.dict(
+            os.environ,
+            {"SGLANG_PP2_EARLY_SEND_KV": "1", "SGLANG_PP2_EARLY_SEND_GRAMMAR": "0"},
+        ):
+            with self.assertWarns(UserWarning):
+                _handle_deprecated_envs()
+            self.assertTrue(envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.get())
+            self.assertFalse(envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR.get())
 
     def test_stash_gated_on_flag_and_prefill_mode(self):
         sched = _PPDisaggScheduler(is_first_rank=False, is_last_rank=True)
@@ -186,13 +197,13 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
         self.assertIsNone(sched._pp_last_rank_early_send_pending)
 
         sched.disaggregation_mode = DisaggregationMode.NULL
-        with envs.SGLANG_PP2_EARLY_SEND_KV.override(True):
+        with envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True):
             q = deque([(ev, pp_out)])
             sched._pp_send_output_to_next_stage(0, [batch], q, None)
             self.assertIsNone(sched._pp_last_rank_early_send_pending)
 
         sched.disaggregation_mode = DisaggregationMode.PREFILL
-        with envs.SGLANG_PP2_EARLY_SEND_KV.override(True):
+        with envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True):
             q = deque([(ev, pp_out)])
             sched._pp_send_output_to_next_stage(0, [batch], q, None)
             self.assertEqual(
@@ -213,6 +224,7 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
 
         def record_send(req, **kwargs):
             events.append(("send", req.rid, kwargs))
+            req.start_send_idx = kwargs.get("end_idx", req.extend_end)
 
         sched.checkpoint_disagg_prefill.side_effect = record_checkpoint
         sched.send_kv_chunk.side_effect = record_send
@@ -248,6 +260,8 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
                 "sglang.srt.disaggregation.prefill.get_disagg",
                 return_value=disagg_cfg,
             ),
+            published_topology(pp_size=2),
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True),
         ):
             sched._pp_run_early_kv_send(mb_id=1)
             fwd_event.synchronize.assert_called_once()
@@ -260,9 +274,9 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
                     ("send", "aligned", {"last_chunk": False, "end_idx": 64}),
                 ],
             )
-            self.assertTrue(getattr(page_aligned, "_pp_non_last_early_data_sent", False))
-            self.assertTrue(getattr(one_page, "_pp_non_last_early_data_sent", False))
-            self.assertFalse(getattr(cancelled, "_pp_non_last_early_data_sent", False))
+            self.assertEqual(page_aligned.start_send_idx, 64)
+            self.assertEqual(one_page.start_send_idx, 0)
+            self.assertEqual(cancelled.start_send_idx, 0)
 
             # Verify CommonKVSender._prepare_send_indices treats the reserved
             # 1-of-2 page send as non-final and the trailing page as final.
@@ -288,13 +302,35 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
             # Re-invoking early send for the same microbatch is idempotent.
             sched._pp_run_early_kv_send(mb_id=1)
             self.assertEqual(sched.send_kv_chunk.call_count, 1)
+            fwd_event.synchronize.assert_called_once()
 
-            # Standard result processing checkpoints once per request.
+            # The pipeline still owns these pages until transfer consensus.
             batch_no_chunk, result_no_chunk = _make_batch_and_result(
                 [page_aligned, one_page], [1, 2]
             )
             sched.process_batch_result_disagg_prefill(batch_no_chunk, result_no_chunk)
-            self.assertEqual(sched.checkpoint_disagg_prefill.call_count, 2)
+            sched.checkpoint_disagg_prefill.assert_not_called()
+
+    def test_early_send_requires_transport_drain_tracking(self):
+        batch, result = _make_batch_and_result([_FakeReq()], [1])
+        for last in (False, True):
+            sched = _PPDisaggScheduler(is_first_rank=not last, is_last_rank=last)
+            sched.mbs[0] = batch
+            sched.mb_metadata[0] = SimpleNamespace(forward_done=Mock())
+            sched._pp_last_rank_early_send_pending = (
+                batch,
+                Mock(),
+                SimpleNamespace(tensors={"next_token_ids": result.next_token_ids}),
+            )
+            with (
+                self.subTest(last=last),
+                published_topology(pp_size=2),
+                envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(False),
+                envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True),
+            ):
+                sched._pp_run_early_kv_send(mb_id=1)
+                sched.send_kv_chunk.assert_not_called()
+                self.assertIsNone(sched._pp_last_rank_early_send_pending)
 
     def test_pp1_early_send_defers_checkpoint_and_handles_grammar_fallback(self):
         sched = _PPDisaggScheduler(is_first_rank=False, is_last_rank=True, pp_size=2)
@@ -341,8 +377,9 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
                 "sglang.srt.disaggregation.prefill.get_disagg",
                 return_value=disagg_cfg,
             ),
-            envs.SGLANG_PP2_EARLY_SEND_KV.override(True),
-            envs.SGLANG_PP2_EARLY_SEND_GRAMMAR.override(True),
+            published_topology(pp_size=2, ranks={"world_rank": 1}),
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True),
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR.override(True),
         ):
             sched._pp_run_early_kv_send(mb_id=0)
             ev.synchronize.assert_called_once()
@@ -377,8 +414,8 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
             self.assertEqual(req_cancelled.output_ids, [])
             good_grammar.accept_token.assert_called_once_with(20)
             self.assertEqual(bad_grammar.accept_token.call_count, 2)
-            # Checkpoints run once in process_batch_result; send_kv_chunk is not duplicated.
-            self.assertEqual(sched.checkpoint_disagg_prefill.call_count, 2)
+            # The pages are still in flight until PP consensus.
+            sched.checkpoint_disagg_prefill.assert_not_called()
             self.assertEqual(sched.send_kv_chunk.call_count, 2)
             self.assertEqual(req_plain.time_stats.transfer_queue_entry, 1)
             self.assertEqual(req_good_g.time_stats.transfer_queue_entry, 1)
@@ -464,7 +501,7 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
                     disaggregation_decode_allocation_policy="early"
                 ),
             ),
-            envs.SGLANG_PP2_EARLY_SEND_GRAMMAR.override(True),
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR.override(True),
         ):
             pp0._pp_run_early_kv_send(mb_id=1)
             pp1._pp_run_early_kv_send(mb_id=1)
@@ -510,8 +547,8 @@ class TestPP2EarlySendAndGrammar(CustomTestCase):
                     disaggregation_decode_allocation_policy="early"
                 ),
             ),
-            envs.SGLANG_PP2_EARLY_SEND_KV.override(True),
-            envs.SGLANG_PP2_EARLY_SEND_GRAMMAR.override(False),
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True),
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR.override(False),
         ):
             sched._pp_run_early_kv_send(mb_id=0)
         grammar.accept_token.assert_not_called()

@@ -2,15 +2,25 @@
 
 import unittest
 from array import array
+from itertools import product
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferMetric
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    KeyedReqList,
+    ListKind,
+    move,
+)
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -27,7 +37,8 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.scheduler_test_utils import release_only_retirer
+from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -92,9 +103,7 @@ def _scheduler(cache, allocator, pool):
     return scheduler
 
 
-def _drive(
-    backend, chunk_ends, *, sibling, swa_size=128, unpublished=False, skip_insert=False
-):
+def _make_cache(backend, swa_size):
     pool = ReqToTokenPool(
         size=4, max_context_len=128, device="cpu", enable_memory_saver=False
     )
@@ -130,6 +139,14 @@ def _drive(
             tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
         )
     )
+
+    return cache, allocator, pool
+
+
+def _drive(
+    backend, chunk_ends, *, sibling, swa_size=128, unpublished=False, skip_insert=False
+):
+    cache, allocator, pool = _make_cache(backend, swa_size)
 
     def insert(tokens):
         indices = allocator.alloc(len(tokens))
@@ -220,6 +237,121 @@ def _drive(
 
 
 class TestPrefillSendProtection(CustomTestCase):
+    def test_pp_final_send_keeps_duplicate_pages_until_consensus(self):
+        """Two concurrent misses can send distinct rows for the same prefix.
+
+        Hold the sender open through result processing. Deduplication must not
+        recycle either row before the pipeline agrees the transfer is over.
+        """
+        for backend, rank, failed in product(("python", "rust"), (1, 0), (False, True)):
+            with (
+                self.subTest(backend=backend, rank=rank, failed=failed),
+                published_topology(pp_size=2, page_size=1, ranks={"world_rank": rank}),
+                envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.override(True),
+            ):
+                self._check_pp_final_send(backend, rank, failed)
+
+    def _check_pp_final_send(self, backend, rank, failed):
+        cache, allocator, pool = _make_cache(backend, swa_size=128)
+        sched = _scheduler(cache, allocator, pool)
+        sched.disagg_metadata_buffers.output_customized_info = None
+        sched.pp_group = SimpleNamespace(is_last_rank=rank == 1)
+        sched.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+        sched.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+        sched.batch_result_processor = Mock()
+        sched.metrics_reporter = Mock(enable_metrics=False)
+        sched.output_streamer = Mock()
+        sched.maybe_send_health_check_signal = Mock()
+        sched.scheduler_stage_metrics = None
+        sched.attn_cp_cpu_group = sched.attn_tp_cpu_group = None
+        sched.request_retirer = release_only_retirer(cache)
+        sched.req_to_metadata_buffer_idx_allocator = Mock()
+        sched._release_mm_inputs = Mock()
+        reqs = []
+        for i in range(2):
+            tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8 + i])
+            req = Req(str(i), None, tokens, SamplingParams(max_new_tokens=1))
+            pool.alloc([req])
+            req.init_next_round_input(tree_cache=cache)
+            req.lock = cache.lock(req.last_node)
+            req.extend_end = len(tokens)
+            pool.write(
+                (req.kv.req_pool_idx, slice(0, len(tokens))),
+                allocator.alloc(len(tokens)),
+            )
+            req.kv.set_row_len(len(tokens))
+            req.metadata_buffer_index = i
+            req.disagg_kv_sender = _Sender()
+            req.disagg_kv_sender.get_transfer_metric = KVTransferMetric
+            req.disagg_kv_sender.clear = Mock()
+            req.disagg_kv_sender.failure_exception = Mock()
+            reqs.append(req)
+        launched = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        move(reqs, launched)
+        batch = SimpleNamespace(
+            reqs=reqs,
+            chunked_req=None,
+            spec_info=None,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            return_logprob=False,
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_idle=lambda: False
+            ),
+        )
+        result = GenerationBatchResult(next_token_ids=torch.tensor([11, 12]))
+        sched.pp_loop_size = 3
+        sched.mbs = [batch, None, None]
+        if rank == 1:
+            sched._pp_last_rank_early_send_pending = (
+                batch,
+                Mock(),
+                SimpleNamespace(tensors={"next_token_ids": result.next_token_ids}),
+            )
+        else:
+            sched.mb_metadata = [SimpleNamespace(forward_done=Mock()), None, None]
+        SchedulerPPMixin._pp_run_early_kv_send(sched, mb_id=1)
+        for req in reqs:
+            # A cold radix miss has no protected prefix. PP0 should still
+            # transfer all but the last page before the result is processed.
+            self.assertEqual(req.kv.cache_protected_len, 0)
+            self.assertEqual(req.start_send_idx, 8 if rank else 7)
+            self.assertEqual(len(req.disagg_kv_sender.in_flight), req.start_send_idx)
+        sched.process_batch_result_disagg_prefill(batch, result)
+        pending = set().union(*(r.disagg_kv_sender.in_flight for r in reqs))
+        self.assertFalse(allocator.freed & pending)
+        self.assertEqual(len(pending), 16)
+        for req in reqs:
+            self.assertEqual(
+                [len(pages) for pages in req.disagg_kv_sender.sends],
+                [8] if rank else [7, 1],
+            )
+        with patch(
+            "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+            return_value=[KVPoll.Success, KVPoll.Success],
+        ):
+            # Local success alone cannot authorize checkpointing.
+            self.assertEqual(sched.process_disagg_prefill_transfer_queue({}), [])
+            self.assertFalse(allocator.freed & pending)
+            for req in reqs:
+                req.disagg_kv_sender.in_flight.clear()
+            done = sched.process_disagg_prefill_transfer_queue(
+                {"0": False, "1": failed}
+            )
+        self.assertEqual(done, reqs)
+        self.assertTrue(all(r.kv.is_kv_released for r in reqs))
+        self.assertTrue(allocator.freed & pending)
+        self.assertEqual(len(sched.disagg_prefill_transfer_queue), 0)
+        for i, req in enumerate(reqs):
+            match = cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(req.origin_input_ids))
+            )
+            if i and failed:
+                self.assertLess(match.device_prefix_len, 8)
+            else:
+                self.assertEqual(match.device_prefix_len, 8)
+        cache.sanity_check()
+
     def test_checkpoint_dedup_preserves_in_flight_pages(self):
         for backend in ("python", "rust"):
             with (

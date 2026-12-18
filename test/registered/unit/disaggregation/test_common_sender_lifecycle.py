@@ -12,9 +12,12 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.environ import envs
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mori_stub import mori_stub
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -51,9 +54,10 @@ class FakePPStatus(dict):
         return [self.get(room), self.peer.get(room)]
 
 
-class TestCommonSenderLifecycle(unittest.TestCase):
+class TestCommonSenderLifecycle(CustomTestCase):
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         # These tests exercise Mori's Python queue adapter, not its RDMA engine.
         stub = mori_stub()
         if stub is not None:
@@ -155,6 +159,82 @@ class TestCommonSenderLifecycle(unittest.TestCase):
         self.assertEqual(sender.poll(), KVPoll.Success)
         self.assertEqual(sender.poll(), KVPoll.Success)
         trace.trace_req_finish.assert_called_once()
+
+    def test_failed_pp_send_drains_before_releasing_private_pages(self):
+        for peer_failure in (False, True):
+            with self.subTest(peer_failure=peer_failure):
+                sender, manager, _ = make_sender(MooncakeKVManager)
+                manager.req_to_decode_prefix_len = {42: 0}
+                manager.failure_records = {}
+                manager.failure_lock = threading.Lock()
+                manager.request_status[42] = KVPoll.Transferring
+                manager._staging_outstanding[42] = 1
+                req = SimpleNamespace(
+                    rid="r",
+                    bootstrap_room=42,
+                    disagg_kv_sender=sender,
+                    _pp_deferred_prefill_checkpoint=True,
+                    kv=SimpleNamespace(holds_kv=True),
+                    metadata_buffer_index=7,
+                    to_finish=None,
+                    finished_reason=FINISH_ABORT(),
+                    time_stats=Mock(),
+                )
+                scheduler = SchedulerDisaggregationPrefillMixin()
+                scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+                scheduler.request_retirer = Mock()
+                scheduler.metrics_reporter = Mock(enable_metrics=False)
+
+                def finish_read(_):
+                    self.assertEqual(manager.request_status[42], KVPoll.Failed)
+                    self.assertEqual(req.metadata_buffer_index, 7)
+                    scheduler.request_retirer.release.assert_not_called()
+                    manager._staging_outstanding[42] = 0
+
+                with (
+                    published_topology(pp_size=2),
+                    patch(
+                        "sglang.srt.disaggregation.common.conn.time.sleep",
+                        side_effect=finish_read,
+                    ) as wait,
+                ):
+                    if peer_failure:
+                        scheduler.handle_inflight_transfer_failure(req)
+                    else:
+                        self.assertTrue(scheduler._retire_aborted_prefill_result(req))
+                        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(
+                            7
+                        )
+                wait.assert_called_once()
+                self.assertNotIn(42, manager.request_status)
+                scheduler.request_retirer.release.assert_called_once_with(
+                    req, checkpoint=False
+                )
+
+    def test_unsettled_pp_send_cannot_release_metadata(self):
+        sender, manager, _ = make_sender(MooncakeKVManager)
+        manager.failure_records = {}
+        manager.failure_lock = threading.Lock()
+        req = SimpleNamespace(
+            rid="r",
+            disagg_kv_sender=sender,
+            metadata_buffer_index=7,
+            _pp_deferred_prefill_checkpoint=True,
+        )
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        manager._staging_outstanding[42] = 1
+        with (
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.override(0.0),
+            self.assertRaises(TimeoutError),
+        ):
+            scheduler.release_prefill_sender(req, abort_sender=True)
+        manager.poison_deferred_ack_room(42)
+        manager._staging_outstanding[42] = 0
+        with self.assertRaisesRegex(RuntimeError, "still be reading"):
+            scheduler.release_prefill_sender(req, abort_sender=True)
+        self.assertEqual(req.metadata_buffer_index, 7)
+        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
 
     def test_prefill_abort_release_clears_room_state(self):
         for abort_fails in (False, True):

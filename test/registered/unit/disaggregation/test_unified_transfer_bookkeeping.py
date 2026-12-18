@@ -76,15 +76,20 @@ class TestSendCompletion(CustomTestCase):
         self.assertFalse(prefill._send_done(second))
         self.assertEqual(manager.request_status[7], KVPoll.Transferring)
 
-    def test_a_send_never_queued_or_of_a_failed_room_waits_for_nothing(self):
+    def test_page_move_waits_only_for_active_reads_after_failure(self):
         manager = _Manager()
         manager.update_status(8, KVPoll.Bootstrapping)
         skipped = prefill._send_peer(SimpleNamespace(kv_mgr=manager, bootstrap_room=8))
         self.assertTrue(prefill._send_done(skipped), "no worker reads its rows")
         queued = self._queued_send(manager, 8)
         self.assertFalse(prefill._send_done(queued))
+        manager._staging_outstanding[8] = 1
         manager.update_status(8, KVPoll.Failed)
+        self.assertFalse(prefill._send_done(queued))
+        manager._staging_outstanding[8] = 0
         self.assertTrue(prefill._send_done(queued))
+        manager.poison_deferred_ack_room(8)
+        self.assertFalse(prefill._send_done(queued))
         self.assertTrue(prefill._send_done(None))
 
     def test_the_send_waiter_spans_the_attention_tp_ranks_only(self):

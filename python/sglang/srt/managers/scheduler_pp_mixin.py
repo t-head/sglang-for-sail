@@ -384,7 +384,7 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
-                if envs.SGLANG_PP2_EARLY_SEND_KV.get():
+                if envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.get():
                     self._pp_run_early_kv_send(mb_id)
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -1440,8 +1440,9 @@ class SchedulerPPMixin:
         at least the final page so KV pages stream out while the current
         microbatch runs on GPU.
 
-        Prefix-cache checkpointing intentionally stays in
-        ``process_batch_result_disagg_prefill`` rather than running here:
+        All stages defer the final prefix checkpoint until successful
+        transfer consensus. This keeps the source pages alive during RDMA.
+        Checkpointing here would also stall the next microbatch:
         ``_pp_run_early_kv_send`` executes on the legacy default stream while
         ``cur_batch`` runs on ``self.forward_stream``, and calling
         ``checkpoint_disagg_prefill`` triggers synchronous ``device_indices.cpu()``
@@ -1449,9 +1450,11 @@ class SchedulerPPMixin:
         state copies, implicitly serializing this overlap path behind
         ``cur_batch``.
         """
+        # Early sends can outlive an abort. They require the transport's
+        # in-flight accounting and detection of unsettled writes.
         if (
-            get_disagg().disaggregation_decode_allocation_policy
-            == "prefill_complete"
+            get_disagg().disaggregation_decode_allocation_policy != "early"
+            or not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
         ):
             self._pp_last_rank_early_send_pending = None
             return
@@ -1476,7 +1479,7 @@ class SchedulerPPMixin:
                 or "next_token_ids" not in pp_outputs_to_send.tensors
             ):
                 return
-            allow_grammar = envs.SGLANG_PP2_EARLY_SEND_GRAMMAR.get()
+            allow_grammar = envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR.get()
             eligible = [
                 i
                 for i, req in enumerate(target.reqs)
@@ -1516,6 +1519,7 @@ class SchedulerPPMixin:
                     req.grammar.finished = req.finished()
                 req.hidden_states_tensor = None
                 req.output_dsa_topk_indices = None
+                req._pp_deferred_prefill_checkpoint = True
                 self.send_kv_chunk(req, last_chunk=True)
                 req._pp_early_kv_sent = True
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -1531,37 +1535,31 @@ class SchedulerPPMixin:
                 or prev_target.forward_mode.is_idle()
             ):
                 return
-            eligible = [
-                req
-                for req in prev_target.reqs
-                if req is not prev_target.chunked_req
-                and not req.pending_bootstrap
-                and not isinstance(req.to_finish, FINISH_ABORT)
-                and not req.finished()
-                and req.discard_output_reason is None
-                and not req.return_sampling_mask
-                and not getattr(req, "_pp_non_last_early_data_sent", False)
-                and req.disagg_kv_sender is not None
-            ]
+            page_size = self.token_to_kv_pool_allocator.page_size
+            eligible = []
+            for req in prev_target.reqs:
+                if (
+                    req is prev_target.chunked_req
+                    or req.pending_bootstrap
+                    or isinstance(req.to_finish, FINISH_ABORT)
+                    or req.finished()
+                    or req.discard_output_reason is not None
+                    or req.return_sampling_mask
+                    or req.disagg_kv_sender is None
+                ):
+                    continue
+                # The sender infers finality from the page count. Reserve the
+                # last page until result processing supplies aux and state.
+                last_page = (len(req.origin_input_ids) - 1) // page_size
+                end_idx = min(req.extend_end, last_page * page_size)
+                if end_idx > req.start_send_idx:
+                    eligible.append((req, end_idx))
             if not eligible:
                 return
             prev_meta.forward_done.synchronize()
-            page_size = self.token_to_kv_pool_allocator.page_size
-            for req in eligible:
-                # Reserve at least the final page for process_batch_result_disagg_prefill
-                # so CommonKVSender._prepare_send_indices() never sees curr_idx ==
-                # num_kv_indices on a non-final chunk (which would finalize transfer
-                # with uninitialized aux metadata and omit state_indices).
-                transfer_input_len = len(req.origin_input_ids)
-                max_non_final_end = (
-                    ((transfer_input_len - 1) // page_size) * page_size
-                    if transfer_input_len > 0
-                    else 0
-                )
-                end_idx = min(req.extend_end, max_non_final_end)
-                if end_idx > req.start_send_idx:
-                    self.send_kv_chunk(req, last_chunk=False, end_idx=end_idx)
-                req._pp_non_last_early_data_sent = True
+            for req, end_idx in eligible:
+                req._pp_deferred_prefill_checkpoint = True
+                self.send_kv_chunk(req, last_chunk=False, end_idx=end_idx)
 
     def _pp_process_batch_result(
         self: Scheduler, batch: ScheduleBatch, output_result: GenerationBatchResult
@@ -1830,7 +1828,7 @@ class SchedulerPPMixin:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
                 if (
                     self.disaggregation_mode == DisaggregationMode.PREFILL
-                    and envs.SGLANG_PP2_EARLY_SEND_KV.get()
+                    and envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.get()
                 ):
                     self._pp_last_rank_early_send_pending = (
                         target,
