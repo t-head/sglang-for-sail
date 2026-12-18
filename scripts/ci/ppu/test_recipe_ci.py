@@ -4885,6 +4885,22 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertEqual((prefill["tp_size"], prefill["attn_dp_size"]), (32, 2))
         self.assertNotIn("--disaggregation-mode", prefill["flags"])
 
+    def test_qwen4_int8_shared_server(self):
+        path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml"
+        with self.assertRaisesRegex(ValidationError, "requires local asset mapping"):
+            resolve_recipe(path, variant="int8_810e")
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "assets.yaml"
+            mapping.write_text("qwen4-35b-a3b-810e-int8: /models/int8\n")
+            result = resolve_recipe(
+                path, variant="int8_810e", assets_map_path=mapping, cache="disabled"
+            )
+        self.assertEqual(result["resolved_model"], "/models/int8")
+        self.assertEqual(result["tp_size"], 1)
+        self.assertNotIn("--speculative-algorithm", result["flags"])
+        self.assertEqual(result["server_env"]["SGLANG_SAIL_PLA_CUDA"], "1")
+        self.assertEqual(result["server_env"]["SGLANG_SAIL_QSA_FA3_SPARSE_ATTN"], "0")
+
     def test_qwen4_checkpoint_and_prefill(self):
         path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml"
         with self.assertRaisesRegex(ValidationError, "requires local asset mapping"):

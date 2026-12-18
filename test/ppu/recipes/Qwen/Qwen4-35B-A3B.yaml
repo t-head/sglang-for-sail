@@ -159,6 +159,42 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  int8_810e:
+    # 810E INT8 TP1 shares one non-speculative server for prefill and decode.
+    precision: int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+    requires_assets_map: true
+    allow_shared_fields: [hf_model_id]
+    assets: {model: qwen4-35b-a3b-810e-int8, tokenizer: qwen4-35b-a3b-810e-int8}
+    hf_model_id: Qwen/Qwen4-35B-A3B
+    golden_model_key: qwen4_35b_a3b_int8_tp1
+    served_name: qwen4-35b-a3b-810e-int8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "1"
+      - --mem-fraction-static
+      - "0.89"
+      - --max-running-requests
+      - "128"
+      - --cuda-graph-max-bs-decode
+      - "128"
+      - --max-mamba-cache-size
+      - "132"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":16}'
+    extra_env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
 presets:
   prefill:
     variants: [default, fp8]
