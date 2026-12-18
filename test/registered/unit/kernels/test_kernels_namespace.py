@@ -485,6 +485,19 @@ def test_kimi_k3_kernels_are_inventoried_by_operator(op, backend, device):
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+def test_expert_copy_is_a_lazy_cuda_communication_kernel():
+    spec = K.select_kernel("communication.enqueue_expert_copies")
+    assert spec.backend is KernelBackend.JIT
+    assert (
+        spec.target
+        == "sglang.kernels.ops.communication.expert_copy:enqueue_expert_copies"
+    )
+    assert K.capabilities_satisfied(spec.capabilities, _SM90)
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+    module, attr = spec.target.split(":")
+    assert attr in _module_level_names(module)
+
+
 def test_router_gemv_is_inventoried_for_cuda_and_hip():
     """CUDA serves FP32 gates and ROCm gfx950 BF16 gates through one Triton GEMV."""
     spec = K.select_kernel("gemm.router_gemv", backend=KernelBackend.TRITON)

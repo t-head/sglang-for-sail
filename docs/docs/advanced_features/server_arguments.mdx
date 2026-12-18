@@ -1956,7 +1956,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--eplb-algorithm`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Chosen EPLB algorithm</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Chosen EPLB algorithm. With `--enable-eplb`, `cost-aware` places replicas within the existing `--ep-num-redundant-experts` budget. It estimates the busiest rank's traffic at each recorded step and keeps resident weights when a move would cost more than its estimated benefit. Static routing uses source rank counts. Other routing modes assume equal shares. The migration penalty uses timings from DeepSeek V4.1 Flash EP16. Kernel selection stays with the backend.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>

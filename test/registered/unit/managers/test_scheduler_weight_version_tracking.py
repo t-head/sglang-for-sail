@@ -345,6 +345,63 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         return manager
 
 
+class TestEPLBWeightUpdateOrdering(_WeightUpdaterManagerTestBase):
+    def test_failed_drain_prevents_checkpoint_write(self):
+        target = _runner()
+        manager = self._manager(target, session=False)
+        target.eplb_manager.drain_for_weight_update.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            manager.update_weights_from_disk(_request())
+        target.weight_updater.update_weights_from_disk.assert_not_called()
+
+    def test_draft_only_update_leaves_target_migration_alone(self):
+        target, draft = _runner(), _runner()
+        manager = self._manager(target, draft, session=False)
+        self.assertTrue(
+            manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="draft")
+            ).success
+        )
+        target.eplb_manager.drain_for_weight_update.assert_not_called()
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+
+    def test_disk_and_ipc_updates_drain_before_writing(self):
+        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
+            with self.subTest(method=method):
+                target = _runner()
+                manager = self._manager(target, session=False)
+                self.assertTrue(getattr(manager, method)(_request()).success)
+                self.assertEqual(
+                    [name for name, _, _ in target.mock_calls],
+                    [
+                        "eplb_manager.drain_for_weight_update",
+                        f"weight_updater.{method}",
+                    ],
+                )
+
+    def test_tensor_and_distributed_writes_stay_inside_one_drain(self):
+        target = _runner()
+        manager = self._manager(target, session=False)
+        self.assertTrue(
+            manager.begin_weight_update(BeginWeightUpdateReqInput()).success
+        )
+        self.assertTrue(manager.update_weights_from_tensor(_request()).success)
+        self.assertTrue(manager.update_weights_from_distributed(_request()).success)
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertEqual(
+            [name for name, _, _ in target.mock_calls],
+            [
+                "weight_updater.get_model",
+                "eplb_manager.drain_for_weight_update",
+                "weight_updater.begin_weight_update",
+                "weight_updater.update_weights_from_tensor",
+                "weight_updater.receive_weights_from_distributed",
+                "weight_updater.load_weights_from_distributed",
+                "weight_updater.end_weight_update",
+            ],
+        )
+
+
 class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
     def test_successful_update_records_the_version(self):
         """A refit that reports success advances the scheduler-side version."""
@@ -807,6 +864,45 @@ class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):
 
 
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
+    def test_weight_offload_drains_once_before_pause(self):
+        target = Mock()
+        target.model = torch.nn.Module()
+        manager = self._manager(target, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = target.adapter
+        release = ReleaseMemoryOccupationReqInput(tags=["weights"])
+        resume = ResumeMemoryOccupationReqInput(tags=["weights"])
+        with (
+            patch("torch.distributed.all_reduce"),
+            patch("torch.get_device_module"),
+            patch.object(
+                SchedulerWeightUpdaterManager, "_assert_weight_cache_inactive"
+            ),
+        ):
+            target.eplb_manager.drain_for_weight_update.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                manager.release_memory_occupation(release)
+            target.adapter.pause.assert_not_called()
+            target.reset_mock()
+            target.eplb_manager.drain_for_weight_update.side_effect = None
+            manager.release_memory_occupation(release)
+            manager.release_memory_occupation(release)
+            target.adapter.resume.side_effect = [RuntimeError, None]
+            with self.assertRaises(RuntimeError):
+                manager.resume_memory_occupation(resume)
+            manager.resume_memory_occupation(resume)
+            manager.resume_memory_occupation(resume)
+        self.assertEqual(
+            [c[0] for c in target.mock_calls],
+            [
+                "eplb_manager.drain_for_weight_update",
+                "adapter.pause",
+                "adapter.resume",
+                "adapter.resume",
+            ],
+        )
+        target.eplb_manager.drain_for_weight_update.assert_called_once_with()
+
     def test_a_failed_release_retries_only_unreleased_tags(self):
         """A tag released before a later tag failed is not released again on retry."""
         manager = self._manager(Mock(), session=False)
