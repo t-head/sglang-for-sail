@@ -306,7 +306,9 @@ def _ppu_decode_router_gemm_nt_bf16(
 #              (see _is_k_major_bf16_dense), behaviour is acblas
 #   error    - the kernel raised and we fell back; this is a DEFECT signal and
 #              must be 0 in a validation run
-def try_sail_bf16_linear(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+def try_sail_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
     """Reuse the opt-in dense path for projections outside LinearBase."""
     if (
         x.is_cuda

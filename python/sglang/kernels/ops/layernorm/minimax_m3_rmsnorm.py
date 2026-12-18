@@ -57,7 +57,9 @@ def _gemma_rmsnorm_kernel(
 
 
 @triton.jit
-def _mtp_norm_pair(E, H, EW, HW, Out, ER, EC, HR, HC, EPS: tl.constexpr, WIDTH: tl.constexpr):
+def _mtp_norm_pair(
+    E, H, EW, HW, Out, ER, EC, HR, HC, EPS: tl.constexpr, WIDTH: tl.constexpr
+):
     row, half = tl.program_id(0), tl.program_id(1)
     col = tl.arange(0, WIDTH)
     if half == 0:
@@ -76,8 +78,16 @@ def mtp_norm_pair(embedding, history, ew, hw, eps):
     out = torch.empty((rows, 2 * width), device=embedding.device, dtype=torch.bfloat16)
     if rows:
         _mtp_norm_pair[(rows, 2)](
-            embedding, history, ew, hw, out, *embedding.stride(), *history.stride(),
-            eps, width, num_warps=_num_warps(width),
+            embedding,
+            history,
+            ew,
+            hw,
+            out,
+            *embedding.stride(),
+            *history.stride(),
+            eps,
+            width,
+            num_warps=_num_warps(width),
         )
     return out
 

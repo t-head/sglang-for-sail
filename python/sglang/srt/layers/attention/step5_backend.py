@@ -552,21 +552,32 @@ class Step5AttentionBackend(AttentionBackend):
             valid_rows = staged32[-1:]
             check_loc = not (
                 is_cp_active(forward_batch)
-                and isinstance(forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata)
+                and isinstance(
+                    forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
+                )
             )
             if (
-                is_sail() and fb.positions.is_contiguous()
+                is_sail()
+                and fb.positions.is_contiguous()
                 and fb.positions.numel() == int(boundaries[-1])
-                and (not check_loc or (
-                    fb.out_cache_loc.is_contiguous()
-                    and fb.out_cache_loc.numel() == int(boundaries[-1])
-                ))
+                and (
+                    not check_loc
+                    or (
+                        fb.out_cache_loc.is_contiguous()
+                        and fb.out_cache_loc.numel() == int(boundaries[-1])
+                    )
+                )
             ):
-                from sglang.kernels.ops.attention.step5.csa_metadata import prefill_query_rows
+                from sglang.kernels.ops.attention.step5.csa_metadata import (
+                    prefill_query_rows,
+                )
 
                 requests, positions = prefill_query_rows(
-                    compression_inputs, req_to_token, fb.positions,
-                    fb.out_cache_loc if check_loc else None, max(lengths, default=0),
+                    compression_inputs,
+                    req_to_token,
+                    fb.positions,
+                    fb.out_cache_loc if check_loc else None,
+                    max(lengths, default=0),
                 )
             else:
                 token_requests = torch.repeat_interleave(

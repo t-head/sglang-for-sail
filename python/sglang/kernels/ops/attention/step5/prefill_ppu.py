@@ -138,10 +138,7 @@ def can_use_step5_prefill_ppu(q: torch.Tensor, k: torch.Tensor) -> bool:
         or k.shape[0] % STEP5_PPU_PREFILL_REGION_TOKENS
     ):
         return False
-    return (
-        is_ppu_device(q.device, min_capability=(8, 9))
-        and _prefill_op_available()
-    )
+    return is_ppu_device(q.device, min_capability=(8, 9)) and _prefill_op_available()
 
 
 def _can_use_prefill_native(
@@ -172,9 +169,8 @@ def _can_use_prefill_native(
         return False
     if tile_counts.shape[1] < STEP5_PPU_PREFILL_GROUP_ROWS:
         return False
-    return (
-        is_ppu_device(q.device, min_capability=(8, 9))
-        and _prefill_native_available(q.shape[1])
+    return is_ppu_device(q.device, min_capability=(8, 9)) and _prefill_native_available(
+        q.shape[1]
     )
 
 

@@ -7,10 +7,10 @@ from sglang.kernels.ops.attention.deep_select import (
     topk,
 )
 from sglang.kernels.ops.attention.step5 import options as step5_options
+from sglang.kernels.ops.attention.step5.selection_triton import launch as pack_regions
 from sglang.kernels.ops.attention.step5.selection_triton import (
-    launch as pack_regions,
+    prepare_history_lengths,
 )
-from sglang.kernels.ops.attention.step5.selection_triton import prepare_history_lengths
 
 STEP5_HISTORY_REGIONS = 512
 

@@ -16,9 +16,20 @@ from sglang.kernels.ops.attention.step5 import is_ppu_device
 
 @triton.jit
 def _prefill_region_plan(
-    Raw, Bases, Lengths, Mapping, Writes, TileValid,
-    ROWS: tl.constexpr, REGIONS, SLOT_CAP, COLS, STRIDE_R, STRIDE_C,
-    PHYSICAL_LIMIT, BLOCK: tl.constexpr,
+    Raw,
+    Bases,
+    Lengths,
+    Mapping,
+    Writes,
+    TileValid,
+    ROWS: tl.constexpr,
+    REGIONS,
+    SLOT_CAP,
+    COLS,
+    STRIDE_R,
+    STRIDE_C,
+    PHYSICAL_LIMIT,
+    BLOCK: tl.constexpr,
 ):
     tile, row = tl.program_id(0), tl.program_id(1)
     slot = tl.minimum(tl.maximum(tl.load(Raw + row).to(tl.int64), 0), SLOT_CAP - 1)
@@ -33,14 +44,28 @@ def _prefill_region_plan(
     complete = (region < REGIONS) & (logical + 8 <= base + length)
     good = (first >= 64) & (first < PHYSICAL_LIMIT) & (first % 8 == 0)
     good &= tl.min((mapped == first[:, None] + offset[None, :]).to(tl.int32), 1) != 0
-    tl.store(Writes + region * ROWS + row, (first - (first % 8 + 8) % 8) // 8, region < REGIONS)
+    tl.store(
+        Writes + region * ROWS + row,
+        (first - (first % 8 + 8) % 8) // 8,
+        region < REGIONS,
+    )
     tl.store(TileValid + tile * ROWS + row, tl.min((~complete | good).to(tl.int32), 0))
 
 
 @triton.jit
 def _prefill_admission(
-    Raw, Lengths, TileValid, Slots, Active, Admitted, CountValid,
-    ROWS: tl.constexpr, TILES, SLOT_CAP, RB: tl.constexpr, TB: tl.constexpr,
+    Raw,
+    Lengths,
+    TileValid,
+    Slots,
+    Active,
+    Admitted,
+    CountValid,
+    ROWS: tl.constexpr,
+    TILES,
+    SLOT_CAP,
+    RB: tl.constexpr,
+    TB: tl.constexpr,
 ):
     row = tl.program_id(0)
     peers = tl.arange(0, RB)
@@ -48,12 +73,18 @@ def _prefill_admission(
     slot = tl.minimum(tl.maximum(raw, 0), SLOT_CAP - 1)
     other = tl.load(Raw + peers, peers < ROWS, other=0).to(tl.int64)
     live = (other != 0) & (tl.load(Lengths + peers, peers < ROWS, other=0) > 0)
-    owners = tl.sum((live & (tl.minimum(tl.maximum(other, 0), SLOT_CAP - 1) == slot)).to(tl.int32), 0)
+    owners = tl.sum(
+        (live & (tl.minimum(tl.maximum(other, 0), SLOT_CAP - 1) == slot)).to(tl.int32),
+        0,
+    )
     tile = tl.arange(0, TB)
     good = tl.load(TileValid + tile * ROWS + row, tile < TILES, other=1)
     tl.store(Slots + row, slot)
     tl.store(Active + row, (raw != 0) & (tl.load(Lengths + row) > 0))
-    tl.store(Admitted + row, (slot == raw) & (owners == 1) & (tl.min(good.to(tl.int32), 0) != 0))
+    tl.store(
+        Admitted + row,
+        (slot == raw) & (owners == 1) & (tl.min(good.to(tl.int32), 0) != 0),
+    )
     if row == 0:
         tl.store(CountValid, 1)
 
@@ -70,19 +101,51 @@ def prefill_region_plan(raw, bases, lengths, mapping, pages, regions):
     valid = torch.empty((max(tiles, 1), rows), device=device, dtype=torch.bool)
     if tiles:
         _prefill_region_plan[(tiles, rows)](
-            raw, bases, lengths, mapping, writes, valid, rows, regions,
-            *mapping.shape, *mapping.stride(), pages * 64, 64,
+            raw,
+            bases,
+            lengths,
+            mapping,
+            writes,
+            valid,
+            rows,
+            regions,
+            *mapping.shape,
+            *mapping.stride(),
+            pages * 64,
+            64,
         )
     _prefill_admission[(rows,)](
-        raw, lengths, valid, slots, active, admitted, count, rows, tiles,
-        mapping.shape[0], triton.next_power_of_2(rows), triton.next_power_of_2(max(tiles, 1)),
+        raw,
+        lengths,
+        valid,
+        slots,
+        active,
+        admitted,
+        count,
+        rows,
+        tiles,
+        mapping.shape[0],
+        triton.next_power_of_2(rows),
+        triton.next_power_of_2(max(tiles, 1)),
     )
     return slots, active, admitted, count, writes
 
 
 @triton.jit
-def _prefill_query_rows(Slots, Bases, Sources, Lengths, Mapping, NativePos, Loc,
-                        Requests, Positions, STRIDE_R, STRIDE_C, CHECK_LOC: tl.constexpr):
+def _prefill_query_rows(
+    Slots,
+    Bases,
+    Sources,
+    Lengths,
+    Mapping,
+    NativePos,
+    Loc,
+    Requests,
+    Positions,
+    STRIDE_R,
+    STRIDE_C,
+    CHECK_LOC: tl.constexpr,
+):
     row = tl.program_id(1)
     i = tl.program_id(0) * 128 + tl.arange(0, 128)
     valid = i < tl.load(Lengths + row)
@@ -90,23 +153,41 @@ def _prefill_query_rows(Slots, Bases, Sources, Lengths, Mapping, NativePos, Loc,
     slot = tl.load(Slots + row)
     pos = tl.where(slot == 0, 0, tl.load(Bases + row) + i)
     native = tl.load(NativePos + start + i, valid, other=0)
-    tl.device_assert(~valid | (slot == 0) | (native == pos), "Step5 positions differ from packed spans")
+    tl.device_assert(
+        ~valid | (slot == 0) | (native == pos),
+        "Step5 positions differ from packed spans",
+    )
     if CHECK_LOC:
         loc = tl.load(Loc + start + i, valid, other=0)
         expect = tl.load(Mapping + slot * STRIDE_R + pos * STRIDE_C, valid, other=0)
-        tl.device_assert(~valid | (loc == expect), "Step5 write locations differ from FULL mapping")
+        tl.device_assert(
+            ~valid | (loc == expect), "Step5 write locations differ from FULL mapping"
+        )
     tl.store(Requests + start + i, slot, valid)
     tl.store(Positions + start + i, pos, valid)
 
 
 def prefill_query_rows(plan, mapping, native_positions, loc, max_length):
-    requests = torch.empty(plan["num_input_tokens"], device=mapping.device, dtype=torch.int32)
+    requests = torch.empty(
+        plan["num_input_tokens"], device=mapping.device, dtype=torch.int32
+    )
     positions = torch.empty_like(requests)
     if requests.numel():
-        _prefill_query_rows[(triton.cdiv(max_length, 128), plan["request_slots"].numel())](
-            plan["request_slots"], plan["input_start_positions"], plan["input_start_rows"],
-            plan["input_lengths"], mapping, native_positions, loc, requests, positions,
-            *mapping.stride(), loc is not None, debug=True,
+        _prefill_query_rows[
+            (triton.cdiv(max_length, 128), plan["request_slots"].numel())
+        ](
+            plan["request_slots"],
+            plan["input_start_positions"],
+            plan["input_start_rows"],
+            plan["input_lengths"],
+            mapping,
+            native_positions,
+            loc,
+            requests,
+            positions,
+            *mapping.stride(),
+            loc is not None,
+            debug=True,
         )
     return requests, positions
 
@@ -202,7 +283,17 @@ def _build_request_metadata(
     if OWNER_BLOCK:
         peers = tl.arange(0, OWNER_BLOCK)
         other = tl.load(Slots + peers, peers < ROWS, other=0).to(tl.int64)
-        unique = tl.sum(((peers < live) & (other != 0) & (tl.minimum(tl.maximum(other, 0), CAP - 1) == slot)).to(tl.int32), 0) == 1
+        unique = (
+            tl.sum(
+                (
+                    (peers < live)
+                    & (other != 0)
+                    & (tl.minimum(tl.maximum(other, 0), CAP - 1) == slot)
+                ).to(tl.int32),
+                0,
+            )
+            == 1
+        )
     else:
         unique = tl.load(Uses + slot) == 1
     admitted = (
@@ -332,7 +423,9 @@ def build_compression_metadata(
     query_positions = alloc(rows * token_width, torch.int32)
     query_count = alloc(1, torch.int32)
     native_valid = alloc(rows, torch.bool)
-    owner_block = triton.next_power_of_2(rows) if 0 < rows <= 64 and is_ppu_device(device) else 0
+    owner_block = (
+        triton.next_power_of_2(rows) if 0 < rows <= 64 and is_ppu_device(device) else 0
+    )
     uses = None
     if rows:
         if not owner_block:

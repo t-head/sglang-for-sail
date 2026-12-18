@@ -67,8 +67,7 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
     for (int r = 0; r < TG; r++) {
       int n = tokens[st][r], start = n ? 0 : kRegionTokens;
       const auto* src = (Value ? p.v : p.k) + int64_t(physical[st][r]) * kRegionTokens * kHeadDim;
-      aiu_copy_group(&staged_kv[warp][Value ? 2 : st][r][0][0][0], src,
-                     n + start, start, kRegionTokens);
+      aiu_copy_group(&staged_kv[warp][Value ? 2 : st][r][0][0][0], src, n + start, start, kRegionTokens);
     }
     asm volatile("ppu.cp.async.commit_group;" ::: "memory");
   };
@@ -102,7 +101,8 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
     }
     MmaAccumulator scores[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) clear_fragment(scores[t]);
+    for (int t = 0; t < NT; ++t)
+      clear_fragment(scores[t]);
 #pragma unroll
     for (int d = 0; d < kHeadMmaTiles; ++d) {
       const int chunk = (((d % 4) * 16 + b_col) >> 3) ^ lr;
@@ -111,12 +111,14 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
       for (int t = 0; t < NT; ++t)
         ldm_x4(key[t], &staged_kv[warp][stage][2 * t + (lu >> 1)][d / 4][lr][chunk * 8]);
 #pragma unroll
-      for (int t = 0; t < NT; ++t) mma_bf16(scores[t], qfrag[d], key[t], scores[t]);
+      for (int t = 0; t < NT; ++t)
+        mma_bf16(scores[t], qfrag[d], key[t], scores[t]);
     }
     __syncwarp();
     float peak[Halves];
 #pragma unroll
-    for (int tau = 0; tau < Halves; ++tau) peak[tau] = -INFINITY;
+    for (int tau = 0; tau < Halves; ++tau)
+      peak[tau] = -INFINITY;
     if (full) {
 #pragma unroll
       for (int t = 0; t < NT; ++t) {
@@ -140,7 +142,8 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
     }
     bool increase = false;
 #pragma unroll
-    for (int tau = 0; tau < Halves; ++tau) increase |= peak[tau] * scale2 > maximum[tau];
+    for (int tau = 0; tau < Halves; ++tau)
+      increase |= peak[tau] * scale2 > maximum[tau];
     if (__any_sync(0xffffffffu, increase)) {
       float rescale[Halves];
 #pragma unroll
@@ -203,8 +206,7 @@ __global__ __launch_bounds__(128) void stream_attention(Decode p) {
     const float norm = head_sum(denom[part]);
     inv[part] = norm > 0.f ? 1.f / norm : 0.f;
     if (t0 == 0)
-      p.partial_lse[row_split * Heads + 8 * part + head] =
-          norm > 0.f ? maximum[part] + __log2f(norm) : -INFINITY;
+      p.partial_lse[row_split * Heads + 8 * part + head] = norm > 0.f ? maximum[part] + __log2f(norm) : -INFINITY;
   }
 #pragma unroll
   for (int d = 0; d < kHeadMmaTiles; ++d) {
@@ -247,8 +249,7 @@ __global__ void merge_attention_fragments(Decode p) {
     norm += __shfl_xor_sync(0xffffffffu, norm, offset, kGroup);
   if (split < kStreamSplits) weights[split][split_head] = norm > 0.f ? weight / norm : 0.f;
   if (split == 0 && blockIdx.x % kTiles == 0)
-    p.lse[row * kHeads + split_head] =
-        norm > 0.f ? (peak + __log2f(norm)) * 0.6931471805599453f : -INFINITY;
+    p.lse[row * kHeads + split_head] = norm > 0.f ? (peak + __log2f(norm)) * 0.6931471805599453f : -INFINITY;
   __syncthreads();
 
   const int head = lane / 4;
@@ -258,7 +259,8 @@ __global__ void merge_attention_fragments(Decode p) {
   for (int s = 0; s < kStreamSplits; ++s) {
     const int tile = (row * kHeadMmaTiles + d) * kStreamSplits + s;
 #pragma unroll
-    for (int half = 0; half < 2; ++half) values[s][half] = partial[(tile * 2 + half) * 32 + lane];
+    for (int half = 0; half < 2; ++half)
+      values[s][half] = partial[(tile * 2 + half) * 32 + lane];
   }
   auto combine = [&]<bool SkipZero>() {
     result[0] = result[1] = {};
@@ -283,8 +285,7 @@ __global__ void merge_attention_fragments(Decode p) {
   combine.template operator()<false>();
   // Recheck nonfinite results so a zero-weight split cannot propagate NaN.
   const float4 a = result[0], b = result[1];
-  if (!isfinite((a.x + a.y) + (a.z + a.w) + (b.x + b.y) + (b.z + b.w)))
-    combine.template operator()<true>();
+  if (!isfinite((a.x + a.y) + (a.z + a.w) + (b.x + b.y) + (b.z + b.w))) combine.template operator()<true>();
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
     const int dim = d * 16 + half * 8 + 2 * (lane & 3);
