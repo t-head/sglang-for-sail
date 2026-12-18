@@ -36,7 +36,9 @@ class TestDSV41FullTopKCP(CustomTestCase):
         rows = pos.numel()
         indexer = SimpleNamespace(
             index_topk=3,
-            queries=lambda q, freqs: q[:, None, :],
+            queries=lambda q, freqs, *, projected_index_q=None: (
+                q if projected_index_q is None else projected_index_q
+            )[:, None, :],
             head_weights=lambda x: x.new_ones((x.shape[0], 1)),
             scores=lambda q, k, weights: q[:, 0, 0, None] * k[None, :, 0],
         )

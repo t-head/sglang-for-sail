@@ -164,6 +164,7 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False, fused_verify=True):
         patch.object(deepseek_v4, "_is_gfx942_supported", False),
         patch.object(deepseek_v4, "_is_gfx95_supported", False),
         patch.object(deepseek_v4, "_is_hip", True),
+        patch.object(deepseek_v4, "_is_sail", False),
         # the ROCm model glue is only imported on ROCm; the unified path needs none of it
         patch.object(deepseek_v4, "_hip", _NO_HIP_GLUE),
         patch.object(deepseek_v4, "_is_npu", False),

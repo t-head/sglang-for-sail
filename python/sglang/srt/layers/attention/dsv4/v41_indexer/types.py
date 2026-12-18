@@ -74,7 +74,10 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     compress_ratio: int
     freqs_cis: torch.Tensor
     x: torch.Tensor  # [rows, hidden] bf16
-    q_lora: torch.Tensor  # [rows, q_lora_rank]
+    q_lora: Optional[
+        torch.Tensor
+    ]  # [rows, q_lora_rank] on the separate projection path
+    projected_index_q: Optional[torch.Tensor] = None  # raw Q before RoPE
     positions: torch.Tensor  # [rows] absolute position of each row
 
     # [rows] req_to_token row of each query row; None under prefill CP, where a
@@ -122,7 +125,10 @@ class DecodeInputs(msgspec.Struct, frozen=True, kw_only=True):
     compress_ratio: int
     freqs_cis: torch.Tensor
     x: torch.Tensor  # [rows, hidden] bf16
-    q_lora: torch.Tensor  # [rows, q_lora_rank]
+    q_lora: Optional[
+        torch.Tensor
+    ]  # [rows, q_lora_rank] on the separate projection path
+    projected_index_q: Optional[torch.Tensor] = None  # raw Q before RoPE
     positions: torch.Tensor  # [rows] absolute position of each row
     req_rows: torch.Tensor  # [rows] req_to_token row of each query row
     paged_metadata: PagedIndexerMetadata
