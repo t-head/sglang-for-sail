@@ -5,6 +5,10 @@ name: Release Docker Images Nightly (PPU CUDA-Free)
 # current organization using the built-in GITHUB_TOKEN (no extra registry
 # secrets required).
 on:
+  # Temporary debug trigger for dry-run CI verification on this PR branch; remove before merge.
+  push:
+    branches:
+      - feat/ppu-cudafree-docker-workflow
   workflow_dispatch:
     inputs:
       push:
@@ -158,7 +162,7 @@ jobs:
           file: docker/ppu.Dockerfile
           target: ${{ steps.meta.outputs.target }}
           platforms: linux/amd64
-          push: ${{ inputs.push || github.event_name != 'workflow_dispatch' }}
+          push: ${{ github.event_name != 'push' && (inputs.push || github.event_name != 'workflow_dispatch') }}
           provenance: false
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
