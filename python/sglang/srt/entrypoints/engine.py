@@ -30,6 +30,7 @@ import multiprocessing as mp
 import os
 import random
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -1951,6 +1952,19 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
+def _configure_sail_worker_env():
+    os.environ["CUDA_MODULE_LOADING"] = "AUTO"
+    # In the PPU Python 3.12.3 image, forking Inductor's compile pool can
+    # inherit a locked ProcessPoolExecutor shutdown_lock. A weakref callback
+    # during Triton import then hangs one rank and stalls its collectives.
+    # Set the default before spawning schedulers, respecting explicit settings.
+    if (
+        sys.version_info[:3] == (3, 12, 3)
+        and "TORCHINDUCTOR_WORKER_START" not in os.environ
+    ):
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+
+
 def _set_envs_and_config(server_args: ServerArgs):
     cfg = resolving_view(server_args)
     # Set global environments
@@ -1981,7 +1995,7 @@ def _set_envs_and_config(server_args: ServerArgs):
     )
 
     if is_sail():
-        os.environ["CUDA_MODULE_LOADING"] = "AUTO"
+        _configure_sail_worker_env()
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
