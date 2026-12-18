@@ -2283,6 +2283,8 @@ def _hc_mix_stats_partial_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    repeated_out=None,
+    SOURCE_K: tl.constexpr = 0,
 ):
     """Mixing dot products and row sum of squares over one K slice."""
     pid_m = tl.program_id(0)
@@ -2298,11 +2300,20 @@ def _hc_mix_stats_partial_kernel(
     for kb in range(0, k_per_slice, BLOCK_K):
         offs_k = k_start + kb + tl.arange(0, BLOCK_K)
         mask_k = offs_k < k_start + k_per_slice
+        source_k = offs_k
+        if SOURCE_K:
+            source_k = offs_k % SOURCE_K
         x_tile = tl.load(
-            x_ptr + offs_m[:, None] * x_stride_m + offs_k[None, :],
+            x_ptr + offs_m[:, None] * x_stride_m + source_k[None, :],
             mask=mask_m[:, None] & mask_k[None, :],
             other=0.0,
         ).to(tl.float32)
+        if SOURCE_K:
+            tl.store(
+                repeated_out + offs_m[:, None] * K + offs_k[None, :],
+                x_tile,
+                mask=mask_m[:, None] & mask_k[None, :],
+            )
         w_tile = tl.load(
             w_ptr + offs_n[None, :] * w_stride_n + offs_k[:, None],
             mask=mask_n[None, :] & mask_k[:, None],
@@ -2540,6 +2551,7 @@ def hc_mix_stats_sinkhorn(
     sinkhorn_iters: int,
     rms_eps: float,
     hc_eps: float,
+    repeated_out: torch.Tensor | None = None,
 ):
     """Fuse the reduce and sinkhorn stages of hc_mix_stats followed by hc_split_sinkhorn.
 
@@ -2550,6 +2562,12 @@ def hc_mix_stats_sinkhorn(
     assert x_flat.stride(1) == 1 and hc_fn.stride(1) == 1
     assert hc_fn.dtype == torch.float32
     m, k = x_flat.shape
+    source_k = 0
+    if repeated_out is not None:
+        assert repeated_out.shape == (m, hc_mult, k)
+        assert repeated_out.is_contiguous() and repeated_out.dtype == x_flat.dtype
+        assert repeated_out.device == x_flat.device and x_flat.dtype == torch.bfloat16
+        source_k, k = k, k * hc_mult
     mix = hc_fn.shape[0]
     assert mix == (2 + hc_mult) * hc_mult and hc_fn.shape[1] == k
     dev = x_flat.device
@@ -2583,6 +2601,8 @@ def hc_mix_stats_sinkhorn(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         DOT_PRECISION=_HC_MIX_DOT_PRECISION,
+        repeated_out=repeated_out,
+        SOURCE_K=source_k,
         num_warps=_HC_MIX_NUM_WARPS,
         num_stages=_HC_MIX_NUM_STAGES,
     )
@@ -2661,6 +2681,7 @@ def split_tf32_hc_weight(weight: torch.Tensor):
 @triton.jit
 def _hc_mix_stats_bf16x3_kernel(
     X,
+    REPEAT_OUT,
     W_HI,
     W_MID,
     W_LO,
@@ -2668,6 +2689,7 @@ def _hc_mix_stats_bf16x3_kernel(
     SQ,
     M,
     K: tl.constexpr,
+    SOURCE_K: tl.constexpr,
     K_PER_SLICE: tl.constexpr,
     MIX_COLS: tl.constexpr,
     MIX_PAD: tl.constexpr,
@@ -2685,11 +2707,22 @@ def _hc_mix_stats_bf16x3_kernel(
     sq = tl.zeros((BLOCK_M,), tl.float32)
     for block in range(K_PER_SLICE // BLOCK_K):
         k = ks + block * BLOCK_K
-        x = tl.load(
-            X + rows[:, None].to(tl.int64) * K + k[None, :],
-            rows[:, None] < M,
-            0,
-        )
+        if SOURCE_K != K:
+            source_k = k % SOURCE_K
+            x = tl.load(
+                X + rows[:, None].to(tl.int64) * SOURCE_K + source_k[None, :],
+                rows[:, None] < M,
+                0,
+            )
+            tl.store(
+                REPEAT_OUT + rows[:, None].to(tl.int64) * K + k[None, :],
+                x,
+                rows[:, None] < M,
+            )
+        else:
+            x = tl.load(
+                X + rows[:, None].to(tl.int64) * K + k[None, :], rows[:, None] < M, 0
+            )
         offsets = cols[None, :] * K + k[:, None]
         w_hi = tl.load(W_HI + offsets, cols[None, :] < MIX_COLS, 0)
         w_mid = tl.load(W_MID + offsets, cols[None, :] < MIX_COLS, 0)
@@ -2716,8 +2749,14 @@ def hc_mix_stats_sinkhorn_bf16x3(
     hc_eps: float,
     hc_mult: int = 4,
     decode_grid: bool = False,
+    repeated_out: torch.Tensor | None = None,
 ):
-    m, k = x.shape
+    m, source_k = x.shape
+    if repeated_out is not None:
+        assert repeated_out.shape == (m, hc_mult, source_k)
+        assert repeated_out.is_contiguous() and repeated_out.dtype == x.dtype
+        assert repeated_out.device == x.device
+    k = source_k if repeated_out is None else source_k * hc_mult
     mix = (2 + hc_mult) * hc_mult
     hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
     if decode_grid:
@@ -2740,11 +2779,13 @@ def hc_mix_stats_sinkhorn_bf16x3(
     comb = torch.empty((m, hc_mult, hc_mult), device=x.device, dtype=torch.float32)
     _hc_mix_stats_bf16x3_kernel[(triton.cdiv(m, block_m), slices)](
         x,
+        x if repeated_out is None else repeated_out,
         *weight_parts,
         part_mix,
         sq,
         m,
         K=k,
+        SOURCE_K=source_k,
         K_PER_SLICE=k // slices,
         MIX_COLS=mix,
         MIX_PAD=triton.next_power_of_2(mix),

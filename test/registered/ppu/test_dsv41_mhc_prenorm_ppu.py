@@ -8,6 +8,7 @@ Run on PPU SM89+ with a DeepGEMM build that exports ``tf32_hc_prenorm_gemm``.
 """
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -77,6 +78,53 @@ class TestMhcPrenormPPU(CustomTestCase):
                     / (got.square() + want.square()).sum().clamp_min(1e-30)
                 ).item()
                 self.assertLess(diff, 5e-5)
+
+    def test_draft_broadcast_replay(self):
+        from sglang.kernels.ops.layernorm.mhc import (
+            hc_mix_stats_sinkhorn,
+            hc_mix_stats_sinkhorn_bf16x3,
+            split_bf16_hc_weight,
+        )
+
+        torch = self.torch
+        for rows in (24, 48, 96, 192, 384, 768):
+            with self.subTest(rows=rows):
+                flat, fn, scale, base = self.make_inputs(rows)
+                x = flat[:, :HIDDEN].contiguous()
+                out = torch.empty_like(flat).view(rows, HC, HIDDEN)
+                if 32 <= rows <= 256:
+                    op = partial(
+                        hc_mix_stats_sinkhorn_bf16x3,
+                        weight_parts=split_bf16_hc_weight(fn),
+                        scale=scale,
+                        base=base,
+                        sinkhorn_iters=ITERS,
+                        rms_eps=RMS_EPS,
+                        hc_eps=EPS,
+                        decode_grid=True,
+                    )
+                else:
+                    op = partial(
+                        hc_mix_stats_sinkhorn,
+                        hc_fn=fn,
+                        hc_scale=scale,
+                        hc_base=base,
+                        hc_mult=HC,
+                        sinkhorn_iters=ITERS,
+                        rms_eps=RMS_EPS,
+                        hc_eps=EPS,
+                    )
+                op(x, repeated_out=out)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    got = op(x, repeated_out=out)
+                for _ in range(3):
+                    x.normal_()
+                    graph.replay()
+                    expected = x[:, None, :].repeat(1, HC, 1)
+                    self.assertTrue(torch.equal(out, expected))
+                    for actual, ref in zip(got, op(expected.flatten(1)), strict=True):
+                        torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
     def test_deepgemm_matches_triton_coefficients(self):
         from sglang.kernels.ops.layernorm.mhc import (
