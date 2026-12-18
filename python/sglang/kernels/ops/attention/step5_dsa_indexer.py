@@ -658,6 +658,7 @@ def _indexer_logits(
     positions: torch.Tensor,
     out: torch.Tensor,
     region_size: int,
+    clear_future: bool = True,
 ) -> None:
     """Score each query row against its completed history blocks into FP32 ``out``.
 
@@ -679,6 +680,20 @@ def _indexer_logits(
     # D256 gathers are register-heavy; 32-block tiles also give small batches more CTAs.
     blocks_per_tile = 32
     grid_tiles = min(triton.cdiv(out.shape[1], blocks_per_tile), 128)
+    if is_ppu_device(q.device) and head_dim == 256 and region_size == 8:
+        from sglang.kernels.ops.attention.step5.scoring_triton import launch
+
+        launch(
+            q.to(torch.float8_e4m3fn).view(torch.uint8),
+            weights,
+            compressed_index_keys,
+            req_to_token,
+            row_to_req,
+            positions,
+            out,
+            clear_future=clear_future,
+        )
+        return
     portable = torch.cuda.get_device_capability(q.device) < (8, 9)
     query = q.to(torch.float8_e4m3fn)
     _score_blocks_kernel[(tokens, grid_tiles)](
@@ -842,6 +857,7 @@ def step5_dsa_select_blocks(
                 row_to_req=row_to_req[rows],
                 positions=positions[rows],
                 out=indexer_logits[: end - start],
+                clear_future=ppu_selector is None or ppu_selector.deepselect,
                 region_size=region_size,
             )
             scores = indexer_logits[: end - start]
