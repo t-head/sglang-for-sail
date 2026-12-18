@@ -242,7 +242,7 @@ def step5_sparse_decode_partials(
     )
     if rows:
         if not _can_use_sparse_decode_cute(q.device):
-            # PPU fallback (sm80 and sm89+): single-pass Triton decode, no split-KV,
+            # Zhenwu 1.1 and Zhenwu 1.5 fallback: single-pass Triton decode, no split-KV,
             # no merge.
             if kv_fp8 or out.dtype != torch.bfloat16:
                 raise ValueError(
@@ -455,20 +455,50 @@ def step5_sparse_decode_selected(
     ForwardBatch, speculative mode or indexer metadata is consulted here.
 
     When the SAIL JIT paged kernel is available and ``SGLANG_SAIL_STEP5_ATTN_CUDA``
-    stays on, the whole batch runs in that one launch instead: it cannot fuse a
-    head gate or read FP8 KV, so those features keep the portable schedule.
-    ``decode_ppu`` picks between its two builds there; the native one merges its
+    stays on, the Zhenwu paged path handles the whole batch. Its scalar split
+    merge can also write gated BF16 output and LSE. FP8 KV uses the portable schedule.
+    ZW810E merges TC01 fragments using paired max and denominator statistics.
+    On ZW890P, ``decode_ppu`` picks between its two builds. The native one merges its
     splits on device and needs no query positions, so it is recognised by the
     four-dimensional partial block its caller allocated.
     """
     if (
+        partial is not None
+        and partial.ndim == 4
+        and k_scale is None
+        and v_scale is None
+        and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+    ):
+        from sglang.kernels.ops.attention.step5.attention_810e import (
+            can_run,
+            run_attention,
+        )
+
+        if can_run(q, k, v, packed, out, lse):
+            run_attention(
+                q,
+                k,
+                v,
+                packed,
+                counts,
+                causal_lengths,
+                valid_rows,
+                partial,
+                partial_lse,
+                out,
+                lse,
+                scale,
+                head_gate,
+            )
+            return
+    if (
         lse is not None
-        and packed.ndim == 2
+        and packed.ndim in (2, 3)
         and (
             ppu_workspace is None
-            or packed.shape[1] == ppu_workspace.physical_regions.shape[2]
+            or packed.shape[-1] == ppu_workspace.region_planes.shape[2]
         )
-        and head_gate is None
+        and (head_gate is None or ppu_workspace is not None)
         and k_scale is None
         and v_scale is None
         and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
@@ -478,7 +508,10 @@ def step5_sparse_decode_selected(
             step5_sparse_decode_ppu,
         )
 
-        if can_use_step5_decode_ppu(q, k):
+        native = partial is not None and partial.ndim == 4
+        if (native or ppu_workspace is not None) and can_use_step5_decode_ppu(
+            q, k, native=native
+        ):
             step5_sparse_decode_ppu(
                 q,
                 k,
@@ -494,8 +527,13 @@ def step5_sparse_decode_selected(
                 valid_rows=valid_rows,
                 partial=partial,
                 partial_lse=partial_lse,
+                head_gate=head_gate,
             )
             return
+    if packed.ndim == 3:
+        # A layer using the portable ABI (e.g. FP8 KV) consumes packed words.
+        physical, logical = packed.unbind(0)
+        packed = (physical.long() << 32) | (logical.long() & 0xFFFFFFFF)
     rows = q.shape[0]
     dynamic = dynamic_splits
     work = work_rows

@@ -7,6 +7,7 @@ import copy
 import numpy as np
 import torch
 
+from sglang.kernels.ops.attention.step5 import attention_810e
 from sglang.kernels.ops.attention.step5.decode_ppu import (
     STEP5_PPU_DECODE_REGIONS,
     allocate_step5_decode_native_partial,
@@ -28,6 +29,7 @@ from sglang.kernels.ops.attention.step5.sparse_prefill import (
     use_sm100_sparse_prefill,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -47,17 +49,27 @@ from sglang.srt.layers.attention.step5.region_selection import (
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.device import async_h2d, is_sail
 
 STEP5_SWA_GRAPH_REQUEST_SLOTS = 8
 
 
 def _allocate_attention_buffers(
-    *, rows, attention_shape, work, decode, groups, region_bins, device
+    *,
+    rows,
+    attention_shape,
+    work,
+    decode,
+    groups,
+    region_bins,
+    device,
+    ppu_bf16=True,
 ):
     """Allocate only this forward's capacities, before entering decoder layers.
 
@@ -68,20 +80,46 @@ def _allocate_attention_buffers(
     """
     heads, head_dim = attention_shape
     partial = partial_lse = prefill = None
+    ppu_decode = None
     if decode and work != rows:
         partial = torch.empty(
             (work, heads, head_dim), dtype=torch.float32, device=device
         )
         partial_lse = torch.empty((work, heads), dtype=torch.float32, device=device)
-    elif decode:
-        # The native build merges its splits on device, so its scratch is a
-        # four-dimensional block sized by the split capacity rather than by the
-        # scheduled work rows. A refused build leaves both entries None and the
-        # paged decode workspace below takes over.
-        partial, partial_lse = allocate_step5_decode_native_partial(
-            rows, heads, head_dim, device
-        )
+    elif (
+        decode
+        and rows > 0
+        and head_dim == 192
+        and ppu_bf16
+        and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+    ):
+        if can_allocate_step5_ppu_decode(heads=heads, kv_heads=1, device=device):
+            ppu_decode = allocate_step5_ppu_decode_workspace(
+                rows=rows,
+                heads=heads,
+                kv_heads=1,
+                regions=STEP5_PPU_DECODE_REGIONS,
+                device=device,
+            )
+        else:
+            partial, partial_lse = allocate_step5_decode_native_partial(
+                rows, heads, head_dim, device
+            )
     if not decode:
+        if (
+            ppu_bf16
+            and rows > 0
+            and heads in (4, 8, 16)
+            and head_dim == 192
+            # For large eight-head chunks the portable grouped union
+            # reuses more KV across differing selections on ZW810E.
+            and (heads != 8 or rows <= 256)
+            and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+            and attention_810e.is_810e(device)
+        ):
+            partial, partial_lse = attention_810e.allocate_splits(
+                rows, heads, device, prefill=True
+            )
         capacity = min(16 * 513, region_bins)
         sm100_buffers = {}
         if use_sm100_sparse_prefill():
@@ -122,22 +160,6 @@ def _allocate_attention_buffers(
             bitset=torch.empty(
                 (groups, (region_bins + 31) // 32), dtype=torch.int32, device=device
             ),
-        )
-    # Decode scratch for the SAIL paged kernel; absent on devices and head
-    # layouts that keep the portable schedule, and skipped when the native
-    # kernel already took the partial block above.
-    ppu_decode = None
-    if (
-        decode
-        and partial is None
-        and can_allocate_step5_ppu_decode(heads=heads, kv_heads=1, device=device)
-    ):
-        ppu_decode = allocate_step5_ppu_decode_workspace(
-            rows=rows,
-            heads=heads,
-            kv_heads=1,
-            regions=STEP5_PPU_DECODE_REGIONS,
-            device=device,
         )
     return dict(
         lse=(
@@ -191,6 +213,21 @@ def _build_attention_metadata(
             request_rows=query_start_loc.numel() - 1,
             device_index=positions.get_device(),
         )
+    buffers = _allocate_attention_buffers(
+        rows=rows,
+        attention_shape=attention_shape,
+        work=schedule["decode_work_rows"],
+        decode=decode,
+        groups=group_start.numel(),
+        region_bins=region_bins,
+        device=positions.device,
+        ppu_bf16=cp_local is None
+        and not getattr(token_to_kv_pool, "full_kv_fp8", False),
+    )
+    paged = buffers["ppu_decode"]
+    if paged is not None:
+        # This runs once per forward, including on graph replay.
+        paged.positions64.copy_(positions)
     return Step5AttentionMetadata(
         query_start_loc=query_start_loc,
         group_start=group_start,
@@ -212,6 +249,7 @@ def _build_attention_metadata(
                 score_group_rows=score_group_rows,
                 device=compression_inputs["request_slots"].device,
                 prefill=not decode,
+                region_planes=paged.region_planes if paged is not None else None,
                 max_score_width=req_to_token.shape[1] // 8,
                 prefill_spans=prefill_spans,
                 score_lengths=score_lengths,
@@ -230,15 +268,7 @@ def _build_attention_metadata(
         ),
         cp_local=cp_local,
         **schedule,
-        **_allocate_attention_buffers(
-            rows=rows,
-            attention_shape=attention_shape,
-            work=schedule["decode_work_rows"],
-            decode=decode,
-            groups=group_start.numel(),
-            region_bins=region_bins,
-            device=positions.device,
-        ),
+        **buffers,
     )
 
 
@@ -310,6 +340,13 @@ class Step5AttentionBackend(AttentionBackend):
             raise ValueError("Step5 context must contain the verify window")
         self._verify_width = width
         self.swa_backend = swa_backend
+        self.ppu_swa_decode = (
+            envs.SGLANG_SAIL_STEP5_FUSED_SWA_DECODE.get()
+            and getattr(swa_backend, "fa_impl_ver", None) == 3
+            and not get_exec().deterministic.enable_deterministic_inference
+            and is_sail()
+            and torch.cuda.get_device_capability() == (8, 9)
+        )
         self.token_to_kv_pool = kv_pool
         self.req_to_token_pool = req_to_token_pool
         self.context_len = context_len
@@ -493,20 +530,6 @@ class Step5AttentionBackend(AttentionBackend):
             starts, ends, boundaries = query_group_spans(
                 lengths=lengths, query_group=query_group
             )
-            batch = len(lengths)
-            totals = [p + n for p, n in zip(prefixes, lengths)][: fb.batch_size]
-            staged64 = async_h2d(
-                np.concatenate(
-                    (
-                        np.asarray(prefixes, dtype=np.int64),
-                        np.asarray(lengths, dtype=np.int64),
-                        boundaries[:-1],
-                        np.asarray(totals, dtype=np.int64),
-                    )
-                ),
-                dtype=torch.int64,
-                device=device,
-            )
             staged32 = async_h2d(
                 np.concatenate(
                     (
@@ -519,8 +542,6 @@ class Step5AttentionBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=device,
             )
-            spans = staged64[: 3 * batch].view(3, batch)
-            totals_t = staged64[3 * batch :]
             query_start_loc = staged32[: len(boundaries)]
             group_start = staged32[len(boundaries) : len(boundaries) + len(starts)]
             group_end = staged32[
@@ -529,40 +550,64 @@ class Step5AttentionBackend(AttentionBackend):
                 + len(ends)
             ]
             valid_rows = staged32[-1:]
-            token_requests = torch.repeat_interleave(
-                torch.arange(len(lengths), device=device),
-                spans[1],
-                output_size=int(boundaries[-1]),
-            )
-            requests = compression_inputs["request_slots"][token_requests].to(
-                torch.int32
-            )
-            positions = (
-                spans[0, token_requests]
-                + torch.arange(int(boundaries[-1]), device=device)
-                - spans[2, token_requests]
-            ).to(torch.int32)
-            positions = torch.where(requests != 0, positions, 0)
-            torch._assert_async(
-                ((requests == 0) | (fb.positions == positions)).all(),
-                "Step5 positions differ from native packed spans",
-            )
-            if not (
+            check_loc = not (
                 is_cp_active(forward_batch)
                 and isinstance(
-                    forward_batch.attn_cp_metadata,
-                    InterleaveContextParallelMetadata,
+                    forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
+                )
+            )
+            if (
+                is_sail()
+                and fb.positions.is_contiguous()
+                and fb.positions.numel() == int(boundaries[-1])
+                and (
+                    not check_loc
+                    or (
+                        fb.out_cache_loc.is_contiguous()
+                        and fb.out_cache_loc.numel() == int(boundaries[-1])
+                    )
                 )
             ):
-                # Interleave CP truncates out_cache_loc to the extend rows and
-                # writes gathered full-batch K/V instead of local rows.
-                torch._assert_async(
-                    (
-                        fb.out_cache_loc
-                        == req_to_token[requests.long(), positions.long()]
-                    ).all(),
-                    "Step5 write locations differ from FULL mapping",
+                from sglang.kernels.ops.attention.step5.csa_metadata import (
+                    prefill_query_rows,
                 )
+
+                requests, positions = prefill_query_rows(
+                    compression_inputs,
+                    req_to_token,
+                    fb.positions,
+                    fb.out_cache_loc if check_loc else None,
+                    max(lengths, default=0),
+                )
+            else:
+                token_requests = torch.repeat_interleave(
+                    torch.arange(len(lengths), device=device),
+                    compression_inputs["input_lengths"],
+                    output_size=int(boundaries[-1]),
+                )
+                requests = compression_inputs["request_slots"][token_requests].to(
+                    torch.int32
+                )
+                positions = (
+                    compression_inputs["input_start_positions"][token_requests]
+                    + torch.arange(int(boundaries[-1]), device=device)
+                    - compression_inputs["input_start_rows"][token_requests]
+                ).to(torch.int32)
+                positions = torch.where(requests != 0, positions, 0)
+                torch._assert_async(
+                    ((requests == 0) | (fb.positions == positions)).all(),
+                    "Step5 positions differ from native packed spans",
+                )
+                if check_loc:
+                    # Interleave CP truncates out_cache_loc to the extend rows and
+                    # writes gathered full-batch K/V instead of local rows.
+                    torch._assert_async(
+                        (
+                            fb.out_cache_loc
+                            == req_to_token[requests.long(), positions.long()]
+                        ).all(),
+                        "Step5 write locations differ from FULL mapping",
+                    )
             width = max(
                 1,
                 (max((p + n for p, n in zip(prefixes, lengths)), default=0) + 7) // 8,
@@ -594,6 +639,8 @@ class Step5AttentionBackend(AttentionBackend):
                     ),
                 )
             if self.fp8_full_kv:
+                totals = [p + n for p, n in zip(prefixes, lengths)][: fb.batch_size]
+                totals_t = async_h2d(totals, dtype=torch.int64, device=device)
                 pages, page_map = step5_fp8_prefill_pages(
                     req_to_token,
                     fb.req_pool_indices,
@@ -884,6 +931,18 @@ class Step5AttentionBackend(AttentionBackend):
 
     def supports_dsa_head_gate(self) -> bool:
         metadata = self.forward_metadata
+        if (
+            metadata is not None
+            and metadata.decode
+            and metadata.partial is not None
+            and metadata.partial.ndim == 4
+            and attention_810e.is_810e(metadata.partial.device)
+            and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+        ):
+            return True
+        if metadata is not None and metadata.ppu_decode is not None:
+            rows, heads, splits = metadata.ppu_decode.split_max.shape
+            return heads == 8 and rows * heads < 512 and splits in (2, 4, 8, 16)
         return (
             metadata is not None
             and metadata.decode
@@ -912,6 +971,122 @@ class Step5AttentionBackend(AttentionBackend):
         fn = getattr(self.swa_backend, "full_kv_write_target", None)
         return fn(layer, forward_batch) if fn is not None else None
 
+    def _try_ppu_swa_decode(self, q, k, v, layer, forward_batch, save_kv_cache, gate):
+        backend = self.swa_backend
+        metadata = backend.forward_metadata
+        verify = forward_batch.forward_mode.is_target_verify()
+        query_len = self._verify_width if verify else 1
+        if (
+            metadata is None
+            or not (forward_batch.forward_mode.is_decode() or verify)
+            or getattr(forward_batch.spec_info, "ragged_verify_layout", None)
+            is not None
+            or backend.topk > 1
+            or backend.use_mla
+            or backend.fa_skip_kv_cache
+            or backend.kv_cache_is_mxfp8
+            or backend.attn_cp_size != 1
+            or metadata.local_attn_metadata is not None
+            or metadata.swa_spec_metadata is not None
+            or metadata.pa_swa_page_table is not None
+            or metadata.cache_seqlens_int32 is None
+            or metadata.max_seq_len_q != query_len
+            or not 1 <= query_len <= 4
+            or layer.attn_type != AttentionType.DECODER
+            or layer.is_cross_attention
+            or layer.logit_cap
+            or layer.sliding_window_size is None
+            or layer.sliding_window_size < 0
+            or layer.head_dim != 192
+            or layer.v_head_dim != 192
+            or not 1 <= layer.tp_q_head_num // layer.tp_k_head_num <= 16
+            or layer.tp_q_head_num % layer.tp_k_head_num
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or q.dtype != torch.bfloat16
+            or gate.dtype != torch.bfloat16
+            or q.shape[0] != metadata.cache_seqlens_int32.numel() * query_len
+            or gate.shape != (q.shape[0], layer.tp_q_head_num)
+            or not backend._is_identity_kv_scale(layer.k_scale)
+            or not backend._is_identity_kv_scale(layer.v_scale)
+        ):
+            return None
+        page_table = (
+            metadata.swa_page_table
+            if backend.use_sliding_window_kv_pool
+            else metadata.page_table
+        )
+        if (
+            page_table is None
+            or page_table.shape[0] != metadata.cache_seqlens_int32.numel()
+            or page_table.stride(1) != 1
+            or not metadata.cache_seqlens_int32.is_contiguous()
+        ):
+            return None
+        key_cache, value_cache = backend.get_paged_mha_kv_cache(layer)
+        if (
+            key_cache.dtype != torch.bfloat16
+            or value_cache.dtype != torch.bfloat16
+            or key_cache.stride(-1) != 1
+            or value_cache.stride(-1) != 1
+        ):
+            return None
+        if save_kv_cache and k is not None:
+            self.token_to_kv_pool.set_kv_buffer(
+                layer,
+                KVWriteLoc.for_layer(
+                    forward_batch, layer, swa_loc=metadata.swa_out_cache_loc
+                ),
+                k,
+                v,
+                layer.k_scale,
+                layer.v_scale,
+            )
+
+        from sglang.kernels.ops.attention.step5.swa_decode import step5_swa_decode_gated
+
+        query = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        output = forward_batch._attn_output
+        if output is None:
+            output = torch.empty_like(query, memory_format=torch.contiguous_format)
+        else:
+            output = output.view_as(query)
+        step5_swa_decode_gated(
+            query,
+            key_cache,
+            value_cache,
+            page_table,
+            metadata.cache_seqlens_int32,
+            gate,
+            output,
+            scale=layer.scaling,
+            window=layer.sliding_window_size + 1,
+            query_len=query_len,
+        )
+        return output.flatten(1)
+
+    def _forward_swa(self, q, k, v, layer, forward_batch, save_kv_cache, **kwargs):
+        gate = kwargs.get("head_gate")
+        if gate is None or not self.ppu_swa_decode:
+            return self.swa_backend.forward(
+                q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+            )
+        if len(kwargs) == 1:
+            output = self._try_ppu_swa_decode(
+                q, k, v, layer, forward_batch, save_kv_cache, gate
+            )
+            if output is not None:
+                return output
+        kwargs.pop("head_gate")
+        output = self.swa_backend.forward(
+            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        )
+        return fused_sigmoid_mul(
+            output.reshape(-1, layer.tp_q_head_num * layer.head_dim),
+            gate.unsqueeze(-1).expand(-1, -1, layer.head_dim),
+            inplace=True,
+            round_gate=True,
+        )
+
     def forward_decode(
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
     ):
@@ -919,9 +1094,7 @@ class Step5AttentionBackend(AttentionBackend):
             return self._forward_dsa(
                 q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
             )
-        return self.swa_backend.forward(
-            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
-        )
+        return self._forward_swa(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
 
     def forward_extend(
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
@@ -930,8 +1103,8 @@ class Step5AttentionBackend(AttentionBackend):
             return self._forward_dsa(
                 q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
             )
-        output = self.swa_backend.forward(
-            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        output = self._forward_swa(
+            q, k, v, layer, forward_batch, save_kv_cache, **kwargs
         )
         if (
             forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
@@ -1029,8 +1202,12 @@ class Step5AttentionBackend(AttentionBackend):
             and self.supports_dsa_head_gate()
             and head_gate.dtype == out.dtype == torch.bfloat16
             and head_gate.device == out.device
-            and head_gate.shape == (4, 16)
+            and head_gate.shape == out.shape[:2]
             and head_gate.is_contiguous()
+            and (
+                not attention_810e.is_810e(q.device)
+                or attention_810e.can_run(q, k_cache, v_cache, packed, out, lse)
+            )
         )
         # Interleave-CP decode keeps the portable schedule: its local shard owns
         # neither the full-batch positions nor this metadata's scratch.
@@ -1038,6 +1215,8 @@ class Step5AttentionBackend(AttentionBackend):
             None if cp_local is not None else metadata.indexer_metadata.query_positions
         )
         decode_ppu = None if cp_local is not None else metadata.ppu_decode
+        if decode_ppu is not None:
+            decode_positions = decode_ppu.positions64
         if metadata.decode:
             step5_sparse_decode_selected(
                 q,
@@ -1090,6 +1269,8 @@ class Step5AttentionBackend(AttentionBackend):
                 membership=workspace.membership,
                 bitset=workspace.bitset,
                 sm100_workspace=workspace if use_sm100_sparse_prefill() else None,
+                partial=metadata.partial if cp_local is None else None,
+                partial_lse=metadata.partial_lse if cp_local is None else None,
                 out=out,
                 lse=lse,
                 scale=softmax_scale,

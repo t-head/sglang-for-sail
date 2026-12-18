@@ -1492,7 +1492,8 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
                 down_input,
                 masked_m,
                 gemm1_alpha=self.config.gemm1_alpha or 0.0,
-                gemm1_clamp_limit=self.config.gemm1_clamp_limit or 0.0,
+                # None disables clamping. A zero limit would zero every row.
+                gemm1_clamp_limit=self.config.gemm1_clamp_limit,
             )
         del gateup_output
 

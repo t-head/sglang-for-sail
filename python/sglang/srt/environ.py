@@ -906,6 +906,7 @@ class Envs:
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND = EnvStr("rust")
     # Opt in to loading-time FP8 quantization of checkpoint BF16 MoE experts.
     # Step5-Preview keeps its last three routed-expert layers in BF16.
+    SGLANG_STEP5_810E_BF16_DEEPGEMM = EnvBool(True)
     SGLANG_STEP5_QUANTIZE_BF16_MOE = EnvBool(False)
     # PPU region-scoring fast path: feed the E4M3 bytes straight to the fp8 MMA
     # and group rows that share a request onto one key-tile gather. Set false to
@@ -920,11 +921,17 @@ class Envs:
     # PPU region-selection fast path: rank the history with the SAIL JIT radix
     # selector instead of FlashInfer ragged top-k. Set false to fall back.
     SGLANG_SAIL_STEP5_SELECTION_RADIX = EnvBool(True)
+    SGLANG_SAIL_USE_DEEPSELECT = EnvBool(False)
     # PPU attention fast path: run the Step5 sparse decode and prefill attention
     # on the SAIL JIT kernels instead of the portable Triton fallback (the CuTe
     # kernels never run on PPU parts). Set false to force Triton for A/B
     # comparisons; shapes the JIT kernels do not cover fall back on their own.
     SGLANG_SAIL_STEP5_ATTN_CUDA = EnvBool(True)
+    # M890 Step5 fused SWA decode. Set false to use the FA3 fallback.
+    SGLANG_SAIL_STEP5_FUSED_SWA_DECODE = EnvBool(True)
+    # Opt-in M890 Step5 router fusion.
+    SGLANG_SAIL_STEP5_FUSED_ROUTER = EnvBool(False)
+    SGLANG_USE_STEP5_MEGA_GATE = EnvBool(True)
     # Once decode passes the sliding window, drop the SWA part of the prefill's
     # tree lock; its SWA KV becomes evictable rather than freed.
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBool(False)

@@ -306,6 +306,20 @@ def _ppu_decode_router_gemm_nt_bf16(
 #              (see _is_k_major_bf16_dense), behaviour is acblas
 #   error    - the kernel raised and we fell back; this is a DEFECT signal and
 #              must be 0 in a validation run
+def try_sail_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Reuse the opt-in dense path for projections outside LinearBase."""
+    if (
+        x.is_cuda
+        and _ppu_bf16_dense_enabled()
+        and _is_k_major_bf16_dense(x, weight, None)
+        and weight.shape[0] > 0
+    ):
+        return _ppu_bf16_dense_linear(x, weight)
+    return None
+
+
 def _ppu_bf16_dense_stats():
     return get_buffer(
         "sail_bf16_dense_stats", lambda: {"hit": 0, "fallback": 0, "error": 0}
@@ -1542,6 +1556,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         use_flashinfer_trtllm_moe: bool = False,
         use_deep_gemm: bool = False,
         use_flashinfer_cutlass: bool | None = None,
+        force_triton: bool = False,
     ):
         super().__init__()
         # The configured MoE runner of the layer this method is built for.
@@ -1559,6 +1574,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 "--moe-runner-backend aiter is batch-size dependent and cannot be "
                 "combined with --enable-deterministic-inference on gfx95"
             )
+        self.force_triton = force_triton
         self._cache_permute_indices = dict({})
         self.runner: Optional[MoeRunner] = None
         self._aiter_runner: Optional[MoeRunner] = None
@@ -2050,6 +2066,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
 
             backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+        elif self.force_triton:
+            backend = MoeRunnerBackend.TRITON
         elif self.use_deep_gemm:
             backend = MoeRunnerBackend.DEEP_GEMM
         elif _is_npu:

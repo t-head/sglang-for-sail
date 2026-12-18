@@ -10,14 +10,18 @@ import logging
 import re
 import weakref
 from collections.abc import Iterable, Mapping
-from functools import partial
+from contextlib import nullcontext
+from functools import cache, partial
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
 import torch
+from packaging.version import Version
 from torch import nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.activation import SiluClampAndMulOp
 from sglang.kernels.ops.attention.step5 import options as step5_options
 from sglang.kernels.ops.attention.step5.qknorm_rope import (
@@ -28,6 +32,7 @@ from sglang.kernels.ops.attention.step5.qknorm_rope import (
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.moe.step5_router_topk import Step5RouterTopKOp
 from sglang.kernels.spec import KernelBackend
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.step5 import (
     Step5Config,
     get_step5_position_padding,
@@ -44,6 +49,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.eplb.expert_location_updater import get_global_expert_location_updater
 from sglang.srt.layers.attention.step5.indexer import Step5Indexer
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
@@ -67,12 +73,21 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.mega_moe import forward_mega_moe_local_experts
+from sglang.srt.layers.moe.mega_moe import (
+    forward_mega_moe_local_experts,
+    mega_moe_mma_type,
+)
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmDeferredFinalizeOutput,
     finalize_flashinfer_trtllm_deferred_output,
 )
-from sglang.srt.layers.moe.topk import TopK, TopKOutput, TopKOutputFormat
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutput,
+    TopKOutputFormat,
+    build_precomputed_topk_output,
+    can_postprocess_precomputed_topk,
+)
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_moe_a2a_backend,
@@ -84,7 +99,11 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptNvFp4FusedMoEMethod,
 )
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -99,7 +118,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -119,6 +142,22 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils.device import is_sail
+
+# M890P BF16 NT GEMM tactics. Other geometries keep the configured linear op.
+# Each measured (rows, output columns) issues a single FP32 partial GEMM.
+_STEP5_SWIGLU_SPLITS = {
+    (4, 384): 8,
+    (8, 384): 8,
+    (16, 384): 8,
+    (32, 384): 4,
+    (64, 384): 8,
+    (128, 384): 4,
+    (32, 3456): 2,
+    (2048, 384): 2,
+    (4096, 384): 2,
+    (8135, 384): 2,
+    (8192, 384): 2,
+}
 
 
 class Step5MLP(nn.Module):
@@ -166,10 +205,70 @@ class Step5MLP(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Return BF16 partials for stage boundaries, or summed DP-local output."""
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        activation = self.act_fn(gate_up)
+        proj = self.gate_up_proj
+        splits = (
+            _STEP5_SWIGLU_SPLITS.get((hidden_states.shape[0], proj.weight.shape[0]))
+            if is_sail() and hidden_states.ndim == 2
+            else None
+        )
+        if (
+            splits is not None
+            and hidden_states.is_cuda
+            and torch.cuda.get_device_capability(hidden_states.device) == (8, 9)
+            and not torch.compiler.is_compiling()
+            and not get_forward().sp_active
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and get_bf16_gemm_backend().is_auto()
+            and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+            and get_fused_op_backend() is None
+            and type(proj.quant_method) is UnquantizedLinearMethod
+            and hidden_states.dtype == proj.weight.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and proj.weight.is_contiguous()
+            and proj.weight.shape[1] == hidden_states.shape[1] == 4096
+            and not (
+                proj._forward_hooks
+                or proj._forward_pre_hooks
+                or self.act_fn._forward_hooks
+                or self.act_fn._forward_pre_hooks
+            )
+        ):
+            from sglang.kernels.ops.activation.silu_clamp_and_mul_triton import (
+                step5_split_swiglu,
+            )
+
+            activation = step5_split_swiglu(
+                hidden_states, proj.weight, self.act_fn._limit, splits
+            )
+        else:
+            gate_up, _ = proj(hidden_states)
+            activation = self.act_fn(gate_up)
         output, _ = self.down_proj(activation)
         return output
+
+
+# DeepGEMM mega_gate_layout::kNumMaxTokens on PPU.
+_MEGA_GATE_MAX_TOKENS = 1 << 20
+
+
+@cache
+def _get_step5_mega_gate():
+    try:
+        import deep_gemm
+
+        # Earlier PPU builds expose the same symbol with sqrtsoftplus only.
+        if Version(version("deep-gemm")) >= Version("1.1.0+v1.1.0.ppu2.2.1"):
+            gate = getattr(deep_gemm, "bf16_mega_gate", None)
+            if gate is not None:
+                return gate
+    except ImportError:
+        pass
+    logging.getLogger(__name__).warning(
+        "Step5 Mega Gate requires DeepGEMM with PPU sigmoid routing support. "
+        "Using the existing Step5 router."
+    )
+    return None
 
 
 class Step5Router(nn.Module):
@@ -187,9 +286,27 @@ class Step5Router(nn.Module):
         allow_routed_experts_capture: bool = True,
         kernel_routing: bool = False,
         replicated_inputs: bool = False,
+        fused_gate: bool = False,
     ) -> None:
         super().__init__()
         self.kernel_routing = kernel_routing
+        self.mega_gate = None
+        if (
+            fused_gate
+            and envs.SGLANG_USE_STEP5_MEGA_GATE.get()
+            and is_sail()
+            and torch.cuda.get_device_capability() == (8, 9)
+            and (hidden_size, num_experts, top_k) == (4096, 352, 8)
+        ):
+            self.mega_gate = _get_step5_mega_gate()
+        self.routed_scaling_factor = routed_scaling_factor
+        self._mega_gate_routing_buffers = None
+        self.fused_gate = (
+            fused_gate
+            and envs.SGLANG_SAIL_STEP5_FUSED_ROUTER.get()
+            and is_sail()
+            and torch.cuda.get_device_capability() == (8, 9)
+        )
         self.gate = ReplicatedLinear(
             input_size=hidden_size,
             output_size=num_experts,
@@ -250,6 +367,99 @@ class Step5Router(nn.Module):
             gating_output, self.router_bias, num_token_non_padded=num_token_non_padded
         )
 
+    def _wait_for_expert_weights(self) -> None:
+        updater = get_global_expert_location_updater()
+        if updater is not None:
+            updater.set_current_layer_id(
+                self.topk.layer_id, is_nextn=self.topk.is_draft
+            )
+            updater.wait_gpu_stage()
+
+    def try_mega_gate(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: torch.Tensor | None,
+        *,
+        expert_rank: int,
+        num_local_experts: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return rank-local expert IDs and weights for MXFP4 pre-dispatch."""
+        gate = self.mega_gate
+        weight, bias = self.gate.weight, self.router_bias
+        exec_config = get_exec()
+        if (
+            gate is None
+            or not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or not 0 < hidden_states.shape[0] <= _MEGA_GATE_MAX_TOKENS
+            or hidden_states.shape[1] != 4096
+            or hidden_states.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+            or bias.dtype != torch.float32
+            or any(not t.is_contiguous() for t in (hidden_states, weight, bias))
+            or exec_config.deterministic.enable_deterministic_inference
+            or exec_config.features.enable_return_routed_experts
+            or exec_config.moe.enable_eplb
+            or exec_config.moe.enable_eplb_async
+            or exec_config.moe.init_expert_location != "trivial"
+            or exec_config.moe.expert_distribution_recorder_mode is not None
+            or not can_postprocess_precomputed_topk(self.topk.topk_config)
+        ):
+            return None
+
+        device = hidden_states.device
+        key = (device, expert_rank, num_local_experts)
+        cached = self._mega_gate_routing_buffers
+        if cached is None or cached[0] != key:
+            # Keep persistent routing tensors out of a graph's private pool.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            # Reuse row indices for small padded decode batches.
+            rows = torch.arange(128, device=device, dtype=torch.int32)
+            local_ids = (
+                torch.arange(weight.shape[0], device=device, dtype=torch.int32)
+                - expert_rank * num_local_experts
+            )
+            expert_map = torch.where(
+                (local_ids >= 0) & (local_ids < num_local_experts), local_ids, -1
+            ).unsqueeze(1)
+            logical_count = torch.ones_like(local_ids)
+            cached = self._mega_gate_routing_buffers = (
+                key,
+                rows,
+                expert_map,
+                logical_count,
+            )
+        _, rows, expert_map, logical_count = cached
+        mask = None
+        if num_token_non_padded is not None:
+            num_tokens = hidden_states.shape[0]
+            masks = get_forward().step5_mega_gate_masks
+            entry = masks.get(num_tokens) if masks is not None else None
+            if entry is not None and entry[0] is num_token_non_padded:
+                mask = entry[1]
+            else:
+                if num_tokens > rows.numel():
+                    rows = torch.arange(num_tokens, device=device, dtype=torch.int32)
+                mask = rows[:num_tokens] < num_token_non_padded
+                if masks is not None:
+                    masks[num_tokens] = (num_token_non_padded, mask)
+        self._wait_for_expert_weights()
+        return gate(
+            hidden_states,
+            weight,
+            num_topk=8,
+            use_shared_as_routed=False,
+            num_shared_experts=0,
+            routed_scaling_factor=self.routed_scaling_factor,
+            ep_rank=expert_rank,
+            scoring_func="sigmoid",
+            mask=mask,
+            bias=bias,
+            to_physical_map=expert_map,
+            logical_count=logical_count,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -257,6 +467,34 @@ class Step5Router(nn.Module):
         num_token_non_padded: torch.Tensor | None = None,
         expert_location_dispatch_info: ExpertLocationDispatchInfo | None = None,
     ) -> TopKOutput:
+        if (
+            self.fused_gate
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and 0 < hidden_states.shape[0] <= 128
+            and hidden_states.shape[1] == 4096
+            and self.gate.weight.is_contiguous()
+            and self.gate.weight.dtype == torch.bfloat16
+            and not get_exec().deterministic.enable_deterministic_inference
+            and expert_location_dispatch_info is None
+            and can_postprocess_precomputed_topk(self.topk.topk_config)
+        ):
+            from sglang.kernels.ops.moe.step5_router_topk_triton import (
+                step5_fused_router,
+            )
+
+            # TopK also registers the current layer and waits for any expert
+            # placement update before returning IDs to the MoE runner.
+            self._wait_for_expert_weights()
+            # The kernel masks the padded suffix itself before the capture and
+            # expert distribution hooks consume the selected IDs.
+            weights, ids = step5_fused_router(
+                hidden_states, self.gate.weight, self.router_bias, num_token_non_padded
+            )
+            return build_precomputed_topk_output(
+                weights, ids, self.topk.topk_config, self.topk.layer_id
+            )
         logits = self.compute_logits(hidden_states)
         return self.topk(
             hidden_states,
@@ -264,6 +502,28 @@ class Step5Router(nn.Module):
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
         )
+
+
+def _step5_810e_bf16_deep_gemm_available() -> bool:
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    if not (
+        envs.SGLANG_STEP5_810E_BF16_DEEPGEMM.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+    ):
+        return False
+
+    import deep_gemm
+
+    required = ["masked", "nopad"]
+    if envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get():
+        required.append("fused")
+        if not callable(getattr(deep_gemm, "moe_align_block_size", None)):
+            return False
+    return all(
+        callable(getattr(deep_gemm, f"m_grouped_gemm_bf16_bf16_bf16_nt_{op}", None))
+        for op in required
+    )
 
 
 def _step5_keep_bf16_experts(quant_config, prefix: str) -> bool:
@@ -488,6 +748,28 @@ class Step5MoE(nn.Module):
             and _step5_keep_bf16_experts(quant_config, f"{self.prefix}.experts")
         )
         self.bf16_trtllm = self.keep_bf16_experts and get_platform().is_sm100
+        self.bf16_deep_gemm = False
+        standard_810e = (
+            self.keep_bf16_experts
+            and is_sail()
+            and get_moe_a2a_backend().is_none()
+            and "ZW810E" in torch.cuda.get_device_name()
+            and (
+                get_moe_runner_backend().is_auto()
+                or get_moe_runner_backend().is_deep_gemm()
+            )
+        )
+        if standard_810e:
+            self.bf16_deep_gemm = _step5_810e_bf16_deep_gemm_available()
+        elif (
+            self.keep_bf16_experts and is_sail() and get_moe_a2a_backend().is_megamoe()
+        ):
+            from sglang.srt.layers import deep_gemm_wrapper
+
+            backend = get_moe_runner_backend()
+            self.bf16_deep_gemm = deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and (
+                backend.is_auto() or backend.is_deep_gemm()
+            )
         if self.bf16_trtllm:
             from flashinfer.fused_moe import core as fi_moe
 
@@ -518,6 +800,7 @@ class Step5MoE(nn.Module):
             prefix=self.prefix,
             kernel_routing=self.kernel_routing,
             replicated_inputs=self.use_mega_moe or self.attn_dp_size > 1,
+            fused_gate=self.use_mega_moe,
         )
         self.share_expert = Step5MLP(
             role="shared",
@@ -536,6 +819,8 @@ class Step5MoE(nn.Module):
             # and the global runner elsewhere; they never route to CUTLASS.
             quant_method = UnquantizedFusedMoEMethod(
                 use_flashinfer_trtllm_moe=self.bf16_trtllm,
+                use_deep_gemm=self.bf16_deep_gemm,
+                force_triton=standard_810e and not self.bf16_deep_gemm,
                 use_flashinfer_cutlass=False,
             )
         elif isinstance(quant_config, Fp8Config):
@@ -590,6 +875,10 @@ class Step5MoE(nn.Module):
             silu_clamp_mode="post",
             fc1_output_dtype="bf16",
         )
+        if standard_810e and self.bf16_deep_gemm:
+            # NONE registers a fused op that would bypass masked decode.
+            # Prefill explicitly invokes the fused op in _forward_standard_experts.
+            quant_method.runner.fused_func = None
         weight = self.router.gate.weight
         self.use_allreduce_dp_gather = (
             weight.is_cuda
@@ -631,6 +920,8 @@ class Step5MoE(nn.Module):
                 layer_id,
                 "flashinfer_trtllm"
                 if self.bf16_trtllm
+                else quant_method.runner.runner_backend.value
+                if standard_810e
                 else get_moe_runner_backend().value,
             )
         # DP shared reduction must finish before the in-place gather.
@@ -643,6 +934,39 @@ class Step5MoE(nn.Module):
         )
         self.dp_alt_stream = get_stream("alt") if self.use_allreduce_dp_gather else None
         self.dp_overlap_max_rows = 128
+
+    def _forward_standard_experts(self, hidden_states, topk, forward_batch):
+        # Target verification is an extend mode but belongs to decode. Keep
+        # it on the masked runner, including during graph capture.
+        if not self.bf16_deep_gemm or (
+            forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+        ):
+            return self.experts(hidden_states, topk)
+
+        from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
+            fused_experts_none_to_deep_gemm,
+        )
+        from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+
+        # BF16 layers use StandardDispatcher even under MegaMoE. Map global
+        # expert IDs to local IDs before the fused gather + gate/up GEMM.
+        experts = self.experts
+        dispatch = experts.dispatcher.dispatch(
+            hidden_states=hidden_states, topk_output=topk
+        )
+        combined = fused_experts_none_to_deep_gemm(
+            dispatch,
+            DeepGemmMoeQuantInfo(
+                w13_weight=experts.w13_weight, w2_weight=experts.w2_weight
+            ),
+            experts.moe_runner_config,
+        )
+        return experts.dispatcher.combine(combine_input=combined)
 
     def _can_use_allreduce_dp_gather(self, gathered, forward_batch):
         comm = get_parallel().tp_group.ca_comm
@@ -709,22 +1033,47 @@ class Step5MoE(nn.Module):
         # Every EP rank sees the same gathered rows. MegaMoE consumes global
         # expert IDs and filters to this rank's experts; ordinary runners use
         # StandardDispatcher. Both return partials for the single reduction below.
-        topk = self.router(gathered)
         if self.use_mega_moe:
-            routed = forward_mega_moe_local_experts(
-                self.experts,
-                gathered,
-                topk.topk_ids,
-                topk.topk_weights,
-                group=parallel.moe_tp_group.device_group,
-                activation_clamp=self.swiglu_limit,
-            )
+            routed = self._forward_mega_moe(gathered)
         else:
-            routed = self.experts(gathered, topk)
+            routed = self._forward_standard_experts(
+                gathered, self.router(gathered), forward_batch
+            )
         routed = tensor_model_parallel_all_reduce(routed)
         local = torch.empty_like(hidden_states)
         dp_scatter(local, routed, forward_batch, fuse_zero_copy=use_all_reduce)
         return local
+
+    def _forward_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        num_token_non_padded: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        local_routes = None
+        if (
+            self.router.mega_gate is not None
+            and mega_moe_mma_type(self.experts) == "mxf4xmxf4"
+        ):
+            local_routes = self.router.try_mega_gate(
+                hidden_states,
+                num_token_non_padded,
+                expert_rank=self.experts._expert_storage_rank,
+                num_local_experts=self.experts.num_local_experts,
+            )
+        if local_routes is None:
+            topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
+            ids, weights = topk.topk_ids, topk.topk_weights
+        else:
+            ids, weights = local_routes
+        return forward_mega_moe_local_experts(
+            self.experts,
+            hidden_states,
+            ids,
+            weights,
+            group=get_parallel().moe_tp_group.device_group,
+            activation_clamp=self.swiglu_limit,
+            expert_ids_are_local=local_routes is not None,
+        )
 
     def forward(
         self,
@@ -754,25 +1103,50 @@ class Step5MoE(nn.Module):
             hidden_states.record_stream(self.alt_stream)
         else:
             shared_output = self.share_expert(hidden_states)
-        topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
         if self.use_mega_moe:
-            routed_output = forward_mega_moe_local_experts(
-                self.experts,
-                hidden_states,
-                topk.topk_ids,
-                topk.topk_weights,
-                group=get_parallel().moe_tp_group.device_group,
-                activation_clamp=self.swiglu_limit,
-            )
-        elif (
-            self.fuse_shared_finalize
-            and hidden_states.dtype == torch.bfloat16
-            and get_moe_runner_backend().value
-            in ("flashinfer_trtllm_routed", "flashinfer_trtllm")
-        ):
-            routed_output = self.experts.forward_deferred_finalize(hidden_states, topk)
+            # In eager replicated forwards the host already knows when all rows
+            # are real. Graph replay needs the device bound, even if capture
+            # happened on an unpadded batch.
+            if (
+                num_token_non_padded is not None
+                and forward_batch is not None
+                and forward_batch.forward_mode
+                in (
+                    ForwardMode.EXTEND,
+                    ForwardMode.DECODE,
+                    ForwardMode.TARGET_VERIFY,
+                )
+                and not forward_batch.attn_tp_sequence_sharded
+                and get_parallel().attn_cp_size == 1
+                and forward_batch.global_num_token_non_padded_cpu
+                == hidden_states.shape[0]
+                and forward_batch.num_token_non_padded is num_token_non_padded
+                and forward_batch._forward_num_tokens() == hidden_states.shape[0]
+                and (
+                    forward_batch.global_num_tokens_cpu is None
+                    or min(forward_batch.global_num_tokens_cpu)
+                    >= hidden_states.shape[0]
+                )
+                and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                num_token_non_padded = None
+            routed_output = self._forward_mega_moe(hidden_states, num_token_non_padded)
         else:
-            routed_output = self.experts(hidden_states, topk)
+            topk = self.router(hidden_states, num_token_non_padded=num_token_non_padded)
+            if (
+                self.fuse_shared_finalize
+                and hidden_states.dtype == torch.bfloat16
+                and get_moe_runner_backend().value
+                in ("flashinfer_trtllm_routed", "flashinfer_trtllm")
+            ):
+                routed_output = self.experts.forward_deferred_finalize(
+                    hidden_states, topk
+                )
+            else:
+                routed_output = self._forward_standard_experts(
+                    hidden_states, topk, forward_batch
+                )
         if overlap:
             with torch.cuda.stream(self.alt_stream):
                 shared_output = self.share_expert(hidden_states)
@@ -1074,7 +1448,16 @@ class Step5Attention(nn.Module):
             not self.is_dsa
             # TODO(yhyang201): frozen SGLANG_OPT_STEP5_SWA_FA4_GATE_EPILOGUE; prune dead paths.
             and step5_options.SWA_FA4_GATE_EPILOGUE
-            and backend.supports_swa_head_gate()
+            and (
+                backend.supports_swa_head_gate()
+                or (
+                    getattr(backend, "ppu_swa_decode", False)
+                    and (
+                        forward_batch.forward_mode.is_decode()
+                        or forward_batch.forward_mode.is_target_verify()
+                    )
+                )
+            )
         )
         use_dsa_gate_epilogue = (
             self.is_dsa
@@ -1082,8 +1465,10 @@ class Step5Attention(nn.Module):
             and not get_exec().deterministic.enable_deterministic_inference
             # TODO(yhyang201): frozen SGLANG_OPT_STEP5_HEAD_GATE; prune dead paths.
             and step5_options.HEAD_GATE
-            and forward_batch.forward_mode.is_target_verify()
-            and hidden_states.shape[0] == 4
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
             and hidden_states.dtype == torch.bfloat16
             and backend.supports_dsa_head_gate()
         )
@@ -1603,12 +1988,23 @@ class Step5Model(nn.Module):
                 .attn_boundary.from_pp(pp_proxy_tensors, forward_batch)
                 .bfloat16()
             )
-        for layer_id in range(self.start_layer, self.end_layer):
-            hidden_states = self.layers[layer_id](
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
+        share_gate_mask = is_sail() and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+        )
+        mask_scope = (
+            get_forward().scoped(step5_mega_gate_masks={})
+            if share_gate_mask
+            else nullcontext()
+        )
+        with mask_scope:
+            for layer_id in range(self.start_layer, self.end_layer):
+                hidden_states = self.layers[layer_id](
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         # Final norm and MTP capture consume the materialized BF16 residual sum.
@@ -1671,7 +2067,7 @@ class Step5ForCausalLM(nn.Module):
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(
-            config, valid_vocab_size=valid_vocab_size
+            config, valid_vocab_size=valid_vocab_size, use_sail_deepgemm_lm_head=True
         )
 
     @property
@@ -1794,6 +2190,15 @@ class Step5ForCausalLM(nn.Module):
             },
         }
 
+        from sglang.srt.layers.moe.mega_moe_sm80 import (
+            Sm80Int8ExpertCheckpointValidator,
+        )
+
+        int8_validator = Sm80Int8ExpertCheckpointValidator(
+            self.named_modules()
+            if is_sail() and get_moe_a2a_backend().is_megamoe()
+            else ()
+        )
         params_dict = dict(self.named_parameters())
         config = self.config
         # Expand actual parameters into external shards to detect partial QKV/MLP loads.
@@ -1948,7 +2353,9 @@ class Step5ForCausalLM(nn.Module):
                         )
                     seen.add(generated_scale)
                 for expert_id in range(config.moe_num_experts):
-                    weight = loaded_weight[expert_id]
+                    weight = int8_validator.validate(
+                        name, loaded_weight[expert_id], expert_id, shard_id
+                    )
                     if quantize_bf16:
                         local_id = experts._map_global_expert_id_to_local_expert_id(
                             expert_id
@@ -2004,6 +2411,7 @@ class Step5ForCausalLM(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
 
+        int8_validator.finish()
         missing = expected - seen
         if missing and not getattr(self, "_checkpoint_loaded", False):
             for target, shards in fused_shards.items():
