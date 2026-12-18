@@ -827,6 +827,7 @@ def step5_dsa_select_blocks(
     use_deepselect: bool,
     topk_lengths: torch.Tensor | None,
     topk_ids: torch.Tensor | None,
+    ppu_selector=None,
     topk_size: int,
     region_size: int,
 ) -> None:
@@ -844,7 +845,16 @@ def step5_dsa_select_blocks(
                 region_size=region_size,
             )
             scores = indexer_logits[: end - start]
-            if is_ppu_device(scores.device):
+            if ppu_selector is not None:
+                from sglang.kernels.ops.attention.step5.selection_ppu import (
+                    step5_select_regions_ppu,
+                )
+
+                selected = step5_select_regions_ppu(
+                    scores, history_lengths=topk_lengths[rows], workspace=ppu_selector
+                )
+                topk_ids[: end - start].copy_(selected[:, :topk_size])
+            elif is_ppu_device(scores.device):
                 # Invalid columns have -inf scores. The packer filters them by
                 # history length and restores the current region separately.
                 topk_ids[: end - start].copy_(

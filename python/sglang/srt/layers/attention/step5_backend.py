@@ -233,6 +233,7 @@ class Step5SelectionWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     indexer_logits: torch.Tensor
     ids: torch.Tensor
     tiles: tuple[tuple[int, int], ...]
+    ppu_selector: object | None = None
     use_deepselect: bool = False
     topk_lengths: torch.Tensor | None = None
     topk_ids: torch.Tensor | None = None
@@ -256,7 +257,28 @@ class Step5SelectionWorkspace(msgspec.Struct, frozen=True, kw_only=True):
             if score_width > deepselect_score_width(max_score_width):
                 raise ValueError("Step5 score width exceeds the request capacity")
         capacity = min(rows, STEP5_SCORE_WORKSPACE_ELEMENTS // max(score_width, 1))
+        ppu_selector = None
+        if (
+            use_deepselect
+            and capacity
+            and topk == 512
+            and region_size == 8
+            and is_sail()
+        ):
+            from sglang.kernels.ops.attention.step5.selection_ppu import (
+                allocate_step5_ppu_selector_workspace,
+                can_use_step5_selection_ppu,
+            )
+
+            ppu_selector = allocate_step5_ppu_selector_workspace(
+                rows=capacity, width=score_width, device=device
+            )
+            if not ppu_selector.deepselect and not can_use_step5_selection_ppu(
+                ppu_selector.history
+            ):
+                ppu_selector = None
         workspace = cls(
+            ppu_selector=ppu_selector,
             packed=torch.empty((rows, topk + 1), dtype=torch.int64, device=device),
             counts=torch.empty(rows, dtype=torch.int32, device=device),
             lengths=torch.empty(rows, dtype=torch.int32, device=device),
@@ -304,6 +326,7 @@ class Step5SelectionWorkspace(msgspec.Struct, frozen=True, kw_only=True):
             indexer_logits=self.indexer_logits[:capacity],
             ids=self.ids[:capacity],
             use_deepselect=self.use_deepselect,
+            ppu_selector=self.ppu_selector,
             topk_lengths=topk_lengths,
             topk_ids=self.topk_ids[:capacity] if self.use_deepselect else None,
             tiles=self._tiles(rows=rows, capacity=capacity),

@@ -262,6 +262,7 @@ class Step5Indexer(nn.Module):
             use_deepselect=workspace.use_deepselect,
             topk_lengths=workspace.topk_lengths,
             topk_ids=workspace.topk_ids,
+            ppu_selector=workspace.ppu_selector,
             topk_size=self.topk,
             region_size=self.region_size,
         )
