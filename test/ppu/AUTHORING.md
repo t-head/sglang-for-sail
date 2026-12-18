@@ -96,7 +96,7 @@ hardware-specific quantized precisions:
   810E layouts (`2x16` devices) remain catalog-only until multi-node 810E CI runners
   are onboarded.
 - A variant backed by a local-only quantized checkpoint that is not published yet (for
-  example, Qwen4-35B-A3B MXFP4-FP8) must set `requires_assets_map: true`. Runtime
+  example, Kimi-K3 INT4-W4A16) must set `requires_assets_map: true`. Runtime
   `resolve_recipe` then fails with a clear error unless every effective asset name is
   provided through `--assets-map`; static catalog expansion still resolves without a map.
 - A single model recipe YAML can host `bf16` and multiple quantized variants across both
