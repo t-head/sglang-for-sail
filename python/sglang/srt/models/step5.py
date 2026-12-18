@@ -492,6 +492,28 @@ class Step5Router(nn.Module):
         )
 
 
+def _step5_810e_bf16_deep_gemm_available() -> bool:
+    from sglang.srt.layers import deep_gemm_wrapper
+
+    if not (
+        envs.SGLANG_STEP5_810E_BF16_DEEPGEMM.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+    ):
+        return False
+
+    import deep_gemm
+
+    required = ["masked", "nopad"]
+    if envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get():
+        required.append("fused")
+        if not callable(getattr(deep_gemm, "moe_align_block_size", None)):
+            return False
+    return all(
+        callable(getattr(deep_gemm, f"m_grouped_gemm_bf16_bf16_bf16_nt_{op}", None))
+        for op in required
+    )
+
+
 def _step5_keep_bf16_experts(quant_config, prefix: str) -> bool:
     if quant_config is None:
         return True
@@ -715,7 +737,19 @@ class Step5MoE(nn.Module):
         )
         self.bf16_trtllm = self.keep_bf16_experts and get_platform().is_sm100
         self.bf16_deep_gemm = False
-        if self.keep_bf16_experts and is_sail() and get_moe_a2a_backend().is_megamoe():
+        standard_810e = (
+            self.keep_bf16_experts
+            and is_sail()
+            and get_moe_a2a_backend().is_none()
+            and "ZW810E" in torch.cuda.get_device_name()
+            and (
+                get_moe_runner_backend().is_auto()
+                or get_moe_runner_backend().is_deep_gemm()
+            )
+        )
+        if standard_810e:
+            self.bf16_deep_gemm = _step5_810e_bf16_deep_gemm_available()
+        elif self.keep_bf16_experts and is_sail() and get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers import deep_gemm_wrapper
 
             backend = get_moe_runner_backend()
@@ -771,6 +805,7 @@ class Step5MoE(nn.Module):
             quant_method = UnquantizedFusedMoEMethod(
                 use_flashinfer_trtllm_moe=self.bf16_trtllm,
                 use_deep_gemm=self.bf16_deep_gemm,
+                force_triton=standard_810e and not self.bf16_deep_gemm,
                 use_flashinfer_cutlass=False,
             )
         elif isinstance(quant_config, Fp8Config):
@@ -825,6 +860,10 @@ class Step5MoE(nn.Module):
             silu_clamp_mode="post",
             fc1_output_dtype="bf16",
         )
+        if standard_810e and self.bf16_deep_gemm:
+            # NONE registers a fused op that would bypass masked decode.
+            # Prefill explicitly invokes the fused op in _forward_standard_experts.
+            quant_method.runner.fused_func = None
         weight = self.router.gate.weight
         self.use_allreduce_dp_gather = (
             weight.is_cuda
@@ -866,6 +905,8 @@ class Step5MoE(nn.Module):
                 layer_id,
                 "flashinfer_trtllm"
                 if self.bf16_trtllm
+                else quant_method.runner.runner_backend.value
+                if standard_810e
                 else get_moe_runner_backend().value,
             )
         # DP shared reduction must finish before the in-place gather.

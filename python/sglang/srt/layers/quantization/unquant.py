@@ -728,6 +728,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         use_flashinfer_trtllm_moe: bool = False,
         use_deep_gemm: bool = False,
         use_flashinfer_cutlass: bool | None = None,
+        force_triton: bool = False,
     ):
         super().__init__()
         self.use_flashinfer_cutlass = (
@@ -739,6 +740,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self.with_bias = False
         self.use_flashinfer_trtllm_moe = use_flashinfer_trtllm_moe
         self.use_deep_gemm = use_deep_gemm
+        self.force_triton = force_triton
         self._cache_permute_indices = dict({})
         # Set by process_weights_after_loading when w13 rows are permuted to
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
@@ -1124,6 +1126,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
 
             backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+        elif self.force_triton:
+            backend = MoeRunnerBackend.TRITON
         elif self.use_deep_gemm:
             backend = MoeRunnerBackend.DEEP_GEMM
         elif self.use_triton_kernels:
