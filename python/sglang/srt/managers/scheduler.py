@@ -2128,23 +2128,17 @@ class Scheduler(
 
         rank_consensus_checker.shutdown()
 
-    def run_event_loop(self) -> None:
-        """Run the scheduler's event loop.
-
-        The event loop blocks until shutdown.
-        """
-        # Engine init (graph capture, warmups) is done; from here on any
-        # Triton kernel device-load is a lazy first-use at serving time.
-        triton_load_watch.install()
-        triton_load_watch.mark_serving_started()
-
-        if use_mlx():
-            # MLX overlap uses mx.async_eval for CPU/GPU overlap,
-            # not PyTorch MPS streams.
-            self.metrics_reporter.start_scheduler_time_accounting()
-            dispatch_event_loop(self)
+    def prepare_event_loop(self) -> None:
+        """Finish stream setup and startup warmups before reporting readiness."""
+        if getattr(self, "_event_loop_prepared", False):
             return
+        # Install diagnostics now, but only arm them after startup kernels.
+        triton_load_watch.install()
+        if not use_mlx():
+            self._prepare_torch_event_loop()
+        self._event_loop_prepared = True
 
+    def _prepare_torch_event_loop(self) -> None:
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
         elif (is_cuda() or _is_hip) and (
@@ -2163,7 +2157,66 @@ class Scheduler(
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
+        from sglang.srt.model_executor.swa_page_clear_warmup import (
+            prewarm_dsv41_swa_page_clear,
+        )
+        from sglang.srt.models.deepseek_v4_mega_mhc_warmup import prewarm_dsv41_mega_mhc
+        from sglang.srt.models.deepseek_v4_router_warmup import prewarm_dsv41_router
+        from sglang.srt.models.deepseek_v4_tf32_warmup import (
+            dsv41_prefill_warmup_enabled,
+            prewarm_dsv41_tf32,
+        )
+
+        if not dsv41_prefill_warmup_enabled():
+            return
+        runner = self.tp_worker.model_runner
+        config = getattr(runner.model, "config", None)
+        if runner.is_draft_worker or getattr(config, "model_type", None) != "deepseek_v41":
+            return
+        stream = (
+            self.forward_stream
+            if self.enable_overlap or get_parallel().pp_size > 1
+            else self.schedule_stream
+        )
+        prewarm_dsv41_router(
+            model=runner.model,
+            chunk_size=self.chunked_prefill_size,
+            is_mixed_chunk=self.is_mixed_chunk,
+            page_size=self.page_size,
+            stream=stream,
+        )
+        prewarm_dsv41_tf32(
+            model=runner.model,
+            chunk_size=self.chunked_prefill_size,
+            is_mixed_chunk=self.is_mixed_chunk,
+            page_size=self.page_size,
+            stream=stream,
+        )
+        prewarm_dsv41_mega_mhc(
+            model=runner.model,
+            chunk_size=self.chunked_prefill_size,
+            is_mixed_chunk=self.is_mixed_chunk,
+            page_size=self.page_size,
+            stream=stream,
+        )
         with self.device_module.StreamContext(self.schedule_stream):
+            prewarm_dsv41_swa_page_clear(
+                allocator=self.token_to_kv_pool_allocator,
+                request_pool=self.req_to_token_pool,
+                stream=self.schedule_stream,
+            )
+
+    def run_event_loop(self) -> None:
+        """Run the scheduler's event loop until shutdown."""
+        self.prepare_event_loop()
+        # MLX overlap uses mx.async_eval and does not enter a PyTorch stream.
+        stream_context = (
+            nullcontext()
+            if use_mlx()
+            else self.device_module.StreamContext(self.schedule_stream)
+        )
+        with stream_context:
+            triton_load_watch.mark_serving_started()
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
 
@@ -7172,11 +7225,12 @@ def run_scheduler_process(
     try:
         scheduler = Scheduler(server_args, port_args)
 
-        # Send initialization info back to the parent process
-        pipe_writer.send(scheduler.get_init_info())
-
         # Build host mirror for EPLB async expert weight updates
         scheduler.tp_worker.model_runner.build_eplb_async_host_mirror()
+
+        # The parent may submit its first request as soon as this pipe is ready.
+        scheduler.prepare_event_loop()
+        pipe_writer.send(scheduler.get_init_info())
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
