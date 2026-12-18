@@ -5,7 +5,9 @@ ppu:
   assets: {model: minimax-m3.1-flash-fp8, tokenizer: minimax-m3.1-flash-fp8}
   hf_model_id: T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
-  external_env: [DG_MEGAMOE_SCATTER_WAIT]
+  external_env:
+    - DG_MEGAMOE_SCATTER_WAIT
+    - TORCHINDUCTOR_WORKER_START
 model:
   model_id: MiniMaxAI/MiniMax-M3.1-Flash
   base_args: []
@@ -53,6 +55,7 @@ variants:
       - --moe-a2a-backend
       - megamoe
     extra_env:
+      TORCHINDUCTOR_WORKER_START: spawn
       SGLANG_SYNC_TOKEN_IDS_ACROSS_TP: "1"
       SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "32768"
   # Doc 2.1.2 Zhenwu M890 FP8-Channelwise Decode: DP8 + EP8 + DSPARK
@@ -150,6 +153,7 @@ variants:
       - --chunked-prefill-size
       - "32768"
     extra_env:
+      TORCHINDUCTOR_WORKER_START: spawn
       SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED: "1"
       SGLANG_SYNC_TOKEN_IDS_ACROSS_TP: "1"
   # Doc 3.1.2 Zhenwu 810E W8A8-INT8 Decode: DP2 + EP8 + DSPARK (MegaMoE)
@@ -210,5 +214,5 @@ variants:
       DG_MEGAMOE_SCATTER_WAIT: "1"
 notes:
   - MiniMax-M3.1-Flash best-practice doc 2.1.1/2.1.2 Zhenwu M890 FP8-Channelwise Prefill/Decode and 3.1.1/3.1.2 Zhenwu 810E W8A8-INT8 Prefill/Decode are synced as variants; see MiniMax-M3.1-Flash-pd-fp8.yaml and MiniMax-M3.1-Flash-pd-w8a8.yaml for PD disaggregation.
-  - Removed from the doc per schema; --model-path/--host/--port/--disable-radix-cache, SGLANG_WARMUP_TIMEOUT, and the disallowed-prefix env var TORCHINDUCTOR_WORKER_START=spawn.
+  - Model paths, endpoints, cache settings and warmup timeouts are controlled outside the recipe.
   - DG_MEGAMOE_SCATTER_WAIT is an external env var and is declared in ppu.external_env.

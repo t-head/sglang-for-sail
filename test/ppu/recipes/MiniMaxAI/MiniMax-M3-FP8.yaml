@@ -2,6 +2,7 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
+  external_env: [TORCHINDUCTOR_WORKER_START]
   assets: {model: minimax-m3-fp8, tokenizer: minimax-m3-fp8}
   hf_model_id: T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: minimax_m3_fp8
@@ -36,6 +37,8 @@ variants:
   # Doc 2.2.2 Zhenwu M890 FP8-Channelwise Decode TP8
   default:
     precision: fp8
+    extra_env:
+      TORCHINDUCTOR_WORKER_START: spawn
   # Doc 2.2.1 Zhenwu M890 FP8-Channelwise Prefill TP8
   fp8_prefill:
     precision: fp8
@@ -44,6 +47,8 @@ variants:
     extra_args:
       - --cuda-graph-max-bs-decode
       - "16"
+    extra_env:
+      TORCHINDUCTOR_WORKER_START: spawn
   # Doc 2.2.2 Zhenwu M890 FP8-Channelwise Decode TP8 + AttnDP8 + EP8
   fp8_decode_ep:
     precision: fp8
@@ -70,6 +75,7 @@ variants:
 
 presets:
   light_perf_prefill:
+    remove_env: [TORCHINDUCTOR_WORKER_START]
     hardware: zhenwu_m890
     variants: [default]
     remove_args:
@@ -83,6 +89,7 @@ presets:
       - "106496"
 
   light_perf_decode:
+    remove_env: [TORCHINDUCTOR_WORKER_START]
     hardware: zhenwu_m890
     variants: [default]
     remove_args:

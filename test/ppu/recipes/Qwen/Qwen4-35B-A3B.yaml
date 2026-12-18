@@ -123,3 +123,4 @@ notes:
   - The doc's M890 data comes from a local MXFP4-FP8 quantized artifact (not yet uploaded to shared storage); the default variant requires a local --assets-map entry for qwen4-35b-a3b-mxfp4-fp8 and fails clearly at runtime without it.
   - Before loading, the config.json architecture tag must be relabeled from qwen4_moe to qwen4_exp (applies to both BF16 and FP8 weights).
   - The NVIDIA H200 comparison case in doc chapter 4 is outside the Zhenwu hardware schema and is recorded for reference only.
+  - Removed from the doc per schema; --model-path/--host/--port/--disable-radix-cache, cache-path env vars, CUDA_VISIBLE_DEVICES, and the MAX_SIZE/MTP_ARGS shell variables (inlined as literal values).

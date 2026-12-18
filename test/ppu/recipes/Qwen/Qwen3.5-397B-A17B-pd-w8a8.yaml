@@ -141,3 +141,4 @@ presets:
       SGLANG_HOST_IP: "{kv_ip}"
 notes:
   - Doc 3.1.3 Zhenwu 810E W8A8-INT8 PD disaggregation (Prefill 8 devices TP8 / Decode 16 devices TP16+AttnDP8). The doc does not specify KV placeholders explicitly; they are filled in per schema.
+  - Removed from the doc per schema; CUDA_VISIBLE_DEVICES.

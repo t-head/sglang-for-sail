@@ -2,6 +2,7 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
+  external_env: [SAIL_SGL_DEEPEP_ICN]
   assets: {model: qwen3.5-397b-a17b-fp8, tokenizer: qwen3.5-397b-a17b-fp8}
   hf_model_id: T-HEAD/Qwen3.5-397B-A17B-FP8-Channelwise
   served_name: qwen3.5-397b-a17b-fp8
@@ -60,6 +61,7 @@ presets:
       - --speculative-draft-attention-backend
       - triton
     env:
+      SAIL_SGL_DEEPEP_ICN: "1"
       MC_NUM_QP_PER_EP: "4"
       MC_TE_METRIC: "1"
       MC_LOG_LEVEL: TRACE
@@ -120,6 +122,7 @@ presets:
       - --disaggregation-ib-device
       - "{ib_devices}"
     env:
+      SAIL_SGL_DEEPEP_ICN: "1"
       MC_NUM_QP_PER_EP: "4"
       MC_TE_METRIC: "1"
       MC_LOG_LEVEL: TRACE
@@ -129,3 +132,4 @@ presets:
       SGLANG_HOST_IP: "{kv_ip}"
 notes:
   - Doc 2.2.3 Zhenwu M890 FP8-Channelwise PD disaggregation (Prefill TP8 / Decode TP8+AttnDP8+EP). The doc does not specify KV placeholders explicitly; they are filled in per schema.
+  - The launcher controls CUDA_VISIBLE_DEVICES and HF_HUB_OFFLINE.

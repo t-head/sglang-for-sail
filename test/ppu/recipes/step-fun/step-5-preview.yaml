@@ -142,16 +142,17 @@ presets:
     env: *disable_precompile
   decode:
     hardware: zhenwu_m890
-    tp: 8
-    select:
-      features:
-        spec_decoding: true
+    variants: [default]
+    # Doc 1.2.3.2. Only the MXFP4 throughput benchmark simulates acceptance.
+    env:
+      SGLANG_SIMULATE_ACC_LEN: "2.76"
+      SGLANG_SIMULATE_ACC_METHOD: match-expected
+      SGLANG_SIMULATE_ACC_TOKEN_MODE: real-draft-token
 notes: >-
   Zhenwu M890 single-node serving with MXFP4-FP8 or FP8-Channelwise weights.
   The runner controls cache selection for accuracy and performance runs.
   M890 decode uses TP8 + EP8 with multi-layer EAGLE. Zhenwu 810E uses
   the W8A8-INT8 baseline with TP16 + EP16 and multi-layer EAGLE for
-  both prefill and decode. For MXFP4 throughput
-  simulation, set SGLANG_SIMULATE_ACC_LEN=2.76,
-  SGLANG_SIMULATE_ACC_METHOD=match-expected, and
-  SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token in the launch environment.
+  both prefill and decode. Select the decode preset only for the M890
+  MXFP4 throughput benchmark. For accuracy and normal decoding use the
+  baseline with SGLANG_SIMULATE_ACC_* unset in the launch environment.

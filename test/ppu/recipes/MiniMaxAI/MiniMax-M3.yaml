@@ -2,6 +2,7 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
+  external_env: [TORCHINDUCTOR_WORKER_START]
   assets: {model: minimax-m3-mxfp4-fp8, tokenizer: minimax-m3-mxfp4-fp8}
   hf_model_id: T-HEAD/MiniMax-M3-MXFP4-FP8
   golden_model_key: minimax_m3_mxfp4_fp8
@@ -39,6 +40,8 @@ variants:
       - "128"
       - --kv-cache-dtype
       - fp8_e4m3
+    extra_env:
+      TORCHINDUCTOR_WORKER_START: spawn
   # Doc 2.1.1 Zhenwu M890 MXFP4-FP8 Prefill TP8
   mxfp4_prefill:
     precision: mxfp4_fp8
@@ -71,6 +74,8 @@ variants:
       - "128"
       - --kv-cache-dtype
       - fp8_e4m3
+    extra_env:
+      TORCHINDUCTOR_WORKER_START: spawn
   # Doc 2.1.2 Zhenwu M890 MXFP4-FP8 Decode TP8 + AttnDP8 + EP8
   mxfp4_decode_ep:
     precision: mxfp4_fp8
@@ -239,6 +244,7 @@ variants:
       SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
 presets:
   light_perf_prefill:
+    remove_env: [TORCHINDUCTOR_WORKER_START]
     hardware: zhenwu_m890
     variants: [default]
     remove_args:
@@ -252,6 +258,7 @@ presets:
       - "106496"
 
   light_perf_decode:
+    remove_env: [TORCHINDUCTOR_WORKER_START]
     hardware: zhenwu_m890
     variants: [default]
     remove_args:
@@ -263,16 +270,6 @@ presets:
       - disabled
       - --max-total-tokens
       - "360448"
-  dp_ep_low_latency:
-    hardware: zhenwu_810e
-    variants: [w8a8_810e]
-    args:
-      - --ep-size
-      - "16"
-      - --mem-fraction-static
-      - "0.8"
-      - --attn-dp-size
-      - "16"
 notes:
   - The PD disaggregation cases in doc 2.1.3 / 2.2.3 / 3.1.3 are split into MiniMax-M3-pd-mxfp4.yaml / MiniMax-M3-pd-fp8.yaml / MiniMax-M3-pd-w8a8.yaml (a single file allows only one pd_prefill/pd_decode pair).
   - The doc lists BF16 weights without a corresponding server case, so no bf16 variant is registered.

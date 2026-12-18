@@ -162,7 +162,7 @@ def cluster_topology(
         )
         and type(nodes) is int
         and nodes >= 2
-        and devices_per_node == 8
+        and devices_per_node in {8, 16}
         and nodes * devices_per_node == total_width
     ):
         return (nodes, devices_per_node)

@@ -77,7 +77,7 @@ _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
 _810E_PRECISION_RE = re.compile(
-    r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16)$"
+    r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16|int4_w4a16)$"
 )
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
@@ -213,7 +213,16 @@ _CREDENTIAL_ENV_RE = re.compile(
     re.I,
 )
 EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
-EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
+EXTERNAL_ENV_EXACT = frozenset(
+    {
+        "DEEPEP_COMBINE_TOKEN_BALANCED",
+        "DEEPEP_NUM_MAX_ICN_PEERS",
+        "SAIL_SGL_DEEPEP_ICN",
+        "SGLANG_NSA_DUAL_STREAM",
+        "TORCHINDUCTOR_WORKER_START",
+        "TRITON_PRINT_AUTOTUNING",
+    }
+)
 JSON_FLAGS = frozenset(
     {
         "--attention-config",
@@ -715,8 +724,8 @@ def _validate_hardware_precision(
     elif hardware == "zhenwu_810e":
         if not _810E_PRECISION_RE.fullmatch(prec):
             raise ValidationError(
-                f"{context}: hardware 'zhenwu_810e' only allows bf16 or quantized int8 "
-                f"and mxfp4_w4a16 variants, got {prec!r}"
+                f"{context}: hardware 'zhenwu_810e' only allows bf16 or quantized int8, "
+                f"mxfp4_w4a16, and int4_w4a16 variants, got {prec!r}"
             )
 
 
@@ -779,9 +788,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node" and (nodes < 2 or devices != 8):
+    if kind == "multi_node" and (nodes < 2 or devices not in {8, 16}):
         raise ValidationError(
-            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node == 8"
+            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node in (8, 16)"
         )
     if kind == "multi_node_ep" and nodes < 2:
         raise ValidationError(
@@ -2619,6 +2628,8 @@ def _resolve_recipe_from_doc(
             ordered = _merge_json_flag(ordered, json_flag, json_patch)
         ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
         server_env.update(preset_blk.get("env", {}))
+        for env_key in preset_blk.get("remove_env", []):
+            server_env.pop(env_key, None)
 
     eff_topology = copy.deepcopy(
         preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
@@ -3050,13 +3061,16 @@ def _validate_pd_disagg_pair(
                     f"local GPU IDs {overlap}"
                 )
 
-    p_kv_dtype = (_flag_value(p_entries, "--kv-cache-dtype") or "auto").strip().lower()
-    d_kv_dtype = (_flag_value(d_entries, "--kv-cache-dtype") or "auto").strip().lower()
-    if p_kv_dtype != d_kv_dtype:
-        raise ValidationError(
-            f"{context}: pd_prefill and pd_decode --kv-cache-dtype mismatch "
-            f"({p_kv_dtype!r} vs {d_kv_dtype!r})"
-        )
+    p_kv_dtype_raw = _flag_value(p_entries, "--kv-cache-dtype")
+    d_kv_dtype_raw = _flag_value(d_entries, "--kv-cache-dtype")
+    if p_kv_dtype_raw is not None and d_kv_dtype_raw is not None:
+        p_kv_dtype = p_kv_dtype_raw.strip().lower()
+        d_kv_dtype = d_kv_dtype_raw.strip().lower()
+        if p_kv_dtype != d_kv_dtype:
+            raise ValidationError(
+                f"{context}: pd_prefill and pd_decode --kv-cache-dtype mismatch "
+                f"({p_kv_dtype!r} vs {d_kv_dtype!r})"
+            )
 
     p_dsv4_attn = (
         (_flag_value(p_entries, "--dsv4-attn-backend") or "auto").strip().lower()
@@ -3303,7 +3317,7 @@ def _validate_env_block(
             raise ValidationError(
                 f"{context}: runtime-mode env {name!r} must not be set in recipe"
             )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
+        if name not in EXTERNAL_ENV_EXACT and not name.startswith(ALLOWED_ENV_PREFIXES):
             raise ValidationError(
                 f"{context}: env {name!r} does not match allowed prefixes"
             )
@@ -3596,7 +3610,10 @@ def validate_serving_recipe_structure(
             required={"precision"},
             context=f"{context}.variants.{v_label}",
         )
-        if "requires_assets_map" in vcfg and type(vcfg["requires_assets_map"]) is not bool:
+        if (
+            "requires_assets_map" in vcfg
+            and type(vcfg["requires_assets_map"]) is not bool
+        ):
             raise ValidationError(
                 f"{context}.variants.{v_label}.requires_assets_map must be a boolean"
             )
@@ -3774,6 +3791,7 @@ def validate_serving_recipe_structure(
                 "args",
                 "env",
                 "remove_args",
+                "remove_env",
                 "json_args",
             },
             context=f"{context}.presets.{pname}",
@@ -3861,6 +3879,10 @@ def validate_serving_recipe_structure(
         _check_str_list(
             pcfg.get("remove_args", []),
             context=f"{context}.presets.{pname}.remove_args",
+        )
+        _check_str_list(
+            pcfg.get("remove_env", []),
+            context=f"{context}.presets.{pname}.remove_env",
         )
         for jflag, jval in pcfg.get("json_args", {}).items():
             if jflag not in JSON_FLAGS or not isinstance(jval, dict):
@@ -5698,7 +5720,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "## Configuration Resolution Rules",
         "",
-        "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
+        "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `remove_env`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",

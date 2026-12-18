@@ -6,11 +6,15 @@ ppu:
   hf_model_id: Qwen/Qwen3.8-27B-FP8
   golden_model_key: qwen3.8_27b_fp8
   served_name: qwen3.8-27b-fp8
-  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+  external_env:
+    - HGGC_EMBEDDED_COPY_THRESHOLD
+    - TRITON_PRINT_AUTOTUNING
   topology: {kind: single_node, nodes: 1, devices_per_node: 2}
 model:
   model_id: Qwen/Qwen3.8-27B
   base_args: []
+  base_env:
+    TRITON_PRINT_AUTOTUNING: "1"
 variants:
   # Doc M890 FP8 Decode TP1 (MAX_SIZE=64)
   default:
@@ -53,6 +57,8 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_LOG_FORWARD_ITERS: "true"
+      SGLANG_SET_CPU_AFFINITY: "1"
   # Doc 810E BF16 Decode TP2 (MAX_SIZE=32)
   bf16_810e:
     precision: bf16
@@ -98,9 +104,12 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_LOG_FORWARD_ITERS: "true"
+      SGLANG_SET_CPU_AFFINITY: "1"
 
 presets:
   light_perf_prefill:
+    remove_env: [TRITON_PRINT_AUTOTUNING]
     variants: [default, bf16_810e]
     remove_args:
       - --stream-interval
@@ -128,6 +137,7 @@ presets:
       - "106496"
 
   light_perf_decode:
+    remove_env: [TRITON_PRINT_AUTOTUNING]
     variants: [default, bf16_810e]
     remove_args:
       - --stream-interval

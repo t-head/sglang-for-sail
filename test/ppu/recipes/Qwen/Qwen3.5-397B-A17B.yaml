@@ -49,8 +49,6 @@ variants:
       - "1"
       - --reasoning-parser
       - qwen3
-      - --tool-call-parser
-      - qwen3_coder
       - --speculative-algorithm
       - NEXTN
       - --speculative-num-steps
@@ -133,8 +131,6 @@ variants:
       - "1"
       - --reasoning-parser
       - qwen3
-      - --tool-call-parser
-      - qwen3_coder
       - --speculative-algorithm
       - NEXTN
       - --speculative-num-steps
@@ -260,5 +256,6 @@ variants:
     extra_env:
       SGLANG_LOG_FORWARD_ITERS: "true"
 notes:
+  - The doc's M890 Decode commands (2.1.2 / 2.2.2) do not set --tool-call-parser, so it is omitted from default and fp8_decode.
   - The PD disaggregation cases in doc 2.1.3 / 2.2.3 / 3.1.3 are split into separate Qwen3.5-397B-A17B-pd-*.yaml files in the same directory per the schema constraint that allows only one pd_prefill/pd_decode pair per file.
   - The doc's PD commands do not specify kv_ip/kv_port/ib_devices explicitly; the recipe fills in SGLANG_HOST_IP, --disaggregation-bootstrap-port, --disaggregation-transfer-backend mooncake, and --disaggregation-ib-device "{ib_devices}" per the schema placeholder contract.

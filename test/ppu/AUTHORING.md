@@ -55,9 +55,11 @@ following violations:
 - **No runtime-mode or host-specific environment variables**: Variables such as
   `HF_HOME`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `CUDA_VISIBLE_DEVICES`,
   `SGLANG_USE_MODELSCOPE`, `SGLANG_WARMUP_TIMEOUT`, `VLLM_SERVER_DEV_MODE`, or
-  `VLLM_USE_MODELSCOPE` are forbidden in recipes. Lower-level runtime/SDK variables
-  (`DG_*`, `HGGC_*`, and `SGLANG_NSA_DUAL_STREAM`) are allowed only when explicitly
-  declared in `ppu.external_env`.
+  `VLLM_USE_MODELSCOPE` are forbidden in recipes. Declare external variables in
+  `ppu.external_env`. These include `DG_*`, `HGGC_*`, `SGLANG_NSA_DUAL_STREAM`,
+  `DEEPEP_NUM_MAX_ICN_PEERS`, `DEEPEP_COMBINE_TOKEN_BALANCED`, `SAIL_SGL_DEEPEP_ICN`,
+  `TORCHINDUCTOR_WORKER_START` and `TRITON_PRINT_AUTOTUNING`. The named exceptions
+  in `EXTERNAL_ENV_EXACT` only allow those specific keys.
 - **No private infrastructure, credentials, or unreleased models**: Public recipes must
   never contain local/shared filesystem paths, internal domains or mirrors, IPv4
   literals, physical hostnames, physical RDMA/IB NIC interface names, credential-bearing
@@ -74,7 +76,7 @@ hardware-specific quantized precisions:
 | Hardware ID | Device Name | Allowed Variant Precisions |
 | --- | --- | --- |
 | `zhenwu_m890` | Zhenwu M890 (`ZW-M890P`) | `bf16`, `mxfp4`, `mxfp4_fp8`, `fp4`, `fp8`, `fp8_channel`, `fp8_block`, `w8a8_fp8`, `w4a4_mxfp4` |
-| `zhenwu_810e` | Zhenwu 810E (`OAM-810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8`, `mxfp4_w4a16` |
+| `zhenwu_810e` | Zhenwu 810E (`OAM-810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8`, `mxfp4_w4a16`, `int4_w4a16` |
 
 - `bf16` is supported across all Zhenwu hardware families and is permitted for smaller
   or moderate-sized models that fit cleanly in `bf16` (for example, `Qwen/Qwen3.8-27B`).
@@ -88,8 +90,11 @@ hardware-specific quantized precisions:
 - Zhenwu 810E `mxfp4_w4a16` variants serve the model's native `mxfp4` checkpoint: they
   share top-level `assets`/`hf_model_id` with the `mxfp4` variants (via
   `allow_shared_fields: [assets, hf_model_id, ...]`) and select the W4A16 DeepGEMM path
-  with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1`. Multi-node 810E layouts remain catalog-only
-  until multi-node 810E CI runners are onboarded.
+  with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1`. `int4_w4a16` variants instead use a
+  distinct INT4-W4A16 checkpoint (`requires_assets_map: true` when the checkpoint is not
+  publicly published) and do not set `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16`. Multi-node
+  810E layouts (`2x16` devices) remain catalog-only until multi-node 810E CI runners
+  are onboarded.
 - A variant backed by a local-only quantized checkpoint that is not published yet (for
   example, Qwen4-35B-A3B MXFP4-FP8) must set `requires_assets_map: true`. Runtime
   `resolve_recipe` then fails with a clear error unless every effective asset name is
@@ -114,7 +119,7 @@ across models and frameworks:
 | `prefill` | `single_node` (`nodes: 1`) | Prefill-optimized single-node layout (e.g., `spec_decoding: false`, `--disable-prefill-cuda-graph`) | None (placeholders, multi-node flags, and `--disaggregation-*` flags forbidden) |
 | `decode` | `single_node` (`nodes: 1`) | Decode-optimized single-node layout (e.g., TP8 with NEXTN / speculative decoding enabled) | None (placeholders, multi-node flags, and `--disaggregation-*` flags forbidden) |
 | `decode_ep` | `multi_node_ep` (`nodes >= 2`) | Multi-node Attention-DP + Expert-Parallel decode layout (e.g., 4-node `--tp-size 32 --attn-dp-size 32 --moe-a2a-backend deepep`) | Must enable expert parallelism (`--ep-size > 1` or `--moe-a2a-backend != 'none'`), match full topology capacity (`DP * TP * PP == nodes * devices_per_node` with `--dp-size 1`, valid per-node TP/PP rank ranges within `devices_per_node`, `--ep-size * --moe-dp-size == --tp-size` when `--ep-size > 1` and `--moe-dp-size > 1`, and compatible PP/speculation flags), and wire `--nnodes <nodes>`, `--node-rank "{node_rank}"`, and `--dist-init-addr "{master_addr}:{master_port}"` |
-| `pd_prefill` + `pd_decode` | `pd_disagg` (paired roles `prefill` + `decode`) | Disaggregated prefill/decode server pair behind `sglang_router.launch_router --pd-disaggregation` | Must be declared as a pair resolving to identical `(variant, hardware)` targets, compatible rank-mapping geometry (`pd_decode` `--attn-cp-size == 1`, `pd_decode` `--pp-size` equal to `pd_prefill` `--pp-size` or `1`, integer-multiple attention TP sizes with exact equality under `--enable-kv-cache-sharding`, and per-role `prefill_complete` eligibility when enabled), and matching wire settings (`--disaggregation-transfer-backend`, `--disaggregation-decode-allocation-policy`, `MOONCAKE_PROTOCOL`, effective model-normalized `--page-size`, `--kv-cache-dtype`, and `--dsv4-attn-backend` / `SGLANG_DSV4_KV_LAYOUT`) with `--disaggregation-mode prefill` / `decode` (`fake` transfer backend is decode-only); for `mooncake` (default), wire `{kv_ip}` via `SGLANG_HOST_IP`, `{ib_devices}` via `--disaggregation-ib-device` (either `"{ib_devices}"` or a per-GPU JSON map covering the launched visible GPU IDs), and `{kv_port}` via `--disaggregation-bootstrap-port` on `pd_prefill` (`pd_decode` receives prefill bootstrap endpoints per request from `sglang_router` and must not set `{kv_port}`). Sub-node splits (such as 4P + 4D on an 8-card node) set `devices_per_node: 4` on each role |
+| `pd_prefill` + `pd_decode` | `pd_disagg` (paired roles `prefill` + `decode`) | Disaggregated prefill/decode server pair behind `sglang_router.launch_router --pd-disaggregation` | Must be declared as a pair resolving to identical `(variant, hardware)` targets, compatible rank-mapping geometry (`pd_decode` `--attn-cp-size == 1`, `pd_decode` `--pp-size` equal to `pd_prefill` `--pp-size` or `1`, integer-multiple attention TP sizes with exact equality under `--enable-kv-cache-sharding`, and per-role `prefill_complete` eligibility when enabled), and matching wire settings (`--disaggregation-transfer-backend`, `--disaggregation-decode-allocation-policy`, `MOONCAKE_PROTOCOL`, effective model-normalized `--page-size`, `--kv-cache-dtype` when set on both roles, and `--dsv4-attn-backend` / `SGLANG_DSV4_KV_LAYOUT`) with `--disaggregation-mode prefill` / `decode` (`fake` transfer backend is decode-only); for `mooncake` (default), wire `{kv_ip}` via `SGLANG_HOST_IP`, `{ib_devices}` via `--disaggregation-ib-device` (either `"{ib_devices}"` or a per-GPU JSON map covering the launched visible GPU IDs), and `{kv_port}` via `--disaggregation-bootstrap-port` on `pd_prefill` (`pd_decode` receives prefill bootstrap endpoints per request from `sglang_router` and must not set `{kv_port}`). Sub-node splits (such as 4P + 4D on an 8-card node) set `devices_per_node: 4` on each role |
 
 Specialized single-node slots already in use by existing recipes (`dp_ep_low_latency`,
 `prefill_long`, `eval_longctx`, `decode_nographs`, `tp8`) remain accepted

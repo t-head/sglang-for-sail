@@ -29,10 +29,6 @@ PINNED_MODEL_REVISION_SPECS = {
         "PPU_CI_DSV4_FLASH_MODEL_REVISION",
         "T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken",
     ),
-    "deepseek-v4-flash-tp8": (
-        "PPU_CI_DSV4_FLASH_MODEL_REVISION",
-        "T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken",
-    ),
 }
 SETTINGS = {
     "PPU_CI_K8S_STAGE_ROOT",

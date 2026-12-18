@@ -108,8 +108,6 @@ presets:
       - disabled
       - --cuda-graph-max-bs-decode
       - "64"
-      - --kv-cache-dtype
-      - fp8_e4m3
       - --speculative-algorithm
       - DSPARK
       - --speculative-attention-mode
@@ -165,4 +163,4 @@ presets:
       SGLANG_HOST_IP: "{kv_ip}"
 notes:
   - Doc 2.1.3 Zhenwu M890 MXFP4-FP8 PD disaggregation. The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and --disaggregation-transfer-backend mooncake, prefill --disaggregation-bootstrap-port {kv_port}, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added per schema.
-  - The doc Decode does not set --kv-cache-dtype explicitly; to satisfy PD pair validation and match Prefill, fp8_e4m3 is added; --disable-radix-cache/--enable-metrics/--host/--port/--model-path and cache-path/SGLANG_WARMUP_TIMEOUT env vars are removed.
+  - The doc Decode does not set --kv-cache-dtype, so pd_decode leaves it unset as in the doc; --disable-radix-cache/--enable-metrics/--host/--port/--model-path and cache-path/SGLANG_WARMUP_TIMEOUT env vars are removed.

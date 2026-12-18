@@ -138,26 +138,18 @@ variants:
   w8a8_prefill_810e:
     precision: w8a8_int8
     hardware: zhenwu_810e
-    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
     allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
     assets: {model: qwen3.8-2.4t-a95b-810e-w8a8, tokenizer: qwen3.8-2.4t-a95b-810e-w8a8}
     hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
     golden_model_key: qwen3.8_2.4t_a95b_w8a8_810e
     served_name: qwen3.8-2.4t-a95b-810e-w8a8
     extra_args:
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
       - --trust-remote-code
       - --tp-size
       - "32"
       - --attn-dp-size
       - "2"
-      - --ep-size
-      - "32"
       - --page-size
       - "64"
       - --attention-backend
@@ -181,7 +173,7 @@ variants:
     extra_env:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
-      SGLANG_LOG_FORWARD_ITERS: "true"
+      SGLANG_LOG_FORWARD_ITERS: "True"
   # Doc 3.1.2 Zhenwu 810E W8A8-INT8 Decode PP2 + TP16 + EP16 (2 nodes, 32 devices, 16 devices per node)
   w8a8_decode_810e:
     precision: w8a8_int8
@@ -241,9 +233,8 @@ variants:
     extra_env:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
-      SGLANG_LOG_FORWARD_ITERS: "true"
+      SGLANG_LOG_FORWARD_ITERS: "True"
 notes:
   - Qwen3.8-2.4T-A95B best-practice doc 2.1.1/2.1.2/3.1.1/3.1.2 covers M890 MXFP4-FP8 and 810E W8A8-INT8 Prefill/Decode; PD disaggregation cases are split into separate files Qwen3.8-2.4T-A95B-pd-mxfp4.yaml and Qwen3.8-2.4T-A95B-pd-w8a8.yaml.
-  - Doc 2.1.1 Prefill is a 2-node 8-device multi_node topology; --nnodes/--node-rank/--dist-init-addr are injected by the runner and not written into the recipe.
-  - Doc 3.1.1 is a multi_node_ep topology with 2 nodes of 16 devices each; the schema requires effective expert parallelism (--ep-size > 1 or --moe-a2a-backend != none). The doc does not specify --ep-size explicitly, so --ep-size 32 is added to match --tp-size 32.
+  - For Prefill in sections 2.1.1 (2 x 8 devices) and 3.1.1 (2 x 16 devices), the runner supplies --nnodes, --node-rank and --dist-init-addr from the multi_node topology.
   - Removed from the doc per schema; --model-path/--host/--port/--disable-radix-cache, SGLANG_WARMUP_TIMEOUT, and optional DeepGemm cache env vars that depend on local paths (SGLANG_JIT_DEEPGEMM_PRECOMPILE/SGLANG_DG_CACHE_DIR/DG_JIT_CACHE_DIR/DG_CACHE_DIR); HGGC_EMBEDDED_COPY_THRESHOLD is declared in ppu.external_env.

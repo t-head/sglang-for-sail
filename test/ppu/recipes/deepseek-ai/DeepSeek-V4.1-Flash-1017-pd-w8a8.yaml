@@ -111,8 +111,6 @@ presets:
       - --disable-shared-experts-fusion
       - --page-size
       - "256"
-      - --kv-cache-dtype
-      - fp8_e4m3
       - --speculative-algorithm
       - DSPARK
       - --speculative-attention-mode
@@ -160,5 +158,5 @@ presets:
       MOONCAKE_PROTOCOL: rdma
       SGLANG_HOST_IP: "{kv_ip}"
 notes:
-  - Doc 4.1.3 Zhenwu 810E W8A8-INT8 PD disaggregation. The doc does not specify KV/IB placeholders or SGLANG_HOST_IP/MOONCAKE_PROTOCOL; {kv_ip}/{kv_port}/{ib_devices} and mooncake protocol are added per schema; Decode does not set --kv-cache-dtype explicitly, so fp8_e4m3 is added to satisfy PD pair validation and match Prefill.
+  - Doc 4.1.3 Zhenwu 810E W8A8-INT8 PD disaggregation. The doc does not specify KV/IB placeholders or SGLANG_HOST_IP/MOONCAKE_PROTOCOL; {kv_ip}/{kv_port}/{ib_devices} and mooncake protocol are added per schema; only Prefill sets --kv-cache-dtype fp8_e4m3, Decode leaves it unset as in the doc.
   - Removed from the doc per schema; --disable-radix-cache/--enable-metrics/--host/--port/--model-path and cache-path/SGLANG_WARMUP_TIMEOUT env vars.

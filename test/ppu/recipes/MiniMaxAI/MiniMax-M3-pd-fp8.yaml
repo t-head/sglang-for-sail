@@ -2,6 +2,7 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
+  external_env: [TORCHINDUCTOR_WORKER_START]
   assets: {model: minimax-m3-fp8, tokenizer: minimax-m3-fp8}
   hf_model_id: T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: minimax_m3_fp8
@@ -69,6 +70,7 @@ presets:
       - --tool-call-parser
       - minimax-m3
     env:
+      TORCHINDUCTOR_WORKER_START: spawn
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
       SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
       MOONCAKE_PROTOCOL: rdma
@@ -123,6 +125,7 @@ presets:
       - fp8_e4m3
       - --cuda-graph-backend-prefill=disabled
     env:
+      TORCHINDUCTOR_WORKER_START: spawn
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
       SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
       MOONCAKE_PROTOCOL: rdma
