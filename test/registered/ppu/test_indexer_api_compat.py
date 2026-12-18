@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_ppu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=120, suite="extra-test-1-gpu-ppu")
 
@@ -973,15 +974,16 @@ class TestIndexerAPI(unittest.TestCase):
     os.environ.get("SGLANG_TEST_INDEXER_GPU") == "1",
     "M890 device tests require explicit opt-in",
 )
-class TestIndexerGPU(unittest.TestCase):
+class TestIndexerGPU(CustomTestCase):
     def setUp(self):
+        super().setUp()
         self.api = api_functions()
         self.assertTrue(torch.cuda.is_available())
         self.assertEqual(torch.cuda.get_device_capability(), (8, 9))
 
-    def inputs(self, packed):
+    def inputs(self, packed, *, keys=128):
         device = "cuda"
-        heads, dim, rows, keys = 32, 128, 4, 128
+        heads, dim, rows = 32, 128, 4
         values = torch.tensor([0.5, 1, 1.5, 2, 3, 4, 6], device=device)[
             torch.arange(keys, device=device) % 7
         ]
@@ -1022,119 +1024,158 @@ class TestIndexerGPU(unittest.TestCase):
         torch.cuda.synchronize()
 
     def test_dsa_ragged_relative_topk_with_chunk_and_padding(self):
-        from contextlib import nullcontext
+        # Legacy fused ragged selection requires k=2048. Include lengths
+        # below, at and above k in addition to the small V2 case.
+        for topk, use_v2 in ((2, True), (2048, True), (2048, False)):
+            for chunked in (False, True):
+                with self.subTest(topk=topk, use_v2=use_v2, chunked=chunked):
+                    self._check_ragged_topk(topk, use_v2, chunked)
+        torch.cuda.synchronize()
 
+    def _check_ragged_topk(self, topk, use_v2, chunked):
         from sglang.srt.environ import envs
-
-        q, kv, weights, reference = self.inputs(True)
-        device = q[0].device
-        namespace = {
-            "torch": torch,
-            "envs": envs,
-            "TYPE_CHECKING": False,
-            "_is_hip": False,
-            "_is_xpu": False,
-            "_is_gfx95_supported": False,
-            "_use_aiter_gfx95": False,
-            "dsa_shards_index_k": lambda: False,
-            "TopkTransformMethod": SimpleNamespace(PAGED="paged", RAGGED="ragged"),
-            "is_sail": lambda: True,
-            "_enable_logits_nan_check": False,
-            "sail_mqa_logits": self.api.sail_mqa_logits,
-            "mqa_logits_row_bytes": lambda width: (width * 4 + 1023) // 1024 * 1024,
-        }
-        path = ATTENTION / "dsa/dsa_indexer.py"
-        ragged = load_symbol(path, "_get_topk_ragged", namespace)
-        zero_copy_topk = load_symbol(
-            path, "_can_use_zero_copy_v2_ragged_topk", namespace
+        from sglang.srt.layers.attention.dsa import dsa_indexer
+        from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+            DSAIndexerMetadata,
         )
-        dispatch = load_symbol(path, "_get_mqa_logits_dispatch", namespace)
-        wrapper = load_symbol(path, "_mqa_logits", namespace)
-        pad_heads = load_symbol(path, "_pad_heads_for_deep_gemm", namespace)
-        topk_path = ATTENTION / "dsa/dsa_topk_backend.py"
-        cast_logits = load_symbol(topk_path, "_sail_topk_fp32", namespace)
-        select = load_symbol(topk_path, "_topk_transform_v2_ragged", namespace)
-        starts = torch.tensor([0, 0, 40, 40], device=device, dtype=torch.int32)
-        ends = torch.tensor([9, 17, 66, 75], device=device, dtype=torch.int32)
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        self.assertTrue(dsa_indexer.is_sail(), "requires the SAIL MXFP4 indexer")
+        if topk == 2:
+            keys, seq_lens, row_ends = 128, [40, 87], [9, 17, 66, 75]
+        else:
+            keys, seq_lens, row_ends = 5120, [2048, 3069], [2047, 2048, 5116, 5117]
+        q, kv, weights, reference = self.inputs(True, keys=keys)
+        device = q[0].device
+        starts = torch.tensor(
+            [0, 0, seq_lens[0], seq_lens[0]], device=device, dtype=torch.int32
+        )
+        ends = torch.tensor(row_ends, device=device, dtype=torch.int32)
         lengths = ends - starts
         owners = torch.tensor([0, 0, 1, 1], device=device, dtype=torch.int32)
         pool = SimpleNamespace(
             index_page_size=64, get_index_k_scale_buffer=Mock(return_value=kv)
         )
-        namespace["get_token_to_kv_pool"] = lambda: pool
-        model = SimpleNamespace(
-            use_fp4=True,
-            use_fp8=False,
-            use_int8=False,
-            bf16_indexer=False,
-            index_topk=2,
-            fp4_index_k=False,
-            use_prefill_lite_topk=False,
-            _MQA_LOGITS_BYTES_PER_ELEM=4,
-            _indexer_tp_split=lambda **kwargs: None,
-            _mask_init_and_local_tokens=Mock(),
-            _with_real_sm_count=nullcontext,
-        )
-        model._pad_heads_for_deep_gemm = pad_heads
-        model._can_use_zero_copy_v2_ragged_topk = zero_copy_topk
-        model._get_mqa_logits_dispatch = MethodType(dispatch, model)
-        model._mqa_logits = MethodType(wrapper, model)
-        metadata = SimpleNamespace(
-            force_unfused_topk=False,
-            topk_transform_method="ragged",
-            topk_backend=SimpleNamespace(is_sgl_kernel=lambda: True),
-            get_logical_page_table=lambda: torch.zeros(
-                2, 2, device=device, dtype=torch.int32
+        # Construct only the single-rank scoring stage. No model weights,
+        # parallel groups or forward context are needed with the packed K pool.
+        model = dsa_indexer.Indexer.__new__(dsa_indexer.Indexer)
+        torch.nn.Module.__init__(model)
+        model.use_fp4 = True
+        model.use_fp8 = model.use_int8 = model.bf16_indexer = False
+        model.index_topk = topk
+        model.fp4_index_k = model.use_prefill_lite_topk = False
+        model.logits_with_pp_recv = False
+        model.tp_split_min_rows = None
+        model.num_init_tokens = model.num_local_tokens = 0
+        seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
+        metadata = DSAIndexerMetadata(
+            topk_transform_method=TopkTransformMethod.RAGGED,
+            attn_metadata=SimpleNamespace(
+                indexer_logical_page_table=torch.zeros(
+                    2, (max(seq_lens) + 63) // 64, device=device, dtype=torch.int32
+                ),
+                page_table_1=torch.zeros(
+                    2, max(seq_lens), device=device, dtype=torch.int32
+                ),
+                indexer_k_start_end=(starts, ends),
+                indexer_seq_lens_cpu=seq_lens_cpu,
+                indexer_seq_lens=seq_lens_cpu.to(device),
+                dsa_seqlens_expanded=lengths,
+                token_to_batch_idx=owners,
+                cu_seqlens_q=torch.tensor([0, 2, 4], device=device, dtype=torch.int32),
+                topk_indices_offset=starts,
             ),
-            get_indexer_kvcache_range=lambda: (starts, ends),
-            get_indexer_seq_len_cpu=lambda: torch.tensor([40, 87]),
-            get_indexer_seq_len=lambda: torch.tensor([40, 87], device=device),
-            get_seqlens_expanded=lambda: lengths,
-            get_token_to_batch_idx=lambda: owners,
-            attn_metadata=SimpleNamespace(topk_indices_offset=starts),
         )
-
-        def transform(logits, topk, *, ks, ke_offset, **kwargs):
-            if ks is not None:
-                self.assertTrue(bool((ks == 0).all()))
-            offset = kwargs.get("topk_indices_offset_override")
-            offset = starts if offset is None else offset
-            return select(cast_logits(logits), ke_offset, topk, offset, ks)
-
-        metadata.topk_transform = transform
         batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
-            seq_lens_cpu=torch.tensor([40, 87]),
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens_cpu=seq_lens_cpu,
             extend_seq_lens_cpu=[2, 2],
         )
-        valid = (torch.arange(128, device=device)[None, :] >= starts[:, None]) & (
-            torch.arange(128, device=device)[None, :] < ends[:, None]
-        )
+        columns = torch.arange(keys, device=device)[None, :]
+        valid = (columns >= starts[:, None]) & (columns < ends[:, None])
         masked = reference.masked_fill(~valid, float("-inf"))
-        best = masked.topk(2, dim=1).values
+        best = masked.topk(topk, dim=1).values
         q_padded = (torch.cat((q[0], q[0][:1])), torch.cat((q[1], q[1][:1])))
         weights_padded = torch.cat((weights, weights[:1])).unsqueeze(-1)
-        for chunked in (False, True):
-            namespace["mqa_logits_should_chunk"] = Mock(return_value=(chunked, 2048))
-            result = ragged(model, False, batch, 0, q_padded, weights_padded, metadata)
-            self.assertEqual(result.shape, (5, 2))
-            self.assertTrue(bool((result[-1] == -1).all()))
-            self.assertTrue(bool((result[:4] >= starts[:, None]).all()))
-            self.assertTrue(bool((result[:4] < ends[:, None]).all()))
-            selected = reference.gather(1, result[:4].long())
-            torch.testing.assert_close(
-                selected.sort(dim=1).values, best.sort(dim=1).values, rtol=0, atol=0
+        if use_v2:
+            # Observe the wheel after both the ragged adapter and stride checks.
+            # The public wrapper can silently fall back to FP32 without it.
+            from deep_select import interface
+
+            selector = patch.object(interface, "topk", wraps=interface.topk)
+        else:
+            import sgl_kernel
+
+            selector = patch.object(
+                sgl_kernel,
+                "fast_topk_transform_ragged_fused",
+                wraps=sgl_kernel.fast_topk_transform_ragged_fused,
             )
-            if not chunked:
-                single_pass = selected.clone()
+        # Split inside the second request so its offset must survive slicing.
+        budget = 3 * dsa_indexer.mqa_logits_row_bytes(max(seq_lens))
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(use_v2),
+            patch.object(dsa_indexer, "get_token_to_kv_pool", return_value=pool),
+            patch.object(dsa_indexer, "dsa_shards_index_k", return_value=False),
+            patch.object(
+                dsa_indexer, "mqa_logits_should_chunk", return_value=(chunked, budget)
+            ),
+            patch.object(
+                DSAIndexerMetadata, "topk_transform", wraps=metadata.topk_transform
+            ) as transform,
+            selector as select,
+        ):
+            result = model._get_topk_ragged(
+                False, batch, 0, q_padded, weights_padded, metadata
+            )
+
+        slices = [slice(0, 3), slice(3, 4)] if chunked else [slice(0, 4)]
+        self.assertEqual(transform.call_count, len(slices))
+        self.assertEqual(select.call_count, len(slices))
+        for i, rows in enumerate(slices):
+            call = transform.call_args_list[i]
+            torch.testing.assert_close(call.kwargs["ke_offset"], lengths[rows])
+            if chunked:
+                torch.testing.assert_close(
+                    call.kwargs["topk_indices_offset_override"], starts[rows]
+                )
+            if use_v2:
+                # An all-zero ks gives identical indices but forces the BF16
+                # adapter to repack. Check the actual storage reaching DeepSelect.
+                self.assertIsNone(call.kwargs["ks"])
+                scores = call.args[0]
+                self.assertEqual(scores.dtype, torch.bfloat16)
+                self.assertEqual(
+                    select.call_args_list[i].args[0].data_ptr(), scores.data_ptr()
+                )
             else:
                 torch.testing.assert_close(
-                    selected.sort(dim=1).values,
-                    single_pass.sort(dim=1).values,
-                    rtol=0,
-                    atol=0,
+                    call.kwargs["ks"], torch.zeros_like(lengths[rows])
                 )
-        torch.cuda.synchronize()
+                self.assertEqual(
+                    select.call_args_list[i].kwargs["score"].dtype, torch.float32
+                )
+        self.assertEqual(result.shape, (5, topk))
+        self.assertEqual(result.dtype, torch.int32)
+        self.assertTrue(bool((result[-1] == -1).all()))
+        indices = result[:4]
+        padded = indices == -1
+        torch.testing.assert_close(
+            padded.sum(dim=1), (topk - lengths).clamp_min(0).long()
+        )
+        self.assertTrue(bool((padded | (indices >= starts[:, None])).all()))
+        self.assertTrue(bool((indices < ends[:, None]).all()))
+        ordered = indices.sort(dim=1).values
+        duplicates = (ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)
+        self.assertFalse(bool(duplicates.any()))
+        # Repeated FP4 values allow ties. Compare selected scores, not tie order.
+        selected = reference.gather(1, indices.clamp_min(0).long())
+        selected.masked_fill_(padded, float("-inf"))
+        torch.testing.assert_close(
+            selected.sort(dim=1, descending=True).values, best, rtol=0, atol=0
+        )
 
     def test_paged_reference_and_graph_replay(self):
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
