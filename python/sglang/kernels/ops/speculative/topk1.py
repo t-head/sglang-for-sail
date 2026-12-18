@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
 _DRAFT_TOPK1_BLOCK = 8192
 
 
@@ -203,8 +205,48 @@ def _draft_prob_max_and_rotate(values, indices, out_p, out_i, tokens, starts, le
             tl.store(tokens + tl.load(selected + row), index)
 
 
+@cache_once
+def _step5_draft_softmax_module():
+    return load_jit(
+        "step5_draft_softmax_top1",
+        cuda_files=["speculative/step5_draft_top1.cuh"],
+        cuda_wrappers=[("run", "step5_draft::run")],
+    )
+
+
+def _step5_draft_softmax_top1(logits, rotation):
+    rows = logits.shape[0]
+    tiles = logits.new_empty((rows, 32, 4))
+    sums = logits.new_empty((rows, 32))
+    probs = logits.new_empty((rows, 1))
+    indices = torch.empty_like(probs, dtype=torch.int64)
+    buffers = rotation if rotation is not None else (indices,) * 4
+    _step5_draft_softmax_module().run(
+        logits, tiles, sums, probs, indices, *buffers, rotation is not None
+    )
+    return probs, indices
+
+
 def step5_draft_top1_ppu(logits, *, rotation=None):
     """Preserve FP32 softmax ties and probabilities, optionally rotating the next draft input."""
+    # The exact sum follows this SAIL PyTorch build's 1024-lane FP32 softmax.
+    # Keep the probability-domain path for other builds and layouts.
+    if (
+        torch.version.git_version == "32d1fa953f5093e08a0cfb1d0591f91701626e4c"
+        and logits.shape[1] == 128815
+        and logits.shape[0] in (1, 2, 4, 8)
+        and logits.dtype == torch.float32
+        and logits.is_contiguous()
+        and (
+            rotation is None
+            or (
+                rotation[0].dtype == rotation[3].dtype == torch.int64
+                and rotation[1].dtype == rotation[2].dtype == torch.int32
+            )
+        )
+    ):
+        return _step5_draft_softmax_top1(logits, rotation)
+
     probs = torch.softmax(logits, dim=-1)
     rows, width = probs.shape
     block = 2048
