@@ -919,6 +919,8 @@ class TestIndexerAPI(unittest.TestCase):
             core.apply_cp_reindex = MethodType(apply_cp, core)
             model = SimpleNamespace(
                 has_c4=True,
+                is_dsv41=True,
+                trtllm_attn=False,
                 index_head_dim=128,
                 index_n_heads=32,
                 enable_deepseek_v4_fp4_indexer=True,
@@ -944,6 +946,10 @@ class TestIndexerAPI(unittest.TestCase):
                 cp_metadata=SimpleNamespace(
                     local_index=local_index, per_rank_actual_token=[4, 4]
                 ),
+            )
+            self.assertIs(
+                model.make_core_attn_metadata.call_args.kwargs["defer_flashmla_related"],
+                cp_active,
             )
             idx = (
                 (local_index if local_index is not None else slice(1, None, 2))
