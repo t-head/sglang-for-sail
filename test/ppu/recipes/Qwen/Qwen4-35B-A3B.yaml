@@ -2,78 +2,44 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
-  assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
-  hf_model_id: Qwen/Qwen4-35B-A3B-FP8
-  golden_model_key: qwen4_35b_a3b_fp8_tp1
-  served_name: qwen4-35b-a3b-fp8
-  topology: {kind: single_node, nodes: 1, devices_per_node: 1}
-  external_env:
-    - HGGC_EMBEDDED_COPY_THRESHOLD
+  assets: {model: qwen4-35b-a3b-mxfp4-fp8, tokenizer: qwen4-35b-a3b-mxfp4-fp8}
+  hf_model_id: Qwen/Qwen4-35B-A3B
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+  topology: {kind: single_node, nodes: 1, devices_per_node: 2}
 model:
   model_id: Qwen/Qwen4-35B-A3B
-  base_args:
-    - --tp-size
-    - "1"
-    - --page-size
-    - "64"
-    - --mem-fraction-static
-    - "0.85"
-    - --attention-backend
-    - fa3
-    - --disable-shared-experts-fusion
-    - --mm-feature-transport
-    - cpu
-    - --stream-interval
-    - "128"
-    - --max-mamba-cache-size
-    - "260"
-    - --mamba-radix-cache-strategy
-    - extra_buffer
-    - --mamba-ssm-dtype
-    - bfloat16
-    - --trust-remote-code
+  base_args: []
   base_env:
     SGLANG_SAIL_PLA_CUDA: "1"
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
-    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-    SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
-    SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
-features:
-  spec_decoding:
-    default_mode: nextn
-    modes:
-      nextn:
-        args:
-          - --speculative-algorithm
-          - NEXTN
-          - --speculative-num-steps
-          - "3"
-          - --speculative-eagle-topk
-          - "1"
-          - --speculative-num-draft-tokens
-          - "4"
-          - --enable-linear-replayssm-spec
 variants:
   default:
-    precision: fp8
+    # M890 MXFP4-FP8 Decode TP1 (local checkpoint)
+    precision: mxfp4_fp8
     hardware: zhenwu_m890
-    assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
-    hf_model_id: Qwen/Qwen4-35B-A3B-FP8
-    golden_model_key: qwen4_35b_a3b_fp8_tp1
-    served_name: qwen4-35b-a3b-fp8
-    extra_args: []
-    extra_env: {}
-  bf16_810e:
-    precision: bf16
-    hardware: zhenwu_810e
-    topology: {kind: single_node, nodes: 1, devices_per_node: 2}
-    assets: {model: qwen4-35b-a3b-810e-bf16, tokenizer: qwen4-35b-a3b-810e-bf16}
-    hf_model_id: Qwen/Qwen4-35B-A3B
-    golden_model_key: qwen4_35b_a3b_bf16_tp2
-    served_name: qwen4-35b-a3b-810e-bf16
+    requires_assets_map: true
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
     extra_args:
+      - --trust-remote-code
       - --tp-size
-      - "2"
+      - "1"
+      - --mem-fraction-static
+      - "0.85"
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --max-mamba-cache-size
+      - "260"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --attention-backend
+      - fa3
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --stream-interval
+      - "128"
       - --speculative-algorithm
       - NEXTN
       - --speculative-num-steps
@@ -82,59 +48,137 @@ variants:
       - "1"
       - --speculative-num-draft-tokens
       - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
       - --enable-linear-replayssm-spec
-      - --max-running-requests
-      - "256"
-      - --cuda-graph-max-bs-decode
-      - "256"
-      - --cuda-graph-backend-prefill
-      - disabled
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
     extra_env:
-      SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED: "0"
-presets:
-  decode:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  fp8:
+    # M890 FP8 Decode TP1
+    precision: fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 1}
-    tp: 1
-    select:
-      features:
-        spec_decoding: true
-    args:
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "1"
+      - --mem-fraction-static
+      - "0.85"
       - --max-running-requests
       - "256"
       - --cuda-graph-max-bs-decode
       - "256"
-      - --cuda-graph-backend-prefill
-      - disabled
-  prefill:
-    hardware: zhenwu_m890
-    select:
-      features:
-        spec_decoding: false
-    args:
-      - --max-running-requests
-      - "256"
-      - --cuda-graph-max-bs-decode
-      - "256"
-      - --cuda-graph-backend-prefill
-      - disabled
-  prefill_long:
+      - --max-mamba-cache-size
+      - "260"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --attention-backend
+      - fa3
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --stream-interval
+      - "128"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --enable-linear-replayssm-spec
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+    assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
+    hf_model_id: Qwen/Qwen4-35B-A3B-FP8
+    golden_model_key: qwen4_35b_a3b_fp8_tp1
+    served_name: qwen4-35b-a3b-fp8
+  bf16_810e:
+    # 810E BF16 Decode TP2
+    precision: bf16
     hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 2}
+    allow_shared_fields: [hf_model_id]
+    assets: {model: qwen4-35b-a3b-810e-bf16, tokenizer: qwen4-35b-a3b-810e-bf16}
+    hf_model_id: Qwen/Qwen4-35B-A3B
+    golden_model_key: qwen4_35b_a3b_bf16_tp2
+    served_name: qwen4-35b-a3b-810e-bf16
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "2"
+      - --mem-fraction-static
+      - "0.85"
+      - --max-running-requests
+      - "256"
+      - --cuda-graph-max-bs-decode
+      - "256"
+      - --max-mamba-cache-size
+      - "260"
+      - --page-size
+      - "64"
+      - --disable-shared-experts-fusion
+      - --attention-backend
+      - fa3
+      - --cuda-graph-backend-prefill=disabled
+      - --mm-feature-transport=cpu
+      - --stream-interval
+      - "128"
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --enable-linear-replayssm-spec
+      - --mamba-ssm-dtype
+      - bfloat16
+      - --model-loader-extra-config
+      - '{"enable_multithread_load": true, "num_threads": 32}'
+    extra_env:
+      SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED: "0"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+presets:
+  prefill:
+    variants: [default, fp8]
     remove_args:
       - --speculative-algorithm
       - --speculative-num-steps
       - --speculative-eagle-topk
       - --speculative-num-draft-tokens
+      - --mamba-radix-cache-strategy
       - --enable-linear-replayssm-spec
-    select:
-      features:
-        spec_decoding: false
-    args:
-      - --max-running-requests
-      - "256"
-      - --cuda-graph-max-bs-decode
-      - "256"
-      - --cuda-graph-backend-prefill
-      - disabled
+      - --mamba-ssm-dtype
+  prefill_long:
+    variants: [bf16_810e]
+    remove_args:
+      - --speculative-algorithm
+      - --speculative-num-steps
+      - --speculative-eagle-topk
+      - --speculative-num-draft-tokens
+      - --mamba-radix-cache-strategy
+      - --enable-linear-replayssm-spec
+      - --mamba-ssm-dtype
     env:
       SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
