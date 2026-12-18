@@ -73,7 +73,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.mega_moe import forward_mega_moe_local_experts
+from sglang.srt.layers.moe.mega_moe import forward_mega_moe_local_experts, mega_moe_mma_type
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmDeferredFinalizeOutput,
     finalize_flashinfer_trtllm_deferred_output,
@@ -389,7 +389,7 @@ class Step5Router(nn.Module):
             or exec_config.moe.enable_eplb_async
             or exec_config.moe.init_expert_location != "trivial"
             or exec_config.moe.expert_distribution_recorder_mode is not None
-            or not precomputed_topk_postprocess_is_noop(self.topk.topk_config)
+            or not can_postprocess_precomputed_topk(self.topk.topk_config)
         ):
             return None
 
@@ -1036,7 +1036,7 @@ class Step5MoE(nn.Module):
         local_routes = None
         if (
             self.router.mega_gate is not None
-            and self.experts.mega_moe_mma_type == "fp4xfp4"
+            and mega_moe_mma_type(self.experts) == "mxf4xmxf4"
         ):
             local_routes = self.router.try_mega_gate(
                 hidden_states,
@@ -1054,7 +1054,7 @@ class Step5MoE(nn.Module):
             hidden_states,
             ids,
             weights,
-            group=get_moe_tp_group().device_group,
+            group=get_parallel().moe_tp_group.device_group,
             activation_clamp=self.swiglu_limit,
             expert_ids_are_local=local_routes is not None,
         )
