@@ -2360,6 +2360,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_num_state_indices = 0
         self._transfer_start_time: Optional[float] = None
         self._early_send_wait_event: Optional[object] = None
+        self._final_chunk_enqueued = False
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
             self.trace_ctx = TraceReqContext(
@@ -2562,7 +2563,7 @@ class CommonKVSender(BaseKVSender):
         # and NIXL workers synchronize on it before reading source KV.
         wait_event = self._early_send_wait_event
         self._early_send_wait_event = None
-        self.kv_mgr.add_transfer_request(
+        enqueued = self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,
             index_slice,
@@ -2574,7 +2575,19 @@ class CommonKVSender(BaseKVSender):
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
+        if is_last_chunk:
+            self._final_chunk_enqueued = enqueued is True
         self._record_transfer_indices(kv_indices, state_indices)
+
+    def can_ack_handoff(self) -> bool:
+        # A worker can fail between queueing the final chunk and streaming the
+        # batch. Read local status without poll() committing a terminal result.
+        return (
+            self._final_chunk_enqueued
+            and self.conclude_state != KVPoll.Failed
+            and self.kv_mgr.request_status.get(self.bootstrap_room, KVPoll.Failed)
+            != KVPoll.Failed
+        )
 
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)

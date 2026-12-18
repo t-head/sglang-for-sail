@@ -1144,6 +1144,16 @@ class SchedulerDisaggregationPrefillMixin:
         completion time and KV release. A late failure cannot change the HTTP
         response, so the gateway must also observe the decode result.
         """
+        # A failed or cleared room may have rejected the enqueue without an
+        # exception. Leave these requests on the normal consensus output path.
+        reqs = [
+            req
+            for req in reqs
+            if self._can_ack_prefill_handoff(req)
+            and req.disagg_kv_sender.can_ack_handoff()
+        ]
+        if not reqs:
+            return
         try:
             for req in reqs:
                 req.finish_outside_step(FINISH_LENGTH(length=0))
@@ -1192,8 +1202,6 @@ class SchedulerDisaggregationPrefillMixin:
             record.finalize(tracker=self.kv_weight_version_tracker)
             result.kv_weight_version_record = None
 
-        logprob_pt = 0
-        aborted_reqs: List[Req] = []
         early_handoffs = (
             []
             if envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.get()
@@ -1202,6 +1210,8 @@ class SchedulerDisaggregationPrefillMixin:
             and get_disagg().disaggregation_decode_allocation_policy == "early"
             else None
         )
+        logprob_pt = 0
+        aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1336,6 +1346,10 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
+                # Collect candidates here. Check the final enqueue and any
+                # synchronous abort only after the whole batch has submitted.
+                if early_handoffs is not None:
+                    early_handoffs.append(req)
                 if (
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
@@ -1344,8 +1358,6 @@ class SchedulerDisaggregationPrefillMixin:
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
-                if early_handoffs is not None and self._can_ack_prefill_handoff(req):
-                    early_handoffs.append(req)
 
             else:
                 # being chunked reqs' prefill is not finished

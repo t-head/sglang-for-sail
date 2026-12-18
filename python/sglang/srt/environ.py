@@ -833,9 +833,6 @@ class Envs:
     # Order the last PP stage's next-slot schedule-stream work after the prior
     # forward launch. This is opt-in until the ordering change is generalized.
     SGLANG_PP_LAST_STAGE_STREAM_ORDERING = EnvBool(False)
-    # PP0 acknowledges handoff before KV transfer consensus. Only for gateways
-    # that propagate subsequent transfer failures through the decode response.
-    SGLANG_PP0_EARLY_HTTP_RESPONSE = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
@@ -927,6 +924,9 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # PP0 acknowledges handoff before KV transfer consensus. Only for gateways
+    # that propagate subsequent transfer failures through the decode response.
+    SGLANG_PP0_EARLY_HTTP_RESPONSE = EnvBool(False)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)

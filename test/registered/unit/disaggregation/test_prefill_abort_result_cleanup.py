@@ -1,4 +1,5 @@
 from array import array
+from queue import SimpleQueue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,6 +8,7 @@ import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
@@ -205,6 +207,7 @@ class TestPP0Handoff(CustomTestCase):
         req = Req("handoff", "", array("q", [1]), SamplingParams())
         req.bootstrap_host = "localhost"
         req.disagg_kv_sender = Mock()
+        req.disagg_kv_sender.can_ack_handoff.return_value = True
         req.extend_end = 1
         move([req], scheduler.prefill_launched_reqs)
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
@@ -246,6 +249,63 @@ class TestPP0Handoff(CustomTestCase):
                 )
                 self.assertGreater(req.time_stats.completion_time, 0)
                 self.assertEqual(len(outputs), 1)
+
+    def test_mooncake_handoff_requires_an_accepted_final_chunk(self):
+        """A rejected final enqueue must leave the HTTP response to consensus."""
+        for case in (
+            "accepted",
+            "partial",
+            "failed",
+            "cleared",
+            "missing_peer",
+            "worker_failure",
+        ):
+            with (
+                self.subTest(case=case),
+                published_topology(pp_size=2),
+                envs.SGLANG_PP0_EARLY_HTTP_RESPONSE.override(True),
+            ):
+                # Use the real sender and enqueue path, without starting RDMA workers.
+                mgr = object.__new__(MooncakeKVManager)
+                mgr.disaggregation_mode = DisaggregationMode.PREFILL
+                mgr.sender_trace_module = None
+                mgr.deferred_bootstrap = None
+                mgr.is_dummy_cp_rank = mgr.enable_all_cp_ranks_for_transfer = False
+                mgr.kv_shard_size = 1
+                mgr.request_status = {1: KVPoll.WaitingForInput}
+                mgr.transfer_infos = {1: {"127.0.0.1:80": object()}}
+                mgr.transfer_queues = [SimpleQueue()]
+                mgr._send_records = None
+                sender = MooncakeKVSender(mgr, "localhost", 1)
+                sender.init(num_kv_indices=2, aux_index=0)
+                sender.send([0])
+                self.assertFalse(mgr.transfer_queues[0].get_nowait().is_last_chunk)
+
+                def submit(req, *, last_chunk):
+                    self.assertTrue(last_chunk)
+                    req.disagg_kv_sender = sender
+                    if case == "partial":
+                        return
+                    if case == "failed":
+                        mgr.request_status[1] = KVPoll.Failed
+                    elif case == "cleared":
+                        mgr.request_status.clear()
+                    elif case == "missing_peer":
+                        mgr.transfer_infos.clear()
+                    sender.send([1])
+                    if case == "worker_failure":
+                        mgr.request_status[1] = KVPoll.Failed
+
+                scheduler, req, outputs = self._handoff(on_send=submit)
+                self.assertEqual(
+                    mgr.transfer_queues[0].qsize(),
+                    int(case in ("accepted", "worker_failure")),
+                )
+                self.assertEqual(len(outputs), int(case == "accepted"))
+                self.assertEqual(bool(req.finished_output), case == "accepted")
+                self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
+                self.assertFalse(req.finished())
+                self.assertIsNone(sender.conclude_state)
 
     def test_send_abort_never_acknowledged_as_success(self):
         def abort(req, *, last_chunk):

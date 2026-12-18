@@ -3799,7 +3799,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
-    ):
+    ) -> bool:
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
 
@@ -3810,13 +3810,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug(
                 "Request with bootstrap_room=%s already failed", bootstrap_room
             )
-            return
+            return False
 
         if bootstrap_room not in self.transfer_infos:
             # This means that the current rank is a dummy rank for this request,
             # and it has already been marked as success, so there is no need to
             # add further chunks into the transfer queue.
-            return
+            return False
 
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
@@ -3844,6 +3844,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         )
         self.note_send_enqueued(bootstrap_room)
+        return True
 
     def get_session_id(self):
         return self.engine.get_session_id()
