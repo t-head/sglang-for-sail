@@ -656,11 +656,14 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        *,
+        use_sail_deepgemm_lm_head: bool = False,
     ):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
         # Columns at [valid_vocab_size:] are padding, masked to -inf.
+        self.use_sail_deepgemm_lm_head = use_sail_deepgemm_lm_head
         self.valid_vocab_size: Optional[int] = None
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
@@ -1917,7 +1920,15 @@ class LogitsProcessor(nn.Module):
                 if out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                    logits = None
+                    if self.use_sail_deepgemm_lm_head:
+                        from sglang.srt.layers.quantization.unquant import (
+                            try_sail_bf16_linear,
+                        )
+
+                        logits = try_sail_bf16_linear(lhs, lm_head.weight)
+                    if logits is None:
+                        logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models

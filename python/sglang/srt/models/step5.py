@@ -241,7 +241,11 @@ class Step5Indexer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tokens = hidden_states.shape[0]
         if self.packed_projection is not None and hidden_states.dtype == torch.bfloat16:
-            projected = F.linear(hidden_states, self.packed_projection)
+            from sglang.srt.layers.quantization.unquant import try_sail_bf16_linear
+
+            projected = try_sail_bf16_linear(hidden_states, self.packed_projection)
+            if projected is None:
+                projected = F.linear(hidden_states, self.packed_projection)
             d = self.index_head_dim
             index_q, index_key, compression_logits, index_weights = projected.split(
                 (self.num_heads * d, d, d, self.num_heads), dim=-1
@@ -1077,7 +1081,7 @@ class Step5ForCausalLM(nn.Module):
             if self.model.pp_group.is_last_rank
             else PPMissingLayer()
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(config, use_sail_deepgemm_lm_head=True)
         self._checkpoint_loaded = False
 
     @property

@@ -1404,6 +1404,50 @@ def _fused_expert_weight_name(weight_name: str) -> Optional[str]:
     return None
 
 
+def _ppu_gemm_nt_bf16_fake(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
+    # Fake impl for export/tracing: C is mutated in place, nothing to return.
+    return None
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
+    import deep_gemm
+
+    deep_gemm.bf16_gemm_nt(A, B, C)
+
+
+def try_sail_bf16_linear(x, weight):
+    if not (
+        is_sail()
+        and envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and not get_exec().deterministic.enable_deterministic_inference
+        and x.is_cuda
+        and x.device == weight.device
+        and x.ndim == weight.ndim == 2
+        and x.numel() > 0
+        and weight.shape[0] > 0
+        and x.shape[1] == weight.shape[1]
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and weight.shape[0] % 2 == 0
+        and x.shape[1] % 16 == 0
+    ):
+        return None
+    import deep_gemm
+
+    if not callable(getattr(deep_gemm, "bf16_gemm_nt", None)):
+        return None
+    out = x.new_empty((x.shape[0], weight.shape[0]))
+    try:
+        _ppu_gemm_nt_bf16(x, weight, out)
+    except (RuntimeError, ValueError) as exc:
+        logger.warning_once(f"Step5 BF16 projection falling back to linear: {exc}")
+        return None
+    return out
+
+
 class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     """MoE method without quantization."""
 

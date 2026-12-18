@@ -151,7 +151,7 @@ class Step5MTP(nn.Module):
             prefix=add_prefix("lm_head", prefix),
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(config, use_sail_deepgemm_lm_head=True)
         self._checkpoint_loaded = False
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
@@ -227,7 +227,13 @@ class Step5MTP(nn.Module):
                 )
             else:
                 pair = torch.cat((self.enorm(embedded), self.hnorm(history)), dim=-1)
-            hidden_states, _ = self.eh_proj(pair)
+            from sglang.srt.layers.quantization.unquant import try_sail_bf16_linear
+
+            hidden_states = None
+            if not self.eh_proj._forward_hooks and not self.eh_proj._forward_pre_hooks:
+                hidden_states = try_sail_bf16_linear(pair, self.eh_proj.weight)
+            if hidden_states is None:
+                hidden_states, _ = self.eh_proj(pair)
         residual_batch.start(forward_batch)
         hidden_states = self.decoder(positions, hidden_states, forward_batch)
         hidden_states, hidden_states_before_norm = final_norm_with_pre_norm(
