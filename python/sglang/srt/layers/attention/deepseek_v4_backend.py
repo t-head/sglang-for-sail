@@ -108,7 +108,10 @@ from sglang.srt.layers.attention.graph_utils import (
     padded_extend_real_tokens,
     real_rows_scope,
 )
-from sglang.srt.layers.attention.graph_variants import DSV41_EARLY_VERIFY_VARIANTS
+from sglang.srt.layers.attention.graph_variants import (
+    DSV41_EARLY_VERIFY_VARIANTS,
+    DSV41_PPU_EARLY_VERIFY_B64,
+)
 from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
@@ -2774,6 +2777,7 @@ class DeepseekV4AttnBackend(
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_attention_variant,
             skip_low_ratio_indexer,
         )
 
@@ -2781,6 +2785,18 @@ class DeepseekV4AttnBackend(
         # records like the in-graph upgrade (the prep's copy diverged at long context).
         if id(self.forward_metadata) in self._early_verify_metadata_ids:
             _replan_topk_in_graph(self.forward_metadata)
+            if (
+                get_capture_attention_variant() == DSV41_PPU_EARLY_VERIFY_B64
+                and self.forward_metadata.core_metadata.low_ratios
+            ):
+                # Keep the live low-ratio source rows on the normal graph. The
+                # replay-prep view does not own the model's per-token positions.
+                self.forward_metadata.low_ratio_req_indices = token_req_indices(
+                    forward_batch
+                )
+                self.forward_metadata.low_ratio_pos_i64 = forward_batch.positions.to(
+                    torch.int64
+                )
             return
         # Upgrade Raw->Full so compress + core_attn + indexer materialization is
         # recorded inside the cuda graph.
@@ -2900,7 +2916,11 @@ class DeepseekV4AttnBackend(
             skip_low_ratio_indexer,
         )
 
-        early = get_capture_attention_variant() in DSV41_EARLY_VERIFY_VARIANTS
+        variant = get_capture_attention_variant()
+        early = (
+            variant in DSV41_EARLY_VERIFY_VARIANTS
+            or variant == DSV41_PPU_EARLY_VERIFY_B64
+        )
         # Only the in-graph upgrade fills the all-position indices of such a variant.
         assert not (early and any(map(skip_low_ratio_indexer, self.low_ratios))), (
             "early verify metadata does not fill candidate_all indices"

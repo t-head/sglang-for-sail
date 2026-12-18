@@ -51,6 +51,21 @@ class VerifyInputSources(msgspec.Struct, frozen=True):
 
 
 STAGED_SLOTS = frozenset(VerifyInputSources.__struct_fields__)
+PPU_VERIFY_BATCH_SIZE = 64
+PPU_VERIFY_WIDTH = 4
+
+
+def is_full_ppu_verify_b64(
+    *, local_bs: int, captured_bs: int, dp_size: int, request_counts
+) -> bool:
+    """Use the scheduler's raw request counts, not the tokens scaled for Verify."""
+    return (
+        local_bs == captured_bs == PPU_VERIFY_BATCH_SIZE
+        and dp_size > 1
+        and request_counts is not None
+        and len(request_counts) == dp_size
+        and all(count == PPU_VERIFY_BATCH_SIZE for count in request_counts)
+    )
 
 
 class _StagedVerifyInputs(msgspec.Struct, frozen=True):
