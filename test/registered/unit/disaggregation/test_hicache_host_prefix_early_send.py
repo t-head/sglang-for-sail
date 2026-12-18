@@ -236,6 +236,22 @@ class _RunBatchHarness(SchedulerDisaggregationPrefillMixin):
         self._get_pp_proxy_tensors = Mock(return_value=None)
 
 
+def _make_sender(kv_mgr, room: int):
+    sender = CommonKVSender.__new__(CommonKVSender)
+    sender.kv_mgr = kv_mgr
+    sender.bootstrap_room = room
+    sender.aux_index = None
+    sender.conclude_state = None
+    sender.num_kv_indices = 4
+    sender.curr_idx = 0
+    sender._transfer_start_time = None
+    sender._transfer_num_kv_indices = 0
+    sender._transfer_num_state_indices = 0
+    sender._early_send_wait_event = None
+    sender.trace_ctx = SimpleNamespace(copy_for_thread=lambda: None)
+    return sender
+
+
 class TestHiCacheHostPrefixEarlySend(CustomTestCase):
     def test_env_flag_defaults_false(self):
         flag = envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_HICACHE_PREFIX
@@ -466,21 +482,6 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
 
         kv_mgr = _FakeTransferManager(page_kv_storage)
 
-        def _make_sender(room: int):
-            sender = CommonKVSender.__new__(CommonKVSender)
-            sender.kv_mgr = kv_mgr
-            sender.bootstrap_room = room
-            sender.aux_index = None
-            sender.conclude_state = None
-            sender.num_kv_indices = 4
-            sender.curr_idx = 0
-            sender._transfer_start_time = None
-            sender._transfer_num_kv_indices = 0
-            sender._transfer_num_state_indices = 0
-            sender._early_send_wait_event = None
-            sender.trace_ctx = SimpleNamespace(copy_for_thread=lambda: None)
-            return sender
-
         req_host = _FakeReq(
             rid="req-host",
             prefix_len=128,
@@ -488,7 +489,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             host_loaded_length=128,
             last_node=10,
             kv=SimpleNamespace(cache_protected_len=128, req_pool_idx=0),
-            disagg_kv_sender=_make_sender(room=101),
+            disagg_kv_sender=_make_sender(kv_mgr, room=101),
         )
         req_indep = _FakeReq(
             rid="req-indep",
@@ -497,7 +498,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             host_loaded_length=0,
             last_node=20,
             kv=SimpleNamespace(cache_protected_len=128, req_pool_idx=1),
-            disagg_kv_sender=_make_sender(room=202),
+            disagg_kv_sender=_make_sender(kv_mgr, room=202),
         )
 
         batch = SimpleNamespace(
@@ -538,7 +539,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             host_loaded_length=0,
             last_node=1,
             kv=SimpleNamespace(cache_protected_len=128, req_pool_idx=0),
-            disagg_kv_sender=_make_sender(room=303),
+            disagg_kv_sender=_make_sender(kv_mgr, room=303),
         )
         req_indep2 = _FakeReq(
             rid="req-indep-2",
@@ -547,7 +548,7 @@ class TestHiCacheHostPrefixEarlySend(CustomTestCase):
             host_loaded_length=0,
             last_node=20,
             kv=SimpleNamespace(cache_protected_len=128, req_pool_idx=1),
-            disagg_kv_sender=_make_sender(room=404),
+            disagg_kv_sender=_make_sender(kv_mgr, room=404),
         )
         followup_batch = SimpleNamespace(
             forward_mode=SimpleNamespace(is_prebuilt=lambda: False),
