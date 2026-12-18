@@ -242,7 +242,7 @@ def step5_sparse_decode_partials(
     )
     if rows:
         if not _can_use_sparse_decode_cute(q.device):
-            # PPU fallback (sm80 and sm89+): single-pass Triton decode, no split-KV,
+            # Zhenwu 1.1 and Zhenwu 1.5 fallback: single-pass Triton decode, no split-KV,
             # no merge.
             if kv_fp8 or out.dtype != torch.bfloat16:
                 raise ValueError(
@@ -455,12 +455,42 @@ def step5_sparse_decode_selected(
     ForwardBatch, speculative mode or indexer metadata is consulted here.
 
     When the SAIL JIT paged kernel is available and ``SGLANG_SAIL_STEP5_ATTN_CUDA``
-    stays on, the PPU paged path handles the whole batch. Its scalar split
+    stays on, the Zhenwu paged path handles the whole batch. Its scalar split
     merge can also write gated BF16 output and LSE. FP8 KV uses the portable schedule.
-    ``decode_ppu`` picks between its two builds there; the native one merges its
+    ZW810E merges TC01 fragments using paired max and denominator statistics.
+    On ZW890P, ``decode_ppu`` picks between its two builds. The native one merges its
     splits on device and needs no query positions, so it is recognised by the
     four-dimensional partial block its caller allocated.
     """
+    if (
+        partial is not None
+        and partial.ndim == 4
+        and k_scale is None
+        and v_scale is None
+        and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+    ):
+        from sglang.kernels.ops.attention.step5.attention_810e import (
+            can_run,
+            run_attention,
+        )
+
+        if can_run(q, k, v, packed, out, lse):
+            run_attention(
+                q,
+                k,
+                v,
+                packed,
+                counts,
+                causal_lengths,
+                valid_rows,
+                partial,
+                partial_lse,
+                out,
+                lse,
+                scale,
+                head_gate,
+            )
+            return
     if (
         lse is not None
         and packed.ndim in (2, 3)

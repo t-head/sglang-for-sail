@@ -7,6 +7,7 @@ import copy
 import numpy as np
 import torch
 
+from sglang.kernels.ops.attention.step5 import attention_810e
 from sglang.kernels.ops.attention.step5.decode_ppu import (
     STEP5_PPU_DECODE_REGIONS,
     allocate_step5_decode_native_partial,
@@ -105,6 +106,20 @@ def _allocate_attention_buffers(
                 rows, heads, head_dim, device
             )
     if not decode:
+        if (
+            ppu_bf16
+            and rows > 0
+            and heads in (4, 8, 16)
+            and head_dim == 192
+            # For large eight-head chunks the portable grouped union
+            # reuses more KV across differing selections on ZW810E.
+            and (heads != 8 or rows <= 256)
+            and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+            and attention_810e.is_810e(device)
+        ):
+            partial, partial_lse = attention_810e.allocate_splits(
+                rows, heads, device, prefill=True
+            )
         capacity = min(16 * 513, region_bins)
         sm100_buffers = {}
         if use_sm100_sparse_prefill():
@@ -905,6 +920,15 @@ class Step5AttentionBackend(AttentionBackend):
 
     def supports_dsa_head_gate(self) -> bool:
         metadata = self.forward_metadata
+        if (
+            metadata is not None
+            and metadata.decode
+            and metadata.partial is not None
+            and metadata.partial.ndim == 4
+            and attention_810e.is_810e(metadata.partial.device)
+            and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+        ):
+            return True
         if metadata is not None and metadata.ppu_decode is not None:
             rows, heads, splits = metadata.ppu_decode.split_max.shape
             return heads == 8 and rows * heads < 512 and splits in (2, 4, 8, 16)
@@ -1169,6 +1193,10 @@ class Step5AttentionBackend(AttentionBackend):
             and head_gate.device == out.device
             and head_gate.shape == out.shape[:2]
             and head_gate.is_contiguous()
+            and (
+                not attention_810e.is_810e(q.device)
+                or attention_810e.can_run(q, k_cache, v_cache, packed, out, lse)
+            )
         )
         # Interleave-CP decode keeps the portable schedule: its local shard owns
         # neither the full-batch positions nor this metadata's scratch.
@@ -1230,6 +1258,8 @@ class Step5AttentionBackend(AttentionBackend):
                 membership=workspace.membership,
                 bitset=workspace.bitset,
                 sm100_workspace=workspace if use_sm100_sparse_prefill() else None,
+                partial=metadata.partial if cp_local is None else None,
+                partial_lse=metadata.partial_lse if cp_local is None else None,
                 out=out,
                 lse=lse,
                 scale=softmax_scale,

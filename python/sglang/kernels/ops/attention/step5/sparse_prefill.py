@@ -223,21 +223,48 @@ def step5_sparse_prefill_selected(
     lse,
     scale,
     sm100_workspace=None,
+    partial=None,
+    partial_lse=None,
 ):
     """Unpack selected regions, build exact unions, then execute sparse prefill.
 
     Union contents depend on this layer's selection. All scratch is allocated
     before layer execution by the caller; no indexer/cache ownership is retained.
 
-    When the SAIL JIT prefill kernel is available and ``SGLANG_SAIL_STEP5_ATTN_CUDA``
+    On ZW810E, TC01 reuses the physical-region plane for tile decisions and
+    consumes packed words directly. Small chunks use the split scratch.
+    On ZW890P, when the JIT kernel is available and ``SGLANG_SAIL_STEP5_ATTN_CUDA``
     stays on, the whole chunk runs in that one launch instead: every row walks its
     own selection, so the union is skipped and only the two int32 planes are
-    filled. The kernel covers the eight- and sixteen-head layouts on PPU parts
+    filled. The kernel covers the eight- and sixteen-head layouts on Zhenwu devices
     and leaves everything else on the portable schedule. ``prefill_ppu`` picks
     between its two builds there; the native one unions a sixteen-row window
     inside the launch, so it reuses ``physical_regions`` and ``logical_starts``
     as scratch and borrows ``membership`` as the per-tile region counts.
     """
+    if partial is not None and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get():
+        from sglang.kernels.ops.attention.step5.attention_810e import (
+            can_run,
+            run_attention,
+        )
+
+        if query_positions is not None and can_run(q, k, v, packed, out, lse):
+            run_attention(
+                q,
+                k,
+                v,
+                packed,
+                counts,
+                query_positions,
+                physical_regions,
+                partial,
+                partial_lse,
+                out,
+                lse,
+                scale,
+                prefill=True,
+            )
+            return
     if (
         query_positions is not None
         and lse is not None
