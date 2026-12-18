@@ -2547,6 +2547,32 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self._mqa_logits_budget_bytes[device_index] = budget_bytes
         return budget_bytes
 
+    @staticmethod
+    def _can_use_zero_copy_v2_ragged_topk(
+        *,
+        compressed_logits: bool,
+        metadata: BaseIndexerMetadata,
+        topk_offset_override: Optional[torch.Tensor] = None,
+        batch_idx_list: Optional[Union[List[int], torch.Tensor]] = None,
+        require_offset_override: bool = False,
+    ) -> bool:
+        """Whether row-compressed scores (already starting at col 0) can pass
+        ``ks=None`` to ``metadata.topk_transform`` so top-k v2 ragged selection
+        reads scores zero-copy instead of packing them via a Triton kernel.
+        """
+        if not (
+            compressed_logits
+            and envs.SGLANG_OPT_USE_TOPK_V2.get()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and not metadata.force_unfused_topk
+            and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+            and metadata.topk_backend.is_sgl_kernel()
+        ):
+            return False
+        if require_offset_override and topk_offset_override is None:
+            return False
+        return batch_idx_list is None
+
     def _get_topk_ragged(
         self,
         enable_dual_stream: bool,
@@ -2832,10 +2858,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 _check_logits_nan_in_valid_range(logits, score_ks, score_ke)
+            use_zero_copy_v2_ragged = self._can_use_zero_copy_v2_ragged_topk(
+                compressed_logits=compressed_logits,
+                metadata=metadata,
+            )
             raw_topk_result = metadata.topk_transform(
                 logits,
                 self.index_topk,
-                ks=score_ks,
+                ks=None if use_zero_copy_v2_ragged else score_ks,
                 ke_offset=ke - ks if compressed_logits else None,
             )
             topk_result[:q_offset] = raw_topk_result
@@ -2953,10 +2983,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     row_offset=start,
                 )
 
+            use_zero_copy_v2_ragged_chunk = self._can_use_zero_copy_v2_ragged_topk(
+                compressed_logits=compressed_logits,
+                metadata=metadata,
+                topk_offset_override=topk_offset_chunk,
+                batch_idx_list=batch_idx_chunk,
+                require_offset_override=True,
+            )
             raw_topk_chunk = metadata.topk_transform(
                 logits_chunk,
                 self.index_topk,
-                ks=score_ks[start:end],
+                ks=None if use_zero_copy_v2_ragged_chunk else score_ks[start:end],
                 cu_seqlens_q=cu_seqlens_q_chunk,
                 ke_offset=(ke - ks)[start:end] if compressed_logits else lengths_chunk,
                 batch_idx_list=batch_idx_chunk,
