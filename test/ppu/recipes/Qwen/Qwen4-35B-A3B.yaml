@@ -13,8 +13,8 @@ model:
     SGLANG_SAIL_PLA_CUDA: "1"
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
 variants:
+  # Zhenwu M890 MXFP4-FP8 Decode TP1 (local checkpoint)
   default:
-    # M890 MXFP4-FP8 Decode TP1 (local checkpoint)
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     requires_assets_map: true
@@ -59,11 +59,15 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  # Zhenwu M890 FP8 Decode TP1
   fp8:
-    # M890 FP8 Decode TP1
     precision: fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+    assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
+    hf_model_id: Qwen/Qwen4-35B-A3B-FP8
+    golden_model_key: qwen4_35b_a3b_fp8_tp1
+    served_name: qwen4-35b-a3b-fp8
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -104,12 +108,8 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
-    assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
-    hf_model_id: Qwen/Qwen4-35B-A3B-FP8
-    golden_model_key: qwen4_35b_a3b_fp8_tp1
-    served_name: qwen4-35b-a3b-fp8
+  # Zhenwu 810E BF16 Decode TP2
   bf16_810e:
-    # 810E BF16 Decode TP2
     precision: bf16
     hardware: zhenwu_810e
     topology: {kind: single_node, nodes: 1, devices_per_node: 2}
@@ -159,8 +159,8 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  # Zhenwu 810E INT8 TP1 shared Prefill and Decode (no MTP)
   int8_810e:
-    # 810E INT8 TP1 shares one non-speculative server for prefill and decode.
     precision: int8
     hardware: zhenwu_810e
     topology: {kind: single_node, nodes: 1, devices_per_node: 1}
@@ -196,6 +196,7 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
 presets:
+  # M890 TP1 Prefill without speculative decoding
   prefill:
     variants: [default, fp8]
     remove_args:
@@ -206,6 +207,7 @@ presets:
       - --mamba-radix-cache-strategy
       - --enable-linear-replayssm-spec
       - --mamba-ssm-dtype
+  # 810E BF16 TP2 long-context Prefill without speculative decoding
   prefill_long:
     variants: [bf16_810e]
     remove_args:

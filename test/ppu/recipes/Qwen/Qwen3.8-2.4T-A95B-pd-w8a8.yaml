@@ -12,6 +12,7 @@ model:
   model_id: Qwen/Qwen3.8-2.4T-A95B
   base_args: []
 variants:
+  # Zhenwu 810E W8A8 PD (Prefill TP32 AttnDP2, Decode TP32 AttnDP2 EP32)
   default:
     precision: w8a8_int8
     hardware: zhenwu_810e

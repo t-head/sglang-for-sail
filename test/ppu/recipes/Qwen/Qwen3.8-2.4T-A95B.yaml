@@ -10,8 +10,8 @@ model:
   model_id: Qwen/Qwen3.8-2.4T-A95B
   base_args: []
 variants:
+  # Zhenwu M890 MXFP4-FP8 Prefill TP16 EP16
   default:
-    # M890 MXFP4-FP8 Prefill TP16 EP16
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
@@ -68,8 +68,8 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_LOG_FORWARD_ITERS: "1"
+  # Zhenwu M890 MXFP4-FP8 Decode TP32 AttnDP16 EP32
   mxfp4_decode:
-    # M890 MXFP4-FP8 Decode TP32 AttnDP16 EP32
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
@@ -146,8 +146,8 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_LOG_FORWARD_ITERS: "1"
+  # Zhenwu M890 FP8 Decode TP32 AttnDP2 EP32
   fp8:
-    # M890 FP8 Decode TP32 AttnDP2 EP32
     precision: fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
@@ -224,8 +224,8 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_LOG_FORWARD_ITERS: "1"
+  # Zhenwu 810E W8A8 Prefill TP32 AttnDP2
   w8a8_prefill_810e:
-    # 810E W8A8 Prefill TP32 AttnDP2
     precision: w8a8_int8
     hardware: zhenwu_810e
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
@@ -266,8 +266,8 @@ variants:
       SGLANG_LOG_FORWARD_ITERS: "True"
       SGLANG_SAIL_PLA_CUDA: "1"
       SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
+  # Zhenwu 810E W8A8 Decode TP16 PP2 EP16
   w8a8_decode_810e:
-    # 810E W8A8 Decode TP16 PP2 EP16
     precision: w8a8_int8
     hardware: zhenwu_810e
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}

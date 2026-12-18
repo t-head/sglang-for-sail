@@ -10,7 +10,7 @@ model:
   model_id: Qwen/Qwen3.8-2.4T-A95B
   base_args: []
 variants:
-  # M890 MXFP4-FP8 PD pair (TP16 Prefill, TP32 Decode)
+  # Zhenwu M890 MXFP4-FP8 PD (Prefill TP16 EP16, Decode TP32 AttnDP16 EP32)
   default:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
