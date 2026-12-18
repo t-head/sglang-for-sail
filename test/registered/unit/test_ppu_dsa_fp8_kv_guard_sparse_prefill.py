@@ -59,6 +59,7 @@ from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.arg_groups.platform_hook import (
     _sail_flashmla_fp8_kv_cache_fallback,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
 
 AUTO = {"kv_cache_dtype": "auto"}
@@ -70,7 +71,7 @@ class _Platform:
         self.is_sail = is_sail
 
 
-def _view(**overrides) -> ResolvedView:
+def _view(*, hf_config=None, **overrides) -> ResolvedView:
     """A minimal argument view: the guard only reads these fields."""
     rope = overrides.pop("qk_rope_head_dim", 64)
     fields = dict(
@@ -88,9 +89,9 @@ def _view(**overrides) -> ResolvedView:
     record = SimpleNamespace(**fields)
     # A fixture-supplied model config is handed back by model_config_of
     # unchanged, so the rope width the exemption reads stays deterministic.
-    record._model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(qk_rope_head_dim=rope)
-    )
+    if hf_config is None:
+        hf_config = SimpleNamespace(qk_rope_head_dim=rope)
+    record._model_config = SimpleNamespace(hf_config=hf_config)
     return ResolvedView(record)
 
 
@@ -153,6 +154,124 @@ GUARD_CASES = [
         True,
         89,
         dict(speculative_draft_attention_backend="flashmla"),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_dflash_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_sparse_prefill_kv_decode_dflash_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_dspark_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="DSPARK",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_custom_dflash_plugin_keeps_fp8",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm=SimpleNamespace(is_dflash=lambda: True),
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_dsa_prefill_triton_decode_flashmla_kv_dflash_falls_back",
+        True,
+        89,
+        dict(
+            attention_backend="triton",
+            prefill_attention_backend="dsa",
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_eagle_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="EAGLE",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_sparse_prefill_kv_decode_eagle_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            speculative_algorithm="EAGLE",
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_dflash_enum_draft_flashmla_keeps_fp8",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm=SpeculativeAlgorithm.DFLASH,
+            speculative_draft_attention_backend="flashmla",
+        ),
+        {},
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_eagle_enum_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm=SpeculativeAlgorithm.EAGLE,
+            speculative_draft_attention_backend="flashmla",
+        ),
+        AUTO,
+    ),
+    (
+        "sm89_both_phases_flashmla_kv_invalid_algo_draft_flashmla_falls_back",
+        True,
+        89,
+        dict(
+            dsa_prefill_backend="flashmla_kv",
+            dsa_decode_backend="flashmla_kv",
+            speculative_algorithm="INVALID_SPEC_ALGO",
+            speculative_draft_attention_backend="flashmla",
+        ),
         AUTO,
     ),
     (
@@ -242,6 +361,30 @@ GUARD_CASES = [
 
 
 class TestPpuDsaFp8KvCacheGuard(CustomTestCase):
+    def test_multimodal_draft_backend_and_rope_width(self):
+        """Use the text model's RoPE width without relaxing draft KV checks."""
+        nested = SimpleNamespace(text_config=SimpleNamespace(qk_rope_head_dim=64))
+        flat = SimpleNamespace(text_config=None, qk_rope_head_dim=64)
+        wide = SimpleNamespace(
+            qk_rope_head_dim=64, text_config=SimpleNamespace(qk_rope_head_dim=128)
+        )
+        for config, algo, prefill, expected in (
+            (nested, "DFLASH", "flashmla_sparse_q8", {}),
+            (nested, "DFLASH", "flashmla_sparse", {}),
+            (flat, "DFLASH", "flashmla_sparse_q8", {}),
+            (wide, "DFLASH", "flashmla_sparse_q8", AUTO),
+            (nested, "EAGLE", "flashmla_sparse_q8", AUTO),
+            (nested, "DSPARK", "flashmla_sparse_q8", AUTO),
+        ):
+            with self.subTest(config=config, algo=algo, prefill=prefill):
+                view = _view(
+                    hf_config=config,
+                    dsa_prefill_backend=prefill,
+                    speculative_algorithm=algo,
+                    speculative_draft_attention_backend="flashmla",
+                )
+                self.assertEqual(_run_guard(sail=True, sm=89, view=view), expected)
+
     def test_fp8_kv_guard_matrix(self):
         for name, sail, sm, kwargs, expected in GUARD_CASES:
             strip = bool(kwargs.pop("strip_optional", False))
@@ -334,6 +477,48 @@ class TestPpuDsaFp8KvCacheGuard(CustomTestCase):
         self.assertEqual(
             hisparse_hook._hisparse_default_backend("fp8_e4m3"), "flashmla_kv"
         )
+
+    def test_draft_flashmla_scale_loading_uses_resolved_draft_kv_dtype(self):
+        import torch
+
+        from sglang.srt.mem_cache import kv_cache_dtype as kv_dtype_mod
+        from sglang.srt.model_executor import model_runner as mr_mod
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        runner = object.__new__(mr_mod.ModelRunner)
+        runner.is_draft_worker = True
+        runner.spec_algorithm = SpeculativeAlgorithm.DFLASH
+        runner.draft_attention_backend = "flashmla"
+        runner.model = SimpleNamespace(
+            quant_config=None, kv_cache_dtype_full_attention_only=False
+        )
+        runner.model_config = SimpleNamespace(dtype=torch.bfloat16)
+
+        model_bag = SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3",
+            quantization_param_path="/tmp/fake_scales.json",
+        )
+        spec_bag = SimpleNamespace(speculative_draft_kv_cache_dtype=None)
+        with (
+            patch.object(kv_dtype_mod, "is_sail", return_value=True),
+            patch.object(mr_mod, "get_model", return_value=model_bag),
+            patch.object(mr_mod, "get_spec", return_value=spec_bag),
+            patch.object(load_model_utils, "get_model", return_value=model_bag),
+        ):
+            resolved_str, resolved_dtype = runner._resolve_kv_cache_dtype(
+                model_dtype=torch.bfloat16
+            )
+            self.assertEqual(resolved_str, "auto")
+            self.assertEqual(resolved_dtype, torch.bfloat16)
+            # Passing resolved "auto" skips scale loading cleanly even on a
+            # draft model without load_kv_cache_scales.
+            load_model_utils.load_kv_cache_scales(
+                model=runner.model,
+                kv_cache_dtype=resolved_str,
+                device="cpu",
+            )
 
     def _dsa_backend_module(self):
         try:

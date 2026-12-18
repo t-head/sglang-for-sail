@@ -2,7 +2,7 @@ name: PR Test (PPU)
 
 on:
   push:
-    branches: [main, sail_ci_cd]
+    branches: [main, sail_ci_cd, 'release/**']
   # Use the protected base branch's workflow for privileged runner jobs.
   pull_request_target:
     branches: [main, sail_ci_cd, 'yuhe/v1.0.0', 'release/**']
@@ -138,6 +138,8 @@ jobs:
         ${{ inputs.run_legacy_sanity || steps.filter.outputs.ppu == 'true' ||
           needs.pr-gate-perf.outputs.approved == 'true' ||
           steps.run-mode.outputs.run_all_tests == 'true' ||
+          (github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/') &&
+           steps.filter.outputs.release-code == 'true') ||
           (github.event_name == 'pull_request_target' &&
            (needs.pr-gate.outputs.approved == 'true' ||
             ((startsWith(github.base_ref, 'release/') || github.base_ref == 'yuhe/v1.0.0') &&
@@ -180,6 +182,9 @@ jobs:
         uses: dorny/paths-filter@v3
         if: steps.run-mode.outputs.run_all_tests != 'true'
         with:
+          # Pin both ends of the release push even if another push moves the branch.
+          base: ${{ github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/') && github.event.before || '' }}
+          ref: ${{ github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/') && github.sha || '' }}
           filters: |
             ppu:
               - ".github/workflows/ppu-approval.yml"
@@ -245,11 +250,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Fetch DeepGEMM component for Recipe integration tests
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-deepgemm-selftest
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Run Recipe and PPU infrastructure selftests
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           BASE_REPO: ${{ github.repository }}
+          PPU_CI_TEST_DEEPGEMM_COMPONENT: ${{ github.workspace }}/.ppu-deepgemm-selftest/scripts/ci/ppu/deepgemm
         run: |
           python3 -m pip install --quiet PyYAML huggingface-hub
           python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
@@ -610,6 +625,7 @@ jobs:
       !cancelled() && needs.pr-gate.result == 'success' &&
       needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/')) ||
        (github.event_name == 'workflow_dispatch' && inputs.run_light_perf == true)) &&
       inputs.preflight_only != true &&
       inputs.run_legacy_sanity != true &&
@@ -657,6 +673,7 @@ jobs:
           PPU_UNIT_RESULT: ${{ needs.ppu-unit-test.outputs.sanity-result }}
           REQUIRE_LIGHT_PERF: >-
             ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
+                (github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/')) ||
                 (github.event_name == 'workflow_dispatch' && inputs.run_light_perf == true)) }}
           LIGHT_PERF_RESULT: ${{ needs.ppu-light-perf.outputs.sanity-result }}
           PPU_IN_SCOPE: ${{ needs.check-changes.outputs.ppu }}

@@ -446,6 +446,74 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
 
+    def test_in_memory_weight_update_error_blocks_session_and_writes_but_allows_disk(
+        self,
+    ):
+        from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+            SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+        )
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            WeightUpdater,
+            _unsupported_derived_weight_cache_error,
+        )
+
+        target, draft = _runner(), _runner()
+        target_model = target.weight_updater.get_model.return_value
+        target_model.load_weights = Mock()
+        target_model._in_memory_weight_update_error = (
+            SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
+        )
+        with patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        ):
+            self.assertEqual(
+                _unsupported_derived_weight_cache_error(target_model),
+                SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+            )
+            self.assertIsNone(
+                _unsupported_derived_weight_cache_error(target_model, from_disk=True)
+            )
+
+            # Reject target / all sessions before restoring any runner.
+            for selector in ("target", "all"):
+                manager = self._manager(target, draft, session=False)
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertFalse(result.success)
+                self.assertIn("update_weights_from_disk", result.message)
+                self.assertIsNone(manager._session)
+
+            # A draft-only session may open when only the target uses W8A8,
+            # but any write endpoint targeting the W8A8 model still rejects.
+            manager = self._manager(target, draft, session=False)
+            draft_begin = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="draft")
+            )
+            self.assertTrue(draft_begin.success)
+
+            updater = SimpleNamespace(
+                _assert_weight_cache_inactive=Mock(),
+                get_model=lambda: target_model,
+            )
+            self.assertEqual(
+                WeightUpdater.load_rejection(updater, "plugin_weight_update"),
+                SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+            )
+            ok, msg = WeightUpdater.load_weights_from_distributed(updater, [])
+            self.assertFalse(ok)
+            self.assertIn("update_weights_from_disk", msg)
+            ok, msg = WeightUpdater.update_weights_from_tensor(updater, [])
+            self.assertFalse(ok)
+            self.assertIn("update_weights_from_disk", msg)
+            ok, msg = WeightUpdater.update_weights_from_ipc(
+                updater, SimpleNamespace(zmq_handles={})
+            )
+            self.assertFalse(ok)
+            self.assertIn("update_weights_from_disk", msg)
+            target_model.load_weights.assert_not_called()
+
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
         target, draft = _runner(), _runner()

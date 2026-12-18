@@ -129,6 +129,7 @@ jobs:
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
+       (inputs.tier == 'light_perf' && github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/')) ||
        github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request_target') &&
       (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' || inputs.tier == 'e2e_perf' ||
        github.event.action != 'labeled' ||
@@ -193,6 +194,7 @@ jobs:
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
+      pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
       has-single-node: ${{ steps.plan.outputs.has_single_node }}
@@ -293,7 +295,18 @@ jobs:
               echo "::error::The target revision must contain the PPU unit-test runner" >&2
               exit 1
             fi
-            all_models='{"include":[{"model":"ppu-unit-0","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-1","ppu_count":1,"board":"ZW-M890P"},{"model":"ppu-unit-810e-0","ppu_count":1,"board":"OAM-810E"},{"model":"ppu-unit-810e-1","ppu_count":1,"board":"OAM-810E"}]}'
+            # Older target revisions run two shards per board.
+            shard_count=2
+            if [[ -f scripts/ci/ppu/ppu_unit_shard_count ]]; then
+              read -r shard_count < scripts/ci/ppu/ppu_unit_shard_count
+            fi
+            [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
+            all_models=$(jq -cn --argjson count "$shard_count" '{include: [
+              ("ZW-M890P", "OAM-810E") as $board | range($count) as $shard |
+              (if $board == "OAM-810E" then "ppu-unit-810e" else "ppu-unit" end) as $prefix |
+              {model: "\($prefix)-\($shard)", ppu_count: 1, board: $board}
+            ]}')
+            echo "ppu_unit_shard_count=$shard_count" >> "$GITHUB_OUTPUT"
             case "$EFFECTIVE_HARDWARE" in
               zhenwu_m890) all_models=$(jq -c '.include |= map(select(.board == "ZW-M890P"))' <<< "$all_models") ;;
               zhenwu_810e) all_models=$(jq -c '.include |= map(select(.board == "OAM-810E"))' <<< "$all_models") ;;
@@ -448,6 +461,7 @@ jobs:
         if: env.TIER == 'unit_test'
         run: |
           python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps pytest tabulate
+          echo "${{ steps.plan.outputs.ppu_unit_shard_count }}" > unit-test-deps/ppu_unit_shard_count
       - name: Upload offline test dependencies
         if: env.TIER == 'unit_test'
         id: unit-test-deps
@@ -572,10 +586,12 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'fast_sanity' && 8 || 4 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
+      PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
@@ -664,6 +680,16 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Fetch DeepGEMM cache component from the default branch
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-trusted-ci/.deepgemm-ci
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -681,6 +707,11 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          trusted="$RUNNER_TEMP/ppu-trusted-ci"
+          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
+          if [[ -d "$component" ]]; then
+            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -707,6 +738,10 @@ jobs:
         id: finalize
         if: always() && steps.prepare.outcome != 'skipped'
         env:
+          PPU_CI_REF_TOKEN: >-
+            ${{ (github.event_name == 'workflow_dispatch' ||
+                 (github.event_name == 'pull_request_target' &&
+                  github.event.pull_request.head.repo.id == github.event.repository.id)) && github.token || '' }}
           WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}
@@ -807,15 +842,20 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
+    timeout-minutes: >-
+      ${{ inputs.tier == 'fast_sanity' && matrix.model == 'glm-5.3-flash-810e-w8a8' && 180 ||
+          inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'fast_sanity' && 4 || 2 }}
+      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
+      PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
+      PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
@@ -902,6 +942,16 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Fetch DeepGEMM cache component from the default branch
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-trusted-ci/.deepgemm-ci
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -919,6 +969,11 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          trusted="$RUNNER_TEMP/ppu-trusted-ci"
+          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
+          if [[ -d "$component" ]]; then
+            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -945,6 +1000,10 @@ jobs:
         id: finalize
         if: always() && steps.prepare.outcome != 'skipped'
         env:
+          PPU_CI_REF_TOKEN: >-
+            ${{ (github.event_name == 'workflow_dispatch' ||
+                 (github.event_name == 'pull_request_target' &&
+                  github.event.pull_request.head.repo.id == github.event.repository.id)) && github.token || '' }}
           WORKFLOW_CANCELLED: ${{ (job.status == 'cancelled' || steps.prepare.outcome == 'cancelled' || steps.cluster.outcome == 'cancelled') && 'true' || 'false' }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           CLUSTER_OUTCOME: ${{ steps.cluster.outcome }}

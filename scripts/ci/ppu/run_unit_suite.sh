@@ -6,15 +6,18 @@ shard=${2:?Expected a zero-based shard ID}
 case "$backend" in
     cpu)
         suite=base-a-test-cpu
-        shard_count=10
+        # Older workflows call this script without a count and schedule ten shards.
+        shard_count=${4:-10}
+        [[ "$shard_count" =~ ^[1-9][0-9]{0,2}$ ]] || exit 2
         ;;
     ppu)
         suite=extra-test-1-gpu-ppu
-        shard_count=2
+        shard_count=${4:-$(<"$(dirname -- "$0")/ppu_unit_shard_count")}
+        [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
         ;;
     *) exit 2 ;;
 esac
-if [[ ! "$shard" =~ ^[0-9]$ ]] || (( shard >= shard_count )); then
+if [[ ! "$shard" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( shard >= shard_count )); then
     printf 'Invalid %s shard ID %s (expected 0–%s)\n' "$backend" "$shard" "$((shard_count - 1))" >&2
     exit 2
 fi

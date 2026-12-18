@@ -1804,6 +1804,13 @@ def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> N
         )
         param.data.copy_(loaded_weight)
 
+    if getattr(param, "_sglang_pla_gate_cast_cache", None):
+        from sglang.kernels.ops.attention.fla.pla_gate_weights import (
+            refresh_pla_gate_weights,
+        )
+
+        refresh_pla_gate_weights(param)
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearParallelGroup
