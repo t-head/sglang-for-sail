@@ -563,6 +563,36 @@ def topk_transform_packed_v2(
     )
 
 
+def topk_transform_paged_bf16_v2(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Use the BF16 specialization for logical-to-physical page mapping."""
+    if scores.shape[0] == 0:
+        return
+    lens = seq_lens.reshape(-1).to(torch.int32).contiguous()
+    module = _jit_topk_v2_module(bf16_scores=True)
+    plan = lens.new_empty((lens.numel() + 1, _PLAN_METADATA_INTS_PER_BATCH))
+    module.topk_plan(lens, plan, -1)
+    module.topk_transform_paged(
+        scores, lens, page_table, out_indices, page_size, plan, None
+    )
+
+
+def topk_transform_sparse_bf16_v2(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out_indices: torch.Tensor,
+) -> None:
+    topk_transform_paged_bf16_v2(
+        logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
+    )
+
+
 def topk_transform_sparse(
     logits: torch.Tensor,
     valid_lens: torch.Tensor,
