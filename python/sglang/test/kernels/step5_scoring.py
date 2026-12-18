@@ -325,31 +325,10 @@ def make_runner(
             )
         else:
             return _score_regions_ppu_opt[(starts.numel(), grid)](
-                case["q"],
-                case["weights"],
-                case["keys"],
-                case["mapping"],
-                case["owners"],
-                case["positions"],
-                out,
-                starts,
-                ends,
-                heads,
-                rows,
-                case["mapping"].stride(0),
-                case["regions"],
-                block,
-                grid,
-                True,
-                early,
-                1.0,
-                group,
-                4,
-                True,
-                True,
-                native,
-                fp8,
-                num_warps=2,
+                case["q"], case["weights"], case["keys"], case["mapping"],
+                case["owners"], case["positions"], out, starts, ends,
+                heads, case["weights"].stride(0), rows, case["mapping"].stride(0), case["regions"], block,
+                grid, True, early, 1.0, group, 4, True, True, native, fp8, num_warps=2,
             )
 
     def run():

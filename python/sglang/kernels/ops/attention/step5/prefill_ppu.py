@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.ops.attention.step5 import is_ppu_device
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -83,20 +84,6 @@ def _prefill_op_available() -> bool:
     return True
 
 
-@functools.cache
-def _is_ppu_device(device) -> bool:
-    """Whether this PPU core carries the tc02 attention path.
-
-    The tc02 ldmatrix and the 2d.tile AIU bulk copy exist only on the ppu0015
-    core, which reports capability 8.9; the ZW810E (8.0) keeps the portable
-    schedule.
-    """
-    if "ZW" not in torch.cuda.get_device_name(device):
-        return False
-    major, minor = torch.cuda.get_device_capability(device)
-    return major * 10 + minor >= 89
-
-
 @cache_once
 def _jit_step5_prefill_native_module(heads: int) -> "Module":
     """Compile the native build for one query-head layout.
@@ -151,7 +138,10 @@ def can_use_step5_prefill_ppu(q: torch.Tensor, k: torch.Tensor) -> bool:
         or k.shape[0] % STEP5_PPU_PREFILL_REGION_TOKENS
     ):
         return False
-    return _is_ppu_device(q.device) and _prefill_op_available()
+    return (
+        is_ppu_device(q.device, min_capability=(8, 9))
+        and _prefill_op_available()
+    )
 
 
 def _can_use_prefill_native(
@@ -182,7 +172,10 @@ def _can_use_prefill_native(
         return False
     if tile_counts.shape[1] < STEP5_PPU_PREFILL_GROUP_ROWS:
         return False
-    return _is_ppu_device(q.device) and _prefill_native_available(q.shape[1])
+    return (
+        is_ppu_device(q.device, min_capability=(8, 9))
+        and _prefill_native_available(q.shape[1])
+    )
 
 
 def step5_sparse_prefill_ppu(
