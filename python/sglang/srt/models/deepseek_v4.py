@@ -4754,7 +4754,7 @@ class DeepseekV4Model(nn.Module):
                             forward_batch,
                             cp_all_tokens=False,
                         )
-                        eng_later_kv, _ = later.wkv(rows.flatten(-2))
+                        eng_later_kv = later.project_lookahead_wkv(rows.flatten(-2))
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)

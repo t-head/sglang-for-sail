@@ -1921,6 +1921,34 @@ class Engram(nn.Module):
             and isinstance(self.wkv, _PPUEngramWKV)
         )
 
+    def project_lookahead_wkv(self, activation):
+        from sglang.srt.layers.quantization import unquant
+
+        if (
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_SECOND_ENGRAM_WKV_SPLIT", "1") == "1"
+            and type(self.wkv) is _PPUEngramWKV
+            and type(self.wkv.quant_method) is unquant.UnquantizedLinearMethod
+            and self.wkv.bias is None
+            and activation.shape == (256, 6144)
+            and activation.dtype == torch.bfloat16
+            and activation.is_cuda and activation.is_contiguous()
+            and self.wkv.weight.shape == (25600, 6144)
+            and self.wkv.weight.dtype == torch.bfloat16
+            and self.wkv.weight.is_contiguous()
+            and torch.cuda.get_device_properties(activation.device).multi_processor_count == 36
+        ):
+            from sglang.kernels.ops.gemm.ppu_bf16_projection import try_bf16_projection
+
+            parts = []
+            for weight in self.wkv.weight.split(6400):
+                out = try_bf16_projection(activation, weight, torch.bfloat16)
+                if out is None:
+                    break
+                parts.append(out)
+            if len(parts) == 4:
+                return torch.cat(parts, dim=1)
+        return self.wkv(activation)[0]
+
     def _cached_verify_wkv(self, hash_ids, activation, forward_batch):
         from sglang.kernels.jit.utils.common import is_sail_runtime
         from sglang.kernels.ops.gemm.ppu_b64_dispatch import ppu_b64_cu_count

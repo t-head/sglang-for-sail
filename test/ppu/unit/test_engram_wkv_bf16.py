@@ -247,6 +247,70 @@ class TestEngramWKVControls(CustomTestCase):
             with patch.object(torch.cuda, "get_device_properties", return_value=props):
                 self.assertEqual(ppu_b64_cu_count(torch.device("cuda")), expected)
 
+    def test_lookahead_split_default_and_dense_fallback(self):
+        from sglang.kernels.ops.gemm import ppu_bf16_projection
+
+        switch = "SGLANG_EXPERIMENT_PPU_DSV41_SECOND_ENGRAM_WKV_SPLIT"
+        parts = tuple(torch.tensor([[i]], dtype=torch.bfloat16) for i in range(4))
+        dense = torch.zeros((1, 4), dtype=torch.bfloat16)
+        chunks = (object(), object(), object(), object())
+
+        class Projection:
+            def __call__(self, activation):
+                return dense, None
+
+        wkv = Projection()
+        wkv.bias = None
+        wkv.quant_method = object.__new__(unquant.UnquantizedLinearMethod)
+        wkv.weight = SimpleNamespace(
+            shape=(25600, 6144),
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
+            split=Mock(return_value=chunks),
+        )
+        layer = SimpleNamespace(wkv=wkv)
+        for flag, rows, cu_count, partial in (
+            (None, 256, 36, False),
+            ("0", 256, 36, False),
+            (None, 512, 36, False),
+            (None, 256, 39, False),
+            (None, 256, 36, True),
+        ):
+            with self.subTest(flag=flag, rows=rows, cu_count=cu_count, partial=partial):
+                activation = SimpleNamespace(
+                    shape=(rows, 6144),
+                    dtype=torch.bfloat16,
+                    is_cuda=True,
+                    is_contiguous=lambda: True,
+                    device=torch.device("cuda"),
+                )
+                results = (parts[0], None) if partial else parts
+                props = SimpleNamespace(multi_processor_count=cu_count)
+                with (
+                    patch.dict(engram_module.os.environ),
+                    patch.object(engram_module, "_PPUEngramWKV", Projection),
+                    patch.object(
+                        torch.cuda, "get_device_properties", return_value=props
+                    ),
+                    patch.object(
+                        ppu_bf16_projection, "try_bf16_projection", side_effect=results
+                    ) as project,
+                ):
+                    if flag is None:
+                        engram_module.os.environ.pop(switch, None)
+                    else:
+                        engram_module.os.environ[switch] = flag
+                    output = Engram.project_lookahead_wkv(layer, activation)
+                if flag == "0" or rows != 256 or cu_count != 36:
+                    self.assertIs(output, dense)
+                    project.assert_not_called()
+                elif partial:
+                    self.assertIs(output, dense)
+                    self.assertEqual(project.call_count, 2)
+                else:
+                    torch.testing.assert_close(output, torch.cat(parts, dim=1))
+                    self.assertEqual(project.call_count, 4)
+
     def test_prepared_projection_skips_lookup_and_projection(self):
         x = torch.empty((1, 4, 8))
         kv = torch.empty((1, 40))
