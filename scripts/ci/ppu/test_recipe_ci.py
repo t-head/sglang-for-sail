@@ -4868,6 +4868,54 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
 
 
 class PresetCatalogContractTest(unittest.TestCase):
+    def test_qwen_pd_roles_and_standalone_prefill(self):
+        root = REPO_ROOT / "test/ppu/recipes/Qwen"
+        for precision in ("w8a8", "mxfp4_fp8"):
+            path = root / f"Qwen3.8-2.4T-A95B-pd-{precision}.yaml"
+            entries = iter_recipe_catalog_entries(path)
+            self.assertCountEqual(
+                [e["preset"] for e in entries], ["pd_prefill", "pd_decode"]
+            )
+            with self.assertRaisesRegex(ValidationError, "select pd_prefill"):
+                resolve_recipe(path)
+        prefill = resolve_recipe(
+            root / "Qwen3.8-2.4T-A95B.yaml", variant="w8a8_prefill_810e"
+        )
+        self.assertEqual((prefill["nodes"], prefill["devices_per_node"]), (2, 16))
+        self.assertEqual((prefill["tp_size"], prefill["attn_dp_size"]), (32, 2))
+        self.assertNotIn("--disaggregation-mode", prefill["flags"])
+
+    def test_qwen4_int8_shared_server(self):
+        path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml"
+        with self.assertRaisesRegex(ValidationError, "requires local asset mapping"):
+            resolve_recipe(path, variant="int8_810e")
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "assets.yaml"
+            mapping.write_text("qwen4-35b-a3b-810e-int8: /models/int8\n")
+            result = resolve_recipe(
+                path, variant="int8_810e", assets_map_path=mapping, cache="disabled"
+            )
+        self.assertEqual(result["resolved_model"], "/models/int8")
+        self.assertEqual(result["tp_size"], 1)
+        self.assertNotIn("--speculative-algorithm", result["flags"])
+        self.assertEqual(result["server_env"]["SGLANG_SAIL_PLA_CUDA"], "1")
+        self.assertEqual(result["server_env"]["SGLANG_SAIL_QSA_FA3_SPARSE_ATTN"], "0")
+
+    def test_qwen4_checkpoint_and_prefill(self):
+        path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml"
+        with self.assertRaisesRegex(ValidationError, "requires local asset mapping"):
+            resolve_recipe(path)
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "assets.yaml"
+            mapping.write_text("qwen4-35b-a3b-mxfp4-fp8: /models/local\n")
+            local = resolve_recipe(path, assets_map_path=mapping)
+            self.assertEqual(local["resolved_model"], "/models/local")
+        for variant, preset in (("fp8", "prefill"), ("bf16_810e", "prefill_long")):
+            flags = resolve_recipe(path, variant=variant, preset=preset)["flags"]
+            self.assertNotIn("--speculative-algorithm", flags)
+            self.assertNotIn("--mamba-ssm-dtype", flags)
+            self.assertNotIn("--mamba-radix-cache-strategy", flags)
+
     def test_authoring_guide_and_catalog_render_stay_in_sync(self):
         self.assertTrue(DEFAULT_AUTHORING_DOC.is_file())
         authoring = DEFAULT_AUTHORING_DOC.read_text(encoding="utf-8")

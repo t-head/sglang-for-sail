@@ -1,0 +1,145 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: qwen3.8-2.4t-a95b-810e-w8a8, tokenizer: qwen3.8-2.4t-a95b-810e-w8a8}
+  hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
+  golden_model_key: qwen3.8_2.4t_a95b_w8a8_810e
+  served_name: qwen3.8-2.4t-a95b-810e-w8a8
+  topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+model:
+  model_id: Qwen/Qwen3.8-2.4T-A95B
+  base_args: []
+variants:
+  # Zhenwu 810E W8A8 PD (Prefill TP32 AttnDP2, Decode TP32 AttnDP2 EP32)
+  default:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
+    extra_args: []
+    pd_only: true
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, role: prefill, nodes: 2, devices_per_node: 16}
+    args:
+      - --trust-remote-code
+      - --quantization
+      - w8a8_int8
+      - --attention-backend
+      - fa3
+      - --page-size
+      - "64"
+      - --disable-custom-all-reduce
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --stream-interval
+      - "128"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":32}'
+      - --max-running-requests
+      - "32"
+      - --max-mamba-cache-size
+      - "36"
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "2"
+      - --mem-fraction-static
+      - "0.9"
+      - --dist-timeout
+      - "6000"
+      - --watchdog-timeout
+      - "6000"
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      SGLANG_SAIL_PLA_CUDA: "1"
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      MC_NUM_QP_PER_EP: "4"
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3000"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3000"
+      SGLANG_LOG_FORWARD_ITERS: "1"
+      MC_TE_METRIC: "1"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, role: decode, nodes: 2, devices_per_node: 16}
+    args:
+      - --trust-remote-code
+      - --quantization
+      - w8a8_int8
+      - --attention-backend
+      - fa3
+      - --page-size
+      - "64"
+      - --disable-custom-all-reduce
+      - --disable-shared-experts-fusion
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --stream-interval
+      - "128"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":32}'
+      - --moe-runner-backend
+      - deep_gemm
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "2"
+      - --ep-size
+      - "32"
+      - --moe-a2a-backend
+      - deepep
+      - --weight-loader-prefetch-checkpoints
+      - --weight-loader-prefetch-num-threads
+      - "16"
+      - --mem-fraction-static
+      - "0.87"
+      - --max-running-requests
+      - "16"
+      - --max-mamba-cache-size
+      - "20"
+      - --dist-timeout
+      - "6000"
+      - --watchdog-timeout
+      - "6000"
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+    env:
+      SGLANG_SAIL_PLA_CUDA: "1"
+      SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
+      MC_NUM_QP_PER_EP: "4"
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3000"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3000"
+      SGLANG_LOG_FORWARD_ITERS: "1"
+      MC_TE_METRIC: "1"
