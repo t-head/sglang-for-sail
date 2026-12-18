@@ -464,6 +464,7 @@ class Mxfp4Config(QuantizationConfig):
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     # SAIL-only W4A16 modes. Class defaults keep instances built without
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
+    use_sail_situ_w4a8 = False
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
 
@@ -516,6 +517,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 self._mega_moe_mma_type = "fp8xmxfp4"
             elif w4a16_enabled:
                 self._mega_moe_mma_type = "bf16xmxfp4"
+        elif (
+            _is_sail
+            and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            and get_moe_runner_backend().is_deep_gemm()
+            and get_moe_a2a_backend().is_none()
+        ):
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4_situ import (
+                validate_situ_w4a8,
+            )
+
+            validate_situ_w4a8()
+            self.use_sail_situ_w4a8 = True
         else:
             (
                 self.use_deepgemm_mxfp4_w4a16_valu,
@@ -860,6 +873,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
+
+        if self.use_sail_situ_w4a8:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4_situ import (
+                prepare_situ_w4a8,
+            )
+
+            prepare_situ_w4a8(layer, self.moe_runner_config, self.with_bias)
+            return
 
         if self.use_deepgemm_mxfp4_w4a16_mma:
             from sglang.kernels.ops.quantization.sail_mxfp4 import (
@@ -2054,8 +2075,32 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
 
+        if self.use_sail_situ_w4a8:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4_situ import (
+                sail_situ_w4a8,
+            )
+
+            cfg = self.moe_runner_config
+            weights, ids, _ = dispatch_output.topk_output
+            return StandardCombineInput(
+                hidden_states=sail_situ_w4a8(
+                    dispatch_output.hidden_states,
+                    weights,
+                    ids,
+                    layer.w13_weight,
+                    layer.w13_weight_scale,
+                    layer.w13_weight_inv_scale,
+                    layer.w2_weight,
+                    layer.w2_weight_scale,
+                    layer.w2_weight_inv_scale,
+                    cfg.gemm1_alpha,
+                    cfg.gemm1_clamp_limit,
+                    cfg.routed_scaling_factor if cfg.routed_scaling_factor is not None else 1.0,
+                )
+            )
+
         if self.use_deep_gemm:
-            # Covers every DeepGEMM flavor: NVIDIA's W4A8 and SAIL's W4A16 /
+            # Covers the other DeepGEMM flavors: NVIDIA's W4A8 and SAIL's W4A16 /
             # FP4xFF4. Handles standard AND deepep_ll/deepep_normal dispatch
             # formats via the runner's registered pre/post-permute functions.
             # Must run before the `.topk_output` unpack below: deepep dispatch
