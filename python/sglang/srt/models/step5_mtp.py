@@ -187,15 +187,43 @@ class Step5MTP(nn.Module):
         )
         hidden_states = embedded
         if hidden_states.shape[0] > 0:
-            hidden_states, _ = self.eh_proj(
-                torch.cat(
-                    (
-                        self.enorm(embedded),
-                        self.hnorm(forward_batch.spec_info.hidden_states),
-                    ),
-                    dim=-1,
+            from sglang.srt.models.step5 import get_exec, is_sail
+
+            history = forward_batch.spec_info.hidden_states
+            if (
+                is_sail()
+                and not get_exec().deterministic.enable_deterministic_inference
+                and embedded.is_cuda
+                and embedded.dtype == history.dtype == torch.bfloat16
+                and embedded.ndim == 2
+                and embedded.shape == history.shape
+                and embedded.shape[1] == 4096
+                and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
+                and all(
+                    norm.weight.dtype == torch.float32
+                    and not norm._forward_hooks
+                    and not norm._forward_pre_hooks
+                    for norm in (self.enorm, self.hnorm)
                 )
-            )
+                and all(
+                    t.device == embedded.device and t.is_contiguous()
+                    for t in (embedded, history, self.enorm.weight, self.hnorm.weight)
+                )
+            ):
+                from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
+                    mtp_norm_pair,
+                )
+
+                pair = mtp_norm_pair(
+                    embedded,
+                    history,
+                    self.enorm.weight,
+                    self.hnorm.weight,
+                    self.enorm.variance_epsilon,
+                )
+            else:
+                pair = torch.cat((self.enorm(embedded), self.hnorm(history)), dim=-1)
+            hidden_states, _ = self.eh_proj(pair)
         residual_batch.start(forward_batch)
         hidden_states = self.decoder(positions, hidden_states, forward_batch)
         hidden_states, hidden_states_before_norm = final_norm_with_pre_norm(

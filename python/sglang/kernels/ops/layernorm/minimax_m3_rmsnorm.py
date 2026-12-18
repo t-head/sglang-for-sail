@@ -24,6 +24,13 @@ from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import (
 
 # Gemma (1 + weight) RMSNorm over strided rows; no other Triton RMSNorm covers that.
 @triton.jit
+def _gemma_normalize(x, w, n_cols, eps):
+    var = tl.sum(x * x, axis=0) / n_cols
+    rstd = 1.0 / tl.sqrt(var + eps)
+    return x * rstd * (1.0 + w)
+
+
+@triton.jit
 def _gemma_rmsnorm_kernel(
     x_ptr,
     w_ptr,
@@ -49,6 +56,42 @@ def _gemma_rmsnorm_kernel(
         out.to(out_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+@triton.jit
+def _mtp_norm_pair(
+    E, H, EW, HW, Out, ER, EC, HR, HC, EPS: tl.constexpr, WIDTH: tl.constexpr
+):
+    row, half = tl.program_id(0), tl.program_id(1)
+    col = tl.arange(0, WIDTH)
+    if half == 0:
+        x = tl.load(E + row * ER + col * EC).to(tl.bfloat16).to(tl.float32)
+        w = tl.load(EW + col)
+    else:
+        x = tl.load(H + row * HR + col * HC).to(tl.bfloat16).to(tl.float32)
+        w = tl.load(HW + col)
+    value = _gemma_normalize(x, w, WIDTH, EPS)
+    tl.store(Out + (row * 2 + half) * WIDTH + col, value)
+
+
+def mtp_norm_pair(embedding, history, ew, hw, eps):
+    """Write both BF16 Gemma norms into the input of the Step5 EH projection."""
+    rows, width = embedding.shape
+    out = torch.empty((rows, 2 * width), device=embedding.device, dtype=torch.bfloat16)
+    if rows:
+        _mtp_norm_pair[(rows, 2)](
+            embedding,
+            history,
+            ew,
+            hw,
+            out,
+            *embedding.stride(),
+            *history.stride(),
+            eps,
+            width,
+            num_warps=_num_warps(width),
+        )
+    return out
 
 
 @triton.jit
