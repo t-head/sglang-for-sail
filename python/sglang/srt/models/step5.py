@@ -448,18 +448,64 @@ class Step5MoE(nn.Module):
             routing_method_type=self.experts.routing_method_type,
         )
 
-    def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
-    ) -> torch.Tensor:
+    def _route(self, hidden_states):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe.topk import (
+            build_precomputed_topk_output,
+            can_postprocess_precomputed_topk,
+        )
+
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_STEP5_FUSED_ROUTER.get()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and hidden_states.is_cuda
+            and torch.cuda.get_device_capability(hidden_states.device) == (8, 9)
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 128
+            and hidden_states.shape[1] == 4096
+            and self.gate.weight.shape == (352, 4096)
+            and self.router_bias.shape == (352,)
+            and hidden_states.dtype == self.gate.weight.dtype == torch.bfloat16
+            and self.router_bias.dtype == torch.float32
+            and all(
+                t.is_contiguous() and t.device == hidden_states.device
+                for t in (hidden_states, self.gate.weight, self.router_bias)
+            )
+            and self.topk.topk_config.top_k == 8
+            and self.routed_scaling_factor == 3.0
+            and can_postprocess_precomputed_topk(self.topk.topk_config)
+        ):
+            from sglang.kernels.ops.moe.step5_router_topk_triton import (
+                step5_fused_router,
+            )
+
+            bound, info = self.topk.routing_inputs()
+            weights, ids = step5_fused_router(
+                hidden_states, self.gate.weight, self.router_bias
+            )
+            return build_precomputed_topk_output(
+                weights,
+                ids,
+                self.topk.topk_config,
+                self.topk.layer_id,
+                num_token_non_padded=bound,
+                expert_location_dispatch_info=info,
+            )
         router_logits = torch.mm(
             hidden_states, self.gate.weight.t(), out_dtype=torch.float32
         )
         topk_output = self.topk(hidden_states, router_logits)
-        topk_output = StandardTopKOutput(
+        return StandardTopKOutput(
             topk_weights=topk_output.topk_weights * self.routed_scaling_factor,
             topk_ids=topk_output.topk_ids,
             router_logits=topk_output.router_logits,
         )
+
+    def forward(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        topk_output = self._route(hidden_states)
         if (
             self.bf16_deep_gemm
             and forward_batch.forward_mode.is_extend()
