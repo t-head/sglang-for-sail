@@ -419,10 +419,26 @@ def _mix_stats_impl(
     hopper_fused_stats = get_platform().is_sm90 and (
         x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
     )
+    # SAIL SM89 runs the fused split-K/Sinkhorn reduction at every row count; the
+    # separate reduce kernel leaves only 16 CTAs busy (CU under 2%). Batch-invariant
+    # mode keeps the explicit split path so the rounding order is unchanged.
+    # The fused reduction tiles with ``tl.arange(0, HC)``, which needs a
+    # power-of-two extent, so only the validated ``hc_mult == 4`` shapes take it;
+    # other multiples keep the split Sinkhorn path.
+    sail_fused_stats = (
+        get_platform().is_sail
+        and get_platform().device_sm >= 89
+        and cfg.mult == 4
+        and not is_batch_invariant_mode_enabled()
+    )
     # gfx950 uses the fused Triton port at every row count (MI350X).
-    use_fused_stats = _is_gfx95_supported or (
-        torch.version.cuda is not None
-        and (get_platform().is_blackwell or hopper_fused_stats)
+    use_fused_stats = (
+        _is_gfx95_supported
+        or sail_fused_stats
+        or (
+            torch.version.cuda is not None
+            and (get_platform().is_blackwell or hopper_fused_stats)
+        )
     )
     if x.is_cuda and use_fused_stats and x.dtype == torch.bfloat16:
         # The default split-K/Sinkhorn fusion preserves batch invariance;
