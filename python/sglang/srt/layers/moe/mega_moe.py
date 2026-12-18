@@ -1343,7 +1343,7 @@ def forward_mega_moe_local_experts(
     activation = (
         "swiglu_step"
         if _is_sail
-        and mma_type == "mxf4xmxf4"
+        and mma_type in ("mxf4xmxf4", SM80_INT8_MMA_TYPE)
         and experts.moe_runner_config.silu_clamp_mode == "post"
         else "swiglu"
     )
