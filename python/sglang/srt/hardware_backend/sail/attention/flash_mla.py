@@ -445,6 +445,82 @@ def validate_sail_flashmla_sparse_q8(
             )
 
 
+def _can_use_q8_mega(q, kv, indices, kv_dim, v_head_dim, attn_sink):
+    return (
+        kv_dim == 576
+        and v_head_dim == 512
+        and attn_sink is None
+        and q.shape[1:] == (64, 576)
+        and q.shape[0] > 0
+        and indices.shape == (q.shape[0], 2048)
+        and kv.dtype in (torch.float8_e4m3fn, torch.uint8)
+        and kv.is_contiguous()
+        and kv.numel() > 0
+        and kv.numel() % 576 == 0
+    )
+
+
+_q8_rope_placeholders = {}
+
+
+def _post_rope_placeholders(q):
+    # The fused signature requires positions and angles even though E4M3 Q
+    # bypasses both lookups. Never cache allocations from a graph-private pool.
+    rows = q.shape[0]
+    cached = _q8_rope_placeholders.get(q.device)
+    if cached is None or cached[0].numel() < rows:
+        cached = (
+            torch.zeros(rows, dtype=torch.int32, device=q.device),
+            torch.zeros((1, 64), dtype=torch.float32, device=q.device),
+        )
+        if q.is_cuda and not torch.cuda.is_current_stream_capturing():
+            _q8_rope_placeholders[q.device] = cached
+    return cached[0][:rows], cached[1]
+
+
+def _q8_mega(q, kv, indices, sm_scale, topk_length, *, decode):
+    """Post-RoPE Q and unscaled E4M3 KV. Return head-major BF16 directly."""
+    mega = _load_mega()
+    positions, angles = _post_rope_placeholders(q)
+    kwargs = dict(
+        q=q,
+        sm_scale=sm_scale,
+        token_positions=positions,
+        cos_sin_cache=angles,
+        enable_q_norm=False,
+        rms_norm_eps=1e-6,
+        is_rope_neox_style=False,
+        rope_dim=64,
+        n_wv_group=8,
+        num_per_channels=0,
+        use_tma_aligned_col_major_sf=False,
+        round_sf=False,
+        use_packed_ue8m0=False,
+        topk_length=topk_length,
+        use_fp8_compute=True,
+    )
+    # FlashMLA #169 keeps the statistics on both paths. Request BF16 with
+    # num_per_channels=0 and consume only the head-major output.
+    if decode:
+        out, scale, _ = mega.decode(
+            k_cache=kv.view(-1, 64, 1, 576), indices_in_kvcache=indices, **kwargs
+        )
+    else:
+        out, scale, _, _ = mega.prefill(
+            kv=kv.view(-1, 1, 576), indices=indices.unsqueeze(1), **kwargs
+        )
+    if (
+        scale is not None
+        or out.dtype != torch.bfloat16
+        or out.shape != (q.shape[0], 64, 512)
+        or not out.is_contiguous()
+    ):
+        raise RuntimeError(
+            "Q8 Mega requires FlashMLA #169 head-major BF16 output without scales"
+        )
+    return out
+
+
 def forward_sail_flashmla_sparse_q8_prefill(
     q_all: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -454,9 +530,21 @@ def forward_sail_flashmla_sparse_q8_prefill(
     sm_scale: float,
     v_head_dim: int,
     topk_length: Optional[torch.Tensor] = None,
+    use_mega: bool = False,
     attn_sink: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run native PPU SM89 quantized sparse prefill over BF16 or raw FP8 KV."""
+    if use_mega and _can_use_q8_mega(
+        q_all, kv_cache, page_table_1, kv_dim, v_head_dim, attn_sink
+    ):
+        return _q8_mega(
+            q_all.to(torch.float8_e4m3fn).contiguous(),
+            kv_cache,
+            page_table_1.contiguous(),
+            sm_scale,
+            topk_length,
+            decode=False,
+        )
     o, _, _ = flash_mla_sparse_quantized_fwd(
         q=q_all.to(torch.float8_e4m3fn).contiguous(),
         kv=kv_cache.view(-1, 1, kv_dim).contiguous(),
@@ -481,11 +569,14 @@ def forward_sail_flashmla_sparse_q8_decode(
     topk_length: Optional[torch.Tensor] = None,
     q_graph_buf: Optional[torch.Tensor] = None,
     dcp_partial: bool = False,
+    use_mega: bool = False,
     attn_sink: Optional[torch.Tensor] = None,
 ):
-    """Run native PPU SM89 split-KV quantized sparse decode/verify over raw FP8 KV."""
+    """Run native PPU SM89 quantized sparse decode/verify over raw FP8 KV."""
     rows = q_all.shape[0]
-    if (
+    if q_all.dtype == torch.float8_e4m3fn and q_all.is_contiguous():
+        q_fp8 = q_all
+    elif (
         q_graph_buf is not None
         and rows <= q_graph_buf.shape[0]
         and q_all.shape[1:] == q_graph_buf.shape[1:]
@@ -494,6 +585,23 @@ def forward_sail_flashmla_sparse_q8_decode(
         q_fp8.copy_(q_all)
     else:
         q_fp8 = q_all.to(torch.float8_e4m3fn).contiguous()
+
+    if (
+        use_mega
+        and not dcp_partial
+        and kv_cache.numel() % (64 * 576) == 0
+        and _can_use_q8_mega(
+            q_fp8, kv_cache, page_table_1, kv_dim, v_head_dim, attn_sink
+        )
+    ):
+        return _q8_mega(
+            q_fp8,
+            kv_cache,
+            page_table_1.contiguous(),
+            sm_scale,
+            topk_length,
+            decode=True,
+        )
 
     o, lse = flash_mla_sparse_quantized_decode_fwd(
         q=q_fp8,
