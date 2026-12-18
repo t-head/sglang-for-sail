@@ -417,15 +417,38 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         "fp8_e5m2",
     ):
         return {}
+    mode = getattr(view, "disaggregation_mode", "null")
+    role_switch = getattr(view, "enable_pd_role_switch", False)
+    local_q8_backends = {
+        "prefill": (view.dsa_prefill_backend,),
+        "decode": (view.dsa_decode_backend,),
+        "null": (view.dsa_prefill_backend, view.dsa_decode_backend),
+    }.get("null" if role_switch else mode, ())
+    prefill_backend, decode_backend = attention_backends_of(view)
+    local_attention_backends = {
+        "prefill": (prefill_backend,),
+        "decode": (decode_backend,),
+        "null": (prefill_backend, decode_backend),
+    }.get("null" if role_switch else mode, ())
+    draft_is_flashmla = (
+        getattr(view, "speculative_draft_attention_backend", None) == "flashmla"
+    )
+    # Mixed Q8 prefill + flashmla_kv decode must share the compatibility checks
+    # below on both PD workers so peers resolve the exact same KV cache dtype.
+    mixed_q8_prefill_kv_decode = (
+        view.dsa_prefill_backend == "flashmla_sparse_q8"
+        and view.dsa_decode_backend == "flashmla_kv"
+    )
     if (
         get_platform().device_sm == 89
         and view.kv_cache_dtype == "fp8_e4m3"
-        and attention_backends_of(view) == ("dsa", "dsa")
-        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+        and not draft_is_flashmla
+        and not mixed_q8_prefill_kv_decode
+        and local_q8_backends
+        and all(backend == "flashmla_sparse_q8" for backend in local_q8_backends)
+        and all(backend == "dsa" for backend in local_attention_backends)
     ):
         return {}
-
-    prefill_backend, decode_backend = attention_backends_of(view)
     # Sparse FlashMLA prefill + FlashMLA KV decode: the sparse kernel only
     # consumes bf16, and the framework dequantizes the fp8 prefix KV
     # (dequantize_k_cache_paged_dsa) in front of it while the pool itself is
