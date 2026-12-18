@@ -1,0 +1,183 @@
+name: Release Docker Images Nightly (PPU CUDA-Free)
+
+# Nightly build of the CUDA-Free (hggcrt3) PPU image defined by
+# docker/ppu.Dockerfile, published to GitHub Packages (ghcr.io) under the
+# current organization using the built-in GITHUB_TOKEN (no extra registry
+# secrets required).
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the built image to GitHub Packages (ghcr.io); disable for a build-only dry run"
+        required: false
+        type: boolean
+        default: true
+      target:
+        description: "Dockerfile target to build (runtime or framework)"
+        required: false
+        type: choice
+        default: runtime
+        options:
+          - runtime
+          - framework
+      pytorch_sail_arch:
+        description: "PYTORCH_SAIL_ARCH list for sgl-kernel compilation (e.g. ppu_10;ppu_15)"
+        required: false
+        type: string
+        default: "ppu_10;ppu_15"
+      base_image:
+        description: "Optional override for PPU_BASE_IMAGE (empty uses docker/ppu.Dockerfile default)"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # 00:00 Beijing Time (UTC+8) every day.
+    - cron: "0 16 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# packages: write lets docker/login-action push to ghcr.io/<org> with GITHUB_TOKEN.
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    # x86_64 Ubuntu 24.04 CPU runner used for PPU Docker builds under t-head.
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for updates in the last 48 hours (schedule only)
+        id: updates
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (process.env.EVENT_NAME !== 'schedule') {
+              core.setOutput('should_build', 'true');
+              return;
+            }
+            const since = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+            const { stdout } = await exec.getExecOutput('git', ['rev-parse', 'HEAD']);
+            const { data: commits } = await github.rest.repos.listCommits({
+              ...context.repo,
+              sha: stdout.trim(),
+              since,
+              per_page: 1,
+            });
+            const shouldBuild = commits.length > 0;
+            core.setOutput('should_build', String(shouldBuild));
+            await core.summary
+              .addHeading('Nightly PPU CUDA-Free update check', 3)
+              .addRaw(
+                shouldBuild
+                  ? `Found commits since ${since}; proceeding with Docker build.\n`
+                  : `No commits since ${since}; skipping scheduled Docker build.\n`,
+              )
+              .write();
+
+      - name: Prune stale Buildx cache
+        if: steps.updates.outputs.should_build == 'true'
+        run: |
+          docker buildx prune --filter "until=72h" -f || true
+
+      - name: Set up Docker Buildx
+        if: steps.updates.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image metadata
+        if: steps.updates.outputs.should_build == 'true'
+        id: meta
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_IMAGE_OVERRIDE: ${{ inputs.base_image }}
+          TARGET_OVERRIDE: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          # ghcr.io image paths must be lowercase.
+          owner_lc=$(echo "${REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          date_tag=$(date -u +%Y%m%d)
+          full_sha=$(git rev-parse HEAD)
+          short_sha="${full_sha::7}"
+
+          if [ -n "${BASE_IMAGE_OVERRIDE}" ]; then
+            base_image="${BASE_IMAGE_OVERRIDE}"
+          else
+            base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile | head -n 1)
+          fi
+
+          # Support both base image tag formats:
+          #   ...:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+          #   ...:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2
+          if [[ "${base_image}" =~ :sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-(hggcrt[0-9]+)- ]]; then
+            sdk_version="${BASH_REMATCH[1]}"
+            runtime_tag="${BASH_REMATCH[2]}"
+          elif [[ "${base_image}" =~ -(hggcrt[0-9]+)-[^[:space:]]*-sdk([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            runtime_tag="${BASH_REMATCH[1]}"
+            sdk_version="${BASH_REMATCH[2]}"
+          else
+            echo "::error::Cannot parse CUDA-Free SDK/runtime versions from PPU_BASE_IMAGE: ${base_image}"
+            exit 1
+          fi
+
+          target="${TARGET_OVERRIDE:-runtime}"
+          branch=$(echo "${REF_NAME}" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
+          suffix=""
+          if [ "${target}" != "runtime" ]; then
+            suffix="-${target}"
+          fi
+
+          echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "sha=${full_sha}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${owner_lc}/sglang-ppu-nightly" >> "$GITHUB_OUTPUT"
+          echo "tag=${branch}-${date_tag}-${runtime_tag}-sdk${sdk_version}-${short_sha}${suffix}" >> "$GITHUB_OUTPUT"
+          echo "rolling=nightly-${branch}-${runtime_tag}${suffix}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Packages
+        if: steps.updates.outputs.should_build == 'true' && (inputs.push || github.event_name != 'workflow_dispatch')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push CUDA-Free PPU image
+        if: steps.updates.outputs.should_build == 'true'
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ppu.Dockerfile
+          target: ${{ steps.meta.outputs.target }}
+          platforms: linux/amd64
+          push: ${{ inputs.push || github.event_name != 'workflow_dispatch' }}
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
+          build-args: |
+            PPU_BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+            SGLANG_INSTALL_MODE=source
+            PYTORCH_SAIL_ARCH=${{ inputs.pytorch_sail_arch || 'ppu_10;ppu_15' }}
+            SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.sha }}
+            SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+
+      - name: Write image address to job summary
+        if: steps.updates.outputs.should_build == 'true'
+        run: |
+          {
+            echo "### PPU CUDA-Free Nightly Image"
+            echo "- Image: \`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}\`"
+            echo "- Rolling tag: \`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}\`"
+            echo "- Base image: \`${{ steps.meta.outputs.base_image }}\`"
+            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

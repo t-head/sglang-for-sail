@@ -1,0 +1,177 @@
+name: Release Docker Images (PPU CUDA-Free Packages)
+
+# Manually build and publish a CUDA-Free (hggcrt3) PPU image to GitHub Packages
+# (ghcr.io) under the current organization using prebuilt PPU wheels/artifacts
+# (SGLANG_INSTALL_MODE=packages). Publishes to a separate image repository
+# (sglang-ppu) so nightly images (sglang-ppu-nightly) are never overwritten.
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the image to GitHub Packages (ghcr.io); disable for a build-only dry run"
+        required: false
+        type: boolean
+        default: true
+      target:
+        description: "Dockerfile target to build (runtime or framework)"
+        required: false
+        type: choice
+        default: runtime
+        options:
+          - runtime
+          - framework
+      SGLANG_VER_OR_URL:
+        description: "Optional override for sglang wheel: full .whl/.tar.gz URL or package version (empty uses PPU_ARTIFACTS default)"
+        required: false
+        type: string
+        default: ""
+      SGL_KERNEL_VER_OR_URL:
+        description: "Optional override for sglang-kernel wheel: full .whl/.tar.gz URL or package version (empty uses PPU_ARTIFACTS default)"
+        required: false
+        type: string
+        default: ""
+      base_image:
+        description: "Optional override for PPU_BASE_IMAGE (empty uses docker/ppu.Dockerfile default)"
+        required: false
+        type: string
+        default: ""
+      image_tag:
+        description: "Optional explicit release tag (empty auto-generates a timestamped tag)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# packages: write lets docker/login-action push to ghcr.io/<org> with GITHUB_TOKEN.
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    # x86_64 Ubuntu 24.04 CPU runner used for PPU Docker builds under t-head.
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate optional wheel overrides
+        id: wheels
+        env:
+          SGLANG_VER_OR_URL: ${{ inputs.SGLANG_VER_OR_URL }}
+          SGL_KERNEL_VER_OR_URL: ${{ inputs.SGL_KERNEL_VER_OR_URL }}
+        run: |
+          set -euo pipefail
+          for name in SGLANG_VER_OR_URL SGL_KERNEL_VER_OR_URL; do
+            value="${!name}"
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            if [[ -n "$value" && "$value" == *[[:space:]]* ]]; then
+              echo "::error::${name} must not contain whitespace"
+              exit 1
+            fi
+            printf '%s=%s\n' "$name" "$value" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Prune stale Buildx cache
+        run: |
+          docker buildx prune --filter "until=72h" -f || true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image metadata
+        id: meta
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_IMAGE_OVERRIDE: ${{ inputs.base_image }}
+          TARGET_OVERRIDE: ${{ inputs.target }}
+          IMAGE_TAG_OVERRIDE: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          owner_lc=$(echo "${REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          date_tag=$(date -u +%y%m%d%H%M)
+          full_sha=$(git rev-parse HEAD)
+          short_sha="${full_sha::7}"
+
+          if [ -n "${BASE_IMAGE_OVERRIDE}" ]; then
+            base_image="${BASE_IMAGE_OVERRIDE}"
+          else
+            base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile | head -n 1)
+          fi
+
+          if [[ "${base_image}" =~ :sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-(hggcrt[0-9]+)- ]]; then
+            sdk_version="${BASH_REMATCH[1]}"
+            runtime_tag="${BASH_REMATCH[2]}"
+          elif [[ "${base_image}" =~ -(hggcrt[0-9]+)-[^[:space:]]*-sdk([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            runtime_tag="${BASH_REMATCH[1]}"
+            sdk_version="${BASH_REMATCH[2]}"
+          else
+            echo "::error::Cannot parse CUDA-Free SDK/runtime versions from PPU_BASE_IMAGE: ${base_image}"
+            exit 1
+          fi
+
+          target="${TARGET_OVERRIDE:-runtime}"
+          branch=$(echo "${REF_NAME}" | sed 's|/|-|g; s/[^A-Za-z0-9._-]/-/g')
+          suffix=""
+          if [ "${target}" != "runtime" ]; then
+            suffix="-${target}"
+          fi
+
+          if [ -n "${IMAGE_TAG_OVERRIDE}" ]; then
+            tag="${IMAGE_TAG_OVERRIDE}"
+          else
+            tag="${branch}-${date_tag}-${runtime_tag}-sdk${sdk_version}-${short_sha}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}${suffix}"
+          fi
+
+          echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "sha=${full_sha}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${owner_lc}/sglang-ppu" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "rolling=packages-${branch}-${runtime_tag}${suffix}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Packages
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and optionally push CUDA-Free PPU image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ppu.Dockerfile
+          target: ${{ steps.meta.outputs.target }}
+          platforms: linux/amd64
+          push: ${{ inputs.push }}
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}
+          build-args: |
+            PPU_BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+            SGLANG_INSTALL_MODE=packages
+            SGLANG_VER_OR_URL=${{ steps.wheels.outputs.SGLANG_VER_OR_URL }}
+            SGL_KERNEL_VER_OR_URL=${{ steps.wheels.outputs.SGL_KERNEL_VER_OR_URL }}
+            SGLANG_BUILD_COMMIT=${{ steps.meta.outputs.sha }}
+            SGLANG_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            SGLANG_IMAGE_TAG=${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+
+      - name: Write image address to job summary
+        run: |
+          {
+            echo "### PPU CUDA-Free Packages Image"
+            echo "- Image: \`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}\`"
+            echo "- Rolling tag: \`${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.rolling }}\`"
+            echo "- Base image: \`${{ steps.meta.outputs.base_image }}\`"
+            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
