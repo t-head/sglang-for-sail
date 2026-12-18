@@ -106,7 +106,16 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         b"1" if info.dst_draft_rows_dcp_collapsed else b"0",
         b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
         b"1" if info.dst_needs_full_draft_kv else b"0",
-        *([info.step5_layout] if info.step5_layout else []),
+        *(
+            [info.step5_layout]
+            if info.step5_layout or info.qsa_attention_mode is not None
+            else []
+        ),
+        *(
+            [info.qsa_attention_mode.encode("ascii")]
+            if info.qsa_attention_mode is not None
+            else []
+        ),
     ]
 
 
@@ -125,6 +134,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         )
     return KVArgsRegisterInfo(
         step5_layout=msg[24] if len(msg) > 24 else b"",
+        qsa_attention_mode=msg[25].decode("ascii") if len(msg) > 25 else None,
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
         mooncake_session_id=msg[3].decode("ascii"),

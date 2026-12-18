@@ -204,6 +204,7 @@ class WireRegister(_Message):
     needs_full_draft_kv: bool = True
     staging_total_size: int = 0
     staging_slot_layer_ids: List[int] = []
+    qsa_attention_mode: Optional[str] = None
 
 
 class WireTransfer(_Message):

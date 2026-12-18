@@ -77,6 +77,7 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         bases.append(info.staging_base_ptr)
     export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
     register = WireRegister(
+        qsa_attention_mode=info.qsa_attention_mode,
         host=info.endpoint,
         port=info.dst_port,
         export=0,
@@ -140,6 +141,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_kv_layer_ids=list(register.kv_layer_ids),
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
         step5_layout=inbound.blob(1) if len(inbound.blobs) > 1 else b"",
+        qsa_attention_mode=register.qsa_attention_mode,
         staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_dcp_size=register.dcp_size,

@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    qsa_attention_mode_mismatch,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -1174,7 +1175,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = pack_failure or kv_layout_mismatch or state_mismatch
+        mismatch = (
+            pack_failure
+            or qsa_attention_mode_mismatch(
+                getattr(self, "qsa_attention_mode", None),
+                getattr(decode_kv_args, "qsa_attention_mode", None),
+            )
+            or kv_layout_mismatch
+            or state_mismatch
+        )
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -4516,6 +4525,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ],
             dst_kv_layer_ids=list(self.kv_args.kv_layer_ids),
             step5_layout=encode_step5_pd_layout(self.kv_args),
+            qsa_attention_mode=getattr(self, "qsa_attention_mode", None),
             dst_state_layer_ids=[list(ids) for ids in self.kv_args.state_layer_ids],
             dst_dcp_size=self.dcp_size,
             dst_dcp_rank=self.dcp_rank,

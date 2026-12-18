@@ -21,6 +21,8 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    QSAAttentionModeMismatch,
+    qsa_attention_mode_mismatch,
 )
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG
@@ -1600,6 +1602,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                     assert req.agent_name in self.decode_kv_args_table
                     dst_info = self.decode_kv_args_table[req.agent_name]
+                    mismatch = qsa_attention_mode_mismatch(
+                        getattr(self, "qsa_attention_mode", None),
+                        getattr(dst_info, "qsa_attention_mode", None),
+                    )
+                    if mismatch is not None:
+                        raise QSAAttentionModeMismatch(mismatch)
                     self.validate_aux_buffers(
                         dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
                     )
@@ -2037,6 +2045,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         agent_name = decode_kv_args.agent_name
         if agent_name in self.decode_kv_args_table:
             logger.info(f"Peer {agent_name} was already registered, ignoring.")
+            return
+        mismatch = qsa_attention_mode_mismatch(
+            getattr(self, "qsa_attention_mode", None),
+            getattr(decode_kv_args, "qsa_attention_mode", None),
+        )
+        if mismatch is not None:
+            # Retain the verdict and peer address so the transfer worker can
+            # fail its requests before posting any KV/state/aux writes.
+            self._state_layout_rejections[agent_name] = mismatch
+            self.decode_kv_args_table[agent_name] = decode_kv_args
+            logger.error("Rejecting decode peer %s: %s", agent_name, mismatch)
             return
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
@@ -3797,6 +3816,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 list(dims) for dims in kv_args.state_dim_per_tensor or []
             ],
             step5_layout=encode_step5_pd_layout(kv_args),
+            qsa_attention_mode=getattr(self, "qsa_attention_mode", None),
             dst_state_layer_ids=[list(ids) for ids in kv_args.state_layer_ids],
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,

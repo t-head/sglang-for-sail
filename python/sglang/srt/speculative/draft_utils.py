@@ -2,7 +2,8 @@ import logging
 from typing import Optional
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
-from sglang.srt.layers.attention.qsa.config import QSAProfile
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.qsa.config import QSAProfile, use_dense_fa3
 from sglang.srt.runtime_context import attention_backends, get_spec
 from sglang.srt.utils.device import (
     is_hip,
@@ -45,6 +46,18 @@ class DraftBackendFactory:
         self.qsa_profile = qsa_profile
         # The draft runner's own backend, not the process-wide config.
         self.draft_attn_backend = draft_model_runner.draft_attention_backend
+        if (
+            qsa_profile is not None
+            and envs.SGLANG_SAIL_QSA_FA3_DENSE_ATTN.get()
+            and use_dense_fa3(*attention_backends())
+        ):
+            if self.draft_attn_backend not in (None, "fa3"):
+                raise ValueError(
+                    "SGLANG_SAIL_QSA_FA3_DENSE_ATTN=1 requires an FA3 draft "
+                    f"backend; received --speculative-draft-attention-backend "
+                    f"{self.draft_attn_backend!r}. Leave the flag unset or use fa3."
+                )
+            self.qsa_profile = None
 
     def _resolve_backend_type(self, backend_name: str):
         # The split pair with the base-backend fallback already applied.

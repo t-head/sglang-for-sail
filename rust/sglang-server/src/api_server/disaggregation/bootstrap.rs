@@ -51,6 +51,8 @@ struct PrefillServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    qsa_attention_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spec_kv_layout: Option<serde_json::Value>,
@@ -137,6 +139,7 @@ struct Topology {
     /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
     transport_vers: Option<Vec<[u16; 2]>>,
     kv_layout: Option<String>,
+    qsa_attention_mode: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
     /// Each pipeline stage's PD state entries (`state_wire`), as its ranks
@@ -243,6 +246,8 @@ struct Route {
     #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
+    qsa_attention_mode: Option<String>,
+    #[serde(default)]
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(default)]
     spec_kv_layout: Option<serde_json::Value>,
@@ -263,6 +268,12 @@ struct Route {
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
+    if !matches!(
+        body.qsa_attention_mode.as_deref(),
+        None | Some("dense" | "sparse")
+    ) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid QSA attention mode");
+    }
     // `system_dp_size == 1` → attention-dp topology; else system-dp topology.
     let dp_size = if body.system_dp_size == 1 {
         body.attn_dp_size
@@ -280,6 +291,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut wire_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
+    let mut qsa_mismatch = false;
     let mut state_wire_mismatch = false;
     let mut aux_item_lens_mismatch = false;
     state.topology.rcu(|current| {
@@ -290,6 +302,8 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 || topo.transport_vers != body.transport_vers);
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
+        qsa_mismatch =
+            topo.registered_count > 0 && topo.qsa_attention_mode != body.qsa_attention_mode;
         spec_mismatch = topo.spec_kv_layout.is_some()
             && body.spec_kv_layout.is_some()
             && topo.spec_kv_layout != body.spec_kv_layout;
@@ -301,6 +315,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             topo.registered_count > 0 && topo.aux_item_lens != body.aux_item_lens;
         if wire_mismatch
             || layout_mismatch
+            || qsa_mismatch
             || spec_mismatch
             || state_wire_mismatch
             || aux_item_lens_mismatch
@@ -311,6 +326,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.header_vers = body.header_vers.clone();
         topo.transport_vers = body.transport_vers.clone();
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
+        topo.qsa_attention_mode = body.qsa_attention_mode.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
         }
@@ -362,6 +378,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
+        );
+    }
+    if qsa_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "QSA attention mode differs across prefill ranks",
         );
     }
     if spec_mismatch {
@@ -441,6 +463,7 @@ async fn route_get(
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
             kv_layout: topo.kv_layout.clone(),
+            qsa_attention_mode: topo.qsa_attention_mode.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
             // No state entries are stated as none, as a server that predates
@@ -761,6 +784,38 @@ mod tests {
         let info = sentinel_info(addr);
         assert_eq!(info["aux_item_lens"], lens);
         assert_eq!(info["transfer_backend"], "mooncake");
+    }
+
+    #[test]
+    fn qsa_attention_mode_roundtrip_and_rank_compatibility() {
+        for mode in [None, Some("sparse"), Some("dense")] {
+            let (_runtime, addr) = start_on_free_port();
+            let body = put_route(serde_json::json!({"qsa_attention_mode": mode}));
+            assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+            let (status, body) = request(addr, "GET", SENTINEL, None);
+            assert_eq!(status, 200);
+            let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                info.get("qsa_attention_mode").and_then(|v| v.as_str()),
+                mode
+            );
+            let incompatible = put_route(serde_json::json!({"qsa_attention_mode": "unknown"}));
+            assert_eq!(request(addr, "PUT", "/route", Some(&incompatible)).0, 400);
+            let incompatible_mode = if mode == Some("dense") {
+                "sparse"
+            } else {
+                "dense"
+            };
+            let incompatible =
+                put_route(serde_json::json!({"qsa_attention_mode": incompatible_mode}));
+            assert_eq!(request(addr, "PUT", "/route", Some(&incompatible)).0, 400);
+            let (_, body) = request(addr, "GET", SENTINEL, None);
+            let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                info.get("qsa_attention_mode").and_then(|v| v.as_str()),
+                mode
+            );
+        }
     }
 
     #[test]

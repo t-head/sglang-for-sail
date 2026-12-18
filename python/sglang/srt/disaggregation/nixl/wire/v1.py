@@ -133,6 +133,7 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         unified_layout=_encode_unified_layout(info.dst_unified_layout),
     )
     register = WireRegister(
+        qsa_attention_mode=info.qsa_attention_mode,
         host=info.endpoint,
         port=info.dst_port,
         export=0,
@@ -220,6 +221,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
         dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
         step5_layout=inbound.blob(1) if len(inbound.blobs) > 1 else b"",
+        qsa_attention_mode=register.qsa_attention_mode,
         staging_base_ptr=bases.staging,
         staging_total_size=register.staging_total_size,
         dst_state_data_lens=[list(lens) for lens in export.state_data_lens],

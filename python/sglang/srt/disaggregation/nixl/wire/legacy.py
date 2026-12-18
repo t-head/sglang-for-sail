@@ -112,10 +112,12 @@ def encode_register(info: KVArgsRegisterInfo, *, has_staging: bool) -> List[byte
     # Sent only by a unified-memory decode; its absence marks the other kind.
     if info.dst_unified_layout is not None:
         frames.append(json.dumps(info.dst_unified_layout).encode("ascii"))
-    if info.step5_layout:
+    if info.step5_layout or info.qsa_attention_mode is not None:
         if info.dst_unified_layout is None:
             frames.append(b"")
         frames.append(info.step5_layout)
+    if info.qsa_attention_mode is not None:
+        frames.append(info.qsa_attention_mode.encode("ascii"))
     return frames
 
 
@@ -134,6 +136,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         )
     return KVArgsRegisterInfo(
         step5_layout=msg[27] if len(msg) > 27 else b"",
+        qsa_attention_mode=msg[28].decode("ascii") if len(msg) > 28 else None,
         room=msg[0].decode("ascii"),
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
