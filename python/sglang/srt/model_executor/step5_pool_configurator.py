@@ -471,6 +471,7 @@ class Step5PoolConfigurator(MemoryPoolConfigurator):
                 (8, 8, 4, 1, 1, 2, 1, 1),
                 (16, 16, 16, 1, 1, 1, 1, 1),
                 (16, 16, 8, 1, 1, 2, 1, 1),
+                (16, 16, 4, 1, 1, 4, 1, 1),
                 (16, 16, 8, 1, 1, 1, 2, 1),
                 (16, 16, 4, 1, 1, 1, 4, 1),
                 (4, 1, 4, 2, 1, 1, 1, 1),
@@ -481,7 +482,7 @@ class Step5PoolConfigurator(MemoryPoolConfigurator):
         ):
             raise ValueError(
                 "runtime parallel topology must match TP4/EP1, TP4/EP4, TP8/EP8, "
-                "TP16/EP16 (CP1/CP2/CP4 or attention DP2), native DP2/TP8/EP8, "
+                "TP16/EP16 (CP1/CP2/CP4 or attention DP2/DP4), native DP2/TP8/EP8, "
                 "DP2/TP4/EP8 with PP1/CP1, or TP4/TP8 "
                 "with PP2; got "
                 f"(tp,ep,attn_tp,pp,dp,attn_dp,attn_cp,attn_dcp)={declared}"
