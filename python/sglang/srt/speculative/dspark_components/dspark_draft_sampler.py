@@ -288,7 +288,11 @@ class DsparkDraftSampler:
         if (
             not is_sail() or type(head) is not DSparkV4MarkovHead
             or not head._is_dsv41 or not head._opt_markov_w2_bf16
-            or getattr(head, "_ppu_bf16_markov_w2", False) or head._tp_shard is None
+            or (
+                getattr(head, "_ppu_bf16_markov_w2", False)
+                and self.compact_probs is None
+            )
+            or head._tp_shard is None
             or torch.compiler.is_compiling()
             or get_parallel().attn_tp_size != 1
             or torch.cuda.get_device_properties(device).multi_processor_count != 36
@@ -356,6 +360,15 @@ class DsparkDraftSampler:
             and bs == 64
             and self.gamma == 3
             and self._markov_walker is None
+            and (
+                not self._force_topk
+                or (
+                    self._force_topk == 1024
+                    and self.compact_probs is not None
+                    and not self._preselect_topk
+                    and self.markov_head.vocab_shard is None
+                )
+            )
         ):
             cached_bias = self._get_w2_cache(anchor.device)
         draft_tokens, _ = draft_markov_block(
