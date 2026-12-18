@@ -31,22 +31,12 @@ logger = logging.getLogger(__name__)
 
 
 def handle_ppu_backends(server_args: Any):
-    # PPU INT8 MoE / linear layers run on the acext backend. Initialize the
-    # acext CUDA path (defaulting it on) and validate the acext version, then
-    # size its token limit from the resolved chunked-prefill size.
+    # Initialize PPU/SAIL default backend settings.
     if not get_platform().is_sail:
         return
     from sglang.srt.environ import envs
-    from sglang.srt.hardware_backend.sail.acext_utils import (
-        check_acext_version_compatibility,
-        set_acext_token_limit,
-    )
 
     cfg = resolving_view(server_args)
-    if not envs.SGLANG_SAIL_USE_ACEXT_CUDA.is_set():
-        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(True)
-    if envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
-        check_acext_version_compatibility()
     # deep gemm init
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
@@ -92,14 +82,14 @@ def handle_ppu_backends(server_args: Any):
         envs.SGLANG_K3_FUSED_FRONT,
     ):
         field.set(False)
-    # Disable shared experts fusion for mxfp4 and mixed_precision_w4: those
-    # models use a different quant method for routed experts and shared
-    # experts, so the fused shared-expert path cannot run.
+    # Disable shared experts fusion for mxfp4: those models use a different
+    # quant method for routed experts and shared experts, so the fused
+    # shared-expert path cannot run.
     from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.configs.quant_utils import get_quantization_config
 
     quant_method = get_quantization_config(model_config_of(server_args).hf_config)
-    if quant_method in ("mxfp4", "mixed_precision_w4"):
+    if quant_method == "mxfp4":
         declare_resolution(
             server_args,
             "_handle_ppu_backends",
@@ -117,10 +107,6 @@ def handle_ppu_backends(server_args: Any):
         )
         logger.info(
             "Disable custom allreduce and use pccl allreduce on ppu for better perf."
-        )
-    if cfg.chunked_prefill_size is not None:
-        set_acext_token_limit(
-            acext_num_tokens=int(cfg.chunked_prefill_size * 0.5),
         )
 
 
