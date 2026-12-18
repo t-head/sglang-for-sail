@@ -1554,6 +1554,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         use_flashinfer_trtllm_moe: bool = False,
         use_deep_gemm: bool = False,
         use_flashinfer_cutlass: bool | None = None,
+        force_triton: bool = False,
     ):
         super().__init__()
         # The configured MoE runner of the layer this method is built for.
@@ -1571,6 +1572,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 "--moe-runner-backend aiter is batch-size dependent and cannot be "
                 "combined with --enable-deterministic-inference on gfx95"
             )
+        self.force_triton = force_triton
         self._cache_permute_indices = dict({})
         self.runner: Optional[MoeRunner] = None
         self._aiter_runner: Optional[MoeRunner] = None
@@ -2062,6 +2064,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
 
             backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+        elif self.force_triton:
+            backend = MoeRunnerBackend.TRITON
         elif self.use_deep_gemm:
             backend = MoeRunnerBackend.DEEP_GEMM
         elif _is_npu:
