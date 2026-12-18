@@ -174,7 +174,7 @@ class DeepGemmKernelType(IntEnum):
     GROUPED_GEMM_NT_I8I4BF16_NOPAD = auto()
 
 
-# Legacy keys are (kind, N, K, E); W4A8 appends its dispatch layout.
+# Legacy keys are (kind, N, K, E); specialized sweeps append extra qualifiers.
 _INITIALIZATION_DICT: Dict[Tuple, bool] = dict()
 
 
@@ -209,16 +209,24 @@ def _maybe_compile_deep_gemm_one_type_all(
     num_groups: int,
     *,
     m_list: Tuple[int, ...] | None = None,
+    nopad_top_k: int = 1,
     **executor_kwargs,
 ) -> None:
     global _INITIALIZATION_DICT
     global _BUILTIN_M_LIST
 
+    scale_nopad = (
+        nopad_top_k > 1
+        and m_list is None
+        and kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD
+    )
     query_key = (kernel_type, n, k, num_groups)
     if m_list is not None:
         assert m_list and all(m > 0 for m in m_list), "warmup rows must be positive"
         # A bounded router warmup must not mark the generic dense sweep complete.
         query_key += (("m_list", m_list),)
+    elif scale_nopad:
+        query_key += (("nopad_top_k", nopad_top_k),)
     if executor_kwargs:
         # W4A8 dispatch layouts affect compilation independently of N/K/E.
         query_key += (tuple(sorted(executor_kwargs.items())),)
@@ -250,12 +258,17 @@ def _maybe_compile_deep_gemm_one_type_all(
         )
 
         with _local_rank_compile_lock(kernel_type, n, k, num_groups):
+            if scale_nopad:
+                # Fused MoE GEMM2 uses one row per routed token-expert pair.
+                warmup_rows = [tokens * nopad_top_k for tokens in _BUILTIN_M_LIST]
+            else:
+                warmup_rows = _BUILTIN_M_LIST if m_list is None else list(m_list)
             _compile_deep_gemm_one_type_all(
                 kernel_type=kernel_type,
                 n=n,
                 k=k,
                 num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
+                m_list=warmup_rows,
                 **executor_kwargs,
             )
 
@@ -1455,13 +1468,19 @@ class _GroupedNopadWarmupExecutor_bf16(_BaseWarmupExecutor):
         self.m_indices = torch.zeros((max_m,), device="cuda", dtype=torch.int32)
         self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
 
-    def execute(self, m):
+    def _warmup_nopad_bf16(self, m):
         deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_nopad(
             self.lhs_q[:m],
             self.rhs_q,
             self.out[:m],
             m_indices=self.m_indices[:m],
         )
+
+
+# Install outside the class body to bypass the metaclass's >= max_m guard.
+_GroupedNopadWarmupExecutor_bf16.execute = check_and_skip_execute_when_exceeding_max_m(
+    _GroupedNopadWarmupExecutor_bf16._warmup_nopad_bf16
+)
 
 
 class _GroupedMaskedWarmupExecutor_fp4(_BaseWarmupExecutor):
