@@ -338,6 +338,39 @@ class TestMxfp4Attention(CustomTestCase):
 
 
 class TestMxfp4FusedCheckpointExclusion(CustomTestCase):
+    def test_sail_complete_mtp_projection_exclusion(self):
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization import mxfp4
+
+        layer = Mock(spec=FusedMoE, num_experts=2)
+        prefix = "mtp.layers.0.mlp.experts"
+        entries = [
+            f"{prefix}.{idx}.{proj}_proj"
+            for idx in range(2)
+            for proj in ("down", "gate", "up")
+        ]
+        with (
+            patch.object(mxfp4, "_is_sail", True),
+            patch.object(mxfp4, "Mxfp4MoEMethod") as packed,
+        ):
+            for ignored, native in (
+                (entries, True),
+                (entries[:-1] + [entries[0]], False),
+                (entries[:3], False),
+                ([prefix], True),
+            ):
+                with self.subTest(ignored=ignored):
+                    cfg = mxfp4.Mxfp4Config.from_config(
+                        {"quant_method": "mxfp4", "ignore": ignored}
+                    )
+                    self.assertIs(
+                        cfg.get_quant_method(layer, prefix),
+                        None if native else packed.return_value,
+                    )
+            self.assertEqual(packed.call_count, 2)
+
     def test_sail_ignored_mtp_experts_keep_native_weights(self):
         from unittest.mock import Mock, patch
 
