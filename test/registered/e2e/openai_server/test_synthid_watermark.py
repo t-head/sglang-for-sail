@@ -8,6 +8,7 @@ from sglang.srt.sampling.watermarking.synthid.algorithm import (
     compute_g_values_torch,
 )
 from sglang.srt.sampling.watermarking.synthid.state import SynthIDStatePool
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.synthid_utils import SYNTHID_TEST_KEYS
 from sglang.test.test_utils import (
@@ -155,6 +156,8 @@ class TestSynthIDWatermarkEagle3(SynthIDServerTest):
     # proposal is scattered onto the target vocabulary before verification.
     model = DEFAULT_TARGET_MODEL_EAGLE3
     extra_args = [
+        # The released EAGLE3 draft supports a 2048-token context.
+        *(["--context-length", "2048"] if is_sail() else []),
         "--dtype",
         "float16",
         "--speculative-algorithm",
