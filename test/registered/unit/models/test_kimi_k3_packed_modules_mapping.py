@@ -69,9 +69,10 @@ class TestKimiK3PackedExpertLoader(CustomTestCase):
         cases = (
             ("mxfp4", None, False, False, "weight"),
             ("mxfp4", None, False, True, "weight_packed"),
-            # Only SAIL keys the remap on MXFP4, since it also serves WNA16.
+            # SAIL uses the instantiated fused parameter, including mixed formats.
             ("mxfp4", None, True, False, "weight"),
-            ("compressed-tensors", "pack-quantized-mxfp4", True, False, "weight"),
+            ("compressed-tensors", "mxfp4-pack-quantized", True, False, "weight"),
+            ("compressed-tensors", "mixed-precision", True, False, "weight"),
             ("compressed-tensors", "pack-quantized", True, False, "weight_packed"),
             (None, None, True, False, "weight_packed"),
         )
@@ -91,10 +92,6 @@ class TestKimiK3PackedExpertLoader(CustomTestCase):
                     SimpleNamespace(
                         get_name=lambda: quant_name,
                         quant_format=quant_format,
-                        # Stands in for CompressedTensorsConfig._is_mxfp4_moe.
-                        _is_mxfp4_moe=lambda layer_name: (
-                            "mxfp4" in (quant_format or "")
-                        ),
                     )
                     if quant_name is not None
                     else None
