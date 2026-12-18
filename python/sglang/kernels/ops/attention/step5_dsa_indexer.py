@@ -131,6 +131,94 @@ def step5_dsa_indexer_norm_rope(
 
 
 @triton.jit
+def _f32_to_e4m3(x):
+    """Portable FP32 -> E4M3FN byte encoder (RNE round + satfinite saturate).
+
+    Mirrors the sm89+ PTX ``cvt.rn.satfinite.e4m3x2.f32`` for devices that
+    cannot assemble it (sm80 PPU, arch ``ppu0010``), and is the exact inverse
+    of ``scoring_triton._e4m3_to_bf16``. Pure integer/bit ops, so it compiles
+    on every backend. E4M3FN: 1 sign, 4 exponent (bias 7), 3 mantissa; no
+    inf, 0x7F/0xFF = NaN, max finite 448 (0x7E/0xFE).
+
+    The fp32 significand (24 bits with the implicit leading 1) is rounded to
+    the 4 significand bits E4M3 can hold (3 stored + implicit) with an explicit
+    round-half-to-even on the dropped bits. ``ec`` is the fp32 unbiased exponent
+    clamped so the value still lands in the E4M3 normal range; below that the
+    target is an E4M3 subnormal and more bits are shifted out. ``x`` must be
+    finite and bf16-representable (the caller rounds to bf16 first), so ``ec``
+    stays >= -14 and every shift count is in [20, 28] -- no int32 overflow.
+    satfinite clamps |x| >= 464 (the RNE midpoint between 448 and the NaN slot)
+    to the max finite code, detected as an exponent/mantissa overflow to NaN.
+    """
+    f = x.to(tl.float32)
+    b = f.to(tl.int32, bitcast=True)
+    fexp = (b >> 23) & 0xFF
+    # Enforce the encoder precondition: x is finite (a finite fp32 has exponent
+    # bits < 0xFF). The caller rounds to bf16 first, so this holds by
+    # construction; finiteness plus the ec clamp below keeps every shift inside
+    # int32, and the bf16 pre-rounding keeps ec in the documented range so the
+    # shift counts stay in [20, 28]. Integer-only guard (no FP8/inline-asm PTX),
+    # so it stays portable to sm80 PPU. Checked with one aggregate assert.
+    tl.device_assert(
+        tl.min((fexp < 0xFF).to(tl.int32), axis=0) == 1,
+        "_f32_to_e4m3 input must be finite",
+    )
+    sign = ((b >> 31) & 1).to(tl.uint8)
+    fmant = b & 0x7FFFFF
+    ec = tl.maximum(fexp - 127, -15)  # clamp keeps shifts bounded; tiny -> 0
+    mant = fmant | (1 << 23)  # fp32 normals carry the implicit leading 1
+    is_sub = ec < -6  # below the smallest E4M3 normal -> subnormal target
+    # Normal: shrink the 24-bit significand (1.f * 2^23) to E4M3's 4 significant
+    # bits (1.f * 2^3) -> shift 20. Subnormal: align to the 2^-9 subnormal step
+    # -> shift 14 - ec (which is also 20 at the ec == -6 boundary, so the two
+    # arms agree there and q lands in [8, 15] normal / [0, 8] subnormal).
+    shift = tl.where(is_sub, 14 - ec, 20)
+    q = mant >> shift
+    rem = mant - (q << shift)
+    half = 1 << (shift - 1)
+    # Round half to even: bump when the dropped bits exceed half, or equal
+    # half with an odd retained significand.
+    q = q + tl.where((rem > half) | ((rem == half) & ((q & 1) != 0)), 1, 0)
+    # Normal path: q in [8, 16]; a carry to 16 rolls into the exponent.
+    e_field_n = (ec + 7) + tl.where(q >= 16, 1, 0)
+    m_n = tl.where(q >= 16, 0, q & 0x7)
+    # Subnormal path: q in [0, 8]; a carry to 8 becomes the smallest normal.
+    e_field_s = tl.where(q >= 8, 1, 0)
+    m_s = tl.where(q >= 8, 0, q & 0x7)
+    e_field = tl.where(is_sub, e_field_s, e_field_n)
+    m = tl.where(is_sub, m_s, m_n)
+    # satfinite: an exponent/mantissa that would reach the NaN code saturates to
+    # the max finite (e_field 15, m 6 -> 0x7E).
+    over = (e_field > 15) | ((e_field == 15) & (m >= 7))
+    e_field = tl.where(over, 15, e_field)
+    m = tl.where(over, 6, m)
+    code = ((e_field & 0xF) << 3) | (m & 0x7)
+    return (code | (sign.to(tl.int32) << 7)).to(tl.uint8)
+
+
+@triton.jit
+def _e4m3_to_bf16(bits):
+    """Decode E4M3FN bytes to BF16 with integer math (no native fp8 type).
+
+    ``tl.float8e4nv`` is unavailable before sm89, so the portable Triton
+    fallback reinterprets the compressed-index-key / query byte manually.
+    The widening is exact: E4M3FN's 3 mantissa bits fit inside BF16's 7. The
+    two NaN encodings (0x7F/0xFF) decode to +/-480, which never occurs for
+    real index keys.
+    """
+    b = bits.to(tl.int32)
+    sign = (b >> 7) & 1
+    exp = (b >> 3) & 0xF
+    man = (b & 0x7).to(tl.float32)
+    mantissa = tl.where(exp == 0, man * 0.125, 1.0 + man * 0.125)
+    exponent = tl.where(exp == 0, -6, exp - 7)
+    scale = ((exponent + 127) << 23).to(tl.float32, bitcast=True)
+    value = mantissa * scale
+    value = tl.where(sign == 1, -value, value)
+    return value.to(tl.bfloat16)
+
+
+@triton.jit
 def _fresh_product(weight, value):
     return tl.inline_asm_elementwise(
         "{ .reg .f32 p; mul.rn.f32 p, $1, $2; add.rn.f32 $0, p, 0f00000000; }",
@@ -144,7 +232,11 @@ def _fresh_product(weight, value):
 
 @triton.jit
 def _compressed_index_key_bytes(
-    index_keys, compression_logits, REGION: tl.constexpr, D: tl.constexpr
+    index_keys,
+    compression_logits,
+    REGION: tl.constexpr,
+    D: tl.constexpr,
+    PORTABLE: tl.constexpr,
 ):
     # raw payloads retain their BF16 bits, including unused NaN slots, until
     # all eight tokens are ready for the numerical reduction.
@@ -175,6 +267,8 @@ def _compressed_index_key_bytes(
     )
     mean = tl.where(denominator > 0.0, mean, 0.0)
     rounded = mean.to(tl.bfloat16).to(tl.float32)
+    if PORTABLE:
+        return _f32_to_e4m3(rounded)
     packed = tl.inline_asm_elementwise(
         """{
             .reg .b16 pair;
@@ -268,6 +362,7 @@ def _compress_kernel(
     count_valid,
     tags,
     success,
+    PORTABLE: tl.constexpr,
     ADMIT: tl.constexpr,
     REGION: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -334,6 +429,7 @@ def _compress_kernel(
                 tl.where(history[:, None], rz, iz),
                 REGION,
                 D,
+                PORTABLE,
             )
             dest = tl.load(physical + block_offset * ROWS + row).to(tl.int64)
             tl.store(paged + dest * D + ch, packed)
@@ -454,6 +550,7 @@ def step5_dsa_append_ring(
             count_valid,
             ring_positions,
             success,
+            torch.cuda.get_device_capability(index_key.device) < (8, 9),
             max_blocks == 1,
             region_size,
             capacity,
@@ -504,6 +601,7 @@ def _score_blocks_kernel(
     BLOCKS,
     BLOCK_R: tl.constexpr,
     GRID_TILES: tl.constexpr,
+    PORTABLE: tl.constexpr,
     D: tl.constexpr,
     REGION: tl.constexpr,
 ):
@@ -517,7 +615,11 @@ def _score_blocks_kernel(
         Q + (row * HEADS + head[:, None]) * D + channel[None, :],
         (request > 0) & (head[:, None] < HEADS),
         other=0.0,
-    ).to(tl.bfloat16)
+    )
+    if PORTABLE:
+        query = _e4m3_to_bf16(query)
+    else:
+        query = query.to(tl.bfloat16)
     weights = tl.load(
         W + row * HEADS + head, (request > 0) & (head < HEADS), other=0
     ).to(tl.float32)
@@ -533,7 +635,10 @@ def _score_blocks_kernel(
             ).to(tl.int64)
             offset = (token // REGION)[None, :] * D + channel[:, None]
             packed = tl.load(CompressedIndexKeys + offset, valid[None, :], other=0)
-            keys = packed.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+            if PORTABLE:
+                keys = _e4m3_to_bf16(packed)
+            else:
+                keys = packed.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
             products = tl.dot(query, keys)
             score = tl.sum(tl.maximum(products, 0.0) * weights[:, None], axis=0)
             score = tl.where(valid, score, -float("inf"))
@@ -573,8 +678,10 @@ def _indexer_logits(
     # D256 gathers are register-heavy; 32-block tiles also give small batches more CTAs.
     blocks_per_tile = 32
     grid_tiles = min(triton.cdiv(out.shape[1], blocks_per_tile), 128)
+    portable = torch.cuda.get_device_capability(q.device) < (8, 9)
+    query = q.to(torch.float8_e4m3fn)
     _score_blocks_kernel[(tokens, grid_tiles)](
-        q.to(torch.float8_e4m3fn),
+        query.view(torch.uint8) if portable else query,
         weights,
         compressed_index_keys,
         req_to_token,
@@ -586,6 +693,7 @@ def _indexer_logits(
         out.shape[1],
         blocks_per_tile,
         grid_tiles,
+        portable,
         head_dim,
         region_size,
         num_warps=4,
