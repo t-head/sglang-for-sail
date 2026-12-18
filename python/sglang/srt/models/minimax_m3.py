@@ -639,9 +639,9 @@ class MiniMaxM3MoE(nn.Module):
             raise RuntimeError("M3.1 MegaMoE weights are not ready on this device")
         num_tokens = hidden_states.shape[0]
         valid_rows = None
+        mma_type = getattr(self.experts, "_mega_moe_mma_type", None)
         if (
-            getattr(self.experts, "_mega_moe_mma_type", None)
-            in ("fp8xfp8_channelwise", "int8xint8")
+            mma_type in ("fp8xfp8_channelwise", "int8xint8")
             and forward_batch.num_token_non_padded is not None
         ):
             # Graph replay keeps the bucket size but changes the live prefix.
@@ -653,8 +653,12 @@ class MiniMaxM3MoE(nn.Module):
             hidden_states = hidden_states.masked_fill(~valid_rows[:, None], 0)
         # Overlap with the router and MegaMoE in capture. Breakable capture
         # joins forked streams before each segment ends.
+        # The SM80 INT8 collective bypasses the shared-expert SM reservation
+        # below. As in forward_mega_moe, keep both branches on one stream to
+        # avoid starving the collective during graph replay.
         capture_overlap = (
-            self.alt_stream is not None
+            mma_type != "int8xint8"
+            and self.alt_stream is not None
             and self.shared_experts is not None
             and get_is_capture_mode()
         )
