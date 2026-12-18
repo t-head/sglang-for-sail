@@ -1,6 +1,6 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <cudaTypedefs.h>
+#include <hggcTypedefs.h>
 #include <torch/all.h>
 
 #include <string_view>

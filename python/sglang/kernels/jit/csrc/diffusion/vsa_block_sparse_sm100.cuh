@@ -59,11 +59,11 @@ struct VsaBlockSparseSm100Kernel {
     CHECK_HOST(R.unwrap() == B.unwrap() * H.unwrap() * num_blocks) << "q2k rows must be batch * heads * num_blocks";
 
     BlockSparseVsaArgs a{};
-    a.q = static_cast<const __nv_bfloat16*>(q.data_ptr());
-    a.k = static_cast<const __nv_bfloat16*>(k.data_ptr());
-    a.v = static_cast<const __nv_bfloat16*>(v.data_ptr());
+    a.q = static_cast<const __ppu_bfloat16*>(q.data_ptr());
+    a.k = static_cast<const __ppu_bfloat16*>(k.data_ptr());
+    a.v = static_cast<const __ppu_bfloat16*>(v.data_ptr());
     a.v_t = nullptr;
-    a.o = static_cast<__nv_bfloat16*>(out.data_ptr());
+    a.o = static_cast<__ppu_bfloat16*>(out.data_ptr());
     a.lse = nullptr;
     a.q2k_idx = static_cast<const int*>(q2k_idx.data_ptr());
     a.q2k_num = static_cast<const int*>(q2k_num.data_ptr());
@@ -77,7 +77,7 @@ struct VsaBlockSparseSm100Kernel {
     a.sm_scale = static_cast<float>(sm_scale);
 
     const DLDevice dev = device.unwrap();
-    auto stream = static_cast<cudaStream_t>(::TVMFFIEnvGetStream(dev.device_type, dev.device_id));
+    auto stream = static_cast<hggcStream_t>(::TVMFFIEnvGetStream(dev.device_type, dev.device_id));
     CHECK_CUDA(launch_block_sparse_sm100a(a, stream)) << "vsa_block_sparse_sm100 launch";
   }
 };

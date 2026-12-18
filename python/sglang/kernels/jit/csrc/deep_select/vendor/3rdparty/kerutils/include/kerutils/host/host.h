@@ -9,8 +9,8 @@
 #include <vector>
 
 #ifdef KERUTILS_IS_BUILD_ON_CUDA
-#include <cuda_runtime_api.h>
-#include <cudaTypedefs.h>
+#include <hggc_runtime_api.h>
+#include <hggcTypedefs.h>
 #endif
 
 #include "kerutils/common/common.h"
@@ -58,10 +58,10 @@ public:
 
 #define KU_CUDA_CHECK(call)                                                                                   \
 do {                                                                                                          \
-    cudaError_t status_ = (call);                                                                             \
-    if (status_ != cudaSuccess) {                                                                             \
+    hggcError_t status_ = (call);                                                                             \
+    if (status_ != hggcSuccess) {                                                                             \
         char _ku_buf[1024];                                                                                   \
-        snprintf(_ku_buf, sizeof(_ku_buf), "CUDA error (%s:%d): %s", __FILE__, __LINE__, cudaGetErrorString(status_)); \
+        snprintf(_ku_buf, sizeof(_ku_buf), "CUDA error (%s:%d): %s", __FILE__, __LINE__, hggcGetErrorString(status_)); \
         fprintf(stderr, "%s\n", _ku_buf);                                                                    \
         THROW_KU_EXCEPTION("CUDA", _ku_buf);                                                                  \
     }                                                                                                         \
@@ -78,7 +78,7 @@ do {                                                                            
     }                                                                                                            \
 } while(0)
 
-#define KU_CHECK_KERNEL_LAUNCH() KU_CUDA_CHECK(cudaGetLastError())
+#define KU_CHECK_KERNEL_LAUNCH() KU_CUDA_CHECK(hggcGetLastError())
 
 template<typename T>
 inline __host__ __device__ constexpr T ceil_div(const T &a, const T &b) {
@@ -98,16 +98,16 @@ inline __host__ __device__ constexpr T find_next_power_of_2(const T& x) {
 }
 
 // A wrapper for make_tensor_map
-static inline CUtensorMap make_tensor_map(
+static inline HGtensorMap make_tensor_map(
     const std::vector<uint64_t> &size,
     const std::vector<uint64_t> &strides,   // PAY ATTENTION: In BYTES
     const std::vector<uint32_t> &box_size,
     void* global_ptr,
-    CUtensorMapDataType data_type,
-    CUtensorMapSwizzle swizzle_mode,
-    CUtensorMapL2promotion l2_promotion,
-    CUtensorMapInterleave interleave_mode = CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-    CUtensorMapFloatOOBfill oob_fill = CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+    HGtensorMapDataType data_type,
+    HGtensorMapSwizzle swizzle_mode,
+    HGtensorMapL2promotion l2_promotion,
+    HGtensorMapInterleave interleave_mode = HGtensorMapInterleave::HG_TENSOR_MAP_INTERLEAVE_NONE,
+    HGtensorMapFloatOOBfill oob_fill = HGtensorMapFloatOOBfill::HG_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
     const std::vector<uint32_t> &element_strides_ = {}
 ) {
     int dim = size.size();
@@ -123,29 +123,29 @@ static inline CUtensorMap make_tensor_map(
     KU_ASSERT(strides.size() == (uint32_t)dim-1 && box_size.size() == (uint32_t)dim && element_strides.size() == (uint32_t)dim);
 
     auto call_cuTensorMapEncodeTiled = [&]<typename... Args>(Args... args) {
-        cudaDriverEntryPointQueryResult cuda_status;
+        hggcDriverEntryPointQueryResult cuda_status;
         void* pfn = nullptr;
-#if (__CUDACC_VER_MAJOR__ > 12)
-        KU_CUDA_CHECK(cudaGetDriverEntryPointByVersion(
-            "cuTensorMapEncodeTiled",
+#if (__COMPATIBLECC_VER_MAJOR__ > 12)
+        KU_CUDA_CHECK(hggcGetDriverEntryPointByVersion(
+            "hgTensorMapEncodeTiled",
             &pfn, 12000,
-            cudaEnableDefault,
+            hggcEnableDefault,
             &cuda_status));
 #else
-        KU_CUDA_CHECK(cudaGetDriverEntryPoint(
-            "cuTensorMapEncodeTiled",
+        KU_CUDA_CHECK(hggcGetDriverEntryPoint(
+            "hgTensorMapEncodeTiled",
             &pfn,
-            cudaEnableDefault,
+            hggcEnableDefault,
             &cuda_status));
 #endif
-        if (cuda_status != cudaDriverEntryPointSuccess) {
-            KU_ASSERT(false, "Failed to load `cuTensorMapEncodeTiled`. cuda_status = %d", cuda_status);
+        if (cuda_status != hggcDriverEntryPointSuccess) {
+            KU_ASSERT(false, "Failed to load `hgTensorMapEncodeTiled`. cuda_status = %d", cuda_status);
         }
-        return reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(pfn)(args...); \
+        return reinterpret_cast<decltype(&hgTensorMapEncodeTiled)>(pfn)(args...); \
     };
 
-    CUtensorMap result;
-    CUresult ret_code = call_cuTensorMapEncodeTiled(
+    HGtensorMap result;
+    HGresult ret_code = call_cuTensorMapEncodeTiled(
         &result,
         data_type,
         dim,
@@ -159,7 +159,7 @@ static inline CUtensorMap make_tensor_map(
         l2_promotion,
         oob_fill
     );
-    if (ret_code != CUresult::CUDA_SUCCESS) {
+    if (ret_code != HGresult::HGGC_SUCCESS) {
         auto print_vector = [&](auto t, const char* fmt, const char end='\n') {
             for (auto elem : t) {
                 printf(fmt, elem);
@@ -197,7 +197,7 @@ struct KernelLaunchConfig {
     dim3 grid;
     dim3 block;
     size_t dynamic_smem;
-    cudaStream_t stream;
+    hggcStream_t stream;
     dim3 cluster{1, 1, 1};
     bool use_pdl{false};
     bool cooperative{false};
@@ -215,9 +215,9 @@ void* kernel_arg_ptr(Arg&& arg) {
 template<typename KernelFunc, typename... Args>
 void launch_kernel(const KernelLaunchConfig &cfg, KernelFunc kernel, Args&&... args) {
     if (cfg.dynamic_smem > 0) {
-        KU_CUDA_CHECK(cudaFuncSetAttribute(
+        KU_CUDA_CHECK(hggcFuncSetAttribute(
             reinterpret_cast<const void*>(kernel),
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            hggcFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(cfg.dynamic_smem)));
     }
 
@@ -234,7 +234,7 @@ void launch_kernel(const KernelLaunchConfig &cfg, KernelFunc kernel, Args&&... a
             size_t i = 0;
             ((kernel_args[i++] = detail::kernel_arg_ptr(std::forward<Args>(args))), ...);
         }
-        KU_CUDA_CHECK(cudaLaunchCooperativeKernel(
+        KU_CUDA_CHECK(hggcLaunchCooperativeKernel(
             kernel, cfg.grid, cfg.block,
             sizeof...(Args) > 0 ? kernel_args : nullptr,
             static_cast<unsigned int>(cfg.dynamic_smem), cfg.stream));
@@ -244,22 +244,22 @@ void launch_kernel(const KernelLaunchConfig &cfg, KernelFunc kernel, Args&&... a
                       cfg.grid.y % cfg.cluster.y == 0 &&
                       cfg.grid.z % cfg.cluster.z == 0);
             if (cfg.cluster.x * cfg.cluster.y * cfg.cluster.z > 8) {
-                KU_CUDA_CHECK(cudaFuncSetAttribute(
+                KU_CUDA_CHECK(hggcFuncSetAttribute(
                     reinterpret_cast<const void*>(kernel),
-                    cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+                    hggcFuncAttributeNonPortableClusterSizeAllowed, 1));
             }
         }
 
         const unsigned int num_attrs = is_cluster ? 2 : 1;
-        cudaLaunchAttribute attrs[2];
+        hggcLaunchAttribute attrs[2];
         if (is_cluster) {
-            attrs[0].id = cudaLaunchAttributeClusterDimension;
+            attrs[0].id = hggcLaunchAttributeClusterDimension;
             attrs[0].val.clusterDim = {cfg.cluster.x, cfg.cluster.y, cfg.cluster.z};
         }
-        attrs[num_attrs - 1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[num_attrs - 1].id = hggcLaunchAttributeProgrammaticStreamSerialization;
         attrs[num_attrs - 1].val.programmaticStreamSerializationAllowed = cfg.use_pdl ? 1 : 0;
 
-        cudaLaunchConfig_t config = {
+        hggcLaunchConfig_t config = {
             {cfg.grid.x, cfg.grid.y, cfg.grid.z},
             {cfg.block.x, cfg.block.y, cfg.block.z},
             cfg.dynamic_smem,
@@ -267,7 +267,7 @@ void launch_kernel(const KernelLaunchConfig &cfg, KernelFunc kernel, Args&&... a
             attrs,
             num_attrs
         };
-        KU_CUDA_CHECK(cudaLaunchKernelEx(
+        KU_CUDA_CHECK(hggcLaunchKernelEx(
             &config, kernel, std::forward<Args>(args)...));
     } else {
         kernel<<<cfg.grid, cfg.block, cfg.dynamic_smem, cfg.stream>>>(

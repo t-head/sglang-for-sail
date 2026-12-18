@@ -12,7 +12,7 @@
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel and CUDA dtype aliases
 
 #include <cstdint>
-#include <cuda_bf16.h>
+#include <hggc_bf16.h>
 #include <type_traits>
 
 namespace sglang {
@@ -93,8 +93,8 @@ SGL_DEVICE float compute_rstd_vec(
   const int64_t n_vec2 = hidden_size >> 2;  // groups of 4 elems = 2 bf16x2
   for (int64_t i = tid; i < n_vec2; i += kThreads) {
     const int64_t base = i << 2;
-    const __nv_bfloat162 p0 = reinterpret_cast<const __nv_bfloat162*>(xrow + base)[0];
-    const __nv_bfloat162 p1 = reinterpret_cast<const __nv_bfloat162*>(xrow + base)[1];
+    const __ppu_bfloat162 p0 = reinterpret_cast<const __ppu_bfloat162*>(xrow + base)[0];
+    const __ppu_bfloat162 p1 = reinterpret_cast<const __ppu_bfloat162*>(xrow + base)[1];
     const float v0 = __bfloat162float(p0.x);
     const float v1 = __bfloat162float(p0.y);
     const float v2 = __bfloat162float(p1.x);
@@ -247,10 +247,10 @@ SGL_DEVICE void process_row_vec(
     const int64_t idx0a = h + e0;
     const int64_t idx1a = h + half_dim + e0;
 
-    const __nv_bfloat162 x0 = reinterpret_cast<const __nv_bfloat162*>(xrow + idx0a)[0];
-    const __nv_bfloat162 x1 = reinterpret_cast<const __nv_bfloat162*>(xrow + idx1a)[0];
-    const __nv_bfloat162 w0 = reinterpret_cast<const __nv_bfloat162*>(weight + idx0a)[0];
-    const __nv_bfloat162 w1 = reinterpret_cast<const __nv_bfloat162*>(weight + idx1a)[0];
+    const __ppu_bfloat162 x0 = reinterpret_cast<const __ppu_bfloat162*>(xrow + idx0a)[0];
+    const __ppu_bfloat162 x1 = reinterpret_cast<const __ppu_bfloat162*>(xrow + idx1a)[0];
+    const __ppu_bfloat162 w0 = reinterpret_cast<const __ppu_bfloat162*>(weight + idx0a)[0];
+    const __ppu_bfloat162 w1 = reinterpret_cast<const __ppu_bfloat162*>(weight + idx1a)[0];
 
     const float n00 = norm_value<kRoundIntermediates>(__bfloat162float(x0.x), __bfloat162float(w0.x), rstd);
     const float n01 = norm_value<kRoundIntermediates>(__bfloat162float(x0.y), __bfloat162float(w0.y), rstd);
@@ -259,21 +259,21 @@ SGL_DEVICE void process_row_vec(
 
     const int64_t cs_base = batch * stride_cos_b + head * stride_cos_h + token * stride_cos_t;
     const int64_t sin_base = batch * stride_sin_b + head * stride_sin_h + token * stride_sin_t;
-    const __nv_bfloat162 c = reinterpret_cast<const __nv_bfloat162*>(cos + cs_base + e0)[0];
-    const __nv_bfloat162 sn = reinterpret_cast<const __nv_bfloat162*>(sin + sin_base + e0)[0];
+    const __ppu_bfloat162 c = reinterpret_cast<const __ppu_bfloat162*>(cos + cs_base + e0)[0];
+    const __ppu_bfloat162 sn = reinterpret_cast<const __ppu_bfloat162*>(sin + sin_base + e0)[0];
 
     float y00, y01, y10, y11;
     rope_pair<kRoundIntermediates>(n00, n10, __bfloat162float(c.x), __bfloat162float(sn.x), y00, y10);
     rope_pair<kRoundIntermediates>(n01, n11, __bfloat162float(c.y), __bfloat162float(sn.y), y01, y11);
 
-    __nv_bfloat162 o0, o1;
+    __ppu_bfloat162 o0, o1;
     o0.x = __float2bfloat16_rn(y00);
     o0.y = __float2bfloat16_rn(y01);
     o1.x = __float2bfloat16_rn(y10);
     o1.y = __float2bfloat16_rn(y11);
     // Stream the outputs, which are not read again by this kernel.
-    __stcs(reinterpret_cast<__nv_bfloat162*>(outrow + idx0a), o0);
-    __stcs(reinterpret_cast<__nv_bfloat162*>(outrow + idx1a), o1);
+    __stcs(reinterpret_cast<__ppu_bfloat162*>(outrow + idx0a), o0);
+    __stcs(reinterpret_cast<__ppu_bfloat162*>(outrow + idx1a), o1);
   }
 }
 

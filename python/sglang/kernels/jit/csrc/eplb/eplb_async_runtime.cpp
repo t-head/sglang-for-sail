@@ -3,7 +3,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
-#include <nvtx3/nvToolsExt.h>
+#include <hgtx3/hgToolsExt.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/extension.h>
@@ -14,7 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
-#include <cuda_runtime_api.h>
+#include <hggc_runtime_api.h>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -63,9 +63,9 @@ void async_sync_debug_log(const std::string& message) {
   std::cerr << "[EPLBAsyncSync] " << message << std::endl;
 }
 
-inline void check_cuda_error(cudaError_t error, const char* what) {
-  if (error != cudaSuccess) {
-    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(error));
+inline void check_cuda_error(hggcError_t error, const char* what) {
+  if (error != hggcSuccess) {
+    throw std::runtime_error(std::string(what) + ": " + hggcGetErrorString(error));
   }
 }
 
@@ -162,10 +162,10 @@ class EPLBAsyncRuntime {
   explicit EPLBAsyncRuntime(int64_t device_index) : device_index_(static_cast<c10::DeviceIndex>(device_index)) {
     at::cuda::CUDAGuard device_guard(device_index_);
     check_cuda_error(
-        cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking), "cudaStreamCreateWithFlags failed");
+        hggcStreamCreateWithFlags(&copy_stream_, hggcStreamNonBlocking), "hggcStreamCreateWithFlags failed");
     try {
       check_cuda_error(
-          cudaEventCreateWithFlags(&update_done_event_, cudaEventDisableTiming), "cudaEventCreateWithFlags failed");
+          hggcEventCreateWithFlags(&update_done_event_, hggcEventDisableTiming), "hggcEventCreateWithFlags failed");
       worker_thread_ = std::thread(&EPLBAsyncRuntime::worker_loop, this);
       update_thread_ = std::thread(&EPLBAsyncRuntime::update_loop, this);
     } catch (...) {
@@ -175,10 +175,10 @@ class EPLBAsyncRuntime {
         worker_thread_.join();
       }
       if (update_done_event_ != nullptr) {
-        cudaEventDestroy(update_done_event_);
+        hggcEventDestroy(update_done_event_);
         update_done_event_ = nullptr;
       }
-      cudaStreamDestroy(copy_stream_);
+      hggcStreamDestroy(copy_stream_);
       copy_stream_ = nullptr;
       throw;
     }
@@ -199,15 +199,15 @@ class EPLBAsyncRuntime {
     layer.layer_id = layer_id;
     layer.signal_tensor = torch::zeros({1}, torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64));
     check_cuda_error(
-        cudaHostRegister(
+        hggcHostRegister(
             layer.signal_tensor.data_ptr(),
             sizeof(sglang::eplb::EplbAsyncSignal),
-            cudaHostRegisterPortable | cudaHostRegisterMapped),
-        "cudaHostRegister failed");
+            hggcHostRegisterPortable | hggcHostRegisterMapped),
+        "hggcHostRegister failed");
     layer.host_signal = reinterpret_cast<sglang::eplb::EplbAsyncSignal*>(layer.signal_tensor.data_ptr<int64_t>());
     check_cuda_error(
-        cudaHostGetDevicePointer(reinterpret_cast<void**>(&layer.device_signal), layer.signal_tensor.data_ptr(), 0),
-        "cudaHostGetDevicePointer failed");
+        hggcHostGetDevicePointer(reinterpret_cast<void**>(&layer.device_signal), layer.signal_tensor.data_ptr(), 0),
+        "hggcHostGetDevicePointer failed");
     layer.enabled_tensor = torch::zeros(
         {1}, torch::TensorOptions().device(torch::Device(torch::kCUDA, device_index_)).dtype(torch::kInt32));
     // Allocate H2D completion flag as mapped pinned memory (same pattern
@@ -215,14 +215,14 @@ class EPLBAsyncRuntime {
     // via mapped device pointer.  No kernel needed on copy_stream_.
     layer.h2d_done_flag_tensor = torch::zeros({1}, torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64));
     check_cuda_error(
-        cudaHostRegister(
-            layer.h2d_done_flag_tensor.data_ptr(), sizeof(int64_t), cudaHostRegisterPortable | cudaHostRegisterMapped),
-        "cudaHostRegister for h2d_done_flag failed");
+        hggcHostRegister(
+            layer.h2d_done_flag_tensor.data_ptr(), sizeof(int64_t), hggcHostRegisterPortable | hggcHostRegisterMapped),
+        "hggcHostRegister for h2d_done_flag failed");
     layer.h2d_done_flag_host = layer.h2d_done_flag_tensor.data_ptr<int64_t>();
     check_cuda_error(
-        cudaHostGetDevicePointer(
+        hggcHostGetDevicePointer(
             reinterpret_cast<void**>(&layer.h2d_done_flag_device), layer.h2d_done_flag_tensor.data_ptr(), 0),
-        "cudaHostGetDevicePointer for h2d_done_flag failed");
+        "hggcHostGetDevicePointer for h2d_done_flag failed");
     set_gpu_stage_host(layer, /*step=*/0, /*enable_statistic=*/true);
 
     layers_.emplace(layer_id, std::move(layer));
@@ -283,7 +283,7 @@ class EPLBAsyncRuntime {
         stream.stream());
 
     check_cuda_error(
-        cudaStreamWaitEvent(stream.stream(), update_done_event_, 0), "cudaStreamWaitEvent in wait_gpu_stage failed");
+        hggcStreamWaitEvent(stream.stream(), update_done_event_, 0), "hggcStreamWaitEvent in wait_gpu_stage failed");
     return layer->enabled_tensor;
   }
 
@@ -323,11 +323,11 @@ class EPLBAsyncRuntime {
       update_thread_.join();
     }
     if (update_done_event_ != nullptr) {
-      cudaEventDestroy(update_done_event_);
+      hggcEventDestroy(update_done_event_);
       update_done_event_ = nullptr;
     }
     if (copy_stream_ != nullptr) {
-      cudaStreamDestroy(copy_stream_);
+      hggcStreamDestroy(copy_stream_);
       copy_stream_ = nullptr;
     }
     cleanup_registered_layers();
@@ -582,7 +582,7 @@ class EPLBAsyncRuntime {
           static_cast<long>(task.layer_id),
           num_experts,
           total_h2d_bytes);
-      nvtxRangePushA(nvtx_msg);
+      hgtxRangePushA(nvtx_msg);
     }
 
     at::cuda::CUDAGuard device_guard(device_index_);
@@ -607,18 +607,18 @@ class EPLBAsyncRuntime {
             " src=",
             src.numel() * src.element_size());
         check_cuda_error(
-            cudaMemcpyAsync(
+            hggcMemcpyAsync(
                 dst_slice.data_ptr(),
                 src.data_ptr(),
                 static_cast<size_t>(dst_slice.numel()) * static_cast<size_t>(dst_slice.element_size()),
-                cudaMemcpyHostToDevice,
+                hggcMemcpyHostToDevice,
                 copy_stream_),
-            "cudaMemcpyAsync H2D failed");
+            "hggcMemcpyAsync H2D failed");
       }
     }
 
     if (eplb_runtime_nvtx_enabled()) {
-      nvtxRangePop();
+      hgtxRangePop();
     }
 
     for (const auto& field_pair : task.active_plan->plan.gpu_metadata_fields) {
@@ -628,8 +628,8 @@ class EPLBAsyncRuntime {
       reset_spec.tensor.select(reset_spec.layer_dim, task.layer_id).zero_();
     }
 
-    check_cuda_error(cudaEventRecord(update_done_event_, copy_stream_), "cudaEventRecord failed");
-    check_cuda_error(cudaEventSynchronize(update_done_event_), "cudaEventSynchronize failed");
+    check_cuda_error(hggcEventRecord(update_done_event_, copy_stream_), "hggcEventRecord failed");
+    check_cuda_error(hggcEventSynchronize(update_done_event_), "hggcEventSynchronize failed");
 
     // Write H2D completion flag via mapped pinned memory (same mechanism
     // as signal).  cudaEventSynchronize above guarantees all copy_stream_
@@ -658,14 +658,14 @@ class EPLBAsyncRuntime {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& [_, layer] : layers_) {
       if (layer.signal_tensor.defined()) {
-        cudaHostUnregister(layer.signal_tensor.data_ptr());
+        hggcHostUnregister(layer.signal_tensor.data_ptr());
         layer.signal_tensor = torch::Tensor();
       }
       layer.host_signal = nullptr;
       layer.device_signal = nullptr;
       layer.enabled_tensor = torch::Tensor();
       if (layer.h2d_done_flag_tensor.defined()) {
-        cudaHostUnregister(layer.h2d_done_flag_tensor.data_ptr());
+        hggcHostUnregister(layer.h2d_done_flag_tensor.data_ptr());
         layer.h2d_done_flag_tensor = torch::Tensor();
       }
       layer.h2d_done_flag_host = nullptr;
@@ -688,8 +688,8 @@ class EPLBAsyncRuntime {
   std::shared_ptr<ActivePlan> active_plan_;
 
   c10::DeviceIndex device_index_;
-  cudaStream_t copy_stream_ = nullptr;
-  cudaEvent_t update_done_event_ = nullptr;
+  hggcStream_t copy_stream_ = nullptr;
+  hggcEvent_t update_done_event_ = nullptr;
 
   std::thread worker_thread_;
   std::thread update_thread_;

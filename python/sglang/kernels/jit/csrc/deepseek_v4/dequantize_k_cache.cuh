@@ -10,8 +10,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
 
 namespace sglang {
 
@@ -52,7 +52,7 @@ constexpr uint32_t kMaxCTAs = 256;        // CTA cap for grid-stride loop
 struct DequantKCacheParams {
   const uint8_t* __restrict__ k_cache;     // raw byte buffer [num_pages, bytes_per_page]
   const int32_t* __restrict__ page_table;  // [num_tokens] token IDs (flat)
-  __nv_bfloat16* __restrict__ out;         // [num_tokens, 1, 512] bf16
+  __ppu_bfloat16* __restrict__ out;         // [num_tokens, 1, 512] bf16
   int64_t out_stride0;                     // bf16 elements per token row
   int64_t bytes_per_page;                  // bytes per physical page
   int32_t page_size;                       // tokens per page
@@ -62,8 +62,8 @@ struct DequantKCacheParams {
 
 // FP8 E4M3 (FN, no Inf) -> float32 via the standard CUDA intrinsic.
 __device__ __forceinline__ float kcache_fp8e4m3_to_float(uint8_t bits) {
-  const __nv_fp8_storage_t storage = static_cast<__nv_fp8_storage_t>(bits);
-  const __half h = __nv_cvt_fp8_to_halfraw(storage, __NV_E4M3);
+  const __hg_fp8_storage_t storage = static_cast<__hg_fp8_storage_t>(bits);
+  const __half h = __hg_cvt_fp8_to_halfraw(storage, __HG_E4M3);
   return __half2float(h);
 }
 
@@ -115,7 +115,7 @@ __global__ __launch_bounds__(dequant_k_cache::kBlockSize, 1) void dequantize_k_c
         page_byte_base + s_offset_bytes + static_cast<int64_t>(in_page) * kPaddedScalePerToken;
 
     // Output row for this token (bf16 elements).
-    __nv_bfloat16* out_row = params.out + static_cast<int64_t>(token_id) * params.out_stride0;
+    __ppu_bfloat16* out_row = params.out + static_cast<int64_t>(token_id) * params.out_stride0;
 
     // ------------------------------------------------------------
     // Stage 1: FP8 dequantization (7 blocks * 64 = 448 elements).
@@ -147,7 +147,7 @@ __global__ __launch_bounds__(dequant_k_cache::kBlockSize, 1) void dequantize_k_c
     // ------------------------------------------------------------
     // Stage 2: BF16 direct copy of the rope tail (64 bf16 = 128 B).
     // ------------------------------------------------------------
-    const __nv_bfloat16* rope_src = reinterpret_cast<const __nv_bfloat16*>(params.k_cache + token_data_base + kFP8Dim);
+    const __ppu_bfloat16* rope_src = reinterpret_cast<const __ppu_bfloat16*>(params.k_cache + token_data_base + kFP8Dim);
 #pragma unroll
     for (uint32_t j = 0; j < kBF16Dim; ++j) {
       out_row[kFP8Dim + j] = rope_src[j];
@@ -192,7 +192,7 @@ struct DequantizeKCacheKernel {
     const DequantKCacheParams params = {
         .k_cache = static_cast<const uint8_t*>(k_cache.data_ptr()),
         .page_table = static_cast<const int32_t*>(page_table.data_ptr()),
-        .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
+        .out = static_cast<__ppu_bfloat16*>(out.data_ptr()),
         .out_stride0 = OS0.unwrap(),
         .bytes_per_page = BS.unwrap(),
         .page_size = static_cast<int32_t>(page_size),

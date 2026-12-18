@@ -54,7 +54,7 @@
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
-#include <cuda_runtime.h>
+#include <hggc_runtime.h>
 
 namespace kda_sm120_fp8_skinny {
 
@@ -365,7 +365,7 @@ void run(
     const void* output_scale,
     int n,
     int k,
-    cudaStream_t stream,
+    hggcStream_t stream,
     int m = 9) {
   using GemmKernel =
       typename Fp8Gemm<TileM, TileK, MainloopStages, UseCacheHints, BSmemSwizzleBytes, TmaLoopUnroll>::Kernel;
@@ -403,7 +403,7 @@ void launch_gemm(
     int m,
     int n,
     int k,
-    cudaStream_t stream) {
+    hggcStream_t stream) {
   if (n >= 16384) {
     kda_sm120_fp8_skinny::run<32, 512>(output, activation, weight, output_scale, n, k, stream, m);
   } else if (n >= 8192) {
@@ -449,7 +449,7 @@ struct KdaSm120Fp8SkinnyGemm {
     CHECK_HOST(k >= 256 && k % 256 == 0) << "K must be a positive multiple of 256, got " << k;
     CHECK_HOST(n >= 32 && n % 32 == 0) << "N must be a positive multiple of 32, got " << n;
 
-    const cudaStream_t stream = LaunchKernel::resolve_device(device.unwrap());
+    const hggcStream_t stream = LaunchKernel::resolve_device(device.unwrap());
     kda_sm120_fp8_skinny::launch_gemm(
         output.data_ptr(), input.data_ptr(), weight.data_ptr(), output_scale.data_ptr(), m, n, k, stream);
     RuntimeDeviceCheck();

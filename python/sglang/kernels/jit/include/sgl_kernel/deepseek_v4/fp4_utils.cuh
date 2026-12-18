@@ -6,7 +6,7 @@
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 
 #ifndef USE_ROCM
-#include <cuda_fp4.h>
+#include <hggc_fp4.h>
 #endif
 
 // FP4 (e2m1) helpers: per-32 UE8M0 for the indexer, per-16 E4M3 for compressed KV.
@@ -70,7 +70,7 @@ SGL_DEVICE float compressed_kv_scale(float amax) {
 #ifdef USE_ROCM
   return e4m3_round_rn(raw);
 #else
-  return static_cast<float>(__nv_fp8_e4m3(raw));
+  return static_cast<float>(__hg_fp8_e4m3(raw));
 #endif
 }
 

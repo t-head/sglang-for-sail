@@ -55,7 +55,7 @@ limitations under the License.
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cuda_bf16.h>
+#include <hggc_bf16.h>
 
 #if SGL_CUDA_ARCH != 900 && SGL_CUDA_ARCH != 1000 && SGL_CUDA_ARCH != 1200 && SGL_CUDA_ARCH != 1210
 #error "convrot_int8: no GEMM path for this SGL_CUDA_ARCH (supported: 900, 1000, 1200, 1210)"
@@ -222,7 +222,7 @@ SGL_DEVICE void rot_rotate_tile(float (&v)[kRotElemsPerLane], int q) {
 // butterfly, so the rotated values are bitwise those of the eager
 // store-then-reload path.
 template <int GroupSize, bool GeluInput>
-SGL_DEVICE void rot_load_tile(const __nv_bfloat16* __restrict__ grp, int q, bool active, float (&v)[kRotElemsPerLane]) {
+SGL_DEVICE void rot_load_tile(const __ppu_bfloat16* __restrict__ grp, int q, bool active, float (&v)[kRotElemsPerLane]) {
   CUTLASS_PRAGMA_UNROLL
   for (int j = 0; j < 4; j++) {
     uint4 pk = make_uint4(0u, 0u, 0u, 0u);
@@ -279,7 +279,7 @@ SGL_DEVICE float rot_warp_max(float a) {
 // (!Resident, K > 32768): 32 warps stride over the tiles.
 template <int GroupSize, bool GeluInput, int MaxThreads, bool Resident>
 __global__ void __launch_bounds__(MaxThreads) convrot_rotate_quantize_activation_kernel(
-    const __nv_bfloat16* __restrict__ x, int8_t* __restrict__ x_q, float* __restrict__ row_scale, int M, int K) {
+    const __ppu_bfloat16* __restrict__ x, int8_t* __restrict__ x_q, float* __restrict__ row_scale, int M, int K) {
   using Layout = RotLayout<GroupSize>;
   __shared__ float warp_amax[kRotMaxWarps];
 
@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(MaxThreads) convrot_rotate_quantize_activation
   const int q = lane % Layout::kLanesPerGroup;  // lane within the group
   const int num_groups = K / GroupSize;
   const int n_tiles = (K + kRotTileElems - 1) / kRotTileElems;
-  const __nv_bfloat16* row_in = x + (int64_t)row * K;
+  const __ppu_bfloat16* row_in = x + (int64_t)row * K;
   int8_t* row_out = x_q + (int64_t)row * K;
   // H / sqrt(GroupSize) on both operands keeps (Ux) . (Uw) == x . w exactly.
   const float inv_sqrt_group = rsqrtf((float)GroupSize);
@@ -359,7 +359,7 @@ struct RotateOperands {
   float* x_scale;   // [M]
   int32_t M;
   int32_t K;
-  cudaStream_t stream;
+  hggcStream_t stream;
 };
 
 template <int GroupSize, bool GeluInput>
@@ -461,7 +461,7 @@ struct GemmOperands {
   int32_t N;
   int32_t K;
   DLDevice device;
-  cudaStream_t stream;
+  hggcStream_t stream;
 };
 
 void check_cutlass(cutlass::Status status, const char* what) {
@@ -935,7 +935,7 @@ void convrot_int8_fused_linear(
 
   const DLDevice dev = device.unwrap();
   const tvm::ffi::CUDADeviceGuard guard(dev.device_id);
-  const cudaStream_t stream = LaunchKernel::resolve_device(dev);
+  const hggcStream_t stream = LaunchKernel::resolve_device(dev);
   const int64_t m = M.unwrap(), n = N.unwrap(), k = K.unwrap();
   auto x_q = host::ffi::empty({m, k}, DLDataType{kDLInt, 8, 1}, dev);
   auto x_scale = host::ffi::empty({m}, DLDataType{kDLFloat, 32, 1}, dev);

@@ -6,7 +6,7 @@ namespace kerutils {}
 
 namespace ku = kerutils;
 
-#ifdef __CUDACC__
+#ifdef __HGGCCC__
 #define KERUTILS_IS_BUILD_ON_CUDA
 #endif
 

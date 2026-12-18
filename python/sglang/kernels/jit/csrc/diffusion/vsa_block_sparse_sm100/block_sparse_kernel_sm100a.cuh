@@ -10,9 +10,9 @@
 #ifndef BLOCK_SPARSE_VSA_KERNEL_SM100A_CUH
 #define BLOCK_SPARSE_VSA_KERNEL_SM100A_CUH
 
-#include <cuda.h>
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
+#include <hggc.h>
+#include <hggc_runtime.h>
+#include <hggc_bf16.h>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -58,7 +58,7 @@ constexpr int KV_HALF = K_TILE / 2;
 constexpr int HEAD_DIM = 128;
 
 constexpr int SUB_COLS_BF16 = 64;
-constexpr int SUB_COLS_BYTES = SUB_COLS_BF16 * (int)sizeof(__nv_bfloat16);
+constexpr int SUB_COLS_BYTES = SUB_COLS_BF16 * (int)sizeof(__ppu_bfloat16);
 constexpr int Q_SUBTILES = HEAD_DIM / SUB_COLS_BF16;
 constexpr int K_SUBTILES = HEAD_DIM / SUB_COLS_BF16;
 constexpr int V_SUBTILES = (BLK128 ? K_TILE : KV_HALF) / SUB_COLS_BF16;
@@ -195,10 +195,10 @@ template <int S_LD_COLS = 32, bool FULL_NAMED_BAR = false, bool EX2_EMU = false,
 
           bool BHSD = false>
 __global__ void __cluster_dims__(1, 1, 1) __launch_bounds__(N_WARPS * 32, 1)
-fmha_context_bf16_gen_kernel(const __grid_constant__ CUtensorMap tmap_q,
-    const __grid_constant__ CUtensorMap tmap_k, const __grid_constant__ CUtensorMap tmap_v_t,
-      const __grid_constant__ CUtensorMap tmap_v,
-    const __grid_constant__ CUtensorMap tmap_o, int seqlen,
+fmha_context_bf16_gen_kernel(const __grid_constant__ HGtensorMap tmap_q,
+    const __grid_constant__ HGtensorMap tmap_k, const __grid_constant__ HGtensorMap tmap_v_t,
+      const __grid_constant__ HGtensorMap tmap_v,
+    const __grid_constant__ HGtensorMap tmap_o, int seqlen,
     int num_heads, float scale_log2, int num_samples, int num_blocks,
     int packed_mtiles_per_seq, int max_kv,
     unsigned long long magic0, unsigned long long magic1, unsigned long long magic2,
@@ -214,8 +214,8 @@ fmha_context_bf16_gen_kernel(const __grid_constant__ CUtensorMap tmap_q,
 // "a" suffix defines). Every other device pass gets an empty stub; the Python
 // is_supported() / host launcher never dispatch here off sm_100, so the stub
 // is unreachable at runtime.
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 1000 && defined(__CUDA_ARCH_FEAT_SM100_ALL)) || \
-    (__CUDA_ARCH__ == 1030 && defined(__CUDA_ARCH_FEAT_SM103_ALL))
+#if !defined(COMPATIBLE_ARCH) || (COMPATIBLE_ARCH == 1000 && defined(__CUDA_ARCH_FEAT_SM100_ALL)) || \
+    (COMPATIBLE_ARCH == 1030 && defined(__CUDA_ARCH_FEAT_SM103_ALL))
 
   const int total_workitems = num_samples * num_heads * packed_mtiles_per_seq;
 
@@ -223,10 +223,10 @@ fmha_context_bf16_gen_kernel(const __grid_constant__ CUtensorMap tmap_q,
   uint8_t* sQ1 = sQ0 + Q_TILE_BYTES;
   uint8_t* sQ[2] = { sQ0, sQ1 };
   uint8_t* sKV = sQ1 + Q_TILE_BYTES;
-  __nv_bfloat16* sO0 = reinterpret_cast<__nv_bfloat16*>(sKV + NUM_KV_STAGES * KV_RING_SLOT_BYTES);
-  __nv_bfloat16* sO1 = sO0 + M_TILE * HEAD_DIM;
-  __nv_bfloat16* sO_bufs[2] = { sO0, sO1 };
-  uint64_t* full_bar = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(sO1) + M_TILE * HEAD_DIM * sizeof(__nv_bfloat16));
+  __ppu_bfloat16* sO0 = reinterpret_cast<__ppu_bfloat16*>(sKV + NUM_KV_STAGES * KV_RING_SLOT_BYTES);
+  __ppu_bfloat16* sO1 = sO0 + M_TILE * HEAD_DIM;
+  __ppu_bfloat16* sO_bufs[2] = { sO0, sO1 };
+  uint64_t* full_bar = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(sO1) + M_TILE * HEAD_DIM * sizeof(__ppu_bfloat16));
   uint64_t* empty_bar= full_bar + NUM_KV_STAGES;
   uint64_t* full_bar_q  = empty_bar + NUM_KV_STAGES;
   uint64_t* empty_bar_q   = full_bar_q + 2;
@@ -786,7 +786,7 @@ fmha_context_bf16_gen_kernel(const __grid_constant__ CUtensorMap tmap_q,
             const float2* o2 = reinterpret_cast<const float2*>(o_regs);
             const int s = c0 / SUB_COLS_BF16;
             const int v_base = (c0 % SUB_COLS_BF16) / 8;
-            __nv_bfloat16* so_sub = sO_bufs[i] + s * (M_TILE * SUB_COLS_BF16);
+            __ppu_bfloat16* so_sub = sO_bufs[i] + s * (M_TILE * SUB_COLS_BF16);
             #pragma unroll
             for (int vv = 0; vv < 2; ++vv) {
               const int v = v_base + vv;
@@ -815,7 +815,7 @@ fmha_context_bf16_gen_kernel(const __grid_constant__ CUtensorMap tmap_q,
               for (int e = 0; e < 8; ++e) o2[e] = fmul2(o2[e], scale2);
               const int s = c0 / SUB_COLS_BF16;
               const int v_base = (c0 % SUB_COLS_BF16) / 8;
-              __nv_bfloat16* so_sub = sO_bufs[i] + s * (M_TILE * SUB_COLS_BF16);
+              __ppu_bfloat16* so_sub = sO_bufs[i] + s * (M_TILE * SUB_COLS_BF16);
               #pragma unroll
               for (int vv = 0; vv < 2; ++vv) {
                 const int v = v_base + vv;
@@ -839,16 +839,16 @@ fmha_context_bf16_gen_kernel(const __grid_constant__ CUtensorMap tmap_q,
               for (int e = 0; e < 8; ++e) o2[e] = fmul2(o2[e], scale2);
               const int s = c0 / SUB_COLS_BF16;
               const int v_base = (c0 % SUB_COLS_BF16) / 8;
-              __nv_bfloat16* so_sub = sO_bufs[i] + s * (M_TILE * SUB_COLS_BF16);
+              __ppu_bfloat16* so_sub = sO_bufs[i] + s * (M_TILE * SUB_COLS_BF16);
               #pragma unroll
               for (int vv = 0; vv < 2; ++vv) {
                 const int v = v_base + vv;
-                __nv_bfloat16* dst = &so_sub[corr_row * SUB_COLS_BF16 + (v ^ (corr_row & 7)) * 8];
+                __ppu_bfloat16* dst = &so_sub[corr_row * SUB_COLS_BF16 + (v ^ (corr_row & 7)) * 8];
                 uint4 h1 = *reinterpret_cast<uint4*>(dst);
-                o2[vv * 4 + 0] = fadd2(o2[vv * 4 + 0], __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&h1.x)));
-                o2[vv * 4 + 1] = fadd2(o2[vv * 4 + 1], __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&h1.y)));
-                o2[vv * 4 + 2] = fadd2(o2[vv * 4 + 2], __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&h1.z)));
-                o2[vv * 4 + 3] = fadd2(o2[vv * 4 + 3], __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&h1.w)));
+                o2[vv * 4 + 0] = fadd2(o2[vv * 4 + 0], __bfloat1622float2(*reinterpret_cast<__ppu_bfloat162*>(&h1.x)));
+                o2[vv * 4 + 1] = fadd2(o2[vv * 4 + 1], __bfloat1622float2(*reinterpret_cast<__ppu_bfloat162*>(&h1.y)));
+                o2[vv * 4 + 2] = fadd2(o2[vv * 4 + 2], __bfloat1622float2(*reinterpret_cast<__ppu_bfloat162*>(&h1.z)));
+                o2[vv * 4 + 3] = fadd2(o2[vv * 4 + 3], __bfloat1622float2(*reinterpret_cast<__ppu_bfloat162*>(&h1.w)));
                 uint4 packed;
                 packed.x = cvt_f32x2_to_bf16x2(o2[vv * 4 + 0].x, o2[vv * 4 + 0].y);
                 packed.y = cvt_f32x2_to_bf16x2(o2[vv * 4 + 1].x, o2[vv * 4 + 1].y);

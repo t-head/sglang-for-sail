@@ -11,8 +11,8 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
 #include <utility>
 
 namespace sglang {
@@ -37,7 +37,7 @@ template <typename scalar_t>
 __device__ __forceinline__ float load_scalar(const scalar_t* input, int index);
 
 template <>
-__device__ __forceinline__ float load_scalar<__nv_bfloat16>(const __nv_bfloat16* input, int index) {
+__device__ __forceinline__ float load_scalar<__ppu_bfloat16>(const __ppu_bfloat16* input, int index) {
   return __bfloat162float(input[index]);
 }
 
@@ -50,7 +50,7 @@ template <typename scalar_t>
 __device__ __forceinline__ scalar_t store_scalar(float value);
 
 template <>
-__device__ __forceinline__ __nv_bfloat16 store_scalar<__nv_bfloat16>(float value) {
+__device__ __forceinline__ __ppu_bfloat16 store_scalar<__ppu_bfloat16>(float value) {
   return __float2bfloat16_rn(value);
 }
 

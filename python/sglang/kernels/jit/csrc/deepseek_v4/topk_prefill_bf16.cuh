@@ -13,8 +13,8 @@
 #include <bit>
 #include <cfloat>
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_pipeline.h>
+#include <hggc_bf16.h>
+#include <hggc_pipeline.h>
 
 #ifndef SGL_TOPK
 #define SGL_TOPK 512
@@ -44,7 +44,7 @@ constexpr uint32_t kHistItems = kHistBins / kBlockSize;  // 4
 constexpr uint32_t kNumStages = 2;                                         // double buffer (cp.async)
 constexpr uint32_t kElemPerStage = 8;                                      // bf16 elems per thread per stage
 constexpr uint32_t kSizePerStage = kElemPerStage * kBlockSize;             // 8192 bf16 / stage
-constexpr uint32_t kCpAsyncBytes = kElemPerStage * sizeof(__nv_bfloat16);  // 16B
+constexpr uint32_t kCpAsyncBytes = kElemPerStage * sizeof(__ppu_bfloat16);  // 16B
 
 constexpr uint32_t kMaxTies = kTopK;         // Must equal kTopK to cover all tie slots when scores are NaN
 constexpr uint32_t kMax1PassLength = 16384;  // single-pass register cap
@@ -57,7 +57,7 @@ constexpr uint32_t kVecsPerThread = 4;
 // Public params (mirrors TopKPrefillParams but with bf16 scores).
 // ============================================================
 struct TopKPrefillBF16Params {
-  const __nv_bfloat16* __restrict__ scores;
+  const __ppu_bfloat16* __restrict__ scores;
   const int32_t* __restrict__ row_starts;
   const int32_t* __restrict__ row_ends;
   const int32_t* __restrict__ page_table;
@@ -104,7 +104,7 @@ struct alignas(128) PrefillBF16Smem {
     uint32_t histogram[prefill_bf16::kHistBins];
     TieV3 tie_buffer[prefill_bf16::kMaxTies];
   };
-  alignas(128) __nv_bfloat16 bf16_buffer[prefill_bf16::kNumStages][prefill_bf16::kSizePerStage];
+  alignas(128) __ppu_bfloat16 bf16_buffer[prefill_bf16::kNumStages][prefill_bf16::kSizePerStage];
 };
 
 // ============================================================
@@ -133,7 +133,7 @@ struct RegisterTopKSmemPF {
     HistVec histogram_vec[prefill_bf16::kBlockSize];
     TieV3 tie_buffer[prefill_bf16::kMaxTies];
   };
-  alignas(128) __nv_bfloat16 bf16_stage[prefill_bf16::kMax1PassLength];
+  alignas(128) __ppu_bfloat16 bf16_stage[prefill_bf16::kMax1PassLength];
 };
 
 // ============================================================
@@ -163,7 +163,7 @@ SGL_DEVICE uint32_t cdiv_pf(uint32_t a, uint32_t b) {
 // both score_stride and row_start (== ks) are plain token counts, so the row
 // base is only 2B aligned in general. cp.async / uint4 loads require 16B, so
 // callers align the base down by this amount and shift the scan window instead.
-SGL_DEVICE uint32_t bf16_misalign_elems_pf(const __nv_bfloat16* p) {
+SGL_DEVICE uint32_t bf16_misalign_elems_pf(const __ppu_bfloat16* p) {
   return static_cast<uint32_t>((reinterpret_cast<uintptr_t>(p) >> 1) & (prefill_bf16::kElemPerStage - 1u));
 }
 
@@ -190,7 +190,7 @@ SGL_DEVICE uint32_t warp_inclusive_sum_pf(uint32_t lane_id, uint32_t val) {
 // ============================================================
 template <bool kIsScatter>
 SGL_DEVICE static void stream_pass_bf16(
-    const __nv_bfloat16* __restrict__ scores_bf16,
+    const __ppu_bfloat16* __restrict__ scores_bf16,
     const uint32_t base_offset,
     const uint32_t length,
     const uint32_t thr_bin,
@@ -337,7 +337,7 @@ SGL_DEVICE static void stream_pass_bf16(
 // contract as stream_pass_bf16, required by the uint4 loads.
 // ============================================================
 SGL_DEVICE static void scatter_pass_bf16_warp_steal(
-    const __nv_bfloat16* __restrict__ scores_bf16,
+    const __ppu_bfloat16* __restrict__ scores_bf16,
     const uint32_t base_offset,
     const uint32_t length,
     const uint32_t thr_bin,
@@ -370,7 +370,7 @@ SGL_DEVICE static void scatter_pass_bf16_warp_steal(
     if (global_base + kElemPerStage <= total) {
       // Fast path: vectorized 16-byte load (8 bf16 = uint4).
       const uint4 data = *reinterpret_cast<const uint4*>(scores_bf16 + global_base);
-      const __nv_bfloat16* vals = reinterpret_cast<const __nv_bfloat16*>(&data);
+      const __ppu_bfloat16* vals = reinterpret_cast<const __ppu_bfloat16*>(&data);
 
       if (base >= kWarpTileElems) {
         // Interior full tile: head padding (w < base_offset < kElemPerStage)
@@ -663,7 +663,7 @@ SGL_DEVICE static void naive_transform_bf16(
 template <bool kIs2Pass>
 [[maybe_unused]]
 SGL_DEVICE void register_topk_bf16_pf(
-    const __nv_bfloat16* __restrict__ scores, int32_t* __restrict__ indices, const uint32_t length, void* _smem) {
+    const __ppu_bfloat16* __restrict__ scores, int32_t* __restrict__ indices, const uint32_t length, void* _smem) {
   auto* smem = static_cast<RegisterTopKSmemPF*>(_smem);
   const auto tx = threadIdx.x;
   const auto lane_id = tx % 32;
@@ -696,7 +696,7 @@ SGL_DEVICE void register_topk_bf16_pf(
   // Async copy bf16 data from global to shared memory staging buffer, then cast to float
   if constexpr (kIs2Pass) {
     const uint32_t extra_length = length - prefill_bf16::kMax1PassLength;
-    const __nv_bfloat16* src = scores + prefill_bf16::kMax1PassLength;
+    const __ppu_bfloat16* src = scores + prefill_bf16::kMax1PassLength;
 
     // `src` inherits the row base alignment, which is only 2B in general because
     // score_stride / row_start are plain token counts. A 16B cp.async on a
@@ -745,10 +745,10 @@ SGL_DEVICE void register_topk_bf16_pf(
     __syncthreads();
 
     // Read 32-bit (2 bf16) from staging buffer and accumulate histogram directly
-    const __nv_bfloat162* bf16_pairs = reinterpret_cast<const __nv_bfloat162*>(smem->bf16_stage);
+    const __ppu_bfloat162* bf16_pairs = reinterpret_cast<const __ppu_bfloat162*>(smem->bf16_stage);
     const uint32_t pair_len = extra_length / 2;
     for (uint32_t i = tx; i < pair_len; i += prefill_bf16::kBlockSize) {
-      const __nv_bfloat162 pair = bf16_pairs[i];
+      const __ppu_bfloat162 pair = bf16_pairs[i];
       const float val0 = __bfloat162float(__low2bfloat16(pair));
       const float val1 = __bfloat162float(__high2bfloat16(pair));
       atomicAdd(&smem->histogram[extract_coarse_bin_pf<prefill_bf16::kHistBits>(val0)], 1);
@@ -984,7 +984,7 @@ SGL_DEVICE static void register_transform_bf16(
 // afterwards.
 // ============================================================
 SGL_DEVICE static void streaming_topk_bf16(
-    const __nv_bfloat16* __restrict__ scores_bf16,
+    const __ppu_bfloat16* __restrict__ scores_bf16,
     const uint32_t base_offset,
     const uint32_t length,
     int32_t* __restrict__ s_topk_indices,
@@ -1165,7 +1165,7 @@ void setup_kernel_smem_once_pf(host::DebugInfo where = {}) {
   [[maybe_unused]]
   static const auto result = [] {
     const auto fptr = std::bit_cast<const void*>(f);
-    return ::cudaFuncSetAttribute(fptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
+    return ::hggcFuncSetAttribute(fptr, ::hggcFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
   }();
   host::RuntimeDeviceCheck(result, where);
 }
@@ -1202,7 +1202,7 @@ struct TopKPrefillBF16Kernel {
     const auto page_bits = static_cast<uint32_t>(std::countr_zero(page_size));
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     const auto params = TopKPrefillBF16Params{
-        .scores = static_cast<const __nv_bfloat16*>(scores.data_ptr()),
+        .scores = static_cast<const __ppu_bfloat16*>(scores.data_ptr()),
         .row_starts = static_cast<int32_t*>(row_starts.data_ptr()),
         .row_ends = static_cast<int32_t*>(row_ends.data_ptr()),
         .page_table = static_cast<int32_t*>(page_table.data_ptr()),

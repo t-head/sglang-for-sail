@@ -50,7 +50,7 @@ SOFTWARE.
 #include <cub/block/block_radix_sort.cuh>
 
 #include <cassert>
-#include <cuda_runtime.h>
+#include <hggc_runtime.h>
 
 namespace sglang::step5_dsa {
 namespace bounded_pack {
@@ -382,6 +382,6 @@ void select_and_pack(
     else
       select_pack<256, 16, false, false><<<grid, 256, 0, stream>>>(a);
   }
-  CHECK_CUDA(cudaGetLastError()) << "Step5 fused region selection failed";
+  CHECK_CUDA(hggcGetLastError()) << "Step5 fused region selection failed";
 }
 }  // namespace sglang::step5_dsa

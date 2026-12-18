@@ -11,10 +11,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hggc.h>
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <hggc_runtime.h>
 #include <cmath>
 #include <cassert>
 #include <cstring>
@@ -22,10 +22,10 @@
 
 #ifndef CUDA_CHECK
 #define CUDA_CHECK(stmt) do {                                                 \
-    cudaError_t _e = (stmt);                                                  \
-    if (_e != cudaSuccess) {                                                  \
+    hggcError_t _e = (stmt);                                                  \
+    if (_e != hggcSuccess) {                                                  \
       fprintf(stderr, "CUDA error %s:%d: %s -> %s\n",                         \
-              __FILE__, __LINE__, #stmt, cudaGetErrorString(_e));             \
+              __FILE__, __LINE__, #stmt, hggcGetErrorString(_e));             \
       std::exit(1);                                                           \
     }                                                                         \
   } while (0)
@@ -495,25 +495,25 @@ void tma_store_4d(const void* tensormap_ptr, int c0, int c1, int c2, int c3,
     : "memory");
 }
 
-inline cudaError_t make_tma_2d_tiled(
-    CUtensorMap* out,
+inline hggcError_t make_tma_2d_tiled(
+    HGtensorMap* out,
     const void* ptr, int rows, int cols, int box_rows, int box_cols,
-    int elem_bytes, CUtensorMapDataType dtype,
-    CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B,
-    CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-    CUtensorMapFloatOOBfill oob = CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) {
+    int elem_bytes, HGtensorMapDataType dtype,
+    HGtensorMapSwizzle swizzle = HG_TENSOR_MAP_SWIZZLE_128B,
+    HGtensorMapL2promotion l2 = HG_TENSOR_MAP_L2_PROMOTION_L2_128B,
+    HGtensorMapFloatOOBfill oob = HG_TENSOR_MAP_FLOAT_OOB_FILL_NONE) {
   uint64_t globalDim[2]     = { (uint64_t)cols, (uint64_t)rows };
   uint64_t globalStrides[1] = { (uint64_t)cols * (uint64_t)elem_bytes };
   uint32_t boxDim[2]        = { (uint32_t)box_cols, (uint32_t)box_rows };
   uint32_t elemStrides[2]   = { 1u, 1u };
 
-  CUresult r = cuTensorMapEncodeTiled(
+  HGresult r = hgTensorMapEncodeTiled(
       out, dtype, 2,
       const_cast<void*>(ptr), globalDim, globalStrides,
       boxDim, elemStrides,
-      CU_TENSOR_MAP_INTERLEAVE_NONE,
+      HG_TENSOR_MAP_INTERLEAVE_NONE,
       swizzle, l2, oob);
-  return (r == CUDA_SUCCESS) ? cudaSuccess : cudaErrorInvalidValue;
+  return (r == HGGC_SUCCESS) ? hggcSuccess : hggcErrorInvalidValue;
 }
 
 __device__ __forceinline__

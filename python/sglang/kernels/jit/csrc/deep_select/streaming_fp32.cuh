@@ -57,7 +57,7 @@ struct DeepSelectTopKFp32Kernel {
     }
     const auto dev = device.unwrap();
     int smem_optin = 0;
-    RuntimeDeviceCheck(cudaDeviceGetAttribute(&smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev.device_id));
+    RuntimeDeviceCheck(hggcDeviceGetAttribute(&smem_optin, hggcDevAttrMaxSharedMemoryPerBlockOptin, dev.device_id));
 
     TopkSelectArgs args{};
     args.batch_size = batch;

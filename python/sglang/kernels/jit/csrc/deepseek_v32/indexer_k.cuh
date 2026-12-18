@@ -554,7 +554,7 @@ fused_k_indexer_norm_rope_store_mxfp4(const __grid_constant__ FusedKIndexerNormR
   const uint8_t ue8m0 = static_cast<uint8_t>(exp_biased);
   const float inv_scale = __uint_as_float(static_cast<uint32_t>(254 - exp_biased) << 23);
 
-#if __CUDA_ARCH__ >= 890
+#if COMPATIBLE_ARCH >= 890
   const uint8_t byte0 = e2m1x2_pack_ptx(data[1] * inv_scale, data[0] * inv_scale);
   const uint8_t byte1 = e2m1x2_pack_ptx(data[3] * inv_scale, data[2] * inv_scale);
 #else

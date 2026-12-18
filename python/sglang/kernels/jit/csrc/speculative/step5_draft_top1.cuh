@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include <cuda_runtime.h>
+#include <hggc_runtime.h>
 #include <limits.h>
 #include <math.h>
 #include <sgl_kernel/tensor.h>
@@ -200,6 +200,6 @@ void run(tvm::ffi::TensorView logits, tvm::ffi::TensorView scratch,
       static_cast<const int *>(starts.data_ptr()),
       static_cast<const int *>(lengths.data_ptr()),
       static_cast<const int64_t *>(selected.data_ptr()));
-  CHECK_HOST(cudaGetLastError() == cudaSuccess);
+  CHECK_HOST(hggcGetLastError() == hggcSuccess);
 }
 } // namespace sglang::step5_draft

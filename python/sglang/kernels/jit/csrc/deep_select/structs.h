@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <cuda_runtime_api.h>
+#include <hggc_runtime_api.h>
 
 static constexpr uint32_t INPUT_STRIDE_ALIGNMENT_REQUIREMENT = 1024; // In number of bytes
 static constexpr uint32_t OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT = 32; // In number of bytes
@@ -35,5 +35,5 @@ struct TopkSelectArgs {
     bool abort_when_nan_found;      
 
     uint64_t shared_memory_size_per_sm;
-    cudaStream_t stream;
+    hggcStream_t stream;
 };

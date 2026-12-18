@@ -35,8 +35,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cuda.h>
-#include <cudaTypedefs.h>
+#include <hggc.h>
+#include <hggcTypedefs.h>
 
 namespace sglang {
 
@@ -53,7 +53,7 @@ SGL_DEVICE void bulk_g2s(void* dst_smem, const void* src_gmem, uint32_t bytes, u
 }
 
 // 2D tiled tensor-map box at element coords (x, y) -> shared::cta.
-SGL_DEVICE void bulk_tensor_2d_g2s(void* dst_smem, const CUtensorMap* map, int32_t x, int32_t y, uint64_t* bar) {
+SGL_DEVICE void bulk_tensor_2d_g2s(void* dst_smem, const HGtensorMap* map, int32_t x, int32_t y, uint64_t* bar) {
   asm volatile(
       "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::
           "r"(to_shared(dst_smem)),
@@ -117,7 +117,7 @@ struct HicacheTmaParams {
   bool has_v;
   // Strided source rows ([K, V] views): one box per chunk instead of one op per row.
   bool has_src_map;
-  CUtensorMap src_map[2];
+  HGtensorMap src_map[2];
 };
 
 // Rows of one chunk are spread over the loader lanes; each lane prefetches at
@@ -380,7 +380,7 @@ struct HiCacheTmaKernel {
   static bool fits_device(int64_t device_id) {
     int max_smem = 0;
     host::RuntimeDeviceCheck(
-        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, static_cast<int>(device_id)));
+        hggcDeviceGetAttribute(&max_smem, hggcDevAttrMaxSharedMemoryPerBlockOptin, static_cast<int>(device_id)));
     return static_cast<std::size_t>(max_smem) >= sizeof(Smem);
   }
 
@@ -394,10 +394,10 @@ struct HiCacheTmaKernel {
   static auto encode_tiled_fn() -> PFN_cuTensorMapEncodeTiled_v12000 {
     static const auto fn = [] {
       void* sym = nullptr;
-      cudaDriverEntryPointQueryResult status;
+      hggcDriverEntryPointQueryResult status;
       host::RuntimeDeviceCheck(
-          cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
-      host::RuntimeCheck(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuTensorMapEncodeTiled unavailable");
+          hggcGetDriverEntryPointByVersion("hgTensorMapEncodeTiled", &sym, 12000, hggcEnableDefault, &status));
+      host::RuntimeCheck(status == hggcDriverEntryPointSuccess && sym != nullptr, "hgTensorMapEncodeTiled unavailable");
       return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(sym);
     }();
     return fn;
@@ -405,25 +405,25 @@ struct HiCacheTmaKernel {
 
   // 2D view of a strided row buffer: [rows][row_bytes / 8] uint64 elements with
   // pitch `stride_bytes`; one box covers rows_per_chunk consecutive rows.
-  static void encode_src_map(CUtensorMap* map, const void* base, int64_t num_rows, uint32_t row_bytes, int64_t stride) {
-    const cuuint64_t gdim[2] = {row_bytes / 8, static_cast<cuuint64_t>(num_rows)};
-    const cuuint64_t gstride[1] = {static_cast<cuuint64_t>(stride)};
-    const cuuint32_t box[2] = {row_bytes / 8, rows_per_chunk(row_bytes)};
-    const cuuint32_t estride[2] = {1, 1};
-    const CUresult res = encode_tiled_fn()(
+  static void encode_src_map(HGtensorMap* map, const void* base, int64_t num_rows, uint32_t row_bytes, int64_t stride) {
+    const hguint64_t gdim[2] = {row_bytes / 8, static_cast<hguint64_t>(num_rows)};
+    const hguint64_t gstride[1] = {static_cast<hguint64_t>(stride)};
+    const hguint32_t box[2] = {row_bytes / 8, rows_per_chunk(row_bytes)};
+    const hguint32_t estride[2] = {1, 1};
+    const HGresult res = encode_tiled_fn()(
         map,
-        CU_TENSOR_MAP_DATA_TYPE_UINT64,
+        HG_TENSOR_MAP_DATA_TYPE_UINT64,
         2,
         const_cast<void*>(base),
         gdim,
         gstride,
         box,
         estride,
-        CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_NONE,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    host::RuntimeCheck(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", static_cast<int>(res));
+        HG_TENSOR_MAP_INTERLEAVE_NONE,
+        HG_TENSOR_MAP_SWIZZLE_NONE,
+        HG_TENSOR_MAP_L2_PROMOTION_NONE,
+        HG_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    host::RuntimeCheck(res == HGGC_SUCCESS, "hgTensorMapEncodeTiled failed: ", static_cast<int>(res));
   }
 
   static void launch(const HicacheTmaParams& params, bool use_int32, DLDevice device) {
@@ -441,7 +441,7 @@ struct HiCacheTmaKernel {
     static const bool attr_set = [] {
       for (auto fn : {kernel<int32_t>, kernel<int64_t>}) {
         RuntimeDeviceCheck(
-            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)));
+            hggcFuncSetAttribute(fn, hggcFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)));
       }
       return true;
     }();

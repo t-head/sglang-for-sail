@@ -87,7 +87,7 @@ void tree_speculative_sampling_target_only(
       float,
       int32_t,
       int64_t>;
-  CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
   LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), block_threads, device.unwrap(), smem_size)(
       kernel,
       static_cast<int32_t*>(predicts.data_ptr()),

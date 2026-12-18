@@ -12,9 +12,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+#include <hggc_runtime.h>
 
 namespace sglang {
 namespace {
@@ -25,8 +25,8 @@ constexpr float kFp8E4M3Max = 448.0f;
 constexpr float kAbsmaxFloor = 1e-10f;
 
 struct alignas(16) SiluMulFp8Params {
-  const __nv_bfloat16* __restrict__ input;
-  __nv_fp8_e4m3* __restrict__ output;
+  const __ppu_bfloat16* __restrict__ input;
+  __hg_fp8_e4m3* __restrict__ output;
   float* __restrict__ output_scale;
   int32_t N;
   float eps;
@@ -36,15 +36,15 @@ struct alignas(16) SiluMulFp8Params {
 };
 
 __device__ __forceinline__ uint16_t cvt_fp32x2_to_e4m3x2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 890)
   uint16_t packed;
   asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(packed) : "f"(lo), "f"(hi));
   return packed;
 #else
   lo = fmaxf(fminf(lo, kFp8E4M3Max), -kFp8E4M3Max);
   hi = fmaxf(fminf(hi, kFp8E4M3Max), -kFp8E4M3Max);
-  const __nv_fp8_e4m3 b_lo = static_cast<__nv_fp8_e4m3>(lo);
-  const __nv_fp8_e4m3 b_hi = static_cast<__nv_fp8_e4m3>(hi);
+  const __hg_fp8_e4m3 b_lo = static_cast<__hg_fp8_e4m3>(lo);
+  const __hg_fp8_e4m3 b_hi = static_cast<__hg_fp8_e4m3>(hi);
   uint16_t packed;
   reinterpret_cast<uint8_t*>(&packed)[0] = *reinterpret_cast<const uint8_t*>(&b_lo);
   reinterpret_cast<uint8_t*>(&packed)[1] = *reinterpret_cast<const uint8_t*>(&b_hi);
@@ -53,12 +53,12 @@ __device__ __forceinline__ uint16_t cvt_fp32x2_to_e4m3x2(float lo, float hi) {
 }
 
 template <bool kApplySwigluLimit>
-__device__ __forceinline__ __nv_bfloat162 silu_and_mul(__nv_bfloat162 gate, __nv_bfloat162 up, float swiglu_limit) {
+__device__ __forceinline__ __ppu_bfloat162 silu_and_mul(__ppu_bfloat162 gate, __ppu_bfloat162 up, float swiglu_limit) {
   if constexpr (kApplySwigluLimit) {
-    const __nv_bfloat16 lim = __float2bfloat16_rn(swiglu_limit);
-    const __nv_bfloat16 nlim = __float2bfloat16_rn(-swiglu_limit);
-    const __nv_bfloat162 lim2 = __halves2bfloat162(lim, lim);
-    const __nv_bfloat162 nlim2 = __halves2bfloat162(nlim, nlim);
+    const __ppu_bfloat16 lim = __float2bfloat16_rn(swiglu_limit);
+    const __ppu_bfloat16 nlim = __float2bfloat16_rn(-swiglu_limit);
+    const __ppu_bfloat162 lim2 = __halves2bfloat162(lim, lim);
+    const __ppu_bfloat162 nlim2 = __halves2bfloat162(nlim, nlim);
     gate = __hmin2(gate, lim2);
     up = __hmin2(__hmax2(up, nlim2), lim2);
   }
@@ -66,7 +66,7 @@ __device__ __forceinline__ __nv_bfloat162 silu_and_mul(__nv_bfloat162 gate, __nv
   const float g1 = __bfloat162float(__high2bfloat16(gate));
   const float silu0 = g0 * __ppu_sgmdf(g0);
   const float silu1 = g1 * __ppu_sgmdf(g1);
-  const __nv_bfloat162 silu = __floats2bfloat162_rn(silu0, silu1);
+  const __ppu_bfloat162 silu = __floats2bfloat162_rn(silu0, silu1);
   return __hmul2(up, silu);
 }
 
@@ -76,18 +76,18 @@ __device__ __forceinline__ __nv_bfloat162 silu_and_mul(__nv_bfloat162 gate, __nv
 //   out  = gate * sigmoid(gate * alpha) * (up + 1)
 // All arithmetic stays in bf16; only the sigmoid input (gate * alpha) is
 // computed in fp32, mirroring torch's fp32 opmath for bf16 ops.
-__device__ __forceinline__ __nv_bfloat162
-oai_swiglu(__nv_bfloat162 gate, __nv_bfloat162 up, float alpha, float clamp_limit) {
-  const __nv_bfloat16 lim = __float2bfloat16_rn(clamp_limit);
-  const __nv_bfloat16 nlim = __float2bfloat16_rn(-clamp_limit);
-  const __nv_bfloat162 lim2 = __halves2bfloat162(lim, lim);
-  const __nv_bfloat162 nlim2 = __halves2bfloat162(nlim, nlim);
+__device__ __forceinline__ __ppu_bfloat162
+oai_swiglu(__ppu_bfloat162 gate, __ppu_bfloat162 up, float alpha, float clamp_limit) {
+  const __ppu_bfloat16 lim = __float2bfloat16_rn(clamp_limit);
+  const __ppu_bfloat16 nlim = __float2bfloat16_rn(-clamp_limit);
+  const __ppu_bfloat162 lim2 = __halves2bfloat162(lim, lim);
+  const __ppu_bfloat162 nlim2 = __halves2bfloat162(nlim, nlim);
   gate = __hmin2(gate, lim2);
   up = __hmin2(__hmax2(up, nlim2), lim2);
   const float a0 = __bfloat162float(__low2bfloat16(gate)) * alpha;
   const float a1 = __bfloat162float(__high2bfloat16(gate)) * alpha;
-  const __nv_bfloat162 sig = __floats2bfloat162_rn(__ppu_sgmdf(a0), __ppu_sgmdf(a1));
-  const __nv_bfloat162 one2 = __float2bfloat162_rn(1.0f);
+  const __ppu_bfloat162 sig = __floats2bfloat162_rn(__ppu_sgmdf(a0), __ppu_sgmdf(a1));
+  const __ppu_bfloat162 one2 = __float2bfloat162_rn(1.0f);
   return __hmul2(__hmul2(gate, sig), __hadd2(up, one2));
 }
 
@@ -129,13 +129,13 @@ __global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_
   const int token_id = blockIdx.x;
   const int tid = threadIdx.x;
 
-  const __nv_bfloat16* in_row = params.input + static_cast<size_t>(token_id) * 2 * params.N;
-  __nv_fp8_e4m3* out_row = params.output + static_cast<size_t>(token_id) * params.N;
+  const __ppu_bfloat16* in_row = params.input + static_cast<size_t>(token_id) * 2 * params.N;
+  __hg_fp8_e4m3* out_row = params.output + static_cast<size_t>(token_id) * params.N;
 
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  __nv_bfloat16* smem_prod = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+  __ppu_bfloat16* smem_prod = reinterpret_cast<__ppu_bfloat16*>(smem_raw);
   float* smem_warp_max =
-      reinterpret_cast<float*>(smem_raw + (kCacheInSmem ? (sizeof(__nv_bfloat16) * params.N + 15u) / 16u * 16u : 0u));
+      reinterpret_cast<float*>(smem_raw + (kCacheInSmem ? (sizeof(__ppu_bfloat16) * params.N + 15u) / 16u * 16u : 0u));
 
   const int n_vec = params.N / kElemPerThread;
   float local_absmax = 0.0f;
@@ -146,15 +146,15 @@ __global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_
 
     uint4 gate_pack = *reinterpret_cast<const uint4*>(in_row + elem_off);
     uint4 up_pack = *reinterpret_cast<const uint4*>(in_row + params.N + elem_off);
-    auto* gate_pairs = reinterpret_cast<__nv_bfloat162*>(&gate_pack);
-    auto* up_pairs = reinterpret_cast<__nv_bfloat162*>(&up_pack);
+    auto* gate_pairs = reinterpret_cast<__ppu_bfloat162*>(&gate_pack);
+    auto* up_pairs = reinterpret_cast<__ppu_bfloat162*>(&up_pack);
 
-    __nv_bfloat162 prod_pairs[kPairsPerThread];
-    __nv_bfloat162 absmax_v2 = __float2bfloat162_rn(0.0f);
+    __ppu_bfloat162 prod_pairs[kPairsPerThread];
+    __ppu_bfloat162 absmax_v2 = __float2bfloat162_rn(0.0f);
 
 #pragma unroll
     for (int i = 0; i < kPairsPerThread; ++i) {
-      __nv_bfloat162 p;
+      __ppu_bfloat162 p;
       if constexpr (kApplyGemm1Alpha) {
         p = oai_swiglu(gate_pairs[i], up_pairs[i], params.gemm1_alpha, params.gemm1_clamp_limit);
       } else {
@@ -168,7 +168,7 @@ __global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_
       *reinterpret_cast<uint4*>(smem_prod + elem_off) = *reinterpret_cast<const uint4*>(prod_pairs);
     }
 
-    const __nv_bfloat16 m_bf16 = __hmax(__low2bfloat16(absmax_v2), __high2bfloat16(absmax_v2));
+    const __ppu_bfloat16 m_bf16 = __hmax(__low2bfloat16(absmax_v2), __high2bfloat16(absmax_v2));
     local_absmax = fmaxf(local_absmax, __bfloat162float(m_bf16));
   }
 
@@ -183,15 +183,15 @@ __global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_
   // is needed between the passes.
   for (int v = tid; v < n_vec; v += kBlockThreads) {
     const int elem_off = v * kElemPerThread;
-    __nv_bfloat162 prod_pairs[kPairsPerThread];
+    __ppu_bfloat162 prod_pairs[kPairsPerThread];
 
     if constexpr (kCacheInSmem) {
       *reinterpret_cast<uint4*>(prod_pairs) = *reinterpret_cast<const uint4*>(smem_prod + elem_off);
     } else {
       uint4 gate_pack = *reinterpret_cast<const uint4*>(in_row + elem_off);
       uint4 up_pack = *reinterpret_cast<const uint4*>(in_row + params.N + elem_off);
-      auto* gate_pairs = reinterpret_cast<__nv_bfloat162*>(&gate_pack);
-      auto* up_pairs = reinterpret_cast<__nv_bfloat162*>(&up_pack);
+      auto* gate_pairs = reinterpret_cast<__ppu_bfloat162*>(&gate_pack);
+      auto* up_pairs = reinterpret_cast<__ppu_bfloat162*>(&up_pack);
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
         if constexpr (kApplyGemm1Alpha) {
@@ -255,12 +255,12 @@ struct SiluMulFp8TP {
     constexpr int kWPB = kBlockThreads / kWarpThreads;
 
     const size_t prod_bytes_aligned =
-        use_smem ? (static_cast<size_t>(N) * sizeof(__nv_bfloat16) + 15u) / 16u * 16u : 0u;
+        use_smem ? (static_cast<size_t>(N) * sizeof(__ppu_bfloat16) + 15u) / 16u * 16u : 0u;
     const size_t smem_bytes = prod_bytes_aligned + (kWPB > 1 ? kWPB * sizeof(float) : 0u);
 
     const SiluMulFp8Params params = {
-        .input = static_cast<const __nv_bfloat16*>(input.data_ptr()),
-        .output = static_cast<__nv_fp8_e4m3*>(output.data_ptr()),
+        .input = static_cast<const __ppu_bfloat16*>(input.data_ptr()),
+        .output = static_cast<__hg_fp8_e4m3*>(output.data_ptr()),
         .output_scale = static_cast<float*>(output_scale.data_ptr()),
         .N = N,
         .eps = static_cast<float>(eps),
@@ -277,7 +277,7 @@ struct SiluMulFp8TP {
   do {                                                                                                             \
     auto fptr = std::bit_cast<const void*>(                                                                        \
         &silu_and_mul_post_per_token_quant_fp8_kernel<kBlockThreads, kApplySwigluLimit, kApplyGemm1Alpha, CACHE>); \
-    ::cudaFuncSetAttribute(fptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));     \
+    ::hggcFuncSetAttribute(fptr, ::hggcFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));     \
   } while (0)
       SET_EXT_SMEM(true);
       SET_EXT_SMEM(false);

@@ -56,8 +56,8 @@
 
 #include "nv_internal/tensorrt_llm/kernels/quantization_utils.cuh"
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include <hggc_bf16.h>
+#include <hggc_runtime.h>
 #include <optional>
 #include <type_traits>
 
@@ -101,7 +101,7 @@ fused_quant_one_row(uint32_t n, T const *input, int readRow, int writeRow,
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage tempStorage;
   float const globalAmax =
-      BlockReduce(tempStorage).Reduce(localAmax, cuda::maximum<>{});
+      BlockReduce(tempStorage).Reduce(localAmax, hggc::maximum<>{});
 
   // ---- per-token scale (TE_EXACT branch — production instantiates
   // TE_EXACT_NVFP4=true for bf16,
@@ -208,7 +208,7 @@ __global__ void fusedPermuteNvfp4QuantDedupKernel(
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage tempStorage;
   float const globalAmax =
-      BlockReduce(tempStorage).Reduce(localAmax, cuda::maximum<>{});
+      BlockReduce(tempStorage).Reduce(localAmax, hggc::maximum<>{});
 
   // TE_EXACT per-token scale (matches production; see fused_quant_one_row).
   __shared__ float sEncodeScale;
@@ -276,7 +276,7 @@ void invokeFusedPermuteNvfp4Quant(uint32_t numTokens, uint32_t topK, uint32_t n,
                                   uint8_t *weightOutput, uint8_t *scaleOutput,
                                   float *perTokenScaleOutput,
                                   tensorrt_llm::QuantizationSFLayout sfLayout,
-                                  bool dedup, cudaStream_t stream) {
+                                  bool dedup, hggcStream_t stream) {
   // [opt] Occupancy tuning (ncu: kernel is occupancy-bound, not DRAM-bound —
   // DRAM <1%, achieved occupancy was 19.8% no-dedup / 5.5% dedup at
   // BLOCK_SIZE=128). The dedup variant launches only num_tokens CTAs (=64 at

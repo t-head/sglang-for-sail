@@ -26,7 +26,7 @@ void check_launch_carveout(tvm::ffi::TensorView output) {
   const int device_id = output.device().device_id;
   const tvm::ffi::CUDADeviceGuard guard(device_id);
   int baseline = 0;
-  CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&baseline, kernel,
+  CHECK_CUDA(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&baseline, kernel,
                                                            256, kSmem));
   CHECK_HOST(baseline > 0);
   if constexpr (kMode == 2)
@@ -42,10 +42,10 @@ void check_launch_carveout(tvm::ffi::TensorView output) {
     host::LaunchKernel(1, 256, output.device(), kSmem)
         .config({.use_pdl = true, .prefer_l1 = true})(kernel, ptr);
   }
-  cudaFuncAttributes attrs{};
-  CHECK_CUDA(cudaFuncGetAttributes(&attrs, kernel));
+  hggcFuncAttributes attrs{};
+  CHECK_CUDA(hggcFuncGetAttributes(&attrs, kernel));
   if constexpr (kMode == 0) {
-    CHECK_HOST(attrs.preferredShmemCarveout == cudaSharedmemCarveoutDefault);
+    CHECK_HOST(attrs.preferredShmemCarveout == hggcSharedmemCarveoutDefault);
   } else {
     const auto receipt = host::ensure_prefer_l1(kernel, device_id, 256, kSmem);
     const auto memo = host::ensure_prefer_l1(kernel, device_id, 256, kSmem);
@@ -55,7 +55,7 @@ void check_launch_carveout(tvm::ffi::TensorView output) {
     CHECK_HOST(memo.carveout_pct == receipt.carveout_pct &&
                memo.blocks_per_sm == receipt.blocks_per_sm);
     int actual = 0;
-    CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&actual, kernel,
+    CHECK_CUDA(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&actual, kernel,
                                                              256, kSmem));
     CHECK_HOST(actual >= baseline);
   }

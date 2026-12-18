@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <cuda_runtime_api.h>
+#include <hggc_runtime_api.h>
 
 static constexpr uint32_t INPUT_STRIDE_ALIGNMENT_REQUIREMENT = 1024; // In number of bytes
 static constexpr uint32_t OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT = 32; // In number of bytes
@@ -35,7 +35,7 @@ struct TopkSelectArgs {
     bool abort_when_nan_found;
 
     uint64_t shared_memory_size_per_sm;
-    cudaStream_t stream;
+    hggcStream_t stream;
 
     // [SGLang] Page transform, read only when `Config::page_transform` is set:
     // index `i` is written as `(page_table[i >> page_bits] << page_bits) | (i & ((1 << page_bits) - 1))`

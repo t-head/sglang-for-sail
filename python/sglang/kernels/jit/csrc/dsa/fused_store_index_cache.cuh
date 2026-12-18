@@ -12,7 +12,7 @@
 
 #include <bit>
 #include <cstdint>
-#include <cuda_fp8.h>
+#include <hggc_fp8.h>
 
 namespace sglang {
 
@@ -169,7 +169,7 @@ __global__ void fused_store_indexer_mxfp4_cache(const __grid_constant__ FusedSto
   const uint8_t ue8m0 = static_cast<uint8_t>(exp_biased);
   const float inv_scale = __uint_as_float(static_cast<uint32_t>(254 - exp_biased) << 23);
 
-#if __CUDA_ARCH__ >= 890
+#if COMPATIBLE_ARCH >= 890
   // ── PTX cvt.rn.satfinite.e2m1x2.f32 (requires sm_89+ / PPU >= 150) ──
   const float s0 = x0 * inv_scale;
   const float s1 = x1 * inv_scale;

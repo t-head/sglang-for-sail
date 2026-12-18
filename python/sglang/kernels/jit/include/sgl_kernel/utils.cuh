@@ -33,10 +33,10 @@
 #ifndef USE_ROCM
 #include <tvm/ffi/extra/cuda/device_guard.h>
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <hggc_fp8.h>
+#include <hggc_runtime.h>
 #else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -44,27 +44,27 @@
 #ifndef __grid_constant__
 #define __grid_constant__
 #endif
-using cudaError_t = hipError_t;
-using cudaStream_t = hipStream_t;
-using cudaLaunchConfig_t = hipLaunchConfig_t;
-using cudaLaunchAttribute = hipLaunchAttribute;
-inline constexpr auto cudaSuccess = hipSuccess;
-#define cudaStreamPerThread hipStreamPerThread
-#define cudaGetErrorString hipGetErrorString
-#define cudaGetLastError hipGetLastError
-#define cudaLaunchKernel hipLaunchKernel
-#define cudaMemcpyAsync hipMemcpyAsync
-#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
-#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
-#define cudaDeviceGetAttribute hipDeviceGetAttribute
-#define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
-#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
-#define cudaGetDevice hipGetDevice
-#ifndef cudaOccupancyMaxActiveBlocksPerMultiprocessor
-#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+using hggcError_t = hipError_t;
+using hggcStream_t = hipStream_t;
+using hggcLaunchConfig_t = hipLaunchConfig_t;
+using hggcLaunchAttribute = hipLaunchAttribute;
+inline constexpr auto hggcSuccess = hipSuccess;
+#define hggcStreamPerThread hipStreamPerThread
+#define hggcGetErrorString hipGetErrorString
+#define hggcGetLastError hipGetLastError
+#define hggcLaunchKernel hipLaunchKernel
+#define hggcMemcpyAsync hipMemcpyAsync
+#define hggcMemcpyHostToDevice hipMemcpyHostToDevice
+#define hggcMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define hggcDeviceGetAttribute hipDeviceGetAttribute
+#define hggcDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
+#define hggcDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+#define hggcGetDevice hipGetDevice
+#ifndef hggcOccupancyMaxActiveBlocksPerMultiprocessor
+#define hggcOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 #endif
-#define cudaFuncSetAttribute hipFuncSetAttribute
-#define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+#define hggcFuncSetAttribute hipFuncSetAttribute
+#define hggcFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #endif
 
 namespace sglang {
@@ -72,17 +72,17 @@ namespace sglang {
 #ifndef USE_ROCM
 using fp32_t = float;
 using fp16_t = __half;
-using bf16_t = __nv_bfloat16;
-using fp8_e4m3_t = __nv_fp8_e4m3;
-using fp8_e5m2_t = __nv_fp8_e5m2;
+using bf16_t = __ppu_bfloat16;
+using fp8_e4m3_t = __hg_fp8_e4m3;
+using fp8_e5m2_t = __hg_fp8_e5m2;
 
 using fp32x2_t = float2;
 using fp16x2_t = __half2;
-using bf16x2_t = __nv_bfloat162;
-using fp8x2_e4m3_t = __nv_fp8x2_e4m3;
-using fp8x2_e5m2_t = __nv_fp8x2_e5m2;
-using fp8x4_e4m3_t = __nv_fp8x4_e4m3;
-using fp8x4_e5m2_t = __nv_fp8x4_e5m2;
+using bf16x2_t = __ppu_bfloat162;
+using fp8x2_e4m3_t = __hg_fp8x2_e4m3;
+using fp8x2_e5m2_t = __hg_fp8x2_e5m2;
+using fp8x4_e4m3_t = __hg_fp8x4_e4m3;
+using fp8x4_e5m2_t = __hg_fp8x4_e5m2;
 
 using fp32x4_t = float4;
 #else
@@ -132,12 +132,12 @@ namespace device {
 #if !defined(SGL_CUDA_ARCH)
 #error "SGL_CUDA_ARCH is not defined. JIT compilation must inject -DSGL_CUDA_ARCH via load_jit()."
 #endif
-#if defined(__CUDA_ARCH__)
+#if defined(COMPATIBLE_ARCH)
 static_assert(
-    __CUDA_ARCH__ == SGL_CUDA_ARCH, "SGL_CUDA_ARCH mismatch: injected arch flag does not match device target");
+    COMPATIBLE_ARCH == SGL_CUDA_ARCH, "SGL_CUDA_ARCH mismatch: injected arch flag does not match device target");
 #endif
 #define SGL_ARCH_HOPPER_OR_GREATER (SGL_CUDA_ARCH >= 900)
-#define SGL_ARCH_BLACKWELL_OR_GREATER ((SGL_CUDA_ARCH >= 1000) && (CUDA_VERSION >= 12090))
+#define SGL_ARCH_BLACKWELL_OR_GREATER ((SGL_CUDA_ARCH >= 1000) && (COMPATIBLE_VERSION >= 12090))
 #else  // USE_ROCM
 #define SGL_ARCH_HOPPER_OR_GREATER 0
 #define SGL_ARCH_BLACKWELL_OR_GREATER 0
@@ -293,7 +293,7 @@ SGL_DEVICE auto offset(const void* ptr, U... offset) -> const void* {
 
 /// PTX pragma that lets the compiler spill registers into shared memory
 SGL_DEVICE void enable_smem_spilling() {
-#if defined(__CUDA_ARCH__) && CUDART_VERSION >= 13000
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_RT_VERSION >= 13000
   asm(".pragma \"enable_smem_spilling\";");
 #endif
 }
@@ -340,16 +340,16 @@ namespace host {
 /**
  * \brief Check the CUDA error code and panic with location info on failure.
  */
-inline void RuntimeDeviceCheck(::cudaError_t error, DebugInfo location = {}) {
-  if (error != ::cudaSuccess) {
+inline void RuntimeDeviceCheck(::hggcError_t error, DebugInfo location = {}) {
+  if (error != ::hggcSuccess) {
     [[unlikely]];
-    host::panic(location, "CUDA error: ", ::cudaGetErrorString(error));
+    host::panic(location, "CUDA error: ", ::hggcGetErrorString(error));
   }
 }
 
 /// \brief Check the last CUDA error (calls `cudaGetLastError`).
 inline void RuntimeDeviceCheck(DebugInfo location = {}) {
-  return RuntimeDeviceCheck(::cudaGetLastError(), location);
+  return RuntimeDeviceCheck(::hggcGetLastError(), location);
 }
 
 /// \brief Where `prefer_l1_carveout` settled: the carveout percentage and the kernel's blocks/SM there.
@@ -366,7 +366,7 @@ inline auto prefer_l1_carveout(T&& kernel, int device_id, uint32_t block_threads
     -> L1Carveout {
   const auto blocks_per_sm = [&] {
     int blocks = 0;
-    RuntimeDeviceCheck(::cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, block_threads, dyn_smem_bytes));
+    RuntimeDeviceCheck(::hggcOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, block_threads, dyn_smem_bytes));
     return static_cast<uint32_t>(blocks);
   };
 #ifdef USE_ROCM
@@ -376,15 +376,15 @@ inline auto prefer_l1_carveout(T&& kernel, int device_id, uint32_t block_threads
   // The attribute and the occupancy query both act on the current device.
   tvm::ffi::CUDADeviceGuard guard(device_id);
   const auto set_carveout = [&](int pct) {
-    RuntimeDeviceCheck(::cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, pct));
+    RuntimeDeviceCheck(::hggcFuncSetAttribute(kernel, hggcFuncAttributePreferredSharedMemoryCarveout, pct));
   };
-  set_carveout(cudaSharedmemCarveoutDefault);
+  set_carveout(hggcSharedmemCarveoutDefault);
   const uint32_t occupancy = blocks_per_sm();
   RuntimeCheck(occupancy > 0, "kernel does not fit on an SM");
-  for (int pct = cudaSharedmemCarveoutMaxL1;; ++pct) {
+  for (int pct = hggcSharedmemCarveoutMaxL1;; ++pct) {
     set_carveout(pct);
     if (const uint32_t now = blocks_per_sm(); now >= occupancy) return {pct, now};
-    RuntimeCheck(pct < cudaSharedmemCarveoutMaxShared, "no carveout restores occupancy ", occupancy);
+    RuntimeCheck(pct < hggcSharedmemCarveoutMaxShared, "no carveout restores occupancy ", occupancy);
   }
 #endif
 }
@@ -442,7 +442,7 @@ struct LaunchKernel {
   explicit LaunchKernel(
       dim3 grid_dim,
       dim3 block_dim,
-      cudaStream_t stream,
+      hggcStream_t stream,
       std::size_t dynamic_shared_mem_bytes = 0,
       DebugInfo location = {}) noexcept
       : m_config(s_make_config(grid_dim, block_dim, stream, dynamic_shared_mem_bytes)),
@@ -452,8 +452,8 @@ struct LaunchKernel {
   LaunchKernel(const LaunchKernel&) = delete;
   LaunchKernel& operator=(const LaunchKernel&) = delete;
 
-  static auto resolve_device(DLDevice device) -> cudaStream_t {
-    return static_cast<cudaStream_t>(::TVMFFIEnvGetStream(device.device_type, device.device_id));
+  static auto resolve_device(DLDevice device) -> hggcStream_t {
+    return static_cast<hggcStream_t>(::TVMFFIEnvGetStream(device.device_type, device.device_id));
   }
 
   auto enable_pdl(bool enabled = true) -> LaunchKernel& {
@@ -463,7 +463,7 @@ struct LaunchKernel {
 #else
     if (enabled) {
       auto& attr = m_attrs[m_config.numAttrs++];
-      attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr.id = hggcLaunchAttributeProgrammaticStreamSerialization;
       attr.val.programmaticStreamSerializationAllowed = true;
       m_config.attrs = m_attrs;
     }
@@ -476,7 +476,7 @@ struct LaunchKernel {
     (void)cluster_dim;
 #else
     auto& attr = m_attrs[m_config.numAttrs++];
-    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.id = hggcLaunchAttributeClusterDimension;
     attr.val.clusterDim = {cluster_dim.x, cluster_dim.y, cluster_dim.z};
     m_config.attrs = m_attrs;
 #endif
@@ -516,7 +516,7 @@ struct LaunchKernel {
         std::forward<Args>(args)...);
     RuntimeDeviceCheck(m_location);
 #else
-    RuntimeDeviceCheck(::cudaLaunchKernelEx(&m_config, kernel, std::forward<Args>(args)...), m_location);
+    RuntimeDeviceCheck(::hggcLaunchKernelEx(&m_config, kernel, std::forward<Args>(args)...), m_location);
 #endif
   }
 
@@ -529,9 +529,9 @@ struct LaunchKernel {
   static auto s_make_config(  // Make a config for kernel launch
       dim3 grid_dim,
       dim3 block_dim,
-      cudaStream_t stream,
-      std::size_t smem) -> cudaLaunchConfig_t {
-    auto config = ::cudaLaunchConfig_t{};
+      hggcStream_t stream,
+      std::size_t smem) -> hggcLaunchConfig_t {
+    auto config = ::hggcLaunchConfig_t{};
     config.gridDim = grid_dim;
     config.blockDim = block_dim;
     config.dynamicSmemBytes = smem;
@@ -544,14 +544,14 @@ struct LaunchKernel {
   template <typename T>
   void apply_prefer_l1(T&& kernel) const {
     int device_id = m_device_id;
-    if (device_id < 0) RuntimeDeviceCheck(::cudaGetDevice(&device_id));
+    if (device_id < 0) RuntimeDeviceCheck(::hggcGetDevice(&device_id));
     const dim3 block = m_config.blockDim;
     ensure_prefer_l1(+kernel, device_id, block.x * block.y * block.z, m_config.dynamicSmemBytes);
   }
 
-  cudaLaunchConfig_t m_config;
+  hggcLaunchConfig_t m_config;
   const DebugInfo m_location;
-  cudaLaunchAttribute m_attrs[2];
+  hggcLaunchAttribute m_attrs[2];
   int m_device_id;
   bool m_prefer_l1 = false;
 };
@@ -559,9 +559,9 @@ struct LaunchKernel {
 // The empty-true-branch if/else form keeps a trailing `else` in user code
 // bound to the user's `if`, not to the macro's.
 #define CHECK_CUDA(COND)                                              \
-  if (const auto error = (COND); error == ::cudaSuccess) [[likely]] { \
+  if (const auto error = (COND); error == ::hggcSuccess) [[likely]] { \
   } else                                                              \
-    host::Error() << "CUDA error: " << ::cudaGetErrorString(error) << ". "
+    host::Error() << "CUDA error: " << ::hggcGetErrorString(error) << ". "
 
 }  // namespace host
 

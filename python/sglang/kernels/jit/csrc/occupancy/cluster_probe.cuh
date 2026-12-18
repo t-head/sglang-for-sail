@@ -17,10 +17,10 @@ uint32_t get_max_active_clusters(uint32_t cluster_size, uint32_t num_waves) {
   int smem_per_sm;
   int smem_per_block;
   int num_clusters;
-  CHECK_CUDA(cudaGetDevice(&device));
-  CHECK_CUDA(cudaDeviceGetAttribute(&max_threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, device));
-  CHECK_CUDA(cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
-  CHECK_CUDA(cudaDeviceGetAttribute(&smem_per_block, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  CHECK_CUDA(hggcGetDevice(&device));
+  CHECK_CUDA(hggcDeviceGetAttribute(&max_threads_per_sm, hggcDevAttrMaxThreadsPerMultiProcessor, device));
+  CHECK_CUDA(hggcDeviceGetAttribute(&smem_per_sm, hggcDevAttrMaxSharedMemoryPerMultiprocessor, device));
+  CHECK_CUDA(hggcDeviceGetAttribute(&smem_per_block, hggcDevAttrMaxSharedMemoryPerBlockOptin, device));
 
   // A block caps at 1024 threads, so threads alone cannot pin `num_waves` blocks
   // per SM; spend the shared budget instead, less the per-block driver reserve,
@@ -31,23 +31,23 @@ uint32_t get_max_active_clusters(uint32_t cluster_size, uint32_t num_waves) {
   const auto num_warps = std::max(1u, std::min(1024u, static_cast<uint32_t>(max_threads_per_sm) / num_waves) / 32);
 
   // Widths above 8 are non-portable and the query rejects them without this.
-  CHECK_CUDA(cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(dummy_probe_kernel), cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-  CHECK_CUDA(cudaFuncSetAttribute(
+  CHECK_CUDA(hggcFuncSetAttribute(
+      reinterpret_cast<const void*>(dummy_probe_kernel), hggcFuncAttributeNonPortableClusterSizeAllowed, 1));
+  CHECK_CUDA(hggcFuncSetAttribute(
       reinterpret_cast<const void*>(dummy_probe_kernel),
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
+      hggcFuncAttributeMaxDynamicSharedMemorySize,
       static_cast<int>(smem)));
 
-  cudaLaunchConfig_t config = {};  // stream/dynamicSmemBytes must not be garbage
+  hggcLaunchConfig_t config = {};  // stream/dynamicSmemBytes must not be garbage
   config.gridDim = dim3{cluster_size, 1024u};
   config.blockDim = dim3{32, num_warps};
   config.dynamicSmemBytes = smem;
   config.numAttrs = 1;
-  cudaLaunchAttribute attr = {};
-  attr.id = cudaLaunchAttributeClusterDimension;
+  hggcLaunchAttribute attr = {};
+  attr.id = hggcLaunchAttributeClusterDimension;
   attr.val.clusterDim = {cluster_size, 1, 1};
   config.attrs = &attr;
-  CHECK_CUDA(cudaOccupancyMaxActiveClusters(&num_clusters, dummy_probe_kernel, &config));
+  CHECK_CUDA(hggcOccupancyMaxActiveClusters(&num_clusters, dummy_probe_kernel, &config));
   return num_clusters;
 #endif
 }

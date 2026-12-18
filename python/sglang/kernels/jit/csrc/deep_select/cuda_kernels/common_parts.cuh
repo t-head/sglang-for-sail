@@ -107,7 +107,7 @@ template<
 struct EpilogueRunner {
     using ValueT = typename Config::ValueT;
     using OutIdxT = typename Config::OutIdxT;
-    static_assert(cute::is_same_v<ValueT, float> || cute::is_same_v<ValueT, nv_bfloat16>);
+    static_assert(cute::is_same_v<ValueT, float> || cute::is_same_v<ValueT, ppu_bfloat16>);
     static_assert(cute::is_same_v<OutIdxT, int32_t> || cute::is_same_v<OutIdxT, int64_t>);
     using UIntValueT = cute::conditional_t<cute::is_same_v<ValueT, float>, uint32_t, uint16_t>;
 
@@ -294,10 +294,10 @@ class TopkSelectKernelBase {
 public:
     using ValueT = Config::ValueT;
     using OutIdxT = Config::OutIdxT;
-    static_assert(std::is_same_v<ValueT, nv_bfloat16> || std::is_same_v<ValueT, float>);
+    static_assert(std::is_same_v<ValueT, ppu_bfloat16> || std::is_same_v<ValueT, float>);
     
-    static constexpr uint32_t PLACEHOLDER_U32 = std::is_same_v<ValueT, nv_bfloat16> ? 0xff80 : 0xff800000; // -INF
-    static constexpr uint64_t PLACEHOLDER_B64 = std::is_same_v<ValueT, nv_bfloat16> ? 0xff80ff80ff80ff80 : 0xff800000ff800000; 
+    static constexpr uint32_t PLACEHOLDER_U32 = std::is_same_v<ValueT, ppu_bfloat16> ? 0xff80 : 0xff800000; // -INF
+    static constexpr uint64_t PLACEHOLDER_B64 = std::is_same_v<ValueT, ppu_bfloat16> ? 0xff80ff80ff80ff80 : 0xff800000ff800000; 
     static constexpr uint64_t PLACEHOLDER_PAIR = (uint64_t)PLACEHOLDER_U32 << 32;
     
     static constexpr uint32_t TARGET_OCCUPANCY = Config::target_occupancy;
@@ -412,14 +412,14 @@ public:
     static_assert(NUM_ELEMS_PER_SEG % (Config::elements_per_round/NUM_WARPS) == 0);
     
     struct TmaParams {
-        CUtensorMap tensor_map;
+        HGtensorMap tensor_map;
     };
 
-    static CUtensorMap make_topk_tensor_map(const TopkSelectArgs &args) {
+    static HGtensorMap make_topk_tensor_map(const TopkSelectArgs &args) {
         static_assert(INPUT_STRIDE_ALIGNMENT_REQUIREMENT >= NUM_ELEMS_PER_TMA_ROW * sizeof(ValueT));
-        constexpr CUtensorMapDataType dtype = std::is_same_v<ValueT, nv_bfloat16>
-            ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16
-            : CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
+        constexpr HGtensorMapDataType dtype = std::is_same_v<ValueT, ppu_bfloat16>
+            ? HG_TENSOR_MAP_DATA_TYPE_BFLOAT16
+            : HG_TENSOR_MAP_DATA_TYPE_FLOAT32;
         return ku::make_tensor_map(
             // Split args.vocab_size into two dims because
             //   - TMA requires innermost box dim <= swizzle size
@@ -437,8 +437,8 @@ public:
             },
             args.input,
             dtype,
-            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
-            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_256B
+            HGtensorMapSwizzle::HG_TENSOR_MAP_SWIZZLE_128B,
+            HGtensorMapL2promotion::HG_TENSOR_MAP_L2_PROMOTION_L2_256B
         );
     }
 
@@ -640,7 +640,7 @@ public:
     // For non-init round: copy the next NUM_SEGS_PER_ROUND segs according to the perm generator
     template<bool IS_INIT, bool HAVE_TAIL>
     static __device__ __forceinline__
-    void issue_tma_loads_for_round(SharedMemoryPlanBase &smem, const CUtensorMap &tensor_map,
+    void issue_tma_loads_for_round(SharedMemoryPlanBase &smem, const HGtensorMap &tensor_map,
                         uint32_t batch_idx, uint32_t end_vocab_idx,
                         uint32_t num_perm_segs, uint32_t round_idx,
                         uint32_t &next_tma_permuted_segment, uint32_t tma_permuted_segment_stride,
@@ -896,7 +896,7 @@ public:
     using Base::NUM_RECONSTRUCT_BUCKETS;
     using Base::NUM_RECONSTRUCT_UNITS_MAX;
 
-    static_assert(std::is_same_v<ValueT, nv_bfloat16>);
+    static_assert(std::is_same_v<ValueT, ppu_bfloat16>);
     static_assert(!Config::sorted_value);
     static constexpr uint32_t NUM_UINT32_RECONSTRUCT_PER_THREAD =
         ((NUM_RECONSTRUCT_UNITS_MAX + NUM_THREADS - 1) / NUM_THREADS) | 1u; // padding
@@ -908,7 +908,7 @@ public:
     // `num_packed_values` should be guaranteed to be aligned by `NUM_PACKED_VALUES_ALIGNMENT`
     template<uint32_t N, uint32_t NUM_PACKED_VALUES_ALIGNMENT = 1>
     static __device__ __forceinline__
-    void histogram_radix_msb(uint32_t *bucket_counter, const nv_bfloat162 (&packed_values)[N], uint32_t num_packed_values) {
+    void histogram_radix_msb(uint32_t *bucket_counter, const ppu_bfloat162 (&packed_values)[N], uint32_t num_packed_values) {
         uint32_t bucket_base = cute::cast_smem_ptr_to_uint(bucket_counter);
         CUTE_UNROLL
         for (uint32_t i = 0; i < N; i++) {
@@ -939,7 +939,7 @@ public:
     // `pivot_hi8` is the highest 8 bit of the DISTORTED pivot
     template<bool USE_CLUSTER_ADDRESSING, uint32_t N, uint32_t NUM_PACKED_VALUES_ALIGNMENT = 1>
     static __device__ __forceinline__
-    void histogram_radix_lsb_for_pivot_msb(uint32_t *bucket_counter, uint32_t pivot_hi8, const nv_bfloat162 (&packed_values)[N], uint32_t num_packed_values) {
+    void histogram_radix_lsb_for_pivot_msb(uint32_t *bucket_counter, uint32_t pivot_hi8, const ppu_bfloat162 (&packed_values)[N], uint32_t num_packed_values) {
         uint32_t bucket1_base = cute::cast_smem_ptr_to_uint(bucket_counter);
         // Every elements in the pivot bucket must have the same sign, so we can use this information to optimize instead of 
         bool bucket_negative = pivot_hi8 < 0x80;
@@ -977,11 +977,11 @@ public:
     // `num_packed_values` should be guaranteed to be aligned by `NUM_PACKED_VALUES_ALIGNMENT`
     template<uint32_t N, uint32_t NUM_PACKED_VALUES_ALIGNMENT = 1>
     static __device__ __forceinline__
-    CensusCounts get_census_counts(const nv_bfloat162 (&values)[N], uint32_t num_packed_values, uint32_t pivot_value_x2_bits) {
+    CensusCounts get_census_counts(const ppu_bfloat162 (&values)[N], uint32_t num_packed_values, uint32_t pivot_value_x2_bits) {
         static_assert(2 * N <= 256);    // Since we're going to use bf16 for accumulation
-        nv_bfloat162 gt_accum = {0.0f, 0.0f};
-        nv_bfloat162 eq_accum = {0.0f, 0.0f};
-        nv_bfloat162 nan_accum = {0.0f, 0.0f};
+        ppu_bfloat162 gt_accum = {0.0f, 0.0f};
+        ppu_bfloat162 eq_accum = {0.0f, 0.0f};
+        ppu_bfloat162 nan_accum = {0.0f, 0.0f};
         CUTE_UNROLL
         for (uint32_t i = 0; i < N; i++) {
             if (i % NUM_PACKED_VALUES_ALIGNMENT == 0 && i == num_packed_values) break;
@@ -1014,7 +1014,7 @@ public:
     void copy_selected_pairs_to_survivor(
         uint32_t &dst_ptr,  // The pointer to the new survivor buffer. May increase. Marked as uint32 since it's obtained from cast_smem_ptr_to_uint
         uint32_t &eq_quota, // The EQ quota of this thread. May decrease
-        nv_bfloat162 packed_values,
+        ppu_bfloat162 packed_values,
         uint32_t pivot_value_x2_bits,
         uint32_t src_ptr    // The pointer to the location of src. `src` contains 8B pairs in {index, value}
     ) {
@@ -1058,7 +1058,7 @@ public:
     void append_selected_pairs_from_registers(
         uint32_t &dst_ptr,
         uint32_t &eq_quota,
-        nv_bfloat162 packed_values,
+        ppu_bfloat162 packed_values,
         uint32_t pivot_value_x2_bits,
         uint32_t index0,
         uint32_t index1
@@ -1109,7 +1109,7 @@ public:
     // `num_my` should be guaranteed to be aligned by `NUM_PACKED_VALUES_ALIGNMENT`
     template<bool USE_CLUSTER_ADDRESSING, uint32_t N, uint32_t NUM_PACKED_VALUES_ALIGNMENT = 1>
     static __device__ __forceinline__
-    PivotAndQuota compute_pivot_and_quota(uint32_t topk, const nv_bfloat162 (&values)[N],
+    PivotAndQuota compute_pivot_and_quota(uint32_t topk, const ppu_bfloat162 (&values)[N],
                                        uint32_t num_values, uint32_t warp_idx, uint32_t lane_idx, SharedMemoryPlanBase &smem) {
         if (warp_idx == 0) {
             Base::template find_pivot_in_histogram<false>(smem, smem.reconstruct_bucket_counter[0], topk, lane_idx);
@@ -1248,7 +1248,7 @@ public:
                     }
                     __syncthreads();
                 }
-                alignas(16) nv_bfloat162 my_values[4 * NUM_128b_PER_THREAD_PER_ROUND];
+                alignas(16) ppu_bfloat162 my_values[4 * NUM_128b_PER_THREAD_PER_ROUND];
                 uint32_t num_my_values = 0;
                 CUTE_UNROLL
                 for (uint32_t k = 0; k < NUM_128b_PER_THREAD_PER_ROUND; ++k) {
@@ -1261,7 +1261,7 @@ public:
                 histogram_radix_msb<4 * NUM_128b_PER_THREAD_PER_ROUND, 4>(smem.reconstruct_bucket_counter[0], my_values, num_my_values);
             }
 
-            alignas(16) nv_bfloat162 init_values[NUM_UINT32_IN_INIT_WINDOW_PER_THREAD];
+            alignas(16) ppu_bfloat162 init_values[NUM_UINT32_IN_INIT_WINDOW_PER_THREAD];
             CUTE_UNROLL
             for (uint32_t j = 0; j < NUM_128b_INIT_PER_THREAD; ++j) {
                 if (j * NUM_ELEMS_PER_128b == num_my_elems) break;
@@ -1308,7 +1308,7 @@ public:
                     // fp32-subnormal FP-pipe int-add: index = base + element offset
                     uint32_t index0 = __float_as_uint(unit_base_f + __uint_as_float(i % 4 * 2));
                     uint32_t index1 = __float_as_uint(unit_base_f + __uint_as_float(i % 4 * 2 + 1));
-                    nv_bfloat162 cur_value = init_values[i];      // two bf16 payloads packed as bf16x2
+                    ppu_bfloat162 cur_value = init_values[i];      // two bf16 payloads packed as bf16x2
                     append_selected_pairs_from_registers<USE_CLUSTER_ADDRESSING>(out_ptr, eq_quota, cur_value, pivot_value_x2_bits, index0, index1);
                 }
             }
@@ -1351,7 +1351,7 @@ public:
                      : cute::cast_smem_ptr_to_uint(smem.incoming_topk_pairs + (2 * offset - MAX_TOPK));
             };
 
-            nv_bfloat162 values[NUM_UINT32_RECONSTRUCT_PER_THREAD];
+            ppu_bfloat162 values[NUM_UINT32_RECONSTRUCT_PER_THREAD];
             CUTE_UNROLL
             for (uint32_t m = 0; m < NUM_UINT32_RECONSTRUCT_PER_THREAD; m++) {
                 if (m == num_my_units) break;

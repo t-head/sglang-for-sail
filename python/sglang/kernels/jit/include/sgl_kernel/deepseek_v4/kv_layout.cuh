@@ -11,8 +11,8 @@
 #include <bit>
 #include <cstdint>
 #ifndef USE_ROCM
-#include <cuda_fp4.h>
-#include <cuda_fp8.h>
+#include <hggc_fp4.h>
+#include <hggc_fp8.h>
 #endif
 
 // Paged fp8 / fp4 KV cache layouts read by the d_qk = 512 sparse MLA decode
@@ -188,7 +188,7 @@ SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
   // the low byte of the pack's 16-bit storage, whether fp8x2_e4m3_t is an integer or HIP's fp8 pair
   const auto scale_bits = static_cast<uint8_t>(std::bit_cast<uint16_t>(fp8::pack_fp8(scale, scale)));
 #else
-  const __nv_fp8_e4m3 scale_e4m3{fminf(fmaxf(__fdiv_rn(amax, 6.0f), 0x1p-9f), 448.0f)};
+  const __hg_fp8_e4m3 scale_e4m3{fminf(fmaxf(__fdiv_rn(amax, 6.0f), 0x1p-9f), 448.0f)};
   const float scale = static_cast<float>(scale_e4m3);
   const uint8_t scale_bits = scale_e4m3.__x;
 #endif

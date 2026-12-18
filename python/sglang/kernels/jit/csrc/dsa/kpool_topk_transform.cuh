@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #ifndef USE_ROCM
-#include <cuda_fp16.h>
+#include <hggc_fp16.h>
 #else
 #include <hip/hip_fp16.h>
 #endif
@@ -362,7 +362,7 @@ void setup_kernel_smem_once(host::DebugInfo where = {}) {
 #if defined(__HIP_PLATFORM_AMD__)
     return ::hipFuncSetAttribute(fptr, ::hipFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
 #else
-    return ::cudaFuncSetAttribute(fptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
+    return ::hggcFuncSetAttribute(fptr, ::hggcFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
 #endif
   }();
   host::RuntimeDeviceCheck(result, where);

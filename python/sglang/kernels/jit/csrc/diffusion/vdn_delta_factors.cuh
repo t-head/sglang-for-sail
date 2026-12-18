@@ -68,7 +68,7 @@ SGL_DEVICE float2 f2(float a) {
 // packed fma: (a.x*b.x+c.x, a.y*b.y+c.y); one FFMA2 on sm_100+ (the first operand is a scalar
 // broadcast in SASS), two FFMA elsewhere.  Bitwise identical results either way.
 SGL_DEVICE float2 fma2(float2 a, float2 b, float2 c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 1000)
   return __ffma2_rn(a, b, c);
 #else
   return make_float2(fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y));
@@ -358,7 +358,7 @@ struct VdnDeltaFactorsKernel {
     const int dev_id = dev.device_id;
     CHECK_HOST(dev_id >= 0 && dev_id < 64) << "vdn_delta_factors: unexpected device id " << dev_id;
     if (!attr_set[dev_id]) {
-      CHECK_CUDA(cudaFuncSetAttribute(vdn_delta_factors_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kXsBytes))
+      CHECK_CUDA(hggcFuncSetAttribute(vdn_delta_factors_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, kXsBytes))
           << "vdn_delta_factors: cannot reserve " << kXsBytes << " bytes of dynamic shared memory";
       attr_set[dev_id] = true;
     }

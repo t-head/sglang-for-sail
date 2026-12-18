@@ -13,8 +13,8 @@
 #include <type_traits>
 
 #ifndef USE_ROCM
-#include <cuda_pipeline.h>
-#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#include <hggc_pipeline.h>
+#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
 #include <cuda/ptx>
 #endif
 #endif
@@ -63,7 +63,7 @@ SGL_DEVICE float per_token_quant_block_max(float value) {
   return value;
 }
 
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
 template <typename T, typename DST_DTYPE, int kVecSize>
 SGL_DEVICE void
 per_token_quant_store_fp32(const PerTokenQuantVector<T, kVecSize>& input_vec, float scale_inv, DST_DTYPE* output_arr) {
@@ -97,10 +97,10 @@ template <typename T, typename DST_DTYPE, int kVecSize>
 SGL_DEVICE void per_token_quant_store(
     const PerTokenQuantVector<T, kVecSize>& input_vec, float scale_inv, DST_DTYPE* token_output, int i) {
   alignas(16) DST_DTYPE output_arr[kVecSize];
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
   // SM89+ path: use cvt.rn.satfinite.e4m3x2 for packed 2-element conversion
   // satfinite automatically clamps, no manual fmaxf/fminf needed
-  if constexpr (std::is_same_v<T, __nv_half>) {
+  if constexpr (std::is_same_v<T, __half>) {
     // Tiny-magnitude rows (max < 448 / 65504) produce a scale_inv above the
     // fp16 finite range; converting it to fp16 yields inf, so 0 * inf = NaN.
     // Keep the packed fp16 fast path only when scale_inv is representable.
@@ -168,7 +168,7 @@ SGL_DEVICE void per_token_quant_store(
   }
 }
 
-#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDA_ARCH__ < 900
+#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890 && COMPATIBLE_ARCH < 900
 template <typename Dtype, bool trans>
 __device__ __forceinline__ void load_128b_aiu(
     void* smem_ptr,
@@ -203,7 +203,7 @@ __device__ __forceinline__ void load_128b_aiu(
 #endif
 
 // PPU 1.7 uses linear bulk AIU copies, completed by a per-warp mbarrier.
-#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
 __device__ __forceinline__ void load_token_aiu_bulk(void* dst, const void* src, uint32_t bytes, uint64_t* barrier) {
   namespace ptx = cuda::ptx;
   const int lane_id = threadIdx.x & (kPerTokenQuantWarpSize - 1);
@@ -346,7 +346,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
   const int warp_smem_stride = (hidden_dim * static_cast<int>(sizeof(T)) + 127) / 128 * 128;
   T* smem_buf = reinterpret_cast<T*>(smem_buffer + warp_id * warp_smem_stride);
 
-#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
   uint64_t* aiu_bar = nullptr;
   if constexpr (useAIU && sizeof(T) == 2) {
     // Static storage is accounted for by the compiler and occupancy API.
@@ -367,14 +367,14 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     // Use outer loop over num_vec_elems + inner unrolled loop (kCopiesPerVec is
     // compile-time: 2 for fp16/bf16, 4 for fp32) to enable full unrolling.
     const T* src = input + token_id * hidden_dim;
-#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
     if constexpr (useAIU && sizeof(T) == 2) {
       load_token_aiu_bulk(smem_buf, src, static_cast<uint32_t>(hidden_dim * sizeof(T)), aiu_bar);
     } else
 #endif
     {
       // hidden_dim x fp16 per warp
-#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDA_ARCH__ < 900
+#if defined(SGL_PER_TOKEN_QUANT_PPU) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890 && COMPATIBLE_ARCH < 900
       if constexpr (sizeof(T) == 2 and useAIU) {
         constexpr int AIU_CHUNK_SLISE_4 = 16 * 64;
         for (int aiu_cp_offset = 0; aiu_cp_offset < hidden_dim; aiu_cp_offset += AIU_CHUNK_SLISE_4) {
@@ -404,7 +404,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     //
     float warp_max_result;
 
-    if constexpr (std::is_same_v<T, __nv_half>) {
+    if constexpr (std::is_same_v<T, __half>) {
       // fp16 path: __habs2 + __hmax2 (SM53+)
       // Use outer loop over num_vec_elems + inner unrolled loop over kVecSize/2
       // to enable compile-time unrolling (kVecSize is a template constant).
@@ -432,7 +432,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
       warp_max_result = fmaxf(max_f2.x, max_f2.y);
 
 #if defined(SGL_PER_TOKEN_QUANT_PPU) || SGL_CUDA_ARCH >= 900
-    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    } else if constexpr (std::is_same_v<T, __ppu_bfloat16>) {
       // PPU / NVIDIA SM90+: packed bf16 absolute maximum via inline PTX.
       // Use outer loop over num_vec_elems + inner unrolled loop over kVecSize/2
       // to enable compile-time unrolling.
@@ -457,7 +457,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
       }
 
       // Final conversion to fp32
-      __nv_bfloat162 max_bf2 = *reinterpret_cast<__nv_bfloat162*>(&max_bits);
+      __ppu_bfloat162 max_bf2 = *reinterpret_cast<__ppu_bfloat162*>(&max_bits);
       warp_max_result = fmaxf(__bfloat162float(max_bf2.x), __bfloat162float(max_bf2.y));
 
 #endif
@@ -567,15 +567,15 @@ bool launch_per_token_quant_fp8_persistent(
     uint32_t sm_count) {
   const size_t stride = (static_cast<size_t>(hidden_dim) * sizeof(T) + 127) / 128 * 128;
   int max_smem = 0;
-  CHECK_CUDA(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device.device_id));
+  CHECK_CUDA(hggcDeviceGetAttribute(&max_smem, hggcDevAttrMaxSharedMemoryPerBlockOptin, device.device_id));
   int best_cta = 0, best_score = 0, best_blocks = 0;
   size_t best_smem = 0;
   auto consider = [&](auto kernel, int cta) {
     const size_t smem = stride * cta;
     if (smem > static_cast<size_t>(max_smem)) return;
-    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
-        cudaSuccess) {
-      (void)cudaGetLastError();
+    if (hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
+        hggcSuccess) {
+      (void)hggcGetLastError();
       return;
     }
     const int blocks = host::runtime::get_blocks_per_sm(kernel, cta * kPerTokenQuantWarpSize, smem);

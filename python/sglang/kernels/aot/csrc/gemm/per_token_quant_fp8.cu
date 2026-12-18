@@ -1,7 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_pipeline.h>
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <hggc_pipeline.h>
 
 #include <cmath>
 #include <flashinfer/vec_dtypes.cuh>
@@ -12,7 +12,7 @@
 static constexpr int kWarpSize = 32;
 static constexpr int DEFAULT_SHARED_MEM_THRESHOLD_KB = 48;  // Default shared memory quota in KB
 
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
 template <typename Dtype, bool trans>
 __device__ __forceinline__ void load_128b_aiu(
     void* smem_ptr,
@@ -135,10 +135,10 @@ __global__ void per_token_quant_fp8_kernel(
     }
 
     DST_DTYPE output_arr[kVecSize];
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
     // SM89+ path: use cvt.rn.satfinite.e4m3x2 for packed 2-element conversion
     // satfinite automatically clamps, no manual fmaxf/fminf needed
-    if constexpr (std::is_same_v<T, __nv_half>) {
+    if constexpr (std::is_same_v<T, __half>) {
       // Full fp16 path: mul.rn.f16x2 + cvt.rn.satfinite.e4m3x2.f16x2
       __half scale_inv_h = __float2half(scale_inv);
       uint32_t scale_inv_f16x2;
@@ -266,7 +266,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     // compile-time: 2 for fp16/bf16, 4 for fp32) to enable full unrolling.
     const T* src = input + token_id * hidden_dim;
     // hidden_dim x fp16 per warp
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
     if constexpr (sizeof(T) == 2 and useAIU) {
       constexpr int AIU_CHUNK_SLISE_4 = 16 * 64;
       for (int aiu_cp_offset = 0; aiu_cp_offset < hidden_dim; aiu_cp_offset += AIU_CHUNK_SLISE_4) {
@@ -296,7 +296,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     float warp_max_result;
 
 #if !defined(USE_ROCM)
-    if constexpr (std::is_same_v<T, __nv_half>) {
+    if constexpr (std::is_same_v<T, __half>) {
       // fp16 path: __habs2 + __hmax2 (SM53+)
       // Use outer loop over num_vec_elems + inner unrolled loop over kVecSize/2
       // to enable compile-time unrolling (kVecSize is a template constant).
@@ -323,7 +323,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
       float2 max_f2 = __half22float2(max_h2);
       warp_max_result = fmaxf(max_f2.x, max_f2.y);
 
-    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    } else if constexpr (std::is_same_v<T, __ppu_bfloat16>) {
       // bf16 path: abs.bf16x2 + max.bf16x2 via inline PTX (SM80+)
       // Use outer loop over num_vec_elems + inner unrolled loop over kVecSize/2
       // to enable compile-time unrolling.
@@ -348,7 +348,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
       }
 
       // Final conversion to fp32
-      __nv_bfloat162 max_bf2 = *reinterpret_cast<__nv_bfloat162*>(&max_bits);
+      __ppu_bfloat162 max_bf2 = *reinterpret_cast<__ppu_bfloat162*>(&max_bits);
       warp_max_result = fmaxf(__bfloat162float(max_bf2.x), __bfloat162float(max_bf2.y));
 
     } else {
@@ -395,9 +395,9 @@ __global__ void per_token_quant_fp8_persistent_kernel(
       }
 
       DST_DTYPE output_arr[kVecSize];
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
       // SM89+ path: use cvt.rn.satfinite.e4m3x2 for packed 2-element conversion
-      if constexpr (std::is_same_v<T, __nv_half>) {
+      if constexpr (std::is_same_v<T, __half>) {
         // Full fp16 path: mul.rn.f16x2 + cvt.rn.satfinite.e4m3x2.f16x2
         __half scale_inv_h = __float2half(scale_inv);
         uint32_t scale_inv_f16x2;
@@ -529,9 +529,9 @@ __global__ void per_token_quant_fp8_small_batch_kernel(
     input_vec.cast_load(token_input + i * kVecSize);
 
     DST_DTYPE output_arr[kVecSize];
-#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if !defined(USE_ROCM) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
     // SM89+ path: use cvt.rn.satfinite.e4m3x2 for packed 2-element conversion
-    if constexpr (std::is_same_v<T, __nv_half>) {
+    if constexpr (std::is_same_v<T, __half>) {
       // Full fp16 path: mul.rn.f16x2 + cvt.rn.satfinite.e4m3x2.f16x2
       __half scale_inv_h = __float2half(scale_inv);
       uint32_t scale_inv_f16x2;
@@ -614,7 +614,7 @@ static inline void launch_per_token_quant_fp8_warp_kernel(
     const dim3& grid,
     const dim3& block,
     size_t dynamicSmemSz,
-    cudaStream_t stream,
+    hggcStream_t stream,
     bool use_vec16,
     bool use_vec8,
     torch::Tensor input,
@@ -625,26 +625,26 @@ static inline void launch_per_token_quant_fp8_warp_kernel(
   const size_t smem_size = USE_SMEM ? dynamicSmemSz : 0;
 
   if (use_vec16) {
-    per_token_quant_fp8_kernel<scalar_t, __nv_fp8_e4m3, TOKENS_PER_CTA, 16, USE_SMEM>
+    per_token_quant_fp8_kernel<scalar_t, __hg_fp8_e4m3, TOKENS_PER_CTA, 16, USE_SMEM>
         <<<grid, block, smem_size, stream>>>(
             static_cast<const scalar_t*>(input.data_ptr()),
-            static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+            static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
             static_cast<float*>(output_s.data_ptr()),
             hidden_dim,
             num_tokens);
   } else if (use_vec8) {
-    per_token_quant_fp8_kernel<scalar_t, __nv_fp8_e4m3, TOKENS_PER_CTA, 8, USE_SMEM>
+    per_token_quant_fp8_kernel<scalar_t, __hg_fp8_e4m3, TOKENS_PER_CTA, 8, USE_SMEM>
         <<<grid, block, smem_size, stream>>>(
             static_cast<const scalar_t*>(input.data_ptr()),
-            static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+            static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
             static_cast<float*>(output_s.data_ptr()),
             hidden_dim,
             num_tokens);
   } else {
-    per_token_quant_fp8_kernel<scalar_t, __nv_fp8_e4m3, TOKENS_PER_CTA, 4, USE_SMEM>
+    per_token_quant_fp8_kernel<scalar_t, __hg_fp8_e4m3, TOKENS_PER_CTA, 4, USE_SMEM>
         <<<grid, block, smem_size, stream>>>(
             static_cast<const scalar_t*>(input.data_ptr()),
-            static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+            static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
             static_cast<float*>(output_s.data_ptr()),
             hidden_dim,
             num_tokens);
@@ -660,7 +660,7 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
   const int64_t hidden_dim = input_sizes[1];
   TORCH_CHECK(hidden_dim % 4 == 0, "Hidden dimension must be divisible by 4, but got ", hidden_dim);
 
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  hggcStream_t stream = at::cuda::getCurrentCUDAStream();
   const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   const int TOKENS_PER_CTA = 8;
   const bool use_warp_kernel = (num_tokens >= sm_count * 2 * TOKENS_PER_CTA);
@@ -715,15 +715,15 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
           switch (cta) {
             case 2:
               kfunc =
-                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 2, 16, true>);
+                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 2, 16, true>);
               break;
             case 4:
               kfunc =
-                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 4, 16, true>);
+                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 4, 16, true>);
               break;
             case 8:
               kfunc =
-                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 8, 16, true>);
+                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 8, 16, true>);
               break;
             default:
               continue;
@@ -732,31 +732,31 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
           switch (cta) {
             case 2:
               kfunc =
-                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 2, 16, false>);
+                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 2, 16, false>);
               break;
             case 4:
               kfunc =
-                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 4, 16, false>);
+                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 4, 16, false>);
               break;
             case 8:
               kfunc =
-                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 8, 16, false>);
+                  reinterpret_cast<void*>(per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 8, 16, false>);
               break;
             default:
               continue;
           }
         }
 
-        cudaError_t attr_err =
-            cudaFuncSetAttribute(kfunc, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        if (attr_err != cudaSuccess) {
+        hggcError_t attr_err =
+            hggcFuncSetAttribute(kfunc, hggcFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+        if (attr_err != hggcSuccess) {
           // Clear error state so subsequent CUDA calls are not affected
-          (void)cudaGetLastError();
+          (void)hggcGetLastError();
           continue;
         }
 
         int bpsm = 0;
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kfunc, threads, smem);
+        hggcOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kfunc, threads, smem);
         if (bpsm <= 0) continue;
 
         const int score = bpsm * cta;  // active warps per SM
@@ -776,28 +776,28 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
         if (useAIU) {
           switch (best_cta) {
             case 2:
-              per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 2, 16, true>
+              per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 2, 16, true>
                   <<<grid_size, 2 * kWarpSize, best_smem, stream>>>(
                       static_cast<const scalar_t*>(input.data_ptr()),
-                      static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+                      static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
                       static_cast<float*>(output_s.data_ptr()),
                       hidden_dim,
                       num_tokens);
               break;
             case 4:
-              per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 4, 16, true>
+              per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 4, 16, true>
                   <<<grid_size, 4 * kWarpSize, best_smem, stream>>>(
                       static_cast<const scalar_t*>(input.data_ptr()),
-                      static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+                      static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
                       static_cast<float*>(output_s.data_ptr()),
                       hidden_dim,
                       num_tokens);
               break;
             case 8:
-              per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 8, 16, true>
+              per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 8, 16, true>
                   <<<grid_size, 8 * kWarpSize, best_smem, stream>>>(
                       static_cast<const scalar_t*>(input.data_ptr()),
-                      static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+                      static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
                       static_cast<float*>(output_s.data_ptr()),
                       hidden_dim,
                       num_tokens);
@@ -806,28 +806,28 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
         } else {
           switch (best_cta) {
             case 2:
-              per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 2, 16, false>
+              per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 2, 16, false>
                   <<<grid_size, 2 * kWarpSize, best_smem, stream>>>(
                       static_cast<const scalar_t*>(input.data_ptr()),
-                      static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+                      static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
                       static_cast<float*>(output_s.data_ptr()),
                       hidden_dim,
                       num_tokens);
               break;
             case 4:
-              per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 4, 16, false>
+              per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 4, 16, false>
                   <<<grid_size, 4 * kWarpSize, best_smem, stream>>>(
                       static_cast<const scalar_t*>(input.data_ptr()),
-                      static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+                      static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
                       static_cast<float*>(output_s.data_ptr()),
                       hidden_dim,
                       num_tokens);
               break;
             case 8:
-              per_token_quant_fp8_persistent_kernel<scalar_t, __nv_fp8_e4m3, 8, 16, false>
+              per_token_quant_fp8_persistent_kernel<scalar_t, __hg_fp8_e4m3, 8, 16, false>
                   <<<grid_size, 8 * kWarpSize, best_smem, stream>>>(
                       static_cast<const scalar_t*>(input.data_ptr()),
-                      static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+                      static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
                       static_cast<float*>(output_s.data_ptr()),
                       hidden_dim,
                       num_tokens);
@@ -863,23 +863,23 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
       dim3 block(THREADS);
 
       if (use_vec16) {
-        per_token_quant_fp8_small_batch_kernel<scalar_t, __nv_fp8_e4m3, 16><<<grid, block, 0, stream>>>(
+        per_token_quant_fp8_small_batch_kernel<scalar_t, __hg_fp8_e4m3, 16><<<grid, block, 0, stream>>>(
             static_cast<const scalar_t*>(input.data_ptr()),
-            static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+            static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
             static_cast<float*>(output_s.data_ptr()),
             hidden_dim,
             num_tokens);
       } else if (use_vec8) {
-        per_token_quant_fp8_small_batch_kernel<scalar_t, __nv_fp8_e4m3, 8><<<grid, block, 0, stream>>>(
+        per_token_quant_fp8_small_batch_kernel<scalar_t, __hg_fp8_e4m3, 8><<<grid, block, 0, stream>>>(
             static_cast<const scalar_t*>(input.data_ptr()),
-            static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+            static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
             static_cast<float*>(output_s.data_ptr()),
             hidden_dim,
             num_tokens);
       } else {
-        per_token_quant_fp8_small_batch_kernel<scalar_t, __nv_fp8_e4m3, 4><<<grid, block, 0, stream>>>(
+        per_token_quant_fp8_small_batch_kernel<scalar_t, __hg_fp8_e4m3, 4><<<grid, block, 0, stream>>>(
             static_cast<const scalar_t*>(input.data_ptr()),
-            static_cast<__nv_fp8_e4m3*>(output_q.data_ptr()),
+            static_cast<__hg_fp8_e4m3*>(output_q.data_ptr()),
             static_cast<float*>(output_s.data_ptr()),
             hidden_dim,
             num_tokens);

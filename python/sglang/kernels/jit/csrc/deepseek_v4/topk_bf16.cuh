@@ -11,7 +11,7 @@
 #include <bit>
 #include <cfloat>
 #include <cstdint>
-#include <cuda_bf16.h>
+#include <hggc_bf16.h>
 
 namespace sglang {
 namespace {
@@ -21,7 +21,7 @@ constexpr uint32_t kTopKBlockSize = 512;
 constexpr uint32_t kSMEM = 16 * 1024 * sizeof(uint32_t);  // 64KB (bytes)
 
 struct TopK512BF16Params {
-  const __nv_bfloat16* __restrict__ scores;
+  const __ppu_bfloat16* __restrict__ scores;
   const int32_t* __restrict__ seq_lens;
   const int32_t* __restrict__ page_table;
   int32_t* __restrict__ page_indices;
@@ -134,7 +134,7 @@ struct RegisterTopKSmem {
 template <bool kIs2Pass>
 [[maybe_unused]]
 SGL_DEVICE void register_topk_bf16(
-    const __nv_bfloat16* __restrict__ scores, int32_t* __restrict__ indices, const uint32_t length, void* _smem) {
+    const __ppu_bfloat16* __restrict__ scores, int32_t* __restrict__ indices, const uint32_t length, void* _smem) {
   auto* smem = static_cast<RegisterTopKSmem*>(_smem);
   const auto tx = threadIdx.x;
   const auto lane_id = tx % 32;
@@ -368,7 +368,7 @@ SGL_DEVICE void register_topk_bf16(
 
 [[maybe_unused]]
 SGL_DEVICE void naive_transform_bf16(
-    const __nv_bfloat16* __restrict__,  // unused
+    const __ppu_bfloat16* __restrict__,  // unused
     const int32_t* __restrict__ page_table,
     int32_t* __restrict__ indices,
     int32_t* __restrict__ raw_indices,  // optional: output raw abs position indices
@@ -390,7 +390,7 @@ SGL_DEVICE void naive_transform_bf16(
 
 [[maybe_unused]]
 SGL_DEVICE void
-radix_topk_bf16(const __nv_bfloat16* __restrict__ input, int32_t* __restrict__ output, const uint32_t length) {
+radix_topk_bf16(const __ppu_bfloat16* __restrict__ input, int32_t* __restrict__ output, const uint32_t length) {
   constexpr uint32_t RADIX = 256;
   constexpr uint32_t BLOCK_SIZE = kTopKBlockSize;
   constexpr uint32_t SMEM_INPUT_SIZE = kSMEM / (2 * sizeof(int32_t));
@@ -620,7 +620,7 @@ void setup_kernel_smem_once(host::DebugInfo where = {}) {
   [[maybe_unused]]
   static const auto result = [] {
     const auto fptr = std::bit_cast<const void*>(f);
-    return ::cudaFuncSetAttribute(fptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
+    return ::hggcFuncSetAttribute(fptr, ::hggcFuncAttributeMaxDynamicSharedMemorySize, kMaxDynamicSMEM);
   }();
   host::RuntimeDeviceCheck(result, where);
 }
@@ -675,7 +675,7 @@ struct TopK512BF16Kernel {
     const auto page_bits = static_cast<uint32_t>(std::countr_zero(page_size));
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     const auto params = TopK512BF16Params{
-        .scores = static_cast<const __nv_bfloat16*>(scores.data_ptr()),
+        .scores = static_cast<const __ppu_bfloat16*>(scores.data_ptr()),
         .seq_lens = static_cast<int32_t*>(seq_lens.data_ptr()),
         .page_table = static_cast<int32_t*>(page_table.data_ptr()),
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),

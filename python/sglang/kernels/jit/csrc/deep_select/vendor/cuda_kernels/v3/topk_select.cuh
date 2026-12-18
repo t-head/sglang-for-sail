@@ -121,7 +121,7 @@ void run_topk_select_kernel(const TopkSelectArgs &args) {
     KU_ASSERT(args.sorted_value == Config::sorted_value, "Dispatch failure");
     KU_ASSERT(args.sorted_index == Config::sorted_index, "Dispatch failure");
     KU_ASSERT(args.return_value == Config::return_value, "Dispatch failure");
-    static_assert(cute::is_same_v<typename Config::ValueT, nv_bfloat16>);
+    static_assert(cute::is_same_v<typename Config::ValueT, ppu_bfloat16>);
     KU_ASSERT(args.vocab_size < MAX_VOCAB_SIZE, "`vocab_size` is too big");
 
     using Kernel = TopkSelectKernelBF16Normal<Config>;
@@ -131,7 +131,7 @@ void run_topk_select_kernel(const TopkSelectArgs &args) {
     auto kernel = topk_kernel<Kernel>;
     constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
     KU_ASSERT(smem_size * Kernel::TARGET_OCCUPANCY <= args.shared_memory_size_per_sm);
-    KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    KU_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
     KU_ASSERT(args.stride_input_batch % 8 == 0, "stride_input_batch must be 16B-aligned");
     typename Kernel::TmaParams tma_params = {Kernel::make_topk_tensor_map(args)};

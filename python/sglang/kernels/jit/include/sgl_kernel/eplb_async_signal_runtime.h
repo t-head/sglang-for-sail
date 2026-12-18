@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <cuda_runtime_api.h>
+#include <hggc_runtime_api.h>
 
 namespace sglang::eplb {
 
@@ -49,8 +49,8 @@ void wait_signal_for_gpu_stage_device(
     int* enabled,
     int64_t* h2d_done_flag,
     int64_t expected_h2d_generation,
-    cudaStream_t stream);
+    hggcStream_t stream);
 
-void set_signal_for_cpu_stage_device(EplbAsyncSignal* signal, cudaStream_t stream);
+void set_signal_for_cpu_stage_device(EplbAsyncSignal* signal, hggcStream_t stream);
 
 }  // namespace sglang::eplb

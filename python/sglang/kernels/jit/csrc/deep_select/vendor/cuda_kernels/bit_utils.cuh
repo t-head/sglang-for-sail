@@ -1,20 +1,20 @@
 #pragma once
 
 #include <cstdint>
-#include <cuda_bf16.h>
+#include <hggc_bf16.h>
 
 namespace topk_select_common {
 
 __device__ __forceinline__
-uint32_t bf16x2_to_u32(const nv_bfloat162 &v) {
-    static_assert(sizeof(nv_bfloat162) == sizeof(uint32_t));
+uint32_t bf16x2_to_u32(const ppu_bfloat162 &v) {
+    static_assert(sizeof(ppu_bfloat162) == sizeof(uint32_t));
     return *reinterpret_cast<const uint32_t *>(&v);
 }
 
 __device__ __forceinline__
-nv_bfloat162 u32_to_bf16x2(uint32_t u) {
-    static_assert(sizeof(nv_bfloat162) == sizeof(uint32_t));
-    nv_bfloat162 v;
+ppu_bfloat162 u32_to_bf16x2(uint32_t u) {
+    static_assert(sizeof(ppu_bfloat162) == sizeof(uint32_t));
+    ppu_bfloat162 v;
     *reinterpret_cast<uint32_t *>(&v) = u;
     return v;
 }

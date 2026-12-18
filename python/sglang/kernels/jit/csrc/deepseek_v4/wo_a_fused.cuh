@@ -31,10 +31,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
-#include <cuda.h>
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include <hggc.h>
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+#include <hggc_runtime.h>
 
 namespace sglang::device::ptx {
 
@@ -49,7 +49,7 @@ SGL_DEVICE void prefetch_tensormap(const void* tmap) {
 }
 
 SGL_DEVICE void
-cp_async_bulk_tensor_2d(uint32_t dst_smem, const CUtensorMap* tmap, int32_t x, int32_t y, uint64_t* bar) {
+cp_async_bulk_tensor_2d(uint32_t dst_smem, const HGtensorMap* tmap, int32_t x, int32_t y, uint64_t* bar) {
   asm volatile(
       "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
       " [%0], [%1, {%2, %3}], [%4];" ::"r"(dst_smem),
@@ -355,8 +355,8 @@ SGL_DEVICE void ue8m0_scale(float amax, uint32_t& sf, float& inv) {
 // which would cost one launch per layer on the decode critical path.
 template <typename Trait, typename PosT>
 __global__ void __cluster_dims__(Trait::kSplitK, 1, 1) __launch_bounds__(Trait::kThreads, 2) wo_a_fused_kernel(
-    const __grid_constant__ CUtensorMap w_map,
-    const __grid_constant__ CUtensorMap x_map,
+    const __grid_constant__ HGtensorMap w_map,
+    const __grid_constant__ HGtensorMap x_map,
     const float* __restrict__ freqs,     // [S, 64] fp32, (cos0, sin0, cos1, ...)
     const PosT* __restrict__ positions,  // [T] int32 or int64
     fp8_e4m3_t* __restrict__ q,          // [T, 2048], may be null
@@ -527,7 +527,7 @@ __global__ void __cluster_dims__(Trait::kSplitK, 1, 1) __launch_bounds__(Trait::
       for (int i = 0; i < kTokPerThread; ++i) {
         const uint32_t t = phase + i * kRopeWarps;
         if (t >= m) continue;
-        const auto p = reinterpret_cast<__nv_bfloat162*>(tile + kmajor_off(t, 2 * pair));
+        const auto p = reinterpret_cast<__ppu_bfloat162*>(tile + kmajor_off(t, 2 * pair));
         const float2 v = __bfloat1622float2(*p);
         const float2 f = rot[i];
         // (a + bi) * conj(c + di); rounded back to bf16 because the reference
@@ -657,28 +657,28 @@ __global__ void __cluster_dims__(Trait::kSplitK, 1, 1) __launch_bounds__(Trait::
 
 // `rows`/`row_stride_bytes` describe the outer axis; rows >= rows are out of
 // bounds and TMA zero-fills them, which is how tokens >= m get masked.
-inline CUtensorMap make_map(
+inline HGtensorMap make_map(
     const void* base, uint64_t cols, uint64_t rows, uint64_t row_stride_bytes, uint32_t box_cols, uint32_t box_rows) {
-  CUtensorMap map{};
+  HGtensorMap map{};
   uint64_t dim[2] = {cols, rows};
   uint64_t stride[1] = {row_stride_bytes};
   uint32_t box[2] = {box_cols, box_rows};
   uint32_t elem_stride[2] = {1, 1};
   // The only driver-API call in the file; there is no runtime-API tensor-map
   // encoder, so the module links `-lcuda` for it.
-  cuTensorMapEncodeTiled(
+  hgTensorMapEncodeTiled(
       &map,
-      CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+      HG_TENSOR_MAP_DATA_TYPE_BFLOAT16,
       2,
       const_cast<void*>(base),
       dim,
       stride,
       box,
       elem_stride,
-      CU_TENSOR_MAP_INTERLEAVE_NONE,
-      CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+      HG_TENSOR_MAP_INTERLEAVE_NONE,
+      HG_TENSOR_MAP_SWIZZLE_128B,
+      HG_TENSOR_MAP_L2_PROMOTION_L2_128B,
+      HG_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   return map;
 }
 
@@ -780,8 +780,8 @@ inline void wo_a_fused_run(
     using PosT = std::decay_t<decltype(*pos)>;
     constexpr auto kernel = wo_a_fused_kernel<Trait, PosT>;
     [[maybe_unused]] static const auto _ = [] {
-      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem)));
-      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+      CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem)));
+      CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributePreferredSharedMemoryCarveout, 100));
       return 0;
     }();
     LaunchKernel(kClusters * kSplitK, kThreads, device, sizeof(Smem))

@@ -1106,7 +1106,7 @@ struct TopKKernel {
             [[maybe_unused]]
             static const bool _ = [&kernel] {
               const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
-              CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+              CHECK_CUDA(::hggcFuncSetAttribute(kernel_ptr, ::hggcFuncAttributeNonPortableClusterSizeAllowed, 1));
               return true;
             }();
             return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)

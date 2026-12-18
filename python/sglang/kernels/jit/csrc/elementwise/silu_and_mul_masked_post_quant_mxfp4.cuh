@@ -11,8 +11,8 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include <hggc_bf16.h>
+#include <hggc_runtime.h>
 #include <limits>
 
 static_assert(sizeof(float) == 4, "bit-trick reciprocal assumes IEEE-754 binary32");
@@ -29,7 +29,7 @@ constexpr float kAbsmaxFloor = 1e-10f;
 constexpr int kBlocksYZTarget = 2048;
 
 struct alignas(16) SiluMulMxfp4Params {
-  const __nv_bfloat16* __restrict__ input;
+  const __ppu_bfloat16* __restrict__ input;
   uint8_t* __restrict__ output;
   uint8_t* __restrict__ output_scale;
   const int32_t* __restrict__ masked_m;
@@ -63,14 +63,14 @@ pack_4xe2m1x2(float q0, float q1, float q2, float q3, float q4, float q5, float 
 }
 
 template <bool kApplySwigluLimit>
-__device__ __forceinline__ __nv_bfloat162
-silu_and_mul(__nv_bfloat162 gate, __nv_bfloat162 up, float swiglu_limit, float* fp32_prod = nullptr) {
+__device__ __forceinline__ __ppu_bfloat162
+silu_and_mul(__ppu_bfloat162 gate, __ppu_bfloat162 up, float swiglu_limit, float* fp32_prod = nullptr) {
   if constexpr (kApplySwigluLimit) {
     // clamp in bf16 to match upstream sglang / DeepGEMM
-    const __nv_bfloat16 lim = __float2bfloat16_rn(swiglu_limit);
-    const __nv_bfloat16 nlim = __float2bfloat16_rn(-swiglu_limit);
-    const __nv_bfloat162 lim2 = __halves2bfloat162(lim, lim);
-    const __nv_bfloat162 nlim2 = __halves2bfloat162(nlim, nlim);
+    const __ppu_bfloat16 lim = __float2bfloat16_rn(swiglu_limit);
+    const __ppu_bfloat16 nlim = __float2bfloat16_rn(-swiglu_limit);
+    const __ppu_bfloat162 lim2 = __halves2bfloat162(lim, lim);
+    const __ppu_bfloat162 nlim2 = __halves2bfloat162(nlim, nlim);
     gate = __hmin2(gate, lim2);
     up = __hmin2(__hmax2(up, nlim2), lim2);
     const float g0 = __bfloat162float(__low2bfloat16(gate));
@@ -91,7 +91,7 @@ silu_and_mul(__nv_bfloat162 gate, __nv_bfloat162 up, float swiglu_limit, float* 
   const float g1 = __bfloat162float(__high2bfloat16(gate));
   const float silu0 = g0 * __ppu_sgmdf(g0);
   const float silu1 = g1 * __ppu_sgmdf(g1);
-  const __nv_bfloat162 silu = __floats2bfloat162_rn(silu0, silu1);
+  const __ppu_bfloat162 silu = __floats2bfloat162_rn(silu0, silu1);
   return __hmul2(up, silu);
 }
 
@@ -133,8 +133,8 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
   static_assert(kElemPerThread % 2 == 0, "bf16x2 path needs even elements per thread");
   static_assert(kStages >= 2 && kStages <= 4, "kStages in {2,3,4}");
 
-  __shared__ alignas(16) __nv_bfloat16 smem_gate[kStages][kThreadsPerBlock][kElemPerThread];
-  __shared__ alignas(16) __nv_bfloat16 smem_up[kStages][kThreadsPerBlock][kElemPerThread];
+  __shared__ alignas(16) __ppu_bfloat16 smem_gate[kStages][kThreadsPerBlock][kElemPerThread];
+  __shared__ alignas(16) __ppu_bfloat16 smem_up[kStages][kThreadsPerBlock][kElemPerThread];
 
   const int expert_id = kSwizzle ? blockIdx.x : blockIdx.z;
   const int token_block_id = blockIdx.y;
@@ -157,7 +157,7 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
   const int scale_pair_idx = group_index_in_full >> 1;
   const int scale_lo_hi = group_index_in_full & 1;
 
-  const __nv_bfloat16* in_e = params.input + expert_id * params.stride_input_e;
+  const __ppu_bfloat16* in_e = params.input + expert_id * params.stride_input_e;
   uint8_t* out_e = params.output + expert_id * params.stride_output_e;
   uint8_t* scl_e = params.output_scale + expert_id * params.stride_scale_e_bytes;
 
@@ -165,10 +165,10 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
 
   auto issue_token_load = [&](int stage, int t) {
     if (t < n_tokens) {
-      const __nv_bfloat16* row_base = in_e + t * params.stride_input_t;
+      const __ppu_bfloat16* row_base = in_e + t * params.stride_input_t;
       if constexpr (kIsFullBlock) {
-        const __nv_bfloat16* gate_ptr = row_base + thread_n_offset;
-        const __nv_bfloat16* up_ptr = row_base + params.N + thread_n_offset;
+        const __ppu_bfloat16* gate_ptr = row_base + thread_n_offset;
+        const __ppu_bfloat16* up_ptr = row_base + params.N + thread_n_offset;
         cp_async_16B(&smem_gate[stage][tid][0], gate_ptr);
         cp_async_16B(&smem_up[stage][tid][0], up_ptr);
       } else {
@@ -214,11 +214,11 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
     cp_async_wait_group<kStages - 1>();
     __syncthreads();
 
-    auto* gate_pairs = reinterpret_cast<__nv_bfloat162*>(&smem_gate[compute_stage][tid][0]);
-    auto* up_pairs = reinterpret_cast<__nv_bfloat162*>(&smem_up[compute_stage][tid][0]);
+    auto* gate_pairs = reinterpret_cast<__ppu_bfloat162*>(&smem_gate[compute_stage][tid][0]);
+    auto* up_pairs = reinterpret_cast<__ppu_bfloat162*>(&smem_up[compute_stage][tid][0]);
 
-    alignas(16) __nv_bfloat16 prod_bf16[kElemPerThread];
-    auto* prod_pairs = reinterpret_cast<__nv_bfloat162*>(prod_bf16);
+    alignas(16) __ppu_bfloat16 prod_bf16[kElemPerThread];
+    auto* prod_pairs = reinterpret_cast<__ppu_bfloat162*>(prod_bf16);
 
     float local_absmax;
     float fp32_prods[kPairsPerThread][2];
@@ -230,7 +230,7 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
         local_absmax = fmaxf(local_absmax, fmaxf(fabsf(fp32_prods[i][0]), fabsf(fp32_prods[i][1])));
       }
     } else {
-      __nv_bfloat162 absmax_v2 = __float2bfloat162_rn(0.0f);
+      __ppu_bfloat162 absmax_v2 = __float2bfloat162_rn(0.0f);
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
         prod_pairs[i] = silu_and_mul<kApplySwigluLimit>(gate_pairs[i], up_pairs[i], params.swiglu_limit);
@@ -253,8 +253,8 @@ __global__ __launch_bounds__(kBlockN / kElemPerThread, 1) void silu_and_mul_mask
         q[2 * i + 1] = fp32_prods[i][1] * quant_scale;
       }
     } else {
-      const __nv_bfloat162 quant_scale_v2 = __float2bfloat162_rn(quant_scale);
-      __nv_bfloat162 q_pairs_scaled[kPairsPerThread];
+      const __ppu_bfloat162 quant_scale_v2 = __float2bfloat162_rn(quant_scale);
+      __ppu_bfloat162 q_pairs_scaled[kPairsPerThread];
 #pragma unroll
       for (int i = 0; i < kPairsPerThread; ++i) {
         q_pairs_scaled[i] = __hmul2(prod_pairs[i], quant_scale_v2);
@@ -338,7 +338,7 @@ struct SiluMulMxfp4EP {
     constexpr int64_t scale_es = 2;
 
     const SiluMulMxfp4Params params = {
-        .input = static_cast<const __nv_bfloat16*>(input.data_ptr()),
+        .input = static_cast<const __ppu_bfloat16*>(input.data_ptr()),
         .output = static_cast<uint8_t*>(output.data_ptr()),
         .output_scale = static_cast<uint8_t*>(output_scale.data_ptr()),
         .masked_m = static_cast<const int32_t*>(masked_m.data_ptr()),
