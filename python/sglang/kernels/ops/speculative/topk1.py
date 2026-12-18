@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
 _DRAFT_TOPK1_BLOCK = 8192
 
 
@@ -160,3 +162,136 @@ def draft_topk1_argmax_only(next_token_logits: torch.Tensor):
         device=next_token_logits.device,
     )
     return draft_topk1_postprocess(next_token_logits, scratch_positions)
+
+
+@triton.jit
+def _draft_prob_max_tiles(
+    probs,
+    values,
+    indices,
+    WIDTH: tl.constexpr,
+    TILES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    cols = tile * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(probs + row * WIDTH + cols, cols < WIDTH, other=-float("inf"))
+    maximum = tl.max(x, 0)
+    # A softmax row containing NaNs is entirely NaN; torch.max returns index zero.
+    index = tl.min(tl.where((x == maximum) | (x != x), cols, 2147483647), 0)
+    slot = row * TILES + tile
+    tl.store(
+        values + slot,
+        tl.load(probs + row * WIDTH + index, index < WIDTH, other=-float("inf")),
+    )
+    tl.store(indices + slot, index)
+
+
+@triton.jit
+def _draft_prob_max_and_rotate(
+    values,
+    indices,
+    out_p,
+    out_i,
+    tokens,
+    starts,
+    lengths,
+    selected,
+    TILES: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROTATE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.arange(0, BLOCK)
+    v = tl.load(values + row * TILES + tile, tile < TILES, other=-float("inf"))
+    i = tl.load(indices + row * TILES + tile, tile < TILES, other=2147483647)
+    max_p = tl.max(v, 0)
+    index = tl.min(tl.where((v == max_p) | (v != v), i, 2147483647), 0)
+    tl.store(
+        out_p + row, tl.where(tl.max((v != v).to(tl.int32), 0), float("nan"), max_p)
+    )
+    tl.store(out_i + row, index)
+    if ROTATE > 0:
+        start = tl.load(starts + row)
+        length = tl.load(lengths + row)
+        col = tl.arange(0, ROTATE)
+        shift = col + 1 < length
+        next_ids = tl.load(tokens + start + col + 1, shift, other=0)
+        tl.debug_barrier()
+        tl.store(tokens + start + col, next_ids, shift)
+        tl.debug_barrier()
+        if length > 0:
+            tl.store(tokens + tl.load(selected + row), index)
+
+
+@cache_once
+def _step5_draft_softmax_module():
+    return load_jit(
+        "step5_draft_softmax_top1",
+        cuda_files=["speculative/step5_draft_top1.cuh"],
+        cuda_wrappers=[("run", "step5_draft::run")],
+    )
+
+
+def _step5_draft_softmax_top1(logits, rotation):
+    rows = logits.shape[0]
+    tiles = logits.new_empty((rows, 32, 4))
+    sums = logits.new_empty((rows, 32))
+    probs = logits.new_empty((rows, 1))
+    indices = torch.empty_like(probs, dtype=torch.int64)
+    buffers = rotation if rotation is not None else (indices,) * 4
+    _step5_draft_softmax_module().run(
+        logits, tiles, sums, probs, indices, *buffers, rotation is not None
+    )
+    return probs, indices
+
+
+def step5_draft_top1_ppu(logits, *, rotation=None):
+    """Preserve FP32 softmax ties and probabilities, optionally rotating the next draft input."""
+    # The exact sum follows this SAIL PyTorch build's 1024-lane FP32 softmax.
+    # Keep the probability-domain path for other builds and layouts.
+    if (
+        torch.version.git_version == "32d1fa953f5093e08a0cfb1d0591f91701626e4c"
+        and logits.shape[1] == 128815
+        and logits.shape[0] in (1, 2, 4, 8)
+        and logits.dtype == torch.float32
+        and logits.is_contiguous()
+        and (
+            rotation is None
+            or (
+                rotation[0].dtype == rotation[3].dtype == torch.int64
+                and rotation[1].dtype == rotation[2].dtype == torch.int32
+            )
+        )
+    ):
+        return _step5_draft_softmax_top1(logits, rotation)
+
+    probs = torch.softmax(logits, dim=-1)
+    rows, width = probs.shape
+    block = 2048
+    tiles = triton.cdiv(width, block)
+    values = probs.new_empty((rows, tiles))
+    indices = torch.empty_like(values, dtype=torch.int32)
+    out_p = probs.new_empty((rows, 1))
+    out_i = torch.empty_like(out_p, dtype=torch.int64)
+    _draft_prob_max_tiles[(rows, tiles)](
+        probs, values, indices, width, tiles, block, num_warps=4
+    )
+    tokens, starts, lengths, selected = (
+        rotation if rotation is not None else (out_i,) * 4
+    )
+    _draft_prob_max_and_rotate[(rows,)](
+        values,
+        indices,
+        out_p,
+        out_i,
+        tokens,
+        starts,
+        lengths,
+        selected,
+        tiles,
+        triton.next_power_of_2(tiles),
+        8 if rotation is not None else 0,
+        num_warps=1,
+    )
+    return out_p, out_i
