@@ -849,6 +849,11 @@ def fused_sigmoid_gating_delta_rule_update(
             t is None or t.dtype == torch.float32
             for t in (initial_state_source, intermediate_states_buffer)
         )
+        # PLA cannot write the (u, k, g) tuples consumed by lossless GDN
+        # commit. Returning its output would leave the state ring stale.
+        and u_states_buffer is None
+        and k_states_buffer is None
+        and g_states_buffer is None
         and not cache_ring
         and ring_indices is None
         and not match_cutedsl_decode
@@ -909,7 +914,7 @@ def fused_sigmoid_gating_delta_rule_update(
 
     if is_sail() and envs.SGLANG_SAIL_PLA_CUDA.get():
         print_info_once(
-            "PPU PLA does not support this ReplaySSM layout or state dtype; "
+            "PPU PLA does not support this state layout or dtype; "
             "using the Triton recurrent kernel."
         )
 
