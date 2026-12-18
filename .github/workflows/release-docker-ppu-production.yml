@@ -21,12 +21,12 @@ on:
           - runtime
           - framework
       SGLANG_VER_OR_URL:
-        description: "Optional override for sglang wheel: full .whl/.tar.gz URL or package version (empty uses PPU_ARTIFACTS default)"
+        description: "Optional override for sglang wheel: full .whl/.tar.gz URL or package version (empty keeps the version preinstalled in PPU_BASE_IMAGE)"
         required: false
         type: string
         default: ""
       SGL_KERNEL_VER_OR_URL:
-        description: "Optional override for sglang-kernel wheel: full .whl/.tar.gz URL or package version (empty uses PPU_ARTIFACTS default)"
+        description: "Optional override for sglang-kernel wheel: full .whl/.tar.gz URL or package version (empty keeps the version preinstalled in PPU_BASE_IMAGE)"
         required: false
         type: string
         default: ""
@@ -105,14 +105,16 @@ jobs:
             base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile | head -n 1)
           fi
 
-          if [[ "${base_image}" =~ :sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-(hggcrt[0-9]+)- ]]; then
-            sdk_version="${BASH_REMATCH[1]}"
-            runtime_tag="${BASH_REMATCH[2]}"
-          elif [[ "${base_image}" =~ -(hggcrt[0-9]+)-[^[:space:]]*-sdk([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ "${base_image}" =~ [:-](hggcrt[0-9]+)(-|$) ]]; then
             runtime_tag="${BASH_REMATCH[1]}"
-            sdk_version="${BASH_REMATCH[2]}"
           else
-            echo "::error::Cannot parse CUDA-Free SDK/runtime versions from PPU_BASE_IMAGE: ${base_image}"
+            echo "::error::Cannot parse CUDA-Free runtime from PPU_BASE_IMAGE: ${base_image}"
+            exit 1
+          fi
+          if [[ "${base_image}" =~ [:-]sdk([0-9]+\.[0-9]+\.[0-9]+)(-|$) ]]; then
+            sdk_version="${BASH_REMATCH[1]}"
+          else
+            echo "::error::Cannot parse SDK version from PPU_BASE_IMAGE: ${base_image}"
             exit 1
           fi
 

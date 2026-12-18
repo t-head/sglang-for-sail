@@ -117,17 +117,20 @@ jobs:
             base_image=$(sed -n 's/^ARG PPU_BASE_IMAGE=//p' docker/ppu.Dockerfile | head -n 1)
           fi
 
-          # Support both base image tag formats:
+          # Support all CUDA-Free base image tag formats, e.g.:
+          #   ...:1.0.0-pytorch2.13.0-ubuntu24.04-hggcrt3-py312-sdk2.2.1-202612150024
           #   ...:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
           #   ...:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2
-          if [[ "${base_image}" =~ :sdk([0-9]+\.[0-9]+\.[0-9]+)-[^[:space:]]*-(hggcrt[0-9]+)- ]]; then
-            sdk_version="${BASH_REMATCH[1]}"
-            runtime_tag="${BASH_REMATCH[2]}"
-          elif [[ "${base_image}" =~ -(hggcrt[0-9]+)-[^[:space:]]*-sdk([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ "${base_image}" =~ [:-](hggcrt[0-9]+)(-|$) ]]; then
             runtime_tag="${BASH_REMATCH[1]}"
-            sdk_version="${BASH_REMATCH[2]}"
           else
-            echo "::error::Cannot parse CUDA-Free SDK/runtime versions from PPU_BASE_IMAGE: ${base_image}"
+            echo "::error::Cannot parse CUDA-Free runtime from PPU_BASE_IMAGE: ${base_image}"
+            exit 1
+          fi
+          if [[ "${base_image}" =~ [:-]sdk([0-9]+\.[0-9]+\.[0-9]+)(-|$) ]]; then
+            sdk_version="${BASH_REMATCH[1]}"
+          else
+            echo "::error::Cannot parse SDK version from PPU_BASE_IMAGE: ${base_image}"
             exit 1
           fi
 
