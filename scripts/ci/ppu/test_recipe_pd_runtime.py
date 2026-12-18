@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Hardware-free tests of the existing runner's four-node PD extension."""
+"""Hardware-free tests of colocated and multi-node PD execution."""
 
 import contextlib
 import copy
@@ -8,25 +8,51 @@ import json
 import os
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
 import recipe_report
 import recipe_runner as runner
+from test_recipe_pd_config import (
+    GENERIC_POLICY,
+    POLICY,
+    RECIPE,
+    generic_2p1d_fixture,
+    generic_fixture,
+    generic_golden,
+    generic_pd_files,
+    resolve_generic_pd,
+)
 
 
 class Response(io.BytesIO):
     status = 200
 
 
+def runtime_fixture():
+    recipe, policy, _ = generic_2p1d_fixture()
+    stage = policy["tiers"]["e2e_perf"]["stages"][0]
+    stage["concurrencies"] = [4]
+    golden = generic_golden([stage])
+    rules = golden["performance"][stage["id"]]["metrics"]
+    rules["output_throughput"]["value"] = 320.0
+    rules["output_throughput_per_ppu"]["value"] = 10.0
+    for name, limit in (("ttft_mean_ms", 20.0), ("tpot_mean_ms", 5.0)):
+        rules[name].pop("tolerance_pct")
+        rules[name]["max_value"] = limit
+    return recipe, policy, golden
+
+
 def measurement(spec, count, concurrency):
     total = count * spec["output_length"]
-    duration = total / 12035.153699370714
+    duration = total / (100.0 if spec["output_length"] == 1 else 320.0)
     row = dict(
         backend="sglang",
         dataset_name="generated-shared-prefix",
@@ -69,18 +95,12 @@ class PDRuntimeTest(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         old_umask = os.umask(0o077)
         self.addCleanup(os.umask, old_umask)
-        self.policy_path = (
-            runner.REPO_ROOT / "test/ppu/policy/models/deepseek-v4.1-flash-1017.yaml"
-        )
-        self.policy = runner._load_yaml(self.policy_path)
-        self.config = runner.resolve_recipe(
-            runner.REPO_ROOT / self.policy["recipe"],
-            policy_path=self.policy_path,
-            tier="e2e_perf",
-            served_model_name=runner.MODEL,
-        )
-        self.stage = self.policy["tiers"]["e2e_perf"]["stages"][0]
-        self.addresses = {r: f"215.193.196.{11 + r}" for r in range(4)}
+        self.fixture = runtime_fixture()
+        self.config = resolve_generic_pd(self.fixture, served_model_name=runner.MODEL)
+        self.stage = self.config["stages"][0]
+        (self.concurrency,) = self.stage["concurrencies"]
+        self.addresses = {r: f"192.0.2.{11 + r}" for r in range(4)}
+        self.rendezvous = self.addresses[0] + ":29500"
         self.nics = self.root / "nics"
         self.nics.mkdir()
         for nic in ("mlx5_0", "mlx5_1", "other_0"):
@@ -95,7 +115,9 @@ class PDRuntimeTest(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        result_patch = patch.object(runner, "RESULTS", self.root)
+        results = self.root / "results"
+        results.mkdir()
+        result_patch = patch.object(runner, "RESULTS", results)
         result_patch.start()
         self.addCleanup(result_patch.stop)
 
@@ -174,6 +196,32 @@ class PDRuntimeTest(unittest.TestCase):
                 self.assertIn("127.0.0.1", os.environ["no_proxy"])
             self.assertNotIn("no_proxy", os.environ)
 
+    def test_colocated_1p1d_maps_each_roles_four_assigned_devices(self):
+        config = runner.resolve_recipe(
+            RECIPE, policy_path=POLICY, tier="e2e_perf", served_model_name=runner.MODEL
+        )
+        addresses = {0: self.addresses[0]}
+        with runner._pd_no_proxy(addresses.values()):
+            for name, visible, port, nccl in (
+                ("prefill", "7,6,5,4", "2000", "2020"),
+                ("decode", "3,2,1,0", "2256", "2276"),
+            ):
+                role = config["pd_config"]["roles"][name]
+                resolved = runner._pd_role_config(config, role, 0, addresses)
+                env, flags = resolved["server_env"], resolved["argv"][5:]
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], visible)
+                self.assertEqual(env["RANK"], "0")
+                self.assertEqual(env["NNODES"], "1")
+                self.assertEqual(env["SGLANG_HOST_IP"], addresses[0])
+                self.assertEqual(runner._flag_value(flags, "--port"), port)
+                self.assertEqual(runner._flag_value(flags, "--nccl-port"), nccl)
+                self.assertEqual(
+                    runner._flag_value(flags, "--disaggregation-ib-device"), "mlx5_1"
+                )
+                self.assertEqual("--disable-radix-cache" in flags, name == "decode")
+                for placeholder in ("{kv_ip}", "{kv_port}", "{ib_devices}"):
+                    self.assertFalse(any(placeholder in token for token in flags))
+
     def test_role_local_ranks_nics_and_assigned_devices(self):
         with runner._pd_no_proxy(self.addresses.values()):
             for role in self.config["pd_config"]["roles"].values():
@@ -203,7 +251,7 @@ class PDRuntimeTest(unittest.TestCase):
                         )
                         self.assertEqual(
                             runner._flag_value(flags, "--dist-init-addr"),
-                            self.addresses[2] + ":2040",
+                            self.addresses[2] + ":2023",
                         )
                     else:
                         self.assertIsNone(runner._flag_value(flags, "--nnodes"))
@@ -213,10 +261,32 @@ class PDRuntimeTest(unittest.TestCase):
             with patch.object(runner.socket, "socket") as factory:
                 factory.return_value.__enter__.return_value = sock
                 self.assertEqual(
-                    runner._pd_host_address(self.addresses[0] + ":2040"),
-                    self.addresses[1],
+                    runner._pd_host_address(self.rendezvous), self.addresses[1]
                 )
-                sock.connect.assert_called_once_with((self.addresses[0], 2040))
+                sock.connect.assert_called_once_with((self.addresses[0], 29500))
+            self.assertEqual(runner._pd_host_address(""), "10.0.0.99")
+            with (
+                patch.dict(os.environ, HOST_IP=""),
+                patch.object(runner.socket, "socket") as factory,
+                patch.object(
+                    runner.socket, "gethostbyname", return_value="127.0.1.1"
+                ) as hostname,
+            ):
+                route = factory.return_value.__enter__.return_value
+                route.getsockname.return_value = (self.addresses[1], 1234)
+                self.assertEqual(runner._pd_host_address(""), self.addresses[1])
+                route.connect.assert_called_once_with(("192.0.2.1", 9))
+                hostname.assert_not_called()
+            with (
+                patch.dict(os.environ, HOST_IP=""),
+                patch.object(runner.socket, "socket", side_effect=OSError),
+                patch.object(runner.socket, "gethostname", return_value="ppu-host"),
+                patch.object(
+                    runner.socket, "gethostbyname", return_value=self.addresses[0]
+                ) as resolve,
+            ):
+                self.assertEqual(runner._pd_host_address(""), self.addresses[0])
+                resolve.assert_called_once_with("ppu-host")
 
     def test_hca_list_modifiers_apply_to_every_entry(self):
         for nic in ("mlx5_2", "mlx5_20", "mlx5_10"):
@@ -256,7 +326,7 @@ class PDRuntimeTest(unittest.TestCase):
             spec = dict(
                 input_length=int(runner._flag_value(args, "--random-input-len")),
                 output_length=int(runner._flag_value(args, "--random-output-len")),
-                prefix_length=99328,
+                prefix_length=int(runner._flag_value(args, "--gsp-system-prompt-len")),
             )
             row = measurement(
                 spec, count, int(runner._flag_value(args, "--max-concurrency"))
@@ -276,12 +346,12 @@ class PDRuntimeTest(unittest.TestCase):
             ) as flush,
         ):
             samples = runner._pd_performance(
-                self.config, ["http://worker"], "http://router", lambda: None
+                self.config, {"prefill": "http://worker"}, "http://router", lambda: None
             )
         self.assertEqual(flush.call_count, 1)
         self.assertEqual(len(commands), 2)
         for (args, env), question, count, concurrency in zip(
-            commands, (0, 3072), (32, 1280), (1, 128)
+            commands, (0, 512), (2, 8), (1, 4)
         ):
             self.assertEqual(
                 runner._flag_value(args, "--gsp-question-len"), str(question)
@@ -302,26 +372,26 @@ class PDRuntimeTest(unittest.TestCase):
             samples[0]["metrics"]["output_throughput_per_ppu"],
             samples[0]["metrics"]["output_throughput"] / 32,
         )
-        row = measurement(self.stage["input"], 1280, 128)
+        spec, count = self.stage["input"], self.stage["request_count"]
+        row = measurement(spec, count, self.concurrency)
+        metric_args = (spec, self.concurrency, count, self.config["ppu_count"])
         for key, value in (
-            ("completed", 1279),
-            ("output_lens", [1023] * 1280),
-            ("errors", ["error"] * 1280),
+            ("completed", count - 1),
+            ("output_lens", [spec["output_length"] - 1] * count),
+            ("errors", ["error"] * count),
             ("duration", float("nan")),
             ("mean_tpot_ms", float("inf")),
             ("cache_report", {}),
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                runner._pd_bench_metrics(
-                    {**row, key: value}, self.stage["input"], 128, 1280, 32
-                )
+                runner._pd_bench_metrics({**row, key: value}, *metric_args)
         incomplete = {
             key: value
             for key, value in row.items()
             if key not in {"cache_report", "cached_tokens"}
         }
         with self.assertRaisesRegex(ValueError, "missing PD cache report"):
-            runner._pd_bench_metrics(incomplete, self.stage["input"], 128, 1280, 32)
+            runner._pd_bench_metrics(incomplete, *metric_args)
         for golden in (
             None,
             {},
@@ -330,7 +400,7 @@ class PDRuntimeTest(unittest.TestCase):
         ):
             cfg = {**self.config, "golden": golden}
             with self.assertRaises(ValueError):
-                runner._pd_performance(cfg, [], "http://router", lambda: None)
+                runner._pd_performance(cfg, {}, "http://router", lambda: None)
         cfg = copy.deepcopy(self.config)
         rules = cfg["golden"]["performance"][self.stage["id"]]["metrics"]
         rules["output_throughput"]["value"] *= 2
@@ -338,11 +408,210 @@ class PDRuntimeTest(unittest.TestCase):
             patch.object(runner, "bench", return_value=row),
             self.assertRaisesRegex(ValueError, "Golden gate"),
         ):
-            runner._pd_performance(cfg, [], "http://router", lambda: None)
+            runner._pd_performance(cfg, {}, "http://router", lambda: None)
+
+    def test_chat_calibrates_warms_and_measures_through_router(self):
+        cfg = copy.deepcopy(self.config)
+        stage = cfg["stages"][0]
+        stage["engine"] = "sglang_chat_bench"
+        baseline = cfg["golden"]["performance"][stage["id"]]
+        baseline["workload"]["engine"] = stage["engine"]
+        spec, prefix = stage["input"], stage["input"]["prefix_length"]
+        endpoints = {
+            name: f"http://{name}.worker" for name in cfg["pd_config"]["roles"]
+        }
+        prefill = next(
+            endpoints[name]
+            for name, role in cfg["pd_config"]["roles"].items()
+            if role["kind"] == "prefill"
+        )
+        router = "http://router"
+        events = []
+
+        def respond(request, **kwargs):
+            url = request.full_url
+            if url.endswith("/flush_cache"):
+                events.append(url)
+                return Response(b"Cache flushed.")
+            payload = json.loads(request.data)
+            self.assertEqual(payload["chat_template_kwargs"], {"thinking": False})
+            (message,) = payload["messages"]
+            self.assertEqual(message["role"], "user")
+            tokens = message["content"].split()
+            if url == prefill + "/tokenize":
+                return Response(
+                    json.dumps(dict(tokens=tokens, count=len(tokens))).encode()
+                )
+            self.assertEqual(url, router + "/v1/chat/completions")
+            self.assertTrue(payload["stream"] and payload["ignore_eos"])
+            self.assertEqual(payload["stream_options"], {"include_usage": True})
+            events.append(url)
+            usage = dict(
+                prompt_tokens=len(tokens),
+                completion_tokens=16,
+                prompt_tokens_details=dict(cached_tokens=prefix),
+            )
+            return Response(
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                + b"data: "
+                + json.dumps({"usage": usage}).encode()
+                + b"\n\ndata: [DONE]\n\n"
+            )
+
+        def launch(args, output, timeout, check, *, preserve_cache):
+            self.assertEqual(args[1:4], ["-I", "-B", "-c"])
+            worker = args.index("--chat-bench-worker")
+            base, tokenizer, shared, result, *shape = args[worker + 1 :]
+            seed, count, concurrency, inp, out, suffix_words = map(int, shape)
+            self.assertEqual((base, tokenizer), (router, cfg["resolved_tokenizer"]))
+            self.assertEqual(result, str(output))
+            self.assertEqual(len(Path(shared).read_text().split()), prefix + 32)
+            self.assertEqual((timeout, seed), (stage["timeout_s"], stage["seed"]))
+            self.assertTrue(preserve_cache)
+            events.append((inp, out, concurrency, count))
+            self.assertEqual(suffix_words == 0, out == 1)
+            row = measurement(
+                dict(input_length=inp, output_length=out, prefix_length=prefix),
+                count,
+                concurrency,
+            )
+            return {
+                **row,
+                "backend": "sglang-oai-chat",
+                "dataset_name": "calibrated-shared-chat-v1",
+            }
+
+        with (
+            patch.object(runner, "urlopen", side_effect=respond),
+            patch.object(runner, "_run_bench_command", side_effect=launch),
+            patch.object(runner, "bench") as native_bench,
+        ):
+            samples = runner._pd_performance(cfg, endpoints, router, lambda: None)
+        native_bench.assert_not_called()
+        self.assertEqual(
+            events,
+            [
+                router + "/v1/chat/completions",
+                *(url + "/flush_cache" for url in endpoints.values()),
+                (prefix + 32, 1, 1, stage["warmup_count"]),
+                router + "/v1/chat/completions",
+                (
+                    spec["input_length"],
+                    spec["output_length"],
+                    self.concurrency,
+                    stage["request_count"],
+                ),
+            ],
+        )
+        self.assertTrue(samples[0]["golden_passed"])
+        self.assertEqual(samples[0]["workload"], baseline["workload"])
+
+    def test_chat_cache_gate_rejects_one_miss_even_if_average_passes(self):
+        spec = self.stage["input"]
+        row = measurement(spec, 2, 2)
+        row.update(backend="sglang-oai-chat", dataset_name="calibrated-shared-chat-v1")
+        row["cached_tokens"][0] -= 64
+        row["cached_tokens"][1] += 64
+        with self.assertRaisesRegex(ValueError, "required cached prefix"):
+            runner._pd_bench_metrics(
+                row, spec, 2, 2, self.config["ppu_count"], chat=True
+            )
+
+    def test_chat_worker_requires_actual_usage_not_requested_lengths(self):
+        usage = {"prompt_tokens": 1024, "completion_tokens": 128}
+        valid = {**usage, "prompt_tokens_details": {"cached_tokens": 512}}
+        responses = [
+            (None, True, "text"),
+            ({**valid, "prompt_tokens": 1023}, True, "text"),
+            ({**valid, "completion_tokens": 127}, True, "text"),
+            (valid, False, "text"),
+            (valid, True, ""),
+            (usage, True, "text"),
+            (
+                {**usage, "prompt_tokens_details": {"cached_tokens": "512"}},
+                True,
+                "text",
+            ),
+            ({**usage, "prompt_tokens_details": {"cached_tokens": True}}, True, "text"),
+            ({**usage, "prompt_tokens_details": {"cached_tokens": 1025}}, True, "text"),
+            ({**usage, "prompt_tokens_details": {"cached_tokens": 0}}, True, "text"),
+            (valid, True, "text"),
+        ]
+        serving = SimpleNamespace(
+            get_tokenizer=Mock(),
+            set_global_args=Mock(),
+            random=Mock(),
+            np=Mock(),
+            _record_server_prompt_len=Mock(),
+        )
+
+        async def native_chat(response, pbar):
+            usage, stream_done, generated_text = response
+            result = SimpleNamespace(
+                success=True,
+                prompt_len=1024,
+                output_len=128,
+                cached_tokens=777,
+                stream_done=stream_done,
+                generated_text=generated_text,
+            )
+            if usage is not None:
+                serving._record_server_prompt_len({"usage": usage}, result)
+            return result
+
+        async def native_benchmark(**kwargs):
+            self.assertEqual(kwargs["api_url"], "http://router/v1/chat/completions")
+            self.assertEqual(kwargs["warmup_requests"], 0)
+            self.assertEqual(kwargs["max_concurrency"], 4)
+            self.assertEqual(
+                kwargs["extra_request_body"]["chat_template_kwargs"],
+                {"thinking": False},
+            )
+            self.assertEqual(len(kwargs["input_requests"]), 4)
+            self.assertEqual(kwargs["input_requests"][0].prompt[0]["role"], "user")
+            chat = serving.ASYNC_REQUEST_FUNCS[kwargs["backend"]]
+            results = [await chat(response) for response in responses]
+            self.assertEqual([r.success for r in results], [False] * 9 + [True, True])
+            self.assertEqual(
+                results[3].error,
+                "PD Chat response missing content or stream terminator",
+            )
+            self.assertEqual(results[4].error, results[3].error)
+            self.assertEqual(
+                results[5].error, "PD Chat response missing valid cached-token usage"
+            )
+            self.assertEqual([r.cached_tokens for r in results[-2:]], [0, 512])
+
+        serving.ASYNC_REQUEST_FUNCS = {"sglang-oai-chat": native_chat}
+        serving.benchmark = native_benchmark
+        shared = self.root / "chat-shared.txt"
+        shared.write_text("Synthetic reference material")
+        with patch.dict(
+            sys.modules,
+            {
+                "sglang": SimpleNamespace(),
+                "sglang.benchmark": SimpleNamespace(serving=serving),
+                "sglang.benchmark.datasets": SimpleNamespace(
+                    DatasetRow=SimpleNamespace
+                ),
+            },
+        ):
+            runner._pd_chat_worker(
+                "http://router",
+                "tokenizer",
+                str(shared),
+                "result.jsonl",
+                "42",
+                "4",
+                "4",
+                "1024",
+                "128",
+                "32",
+            )
 
     def test_bench_uses_configured_performance_seed(self):
         stage = {**self.stage, "seed": 43}
-        row = measurement(stage["input"], stage["request_count"], 128)
+        row = measurement(stage["input"], stage["request_count"], self.concurrency)
 
         def launch(args, **kwargs):
             self.assertEqual(runner._flag_value(args, "--seed"), "43")
@@ -358,7 +627,7 @@ class PDRuntimeTest(unittest.TestCase):
             runner.bench(
                 stage,
                 self.config,
-                128,
+                self.concurrency,
                 stage["request_count"],
                 "seed",
                 check=lambda: None,
@@ -367,16 +636,14 @@ class PDRuntimeTest(unittest.TestCase):
 
     def test_performance_absolute_mean_latency_boundaries(self):
         rules = self.config["golden"]["performance"][self.stage["id"]]["metrics"]
-        row = measurement(self.stage["input"], 1280, 128)
-        for metric, limit in (("ttft", 3000.0), ("tpot", 30.0)):
-            self.assertEqual(
-                rules[f"{metric}_mean_ms"],
-                dict(value=limit, direction="lower", unit="ms", tolerance_pct=0.0),
-            )
-            row[f"mean_{metric}_ms"] = limit
+        row = measurement(
+            self.stage["input"], self.stage["request_count"], self.concurrency
+        )
+        for metric in ("ttft", "tpot"):
+            row[f"mean_{metric}_ms"] = rules[f"{metric}_mean_ms"]["max_value"]
         with patch.object(runner, "bench", return_value=row):
             samples = runner._pd_performance(
-                self.config, [], "http://router", lambda: None
+                self.config, {}, "http://router", lambda: None
             )
         self.assertTrue(samples[0]["golden_passed"])
         for metric in ("ttft", "tpot"):
@@ -386,12 +653,12 @@ class PDRuntimeTest(unittest.TestCase):
                 patch.object(runner, "bench", return_value=changed),
                 self.assertRaisesRegex(ValueError, "Golden gate"),
             ):
-                runner._pd_performance(self.config, [], "http://router", lambda: None)
+                runner._pd_performance(self.config, {}, "http://router", lambda: None)
 
     def test_performance_executes_configured_samples_and_binds_workload(self):
         cfg = copy.deepcopy(self.config)
         stage = cfg["stages"][0]
-        stage.update(concurrencies=[1, 128], repeats=2, seed=43, timeout_s=1801)
+        stage.update(concurrencies=[1, 4], repeats=2, seed=43, timeout_s=1801)
         workload = {
             key: stage[key]
             for key in (
@@ -423,28 +690,27 @@ class PDRuntimeTest(unittest.TestCase):
             ) as flush,
         ):
             samples = runner._pd_performance(
-                cfg, ["http://worker"], "http://router", lambda: None
+                cfg, {"prefill": "http://worker"}, "http://router", lambda: None
             )
         self.assertEqual(flush.call_count, 4)
         self.assertEqual(
             [(s["concurrency"], s["repeat"]) for s in samples],
-            [(1, 1), (1, 2), (128, 1), (128, 2)],
+            [(1, 1), (1, 2), (4, 1), (4, 2)],
         )
         self.assertTrue(all(s["workload"] == workload for s in samples))
         self.assertEqual(len(calls), 8)
         self.assertEqual(len({call[2] for call in calls}), 8)
         self.assertTrue(all(call[3:] == (43, 1801) for call in calls))
-        for key, value in (("seed", 44), ("warmup_count", 33)):
+        for key, value in (("seed", 44), ("warmup_count", 3)):
             changed = copy.deepcopy(cfg)
             changed["stages"][0][key] = value
             with self.subTest(key=key), patch.object(runner, "bench") as run:
                 with self.assertRaisesRegex(ValueError, "Golden workload mismatch"):
-                    runner._pd_performance(changed, [], "http://router", lambda: None)
+                    runner._pd_performance(changed, {}, "http://router", lambda: None)
                 run.assert_not_called()
 
     def test_report_preserves_bounded_performance_workload_evidence(self):
         results = self.root / "results"
-        results.mkdir()
         output = self.root / "public.json"
         payload = {"outcome": "pass", "performance": [{"workload": self.stage}] * 32}
         text = json.dumps(payload)
@@ -457,7 +723,7 @@ class PDRuntimeTest(unittest.TestCase):
                 PPU_CI_ARTIFACT_DIR=str(self.root),
                 RECIPE_OUTCOME="success",
                 TIER="e2e_perf",
-                MODEL_KEY="deepseek-v4.1-flash-1017",
+                MODEL_KEY=GENERIC_POLICY.stem,
                 PPU_CI_SOURCE_SHA="a" * 40,
             ),
             patch.object(recipe_report, "retain"),
@@ -484,8 +750,8 @@ class PDRuntimeTest(unittest.TestCase):
                 runner.bench(
                     self.stage,
                     self.config,
-                    128,
-                    1280,
+                    self.concurrency,
+                    self.stage["request_count"],
                     failure,
                     timeout=0,
                     check=check,
@@ -518,6 +784,22 @@ class PDRuntimeTest(unittest.TestCase):
         def launch(args, **kwargs):
             self.assertEqual(kwargs["env"]["NO_PROXY"], kwargs["env"]["no_proxy"])
             self.assertIn(self.addresses[3], kwargs["env"]["no_proxy"])
+            if case == "ok" and args[4] == "sglang_router.launch_router":
+                self.assertEqual(
+                    [
+                        args[i + 1 : i + 3]
+                        for i, flag in enumerate(args)
+                        if flag == "--prefill"
+                    ],
+                    [
+                        [f"http://{self.addresses[0]}:2000", "2002"],
+                        [f"http://{self.addresses[1]}:2010", "2012"],
+                    ],
+                )
+                self.assertEqual(
+                    [args[i + 1] for i, flag in enumerate(args) if flag == "--decode"],
+                    [f"http://{self.addresses[2]}:2020"],
+                )
             process = Mock(poll=Mock(return_value=None))
             processes.append(process)
             events.append(("launch", args[4]))
@@ -589,7 +871,7 @@ class PDRuntimeTest(unittest.TestCase):
         ):
             if case == "ok":
                 result = runner._run_pd(
-                    config, 2, rank, barrier, self.addresses[0] + ":2040", poll_s=0.001
+                    config, 2, rank, barrier, self.rendezvous, poll_s=0.001
                 )
                 self.assertEqual(result["outcome"], "pass")
             else:
@@ -597,12 +879,7 @@ class PDRuntimeTest(unittest.TestCase):
                     (ValueError, RuntimeError, InterruptedError, TimeoutError)
                 ):
                     runner._run_pd(
-                        config,
-                        2,
-                        rank,
-                        barrier,
-                        self.addresses[0] + ":2040",
-                        poll_s=0.001,
+                        config, 2, rank, barrier, self.rendezvous, poll_s=0.001
                     )
         self.assertEqual(handlers, {sig: signal.getsignal(sig) for sig in handlers})
         self.assertEqual(sum(e[0] == "stop" for e in events), len(processes))
@@ -650,21 +927,21 @@ class PDRuntimeTest(unittest.TestCase):
         ranks = self.root / "ranks"
         ranks.mkdir()
         (ranks / "barrier").mkdir(mode=0o700)
-        results = self.root / "results"
-        results.mkdir()
         model = str(self.root / "snapshot")
         for rank in range(4):
             with (
+                self.subTest(rank=rank),
+                generic_pd_files(*self.fixture) as load,
+                patch.object(runner, "_load_yaml", load),
                 patch.dict(
                     os.environ,
                     PPU_CI_NNODES="4",
                     RECIPE_PPU_COUNT="8",
                     PPU_CI_NODE_RANK=str(rank),
                     PPU_CI_RANKS_DIR=str(ranks),
-                    PPU_CI_DIST_INIT_ADDR=self.addresses[0] + ":2040",
+                    PPU_CI_DIST_INIT_ADDR=self.rendezvous,
                     PPU_CI_BOARD="ZW-M890P",
                 ),
-                patch.object(runner, "RESULTS", results),
                 patch.object(
                     runner, "_resolve_gang_snapshot", return_value=(model, "a" * 40)
                 ) as snapshot,
@@ -672,7 +949,7 @@ class PDRuntimeTest(unittest.TestCase):
                     runner, "_run_pd", return_value={"outcome": "pass"}
                 ) as runtime,
             ):
-                runner.run(self.policy_path, "e2e_perf", 2)
+                runner.run(GENERIC_POLICY, "e2e_perf", 2)
                 self.assertEqual(snapshot.call_args.kwargs["nnodes"], 4)
                 self.assertEqual(snapshot.call_args.kwargs["node_rank"], rank)
                 cfg = runtime.call_args.args[0]
@@ -681,6 +958,98 @@ class PDRuntimeTest(unittest.TestCase):
                 for role in cfg["pd_config"]["roles"].values():
                     self.assertEqual(role["resolved"]["resolved_model"], model)
                     self.assertEqual(role["resolved"]["resolved_tokenizer"], model)
+
+    def test_configured_node_and_role_counts_complete_cleanup(self):
+        for nnodes in (1, 2, 6):
+            placements = (
+                None
+                if nnodes == 1
+                else [
+                    (
+                        "prefill" if rank < nnodes // 2 else "decode",
+                        [(rank, list(range(8)))],
+                    )
+                    for rank in range(nnodes)
+                ]
+            )
+            config = resolve_generic_pd(
+                generic_fixture(8, placements, nnodes), served_model_name=runner.MODEL
+            )
+            role_count = 2 if nnodes == 1 else nnodes
+            barrier = self.root / f"configured-{nnodes}"
+            barrier.mkdir(mode=0o700)
+            addresses = {r: f"192.0.2.{11 + r}" for r in range(nnodes)}
+            digest = config["config_digest"]
+
+            def peer_record(name, rank, **values):
+                runner._barrier_write(
+                    barrier, name, dict(rank=rank, config_digest=digest, **values)
+                )
+
+            for rank in range(1, nnodes):
+                peer_record(f"pd-node-{rank}.json", rank, host=addresses[rank])
+                peer_record(f"pd-launched-{rank}.json", rank, parser_checked=True)
+            original_write = runner._barrier_write
+            events, commands = [], []
+
+            def publish(root, name, payload):
+                original_write(root, name, payload)
+                events.append(name)
+                if name == "pd-measured.json":
+                    for rank in range(1, nnodes):
+                        original_write(
+                            root,
+                            f"pd-cleanup-ready-{rank}.json",
+                            dict(rank=rank, config_digest=digest, live=True),
+                        )
+                if name == "pd-cleanup.json":
+                    for rank in range(1, nnodes):
+                        original_write(
+                            root,
+                            f"exit-rank-{rank}.json",
+                            dict(rank=rank, config_digest=digest, exit_code=0),
+                        )
+
+            def launch(args, **kwargs):
+                commands.append((args, kwargs["env"]))
+                return Mock(poll=Mock(return_value=None))
+
+            with (
+                self.subTest(nnodes=nnodes),
+                patch.object(
+                    runner, "_pd_host_address", return_value=addresses[0]
+                ) as host_address,
+                patch.object(runner, "_build_sglang_serve_parser"),
+                patch.object(runner, "validate_flags_with_parser"),
+                patch.object(runner.subprocess, "Popen", side_effect=launch),
+                patch.object(runner.subprocess, "run"),
+                patch.object(
+                    runner,
+                    "_stop_process_group",
+                    side_effect=lambda p: (
+                        events.append("stop") or True,
+                        -signal.SIGTERM,
+                    ),
+                ),
+                patch.object(runner, "_pd_health", return_value=True) as health,
+                patch.object(runner, "_pd_performance", return_value=[]),
+                patch.object(runner, "_barrier_write", side_effect=publish),
+            ):
+                rendezvous = (
+                    "127.0.0.1:29500" if nnodes == 1 else addresses[0] + ":29500"
+                )
+                result = runner._run_pd(config, 0, 0, barrier, rendezvous, poll_s=0.001)
+            host_address.assert_called_once_with("" if nnodes == 1 else rendezvous)
+            self.assertEqual(result["outcome"], "pass")
+            self.assertIn(
+                ((f"http://{addresses[0]}:8008", role_count),),
+                [(c.args,) for c in health.call_args_list],
+            )
+            self.assertLess(events.index("stop"), events.index("rank0.done"))
+            if nnodes == 1:
+                self.assertEqual(commands[0][1]["CUDA_VISIBLE_DEVICES"], "7,6,5,4")
+                self.assertEqual(commands[1][1]["CUDA_VISIBLE_DEVICES"], "3,2,1,0")
+                self.assertEqual(len(commands), 3)
 
     def test_private_records_fail_closed(self):
         root = self.root
