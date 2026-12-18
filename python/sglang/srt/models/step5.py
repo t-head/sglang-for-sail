@@ -57,6 +57,7 @@ from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    get_embedding_tp_kwargs,
 )
 from sglang.srt.managers.mm_utils import pad_mm_tokens, prepare_mm_inputs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
@@ -600,7 +601,9 @@ class Step5Attention(nn.Module):
         self.is_dsa = config.layer_types[layer_id] == "full_attention"
         attn_tp_size = parallel.attn_tp_size
         if (
-            profile.num_heads % attn_tp_size
+            profile.provider_groups <= 0
+            or profile.index_num_heads % profile.provider_groups
+            or profile.num_heads % attn_tp_size
             or attn_tp_size % profile.num_kv_heads
             or attn_tp_size % profile.provider_groups
         ):
@@ -945,6 +948,7 @@ class Step5Model(nn.Module):
                 params_dtype=torch.bfloat16,
                 quant_config=None,
                 prefix=add_prefix("embed_tokens", prefix),
+                **get_embedding_tp_kwargs(),
             )
             if self.pp_group.is_first_rank
             else PPMissingLayer()
@@ -1065,6 +1069,7 @@ class Step5ForCausalLM(nn.Module):
                 params_dtype=torch.bfloat16,
                 quant_config=None,
                 prefix=add_prefix("lm_head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
             )
             if self.model.pp_group.is_last_rank
             else PPMissingLayer()

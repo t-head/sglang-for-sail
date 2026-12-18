@@ -29,8 +29,14 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
         raise ValueError("Step5 does not support PD disaggregation yet")
     if cfg.pp_size > 1 and algorithm is not None:
         raise ValueError("Step5 pipeline parallelism does not support MTP")
-    if cfg.attn_dp_size > 1:
-        raise ValueError("Step5 does not support attention data parallelism yet")
+    if cfg.attn_dp_size > 1 and (
+        cfg.tp_size % cfg.attn_dp_size
+        or cfg.attn_dp_size not in (2, 4)
+        or cfg.tp_size // cfg.attn_dp_size not in (4, 8)
+    ):
+        raise ValueError(
+            "Step5 attention data parallelism requires DP2 or DP4 with attention TP4 or TP8"
+        )
     if cfg.moe_a2a_backend != "none":
         raise ValueError("Step5 supports only --moe-a2a-backend none")
     if cfg.enable_eplb:

@@ -15,6 +15,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    get_embedding_tp_kwargs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
@@ -26,6 +27,7 @@ from sglang.srt.models.step5 import (
     final_norm_with_pre_norm,
 )
 from sglang.srt.models.utils import keeps_no_quant_config
+from sglang.srt.runtime_context import get_parallel
 
 _MTP_OWN_WEIGHTS = {
     "enorm.weight": "enorm.weight",
@@ -114,6 +116,7 @@ class Step5MTP(nn.Module):
             params_dtype=torch.bfloat16,
             quant_config=None,
             prefix=add_prefix("embed_tokens", prefix),
+            **get_embedding_tp_kwargs(),
         )
         self.enorm = Step5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
@@ -146,6 +149,7 @@ class Step5MTP(nn.Module):
             params_dtype=torch.bfloat16,
             quant_config=None,
             prefix=add_prefix("lm_head", prefix),
+            use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
         self._checkpoint_loaded = False

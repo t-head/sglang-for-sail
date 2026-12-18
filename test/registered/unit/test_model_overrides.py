@@ -1976,6 +1976,13 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
 
 class TestStep5Overrides(CustomTestCase):
+    def test_attention_dp_topologies(self):
+        for tp, dp in ((8, 2), (16, 2), (16, 4)):
+            self._overrides(tp_size=tp, attn_dp_size=dp)
+        for tp, dp in ((4, 2), (16, 3), (16, 8)):
+            with self.assertRaisesRegex(ValueError, "attention data parallelism"):
+                self._overrides(tp_size=tp, attn_dp_size=dp)
+
     def test_pipeline_stages(self):
         self._overrides(pp_size=2)
         with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
