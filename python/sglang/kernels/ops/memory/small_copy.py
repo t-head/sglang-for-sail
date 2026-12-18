@@ -3,10 +3,17 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(
-    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
-    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides"],
-)
+_ENCODE_MAX_INT = (1 << 27) - 1  # 16 * v + 3 must fit in signed int32.
+
+
+def _encode_tuple_int(v: int) -> int:
+    return 16 * int(v) + 3
+
+
+# Triton specializes tuple ints that equal 1 or are divisible by 16 even under
+# do_not_specialize. As in write_host_ints, 16 * v + 3 avoids both cases, and
+# shifting right by 4 recovers the original value.
+@triton.jit
 def _small_copy_kernel(
     sources,
     destinations,
@@ -21,14 +28,14 @@ def _small_copy_kernel(
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     for i in tl.static_range(len(BIT_WIDTHS)):
         if field == i:
-            src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
-            )
-            dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
-            )
+            size = sizes[i] >> 4
+            col = cols[i] >> 4
+            src_stride_0 = source_strides[i][0] >> 4
+            src_stride_1 = source_strides[i][1] >> 4
+            dst_stride_0 = dest_strides[i][0] >> 4
+            dst_stride_1 = dest_strides[i][1] >> 4
+            src_offset = offsets // col * src_stride_0 + offsets % col * src_stride_1
+            dst_offset = offsets // col * dst_stride_0 + offsets % col * dst_stride_1
             src = sources[i]
             dst = destinations[i]
             if BIT_WIDTHS[i] == 8:
@@ -43,8 +50,8 @@ def _small_copy_kernel(
             elif BIT_WIDTHS[i] == 64:
                 src = src.to(tl.pointer_type(tl.uint64))
                 dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            values = tl.load(src + src_offset, offsets < size, other=0)
+            tl.store(dst + dst_offset, values, offsets < size)
 
 
 def try_small_copy(dsts, srcs):
@@ -92,7 +99,14 @@ def try_small_copy(dsts, srcs):
         c = max(dst.shape[-1], 1)
         ds = dst.stride() if dst.ndim == 2 else (0, dst.stride(0))
         ss = src.stride() if src.ndim == 2 else (0, src.stride(0))
-        if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
+        if (
+            ss[0] < 0
+            or ss[1] < 0
+            or ds[0] < 0
+            or ds[1] <= 0
+            or max(n, c, *ss, *ds) > _ENCODE_MAX_INT
+            or (dst.ndim == 2 and ds[0] < c * ds[1])
+        ):
             return False
         sizes.append(n)
         cols.append(c)
@@ -126,10 +140,16 @@ def try_small_copy(dsts, srcs):
         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
             tuple(srcs),
             tuple(dsts),
-            tuple(sizes),
-            tuple(cols),
-            tuple(src_strides),
-            tuple(dst_strides),
+            tuple(_encode_tuple_int(v) for v in sizes),
+            tuple(_encode_tuple_int(v) for v in cols),
+            tuple(
+                (_encode_tuple_int(s0), _encode_tuple_int(s1))
+                for s0, s1 in src_strides
+            ),
+            tuple(
+                (_encode_tuple_int(d0), _encode_tuple_int(d1))
+                for d0, d1 in dst_strides
+            ),
             tuple(bit_widths),
             BLOCK=256,
         )
