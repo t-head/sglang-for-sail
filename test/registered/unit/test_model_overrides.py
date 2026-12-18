@@ -1976,6 +1976,11 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
 
 class TestStep5Overrides(CustomTestCase):
+    def test_pipeline_stages(self):
+        self._overrides(pp_size=2)
+        with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+            self._overrides(pp_size=2, speculative_algorithm="EAGLE")
+
     def _overrides(self, **options):
         from sglang.srt.arg_groups.model_overrides.step5 import _step5_overrides
 

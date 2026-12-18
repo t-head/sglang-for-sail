@@ -51,6 +51,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -59,7 +60,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.mm_utils import pad_mm_tokens, prepare_mm_inputs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -936,12 +937,17 @@ class Step5Model(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            params_dtype=torch.bfloat16,
-            quant_config=None,
-            prefix=add_prefix("embed_tokens", prefix),
+        self.pp_group = get_parallel().pp_group
+        self.embed_tokens = (
+            VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                prefix=add_prefix("embed_tokens", prefix),
+            )
+            if self.pp_group.is_first_rank
+            else PPMissingLayer()
         )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
@@ -954,8 +960,12 @@ class Step5Model(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(_step5_stage_facts, config),
         )
-        self.norm = Step5RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
+        self.norm = (
+            Step5RMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
+            )
+            if self.pp_group.is_last_rank
+            else PPMissingLayer()
         )
         self.feeds_mtp_draft = get_spec().speculative_algorithm is not None
 
@@ -968,13 +978,25 @@ class Step5Model(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        hidden_states = (
-            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
-        )
-        residual_batch.start(forward_batch)
+        pp_proxy_tensors: PPProxyTensors | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | PPProxyTensors:
+        if self.pp_group.is_first_rank:
+            hidden_states = (
+                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            )
+            residual_batch.start(forward_batch)
+        else:
+            if pp_proxy_tensors is None:
+                raise ValueError(
+                    "Step5 requires hidden states from the preceding pipeline stage"
+                )
+            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
+                pp_proxy_tensors, forward_batch
+            )
         for layer in self.layers[self.start_layer : self.end_layer]:
             hidden_states = layer(positions, hidden_states, forward_batch)
+        if not self.pp_group.is_last_rank:
+            return residual_batch.to_pp(hidden_states, forward_batch)
         return final_norm_with_pre_norm(
             hidden_states,
             forward_batch,
@@ -1036,12 +1058,16 @@ class Step5ForCausalLM(nn.Module):
         self.model = Step5Model(
             config, quant_config=quant_config, prefix=add_prefix("model", prefix)
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            params_dtype=torch.bfloat16,
-            quant_config=None,
-            prefix=add_prefix("lm_head", prefix),
+        self.lm_head = (
+            ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                params_dtype=torch.bfloat16,
+                quant_config=None,
+                prefix=add_prefix("lm_head", prefix),
+            )
+            if self.model.pp_group.is_last_rank
+            else PPMissingLayer()
         )
         self.logits_processor = LogitsProcessor(config)
         self._checkpoint_loaded = False
@@ -1067,10 +1093,18 @@ class Step5ForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
+        pp_proxy_tensors: PPProxyTensors | None = None,
     ):
-        hidden_states, hidden_states_before_norm = self.model(
-            input_ids, positions, forward_batch, input_embeds
+        result = self.model(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
+        if not self.model.pp_group.is_last_rank:
+            return result
+        hidden_states, hidden_states_before_norm = result
         return self.logits_processor(
             input_ids,
             hidden_states,
@@ -1115,9 +1149,13 @@ class Step5ForCausalLM(nn.Module):
             return True
         if name.endswith(".self_attn.ssmax_s"):
             return True
+        if name.startswith("model.embed_tokens."):
+            return not self.model.pp_group.is_first_rank
+        if name.startswith(("lm_head.", "model.norm.")):
+            return not self.model.pp_group.is_last_rank
         if not name.startswith("model.layers."):
             return False
-        return int(name.split(".")[2]) >= self.config.num_hidden_layers
+        return not self.start_layer <= int(name.split(".")[2]) < self.end_layer
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())
@@ -1181,7 +1219,10 @@ class Step5ForConditionalGeneration(nn.Module):
         )
         self.vision_model = None
         self.vit_large_projector = None
-        if not config.language_model_only:
+        if (
+            not config.language_model_only
+            and self.language_model.model.pp_group.is_first_rank
+        ):
             self.vision_model, self.vit_large_projector = build_step_vision_modules(
                 config, prefix=prefix
             )
@@ -1221,6 +1262,7 @@ class Step5ForConditionalGeneration(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
+        pp_proxy_tensors: PPProxyTensors | None = None,
     ):
         if self.vision_model is not None and forward_batch.contains_mm_inputs():
             mm_embeds = prepare_mm_inputs(
@@ -1249,7 +1291,13 @@ class Step5ForConditionalGeneration(nn.Module):
                             forward_batch.mm_input_embeds.dtype
                         )
                 input_embeds = mm_embeds
-        return self.language_model(input_ids, positions, forward_batch, input_embeds)
+        return self.language_model(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         vision_params = (
