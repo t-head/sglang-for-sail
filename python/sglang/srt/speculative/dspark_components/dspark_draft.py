@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import bisect
 import functools
 import logging
@@ -248,6 +250,7 @@ def _draft_step(
     hidden_states: Optional[torch.Tensor],
     state: Optional[torch.Tensor],
     precomputed_bias: Optional[torch.Tensor],
+    bias_cache=None,
     temperatures: torch.Tensor,
     noise: DraftNoise,
     step: int,
@@ -305,6 +308,7 @@ def _draft_step(
                 compact_out=compact_out,
                 step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
                 corrected_logits=corrected,
+                bias_cache=bias_cache,
             ),
             state,
         )
@@ -331,6 +335,9 @@ def _draft_step(
         **sharded,
     )
     return tokens, state
+
+
+_direct_w2_cache = os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_CACHE_CONSUMER", "1") == "1"
 
 
 def draft_markov_block(
@@ -397,10 +404,14 @@ def draft_markov_block(
     state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
         bias = first_bias if step == 0 else None
+        bias_cache = None
         if step > 0 and cached_bias is not None:
             cache, weight = cached_bias
             latent = markov_head.get_prev_embeddings(prev_tokens).to(weight.dtype)
-            bias, _ = cache.project(prev_tokens, latent, weight)
+            direct = _direct_w2_cache and compact_out is not None and force_topk == 1024
+            bias, cache_state = cache.project(prev_tokens, latent, weight, direct=direct)
+            if direct:
+                bias_cache = cache_state
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
@@ -408,6 +419,7 @@ def draft_markov_block(
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
             precomputed_bias=bias,
+            bias_cache=bias_cache,
             temperatures=step_temperatures,
             noise=noise,
             step=step,

@@ -48,6 +48,7 @@ def markov_sample_topk(
     compact_out: Optional[CompactDraftProbs] = None,
     step_dtype: Optional[torch.dtype] = None,
     corrected_logits: Optional[torch.Tensor] = None,
+    bias_cache=None,
 ) -> torch.Tensor:
     """Sample from a vocab-wide TopK, then truncate the temperature-scaled mass.
 
@@ -75,15 +76,24 @@ def markov_sample_topk(
                 device=base_logits.device,
                 dtype=step_dtype,
             )
-            _add_markov_bias[(base_logits.shape[0], triton.cdiv(width, 1024))](
-                base_logits,
-                bias,
-                corrected,
-                base_logits.stride(0),
-                bias.stride(0),
-                width,
-                1024,
-            )
+            tile = 1024
+            if bias_cache is not None:
+                cache, slots, miss = bias_cache
+                assert bias.stride(0) == cache.stride(0) == width
+                _add_cached_markov_bias[(base_logits.shape[0], triton.cdiv(width, tile))](
+                    base_logits, bias, cache, slots, miss, corrected,
+                    base_logits.stride(0), width, tile,
+                )
+            else:
+                _add_markov_bias[(base_logits.shape[0], triton.cdiv(width, tile))](
+                    base_logits,
+                    bias,
+                    corrected,
+                    base_logits.stride(0),
+                    bias.stride(0),
+                    width,
+                    tile,
+                )
         else:
             corrected = (base_logits[:, :width].float() + bias.float()).to(step_dtype)
     else:
@@ -197,6 +207,21 @@ def _add_markov_bias(
     base = tl.load(Base + row * BS + i, i < WIDTH, 0).to(tl.float32)
     bias = tl.load(Bias + row * WS + i, i < WIDTH, 0).to(tl.float32)
     tl.store(Out + row * WIDTH + i, base + bias, i < WIDTH)
+
+
+@triton.jit
+def _add_cached_markov_bias(Base, Bias, Cache, Slots, Miss, Out,
+                            BS: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(Slots + row)
+    if tl.load(Miss) == 0:
+        bias = tl.load(Cache + slot * WIDTH + i, i < WIDTH, 0)
+    else:
+        bias = tl.load(Bias + row * WIDTH + i, i < WIDTH, 0)
+        tl.store(Cache + tl.maximum(slot, 0) * WIDTH + i, bias, (i < WIDTH) & (slot >= 0))
+    base = tl.load(Base + row * BS + i, i < WIDTH, 0).to(tl.float32)
+    tl.store(Out + row * WIDTH + i, base + bias.to(tl.float32), i < WIDTH)
 
 
 @triton.jit

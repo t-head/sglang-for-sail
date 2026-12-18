@@ -113,13 +113,15 @@ class MarkovW2Cache:
         self.mapping.fill_(-1)
         self.cursor.zero_()
 
-    def project(self, tokens, activation, weight):
+    def project(self, tokens, activation, weight, *, direct=False):
         output = torch.empty((ROWS, VOCAB), dtype=torch.bfloat16, device=weight.device)
         slots = torch.empty((ROWS,), dtype=torch.int32, device=weight.device)
         missing = torch.empty((), dtype=torch.int32, device=weight.device)
         _resolve[(1,)](tokens, self.mapping, self.keys, self.cursor, slots, missing,
                       CAPACITY, num_warps=4)
         self.kernel.project(activation, weight, output, missing)
+        if direct:
+            return output, (self.rows, slots, missing)
         _serve_or_promote[(ROWS, triton.cdiv(VOCAB, 2048))](
             output, self.rows, slots, missing, VOCAB, 2048, num_warps=4,
         )
