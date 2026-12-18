@@ -21,6 +21,7 @@ from sglang.srt.configs.step5 import (
     step5_verify_tokens,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -357,6 +358,7 @@ class Step5IndexerMetadata(msgspec.Struct, frozen=True, kw_only=True):
     compression_enabled: torch.Tensor  # bool [R], input AND layer-ring admission
     compression_success: torch.Tensor  # bool [R], success (including inert padding)
     selection_workspace: Step5SelectionWorkspace
+    attention_scratch: dict = msgspec.field(default_factory=dict)
 
 
 def step5_last_query_position(
@@ -843,6 +845,69 @@ class Step5AttnBackend(AttentionBackend):
             )
         k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         packed, counts, lengths = index_selection
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_STEP5_ATTN_CUDA.get()
+            and self.region_size == 8
+            and self.forward_metadata is not None
+            and q.shape[0] > 0
+            and q.shape[1] in (4, 8, 16)
+            and q.shape[2:] == (192,)
+            and k_cache.shape == v_cache.shape
+            and k_cache.shape[1:] == (1, 192)
+            and k_cache.shape[0] % 64 == 0
+            and k_cache.dtype == v_cache.dtype == q.dtype == out.dtype == torch.bfloat16
+            and packed.shape == (q.shape[0], 513)
+            and all(
+                t.is_contiguous()
+                for t in (q, k_cache, v_cache, out, packed, counts, lengths)
+            )
+            and all(t.data_ptr() % 16 == 0 for t in (q, k_cache, v_cache, out))
+        ):
+            from sglang.kernels.ops.attention.step5 import attention_810e
+
+            scratch = self.forward_metadata.attention_scratch
+            mode = forward_batch.forward_mode
+            prefill = not (mode.is_decode() or mode.is_target_verify())
+            rows, heads, _ = q.shape
+            key = (rows, heads, prefill)
+            if attention_810e.is_810e(q.device):
+                if key not in scratch:
+                    partial, stats = attention_810e.allocate_splits(
+                        rows, heads, q.device, prefill=prefill
+                    )
+                    valid = (
+                        torch.empty_like(packed, dtype=torch.int32)
+                        if prefill
+                        else torch.full((1,), rows, dtype=torch.int32, device=q.device)
+                    )
+                    scratch[key] = (
+                        partial,
+                        stats,
+                        valid,
+                        q.new_empty((rows, heads), dtype=torch.float32),
+                    )
+                partial, stats, valid, lse = scratch[key]
+                if partial is not None and attention_810e.can_run(
+                    q, k_cache, v_cache, packed, out, lse
+                ):
+                    attention_810e.run_attention(
+                        q,
+                        k_cache,
+                        v_cache,
+                        packed,
+                        counts,
+                        lengths,
+                        valid,
+                        partial,
+                        stats,
+                        out,
+                        lse,
+                        layer.scaling,
+                        prefill=prefill,
+                    )
+                    return out
+
         return step5_dsa_sparse_attention(
             q,
             k_cache,
