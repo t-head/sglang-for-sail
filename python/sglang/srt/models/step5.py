@@ -357,7 +357,7 @@ class Step5Router(nn.Module):
         updater = get_global_expert_location_updater()
         if updater is not None:
             updater.set_current_layer_id(
-                self.topk.layer_id, is_nextn=self.topk.is_nextn
+                self.topk.layer_id, is_nextn=self.topk.is_draft
             )
             updater.wait_gpu_stage()
 
