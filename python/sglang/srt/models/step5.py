@@ -340,9 +340,18 @@ class Step5MoE(nn.Module):
             output_format=TopKOutputFormat.STANDARD,
             layer_id=layer_id,
         )
+        ignored = getattr(quant_config, "ignored_layers", None)
+        if ignored is None:
+            ignored = getattr(quant_config, "ignore", None) or []
         keep_bf16 = quant_config is None or is_layer_skipped(
-            add_prefix("experts.w13_weight", prefix), quant_config.ignored_layers
+            add_prefix("experts.w13_weight", prefix), ignored
         )
+        if quant_config is not None and keep_bf16 != is_layer_skipped(
+            add_prefix("experts.w2_weight", prefix), ignored
+        ):
+            raise ValueError(
+                "Step5 gate/up and down experts must have matching precision"
+            )
         self.experts = FusedMoE(
             num_experts=config.moe_num_experts,
             top_k=config.moe_top_k,
@@ -778,6 +787,9 @@ _EXPERT_PARAMS_MAPPING = (
     ("w13_weight_scale_inv", "gate_proj.weight_scale_inv", "w1"),
     ("w13_weight_scale_inv", "up_proj.weight_scale_inv", "w3"),
     ("w2_weight_scale_inv", "down_proj.weight_scale_inv", "w2"),
+    ("w13_weight_scale", "gate_proj.weight_scale", "w1"),
+    ("w13_weight_scale", "up_proj.weight_scale", "w3"),
+    ("w2_weight_scale", "down_proj.weight_scale", "w2"),
 )
 
 
