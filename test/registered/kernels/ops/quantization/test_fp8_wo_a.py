@@ -410,6 +410,79 @@ class TestDeepSeekV4FP8WoAFP32(CustomTestCase):
                             "fused inv_rope fp32 scales differ",
                         )
 
+    def test_fp32_bf16_nan_parity(self):
+        torch.manual_seed(19)
+        device = torch.device("cuda")
+        T, G, D = 7, 2, 1024
+        angles = torch.randn(128, 32, device=device)
+        freqs = torch.polar(torch.ones_like(angles), angles)
+        positions = torch.randint(128, (T,), device=device)
+        for strided in (False, True):
+            with self.subTest(strided=strided):
+                if strided:
+                    o = self._strided_tgd(T, G, D, torch.bfloat16, device)
+                else:
+                    o = (
+                        torch.randn(T, G, D, device=device, dtype=torch.float32) * 0.5
+                    ).to(torch.bfloat16)
+                # All-NaN group, mixed NaN/finite non-RoPE lanes, and NaN in RoPE tail.
+                o[0, 0, :_GROUP_SIZE] = float("nan")
+                o[2, 1, 130:132] = float("nan")
+                o[3, 0, 512 - 10] = float("nan")
+                o[6, 1, -1] = float("nan")
+
+                # Plain wo_a FP32 quant vs flat reference.
+                q, s = sglang_per_token_group_quant_fp8_dsv4_wo_a(o, scale_ue8m0=False)
+                q_ref, s_ref = sglang_per_token_group_quant_fp8(
+                    o.contiguous().view(T * G, D), _GROUP_SIZE
+                )
+                torch.cuda.synchronize()
+                q_ref = q_ref.view(T, G, D)
+                s_ref = s_ref.view(T, G, D // _GROUP_SIZE)
+                self.assertTrue(
+                    torch.equal(torch.isnan(q.float()), torch.isnan(o)),
+                    "wo_a fp32 quant did not preserve BF16 NaNs",
+                )
+                self.assertTrue(
+                    torch.equal(q.view(torch.int8), q_ref.view(torch.int8)),
+                    "wo_a fp32 NaN codes differ from flat reference",
+                )
+                self.assertTrue(
+                    torch.equal(s, s_ref),
+                    "wo_a fp32 scales with NaN differ from flat reference",
+                )
+
+                # Fused inverse RoPE + wo_a FP32 quant vs unfused inverse RoPE + flat quant.
+                ref = o.clone()
+                fused_rope_inplace(
+                    ref.view(T, G * (D // 512), 512)[..., -64:],
+                    None,
+                    freqs,
+                    positions=positions,
+                    inverse=True,
+                )
+                q_rope_ref, s_rope_ref = sglang_per_token_group_quant_fp8(
+                    ref.contiguous().view(T * G, D), _GROUP_SIZE
+                )
+                q_rope, s_rope = sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
+                    o, freqs, positions, scale_ue8m0=False
+                )
+                torch.cuda.synchronize()
+                q_rope_ref = q_rope_ref.view(T, G, D)
+                s_rope_ref = s_rope_ref.view(T, G, D // _GROUP_SIZE)
+                self.assertTrue(
+                    torch.equal(torch.isnan(q_rope.float()), torch.isnan(ref)),
+                    "fused inv_rope wo_a fp32 quant did not preserve BF16 NaNs",
+                )
+                self.assertTrue(
+                    torch.equal(q_rope.view(torch.int8), q_rope_ref.view(torch.int8)),
+                    "fused inv_rope wo_a fp32 NaN codes differ from unfused reference",
+                )
+                self.assertTrue(
+                    torch.equal(s_rope, s_rope_ref),
+                    "fused inv_rope wo_a fp32 scales with NaN differ from unfused reference",
+                )
+
     def test_fp32_fp8_einsum_parity_and_cuda_graph(self):
         try:
             import deep_gemm
@@ -418,13 +491,9 @@ class TestDeepSeekV4FP8WoAFP32(CustomTestCase):
 
         torch.manual_seed(23)
         device = torch.device("cuda")
-        T, G, D, R = 16, 2, 1024, 512
+        G, D, R = 2, 1024, 512
         angles = torch.randn(128, 32, device=device)
         freqs = torch.polar(torch.ones_like(angles), angles)
-        positions = torch.randint(128, (T,), device=device)
-        o = (torch.randn(T, G, D, device=device, dtype=torch.float32) * 0.5).to(
-            torch.bfloat16
-        )
         w = (torch.randn(G, R, D, device=device, dtype=torch.float32) * 0.25).to(
             fp8_dtype
         )
@@ -437,55 +506,66 @@ class TestDeepSeekV4FP8WoAFP32(CustomTestCase):
             * 0.01
         )
 
-        ref = o.clone()
-        fused_rope_inplace(
-            ref.view(T, G * (D // 512), 512)[..., -64:],
-            None,
-            freqs,
-            positions=positions,
-            inverse=True,
-        )
-        q_ref, s_ref = sglang_per_token_group_quant_fp8(
-            ref.contiguous().view(T * G, D), _GROUP_SIZE
-        )
-        out_ref = torch.empty(T, G, R, device=device, dtype=torch.bfloat16)
-        deep_gemm.fp8_einsum(
-            "bhr,hdr->bhd",
-            (q_ref.view(T, G, D), s_ref.view(T, G, D // _GROUP_SIZE)),
-            (w, ws),
-            out_ref,
-            recipe=(1, _GROUP_SIZE, _GROUP_SIZE),
-        )
+        # Exercise odd/unpadded decode token counts (T=1, 7) as well as 16B-aligned T=16.
+        for T in (1, 7, 16):
+            with self.subTest(T=T):
+                positions = torch.randint(128, (T,), device=device)
+                o = (torch.randn(T, G, D, device=device, dtype=torch.float32) * 0.5).to(
+                    torch.bfloat16
+                )
 
-        # Capture and replay inside a CUDA graph.
-        out = torch.empty_like(out_ref)
-        q_warm, s_warm = sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
-            o, freqs, positions, scale_ue8m0=False
-        )
-        deep_gemm.fp8_einsum(
-            "bhr,hdr->bhd",
-            (q_warm, s_warm),
-            (w, ws),
-            out,
-            recipe=(1, _GROUP_SIZE, _GROUP_SIZE),
-        )
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            q_g, s_g = sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
-                o, freqs, positions, scale_ue8m0=False
-            )
-            deep_gemm.fp8_einsum(
-                "bhr,hdr->bhd",
-                (q_g, s_g),
-                (w, ws),
-                out,
-                recipe=(1, _GROUP_SIZE, _GROUP_SIZE),
-            )
-        out.zero_()
-        g.replay()
-        torch.cuda.synchronize()
-        self.assertTrue(torch.equal(out, out_ref), "fp8_einsum graph output differs")
+                ref = o.clone()
+                fused_rope_inplace(
+                    ref.view(T, G * (D // 512), 512)[..., -64:],
+                    None,
+                    freqs,
+                    positions=positions,
+                    inverse=True,
+                )
+                q_ref, s_ref = sglang_per_token_group_quant_fp8(
+                    ref.contiguous().view(T * G, D), _GROUP_SIZE
+                )
+                out_ref = torch.empty(T, G, R, device=device, dtype=torch.bfloat16)
+                deep_gemm.fp8_einsum(
+                    "bhr,hdr->bhd",
+                    (q_ref.view(T, G, D), s_ref.view(T, G, D // _GROUP_SIZE)),
+                    (w, ws),
+                    out_ref,
+                    recipe=(1, _GROUP_SIZE, _GROUP_SIZE),
+                )
+
+                # Capture and replay inside a CUDA graph.
+                out = torch.empty_like(out_ref)
+                q_warm, s_warm = sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
+                    o, freqs, positions, scale_ue8m0=False
+                )
+                deep_gemm.fp8_einsum(
+                    "bhr,hdr->bhd",
+                    (q_warm, s_warm),
+                    (w, ws),
+                    out,
+                    recipe=(1, _GROUP_SIZE, _GROUP_SIZE),
+                )
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    q_g, s_g = sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope(
+                        o, freqs, positions, scale_ue8m0=False
+                    )
+                    deep_gemm.fp8_einsum(
+                        "bhr,hdr->bhd",
+                        (q_g, s_g),
+                        (w, ws),
+                        out,
+                        recipe=(1, _GROUP_SIZE, _GROUP_SIZE),
+                    )
+                out.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(
+                    torch.equal(out, out_ref),
+                    f"fp8_einsum graph output differs for T={T}",
+                )
 
 
 if __name__ == "__main__":

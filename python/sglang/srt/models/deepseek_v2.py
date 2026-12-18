@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, nullcontext
-from functools import cached_property
+from functools import cached_property, partial
 from typing import (
     Any,
     Callable,
@@ -146,8 +146,10 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
+    _deepgemm_block_fp8_supported,
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
     view_aiter_fused_rms_transposed_fp8_scale,
@@ -346,6 +348,37 @@ class DeepseekV2MLP(nn.Module):
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
 
+    def _can_use_sail_fused_down(
+        self, down_weight: torch.Tensor, output_dtype: torch.dtype
+    ) -> bool:
+        if (
+            not _is_sail
+            or not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            or down_weight.ndim != 2
+            or down_weight.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or self.down_proj.weight_scale_inv.ndim != 2
+        ):
+            return False
+        method = getattr(self.down_proj, "quant_method", None)
+        if not (
+            isinstance(method, Fp8LinearMethod)
+            and method.weight_block_size == [128, 128]
+            and getattr(method.quant_config, "activation_scheme", None) == "dynamic"
+            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+        ):
+            return False
+        backend = getattr(method, "w8a8_block_fp8_linear", None)
+        if isinstance(backend, partial):
+            if backend.args or set(backend.keywords) - {"act_scale_ue8m0"}:
+                return False
+            backend = backend.func
+        return (
+            backend is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and _deepgemm_block_fp8_supported(
+                down_weight.shape, method.weight_block_size, output_dtype
+            )
+        )
+
     def forward(
         self,
         x,
@@ -431,9 +464,6 @@ class DeepseekV2MLP(nn.Module):
         # Only valid when down_proj does NOT need an all-reduce and its weights
         # use 128x128 blockwise fp8 scales (weight_scale_inv).
         _down_weight = getattr(self.down_proj, "weight", None)
-        _down_block_size = getattr(
-            getattr(self.down_proj, "quant_method", None), "weight_block_size", None
-        )
         if (
             self.allow_fused_down
             and gate_up.dtype == torch.bfloat16
@@ -445,13 +475,7 @@ class DeepseekV2MLP(nn.Module):
             and hasattr(self.down_proj, "weight_scale_inv")
             and (
                 (self.swiglu_limit is not None and _down_weight.dtype == torch.uint8)
-                or (
-                    _is_sail
-                    and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-                    and _down_weight.dtype in (torch.uint8, torch.float8_e4m3fn)
-                    and _down_block_size == [128, 128]
-                    and self.down_proj.weight_scale_inv.ndim == 2
-                )
+                or self._can_use_sail_fused_down(_down_weight, gate_up.dtype)
             )
         ):
             M, N = gate_up.shape

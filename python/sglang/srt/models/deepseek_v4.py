@@ -1617,13 +1617,8 @@ class MQALayer(MqaAttentionBase):
             and isinstance(self.wo_a.quant_method, Fp8LinearMethod)
             and getattr(self.quant_config, "weight_block_size", None) == [128, 128]
         )
-        _enable_fused_invrope = (
-            envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.get()
-            if envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.is_set()
-            else _sail_block128_wo_a
-        )
         self.use_fused_rope_quant = (
-            _enable_fused_invrope
+            envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.get()
             and self.wo_a_fp8
             and (_FP8_WO_A_UE8M0 or _sail_block128_wo_a)
             and not _is_npu
@@ -3327,7 +3322,8 @@ class MQALayer(MqaAttentionBase):
                             )
                         )
                     elif (
-                        self.quant_config.weight_block_size == [128, 128]
+                        not torch.compiler.is_compiling()
+                        and self.quant_config.weight_block_size == [128, 128]
                         and (T * G <= 1024 or not o.is_contiguous())
                         and D % 128 == 0
                         and o.dtype in (torch.bfloat16, torch.float16)

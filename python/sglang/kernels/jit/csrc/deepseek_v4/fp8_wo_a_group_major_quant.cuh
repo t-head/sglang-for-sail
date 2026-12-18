@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <cuda_fp8.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -89,8 +90,15 @@ SGL_DEVICE void QuantizeWoAGroup(
   auto* output_buf_ptr = reinterpret_cast<fp8x2_e4m3_t*>(&output_buf);
 #pragma unroll
   for (uint32_t j = 0; j < INPUT_VEC_SIZE; j += 2) {
-    output_buf_ptr[j / 2] =
-        pack_fp8(static_cast<float>(input_vec[j]) * y_scale, static_cast<float>(input_vec[j + 1]) * y_scale);
+    const float v0 = static_cast<float>(input_vec[j]) * y_scale;
+    const float v1 = static_cast<float>(input_vec[j + 1]) * y_scale;
+    if constexpr (!kScaleUE8M0 && std::is_same_v<T, bf16_t>) {
+      // Match per_token_group_quant BF16 FP32-scale semantics: SATFINITE
+      // saturates finite/inf out-of-range values while preserving NaNs.
+      output_buf_ptr[j / 2] = fp8x2_e4m3_t{fp32x2_t{v0, v1}};
+    } else {
+      output_buf_ptr[j / 2] = pack_fp8(v0, v1);
+    }
   }
 
   *reinterpret_cast<int4*>(output_q + group_id * GROUP_SIZE + lane_id * INPUT_VEC_SIZE) = output_buf;

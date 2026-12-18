@@ -501,7 +501,13 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   for (uint32_t i = 0; i < 4; ++i) {
     const float scaled_val0 = results[2 * i + 0] * inv_scale;
     const float scaled_val1 = results[2 * i + 1] * inv_scale;
-    out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    if constexpr (!kScaleUE8M0 && !kApplySwigluLimit) {
+      // Match unfused BF16 quantization: direct SATFINITE conversion preserves
+      // NaNs instead of clamping them to +448 via pack_fp8.
+      out_vec[i] = fp8x2_e4m3_t{fp32x2_t{scaled_val0, scaled_val1}};
+    } else {
+      out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    }
   }
 
   PDLTriggerSecondary<kUsePDL>();
