@@ -23,7 +23,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     ReplicatedParallelGroup,
 )
-from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch, try_sail_bf16_linear
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.runtime_context import get_exec, get_lora, get_model
@@ -305,7 +305,9 @@ class Step5Indexer(nn.Module):
             ):
                 projected = bf16_gemm_dispatch(hidden_states, weight, None)
             else:
-                projected = F.linear(hidden_states, weight)
+                projected = try_sail_bf16_linear(hidden_states, weight)
+                if projected is None:
+                    projected = F.linear(hidden_states, weight)
             if fused_w:
                 index_weights = projected[:, qkz_width : qkz_width + self.num_heads]
             index_q, index_key, compression_logits = projected[:, :qkz_width].split(
