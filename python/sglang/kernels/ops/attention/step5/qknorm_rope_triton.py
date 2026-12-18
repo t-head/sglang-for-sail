@@ -20,14 +20,34 @@ K, the V copy, the head gate and the optional paged KV-cache scatter (``loc <
 0`` rows are skipped).
 """
 
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
 
-# Rows per Q program and tokens per K/V program; 16 rows of 192 BF16 keep a
-# program at ~6 KiB of traffic, enough to amortize its prologue.
-_BLOCK_Q = 16
-_BLOCK_KV = 16
+
+@cache
+def _is_m890(device: torch.device) -> bool:
+    return "M890" in torch.cuda.get_device_name(device)
+
+
+def _launch_config(
+    tokens: int, heads: int, rotary_half: int, store_cache: bool, is_m890: bool
+) -> tuple[int, int, int]:
+    if is_m890 and store_cache:
+        # Finer tiles expose more CTAs in multi-token decode. A single
+        # token still benefits from keeping all Q heads in the default tile.
+        if 1 < tokens <= 64 and tokens * heads <= 1024:
+            return 4, 1, 1
+        if tokens >= 512:
+            # Full-width rotary with H16 benefits from a smaller K/V tile.
+            # H8 full rotary and H4 partial rotary prefer a two-warp CTA.
+            if (rotary_half, heads) == (96, 16):
+                return 16, 8, 4
+            if (rotary_half, heads) in ((96, 8), (32, 4)):
+                return 8, 4, 2
+    return 16, 16, 4
 
 
 @triton.jit
@@ -138,16 +158,16 @@ def _qknorm_rope(
         # and Q is contiguous [T, HEADS * 192], so its output row is ``r``.
         r = pid.to(tl.int64) * BLOCK_Q + tl.arange(0, BLOCK_Q)
         rmask = r < tokens * HEADS
-        token = r // HEADS
+        q_token = r // HEADS
         head = r % HEADS
-        pos = tl.load(POS + token, mask=rmask, other=0).to(tl.int64)
+        q_pos = tl.load(POS + q_token, mask=rmask, other=0).to(tl.int64)
         _norm_rope_rows(
             QKV,
             QW,
             COS,
             SIN,
-            token * ROW_WIDTH + head * 192,
-            pos,
+            q_token * ROW_WIDTH + head * 192,
+            q_pos,
             rmask,
             Q,
             r * 192,
@@ -164,17 +184,17 @@ def _qknorm_rope(
     else:
         # K/V tokens. The gate and cache pointers are placeholders unless their
         # constexpr guards hold, so only the specialization touches them.
-        token = (pid - q_programs).to(tl.int64) * BLOCK_KV + tl.arange(0, BLOCK_KV)
-        tmask = token < tokens
-        pos = tl.load(POS + token, mask=tmask, other=0).to(tl.int64)
-        row = token * ROW_WIDTH
+        kv_token = (pid - q_programs).to(tl.int64) * BLOCK_KV + tl.arange(0, BLOCK_KV)
+        tmask = kv_token < tokens
+        kv_pos = tl.load(POS + kv_token, mask=tmask, other=0).to(tl.int64)
+        row = kv_token * ROW_WIDTH
         if STORE_CACHE:
-            loc = tl.load(LOC + token, mask=tmask, other=-1).to(tl.int64)
+            loc = tl.load(LOC + kv_token, mask=tmask, other=-1).to(tl.int64)
             cache_mask = tmask & (loc >= 0)
             cache_off = loc * 192
         else:
             cache_mask = tmask
-            cache_off = token * 192
+            cache_off = kv_token * 192
         # K head: norm + RoPE, written to the [T,192] K output and (optionally)
         # cache.
         _norm_rope_rows(
@@ -183,10 +203,10 @@ def _qknorm_rope(
             COS,
             SIN,
             row + HEADS * 192,
-            pos,
+            kv_pos,
             tmask,
             K,
-            token * 192,
+            kv_token * 192,
             KCACHE,
             cache_off,
             cache_mask,
@@ -206,7 +226,7 @@ def _qknorm_rope(
             mask=vm,
             other=0.0,
         )
-        tl.store(V + (token * 192)[:, None] + channel[None, :], v_raw, mask=vm)
+        tl.store(V + (kv_token * 192)[:, None] + channel[None, :], v_raw, mask=vm)
         if STORE_CACHE:
             tl.store(
                 VCACHE + cache_off[:, None] + channel[None, :],
@@ -221,7 +241,7 @@ def _qknorm_rope(
                 mask=gm,
                 other=0.0,
             )
-            tl.store(GATE + (token * HEADS)[:, None] + g[None, :], gate_val, mask=gm)
+            tl.store(GATE + (kv_token * HEADS)[:, None] + g[None, :], gate_val, mask=gm)
 
 
 def launch(
@@ -257,8 +277,11 @@ def launch(
     row_width = qkv.shape[1]
     rd = cos.shape[1]
     tail = 192 - 2 * rd
-    q_programs = triton.cdiv(tokens * heads, _BLOCK_Q)
-    kv_programs = triton.cdiv(tokens, _BLOCK_KV)
+    block_q, block_kv, warps = _launch_config(
+        tokens, heads, rd, store_cache, _is_m890(qkv.device)
+    )
+    q_programs = triton.cdiv(tokens * heads, block_q)
+    kv_programs = triton.cdiv(tokens, block_kv)
     _qknorm_rope[(q_programs + kv_programs,)](
         qkv,
         q_weight,
@@ -284,8 +307,8 @@ def launch(
         eps,
         gated,
         store_cache,
-        _BLOCK_Q,
-        _BLOCK_KV,
-        num_warps=4,
+        block_q,
+        block_kv,
+        num_warps=warps,
         enable_fp_fusion=False,
     )
