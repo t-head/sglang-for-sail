@@ -55,6 +55,7 @@ def try_prefill(
     if (
         heads not in (8, 16)
         or request_lengths is None
+        or torch.cuda.is_current_stream_capturing()
         or not _prefill_native_available(heads)
     ):
         return False

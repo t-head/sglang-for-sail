@@ -484,7 +484,10 @@ class Step5MoE(nn.Module):
             reduce_results=False,
             inplace=False,
             quant_config=quant_config,
-            quant_method=UnquantizedFusedMoEMethod(use_deep_gemm=self.bf16_deep_gemm)
+            quant_method=UnquantizedFusedMoEMethod(
+                use_deep_gemm=self.bf16_deep_gemm,
+                force_triton=is_sail() and not self.bf16_deep_gemm,
+            )
             if keep_bf16
             else None,
             gemm1_clamp_limit=config.swiglu_limits[layer_id],

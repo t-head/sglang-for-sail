@@ -1411,6 +1411,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self,
         use_flashinfer_trtllm_moe: bool = False,
         use_deep_gemm: bool = False,
+        force_triton: bool = False,
     ):
         super().__init__()
         # The configured MoE runner of the layer this method is built for.
@@ -1421,6 +1422,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self.with_bias = False
         self.use_flashinfer_trtllm_moe = use_flashinfer_trtllm_moe
         self.use_deep_gemm = use_deep_gemm
+        self.force_triton = force_triton
         if _use_aiter and _skip_aiter_unquant and get_moe_runner_backend().is_aiter():
             raise ValueError(
                 "--moe-runner-backend aiter is batch-size dependent and cannot be "
@@ -1913,7 +1915,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w2_kernel = NPUUnquantMoEMethod()
             moe_runner_config.layer = layer
             backend = MoeRunnerBackend.ASCEND
-        elif use_sail_deepgemm_for_auto and get_moe_runner_backend().is_auto():
+        elif (
+            not self.force_triton
+            and use_sail_deepgemm_for_auto
+            and get_moe_runner_backend().is_auto()
+        ):
             backend = MoeRunnerBackend.DEEP_GEMM
         else:
             backend = MoeRunnerBackend.TRITON
