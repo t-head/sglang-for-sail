@@ -78,15 +78,40 @@ def dequantize_k_cache_paged_dsv4(
         quant_k_cache: (num_pages, bytes_per_page_padded) uint8.
         page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
         page_size: number of tokens per page.
-        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
-            May be a slice of a larger workspace; the kernel uses out.stride(0)
-            so contiguous-along-dim-0 slices work.
+        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) destination.
+            A uniform FP8 cache also accepts E4M3 output. The kernel uses
+            out.stride(0), so non-overlapping slices with contiguous rows work.
         layout: the cache's :class:`KVLayout`.
 
     Returns:
-        (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
+        (num_tokens, 1, DIM_NOPE + DIM_ROPE) with the destination dtype.
     """
     layout = KVLayout.parse(layout)
+    if (
+        layout is KVLayout.UNIFORM_FP8
+        and out is not None
+        and out.dtype == torch.float8_e4m3fn
+    ):
+        assert quant_k_cache.is_contiguous()
+        assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
+        assert quant_k_cache.shape[1] == page_size * 512
+        if page_table_1_flattened.ndim != 1:
+            raise ValueError("E4M3 token IDs must be a 1-D tensor")
+        num_tokens = page_table_1_flattened.shape[0]
+        assert out.shape == (num_tokens, 1, 512)
+        if out.stride(2) != 1:
+            raise ValueError("E4M3 workspace rows must be contiguous")
+        if num_tokens > 1 and out.stride(0) < 512:
+            raise ValueError("E4M3 rows must not overlap")
+        if num_tokens:
+            _gather_uniform_fp8_to_e4m3[(num_tokens,)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                page_table_1_flattened.contiguous(),
+                out,
+                out.stride(0),
+                num_warps=4,
+            )
+        return out
     if layout is not KVLayout.V4:
         return dequantize_k_cache_paged_v41(
             quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
@@ -169,9 +194,28 @@ def dequantize_k_cache_paged_v41(
     """Dequantize a V4.1 paged cache (fp8 ``V41`` / ``V41_NEW`` or fp4 ``V41_FP4`` / ``V41_FP4_NEW``) for a list
     of token IDs into ``(num_tokens, 1, 512)`` bf16.
 
-    Bit-exact with the pure-torch dequantizer of these formats.
+    Bit-exact with the pure-torch dequantizer of these formats. Uniform FP8
+    caches use a unit scale and can be gathered directly into BF16.
     """
     layout = KVLayout.parse(layout)
+    if layout is KVLayout.UNIFORM_FP8:
+        assert quant_k_cache.is_contiguous()
+        assert quant_k_cache.shape[1] == page_size * 512
+        num_tokens = page_table_1_flattened.shape[0]
+        if out is None:
+            out = torch.empty(
+                (num_tokens, 1, 512), dtype=torch.bfloat16, device=quant_k_cache.device
+            )
+        assert out.shape == (num_tokens, 1, 512) and out.dtype == torch.bfloat16
+        if num_tokens:
+            _gather_uniform_fp8[(num_tokens,)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                page_table_1_flattened,
+                out,
+                out.stride(0),
+                num_warps=4,
+            )
+        return out
     assert layout.encoding in (KVLayout.V41, KVLayout.V41_FP4), layout
     if is_hip_runtime():
         supported = is_gfx95_supported()
@@ -378,6 +422,26 @@ def _dequantize_k_cache_paged_kernel(
         rope_data,
         mask=tmask[:, None],
     )
+
+
+@triton.jit(do_not_specialize=["STRIDE"])
+def _gather_uniform_fp8_to_e4m3(CACHE, IDS, OUT, STRIDE):
+    row = tl.program_id(0).to(tl.int64)
+    index = tl.load(IDS + row).to(tl.int64)
+    columns = tl.arange(0, 512)
+    value = tl.load(CACHE + index * 512 + columns)
+    # Preserve the old BF16 round-trip without materializing a BF16 workspace.
+    rounded = value.to(tl.bfloat16).to(OUT.type.element_ty)
+    tl.store(OUT + row * STRIDE + columns, rounded)
+
+
+@triton.jit
+def _gather_uniform_fp8(CACHE, IDS, OUT, STRIDE: tl.constexpr):
+    row = tl.program_id(0)
+    index = tl.load(IDS + row).to(tl.int64)
+    columns = tl.arange(0, 512)
+    value = tl.load(CACHE + index * 512 + columns)
+    tl.store(OUT + row * STRIDE + columns, value.to(tl.bfloat16))
 
 
 @triton.jit

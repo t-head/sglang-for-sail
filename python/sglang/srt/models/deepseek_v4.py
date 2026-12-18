@@ -1678,6 +1678,7 @@ class MQALayer(MqaAttentionBase):
             for param in (self.wq_b.weight, self.wq_b.weight_scale):
                 param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
             self.mega_wq_b_permuted = True
+            self._prepare_native_q_projection()
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:
             # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
@@ -1716,6 +1717,42 @@ class MQALayer(MqaAttentionBase):
             and backend is not None
             and (backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl())
         )
+
+    def _prepare_native_q_projection(self) -> None:
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            supports_native_fp8_rotated_query,
+        )
+
+        layer = self.wq_b
+        if (
+            not envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            or self.q_head_norm
+            or self.n_local_heads != 64
+            or self.head_dim != 512
+            or self.attn_tp_size != 1
+            or self.qk_rope_head_dim != 64
+            or self.compress_ratio not in (0, 1, 2)
+            or layer.params_dtype != torch.bfloat16
+            or layer.bias is not None
+            or get_device_sm() != 89
+            or layer.weight.shape != (32768, 1280)
+            or not layer.weight.is_contiguous()
+            or layer.weight.dtype != torch.float8_e4m3fn
+            or layer.weight_scale.shape != (32768, 1)
+            or not supports_native_fp8_rotated_query()
+        ):
+            return
+        import deep_gemm
+
+        prepare = getattr(deep_gemm, "prepare_q_b_packet_weights", None)
+        project = getattr(deep_gemm, "fp8_gemm_nt_q_b", None)
+        if prepare is not None and project is not None:
+            # Both BF16 and rotated E4M3 projectors consume this one weight
+            # representation. Transposition during quant-method setup is a view.
+            weight, scale = prepare(layer.weight.data, layer.weight_scale.data)
+            layer.weight.data.copy_(weight)
+            layer.weight_scale.data.copy_(scale)
+            layer.mega_q_b_project = project
 
     def _wq_b_is_ppu_per_channel_fp8(self) -> bool:
         # setup_mega_attention runs from model.load_weights before the linear
@@ -1987,7 +2024,27 @@ class MQALayer(MqaAttentionBase):
         q: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
+        attn_backend=None,
     ) -> torch.Tensor:
+        if (
+            getattr(self.wq_b, "mega_q_b_project", None) is not None
+            and not is_in_breakable_cuda_graph()
+        ):
+            data = q[0] if isinstance(q, tuple) else q
+            get_positions = getattr(attn_backend, "native_q_projection_positions", None)
+            rotary_positions = (
+                get_positions(
+                    forward_batch, self.layer_id, self.compress_ratio, data.shape[0]
+                )
+                if get_positions is not None
+                else None
+            )
+            if rotary_positions is not None:
+                q8 = self.wq_b.quant_method.project_mega_q(
+                    self.wq_b, q, rotary_positions, self.mega_cos_sin_cache
+                )
+                return q8.view(-1, self.n_local_heads, self.head_dim)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
@@ -2143,7 +2200,7 @@ class MQALayer(MqaAttentionBase):
                     x, forward_batch, self.layer_id, self.compressor
                 )
 
-        q = self._compute_q_b(q_for_wqb, positions, q_out)
+        q = self._compute_q_b(q_for_wqb, positions, q_out, forward_batch, attn_backend)
         current_stream.wait_stream(stream_kv)
         current_stream.wait_stream(stream_compressor)
         current_stream.wait_stream(stream_indexer)
@@ -2192,7 +2249,7 @@ class MQALayer(MqaAttentionBase):
         if self.indexer is not None:
             stream_sources.wait_stream(current_stream)
 
-        q = self._compute_q_b(q_for_wqb, positions, q_out)
+        q = self._compute_q_b(q_for_wqb, positions, q_out, forward_batch, attn_backend)
         if self.indexer is not None:
             # Forked above, right after q_lora; recorded here, after the Q chain.
             # TP-row-sharded index scoring all-gathers on stream_sources. Until
@@ -2415,7 +2472,9 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-            q = self._compute_q_b(q_for_wqb, positions, q_out)
+            q = self._compute_q_b(
+                q_for_wqb, positions, q_out, forward_batch, attn_backend
+            )
             self._compute_kv_to_cache(
                 x_linear, positions, forward_batch, attn_backend, qkv_a=qkv_a
             )
@@ -2690,7 +2749,9 @@ class MQALayer(MqaAttentionBase):
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
                 )
             else:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                q = self._compute_q_b(
+                    q_for_wqb, positions, q_out, forward_batch, attn_backend
+                )
                 fuse_q_rope = False
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
