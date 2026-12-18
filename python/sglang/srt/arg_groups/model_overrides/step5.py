@@ -54,6 +54,9 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
 
 def _moe_runner_backend(cfg: Any) -> str:
     if cfg.moe_runner_backend == "auto":
+        if get_platform().is_sail and get_platform().device_sm == 80:
+            # Leave the decision to each expert layer on ZW810E.
+            return "auto"
         return "flashinfer_trtllm_routed" if get_platform().is_sm100 else "triton"
     if cfg.moe_runner_backend not in ("triton", "flashinfer_trtllm_routed"):
         raise ValueError(

@@ -1713,6 +1713,7 @@ class Envs:
     SGLANG_SAIL_USE_DEEPSELECT = EnvBool(True)
     SGLANG_SAIL_STEP5_FP8_INDEXER = EnvBool(True)
     SGLANG_SAIL_STEP5_ATTN_CUDA = EnvBool(True)
+    SGLANG_STEP5_810E_BF16_DEEPGEMM = EnvBool(True)
     SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 experts into the Marlin layout and run BF16 activations; kept

@@ -347,6 +347,35 @@ class Step5MLP(nn.Module):
         return output
 
 
+def _use_step5_bf16_deep_gemm():
+    from sglang.srt.environ import envs
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+    if not (
+        is_sail()
+        and get_moe_runner_backend().is_auto()
+        and envs.SGLANG_STEP5_810E_BF16_DEEPGEMM.get()
+        and "ZW810E" in torch.cuda.get_device_name()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        return False
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    required = [
+        "m_grouped_bf16_gemm_nt_masked",
+        "m_grouped_gemm_bf16_bf16_bf16_nt_nopad",
+    ]
+    if envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get():
+        required.extend(
+            ["moe_align_block_size", "m_grouped_gemm_bf16_bf16_bf16_nt_fused"]
+        )
+    return all(callable(getattr(deep_gemm, name, None)) for name in required)
+
+
 class Step5MoE(nn.Module):
     def __init__(
         self,
@@ -392,6 +421,7 @@ class Step5MoE(nn.Module):
             raise ValueError(
                 "Step5 gate/up and down experts must have matching precision"
             )
+        self.bf16_deep_gemm = keep_bf16 and _use_step5_bf16_deep_gemm()
         self.experts = FusedMoE(
             num_experts=config.moe_num_experts,
             top_k=config.moe_top_k,
@@ -402,17 +432,25 @@ class Step5MoE(nn.Module):
             reduce_results=False,
             inplace=False,
             quant_config=quant_config,
-            quant_method=UnquantizedFusedMoEMethod() if keep_bf16 else None,
+            quant_method=UnquantizedFusedMoEMethod(use_deep_gemm=self.bf16_deep_gemm)
+            if keep_bf16
+            else None,
             gemm1_clamp_limit=config.swiglu_limits[layer_id],
             gate_up_interleaved=False,
             prefix=add_prefix("experts", prefix),
         )
+        if self.bf16_deep_gemm:
+            # Standard decode must reach the masked layout policy, not the
+            # registered all-in-one prefill path.
+            self.experts.quant_method.runner.fused_func = None
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
         router_logits = torch.mm(
             hidden_states, self.gate.weight.t(), out_dtype=torch.float32
         )
@@ -422,6 +460,31 @@ class Step5MoE(nn.Module):
             topk_ids=topk_output.topk_ids,
             router_logits=topk_output.router_logits,
         )
+        if (
+            self.bf16_deep_gemm
+            and forward_batch.forward_mode.is_extend()
+            and not (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+        ):
+            from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
+                fused_experts_none_to_deep_gemm,
+            )
+            from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+
+            experts = self.experts
+            dispatch = experts.dispatcher.dispatch(
+                hidden_states=hidden_states, topk_output=topk_output
+            )
+            combined = fused_experts_none_to_deep_gemm(
+                dispatch,
+                DeepGemmMoeQuantInfo(
+                    w13_weight=experts.w13_weight, w2_weight=experts.w2_weight
+                ),
+                experts.moe_runner_config,
+            )
+            return experts.dispatcher.combine(combine_input=combined)
         return self.experts(hidden_states, topk_output)
 
 
@@ -752,7 +815,7 @@ class Step5DecoderLayer(nn.Module):
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if self.use_moe:
             shared_output = self.share_expert(hidden_states)
-            hidden_states = self.moe(hidden_states) + shared_output
+            hidden_states = self.moe(hidden_states, forward_batch) + shared_output
         else:
             hidden_states = self.mlp(hidden_states)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
