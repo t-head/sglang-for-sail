@@ -2289,6 +2289,8 @@ class Envs:
     # Registered so the value reaches the DP scheduler processes; an unregistered
     # variable would only exist in the launcher process.
     SGLANG_DSV4_Q8KV8_PREFILL = EnvBool(False)
+    # M890P eager sparse Q8 Prefill: gather directly into E4M3 for DP>1, TP=CP=1.
+    SGLANG_OPT_DSV41_DP_Q8_KV_GATHER = EnvBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

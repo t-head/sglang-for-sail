@@ -71,6 +71,8 @@ def dequantize_k_cache_paged_dsv4(
     page_size: int,
     out: Optional[torch.Tensor] = None,
     layout: Union[KVLayout, str] = KVLayout.V4,
+    *,
+    unit_e4m3: bool = False,
 ) -> torch.Tensor:
     """Dequantize the DeepSeek v4 paged KV cache for a list of token IDs.
 
@@ -84,13 +86,21 @@ def dequantize_k_cache_paged_dsv4(
         layout: the cache's :class:`KVLayout`.
 
     Returns:
-        (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
+        (num_tokens, 1, DIM_NOPE + DIM_ROPE), BF16 by default or E4M3
+        when requested on SAIL with a V4.1 layout.
     """
     layout = KVLayout.parse(layout)
     if layout is not KVLayout.V4:
         return dequantize_k_cache_paged_v41(
-            quant_k_cache, page_table_1_flattened, page_size, out=out, layout=layout
+            quant_k_cache,
+            page_table_1_flattened,
+            page_size,
+            out=out,
+            layout=layout,
+            unit_e4m3=unit_e4m3,
         )
+    if unit_e4m3:
+        raise ValueError("Unit E4M3 output requires a V4.1 cache layout")
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
 
@@ -165,11 +175,15 @@ def dequantize_k_cache_paged_v41(
     page_size: int,
     out: Optional[torch.Tensor] = None,
     layout: KVLayout = KVLayout.V41,
+    *,
+    unit_e4m3: bool = False,
 ) -> torch.Tensor:
     """Dequantize a V4.1 paged cache (fp8 ``V41`` / ``V41_NEW`` or fp4 ``V41_FP4`` / ``V41_FP4_NEW``) for a list
     of token IDs into ``(num_tokens, 1, 512)`` bf16.
 
-    Bit-exact with the pure-torch dequantizer of these formats.
+    The default matches the pure-torch BF16 dequantizer. On PPU,
+    unit_e4m3 applies the FlashMLA saturating RNE E4M3 conversion
+    after the same BF16 rounding, for FlashMLA with kv_scale=1.
     """
     layout = KVLayout.parse(layout)
     assert layout.encoding in (KVLayout.V41, KVLayout.V41_FP4), layout
@@ -184,6 +198,8 @@ def dequantize_k_cache_paged_v41(
         raise RuntimeError(
             "DeepSeek V4.1 KV cache dequantization requires CUDA SM90+, SAIL SM89+, or gfx950"
         )
+    if unit_e4m3 and not is_sail_runtime():
+        raise RuntimeError("V4.1 unit E4M3 gather requires SAIL")
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
 
@@ -196,15 +212,18 @@ def dequantize_k_cache_paged_v41(
     buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
+    out_dtype = torch.float8_e4m3fn if unit_e4m3 else torch.bfloat16
     if out is None:
         out = torch.empty(
             (num_tokens, 1, DIM_NOPE + DIM_ROPE),
-            dtype=torch.bfloat16,
+            dtype=out_dtype,
             device=quant_k_cache.device,
         )
     else:
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
-        assert out.dtype == torch.bfloat16
+        assert out.dtype == out_dtype
+        if unit_e4m3:
+            assert out.is_contiguous()
     if num_tokens == 0:
         return out
 
@@ -216,7 +235,7 @@ def dequantize_k_cache_paged_v41(
     data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
     tokens_per_program = 8
     kernel[(triton.cdiv(num_tokens, tokens_per_program),)](
-        out,
+        out.view(torch.uint8) if unit_e4m3 else out,
         buf_fp8,
         buf_uint8,
         page_table_1_flattened,
@@ -231,6 +250,7 @@ def dequantize_k_cache_paged_v41(
         SCALE_BASE=scale_base,
         SCALE_STRIDE=scale_stride,
         IS_HIP=is_hip_runtime(),
+        UNIT_E4M3=unit_e4m3,
         TOKENS_PER_PROGRAM=tokens_per_program,
         num_warps=2,
     )
@@ -393,6 +413,22 @@ def _ue8m0_to_fp32(scale_u8):
 
 
 @triton.jit
+def _v41_bf16_to_unit_e4m3(value):
+    # Apply saturation before the cast. Preserve signed zero, including the
+    # result of rounding a negative subnormal down to zero.
+    bits = value.to(tl.uint16, bitcast=True).to(tl.uint32)
+    abs_bits = bits & 0x7FFF
+    magnitude = tl.minimum(abs_bits, 0x43E0).to(tl.uint16)
+    magnitude = magnitude.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    code = magnitude.to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    code = code.to(tl.uint8, bitcast=True).to(tl.uint32)
+    # FlashMLA's saturating BF16 conversion canonicalizes either NaN sign
+    # to positive E4M3 NaN. Every finite code, including zero, retains sign.
+    signed = code | ((bits >> 8) & 0x80)
+    return tl.where(abs_bits > 0x7F80, 0x7F, signed).to(tl.uint8)
+
+
+@triton.jit
 def _e2m1_code_to_fp32(code):
     # The 4-bit e2m1 code: bit 3 is the sign, bits 0-2 index into
     # [0, 0.5, 1, 1.5, 2, 3, 4, 6].
@@ -434,6 +470,7 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
     SCALE_BASE: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     IS_HIP: tl.constexpr,
+    UNIT_E4M3: tl.constexpr,
     TOKENS_PER_PROGRAM: tl.constexpr,
 ):
     # V41: 512 e4m3 values per token, then 16 ue8m0 scales (one per 32 values).
@@ -462,10 +499,12 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
         mask=mask,
         other=0,
     )
-    out = vals * _ue8m0_to_fp32(scale_u8)
+    out = _v41_dequant_to_bf16(vals * _ue8m0_to_fp32(scale_u8), IS_HIP)
+    if UNIT_E4M3:
+        out = _v41_bf16_to_unit_e4m3(out)
     tl.store(
         output_ptr + token_id[:, None] * output_stride_0 + offs[None, :],
-        _v41_dequant_to_bf16(out, IS_HIP),
+        out,
         mask=mask,
     )
 
@@ -487,6 +526,7 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     SCALE_BASE: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     IS_HIP: tl.constexpr,
+    UNIT_E4M3: tl.constexpr,
     TOKENS_PER_PROGRAM: tl.constexpr,
 ):
     # V41_FP4: 512 e2m1 codes packed two per byte (even index in the low nibble),
@@ -518,6 +558,9 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     ).to(tl.float32)
     lo = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed & 0xF) * scale, IS_HIP)
     hi = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed >> 4) * scale, IS_HIP)
+    if UNIT_E4M3:
+        lo = _v41_bf16_to_unit_e4m3(lo)
+        hi = _v41_bf16_to_unit_e4m3(hi)
     cols = tl.arange(0, 2 * DATA_BYTES)
     tl.store(
         output_ptr + token_id[:, None] * output_stride_0 + cols[None, :],
