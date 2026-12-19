@@ -194,6 +194,65 @@ class TestDeepEPFabric(CustomTestCase):
             draft.return_value = None
             self.assertEqual(capacity(DeepEPMode.AUTO), 128)
 
+    def test_sail_auto_decode_uses_the_aligned_request_pool(self):
+        from sglang.srt.layers import dp_attention
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        buffer = sail_deepep.SailDeepEPBuffer
+        limit = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+        with (
+            patch.dict(get_resources().buffers, {}, clear=True),
+            get_context().override_server_args(deepep_dispatcher_output_dtype="auto"),
+            patch.object(deepep, "use_deepep", True),
+            patch.object(deepep, "is_sail", return_value=True),
+            patch.object(limit, "get", return_value=128),
+            patch.object(limit, "is_set", return_value=False) as explicit,
+            patch.object(sail_deepep, "get_disagg") as disagg,
+            patch.object(sail_deepep, "get_parallel") as parallel,
+            patch.object(sail_deepep, "get_exec") as execution,
+            patch.object(
+                sail_deepep, "max_speculative_num_draft_tokens", return_value=None
+            ),
+            patch.object(
+                dp_attention, "get_cuda_graph_max_batch_size", return_value=64
+            ),
+            patch.object(dp_attention, "get_eager_max_batch_size", return_value=56),
+        ):
+            graph = execution.return_value.graph.cuda_graph_config
+            graph.prefill.backend = Backend.DISABLED
+            disagg.return_value.disaggregation_mode = "null"
+            parallel.return_value.attn_dp_size = 1
+            model = torch.nn.Module()
+            model.dispatcher = deepep.DeepEPDispatcher(
+                group=None,
+                router_topk=2,
+                num_experts=4,
+                num_local_experts=4,
+                hidden_size=128,
+                params_dtype=torch.bfloat16,
+                deepep_mode=DeepEPMode.AUTO,
+            )
+            state = buffer._state()
+            explicit.return_value = True
+            buffer.bind_decode_pool(model, 56)
+            self.assertEqual(state.registered_layouts, {(128, 128, 4)})
+            explicit.return_value = False
+            graph.prefill.backend = Backend.FULL
+            buffer.bind_decode_pool(model, 56)
+            self.assertEqual(state.registered_layouts, {(128, 128, 4)})
+            graph.prefill.backend = Backend.DISABLED
+            state.buffer = object()
+            buffer.bind_decode_pool(model, 56)
+            self.assertEqual(state.registered_layouts, {(128, 128, 4)})
+            state.buffer = None
+            buffer.bind_decode_pool(model, 56)
+            self.assertEqual(state.registered_layouts, {(64, 128, 4)})
+            for impl in (
+                model.dispatcher._normal_dispatcher,
+                model.dispatcher._low_latency_dispatcher,
+            ):
+                self.assertEqual(impl.num_max_dispatch_tokens_per_rank, 64)
+
     def test_sail_fabric_flag_does_not_leak_into_the_shared_buffer(self):
         with (
             patch.object(deepep, "is_flashinfer_available", return_value=False),

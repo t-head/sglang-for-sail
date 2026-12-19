@@ -13,6 +13,7 @@ platform keeps using ``_DeepEPDispatcherImplNormal`` /
 """
 
 import inspect
+import logging
 
 import torch
 
@@ -28,6 +29,7 @@ from sglang.srt.layers.moe.token_dispatcher.deepep import (
 from sglang.srt.layers.moe.utils import DeepEPMode, DispatcherOutputDtype
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_parallel,
     max_decode_batch_tokens,
     max_speculative_num_draft_tokens,
@@ -74,6 +76,70 @@ class SailDeepEPBuffer(DeepEPBuffer):
         # decode batch from each EP rank, including with prefill CP. Size
         # the shared layout before either AUTO dispatcher registers it.
         return max(capacity, min(max_decode_batch_tokens(), 1024))
+
+    @classmethod
+    def bind_decode_pool(cls, model, request_slots: int) -> None:
+        """Finalize the implicit AUTO layout before the first buffer allocation."""
+        from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
+        from sglang.srt.layers.dp_attention import (
+            get_cuda_graph_max_batch_size,
+            get_eager_max_batch_size,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.base import iter_dispatchers
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        graph = get_exec().graph.cuda_graph_config
+        if (
+            request_slots <= 0
+            or envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.is_set()
+            or get_disagg().disaggregation_mode != "null"
+            or get_parallel().attn_dp_size != 1
+            or max_speculative_num_draft_tokens()
+            or graph is None
+            or graph.prefill.backend != Backend.DISABLED
+        ):
+            return
+        state = cls._state()
+        if state.buffer is not None or not state.registered_layouts:
+            return
+
+        # Mamba pools may admit fewer requests than the CLI upper bound.
+        # AUTO uses normal dispatch for extend. Size the low-latency slab for
+        # both aligned decode graphs and uncaptured eager decode.
+        rows = max(
+            get_cuda_graph_max_batch_size(request_slots),
+            get_eager_max_batch_size(request_slots),
+        )
+        impls = []
+        for wrapper in iter_dispatchers(model):
+            dispatchers = (
+                wrapper._inners
+                if isinstance(wrapper, MaybeTboDeepEPDispatcher)
+                else [wrapper]
+            )
+            for dispatcher in dispatchers:
+                if not isinstance(dispatcher, deepep.DeepEPDispatcher):
+                    continue
+                if not dispatcher.deepep_mode.is_auto():
+                    return
+                impls.extend(
+                    [dispatcher._normal_dispatcher, dispatcher._low_latency_dispatcher]
+                )
+        layouts = {
+            (impl.num_max_dispatch_tokens_per_rank, impl.hidden_size, impl.num_experts)
+            for impl in impls
+        }
+        # Never shrink a shared layout from a different model or a live buffer.
+        if layouts != state.registered_layouts or any(rows >= n for n, _, _ in layouts):
+            return
+        for impl in impls:
+            impl.num_max_dispatch_tokens_per_rank = rows
+        state.registered_layouts = {(rows, width, n) for _, width, n in layouts}
+        logging.getLogger(__name__).info(
+            "Sized SAIL DeepEP AUTO decode buffers for %d rows (%d request slots)",
+            rows,
+            request_slots,
+        )
 
     @classmethod
     def mnnvl_fabric_supported(cls) -> bool:
