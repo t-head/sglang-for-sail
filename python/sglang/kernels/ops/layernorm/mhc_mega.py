@@ -92,6 +92,7 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    ep16_static=False,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -124,6 +125,10 @@ def mhc_mega_boundary(
             y_fp8 = moe_input[4] if len(moe_input) == 5 else None
     # DeepGEMM's shifted BF16 API; FP8/SF outputs remain optional so attention
     # and MoE keep their own quantization contracts, including MXFP8 swizzling.
+    if ep16_static:
+        from functools import partial
+
+        kernel = partial(_ep16_dispatch, kernel)
     kernel(
         x=x,
         residual=residual,
@@ -182,6 +187,7 @@ def try_mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    ep16_static=False,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -239,4 +245,201 @@ def try_mhc_mega_boundary(
         y_fp8=y_fp8,
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
+        ep16_static=ep16_static,
     )
+
+
+# The baseline still owns all arithmetic, including the two BF16 roundings.
+# Enable only for an immutable, no-grad, eval-mode inference worker.
+import os as _fn_os
+import weakref as _fn_weakref
+
+_FN_ENABLED = _fn_os.getenv("DG_EP16_MHC_STATIC_FN") == "1"
+_FN_FROZEN = _fn_os.getenv("DG_EP16_MHC_FIXED_INFERENCE") == "1"
+_FN_LIMIT = 77
+_FN_POOL = {}
+
+
+def _ep16_before_load():
+    if not _FN_POOL:
+        return
+    if any(rec["captured"] for rec in _FN_POOL.values()):
+        raise RuntimeError(
+            "Cannot reload a captured fixed-weight MHC worker. Load in a fresh worker."
+        )
+    _FN_POOL.clear()
+
+
+def _ep16_bind_owner(owner, *params):
+    if not (_FN_ENABLED and _FN_FROZEN):
+        return
+    if _fn_os.getenv("DG_EP16_MHC_BIND_FROZEN") == "1":
+        # Private fixed inference service. Only these two registered FN weights.
+        names = ("hc_attn_fn", "hc_ffn_fn")
+        if len(params) != 2 or params[0] is params[1]:
+            raise RuntimeError("Invalid fixed MHC parameter binding")
+        for name, fn in zip(names, params):
+            if (
+                not isinstance(fn, torch.nn.Parameter)
+                or owner._parameters.get(name) is not fn
+                or not fn.is_leaf
+                or fn.grad is not None
+                or fn.shape != (24, 20480)
+                or fn.dtype != torch.float32
+                or _FN_POOL.get(id(fn), {}).get("captured")
+            ):
+                raise RuntimeError("Unsafe fixed MHC parameter binding " + name)
+        for fn in params:
+            stamp = _ep16_fn_stamp(fn)
+            fn.requires_grad_(False)
+            if fn.requires_grad or _ep16_fn_stamp(fn) != stamp:
+                raise RuntimeError("MHC freeze changed weight storage or version")
+    for fn in params:
+        if fn is None:
+            continue
+        old = _FN_POOL.get(id(fn))
+        if old is not None:
+            if old["captured"]:
+                raise RuntimeError(
+                    "Fixed-weight MHC cache refresh requires a fresh worker"
+                )
+            del _FN_POOL[id(fn)]
+        fn._ep16_fn_owner = _fn_weakref.ref(owner)
+
+
+def _ep16_fn_stamp(fn):
+    # Inference tensors omit version counters. The worker must be explicitly
+    # frozen and the load hooks must remain installed for the graph lifetime.
+    version = None if fn.is_inference() else fn._version
+    return (fn.data_ptr(), fn.device, fn.dtype, tuple(fn.shape), fn.stride(), version)
+
+
+def _ep16_cached_ok(args):
+    if not (
+        _FN_ENABLED
+        and _FN_FROZEN
+        and _is_sail
+        and not torch.is_grad_enabled()
+        and _fn_os.getenv("DG_MHC_NUM_SPLITS") in (None, "27")
+    ):
+        return False
+    x, fn = args["x"], args["fn"]
+    owner = getattr(fn, "_ep16_fn_owner", lambda: None)()
+    if (
+        owner is None
+        or owner.training
+        or (fn.requires_grad and not torch.is_inference_mode_enabled())
+        or x.shape != (256, 5120)
+        or fn.shape != (24, 20480)
+        or fn.dtype != torch.float32
+        or not fn.is_contiguous()
+        or x.device != fn.device
+        or args["num_sinkhorn_iters"] != 20
+        or args["shifted_prev_mix"] is None
+        or args["rmsnorm_scale"] != 1.0
+        or args["y_bf16"] is None
+        or args["y_fp8"] is None
+        or args.get("y_fp4") is not None
+        or args["y_fp8"].dtype != torch.float8_e4m3fn
+    ):
+        return False
+    if args["y_gemm_sf"] is not None:
+        if args["y_gemm_sf"].shape != (2, 40, 32, 4):
+            return False
+    elif args["y_routed_sf"] is None or args["y_shared_sf"] is None:
+        return False
+    import deep_gemm
+
+    return (
+        getattr(getattr(deep_gemm, "_C", None), "supports_ep16_mhc_static_fn", False)
+        and deep_gemm.get_num_sms() == 142
+    )
+
+
+def _ep16_compare_static(kernel, args, buf):
+    ref = dict(args)
+    outputs = (
+        "new_residual",
+        "new_prev_mix",
+        "new_post_mix",
+        "new_comb_res_mix",
+        "y_bf16",
+        "y_fp8",
+        "y_gemm_sf",
+        "y_routed_sf",
+        "y_shared_sf",
+    )
+    fields = [key for key in outputs if args[key] is not None]
+    for key in fields:
+        if key == "y_shared_sf":
+            # The shared buffer can stride over padded rows not in its shape.
+            sf = args[key]
+            block = args["shared_sf_block_m"]
+            padded = (block + 127) // 128 * 128
+            span = ((256 + block - 1) // block) * padded
+            assert sf.stride(0) == 1 and sf.stride(1) >= span
+            whole = torch.empty_strided(
+                (span, 40), (1, span), dtype=sf.dtype, device=sf.device
+            )
+            ref[key] = whole[:256]
+        else:
+            ref[key] = torch.empty_like(args[key])
+    kernel(**ref, ep16_fn_buffer=buf, ep16_reuse_fn=True)
+    for key in fields:
+        left, right = args[key], ref[key]
+        if key == "y_shared_sf":
+            idx = torch.arange(256, device=left.device)
+            local = idx % block
+            rows = (
+                idx // block * padded
+                + local // 128 * 128
+                + (local % 32) * 4
+                + local % 128 // 32
+            )
+            left = left.as_strided((span, 40), left.stride())[rows]
+            right = whole[rows]
+        if (
+            left.dtype != right.dtype
+            or left.shape != right.shape
+            or not torch.equal(
+                left.contiguous().view(torch.uint8),
+                right.contiguous().view(torch.uint8),
+            )
+        ):
+            raise RuntimeError(f"MHC prepared weight mismatch in {key}")
+
+
+def _ep16_dispatch(kernel, **args):
+    if not _ep16_cached_ok(args):
+        return kernel(**args)
+    fn = args["fn"]
+    stamp = _ep16_fn_stamp(fn)
+    rec = _FN_POOL.get(id(fn))
+    cap = torch.cuda.is_current_stream_capturing()
+    kind = "packed" if args["y_gemm_sf"] is not None else "route"
+    if rec is not None and (
+        rec["fn"] is not fn or rec["stamp"] != stamp or rec["kind"] != kind
+    ):
+        if rec["captured"]:
+            raise RuntimeError(
+                "Captured MHC weights changed. Rebuild the worker before replay."
+            )
+        del _FN_POOL[id(fn)]
+        rec = None
+    if rec is None and (cap or len(_FN_POOL) >= _FN_LIMIT):
+        # Capture with no successful warmup must use the original kernel.
+        return kernel(**args)
+    if rec is None:
+        buf = fn.new_empty((2, 24, 20480), dtype=torch.bfloat16)
+        if buf.data_ptr() % 128:
+            return kernel(**args)
+        # First call writes the real outputs and the original TMA buffer.
+        # Warm and compare static code using separate output storage only.
+        kernel(**args, ep16_fn_buffer=buf, ep16_reuse_fn=False)
+        _ep16_compare_static(kernel, args, buf)
+        if _ep16_fn_stamp(fn) != stamp:
+            raise RuntimeError("MHC weights changed during initialization")
+        _FN_POOL[id(fn)] = dict(fn=fn, stamp=stamp, buf=buf, captured=False, kind=kind)
+    if cap:
+        rec["captured"] = True
+    return kernel(**args, ep16_fn_buffer=rec["buf"], ep16_reuse_fn=True)

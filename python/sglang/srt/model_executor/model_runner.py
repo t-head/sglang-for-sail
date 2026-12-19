@@ -15,6 +15,10 @@
 
 from __future__ import annotations
 
+import os as _v41_os
+
+_EP16_LIVE = _v41_os.getenv("DG_EP16_LIVE") == "1"
+
 import contextlib
 import inspect
 import logging
@@ -2191,6 +2195,14 @@ class ModelRunner:
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                 )
+                if (
+                    _EP16_LIVE
+                    and not self.is_draft_worker
+                    and not get_is_capture_mode()
+                ):
+                    from sglang.srt.layers.moe import ep16_live
+
+                    ep16_live.after_replay(forward_batch, self.forward_pass_id)
                 if SGLANG_PROFILE_NVTX:
                     th_nvtx_range_pop()
                 return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)

@@ -22,7 +22,13 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import os as _mhc_os
 from functools import partial
+
+_EP16_DIRECT_SFA = _mhc_os.getenv("DG_EP16_MHC_SFA", "0") == "1"
+_EP16_SFA_VERIFY = _mhc_os.getenv("DG_EP16_MHC_SFA_VERIFY", "0") == "1"
+_EP16_SFA_CHECKED = set()
+_EP16_SFA_IDS = {}
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import msgspec
@@ -705,6 +711,29 @@ def _ppu_packed_sfa_supported(rows: int, cfg: HcConfig) -> bool:
     )
 
 
+def _ep16_use_mhc_sfa(rows, hidden, cfg, batch):
+    if not (
+        _EP16_DIRECT_SFA
+        and _is_sail
+        and rows == 256
+        and hidden == 5120
+        and cfg.pre_from_prev
+        and cfg.mult == 4
+        and cfg.sinkhorn_iters == 20
+        and batch is not None
+        and batch.forward_mode.is_target_verify()
+        and _mhc_os.getenv("DG_MHC_NUM_SPLITS") in (None, "27")
+        and get_platform().is_sm90
+    ):
+        return False
+    import deep_gemm
+
+    return (
+        getattr(getattr(deep_gemm, "_C", None), "supports_ep16_mhc_sfa_256", False)
+        and deep_gemm.get_num_sms() == 142
+    )
+
+
 def _post_fusion(
     hc: HcSubLayer,
     y: torch.Tensor,
@@ -730,13 +759,16 @@ def _post_fusion(
     ):
         next_hc = next.hc
         y_fp8 = y_sf = moe_input = None
-        packed_sfa = False
+        ep16_direct = packed_sfa = False
         if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
             rows, hidden = y.shape
-            packed_sfa = _is_sail and _ppu_packed_sfa_supported(rows, next_hc.cfg)
+            ep16_direct = _ep16_use_mhc_sfa(rows, hidden, next_hc.cfg, forward_batch)
+            packed_sfa = ep16_direct or (
+                _is_sail and _ppu_packed_sfa_supported(rows, next_hc.cfg)
+            )
             if packed_sfa:
-                # Only scales are padded. The rank-4 output requests PPU TMA
-                # order directly from the small-M MegaMHC epilogue.
+                # Rank four explicitly requests PPU TMA order. Never pass a
+                # routed/shared scale buffer to the WQKV_A specialization.
                 y_fp8 = y.new_empty(y.shape, dtype=torch.float8_e4m3fn)
                 # The packed epilogue overwrites all 40 words of each live
                 # row. WQKV_A uses the unpadded M from y_fp8, not the SF tile.
@@ -764,6 +796,13 @@ def _post_fusion(
             y_fp8=y_fp8,
             y_gemm_sf=y_sf,
             moe_input=None if moe_input is None else moe_input.views(),
+            ep16_static=(
+                ep16_direct
+                or (
+                    moe_input is not None
+                    and _ep16_use_mhc_sfa(*y.shape, next_hc.cfg, forward_batch)
+                )
+            ),
         )
         if result is not None:
             updated, normalized, stats = result
@@ -780,6 +819,64 @@ def _post_fusion(
                     )
 
                     y_sf = pack_ppu_gemm_scales(y_sf)
+                if ep16_direct and _EP16_SFA_VERIFY:
+                    # Identify the receiving parameter within this process.
+                    # The ordinal is independent of decoder layer numbering.
+                    slot = _EP16_SFA_IDS.setdefault(id(next_hc.fn), len(_EP16_SFA_IDS))
+                    capturing = torch.cuda.is_current_stream_capturing()
+                    rank = (
+                        torch.distributed.get_rank()
+                        if torch.distributed.is_initialized()
+                        else -1
+                    )
+                    if not capturing and slot not in _EP16_SFA_CHECKED:
+                        from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                            pack_ppu_gemm_scales,
+                        )
+
+                        ref_q, ref_sf = empty_deepgemm_mxfp8_pair(*y.shape, y.device)
+                        ref = try_mhc_mega_boundary(
+                            y,
+                            residual,
+                            pre,
+                            post_mix,
+                            comb,
+                            next_hc.fn,
+                            next_hc.scale,
+                            next_hc.base,
+                            next_hc.norm.weight,
+                            next_hc.cfg.rms_eps,
+                            next_hc.cfg.eps,
+                            next_hc.norm.variance_epsilon,
+                            next_hc.cfg.sinkhorn_iters,
+                            y_fp8=ref_q,
+                            y_gemm_sf=ref_sf,
+                        )
+                        if ref is None:
+                            raise RuntimeError("MHC SFA reference declined")
+                        expect = (
+                            ref[0],
+                            ref[1],
+                            *ref[2],
+                            ref_q,
+                            pack_ppu_gemm_scales(ref_sf),
+                        )
+                        actual = (updated, normalized, *stats, y_fp8, y_sf)
+                        if len(expect) != 7 or len(actual) != 7:
+                            raise RuntimeError("MHC SFA output count")
+                        for i, (a, b) in enumerate(zip(actual, expect)):
+                            if (
+                                a.shape != b.shape
+                                or a.dtype != b.dtype
+                                or not torch.equal(
+                                    a.contiguous().view(torch.uint8),
+                                    b.contiguous().view(torch.uint8),
+                                )
+                            ):
+                                raise RuntimeError(
+                                    f"MHC SFA mismatch rank={rank} slot={slot} output={i}"
+                                )
+                        _EP16_SFA_CHECKED.add(slot)
                 return HcState(
                     updated, pre, HcQuantized(normalized, (y_fp8, y_sf)), stats
                 )

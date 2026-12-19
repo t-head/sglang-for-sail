@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -24,6 +25,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_WO_NATIVE = os.getenv("DG_EP16_WO_FLASH", "0") == "1"
+_WO_QUANT = os.getenv("DG_EP16_WO_QUANT", "0") == "1"
+_WO_SMALL = os.getenv("DG_EP16_WO_SMALL", "0") == "1"
+_WO_BIG = os.getenv("DG_EP16_WO_BIG", "0") == "1"
+_WO_EP25 = os.getenv("DG_EP25_WO_A", "0") == "1"
+_WO_VERIFY = os.getenv("DG_EP16_WO_VERIFY", "0") == "1"
+
 import sglang.srt.models.deepseek_v2 as deepseek_v2
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
@@ -41,6 +49,7 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
 )
+from sglang.kernels.ops.layernorm import mhc_mega
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     inverse_rope_quant_fp8_wo_a,
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
@@ -1112,6 +1121,21 @@ class MqaAttentionBase(nn.Module):
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
+        # Validate the extension ABI and the actual EP group before capture.
+        # An empty expansion keeps old six-argument calls byte-for-byte compatible.
+        self._wo_ep25_args = ()
+        if (
+            _WO_EP25
+            and _WO_NATIVE
+            and _WO_QUANT
+            and self.is_dsv41
+            and get_platform().is_ppu
+            and getattr(get_parallel(), "moe_ep_size", 0) == 16
+        ):
+            import deep_gemm as _ep25_dg
+
+            if getattr(_ep25_dg._C, "supports_ep25_wo_a", False) is True:
+                self._wo_ep25_args = (16,)
 
         self.layer_id = layer_id
         self.dim = config.hidden_size
@@ -1660,6 +1684,7 @@ class MQALayer(MqaAttentionBase):
         )
         if _is_hip:
             _hip.init_mqa_layer(self, quant_config)
+        self._init_ppu_projection()
 
         # KV cache write is always fused into the K kernel
         # (`_compute_kv_to_cache`), so the legacy "overlap store cache" flag
@@ -1818,6 +1843,30 @@ class MQALayer(MqaAttentionBase):
     def _mega_mxfp8_output(self, rows: int) -> bool:
         return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
 
+    def _init_ppu_projection(self):
+        sm90 = _is_sail and get_platform().is_sm90 and self.is_dsv41
+        self._wo_b_quantizable = (
+            self.n_local_groups == 8
+            and self.o_lora_rank == 1024
+            and self.wo_b.input_is_parallel
+        )
+        self._ppu_fp8_wo = (
+            sm90
+            and not self.use_mega_attention
+            and not self.wo_a_fp8
+            and self.head_dim == 512
+            and self.qk_rope_head_dim == 64
+        )
+        self._mega_cp_prefill = (
+            sm90
+            and envs.SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL.get()
+            and not self.wo_a_fp8
+            and self.attn_tp_size == 1
+            and (self.n_local_heads, self.n_local_groups, self.head_dim) == (64, 8, 512)
+            and self.qk_rope_head_dim == 64
+            and self.compress_ratio in (0, 1, 2)
+        )
+
     def _mega_core(
         self,
         q: torch.Tensor,
@@ -1830,17 +1879,14 @@ class MQALayer(MqaAttentionBase):
         """``out`` is a bf16 tensor or an (fp8, DeepGEMM-packed scale) pair."""
         groups = self.n_local_groups
         packed = ppu_mega_packed_scales()
-        quantize_wo_b = (
-            packed
-            and allow_mxfp8_output
-            and out is None
-            and groups == 8
-            and self.o_lora_rank == 1024
-            and self.wo_b.input_is_parallel
+        can_pack = packed and allow_mxfp8_output and out is None
+        can_quantize_wo_b = (
+            can_pack
+            and self._wo_b_quantizable
             and self.wo_b.weight.shape[1] == 8192
             and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
-            and 1 < q.shape[0] <= 192
         )
+        quantize_wo_b = can_quantize_wo_b and 1 < q.shape[0] <= 192
         options = {}
         if quantize_wo_b and q.shape[1] == 64:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
@@ -1868,6 +1914,56 @@ class MQALayer(MqaAttentionBase):
                 project_packed_wo_a,
             )
 
+            if (
+                (_WO_NATIVE and _WO_QUANT and _WO_SMALL)
+                and q.shape[0] in (32, 64, 128)
+                and options.get("grouped_wo_a", False)
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                import deep_gemm as _wo_dg
+
+                x, sf, counts = result
+                m = q.shape[0]
+                hit = False
+                capture = torch.cuda.is_current_stream_capturing()
+                warm = getattr(self, "_wo_small_checked", ())
+                op = getattr(
+                    getattr(_wo_dg, "_C", None),
+                    "ppu0017_try_wo_a_small",
+                    None,
+                )
+                if (
+                    op is not None
+                    and x.shape == (8, m, 4096)
+                    and counts.shape == (8,)
+                    and counts.dtype == torch.int32
+                    and counts.device == x.device
+                    and counts.is_contiguous()
+                    and (not capture or not _WO_VERIFY or m in warm)
+                ):
+                    pair = x.new_empty((m * 8192 + 128 * 64 * 4,), dtype=torch.uint8)
+                    # Dense grouped FlashMLA always writes all 8 counts as m.
+                    # Never touch the ordinary masked or arbitrary grouped API.
+                    hit = op(x, sf, *self.mega_wo_a, pair)
+                if hit:
+                    qa = pair[: m * 8192].view(torch.float8_e4m3fn).view(m, 8192)
+                    sa = pair[m * 8192 :].view(torch.int32).view(128, 64)
+                    if _WO_VERIFY and not capture and m not in warm:
+                        if not torch.equal(counts, torch.full_like(counts, m)):
+                            raise RuntimeError(
+                                f"WO_A group lengths changed layer={self.layer_id} m={m}"
+                            )
+                        qr, sr = project_packed_wo_a(*result, *self.mega_wo_a)
+                        if not torch.equal(
+                            qa.view(torch.uint8), qr.view(torch.uint8)
+                        ) or not torch.equal(
+                            sa.view(torch.uint8), sr.view(torch.uint8)
+                        ):
+                            raise RuntimeError(
+                                f"WO_A grouped bytes differ layer={self.layer_id} m={m}"
+                            )
+                        self._wo_small_checked = (*warm, m)
+                    return qa, sa
             return project_packed_wo_a(*result, *self.mega_wo_a)
         data, scale = result
         rows = data.shape[0]
@@ -1875,6 +1971,154 @@ class MQALayer(MqaAttentionBase):
         if packed:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import project_wo_a
 
+            # Ordinary FlashMLA layouts only. Keep grouped/small/256 paths
+            # untouched and preserve project_wo_a if the extension declines.
+            if (
+                _WO_BIG
+                and _WO_NATIVE
+                and _WO_QUANT
+                and self.is_dsv41
+                and rows in (512, 1024)
+                and groups == 8
+                and self.o_lora_rank == 1024
+                and allow_mxfp8_output
+                and out is None
+                and not quantize_wo_b
+                and q.shape[1] == 64
+                and forward_batch.forward_mode.is_target_verify()
+                and self.wo_b.input_is_parallel
+                and self.wo_b.weight.shape[1] == 8192
+                and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
+            ):
+                import deep_gemm as _wo20_dg
+
+                wo20_op = getattr(
+                    _wo20_dg._C,
+                    "ppu0017_try_wo_a_flash",
+                    None,
+                )
+                wo20_buf = o_fp8.new_empty((rows * (8192 + 64 * 4),), dtype=torch.uint8)
+                wo20_hit = wo20_op is not None and wo20_op(
+                    o_fp8, o_s, *self.mega_wo_a, wo20_buf, True, *self._wo_ep25_args
+                )
+                if wo20_hit:
+                    wo20_q = (
+                        wo20_buf[: rows * 8192]
+                        .view(torch.float8_e4m3fn)
+                        .view(rows, 8192)
+                    )
+                    wo20_s = wo20_buf[rows * 8192 :].view(torch.int32).view(rows, 64)
+                    # Validate each captured M separately in the eager warmup.
+                    wo20_key = "_wo20_verified_" + str(rows)
+                    if (
+                        _WO_VERIFY
+                        and not getattr(self, wo20_key, False)
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        from sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa import (
+                            sglang_per_token_group_quant_fp8_packed_ue8m0 as _wo20_quant,
+                        )
+
+                        ref20 = project_wo_a(o_fp8, o_s, *self.mega_wo_a)
+                        bf20 = torch.empty_like(ref20)
+                        if not wo20_op(o_fp8, o_s, *self.mega_wo_a, bf20):
+                            raise RuntimeError(
+                                f"WO20 BF16 declined layer={self.layer_id} m={rows}"
+                            )
+                        q20, s20 = _wo20_quant(ref20.flatten(1))
+                        for name20, x20, y20 in (
+                            ("BF16", ref20, bf20),
+                            ("FP8", q20, wo20_q),
+                            ("UE8M0", s20, wo20_s),
+                        ):
+                            if (
+                                x20.shape != y20.shape
+                                or x20.dtype != y20.dtype
+                                or not torch.equal(
+                                    x20.view(torch.uint8), y20.view(torch.uint8)
+                                )
+                            ):
+                                raise RuntimeError(
+                                    f"WO20 {name20} mismatch layer={self.layer_id} m={rows}"
+                                )
+                        setattr(self, wo20_key, True)
+                    return wo20_q, wo20_s
+
+            if (
+                _WO_NATIVE
+                and self.is_dsv41
+                and groups == 8
+                and self.o_lora_rank == 1024
+                and allow_mxfp8_output
+                and out is None
+                and not quantize_wo_b
+                and rows == 256
+                and q.shape[1] == 64
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                import deep_gemm as _wo_dg
+
+                native_ops = getattr(_wo_dg, "_C", None)
+                wo_op = getattr(native_ops, "ppu0017_try_wo_a_flash", None)
+                # These are the original WO_B tuple eligibility checks. They
+                # do not enable any grouped or alternate FlashMLA writer.
+                wo_fused = (
+                    _WO_QUANT
+                    and self.wo_b.input_is_parallel
+                    and self.wo_b.weight.shape[1] == 8192
+                    and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None)
+                    is not None
+                )
+                if wo_fused:
+                    wo_pair = o_fp8.new_empty(
+                        (256 * (8192 + 64 * 4),), dtype=torch.uint8
+                    )
+                    wo_hit = wo_op is not None and wo_op(
+                        o_fp8, o_s, *self.mega_wo_a, wo_pair, True
+                    )
+                    wo_q = (
+                        wo_pair[: 256 * 8192].view(torch.float8_e4m3fn).view(256, 8192)
+                    )
+                    wo_s = wo_pair[256 * 8192 :].view(torch.int32).view(256, 64)
+                else:
+                    wo_y = o_fp8.new_empty((256, 8, 1024), dtype=torch.bfloat16)
+                    wo_hit = wo_op is not None and wo_op(
+                        o_fp8, o_s, *self.mega_wo_a, wo_y
+                    )
+                if wo_hit:
+                    if (
+                        _WO_VERIFY
+                        and not getattr(self, "_wo_checked", False)
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        # Eager warmup only. Keep the graph free of host reads and validation kernels.
+                        from sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa import (
+                            sglang_per_token_group_quant_fp8_packed_ue8m0 as _wo_quant,
+                        )
+
+                        wo_ref = project_wo_a(o_fp8, o_s, *self.mega_wo_a)
+
+                        def _wo_equal(x, y):
+                            return torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+                        if wo_fused:
+                            wo_y = torch.empty_like(wo_ref)
+                            if not wo_op(o_fp8, o_s, *self.mega_wo_a, wo_y):
+                                raise RuntimeError("WO_A reference shape declined")
+                        if not _wo_equal(wo_ref, wo_y):
+                            raise RuntimeError(
+                                f"WO_A BF16 mismatch layer={self.layer_id}"
+                            )
+                        q0, s0 = _wo_quant(wo_ref.flatten(1))
+                        q1, s1 = (
+                            (wo_q, wo_s) if wo_fused else _wo_quant(wo_y.flatten(1))
+                        )
+                        if not _wo_equal(q0, q1) or not _wo_equal(s0, s1):
+                            raise RuntimeError(
+                                f"WO_B MXFP8 mismatch layer={self.layer_id}"
+                            )
+                        self._wo_checked = True
+                    return (wo_q, wo_s) if wo_fused else wo_y
             return project_wo_a(
                 o_fp8, o_s, *self.mega_wo_a, out=out, quantize_for_wo_b=quantize_wo_b
             )
@@ -2905,16 +3149,8 @@ class MQALayer(MqaAttentionBase):
 
     def _can_mega_cp_prefill(self, x, forward_batch, attn_backend) -> bool:
         if not (
-            envs.SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL.get()
-            and _is_sail
-            and get_platform().is_sm90
-            and self.is_dsv41
-            and not self.wo_a_fp8
+            self._mega_cp_prefill
             and x.dtype == torch.bfloat16
-            and self.attn_tp_size == 1
-            and (self.n_local_heads, self.n_local_groups, self.head_dim) == (64, 8, 512)
-            and self.qk_rope_head_dim == 64
-            and self.compress_ratio in (0, 1, 2)
             and forward_batch.forward_mode == ForwardMode.EXTEND
             and not get_is_capture_mode()
             and not is_in_tc_piecewise_cuda_graph()
@@ -2982,17 +3218,6 @@ class MQALayer(MqaAttentionBase):
             )
         return project_wo_a(data, scales, packed_weight, weight_scales)
 
-    def _supports_ppu_fp8_wo_a(self) -> bool:
-        return (
-            _is_sail
-            and get_platform().is_sm90
-            and self.is_dsv41
-            and not self.use_mega_attention
-            and not self.wo_a_fp8
-            and self.head_dim == 512
-            and self.qk_rope_head_dim == 64
-        )
-
     def _prepare_ppu_fp8_wo_a_weight(self, *, refresh: bool = False):
         cached = getattr(self, "_ppu_fp8_wo_a_weight", None)
         if cached is not None and not refresh:
@@ -3042,7 +3267,7 @@ class MQALayer(MqaAttentionBase):
             )
         if not (
             enabled
-            and self._supports_ppu_fp8_wo_a()
+            and self._ppu_fp8_wo
             and not attn_backend.is_dspark_draft
             and not attn_backend.trtllm_attn
             and o.dtype == torch.bfloat16
@@ -3878,6 +4103,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         )
 
     def refresh_mhc_norm_weight_cache(self):
+        if self.hc_pre_from_prev_sublayer:
+            mhc_mega._ep16_bind_owner(self, self.hc_attn_fn, self.hc_ffn_fn)
         # Cache bf16 norm weights so the fused path does not allocate/cast per forward.
         self._input_layernorm_weight_bf16 = (
             self.input_layernorm.weight.data.bfloat16().contiguous()
@@ -5780,6 +6007,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if not is_nextn:
+            mhc_mega._ep16_before_load()
         # PPU keeps wo_a weight scales in the correct layout already; skip setup.
         if self.wo_a_fp8 and not _is_sail:
             self._setup_fp8_wo_a_scales(is_nextn)
@@ -5836,7 +6065,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             if (
                 (_FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get())
                 and isinstance(module, MQALayer)
-                and module._supports_ppu_fp8_wo_a()
+                and module._ppu_fp8_wo
             ):
                 module._prepare_ppu_fp8_wo_a_weight()
             if isinstance(module, deepseek_v2.DeepseekV2MoE):
@@ -6001,6 +6230,8 @@ class DeepseekV4ForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        if not is_nextn:
+            mhc_mega._ep16_before_load()
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 

@@ -418,6 +418,7 @@ def mhc_namespace(namespace):
         get_forward=lambda: flags,
         get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
         get_platform=lambda: SimpleNamespace(is_blackwell=False, is_sm90=False),
+        _ep16_use_mhc_sfa=lambda *args: False,
         _is_hip=False,
         _is_npu=False,
         _is_xpu=False,

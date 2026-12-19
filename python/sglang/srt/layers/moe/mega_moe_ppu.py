@@ -11,9 +11,12 @@ always mirrors the packed weights.
 from __future__ import annotations
 
 import inspect
+import os
 from typing import Optional
 
 import torch
+
+_EP16_LIVE = os.getenv("DG_EP16_LIVE") == "1"
 
 _DEFAULT_MMA_TYPE = "fp8xfp4"
 
@@ -116,8 +119,15 @@ def prepare_ppu_shared_experts(moe, get_buffer):
         envs.SGLANG_SAIL_MEGAMOE_ROUTED_PANELS.get()
         and mma == "fp8xfp4"
         and buf.group.size() in (8, 16, 32, 64)
-        and buf.num_topk == 6
-        and 384 <= buf.num_experts <= 448
+        and (
+            (buf.num_topk == 6 and 384 <= buf.num_experts <= 448)
+            or (
+                buf.group.size() == 16
+                and buf.num_topk == 3
+                and buf.num_experts == 128
+                and getattr(buf, "_flash_shared", False)
+            )
+        )
         and buf.num_max_tokens_per_rank == 16384
         and not get_exec().moe.enable_eplb
         and experts.w13_weight.ndim == 3
@@ -295,6 +305,17 @@ def run_ppu_mega_routed(
             if shared_input is None:
                 shared_input = _shared_fp8_input(deep_gemm, hidden_states, buf)
             kernel_kwargs["shared_input"] = shared_input
+    if _EP16_LIVE and buf.group.size() == 16:
+        from sglang.srt.layers.moe import ep16_live
+
+        ep16_live.observe(
+            experts,
+            buf,
+            num_tokens,
+            kernel,
+            deep_gemm.ppu0017_mega_moe_pre_dispatch,
+            kernel_kwargs,
+        )
     kernel(
         y,
         experts.mega_l1_weights,
