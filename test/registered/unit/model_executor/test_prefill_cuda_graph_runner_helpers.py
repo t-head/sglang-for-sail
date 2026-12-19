@@ -165,6 +165,28 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                     output[2:], torch.zeros(2, 2) if zero_tail else torch.ones(2, 2)
                 )
 
+    def test_sail_deepep_prefill_limit_applies_to_aligned_tokens(self):
+        from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as runner
+
+        with (
+            patch.object(
+                runner,
+                "get_cuda_graph_max_batch_size",
+                side_effect=lambda n: (n + 7) // 8 * 8,
+            ),
+            patch.object(
+                runner, "_sail_deepep_graph_row_limit", return_value=128
+            ) as limit,
+        ):
+            tokens = [16, 127, 128, 129, 1024]
+            self.assertEqual(get_prefill_num_tokens_to_capture(tokens), [16, 128])
+            limit.return_value = 129
+            self.assertEqual(get_prefill_num_tokens_to_capture(tokens), [16, 128])
+            limit.return_value = None
+            self.assertEqual(
+                get_prefill_num_tokens_to_capture(tokens), [16, 128, 136, 1024]
+            )
+
     def test_capture_buckets_keep_tp_shards_equal(self):
         override = get_context().override_server_args(
             enable_two_batch_overlap=False,
