@@ -154,6 +154,46 @@ class TestDeepEPFabric(CustomTestCase):
             with envs.SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED.override(True):
                 self.assertTrue(sail_deepep.SailDeepEPBuffer.mnnvl_fabric_supported())
 
+    def test_sail_verify_capacity_is_per_rank_and_preserves_explicit_limits(self):
+        limit = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+        capacity = sail_deepep.SailDeepEPBuffer.dispatch_token_capacity
+        with (
+            patch.object(limit, "get", return_value=128),
+            patch.object(limit, "is_set", return_value=False) as configured,
+            patch.object(sail_deepep, "get_disagg") as disagg,
+            patch.object(sail_deepep, "get_parallel") as parallel,
+            patch.object(
+                sail_deepep, "max_speculative_num_draft_tokens", return_value=3
+            ) as draft,
+            patch.object(
+                sail_deepep, "max_decode_batch_tokens", return_value=48 * 3
+            ) as tokens,
+        ):
+            disagg.return_value.disaggregation_mode = "null"
+            parallel.return_value.attn_dp_size = 1
+            self.assertEqual(capacity(DeepEPMode.AUTO), 144)
+            self.assertEqual(capacity(DeepEPMode.LOW_LATENCY), 144)
+            self.assertEqual(capacity(DeepEPMode.NORMAL), 128)
+            self.assertEqual(
+                deepep.DeepEPBuffer.dispatch_token_capacity(DeepEPMode.AUTO), 128
+            )
+            tokens.return_value = 24 * 3
+            self.assertEqual(capacity(DeepEPMode.AUTO), 128)
+            tokens.return_value = 512 * 3
+            self.assertEqual(capacity(DeepEPMode.AUTO), 1024)
+            tokens.return_value = 48 * 3
+            configured.return_value = True
+            self.assertEqual(capacity(DeepEPMode.AUTO), 128)
+            configured.return_value = False
+            parallel.return_value.attn_dp_size = 8
+            self.assertEqual(capacity(DeepEPMode.AUTO), 128)
+            parallel.return_value.attn_dp_size = 1
+            disagg.return_value.disaggregation_mode = "prefill"
+            self.assertEqual(capacity(DeepEPMode.AUTO), 128)
+            disagg.return_value.disaggregation_mode = "null"
+            draft.return_value = None
+            self.assertEqual(capacity(DeepEPMode.AUTO), 128)
+
     def test_sail_fabric_flag_does_not_leak_into_the_shared_buffer(self):
         with (
             patch.object(deepep, "is_flashinfer_available", return_value=False),
