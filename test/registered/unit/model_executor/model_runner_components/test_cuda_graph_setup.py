@@ -152,3 +152,52 @@ def test_shared_kv_layers_keep_distinct_graph_entries():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(
+    "sail,backend,mode,limit,width,expected",
+    [
+        (True, "deepep", "auto", 256, 1, [1, 32, 128, 256]),
+        (True, "deepep", "low_latency", 256, 2, [1, 32, 128]),
+        (True, "deepep", "normal", 256, 1, [1, 32, 128, 256, 512]),
+        (False, "deepep", "auto", 256, 1, [1, 32, 128, 256, 512]),
+        (True, "none", "auto", 256, 1, [1, 32, 128, 256, 512]),
+        (True, "deepep", "auto", None, 1, [1, 32, 128, 256, 512]),
+    ],
+)
+def test_sail_deepep_capture_limit(
+    monkeypatch, sail, backend, mode, limit, width, expected
+):
+    from sglang.srt import utils
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe import utils as moe
+    from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+        get_batch_sizes_to_capture,
+    )
+    from sglang.srt.runtime_context import get_context
+
+    bound = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+    monkeypatch.setattr(bound, "is_set", lambda: limit is not None)
+    monkeypatch.setattr(bound, "get", lambda: limit)
+    monkeypatch.setattr(utils, "is_sail", lambda: sail)
+    monkeypatch.setattr(moe, "get_moe_a2a_backend", lambda: moe.MoeA2ABackend(backend))
+    monkeypatch.setattr(moe, "get_deepep_mode", lambda: moe.DeepEPMode(mode))
+    runner = SimpleNamespace(
+        server_args=SimpleNamespace(dllm_algorithm=None),
+        req_to_token_pool=SimpleNamespace(size=2048),
+    )
+    with get_context().override_server_args(
+        tp_size=8,
+        attn_dp_size=8,
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        enable_cp_decode_attn_tp=False,
+        enable_torch_compile=False,
+        enable_two_batch_overlap=False,
+        cuda_graph_config=SimpleNamespace(
+            decode=SimpleNamespace(backend="default", bs=[1, 32, 128, 256, 512])
+        ),
+    ):
+        assert get_batch_sizes_to_capture(
+            runner, width, gathered_buffer_required=False
+        ) == (expected, [])

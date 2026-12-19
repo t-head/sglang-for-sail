@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -122,6 +123,22 @@ def get_batch_sizes_to_capture(
     # Model input token count = bs * alignment_width; must be a multiple of attn_tp_size.
     capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
+    # A decode graph dispatches its padded rows, even on a DP rank
+    # serving only one request. Keep explicit low-latency limits intact.
+    limit = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+    if limit.is_set():
+        from sglang.srt.layers.moe.utils import get_deepep_mode, get_moe_a2a_backend
+        from sglang.srt.utils import is_sail
+
+        if (
+            is_sail()
+            and get_moe_a2a_backend().is_deepep()
+            and get_deepep_mode().enable_low_latency()
+        ):
+            max_rows = limit.get()
+            capture_bs = [
+                bs for bs in capture_bs if bs * captured_req_width <= max_rows
+            ]
     capture_bs = list(sorted(set(capture_bs)))
 
     assert len(capture_bs) > 0 and capture_bs[0] > 0, f"{capture_bs=}"
