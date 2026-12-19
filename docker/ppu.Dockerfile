@@ -294,6 +294,37 @@ python3 -m pip list --format=freeze > /sgl-workspace/constraints.txt
 python3 -m pip freeze > /sgl-workspace/installed-packages.txt
 EOF
 
+# Restore execute bits on preinstalled ELF binaries whose upstream wheels were
+# packed with 0600 permissions (e.g. triton/backends/ppu/bin/llvm-irformatter
+# and torch/bin/torch_shm_manager in the 202612150024 SAIL base image).
+RUN python3 - <<'PY'
+import os, stat, sysconfig
+from pathlib import Path
+
+site = Path(sysconfig.get_paths()["purelib"])
+roots = [site / "triton", site / "torch" / "bin", site / "mooncake"]
+fixed = []
+for root in roots:
+    if not root.is_dir():
+        continue
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        name = p.name
+        if name.endswith((".so", ".a", ".o", ".pyc", ".co")) or ".so." in name:
+            continue
+        st = p.stat()
+        if st.st_mode & 0o111:
+            continue
+        with p.open("rb") as f:
+            if f.read(4) != b"\x7fELF":
+                continue
+        new_mode = stat.S_IMODE(st.st_mode) | ((stat.S_IMODE(st.st_mode) & 0o444) >> 2)
+        os.chmod(p, new_mode)
+        fixed.append(str(p.relative_to(site)))
+print(f"Restored execute bits on {len(fixed)} ELF binaries:", fixed)
+PY
+
 # 1. Verify no preinstalled PPU package was overwritten, SAIL Torch intact,
 #    and core runtime imports work.
 RUN python3 - <<'PY'
@@ -372,6 +403,24 @@ for so in list(site.rglob("sglang_kernel*/**/*.so")) + list(site.rglob("sgl_kern
 assert codes, "no PPU device code found in sglang kernel"
 assert codes <= {"ppu001", "ppu0015"}, codes
 print("sglang kernel device codes:", sorted(codes))
+PY
+
+# 4. Verify Triton PPU and PyTorch helper binaries are executable.
+RUN python3 - <<'PY'
+import os, shutil, subprocess, sysconfig
+from pathlib import Path
+
+site = Path(sysconfig.get_paths()["purelib"])
+irfmt = site / "triton" / "backends" / "ppu" / "bin" / "llvm-irformatter"
+shm_mgr = site / "torch" / "bin" / "torch_shm_manager"
+ppu_llc = shutil.which("ppu-llc")
+
+assert irfmt.is_file() and os.access(irfmt, os.X_OK), f"not executable: {irfmt}"
+assert shm_mgr.is_file() and os.access(shm_mgr, os.X_OK), f"not executable: {shm_mgr}"
+assert ppu_llc and os.access(ppu_llc, os.X_OK), f"ppu-llc not executable: {ppu_llc}"
+
+res = subprocess.run([str(irfmt), "--version"], check=True, capture_output=True, text=True)
+print("llvm-irformatter OK:", res.stdout.strip().splitlines()[0])
 PY
 
 RUN mkdir -p /sgl-workspace/sglang /root/.cache/huggingface /root/.cache/sglang
