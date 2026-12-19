@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest import TestCase, mock
 
 import pytest
 
@@ -85,6 +86,56 @@ def test_cp_decode_dispatch_capture_buckets(
             get_cuda_graph_batch_size_alignment(gathered_buffer_required=False)
             == cp_size
         )
+
+
+class TestSailDSparkCapture(TestCase):
+    def test_prefill_cp_does_not_shard_draft_queries(self):
+        from sglang.srt.model_executor.runner import base_cuda_graph_runner as runner
+        from sglang.srt.runtime_context import get_context
+
+        hf = SimpleNamespace(architectures=["DeepseekV4ForCausalLMDSpark"])
+        model = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=hf),
+            is_draft_worker=True,
+            req_to_token_pool=SimpleNamespace(size=16),
+            server_args=SimpleNamespace(dllm_algorithm=None),
+        )
+        buckets = [1, 2, 4, 8, 16]
+        with (
+            get_context().override_server_args(
+                tp_size=32,
+                attn_cp_size=32,
+                attn_dp_size=1,
+                moe_dense_tp_size=1,
+                enable_prefill_cp=True,
+                enable_cp_decode_attn_tp=False,
+                cp_strategy="interleave",
+                device="cuda",
+                enable_torch_compile=False,
+                enable_two_batch_overlap=False,
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(backend="full", bs=buckets)
+                ),
+            ),
+            mock.patch.object(runner, "is_sail", return_value=True) as sail,
+        ):
+
+            def captures(width, gather=False):
+                return runner.get_batch_sizes_to_capture(
+                    model, width, gathered_buffer_required=gather
+                )[0]
+
+            self.assertEqual(captures(5), buckets)
+            self.assertEqual(captures(5, gather=True), buckets)
+            self.assertEqual(captures(5, gather=None), buckets)
+            self.assertEqual(captures(6, gather=True), buckets)
+            with runner.get_parallel().override(attn_tp_size=2, attn_cp_size=16):
+                self.assertEqual(captures(6, gather=True), [16])
+            model.is_draft_worker = False
+            self.assertEqual(captures(6), [16])
+            model.is_draft_worker = True
+            sail.return_value = False
+            self.assertEqual(captures(6), [16])
 
 
 def test_standard_gqa_gate_uses_pipeline_local_layer_range():
