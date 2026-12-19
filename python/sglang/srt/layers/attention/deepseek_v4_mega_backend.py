@@ -79,6 +79,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         extra_indices: Optional[torch.Tensor],
         extra_topk_lengths: Optional[torch.Tensor],
         grouped_wo_a: bool = False,
+        _dense16_ticket=None,
     ) -> Tuple[torch.Tensor, ...]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
@@ -96,6 +97,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             extra_topk_length=extra_topk_lengths,
             use_legacy=not self._swa_interleaved,
             grouped_wo_a=grouped_wo_a,
+            _dense16_ticket=_dense16_ticket,
         )
         if len(result) == 4:
             data, scale, _, counts = result

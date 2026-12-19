@@ -14,7 +14,26 @@ from sglang.srt.utils.common import ppu_mega_packed_scales
 _EP8_WOA704 = os.getenv("DG_EP8_PREFILL_WOA704") == "1"
 _EP8_WOSF704 = os.getenv("DG_EP8_PREFILL_WOSF704") == "1"
 _EP8_WOQ704 = os.getenv("DG_EP8_PREFILL_WOQ704") == "1"
+_CP8_WOQ_TEXT704 = os.getenv("DG_CP8_WOQ_TEXT704") == "1"
+_CP8_WOQ_GRID704 = os.getenv("DG_CP8_WOQ_GRID704") == "1"
 _EP8_ROWS = (4096, 8192, 16384, 32768, 65536)
+_CP8_ROWS = (504, 512, 2000, 2496)
+_CP8_TEXT_ROWS = (
+    248,
+    304,
+    416,
+    440,
+    488,
+    496,
+    664,
+    1952,
+    1976,
+    1984,
+    2040,
+    2192,
+    2360,
+    2400,
+)
 
 
 def unpack_output_scales(packed: torch.Tensor) -> torch.Tensor:
@@ -327,6 +346,37 @@ def _try_woq704(data, scales, weight, weight_scales, dg):
     for start in range(0, rows, 4096):
         part = slice(start, start + 4096)
         op(data[part], scales[part], weight, weight_scales, q[part], sf[part], counts)
+    return q.flatten(1), sf
+
+
+def try_cp8_woq704(data, scales, weight, weight_scales):
+    import deep_gemm as dg
+
+    if not ppu_mega_packed_scales():
+        return None
+    rows = data.shape[0]
+    ext = getattr(dg, "_C", None)
+    op = getattr(ext, "ppu0017_cp8_woq704", None)
+    if not callable(op):
+        return None
+    if rows not in _CP8_ROWS and not (
+        rows in _CP8_TEXT_ROWS
+        and _CP8_WOQ_TEXT704
+        and getattr(ext, "supports_cp8_woq_text704", False) is True
+    ):
+        return None
+    if _CP8_WOQ_GRID704:
+        dense = getattr(ext, "ppu0017_try_cp8_woq_grid704", None)
+        if callable(dense):
+            return dense(data, scales, weight, weight_scales, None, None)
+    if not _woq704_supported(data, scales, weight, weight_scales, dg):
+        return None
+    q = data.new_empty((rows, 8, 1024))
+    if q.data_ptr() % 128:
+        return None
+    sf = scales.new_empty(((rows + 127) // 128 * 128, 64))
+    counts = scales.new_full((8,), rows)
+    op(data, scales, weight, weight_scales, q, sf, counts)
     return q.flatten(1), sf
 
 

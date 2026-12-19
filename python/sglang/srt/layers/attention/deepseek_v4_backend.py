@@ -4474,6 +4474,7 @@ class DeepseekV4AttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         grouped_wo_a: bool = False,
+        _dense16_ticket=None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4633,6 +4634,7 @@ class DeepseekV4AttnBackend(
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
                     grouped_wo_a=grouped_wo_a,
+                    _dense16_ticket=_dense16_ticket,
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),

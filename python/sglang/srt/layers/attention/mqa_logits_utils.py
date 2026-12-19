@@ -15,7 +15,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
-from sglang.srt.utils.common import ceil_div
+from sglang.srt.utils.common import ceil_div, ppu_mega_packed_scales
 
 MQA_LOGITS_BYTES_PER_ELEM = 4
 MQA_LOGITS_STATIC_SKIP_ELEMS = 8_000_000
@@ -35,7 +35,33 @@ def sail_mqa_logits(q, kv, weights, starts, ends, *, max_seqlen_k=0):
             raise ValueError("MXFP4 indexer requires a positive max_seqlen_k")
         q = (q[0].contiguous().view(torch.int8), q[1].contiguous())
         kv = (kv[0].contiguous().view(torch.int8), kv[1].contiguous())
-        return deep_gemm.fp8_fp4_mqa_logits(
+        op = deep_gemm.fp8_fp4_mqa_logits
+        if q[0].shape[0] in (16, 20, 500, 512, 2000, 2496):
+            import os
+
+            if (
+                os.environ.get("DG_CP8_FLAT704") in ("1", "2", "3", "4")
+                and ppu_mega_packed_scales()
+            ):
+                from sglang.srt.layers.cp.utils import (
+                    InterleaveCPStrategy,
+                    get_cp_strategy,
+                )
+                from sglang.srt.runtime_context import get_parallel
+
+                parallel = get_parallel()
+                if (
+                    parallel.tp_size == 8
+                    and parallel.attn_dp_size == 1
+                    and parallel.attn_cp_size == 8
+                    and parallel.moe_ep_size == 8
+                    and isinstance(get_cp_strategy(), InterleaveCPStrategy)
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    op = getattr(
+                        getattr(deep_gemm, "_C", None), "ppu0017_cp8_flat704", op
+                    )
+        return op(
             q,
             kv,
             weights.to(torch.bfloat16).contiguous(),

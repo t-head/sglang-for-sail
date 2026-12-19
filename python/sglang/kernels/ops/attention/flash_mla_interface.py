@@ -37,6 +37,10 @@ except ImportError as e:
     _mega = None
     _mega_import_error = e
 
+_DENSE16_RECEIPT704 = getattr(_mega, "_Dense16Receipt704", None)
+_DENSE16_DECODE704 = getattr(_mega, "decode", None)
+
+
 _MEGA_IMPORT_ERROR = ImportError(
     "This flash_mla has no MegaAttention (fused_norm_rope_attn_rope_cast); "
     "the MegaAttention entry points need the FlashMLA 2026.09.30 or newer wheel."
@@ -270,6 +274,7 @@ def flash_mla_mega_decode(
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
     grouped_wo_a: bool = False,
+    _dense16_ticket=None,
 ) -> Tuple[torch.Tensor, ...]:
     """Return FP8, scales and LSE, plus counts on grouped WO_A wheels."""
     if _mega_import_error is not None:
@@ -277,6 +282,12 @@ def flash_mla_mega_decode(
     options = {"use_legacy": use_legacy}
     if grouped_wo_a and "grouped_wo_a" in (_accepted_kwargs(_mega.decode) or ()):
         options["grouped_wo_a"] = True
+        if (
+            _dense16_ticket is not None
+            and _mega.decode is _DENSE16_DECODE704
+            and "_dense16_ticket" in _accepted_kwargs(_mega.decode)
+        ):
+            options["_dense16_ticket"] = _dense16_ticket
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
