@@ -5258,6 +5258,10 @@ class Scheduler(
         # O(queue) get_loads for both sinks; the fully-idle publish runs
         # post-flush below.
         fully_idle = self.is_fully_idle()
+        if os.environ.get("DG_EP64_LIVE") == "1":
+            from sglang.srt.layers.moe import ep64_live
+
+            ep64_live.idle(fully_idle)
         if os.environ.get("DG_EP32_LIVE") == "1":
             from sglang.srt.layers.moe import ep32_live
 

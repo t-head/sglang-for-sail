@@ -30,6 +30,7 @@ _WO_QUANT = os.getenv("DG_EP16_WO_QUANT", "0") == "1"
 _WO_SMALL = os.getenv("DG_EP16_WO_SMALL", "0") == "1"
 _WO_BIG = os.getenv("DG_EP16_WO_BIG", "0") == "1"
 _WO_EP25 = os.getenv("DG_EP25_WO_A", "0") == "1"
+_WO_EP64 = os.getenv("DG_EP64_WO_A", "0") == "1"
 _WO_EP32 = os.getenv("DG_EP32_WO_A", "0") == "1"
 _WO_VERIFY = os.getenv("DG_EP16_WO_VERIFY", "0") == "1"
 _CP8_KV704 = os.environ.get("DG_CP8_KV704", "0")
@@ -4163,8 +4164,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             alt_streams=alt_streams,
             compress_ratio_override=compress_ratio_override,
         )
+        # EP64 uses the same projection ABI as EP32. Draft layers reuse IDs 0..2.
         if (
-            _WO_EP32
+            (_WO_EP32 or _WO_EP64)
             and not is_nextn
             and _WO_NATIVE
             and _WO_QUANT
@@ -4175,10 +4177,11 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             and 0 <= layer_id < 40
         ):
             parallel = get_parallel()
-            size = 32
+            size = 32 if _WO_EP32 else 64
             self.self_attn._wo_ep32 = (
                 parallel.moe_ep_size == parallel.attn_dp_size == size
                 and parallel.attn_tp_size == 1
+                and (size == 32 or parallel.attn_cp_size == 1)
             )
         moe_alt_stream = (
             alt_streams[0]

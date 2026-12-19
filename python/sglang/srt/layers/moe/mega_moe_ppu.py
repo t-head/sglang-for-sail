@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import inspect
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 import torch
 
 _EP16_LIVE = os.getenv("DG_EP16_LIVE") == "1"
 _EP32_LIVE = os.getenv("DG_EP32_LIVE") == "1"
+_EP64_LIVE = os.getenv("DG_EP64_LIVE") == "1"
+_warmup_barrier = ContextVar("ppu_mega_moe_warmup_barrier", default=None)
 
 _DEFAULT_MMA_TYPE = "fp8xfp4"
 
@@ -31,6 +35,21 @@ _PPU_MEGA_MOE_KERNELS = {
 # ---------------------------------------------------------------------------
 # SGLang glue.
 # ---------------------------------------------------------------------------
+
+
+@contextmanager
+def synchronized_warmup(device, group):
+    """Keep first-use JIT skew outside the communication barrier."""
+
+    def barrier():
+        device.synchronize()
+        group.barrier()
+
+    token = _warmup_barrier.set(barrier)
+    try:
+        yield
+    finally:
+        _warmup_barrier.reset(token)
 
 
 def _ppu_mega_moe_mma_type(experts) -> Optional[str]:
@@ -336,6 +355,21 @@ def run_ppu_mega_routed(
             if shared_input is None:
                 shared_input = _shared_fp8_input(deep_gemm, hidden_states, buf)
             kernel_kwargs["shared_input"] = shared_input
+    if _EP64_LIVE:
+        if buf.group.size() != 64 or y.shape[0] != num_tokens or not shared:
+            raise RuntimeError(
+                "EP64 requires fused shared, exact output rows and 64 ranks"
+            )
+        from sglang.srt.layers.moe import ep64_live
+
+        ep64_live.observe(
+            experts,
+            buf,
+            num_tokens,
+            kernel,
+            deep_gemm.ppu0017_mega_moe_pre_dispatch,
+            kernel_kwargs,
+        )
     if _EP32_LIVE and buf.group.size() == 32:
         from sglang.srt.layers.moe import ep32_live
 
@@ -358,6 +392,9 @@ def run_ppu_mega_routed(
             deep_gemm.ppu0017_mega_moe_pre_dispatch,
             kernel_kwargs,
         )
+    barrier = _warmup_barrier.get()
+    if barrier is not None:
+        barrier()
     kernel(
         y,
         experts.mega_l1_weights,

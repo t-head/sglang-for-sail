@@ -19,6 +19,7 @@ import os as _v41_os
 
 _EP16_LIVE = _v41_os.getenv("DG_EP16_LIVE") == "1"
 _EP32_LIVE = _v41_os.getenv("DG_EP32_LIVE") == "1"
+_EP64_LIVE = _v41_os.getenv("DG_EP64_LIVE") == "1"
 
 import contextlib
 import inspect
@@ -2204,6 +2205,14 @@ class ModelRunner:
                     from sglang.srt.layers.moe import ep16_live
 
                     ep16_live.after_replay(forward_batch, self.forward_pass_id)
+                if (
+                    _EP64_LIVE
+                    and not self.is_draft_worker
+                    and not get_is_capture_mode()
+                ):
+                    from sglang.srt.layers.moe import ep64_live
+
+                    ep64_live.after_replay(forward_batch, self.forward_pass_id)
                 if (
                     _EP32_LIVE
                     and not self.is_draft_worker
