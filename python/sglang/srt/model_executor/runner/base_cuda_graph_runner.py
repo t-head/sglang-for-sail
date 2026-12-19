@@ -31,8 +31,10 @@ from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
+    get_parallel,
 )
 from sglang.srt.utils import ceil_align
+from sglang.srt.utils.device import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -119,6 +121,27 @@ def get_batch_sizes_to_capture(
             is_deepseek_dsa(hf_config)
             and getattr(hf_config, "q_lora_rank", None) is not None
         )
+    # The V4 DSpark draft runs the same query rows on every prefill CP
+    # rank. They are not prefills: five query rows per request at CP32
+    # would otherwise discard every bucket up to and including bs=16.
+    # The dense MoE layout can request a gather buffer even when
+    # attention TP is a singleton. There is then no attention shard
+    # boundary to align to and no DP-wide MLP gather.
+    if (
+        not decode_uses_tp_rows
+        and getattr(model_runner, "is_draft_worker", False)
+        and getattr(model_runner.model_config.hf_config, "architectures", None)
+        == ["DeepseekV4ForCausalLMDSpark"]
+        and get_parallel().enable_prefill_cp
+        and get_parallel().attn_cp_size == get_parallel().tp_size
+        and get_parallel().attn_cp_size > 1
+        and get_parallel().attn_tp_size == 1
+        and not get_parallel().attn_dp_enabled
+        and not get_exec().overlap.enable_two_batch_overlap
+        and is_sail()
+    ):
+        decode_uses_tp_rows = True
+        gathered_buffer_required = False
     mul_base = get_cuda_graph_batch_size_alignment(
         gathered_buffer_required=gathered_buffer_required,
         include_cp_alignment=not decode_uses_tp_rows,
