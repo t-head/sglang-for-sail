@@ -770,17 +770,14 @@ def fused_sigmoid_gating_delta_rule_update(
             initial_state_source is None or initial_state_source.dtype == torch.bfloat16
         )
 
-    # GDN supports native FP32/BF16 state and matching MTP snapshots. KDA
-    # retains its FP32 contract. PLA has no explicit precision controls, so
-    # requests for Triton's rounding semantics must stay on Triton.
+    # PLA requires matching state and snapshot dtypes. Explicit rounding
+    # options still require Triton.
     if (
         is_sail()
         and envs.SGLANG_SAIL_PLA_CUDA.get()
         and (is_kda or lower_bound is None)
         and all(
-            t is None
-            or t.dtype
-            in ((torch.float32,) if is_kda else (torch.float32, torch.bfloat16))
+            t is None or t.dtype in (torch.float32, torch.bfloat16)
             for t in (initial_state_source, intermediate_states_buffer)
         )
         and (

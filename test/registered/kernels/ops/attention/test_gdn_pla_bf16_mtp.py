@@ -170,12 +170,12 @@ def test_bf16_mtp_snapshots_accept_two_and_graph(batch, branched, layout):
             )
 
 
-@pytest.mark.parametrize(
-    "state_dtype,snapshot_dtype",
-    [(torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32)],
-)
-def test_mixed_storage_dtypes_retain_triton_fallback(state_dtype, snapshot_dtype):
+@pytest.mark.parametrize("is_kda", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("snapshot_dtype", [torch.bfloat16, torch.float32])
+def test_pla_snapshot_dtype_dispatch(is_kda, state_dtype, snapshot_dtype):
     torch.manual_seed(213)
+    gate_dim = 128 if is_kda else 1
     q = torch.randn(1, 3, 1, 128, device="cuda", dtype=torch.bfloat16)
     state = torch.randn(3, 1, 128, 128, device="cuda", dtype=state_dtype) * 0.02
     before = state.clone()
@@ -191,8 +191,12 @@ def test_mixed_storage_dtypes_retain_triton_fallback(state_dtype, snapshot_dtype
     ):
         output = ops.fused_sigmoid_gating_delta_rule_update(
             A_log=torch.zeros(1, device="cuda"),
-            a=torch.zeros(3, 1, device="cuda", dtype=q.dtype),
-            dt_bias=torch.zeros(1, device="cuda"),
+            a=torch.zeros(3, gate_dim, device="cuda", dtype=q.dtype),
+            dt_bias=torch.zeros(
+                gate_dim, device="cuda", dtype=torch.float32 if is_kda else q.dtype
+            ),
+            is_kda=is_kda,
+            lower_bound=-5.0 if is_kda else None,
             softplus_beta=1.0,
             softplus_threshold=20.0,
             q=q,
@@ -209,7 +213,7 @@ def test_mixed_storage_dtypes_retain_triton_fallback(state_dtype, snapshot_dtype
             cache_steps=3,
         )
         torch.cuda.synchronize()
-        assert spy.call_count == 0
+        assert spy.call_count == int(state_dtype == snapshot_dtype)
     assert torch.isfinite(output).all() and snapshots[1].abs().sum() > 0
     torch.testing.assert_close(state, before, atol=0, rtol=0)
 

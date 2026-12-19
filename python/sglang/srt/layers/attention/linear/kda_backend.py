@@ -1074,10 +1074,22 @@ class KDAAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
 
-        # The packed kernel assumes one token per request.
-        if self.kernel_dispatcher.supports_packed_decode and (
-            getattr(layer, "lower_bound", None) is None
-            or self.kernel_dispatcher.supports_packed_decode_safe_gate
+        # Packed KDA bypasses the PLA recurrent adapter. Keep ReplaySSM packed.
+        use_pla_recurrent = (
+            is_sail()
+            and envs.SGLANG_SAIL_PLA_CUDA.get()
+            and replayssm_d is None
+            and ssm_states.dtype in (torch.float32, torch.bfloat16)
+            and ssm_states.is_contiguous()
+            and layer.head_k_dim == layer.head_v_dim == 128
+        )
+        if (
+            self.kernel_dispatcher.supports_packed_decode
+            and not use_pla_recurrent
+            and (
+                getattr(layer, "lower_bound", None) is None
+                or self.kernel_dispatcher.supports_packed_decode_safe_gate
+            )
         ):
             assert qkv.shape[0] == cache_indices.shape[0], (
                 "KDA packed decode requires one token per sequence (T=1): "
