@@ -17,6 +17,7 @@ from typing import Optional
 import torch
 
 _EP16_LIVE = os.getenv("DG_EP16_LIVE") == "1"
+_EP32_LIVE = os.getenv("DG_EP32_LIVE") == "1"
 
 _DEFAULT_MMA_TYPE = "fp8xfp4"
 
@@ -111,7 +112,28 @@ def prepare_ppu_shared_experts(moe, get_buffer):
     if first is None or second is None:
         return False
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    # Keep the generic shared-expert switch independent of the PPU-specific
+    # packer. These CP8 experiments are opt-in, before any graph is captured.
+    policy = os.getenv("DG_EP8_CP8_PREPARE")
+    cp8 = (
+        policy in ("separate", "panels")
+        and mma == "fp8xfp4"
+        and moe.experts.num_experts == 384
+        and moe.config.num_experts_per_tok == 6
+        and get_parallel().tp_size == 8
+        and get_parallel().ep_size == 8
+        and get_parallel().attn_cp_size == 8
+        and get_parallel().attn_dp_size == 1
+        and get_parallel().enable_prefill_cp
+        and get_parallel().cp_strategy == "interleave"
+        and not get_exec().moe.enable_eplb
+    )
+    if cp8 and policy == "separate":
+        # Leave the original replicated dense MLP live. Its forward path
+        # always asks for a zero-shared-expert routed workspace.
+        return False
 
     buf = get_buffer(moe, num_shared_experts=1)
     experts = moe.experts
@@ -128,7 +150,16 @@ def prepare_ppu_shared_experts(moe, get_buffer):
                 and getattr(buf, "_flash_shared", False)
             )
         )
-        and buf.num_max_tokens_per_rank == 16384
+        and (
+            buf.num_max_tokens_per_rank == 16384
+            or (
+                cp8
+                and policy == "panels"
+                and buf.num_max_tokens_per_rank == 4096
+                and buf.group.size() == 8
+                and getattr(buf, "_flash_shared", False)
+            )
+        )
         and not get_exec().moe.enable_eplb
         and experts.w13_weight.ndim == 3
     ):
@@ -305,6 +336,17 @@ def run_ppu_mega_routed(
             if shared_input is None:
                 shared_input = _shared_fp8_input(deep_gemm, hidden_states, buf)
             kernel_kwargs["shared_input"] = shared_input
+    if _EP32_LIVE and buf.group.size() == 32:
+        from sglang.srt.layers.moe import ep32_live
+
+        ep32_live.observe(
+            experts,
+            buf,
+            num_tokens,
+            kernel,
+            deep_gemm.ppu0017_mega_moe_pre_dispatch,
+            kernel_kwargs,
+        )
     if _EP16_LIVE and buf.group.size() == 16:
         from sglang.srt.layers.moe import ep16_live
 
