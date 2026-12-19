@@ -2345,6 +2345,8 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_PPU_DSV4_W4A8"
     )
+    # Offline FP4 panels for static EP8 workers within the MegaMoE token cap.
+    SGLANG_SAIL_MEGAMOE_ROUTED_PANELS = EnvBool(False)
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)

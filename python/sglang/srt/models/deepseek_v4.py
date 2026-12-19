@@ -649,7 +649,7 @@ def _apply_wo_a_bf16_matmul(
         result = torch.empty(
             (o.shape[0], wo_a.shape[0], wo_a.shape[1]), dtype=o.dtype, device=o.device
         )
-        deep_gemm.einsum("bhr,hdr->bhd", o, wo_a, result, use_acblaslt=False)
+        deep_gemm.einsum("bhr,hdr->bhd", o, wo_a, result)
         return result
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
@@ -1862,9 +1862,7 @@ class MQALayer(MqaAttentionBase):
             **options,
         )
         if packed and self.mega_wo_a_einsum:
-            return _ppu_mega_wo_a_einsum(
-                result, *self.mega_wo_a, out, quantize_wo_b
-            )
+            return _ppu_mega_wo_a_einsum(result, *self.mega_wo_a, out, quantize_wo_b)
         if packed and len(result) == 3:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
                 project_packed_wo_a,
@@ -1980,9 +1978,7 @@ class MQALayer(MqaAttentionBase):
             self.__dict__["_wq_b_quant_kind_cache"] = cached
         return cached or None
 
-    def _normalize_q_lora(
-        self, q: torch.Tensor
-    ) -> Tuple[torch.Tensor, _WqBInput]:
+    def _normalize_q_lora(self, q: torch.Tensor) -> Tuple[torch.Tensor, _WqBInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
@@ -6071,6 +6067,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
+        import os as load_os
+
+        sync_load = load_os.getenv("DP64_SYNC_LOAD") == "1"
         with concurrent.futures.ThreadPoolExecutor() as executor:
             futures = []
             weight_names = []
@@ -6091,7 +6090,9 @@ class DeepseekV4ForCausalLM(nn.Module):
                         "SGLANG_OPT_FP8_WO_A_GEMM=0."
                     )
                 try:
-                    use_async_loading = should_async_load(loaded_weight)
+                    use_async_loading = not sync_load and should_async_load(
+                        loaded_weight
+                    )
 
                     name = self.remap_weight_name_to_dpsk_hf_format(
                         name,

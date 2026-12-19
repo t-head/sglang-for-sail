@@ -77,6 +77,7 @@ from sglang.srt.utils.common import (
     is_cpu,
     is_npu,
     is_pin_memory_available,
+    is_sail,
     use_intel_amx_backend,
 )
 
@@ -485,6 +486,9 @@ class LogitsProcessor(nn.Module):
             ),
             enabled=(
                 enable_multimem_all_gather
+                # SAIL has no NVLink multicast. Avoid the symmetric-memory
+                # rendezvous and gather logits with the TP communicator.
+                and not is_sail()
                 and self.do_tensor_parallel_all_gather
                 and not self.use_attn_tp_group
             ),

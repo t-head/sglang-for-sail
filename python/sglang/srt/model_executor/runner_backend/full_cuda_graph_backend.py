@@ -163,7 +163,35 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
-                output = forward_fn()
+                if (
+                    warmup_step == 0
+                    and __import__("os").environ.get("DP64_SYNC_WARMUP") == "1"
+                ):
+                    # Keep cold JIT skew outside the ICNLink barrier on the first dry run.
+                    from unittest.mock import patch
+
+                    from sglang.srt.layers.moe import mega_moe_ppu
+
+                    lookup = mega_moe_ppu._ppu_mega_moe_kernel
+
+                    def synced_lookup(*args, **kwargs):
+                        kernel = lookup(*args, **kwargs)
+                        if kernel is None:
+                            return None
+
+                        def invoke(*a, **kw):
+                            self._device_module.synchronize()
+                            self._tp_group.barrier()
+                            return kernel(*a, **kw)
+
+                        return invoke
+
+                    with patch.object(
+                        mega_moe_ppu, "_ppu_mega_moe_kernel", synced_lookup
+                    ):
+                        output = forward_fn()
+                else:
+                    output = forward_fn()
             if self._reuse_output_buffer and warmup_step == 1:
                 warmup_output = output
             del output

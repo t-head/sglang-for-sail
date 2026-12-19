@@ -256,6 +256,11 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         max_tokens_per_rank = hidden_states.shape[0]
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     ret = max_tokens_per_rank <= cap
+    if not ret and getattr(moe.experts, "_ppu_mega_panels", False):
+        raise RuntimeError(
+            "MegaMoE panel weights require batches within the workspace capacity. "
+            "Reduce the prefill chunk or disable SGLANG_SAIL_MEGAMOE_ROUTED_PANELS."
+        )
     if ret:
         _log_mega_moe_hit(moe)
     return ret

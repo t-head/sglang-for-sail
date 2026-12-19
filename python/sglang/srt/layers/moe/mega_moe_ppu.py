@@ -107,7 +107,32 @@ def prepare_ppu_shared_experts(moe, get_buffer):
     second = _shared_pair(shared.down_proj, h, i)
     if first is None or second is None:
         return False
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_exec
+
     buf = get_buffer(moe, num_shared_experts=1)
+    experts = moe.experts
+    if (
+        envs.SGLANG_SAIL_MEGAMOE_ROUTED_PANELS.get()
+        and mma == "fp8xfp4"
+        and buf.group.size() in (8, 16, 32, 64)
+        and buf.num_topk == 6
+        and 384 <= buf.num_experts <= 448
+        and buf.num_max_tokens_per_rank == 16384
+        and not get_exec().moe.enable_eplb
+        and experts.w13_weight.ndim == 3
+    ):
+        # The paired weights are already prepared. Repack once before capture.
+        first_panel, second_panel = deep_gemm.ppu0017_transform_weights_for_mega_moe(
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            sym_buffer=buf,
+            tiled_routed_weights=True,
+        )
+        experts.mega_l1_weights, experts.mega_l2_weights = first_panel, second_panel
+        experts.w13_weight.data = first_panel.weight
+        experts.w2_weight.data = second_panel.weight
+        experts._ppu_mega_panels = True
     moe.mega_shared_l1_weights, moe.mega_shared_l2_weights = (
         deep_gemm.ppu0017_transform_weights_for_mega_moe(first, second, sym_buffer=buf)
     )
