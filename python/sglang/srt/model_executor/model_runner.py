@@ -1217,6 +1217,16 @@ class ModelRunner:
             self.memory_pool_config = memory_pool_config
 
         self.init_kv_cache_configurator(draft_parallel_layout)
+        if (
+            envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            and is_sail()
+            and not self.is_draft_worker
+            and self.kv_cache_configurator.mambaish_config is not None
+        ):
+            from sglang.srt.hardware_backend.sail.moe.deepep import SailDeepEPBuffer
+
+            SailDeepEPBuffer.prebuild_prefill_buffer(self.model)
+
         expert_slots = None
         if get_exec().moe.enable_paged_experts and (
             get_exec().moe.paged_experts_num_resident in (None, "auto")

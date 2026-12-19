@@ -58,6 +58,21 @@ DEEPEP_SUPPORT_USE_FABRIC = deepep.use_deepep and _buffer_supports_use_fabric(
 )
 
 
+def _deep_ep_dispatchers(model):
+    from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
+    from sglang.srt.layers.moe.token_dispatcher.base import iter_dispatchers
+
+    for wrapper in iter_dispatchers(model):
+        dispatchers = (
+            wrapper._inners
+            if isinstance(wrapper, MaybeTboDeepEPDispatcher)
+            else (wrapper,)
+        )
+        for dispatcher in dispatchers:
+            if isinstance(dispatcher, deepep.DeepEPDispatcher):
+                yield dispatcher
+
+
 class SailDeepEPBuffer(DeepEPBuffer):
     """DeepEP comm buffer with SAIL's fabric flag and dispatch timeout."""
 
@@ -78,14 +93,34 @@ class SailDeepEPBuffer(DeepEPBuffer):
         return max(capacity, min(max_decode_batch_tokens(), 1024))
 
     @classmethod
+    def prebuild_prefill_buffer(cls, model) -> None:
+        """Charge the shared DeepEP allocation to the static pool budget."""
+        if (
+            get_disagg().disaggregation_mode != "prefill"
+            or get_exec().moe.is_ep_offset_joiner
+            or get_exec().moe.is_ep_scale_joiner
+            or max_speculative_num_draft_tokens()
+            or cls._state().buffer is not None
+        ):
+            return
+
+        # All layers registered their layouts during model loading. Unlike
+        # decode, the prefill layout does not depend on the request pool.
+        # Joiners must wait for their EP peers at the later rendezvous.
+        for dispatcher in _deep_ep_dispatchers(model):
+            dispatcher.prebuild()
+            logging.getLogger(__name__).info(
+                "Prebuilt SAIL DeepEP buffer before prefill cache sizing"
+            )
+            return
+
+    @classmethod
     def bind_decode_pool(cls, model, request_slots: int) -> None:
         """Finalize the implicit AUTO layout before the first buffer allocation."""
-        from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
         from sglang.srt.layers.dp_attention import (
             get_cuda_graph_max_batch_size,
             get_eager_max_batch_size,
         )
-        from sglang.srt.layers.moe.token_dispatcher.base import iter_dispatchers
         from sglang.srt.model_executor.cuda_graph_config import Backend
 
         graph = get_exec().graph.cuda_graph_config
@@ -111,20 +146,12 @@ class SailDeepEPBuffer(DeepEPBuffer):
             get_eager_max_batch_size(request_slots),
         )
         impls = []
-        for wrapper in iter_dispatchers(model):
-            dispatchers = (
-                wrapper._inners
-                if isinstance(wrapper, MaybeTboDeepEPDispatcher)
-                else [wrapper]
+        for dispatcher in _deep_ep_dispatchers(model):
+            if not dispatcher.deepep_mode.is_auto():
+                return
+            impls.extend(
+                [dispatcher._normal_dispatcher, dispatcher._low_latency_dispatcher]
             )
-            for dispatcher in dispatchers:
-                if not isinstance(dispatcher, deepep.DeepEPDispatcher):
-                    continue
-                if not dispatcher.deepep_mode.is_auto():
-                    return
-                impls.extend(
-                    [dispatcher._normal_dispatcher, dispatcher._low_latency_dispatcher]
-                )
         layouts = {
             (impl.num_max_dispatch_tokens_per_rank, impl.hidden_size, impl.num_experts)
             for impl in impls

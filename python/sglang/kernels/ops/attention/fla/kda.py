@@ -655,6 +655,25 @@ def precompile_k3_recompute_w_u_kernel(
     gk = torch.zeros(shape, dtype=torch.float32, device=device)
     cu_seqlens = torch.tensor([0, 1], dtype=torch.int64, device=device)
     recompute_w_u_fwd(k, v, beta, A, gk=gk, cu_seqlens=cu_seqlens)
+    if is_sail() and torch.cuda.get_device_capability(device) == (8, 9):
+        # A short warmup uses fused diagonal/solve/recompute. The first
+        # large varlen prefill uses separate kernels with different tuning
+        # keys. Prime them before the KV and Mamba pools consume free memory.
+        tokens = 64 * (256 // num_heads + 1)
+        shape = (1, tokens, num_heads, 128)
+        zeros = torch.zeros(shape, dtype=dtype, device=device)
+        chunk_kda_fwd_intra(
+            q=zeros,
+            k=zeros,
+            v=zeros,
+            gk=torch.zeros(shape, dtype=torch.float32, device=device),
+            beta=torch.zeros(shape[:-1], dtype=torch.float32, device=device),
+            scale=128**-0.5,
+            cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32, device=device),
+            safe_gate=True,
+            fuse_diagonal=False,
+            fuse_recompute=False,
+        )
     return True
 
 
