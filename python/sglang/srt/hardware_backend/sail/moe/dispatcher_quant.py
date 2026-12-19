@@ -67,6 +67,9 @@ def build_early_dispatcher_quant_config(layer: "FusedMoE") -> dict:
     elif isinstance(layer.quant_method, W8A8Int8MoEMethod) or ct_int8:
         quant_config_dict["dispatcher_output_dtype"] = "int8"
     elif isinstance(layer.quant_method, Mxfp4MoEMethod):
+        if layer.quant_method.use_sail_situ_w4a8:
+            # FP8 activations use a single FP32 scale per row on the wire.
+            return {"dispatcher_output_dtype": "fp8", "is_channel_quant": True}
         quant_config_dict["dispatcher_output_dtype"] = (
             "bf16"
             if (
