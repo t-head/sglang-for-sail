@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.fla.utils import (
     is_intel,
     is_nvidia,
 )
+from sglang.srt.utils.device import is_sail
 
 if is_intel:
     from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
@@ -622,6 +623,16 @@ _K3_RECOMPUTE_W_U_CONFIGS = {
     (9, 0): {"BK": 128, "BV": 128, "num_warps": 8, "num_stages": 2},
     (10, 3): {"BK": 64, "BV": 128, "num_warps": 8, "num_stages": 2},
 }
+
+if is_sail():
+    # Large K3 prefills reach the non-fused kernel after warmup. Use the
+    # measured SM89 tile to avoid Triton's 256 MiB tuning buffer at that point.
+    _K3_RECOMPUTE_W_U_CONFIGS[(8, 9)] = {
+        "BK": 64,
+        "BV": 128,
+        "num_warps": 8,
+        "num_stages": 2,
+    }
 
 
 @torch.inference_mode()
