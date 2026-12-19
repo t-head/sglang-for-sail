@@ -521,7 +521,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             _is_sail
             and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
             and get_moe_runner_backend().is_deep_gemm()
-            and get_moe_a2a_backend().is_none()
+            and (get_moe_a2a_backend().is_none() or get_moe_a2a_backend().is_deepep())
         ):
             from sglang.srt.hardware_backend.sail.quantization.mxfp4_situ import (
                 validate_situ_w4a8,
@@ -2077,10 +2077,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         if self.use_sail_situ_w4a8:
             from sglang.srt.hardware_backend.sail.quantization.mxfp4_situ import (
+                deepep_situ_w4a8,
                 sail_situ_w4a8,
             )
 
             cfg = self.moe_runner_config
+            if not DispatchOutputChecker.format_is_standard(dispatch_output):
+                return deepep_situ_w4a8(layer, dispatch_output, cfg)
             weights, ids, _ = dispatch_output.topk_output
             return StandardCombineInput(
                 hidden_states=sail_situ_w4a8(

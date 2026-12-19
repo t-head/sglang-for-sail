@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -81,9 +82,27 @@ class TestSailMxfp4Situ(unittest.TestCase):
             topk
         )
         weights = scores.softmax(-1)
-        dispatch = SimpleNamespace(
-            hidden_states=x, topk_output=(weights, ids.int(), None)
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
         )
+        from sglang.srt.hardware_backend.sail.moe import permute
+        from sglang.srt.hardware_backend.sail.moe.dispatcher_quant import (
+            build_early_dispatcher_quant_config,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.deepep import (
+            DeepEPLLDispatchOutput,
+            DeepEPNormalDispatchOutput,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+
+        layer.quant_method = method
+        self.assertEqual(
+            build_early_dispatcher_quant_config(layer),
+            {"dispatcher_output_dtype": "fp8", "is_channel_quant": True},
+        )
+        dispatch = StandardDispatchOutput(x, None, (weights, ids.int(), None))
         actual = method.apply(layer, dispatch).hidden_states
         expected = torch.zeros_like(x, dtype=torch.float32)
         for e in range(experts):
@@ -94,6 +113,67 @@ class TestSailMxfp4Situ(unittest.TestCase):
             expected[idx] += (z @ w2.T) * weights[idx, route, None]
         relative_error = (actual.float() - expected).norm() / expected.norm()
         self.assertLess(relative_error.item(), 0.07)
+
+        # Feed identical tokens through the normal and masked DeepEP layouts.
+        # Scatter may release its input buffers, so use private copies.
+        a, scales = sglang_per_token_quant_fp8(x)
+        counts = torch.bincount(ids.flatten(), minlength=experts)
+        normal = DeepEPNormalDispatchOutput(
+            a.clone(), scales.clone(), ids, weights, counts.tolist()
+        )
+        settings = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+        with (
+            patch.object(permute, "get_exec", return_value=settings),
+            patch.object(
+                permute,
+                "get_offloader",
+                return_value=SimpleNamespace(forbid_copy_engine_usage=False),
+            ),
+        ):
+            combined = method.apply(layer, normal).hidden_states
+            # Split through expert intervals and leave a short last slice.
+            with patch(
+                "sglang.srt.hardware_backend.sail.quantization.mxfp4_situ."
+                "_SITU_NORMAL_MAX_ROWS",
+                48,
+            ):
+                split = DeepEPNormalDispatchOutput(
+                    a.clone(), scales.clone(), ids, weights, counts.tolist()
+                )
+                tiled = method.apply(layer, split).hidden_states
+                torch.testing.assert_close(tiled, combined, atol=0, rtol=0)
+        self.assertLess(
+            ((combined.float() - expected).norm() / expected.norm()).item(), 0.07
+        )
+
+        capacity = 128
+        slab = a.new_zeros((experts, capacity, hidden))
+        slab_scale = scales.new_zeros((experts, capacity, 1))
+        for e in range(experts):
+            idx = torch.where(ids == e)[0]
+            slab[e, : len(idx)].copy_(a.view(torch.uint8)[idx].view(a.dtype))
+            slab_scale[e, : len(idx)].copy_(scales[idx].reshape(-1, 1))
+        ll = DeepEPLLDispatchOutput(
+            slab, slab_scale, ids, weights, counts.int(), tokens * topk // experts
+        )
+        masked = method.apply(layer, ll).hidden_states
+        # Bound the workspace to six experts and exercise a shorter final tile.
+        with patch(
+            "sglang.srt.hardware_backend.sail.quantization.mxfp4_situ."
+            "_SITU_MASKED_WORKSPACE_BYTES",
+            6 * capacity * 2 * intermediate * 2,
+        ):
+            tiled_ll = method.apply(layer, ll).hidden_states
+        combined = torch.zeros_like(expected)
+        for e in range(experts):
+            idx, route = torch.where(ids == e)
+            torch.testing.assert_close(
+                tiled_ll[e, : len(idx)], masked[e, : len(idx)], atol=0, rtol=0
+            )
+            combined[idx] += masked[e, : len(idx)].float() * weights[idx, route, None]
+        self.assertLess(((combined - expected).norm() / expected.norm()).item(), 0.07)
 
 
 if __name__ == "__main__":
