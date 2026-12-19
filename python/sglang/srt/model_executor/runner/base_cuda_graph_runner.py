@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.environ import envs
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -78,18 +77,20 @@ def freeze_gc(enable_cudagraph_gc: bool):
 
 def _sail_deepep_graph_row_limit() -> Optional[int]:
     """Both graph runners capture AUTO dispatch on its low-latency path."""
-    limit = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
-    if limit.is_set():
-        from sglang.srt.layers.moe.utils import get_deepep_mode, get_moe_a2a_backend
-        from sglang.srt.utils import is_sail
+    if not is_sail():
+        return None
+    from sglang.srt.layers.moe.utils import get_deepep_mode, get_moe_a2a_backend
 
-        if (
-            is_sail()
-            and get_moe_a2a_backend().is_deepep()
-            and get_deepep_mode().enable_low_latency()
-        ):
-            return limit.get()
-    return None
+    if not get_moe_a2a_backend().is_deepep():
+        return None
+    mode = get_deepep_mode()
+    if not mode.enable_low_latency():
+        return None
+    from sglang.srt.hardware_backend.sail.moe.deepep import SailDeepEPBuffer
+
+    # The implicit capacity is finite too. Reuse the dispatcher's policy,
+    # including its larger verification layout for non-DP speculation.
+    return SailDeepEPBuffer.dispatch_token_capacity(mode)
 
 
 def get_batch_sizes_to_capture(
@@ -163,7 +164,7 @@ def get_batch_sizes_to_capture(
     capture_bs = [bs for bs in capture_bs if bs * alignment_width % mul_base == 0]
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     # A decode graph dispatches its padded rows, even on a DP rank
-    # serving only one request. Keep explicit low-latency limits intact.
+    # serving only one request. Respect the low-latency buffer capacity.
     max_rows = _sail_deepep_graph_row_limit()
     if max_rows is not None:
         capture_bs = [bs for bs in capture_bs if bs * captured_req_width <= max_rows]

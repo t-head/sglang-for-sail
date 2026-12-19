@@ -213,15 +213,17 @@ if __name__ == "__main__":
         (True, "deepep", "normal", 256, 1, [1, 32, 128, 256, 512]),
         (False, "deepep", "auto", 256, 1, [1, 32, 128, 256, 512]),
         (True, "none", "auto", 256, 1, [1, 32, 128, 256, 512]),
-        (True, "deepep", "auto", None, 1, [1, 32, 128, 256, 512]),
+        (True, "deepep", "auto", None, 1, [1, 32, 128]),
+        (True, "deepep", "low_latency", None, 3, [1, 32]),
+        (True, "deepep", "normal", None, 1, [1, 32, 128, 256, 512]),
     ],
 )
 def test_sail_deepep_capture_limit(
     monkeypatch, sail, backend, mode, limit, width, expected
 ):
-    from sglang.srt import utils
     from sglang.srt.environ import envs
     from sglang.srt.layers.moe import utils as moe
+    from sglang.srt.model_executor.runner import base_cuda_graph_runner as runner_module
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
         get_batch_sizes_to_capture,
     )
@@ -229,8 +231,8 @@ def test_sail_deepep_capture_limit(
 
     bound = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
     monkeypatch.setattr(bound, "is_set", lambda: limit is not None)
-    monkeypatch.setattr(bound, "get", lambda: limit)
-    monkeypatch.setattr(utils, "is_sail", lambda: sail)
+    monkeypatch.setattr(bound, "get", lambda: 128 if limit is None else limit)
+    monkeypatch.setattr(runner_module, "is_sail", lambda: sail)
     monkeypatch.setattr(moe, "get_moe_a2a_backend", lambda: moe.MoeA2ABackend(backend))
     monkeypatch.setattr(moe, "get_deepep_mode", lambda: moe.DeepEPMode(mode))
     runner = SimpleNamespace(
