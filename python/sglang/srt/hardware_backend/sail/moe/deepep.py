@@ -25,7 +25,13 @@ from sglang.srt.layers.moe.token_dispatcher.deepep import (
     _DeepEPDispatcherImplLowLatency,
     _DeepEPDispatcherImplNormal,
 )
-from sglang.srt.layers.moe.utils import DispatcherOutputDtype
+from sglang.srt.layers.moe.utils import DeepEPMode, DispatcherOutputDtype
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_parallel,
+    max_decode_batch_tokens,
+    max_speculative_num_draft_tokens,
+)
 
 # Vendor builds differ in whether the buffer exposes a timeout knob.
 DEEPEP_SUPPORT_TIMEOUT_CONTROL = deepep.use_deepep and hasattr(
@@ -52,6 +58,22 @@ DEEPEP_SUPPORT_USE_FABRIC = deepep.use_deepep and _buffer_supports_use_fabric(
 
 class SailDeepEPBuffer(DeepEPBuffer):
     """DeepEP comm buffer with SAIL's fabric flag and dispatch timeout."""
+
+    @classmethod
+    def dispatch_token_capacity(cls, mode: DeepEPMode) -> int:
+        capacity = super().dispatch_token_capacity(mode)
+        if (
+            not mode.enable_low_latency()
+            or envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.is_set()
+            or get_disagg().disaggregation_mode == "prefill"
+            or (max_speculative_num_draft_tokens() or 1) <= 1
+            or get_parallel().attn_dp_size != 1
+        ):
+            return capacity
+        # Without attention DP, target verification can send the entire
+        # decode batch from each EP rank, including with prefill CP. Size
+        # the shared layout before either AUTO dispatcher registers it.
+        return max(capacity, min(max_decode_batch_tokens(), 1024))
 
     @classmethod
     def mnnvl_fabric_supported(cls) -> bool:
