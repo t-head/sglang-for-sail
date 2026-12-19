@@ -246,6 +246,10 @@ class DeepEPBuffer:
         return state
 
     @classmethod
+    def dispatch_token_capacity(cls, mode: DeepEPMode) -> int:
+        return envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+
+    @classmethod
     def mnnvl_fabric_supported(cls) -> bool:
         """Whether this platform can put the comm buffer on MNNVL fabric."""
         return _is_mnnvl_fabric_supported()
@@ -694,7 +698,7 @@ class _DeepEPDispatcherImplBase:
         self.params_bytes = 2
         # A large value will lead to large memory occupation, thus users should change it accordingly
         self.num_max_dispatch_tokens_per_rank = (
-            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            self._buffer_cls.dispatch_token_capacity(deepep_mode)
         )
         # DeepEP internode_ll dispatch uses FINISHED_SUM_TAG=1024
         # and the logic requires num-tokens-sent-from-one-rank-to-another-rank less than it
