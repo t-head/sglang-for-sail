@@ -194,6 +194,55 @@ class TestDeepEPFabric(CustomTestCase):
             draft.return_value = None
             self.assertEqual(capacity(DeepEPMode.AUTO), 128)
 
+    def test_sail_prefill_prebuilds_one_shared_buffer_before_pool_sizing(self):
+        buffer = sail_deepep.SailDeepEPBuffer
+        with (
+            patch.dict(get_resources().buffers, {}, clear=True),
+            get_context().override_server_args(deepep_dispatcher_output_dtype="auto"),
+            patch.object(deepep, "use_deepep", True),
+            patch.object(deepep, "is_sail", return_value=True),
+            patch.object(sail_deepep, "get_disagg") as disagg,
+            patch.object(sail_deepep, "get_exec") as execution,
+            patch.object(
+                sail_deepep, "max_speculative_num_draft_tokens", return_value=None
+            ) as draft,
+        ):
+            moe = execution.return_value.moe
+            moe.is_ep_scale_joiner = moe.is_ep_offset_joiner = False
+            disagg.return_value.disaggregation_mode = "prefill"
+            model = torch.nn.Module()
+            model.dispatcher = deepep.DeepEPDispatcher(
+                group=None,
+                router_topk=2,
+                num_experts=4,
+                num_local_experts=4,
+                hidden_size=128,
+                params_dtype=torch.bfloat16,
+                deepep_mode=DeepEPMode.AUTO,
+            )
+            state = buffer._state()
+            original = state.registered_layouts.copy()
+            with patch.object(model.dispatcher, "prebuild") as prebuild:
+                for role in ("null", "decode"):
+                    disagg.return_value.disaggregation_mode = role
+                    buffer.prebuild_prefill_buffer(model)
+                disagg.return_value.disaggregation_mode = "prefill"
+                moe.is_ep_offset_joiner = True
+                buffer.prebuild_prefill_buffer(model)
+                moe.is_ep_offset_joiner = False
+                moe.is_ep_scale_joiner = True
+                buffer.prebuild_prefill_buffer(model)
+                moe.is_ep_scale_joiner = False
+                draft.return_value = 4
+                buffer.prebuild_prefill_buffer(model)
+                draft.return_value = None
+                prebuild.assert_not_called()
+                buffer.prebuild_prefill_buffer(model)
+                state.buffer = object()
+                buffer.prebuild_prefill_buffer(model)
+                prebuild.assert_called_once_with()
+                self.assertEqual(state.registered_layouts, original)
+
     def test_sail_auto_decode_uses_the_aligned_request_pool(self):
         from sglang.srt.layers import dp_attention
         from sglang.srt.model_executor.cuda_graph_config import Backend

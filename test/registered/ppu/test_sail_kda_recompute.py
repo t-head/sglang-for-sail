@@ -38,3 +38,37 @@ class TestSailKDARecompute(unittest.TestCase):
             w, u, kg = kda.recompute_w_u_fwd(k, v, beta, matrix, gate, cu)
         for actual, expected in ((w, k * 0.5), (u, v * 0.5), (kg, k)):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_large_varlen_solve_needs_no_runtime_tuning(self):
+        import triton
+
+        from sglang.kernels.ops.attention.fla import kda
+
+        heads, width, n = 6, 128, 4096
+        self.assertTrue(
+            kda.precompile_k3_recompute_w_u_kernel(
+                num_heads=heads, dtype=torch.bfloat16, device=torch.device("cuda")
+            )
+        )
+        x = torch.zeros(1, n, heads, width, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(x)
+        beta = torch.full(x.shape[:-1], 0.5, device="cuda", dtype=torch.float32)
+        with patch.object(
+            triton.runtime.driver.active,
+            "get_empty_cache_for_benchmark",
+            side_effect=AssertionError("Unexpected KDA autotuning during prefill"),
+        ):
+            w, u, _, kg, _, _ = kda.chunk_kda_fwd_intra(
+                q=x,
+                k=x,
+                v=v,
+                gk=torch.zeros_like(x, dtype=torch.float32),
+                beta=beta,
+                scale=width**-0.5,
+                cu_seqlens=torch.tensor([0, 131, n], dtype=torch.int32, device="cuda"),
+                safe_gate=True,
+                fuse_diagonal=False,
+                fuse_recompute=False,
+            )
+        for actual, expected in ((w, x), (u, v * 0.5), (kg, x)):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
