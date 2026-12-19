@@ -305,6 +305,7 @@ from sglang.srt.state_capturer.routed_experts import (
 from sglang.srt.utils import (
     get_available_gpu_memory,
     is_npu,
+    is_sail,
     set_cuda_arch,
     slow_rank_detector,
 )
@@ -1242,6 +1243,11 @@ class ModelRunner:
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = result.full_max_total_num_tokens
             self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
+
+        if envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get() and is_sail():
+            from sglang.srt.hardware_backend.sail.moe.deepep import SailDeepEPBuffer
+
+            SailDeepEPBuffer.bind_decode_pool(self.model, self.req_to_token_pool.size)
 
         self._init_post_memory_pool_components()
 
