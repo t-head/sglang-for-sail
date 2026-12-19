@@ -1034,15 +1034,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     def get_confidence_budget_prepare(self):
-        if self._verify_planner is None:
+        if not self._hosts_draft or self._verify_planner is None:
             return None
         return self._verify_planner.confidence_budget_prepare()
 
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
-        if self._verify_planner is not None:
+        if self._hosts_draft and self._verify_planner is not None:
             self._verify_planner.set_forced_budget_frac(frac)
 
     def dump_info_records(self) -> Optional[dict]:
+        # Server state queries reach every PP stage, including target-only ones.
+        if not self._hosts_draft:
+            return None
         dumped = self._info_dumper.dump()
         if dumped is not None:
             dumped["simulate_acc_len"] = (
@@ -1051,12 +1054,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         return dumped
 
     def clear_info_records(self) -> None:
-        self._info_dumper.clear()
+        if self._hosts_draft:
+            self._info_dumper.clear()
 
     @property
     def sparse_verify_ct(self) -> Optional[int]:
         """Verify steps accepted on the top-k support; None when it cannot run."""
-        return None if self._sparse_verify is None else self._sparse_verify.verify_ct
+        if not self._hosts_draft or self._sparse_verify is None:
+            return None
+        return self._sparse_verify.verify_ct
 
     def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
         """The fused selection (SM100), or None when it is off. Runs here: both models are loaded, and neither the

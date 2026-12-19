@@ -62,6 +62,40 @@ class TestDFlashEarlierPipelineStage(CustomTestCase):
         self.assertIs(out.new_seq_lens, batch.seq_lens)
         self.assertEqual(published, [batch.seq_lens])
 
+    def test_draft_state_on_pipeline_stages(self):
+        from sglang.srt.managers.scheduler_components.internal_state import (
+            SchedulerInternalStateController,
+        )
+
+        worker = _earlier_stage_worker()
+        algorithm = Mock()
+        algorithm.is_none.return_value = False
+        algorithm.is_dflash_family.return_value = True
+        algorithm.is_dflash.return_value = True
+        scheduler = SimpleNamespace(
+            spec_algorithm=algorithm,
+            draft_worker=worker,
+            metrics_reporter=SimpleNamespace(spec_total_num_forward_ct=0),
+        )
+        controller = SchedulerInternalStateController(scheduler, record_step_time=False)
+        state = {}
+        controller._add_speculative(state)
+        self.assertEqual(state, {})
+        worker.clear_info_records()
+        worker._target_worker._info_dumper.clear.assert_not_called()
+        self.assertIsNone(worker.get_confidence_budget_prepare())
+        worker.set_dspark_forced_budget_frac(None)
+
+        worker._hosts_draft = True
+        worker._info_dumper = Mock()
+        worker._info_dumper.dump.return_value = {"steps": 4}
+        worker._sparse_verify = SimpleNamespace(verify_ct=3)
+        controller._add_speculative(state)
+        self.assertEqual(state["dspark_info_record"]["steps"], 4)
+        self.assertEqual(state["dflash_sparse_verify_ct"], 3)
+        worker.clear_info_records()
+        worker._info_dumper.clear.assert_called_once_with()
+
     def test_draft_setup_is_skipped(self):
         worker = _earlier_stage_worker()
         self.assertIsNone(worker.alloc_memory_pool())
