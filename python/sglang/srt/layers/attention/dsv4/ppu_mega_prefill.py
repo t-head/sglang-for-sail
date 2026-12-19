@@ -1,5 +1,6 @@
 """PPU1.7 MegaAttention and its per-32 WO-A projection."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -10,6 +11,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.srt.utils.common import ppu_mega_packed_scales
 
 
+_EP8_WOA704 = os.getenv("DG_EP8_PREFILL_WOA704") == "1"
+_EP8_WOSF704 = os.getenv("DG_EP8_PREFILL_WOSF704") == "1"
+_EP8_WOQ704 = os.getenv("DG_EP8_PREFILL_WOQ704") == "1"
+_EP8_ROWS = (4096, 8192, 16384, 32768, 65536)
 
 
 def unpack_output_scales(packed: torch.Tensor) -> torch.Tensor:
@@ -169,6 +174,61 @@ def _project_wo_a_grouped(data, scales, weight, weight_scales, output, gemm):
     rows, groups, width = data.shape
     # Bound staging memory independently of the prefill length. At 8 groups
     # and 4096 rows the FP8 and BF16 workspaces are 128 and 64 MiB.
+    # Keep both FP8 input and BF16 output in token-major order. The same
+    # 4096-row chunks and scale packer are used as in the original path.
+    if _EP8_WOA704 and rows in _EP8_ROWS and ppu_mega_packed_scales():
+        import deep_gemm
+
+        direct = getattr(deep_gemm._C, "ppu0017_ep8_wo704", None)
+        if (
+            callable(direct)
+            and data.is_cuda
+            and scales.shape == (rows, 8, 32)
+            and scales.device == data.device
+            and weight.shape == (8, 1024, 4096)
+            and weight.dtype == data.dtype
+            and weight_scales.shape == (8, 1024, 32)
+            and weight_scales.dtype == torch.int32
+            and output is not None
+            and output.shape == (rows, 8, 1024)
+            and deep_gemm.get_num_sms() == 142
+            and data.data_ptr() % 128 == 0
+            and output.device == data.device
+            and output.data_ptr() % 128 == 0
+            and torch.cuda.get_device_capability(data.device) == (9, 0)
+            and all(
+                t.is_contiguous() and t.device == data.device and t.data_ptr() % 16 == 0
+                for t in (weight, weight_scales)
+            )
+        ):
+            direct_sf = getattr(deep_gemm._C, "ppu0017_ep8_wosf704", None)
+            raw = (
+                callable(direct_sf)
+                and _EP8_WOSF704
+                and _raw_wo704(scales, rows, deep_gemm)
+            )
+            counts = scales.new_full((8,), 4096)
+            for start in range(0, rows, 4096):
+                part = slice(start, start + 4096)
+                if raw:
+                    direct_sf(
+                        data[part],
+                        scales[part],
+                        weight,
+                        weight_scales,
+                        output[part],
+                        counts,
+                    )
+                else:
+                    direct(
+                        data[part],
+                        _pack_wo_a_scales(scales[part]),
+                        weight,
+                        weight_scales,
+                        output[part],
+                        counts,
+                    )
+            return output
     chunk = min(rows, 4096)
     fuse_pack = data.is_cuda and 1 < rows <= 192 and scales.shape == (rows, 8, 32)
     if not fuse_pack:
@@ -201,6 +261,75 @@ def _project_wo_a_grouped(data, scales, weight, weight_scales, output, gemm):
     return output
 
 
+def _raw_wo704(scales, rows, dg):
+    return (
+        scales.stride() == (1, rows * 32, rows)
+        and scales.data_ptr() % 16 == 0
+        and getattr(dg, "get_tc_util", lambda: None)() == 100
+        and not any(
+            k in os.environ
+            for k in (
+                "DG_BLOCK_M",
+                "DG_BLOCK_N",
+                "DG_NUM_SUB_TILES",
+                "DG_PPU_FORCE_MULTICAST",
+                "DG_PPU_NUM_1D_BLOCKS_PER_GROUP",
+                "DG_PPU_CLUSTER_GROUP_SYNC",
+                "DG_PPU_MAINLOOP_SYNC_K",
+                "DG_PPU_FP8_1X3",
+                "DG_PPU_FP8_SPLIT_K",
+            )
+        )
+    )
+
+
+def _woq704_supported(data, scales, weight, weight_scales, dg):
+    rows = data.shape[0]
+    return (
+        data.is_cuda
+        and data.shape == (rows, 8, 4096)
+        and data.data_ptr() % 128 == 0
+        and data.dtype == torch.float8_e4m3fn
+        and scales.dtype == torch.int32
+        and scales.shape == (rows, 8, 32)
+        and scales.device == data.device
+        and weight.shape == (8, 1024, 4096)
+        and weight.dtype == data.dtype
+        and weight_scales.shape == (8, 1024, 32)
+        and weight_scales.dtype == torch.int32
+        and all(
+            t.is_contiguous() and t.device == data.device and t.data_ptr() % 16 == 0
+            for t in (weight, weight_scales)
+        )
+        and data.is_contiguous()
+        and dg.get_num_sms() == 142
+        and torch.cuda.get_device_capability(data.device) == (9, 0)
+        and _raw_wo704(scales, rows, dg)
+    )
+
+
+def _try_woq704(data, scales, weight, weight_scales, dg):
+    if not ppu_mega_packed_scales():
+        return None
+    rows = data.shape[0]
+    op = getattr(getattr(dg, "_C", None), "ppu0017_ep8_woq704", None)
+    if not (
+        _EP8_WOQ704
+        and _EP8_WOA704
+        and callable(op)
+        and _EP8_WOSF704
+        and _woq704_supported(data, scales, weight, weight_scales, dg)
+    ):
+        return None
+    q = data.new_empty((rows, 8, 1024))
+    sf = scales.new_empty((rows, 64))
+    counts = scales.new_full((8,), 4096)
+    for start in range(0, rows, 4096):
+        part = slice(start, start + 4096)
+        op(data[part], scales[part], weight, weight_scales, q[part], sf[part], counts)
+    return q.flatten(1), sf
+
+
 def project_wo_a(
     data, packed_scales, weight, weight_scales, *, out=None, quantize_for_wo_b=False
 ):
@@ -212,6 +341,10 @@ def project_wo_a(
     )
     rows, groups, _ = data.shape
     rank = weight.shape[1]
+    if out is None and quantize_for_wo_b and rows in _EP8_ROWS:
+        pair = _try_woq704(data, packed_scales, weight, weight_scales, deep_gemm)
+        if pair is not None:
+            return pair
     output = out
     if output is None and not (quantize_for_wo_b and data.is_cuda and 1 < rows <= 192):
         output = data.new_empty((rows, groups, rank), dtype=torch.bfloat16)

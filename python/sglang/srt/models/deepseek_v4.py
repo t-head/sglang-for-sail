@@ -1866,6 +1866,7 @@ class MQALayer(MqaAttentionBase):
             and self.qk_rope_head_dim == 64
             and self.compress_ratio in (0, 1, 2)
         )
+        self._ep8_prefill_woq = os.getenv("DG_EP8_PREFILL_WOQ704") == "1"
 
     def _mega_core(
         self,
@@ -2119,6 +2120,14 @@ class MQALayer(MqaAttentionBase):
                             )
                         self._wo_checked = True
                     return (wo_q, wo_s) if wo_fused else wo_y
+            # This opts into an FP8 pair only at the projection. Keep FlashMLA's
+            # existing prefill layout and the caller's out-buffer contract.
+            if (
+                can_quantize_wo_b
+                and self._ep8_prefill_woq
+                and rows in (4096, 8192, 16384, 32768, 65536)
+            ):
+                quantize_wo_b = True
             return project_wo_a(
                 o_fp8, o_s, *self.mega_wo_a, out=out, quantize_for_wo_b=quantize_wo_b
             )
