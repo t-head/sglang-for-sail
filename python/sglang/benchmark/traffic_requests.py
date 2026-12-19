@@ -722,6 +722,10 @@ async def async_request_sglang_generate(
                         # Cumulative chunks make parsing O(n^2) per request on this
                         # single asyncio thread; meteorjson on raw bytes is ~2.2x cheaper.
                         data = meteorjson.loads(payload_bytes)
+                        # A native streaming request may fail after the HTTP
+                        # 200 headers were sent. Never count it as generated.
+                        if data.get("error"):
+                            raise RuntimeError(f"Server error: {data['error']}")
 
                         _meta_info = data.get("meta_info") or {}
                         if _meta_info.get("spec_accept_length") is not None:

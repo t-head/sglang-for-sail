@@ -142,6 +142,31 @@ def sample_random_requests(
             ]
             if return_text:
                 input_content = tokenizer.decode(input_content)
+                # Arbitrary vocabulary IDs can span invalid byte sequences or
+                # merge boundaries. The server tokenizes the decoded text, so
+                # enforce the requested budget in that representation as well.
+                # Some custom tokenizers use a different implementation when
+                # passed any kwargs. Match the server's default encode if possible.
+                encode_kwargs = (
+                    {"add_special_tokens": False} if num_special_tokens else {}
+                )
+                encoded = tokenizer.encode(input_content, **encode_kwargs)
+                budget = int(input_lens[i])
+                if len(encoded) > budget:
+                    # A cut inside a multi-token character can still add tokens.
+                    # Adjust the prefix against the original, unmodified sequence.
+                    end = budget
+                    for _ in range(3):
+                        input_content = tokenizer.decode(encoded[:end])
+                        actual = len(tokenizer.encode(input_content, **encode_kwargs))
+                        if actual == budget:
+                            break
+                        end = max(1, min(len(encoded), end + budget - actual))
+                    if actual > budget:
+                        raise ValueError(
+                            f"Decoded random-ids prompt has {actual} tokens, "
+                            f"exceeding the requested budget of {budget}."
+                        )
             input_requests.append(
                 DatasetRow(
                     prompt=input_content,

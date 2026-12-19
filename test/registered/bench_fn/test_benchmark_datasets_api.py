@@ -519,6 +519,60 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
 
+    def test_random_ids_text_respects_retokenized_budget(self):
+        # Retokenization can expand even the first truncated prefix.
+        tokenizer = MagicMock(vocab_size=128)
+        tokenizer.num_special_tokens_to_add.return_value = 1
+        tokenizer.decode.side_effect = ["a b c d e f", "a b c d e", "a b c d"]
+        tokenizer.encode.side_effect = [list(range(6)), list(range(5)), list(range(4))]
+        [row] = sample_random_requests(
+            input_len=5,
+            output_len=1,
+            num_prompts=1,
+            range_ratio=1.0,
+            tokenizer=tokenizer,
+            dataset_path="",
+            random_sample=False,
+            return_text=True,
+        )
+        tokenizer.encode.assert_called_with("a b c d", add_special_tokens=False)
+        tokenizer.decode.assert_called_with([0, 1, 2])
+        self.assertEqual(row.prompt, "a b c d")
+
+    def test_native_stream_error_after_http_ok(self):
+        from sglang.benchmark.traffic_args import TrafficArgs
+        from sglang.benchmark.traffic_requests import (
+            RequestFuncInput,
+            async_request_sglang_generate,
+        )
+
+        request = RequestFuncInput(
+            prompt="input",
+            api_url="http://localhost/generate",
+            prompt_len=1,
+            output_len=1,
+            model="model",
+            lora_name=None,
+            image_data=None,
+            extra_request_body={},
+            args=TrafficArgs(),
+        )
+        with patch(
+            "sglang.benchmark.traffic_requests._create_bench_client_session"
+        ) as create_session:
+            session = create_session.return_value.__aenter__.return_value
+            session.post = MagicMock()
+            response = session.post.return_value.__aenter__.return_value
+            response.status = 200
+            response.content.__aiter__.return_value = [
+                b'data: {"error":{"message":"Input length exceeded"}}',
+                b"data: [DONE]",
+            ]
+            result = asyncio.run(async_request_sglang_generate(request))
+        self.assertFalse(result.success)
+        self.assertIn("Input length exceeded", result.error)
+        self.assertEqual(result.output_len, 0)
+
     def test_random_sampler(self):
         dataset_path = self._write_sharegpt_json()
         rows_text = sample_random_requests(
