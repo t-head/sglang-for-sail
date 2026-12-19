@@ -108,6 +108,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
+    _sail_deepep_graph_row_limit,
     freeze_gc,
 )
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
@@ -214,7 +215,13 @@ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int
     Dummy capture batches bypass eager padding. Unequal shards can mismatch
     collectives when a dense FFN runs with moe_dense_tp_size=1.
     """
-    return sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
+    buckets = sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
+    # Capture clears is_extend_in_batch, so even AUTO dispatch uses
+    # low latency. Apply the row limit after TP/CP padding.
+    max_rows = _sail_deepep_graph_row_limit()
+    if max_rows is not None:
+        buckets = [n for n in buckets if n <= max_rows]
+    return buckets
 
 
 def _chunked_prefix_variant(num_chunks: int) -> str:
