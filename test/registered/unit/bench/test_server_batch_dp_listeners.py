@@ -226,7 +226,9 @@ class TestBenchmarkStartup(CustomTestCase):
         target = Mock(base_url="http://127.0.0.1:30000")
         with (
             patch.object(server_batch, "acquire_endpoint", return_value=target),
-            patch.object(server_batch, "get_server_info", return_value=_server_info([])),
+            patch.object(
+                server_batch, "get_server_info", return_value=_server_info([])
+            ),
             patch.object(server_batch, "get_tokenizer"),
             patch.object(server_batch, "run_one_case", side_effect=requests.HTTPError),
             self.assertRaises(requests.HTTPError),
