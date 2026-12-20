@@ -2094,7 +2094,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight_inv_scale,
                     cfg.gemm1_alpha,
                     cfg.gemm1_clamp_limit,
-                    cfg.routed_scaling_factor if cfg.routed_scaling_factor is not None else 1.0,
+                    cfg.routed_scaling_factor
+                    if cfg.routed_scaling_factor is not None
+                    else 1.0,
                 )
             )
 
