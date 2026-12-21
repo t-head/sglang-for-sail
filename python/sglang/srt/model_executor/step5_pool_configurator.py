@@ -1280,7 +1280,7 @@ class Step5PoolConfigurator(MemoryPoolConfigurator):
         mapping = allocator.full_to_swa_index_mapping
         if (
             req_pool.size != requests.max_running_requests
-            or req_pool.max_context_len != requests.row_capacity
+            or req_pool.row_width != requests.row_capacity
             or tuple(req_pool.req_to_token.shape)
             != (config.num_req_slots, requests.row_capacity)
             or req_pool.req_to_token.dtype != torch.int32
