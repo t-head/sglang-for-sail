@@ -62,7 +62,7 @@ variants:
       - "1"
       - --enforce-disable-flashinfer-allreduce-fusion
       - --cuda-graph-max-bs-decode
-      - "40"
+      - "128"
       - --max-running-requests
       - "128"
       - --disable-prefill-cuda-graph
