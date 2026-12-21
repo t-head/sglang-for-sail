@@ -106,17 +106,26 @@ The Mega MoE pre-dispatch test targets Blackwell. These tests retain their CUDA
 suites. The standalone DeepGEMM D32 reproducer remains available for manual
 validation of the legacy ABI.
 
+## Serving and test commands
+
+Use `ppu_recipe.resolve_server(recipe_path, variant=..., preset=...)` to inspect a
+deployment without loading a policy. Use `recipe_policy.resolve_test(policy_path,
+tier=..., case_id=...)` for the CI job. Only Light Perf needs a case ID. CI applies
+cache, metrics and test-weight settings after resolving the deployment.
+`recipe_commands.py` builds the test commands and probe payloads.
+`recipe_select.py` schedules jobs from the resolved hardware and topology.
+
 ## Light Performance Pilot
 
 Light Perf runs prefill and decode with full-layer dummy weights. Each policy
-selects a serving recipe variant and optionally a serving preset. It also
-declares the benchmark engine, input shapes, and minimum throughput. The
-optional `benchmark` blocks apply only to Light Perf. The tier block can
-disable recipe features, set the benchmark topology, and add or remove flags.
-Each case can then add or remove flags for its own workload. Cases retain their original `one_batch` or
-`one_batch_server` engine. The server benchmark uses synthetic `random-ids`
-prompts. Each shape uses the lowest throughput measured for that shape in the
-three reference CI runs as its baseline
+selects a deployment recipe. A case can reference a named variant or preset
+for its workload. Cases share one hardware allocation and checkpoint. The
+runner uses the selected recipe's server flags and environment with the
+policy's benchmark engine, input shapes and cache mode. `one_batch_server`
+uses synthetic `random-ids` prompts.
+
+For each shape, use the lowest measured throughput from three reference CI
+runs as the baseline. The original reference runs are linked below
 ([run 1](https://github.com/t-head/sglang-for-sail/actions/runs/45749088627),
 [run 2](https://github.com/t-head/sglang-for-sail/actions/runs/45781044140),
 [run 3](https://github.com/t-head/sglang-for-sail/actions/runs/45781086154)).
@@ -126,10 +135,20 @@ or a mapping from every declared `input_len` to its own baseline.
 The effective floor is `baseline * (1 - allowed_drop_ratio)`. The current
 cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
 
+For a new deployment without comparable measurements, set
+`threshold: {metric: prefill_throughput, baseline_established: false}`
+or use the corresponding decode metric. The job checks that all requested
+shapes finish and produce finite, positive throughput. The job summary labels
+these measurements as baseline collection. It does not assess regression.
+After three reference runs on the same recipe and hardware, replace
+`baseline_established: false` with the measured `min_tokens_per_s` and the
+reviewed `allowed_drop_ratio`. Never reuse a baseline across precision or
+tensor parallelism changes.
+
 | `model_filter` | Board | Allocation |
 | --- | --- | --- |
-| `qwen3.8-27b` | 890P | 2 cards, TP2 |
-| `qwen3.8-27b-810e` | 810E | 1 card, TP1 |
+| `qwen3.8-27b` (FP8) | 890P | 1 card, TP1 |
+| `qwen3.8-27b-810e-bf16` (BF16) | 810E | 2 cards, TP2 |
 | `deepseek-v4-flash` | 890P | 4 cards, TP4 |
 | `minimax-m3-fp8` | 890P | 8 cards, TP8 |
 | `minimax-m3` (MXFP4/FP8) | 890P | 8 cards, TP8 |
@@ -143,7 +162,7 @@ Light Perf reuses the PR's candidate wheel and must pass the PR PPU check.
 
 To add Light Perf to a manual PR workflow run, open **PR Test (PPU)**,
 click **Run workflow**, select the branch, and enable `run_light_perf`.
-The job runs all eight Light Perf policies and shares the wheel with the
+The job runs all configured Light Perf policies and shares the wheel with the
 selected sanity workload. `model_filter` on this workflow applies to sanity.
 `run_unit_tests` can be enabled in the same run.
 
@@ -169,7 +188,7 @@ To dispatch the same workload from the CLI, choose a branch that provides the se
 
 ```bash
 gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
-  --ref release/x.x.x -f tier=light_perf -f model_filter=qwen3.8-27b-810e
+  --ref release/x.x.x -f tier=light_perf -f model_filter=qwen3.8-27b-810e-bf16
 ```
 
 For a direct run, use the selected board with the allocation shown above and
@@ -177,7 +196,7 @@ the candidate SGLang build installed. Create a local assets map pointing to the
 BF16 model configuration and tokenizer directory:
 
 ```yaml
-qwen3.8-27b: /path/to/local/Qwen3.8-27B
+qwen3.8-27b-bf16: /path/to/local/Qwen3.8-27B
 ```
 
 Run from the repository root with that map:
@@ -185,13 +204,13 @@ Run from the repository root with that map:
 ```bash
 PPU_CI_ARTIFACT_DIR="$PWD/light-perf-artifacts" \
   python3 -B scripts/ci/ppu/recipe_runner.py \
-  test/ppu/policy/models/qwen3.8-27b-810e.yaml light_perf \
+  test/ppu/policy/models/qwen3.8-27b-810e-bf16.yaml light_perf \
   --assets-map /path/to/assets.yaml --queue-s 0
 ```
 
 The runner writes each case's log and JSONL measurements under `results/`.
-It checks that every declared shape produced a result and that each result
-meets the policy threshold. See `results/summary.json` for the overall outcome.
+It checks each declared shape and applies the policy thresholds where a
+baseline is established. See `results/summary.json` for the overall outcome.
 If the execution environment sets `RECIPE_PPU_COUNT`, the runner checks it
 against the device count resolved for each case.
 
@@ -243,7 +262,7 @@ Cluster jobs use the T-Head CPU orchestration runner label `k8s-runner-group-cpu
 
 For pre-merge validation, dispatch `pr-test-ppu.yml` on a same-repository maintainer branch with `preflight_only=true`. This runs the Linux selftests and the private configuration checks via the direct and reusable workflows. A cross-branch caller can request `tier: cluster_preflight` from the same reusable workflow.
 
-The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests one `ZW-M890P` (2, 4, or 8 cards) or `OAM-810E` (1, 4, 8, or 16 cards) Pod with the width resolved from its selected policy and Recipe. The worker verifies that its visible card count and resolved Recipe match this allocation. Each existing single-device test job requests one card on its selected board. The CPU runner passes model and dataset paths privately to the worker from its service environment. A task-specific shared configuration can supply the same variables. The workflow pins the configuration digest and verifies access in a CPU-only job before scheduling PPU Pods. Provision the task configuration and output directory for the runner account before starting jobs. Keep the configuration files at mode 0600 and the private directories at mode 0700.
+The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests one `ZW-M890P` (1, 2, 4, or 8 cards) or `OAM-810E` (1, 2, 4, 8, or 16 cards) Pod with the width resolved from its selected policy and Recipe. The worker verifies that its visible card count and resolved Recipe match this allocation. Each existing single-device test job requests one card on its selected board. The CPU runner passes model and dataset paths privately to the worker from its service environment. A task-specific shared configuration can supply the same variables. The workflow pins the configuration digest and verifies access in a CPU-only job before scheduling PPU Pods. Provision the task configuration and output directory for the runner account before starting jobs. Keep the configuration files at mode 0600 and the private directories at mode 0700.
 
 | Setting | Purpose |
 | --- | --- |

@@ -139,35 +139,6 @@ variants:
       - --disable-prefill-cuda-graph
     extra_env: {}
 presets:
-  light_perf:
-    hardware: zhenwu_m890
-    variants: [default]
-    select:
-      features:
-        tool_calling: false
-        reasoning: false
-        spec_decoding: false
-    remove_args:
-      - --context-length
-      - --page-size
-      - --chunked-prefill-size
-      - --cuda-graph-max-bs-decode
-      - --max-running-requests
-      - --dist-timeout
-      - --watchdog-timeout
-      - --num-continuous-decode-steps
-      - --enforce-disable-flashinfer-allreduce-fusion
-      - --disable-prefill-cuda-graph
-    args:
-      - --mem-fraction-static
-      - "0.75"
-      - --prefill-attention-backend
-      - fa3
-      - --decode-attention-backend
-      - flashmla
-      - --disable-shared-experts-fusion
-      - --cuda-graph-backend-prefill
-      - disabled
   # Doc 2.2.1 M890 MXFP4-FP8 short prefill. FP8 uses GLM-5.3-fp8.yaml (3600 s).
   prefill:
     hardware: zhenwu_m890

@@ -242,34 +242,6 @@ variants:
     extra_env:
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
       SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
-presets:
-  light_perf_prefill:
-    remove_env: [TORCHINDUCTOR_WORKER_START]
-    hardware: zhenwu_m890
-    variants: [default]
-    remove_args:
-      - --page-size
-      - --kv-cache-dtype
-    args:
-      - --disable-shared-experts-fusion
-      - --cuda-graph-backend-prefill
-      - disabled
-      - --max-total-tokens
-      - "106496"
-
-  light_perf_decode:
-    remove_env: [TORCHINDUCTOR_WORKER_START]
-    hardware: zhenwu_m890
-    variants: [default]
-    remove_args:
-      - --page-size
-      - --kv-cache-dtype
-    args:
-      - --disable-shared-experts-fusion
-      - --cuda-graph-backend-prefill
-      - disabled
-      - --max-total-tokens
-      - "360448"
 notes:
   - The PD disaggregation cases in doc 2.1.3 / 2.2.3 / 3.1.3 are split into MiniMax-M3-pd-mxfp4.yaml / MiniMax-M3-pd-fp8.yaml / MiniMax-M3-pd-w8a8.yaml (a single file allows only one pd_prefill/pd_decode pair).
   - The doc lists BF16 weights without a corresponding server case, so no bf16 variant is registered.

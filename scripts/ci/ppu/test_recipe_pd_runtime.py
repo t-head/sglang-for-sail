@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
+import recipe_policy
 import recipe_report
 import recipe_runner as runner
 
@@ -72,14 +73,10 @@ class PDRuntimeTest(unittest.TestCase):
         self.policy_path = (
             runner.REPO_ROOT / "test/ppu/policy/models/deepseek-v4.1-flash-1017.yaml"
         )
-        self.policy = runner._load_yaml(self.policy_path)
-        self.config = runner.resolve_recipe(
-            runner.REPO_ROOT / self.policy["recipe"],
-            policy_path=self.policy_path,
-            tier="e2e_perf",
-            served_model_name=runner.MODEL,
+        self.config = recipe_policy.resolve_test(
+            self.policy_path, tier="e2e_perf", served_model_name=runner.MODEL
         )
-        self.stage = self.policy["tiers"]["e2e_perf"]["stages"][0]
+        self.stage = copy.deepcopy(self.config["stages"][0])
         self.addresses = {r: f"215.193.196.{11 + r}" for r in range(4)}
         self.nics = self.root / "nics"
         self.nics.mkdir()

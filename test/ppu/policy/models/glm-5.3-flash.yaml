@@ -1,7 +1,5 @@
 schema_version: ppu-test-policy/v1
-model_id: zai-org/GLM-5.3-Flash
 recipe: test/ppu/recipes/zai-org/GLM-5.3-Flash.yaml
-hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -58,12 +56,10 @@ tiers:
           16: 8
   light_perf:
     engine: one_batch
-    hardware: zhenwu_m890
-    variant: default
     dummy_weights: true
     cases:
       - id: glm_5_3_flash_mxfp4_fp8_tp_prefill
-        preset: light_perf_prefill
+        variant: mxfp4_prefill
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         threshold:
           metric: prefill_throughput
@@ -74,7 +70,6 @@ tiers:
             65536: 16446.79676913371
             102400: 14316.030395842658
       - id: glm_5_3_flash_mxfp4_fp8_tp_decode
-        preset: light_perf_decode
         engine: one_batch_server
         cache: disabled
         input: {batch_size: 64, input_len: [4096], output_len: 1536}

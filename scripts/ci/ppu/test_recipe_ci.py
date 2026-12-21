@@ -49,7 +49,6 @@ from ppu_recipe import (
     substitute_validation_placeholders,
     validate_flags_with_parser,
     validate_paths,
-    validate_policy_structure,
     validate_serving_recipe_structure,
     verify_secret_flag_registry_parity,
 )
@@ -60,6 +59,7 @@ from recipe_cluster_diagnostics import (
     diagnostic_codes,
     recent_failures,
 )
+from recipe_policy import resolve_test, validate_policy_structure
 from recipe_publish import main as publish_recipe
 from recipe_publish import publish, validate, validate_legacy
 from recipe_report import legacy_result
@@ -123,6 +123,11 @@ def _strip_mask_commands(stdout: str) -> str:
     return "\n".join(
         line for line in stdout.splitlines() if not line.startswith("::add-mask::")
     )
+
+
+def _copy_policy_inputs(workspace: Path) -> None:
+    shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+    shutil.copytree(REPO_ROOT / "test/ppu/recipes", workspace / "test/ppu/recipes")
 
 
 def _run_prepare_then_finalize(
@@ -214,6 +219,50 @@ class TestLightPerf(unittest.TestCase):
                     validate_policy_structure(
                         policy, context=str(path), tier="light_perf"
                     )
+
+    def test_light_perf_rejects_unknown_or_unrelated_variants(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        policy = _load_yaml(path)
+        case = policy["tiers"]["light_perf"]["cases"][0]
+        for variant, reason in (
+            ("missing", "unknown recipe variant"),
+            ("fp8", "cases must share model assets"),
+        ):
+            with self.subTest(variant=variant):
+                case["variant"] = variant
+                with self.assertRaisesRegex(ValidationError, reason):
+                    validate_policy_structure(
+                        policy, context=str(path), tier="light_perf"
+                    )
+
+    def test_light_perf_calibration_requires_valid_measurements(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        policy = _load_yaml(path)
+        case = policy["tiers"]["light_perf"]["cases"][1]
+        threshold = case["threshold"]
+        metric = threshold["metric"]
+        threshold["baseline_established"] = False
+        with self.assertRaisesRegex(ValidationError, "calibration"):
+            validate_policy_structure(policy, context=str(path), tier="light_perf")
+        case["threshold"] = {"metric": metric}
+        with self.assertRaisesRegex(ValidationError, "min_tokens_per_s"):
+            validate_policy_structure(policy, context=str(path), tier="light_perf")
+        case["threshold"]["baseline_established"] = False
+        validate_policy_structure(policy, context=str(path), tier="light_perf")
+        shape = case["input"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "data.jsonl"
+            for value, expected in (
+                (1.0, True),
+                (0, False),
+                (-1, False),
+                (None, False),
+            ):
+                row = dict(shape, run_name=case["id"], input_len=shape["input_len"][0])
+                row[metric] = value
+                output.write_text(json.dumps(row) + "\n")
+                passed, _ = check_one_batch_results(output, case)
+                self.assertEqual(passed, expected)
 
     def test_glm_light_perf_uses_single_node_tp8(self):
         self.assertEqual(
@@ -315,12 +364,7 @@ class TestLightPerf(unittest.TestCase):
         policy_path = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
         policy = _load_yaml(policy_path)
         for case in policy["tiers"]["light_perf"]["cases"]:
-            resolved = resolve_recipe(
-                REPO_ROOT / policy["recipe"],
-                policy_path=policy_path,
-                tier="light_perf",
-                case_id=case["id"],
-            )
+            resolved = resolve_test(policy_path, tier="light_perf", case_id=case["id"])
             self.assertEqual(resolved["ppu_count"], 8)
             self.assertEqual(resolved["hardware"], "zhenwu_m890")
             self.assertTrue(resolved["dummy_weights"])
@@ -371,6 +415,29 @@ class TestLightPerf(unittest.TestCase):
                 if "light_perf" in _load_yaml(path).get("tiers", {})
             },
         )
+        for model, hw, expected_precision, tp in (
+            ("qwen3.8-27b", "ZW-M890P", "fp8", 1),
+            ("qwen3.8-27b-810e-bf16", "OAM-810E", "bf16", 2),
+        ):
+            with self.subTest(model=model):
+                (job,) = select("light_perf", model)["include"]
+                self.assertEqual((job["board"], job["ppu_count"]), (hw, tp))
+                path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
+                doc = _load_yaml(path)
+                cases = doc["tiers"]["light_perf"]["cases"]
+                self.assertEqual(
+                    [c["id"].rsplit("_", 1)[-1] for c in cases], ["prefill", "decode"]
+                )
+                for case in cases:
+                    config = resolve_test(path, tier="light_perf", case_id=case["id"])
+                    self.assertEqual(config["precision"], expected_precision)
+                    self.assertEqual(config["tp_size"], tp)
+                    self.assertEqual(
+                        config["flags"][
+                            config["flags"].index("--speculative-algorithm") + 1
+                        ],
+                        "NEXTN",
+                    )
         self.assertIn("cpu_unit_test", dispatch["tier"]["options"])
         self.assertIn("ppu_unit_test", dispatch["tier"]["options"])
         self.assertNotIn("unit_test", dispatch["tier"]["options"])
@@ -522,7 +589,7 @@ class TestLightPerf(unittest.TestCase):
                     }
                 )
             )
-            case_id = "qwen3_8_27b_bf16_tp2_prefill"
+            case_id = "qwen3_8_27b_fp8_tp1_prefill"
             relative = f"one-batch-fixture/{case_id}.jsonl"
             row = {
                 "batch_size": 1,
@@ -542,6 +609,7 @@ class TestLightPerf(unittest.TestCase):
                         "cases": {
                             case_id: {
                                 "passed": True,
+                                "baseline_established": False,
                                 "results": relative,
                                 "throughput": throughput,
                             }
@@ -585,6 +653,7 @@ class TestLightPerf(unittest.TestCase):
                 f"| `{case_id}` | 1 | 4096 | 1 | `prefill_throughput` | 10229.67 |",
                 summary.read_text(),
             )
+            self.assertIn("Baseline collection only", summary.read_text())
             self.assertNotIn("/private/benchmark", summary.read_text())
             with self.assertRaisesRegex(
                 ValueError, "invalid Light Perf throughput measurement"
@@ -636,19 +705,27 @@ class TestLightPerf(unittest.TestCase):
                     self.assertEqual(values("--model-path"), [directory])
                     self.assertEqual(values("--tp-size"), ["8"])
                     self.assertEqual(values("--load-format"), ["dummy"])
-                    self.assertEqual(values("--prefill-attention-backend"), ["fa3"])
-                    self.assertEqual(values("--decode-attention-backend"), ["flashmla"])
-                    self.assertEqual(values("--mem-fraction-static"), ["0.75"])
-                    for flag in (
-                        "--quantization",
-                        "--context-length",
-                        "--host",
-                        "--enable-metrics",
-                        "--page-size",
-                        "--dtype",
-                    ):
-                        self.assertNotIn(flag, argv)
                     (run_name,) = values("--run-name")
+                    preset = "prefill" if run_name.endswith("_prefill") else None
+                    serving = resolve_recipe(
+                        REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml",
+                        preset=preset,
+                        dummy_weights=True,
+                        assets_map_path=assets,
+                    )
+                    self.assertEqual(
+                        argv[
+                            argv.index("--tokenizer-path") + 2 : argv.index(
+                                "--batch-size"
+                            )
+                        ],
+                        [
+                            flag
+                            for flag in serving["flags"]
+                            if flag != "--enable-metrics"
+                        ],
+                    )
+                    self.assertNotIn("--host", argv)
                     input_lengths = list(map(int, values("--input-len")))
                     if run_name.endswith("_prefill"):
                         self.assertEqual(run_name, "glm_5_3_mxfp4_fp8_tp_prefill")
@@ -727,18 +804,44 @@ class TestLightPerf(unittest.TestCase):
             for job in select("light_perf")["include"]:
                 policy = DEFAULT_POLICY_ROOT / "models" / (job["model"] + ".yaml")
                 doc = _load_yaml(policy)
-                cases = [case["id"] for case in doc["tiers"]["light_perf"]["cases"]]
+                settings = doc["tiers"]["light_perf"]
+                cases = [case["id"] for case in settings["cases"]]
                 self.assertEqual(job["light_perf_case_ids"].split(), cases)
                 assets = root / "assets.json"
                 paths = {}
-                for case_id in cases:
-                    config = resolve_recipe(
-                        REPO_ROOT / doc["recipe"],
-                        policy_path=policy,
-                        tier="light_perf",
-                        case_id=case_id,
-                    )
+                for case in settings["cases"]:
+                    case_id = case["id"]
+                    config = resolve_test(policy, tier="light_perf", case_id=case_id)
                     paths.update(dict.fromkeys(config["assets"].values(), directory))
+                    serving = resolve_recipe(
+                        REPO_ROOT / doc["recipe"],
+                        variant=case.get("variant", doc.get("variant", "default")),
+                        preset=case.get("preset"),
+                        cache=case.get("cache"),
+                        dummy_weights=settings["dummy_weights"],
+                    )
+                    with self.subTest(model=job["model"], case=case_id):
+                        self.assertFalse(
+                            (case.get("preset") or "").startswith("light_perf")
+                        )
+                        benchmark_flags = list(config["flags"])
+                        if "kv_cache_tokens" in settings:
+                            index = benchmark_flags.index("--max-total-tokens")
+                            self.assertEqual(
+                                benchmark_flags[index + 1],
+                                str(settings["kv_cache_tokens"]),
+                            )
+                            del benchmark_flags[index : index + 2]
+                        self.assertEqual(
+                            benchmark_flags,
+                            [
+                                flag
+                                for flag in serving["flags"]
+                                if flag != "--enable-metrics"
+                            ],
+                        )
+                        for key in ("server_env", "topology", "precision", "assets"):
+                            self.assertEqual(config[key], serving[key], key)
                 assets.write_text(json.dumps(paths))
                 for mode in ("", "per_case"):
                     with (
@@ -1079,7 +1182,7 @@ class RecipeContractTest(unittest.TestCase):
                         policy if candidate == path else load(candidate)
                     ),
                 ),
-                patch("ppu_recipe._validate_light_perf") as light_validator,
+                patch("recipe_policy._validate_light_perf") as light_validator,
                 patch("ppu_recipe.validate_flags_with_parser") as parser_check,
             ):
                 validate_policy_structure(policy, context=str(path), tier=tier)
@@ -1110,7 +1213,7 @@ class RecipeContractTest(unittest.TestCase):
                     policy if candidate == path else load(candidate)
                 ),
             ),
-            patch("ppu_recipe._validate_e2e_perf") as e2e_validator,
+            patch("recipe_policy._validate_e2e_perf") as e2e_validator,
             patch("ppu_recipe.validate_flags_with_parser") as parser_check,
         ):
             validate_policy_structure(policy, context=str(path), tier="light_perf")
@@ -1138,17 +1241,13 @@ class RecipeContractTest(unittest.TestCase):
         policy_path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
         policy = _load_yaml(policy_path)
         policy["tiers"]["e2e_perf"] = {"invalid": True}
-        load = _load_yaml
         with (
-            patch(
-                "recipe_select._load_yaml",
-                side_effect=lambda path: policy if path == policy_path else load(path),
-            ),
-            patch(
-                "ppu_recipe._load_yaml",
-                side_effect=lambda path: policy if path == policy_path else load(path),
-            ),
+            tempfile.TemporaryDirectory() as directory,
+            patch("recipe_select.DEFAULT_POLICY_ROOT", Path(directory)),
         ):
+            models = Path(directory) / "models"
+            models.mkdir()
+            (models / policy_path.name).write_text(yaml.safe_dump(policy))
             self.assertEqual(
                 select("e2e_perf", model),
                 {"include": [{"model": model, "validation_error": True}]},
@@ -1242,6 +1341,7 @@ class RecipeContractTest(unittest.TestCase):
 
     def test_plan_rejects_width_mismatch_and_multiple_nodes(self):
         policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        resolved = resolve_test(policy, tier="fast_sanity")
         for topology in (
             {"kind": "single_node", "nodes": 1, "devices_per_node": 8},
             {"kind": "multi_node_ep", "nodes": 2, "devices_per_node": 2},
@@ -1249,12 +1349,13 @@ class RecipeContractTest(unittest.TestCase):
             with (
                 self.subTest(topology=topology),
                 patch(
-                    "recipe_select._load_yaml",
-                    side_effect=[_load_yaml(policy), {"ppu": {"topology": topology}}],
-                ),
+                    "recipe_select.resolve_test",
+                    return_value={**resolved, "topology": topology},
+                ) as resolve,
             ):
                 with self.assertRaisesRegex(ValueError, "unsupported cluster topology"):
                     cluster_width(policy, "fast_sanity")
+                resolve.assert_called_once_with(policy, tier="fast_sanity")
 
     def test_glm_tp4_preserves_the_pinned_model_identity(self):
         recipes = REPO_ROOT / "test/ppu/recipes/zai-org"
@@ -2902,7 +3003,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             env_archive.chmod(0o755)
             cfg_archive.chmod(0o755)
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            _copy_policy_inputs(workspace)
             (backend / "scripts").mkdir(parents=True, exist_ok=True)
             (backend / "scripts/stage-source.sh").write_text(
                 f'STAGE_TARBALL="{staging_mount}/${{GITHUB_RUN_ID}}-bundle.tar.gz"\n',
@@ -3515,8 +3616,9 @@ class ClusterTransportTest(unittest.TestCase):
         for model, width, tampered in (
             ("glm-5.3", 8, False),
             ("glm-5.3-tp4", 4, False),
-            ("deepseek-v4-flash", 8, False),
-            ("qwen3.8-27b", 2, False),
+            ("deepseek-v4-flash", 4, False),
+            ("qwen3.8-27b", 1, False),
+            ("qwen3.8-27b-810e-bf16", 2, False),
             ("qwen3.8-flash-next-tp4", 4, False),
             ("ppu-unit-2", 1, False),
             ("ppu-unit-810e-3", 1, False),
@@ -3527,7 +3629,7 @@ class ClusterTransportTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as temp,
             ):
                 tier = "unit_test" if model.startswith("ppu-unit-") else "fast_sanity"
-                board = "OAM-810E" if model.startswith("ppu-unit-810e-") else "ZW-M890P"
+                board = "OAM-810E" if "-810e-" in model else "ZW-M890P"
                 result = dict(fast_result(), model=model, tier=tier)
                 if board == "OAM-810E":
                     result["board"] = board
@@ -3542,7 +3644,7 @@ class ClusterTransportTest(unittest.TestCase):
                     folder.mkdir(parents=True)
                 scripts = workspace / "scripts/ci/ppu"
                 shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-                shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+                _copy_policy_inputs(workspace)
                 (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
                 (payloads / "recipe-manifest.json").write_text(
                     json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
@@ -3746,7 +3848,7 @@ class ClusterTransportTest(unittest.TestCase):
             (archive / "sglang/logs").chmod(0o755)
             scripts = workspace / "scripts/ci/ppu"
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            _copy_policy_inputs(workspace)
             (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
             (payloads / "recipe-manifest.json").write_text(
                 json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
@@ -4349,7 +4451,7 @@ exit 1
                 folder.mkdir(parents=True)
             scripts = workspace / "scripts/ci/ppu"
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            _copy_policy_inputs(workspace)
             (scripts / "recipe_bundle.py").write_text(
                 f"import sys\nif sys.argv[1] == 'checkout-digest': print('{tree_sha}')\n"
             )
@@ -4966,7 +5068,6 @@ class PresetCatalogContractTest(unittest.TestCase):
             [(e["variant"], e["preset"], e["hardware"]) for e in entries],
             [
                 ("default", None, "zhenwu_m890"),
-                ("default", "light_perf", "zhenwu_m890"),
                 ("default", "prefill", "zhenwu_m890"),
                 ("default", "decode_ep", "zhenwu_m890"),
                 ("default", "pd_prefill", "zhenwu_m890"),
@@ -4981,7 +5082,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 8)
+        self.assertEqual(report["checked_combinations"], len(entries))
 
         fp8 = resolve_recipe(glm_path, variant="fp8")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -5035,11 +5136,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries],
             [
                 ("default", None, "zhenwu_m890"),
-                ("default", "light_perf_prefill", "zhenwu_m890"),
-                ("default", "light_perf_decode", "zhenwu_m890"),
                 ("bf16_810e", None, "zhenwu_810e"),
-                ("bf16_810e", "light_perf_prefill", "zhenwu_810e"),
-                ("bf16_810e", "light_perf_decode", "zhenwu_810e"),
             ],
         )
 
@@ -5176,7 +5273,9 @@ class PresetCatalogContractTest(unittest.TestCase):
                 bad_ms = _load_yaml(
                     root / "test/ppu/policy/models/qwen3.8-flash-next-810e-w8a8.yaml"
                 )
-                bad_ms["tiers"]["model_sanity"]["stages"][1].pop("preset", None)
+                shared = bad_ms["tiers"]["model_sanity"]
+                self.assertEqual(shared["preset"], "dp_ep_low_latency")
+                shared["stages"][1]["preset"] = "prefill"
                 with self.assertRaisesRegex(
                     ValidationError, "all shared-server stages must agree on preset"
                 ):
@@ -8359,22 +8458,31 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "cache_mode": "sanity_throughput_guard",
             }
         )
-        validate(base)
+        # Exercise baseline collection independently of checked-in accuracy files.
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                {"PPU_CI_POLICY_ROOT": str(Path(tmp) / "test/ppu/policy/models")},
+            ),
+        ):
+            _copy_policy_inputs(Path(tmp))
+            validate(base)
 
-        # Reject claiming golden comparison or baseline_established=True while checked-in golden is absent.
-        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
-            validate({**base, "golden_score": 0.91})
-        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
-            validate(
-                {
-                    **base,
-                    "baseline_established": True,
-                    "golden_score": round(1200 / 1319, 4),
-                    "accuracy_within_band": True,
-                }
-            )
-        with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
-            validate({**base, "baseline_established": True})
+            # A policy without a golden cannot claim a comparison.
+            with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+                validate({**base, "golden_score": 0.91})
+            with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+                validate(
+                    {
+                        **base,
+                        "baseline_established": True,
+                        "golden_score": round(1200 / 1319, 4),
+                        "accuracy_within_band": True,
+                    }
+                )
+            with self.assertRaisesRegex(ValueError, "claim a golden comparison"):
+                validate({**base, "baseline_established": True})
 
         # Reject baseline_established: False or spoofed golden_score on ZW-M890P with checked-in golden.
         with self.assertRaisesRegex(ValueError, "unexpected Recipe board"):
@@ -8577,7 +8685,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 folder.mkdir(parents=True)
             scripts = workspace / "scripts/ci/ppu"
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            _copy_policy_inputs(workspace)
             (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
             (payloads / "recipe-manifest.json").write_text(
                 json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
@@ -8696,7 +8804,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 folder.mkdir(parents=True)
             scripts = workspace / "scripts/ci/ppu"
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            _copy_policy_inputs(workspace)
             (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
             (payloads / "recipe-manifest.json").write_text(
                 json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
@@ -9140,7 +9248,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
                 ws = Path(temp)
                 runner_temp = ws / "runner-temp"
-                shutil.copytree(REPO_ROOT / "test/ppu/policy", ws / "test/ppu/policy")
+                _copy_policy_inputs(ws)
                 for scripts_dir in (
                     ws / "scripts/ci/ppu",
                     runner_temp / "ppu-trusted-ci/scripts/ci/ppu",
@@ -9813,7 +9921,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     folder.mkdir(parents=True)
                 scripts = workspace / "scripts/ci/ppu"
                 shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-                shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+                _copy_policy_inputs(workspace)
                 payloads = workspace / "wheels"
                 payloads.mkdir()
                 (scripts / "recipe_bundle.py").write_text("# verified separately\n")
@@ -10458,19 +10566,15 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 "recipe_diagnostics.py",
                 "unit_test_summary.py",
                 "ppu_recipe.py",
+                "recipe_policy.py",
+                "recipe_commands.py",
             ):
                 src = REPO_ROOT / "scripts/ci/ppu" / name
                 dst = scripts_dir / name
                 dst.write_bytes(src.read_bytes())
                 if src.stat().st_mode & 0o111:
                     dst.chmod(0o755)
-            (workspace / "test/ppu/policy/models").mkdir(parents=True)
-            (workspace / "test/ppu/policy/models/deepseek-v4-pro.yaml").write_text(
-                (REPO_ROOT / "test/ppu/policy/models/deepseek-v4-pro.yaml").read_text(
-                    encoding="utf-8"
-                ),
-                encoding="utf-8",
-            )
+            _copy_policy_inputs(workspace)
             subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
             subprocess.run(
                 ["git", "config", "user.email", "ci@example.com"],
@@ -10731,14 +10835,16 @@ class MultiNodeRecipeTest(unittest.TestCase):
     def test_recent_failures_ignores_healthy_multinode_run_and_surfaces_prior_oom(self):
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)
+            model = "multinode-test"
+            (root / f"{model}.yaml").touch()
             base = root / "sglang/logs/sglang-for-sail"
             # Run 100: failed with OOM.
-            r100 = base / "100-1" / ("a" * 12) / "model_sanity/qwen3.8-2.4t-mxfp4"
+            r100 = base / "100-1" / ("a" * 12) / "model_sanity" / model
             r100.mkdir(parents=True)
             (r100 / "index.json").write_text("{}")
             (r100 / "runtime.log").write_text("CUDA out of memory\n", encoding="utf-8")
             # Run 101: later healthy run with outcome=pass and rank-1.status=0.
-            r101 = base / "101-1" / ("b" * 12) / "model_sanity/qwen3.8-2.4t-mxfp4"
+            r101 = base / "101-1" / ("b" * 12) / "model_sanity" / model
             (r101 / "ranks").mkdir(parents=True)
             (r101 / "index.json").write_text("{}")
             (r101 / "summary.json").write_text(
@@ -10746,14 +10852,15 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             (r101 / "ranks/rank-1.status").write_text("0\n", encoding="utf-8")
 
-            records = recent_failures(root, 102, model_filter="qwen3.8-2.4t-mxfp4")
+            with patch("recipe_cluster_diagnostics.MODEL_POLICY_ROOT", root):
+                records = recent_failures(root, 102, model_filter=model)
             self.assertEqual(
                 records,
                 [
                     {
                         "run_id": 100,
                         "tier": "model_sanity",
-                        "model": "qwen3.8-2.4t-mxfp4",
+                        "model": model,
                         "codes": ["cuda_oom", "worker_oom"],
                     }
                 ],
@@ -10766,11 +10873,13 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)
+            model = "multinode-test"
+            (root / f"{model}.yaml").touch()
             archive_root = root / "archive"
             archive_root.mkdir(mode=0o700)
             base = archive_root / "sglang/logs/sglang-for-sail"
             # Run 100: older OOM.
-            r100 = base / "100-1" / ("a" * 12) / "model_sanity/qwen3.8-2.4t-mxfp4"
+            r100 = base / "100-1" / ("a" * 12) / "model_sanity" / model
             r100.mkdir(parents=True)
             (r100 / "index.json").write_text(
                 json.dumps({"job_outcome": "fail"}), encoding="utf-8"
@@ -10792,7 +10901,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 {
                     "PPU_CI_SOURCE_SHA": "c" * 40,
                     "TIER": "model_sanity",
-                    "MODEL_KEY": "qwen3.8-2.4t-mxfp4",
+                    "MODEL_KEY": model,
                     "GITHUB_RUN_ID": "102",
                     "GITHUB_RUN_ATTEMPT": "1",
                     "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive_root),
@@ -10802,9 +10911,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "RECIPE_OUTCOME": "failure",
                 }
             )
-            records = recent_failures(
-                archive_root, 103, model_filter="qwen3.8-2.4t-mxfp4"
-            )
+            with patch("recipe_cluster_diagnostics.MODEL_POLICY_ROOT", root):
+                records = recent_failures(archive_root, 103, model_filter=model)
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["run_id"], 102)
             self.assertIn("worker_exit", records[0]["codes"])
@@ -10886,12 +10994,12 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             orig_topo = recipe_select.cluster_topology
 
-            def fake_topo(path, tier):
+            def fake_topo(path, tier, **kwargs):
                 if path.stem == "disagg-demo":
                     raise ValueError(
                         "unsupported cluster topology for policy disagg-demo"
                     )
-                return orig_topo(path, tier)
+                return orig_topo(path, tier, **kwargs)
 
             with (
                 mock.patch.object(recipe_select, "DEFAULT_POLICY_ROOT", policy_root),
@@ -11335,7 +11443,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
     def test_plan_incremental_multinode_label_dedupes_only_when_single_node_scheduled(
         self,
     ):
-        import yaml
+        from collections import Counter
 
         wf = yaml.load(
             (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
@@ -11346,12 +11454,39 @@ class MultiNodeRecipeTest(unittest.TestCase):
         plan_step = next(
             s["run"] for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "plan"
         )
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
-        ).strip()
+        git_dir, sha = subprocess.check_output(
+            ["git", "rev-parse", "--absolute-git-dir", "HEAD"], cwd=REPO_ROOT, text=True
+        ).splitlines()
 
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)
+            # Exercise the real planner against a stable selector fixture. Catalog
+            # coverage is tested separately from approval and deduplication.
+            scripts = root / "scripts/ci/ppu"
+            scripts.mkdir(parents=True)
+            shutil.copyfile(
+                REPO_ROOT / "scripts/ci/ppu/recipe_image.py",
+                scripts / "recipe_image.py",
+            )
+            matrix = {
+                "include": [
+                    {"model": "single-m890", "ppu_count": 8},
+                    {"model": "single-810e", "ppu_count": 8, "board": "OAM-810E"},
+                    {"model": "multi-m890", "ppu_count": 8, "nnodes": 2},
+                ]
+            }
+            (scripts / "recipe_select.py").write_text(
+                "import sys\n"
+                "assert sys.argv[1] == 'model_sanity'\n"
+                f"print({json.dumps(matrix)!r})\n",
+                encoding="utf-8",
+            )
+            single_node = Counter(
+                [("models", "single-m890"), ("models_810e", "single-810e")]
+            )
+            multi_node = Counter([("multinode_models", "multi-m890")])
+            all_tasks = single_node + multi_node
+
             fake_bin = root / "bin"
             fake_bin.mkdir()
             runs_json = root / "runs.json"
@@ -11391,13 +11526,15 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
             last_plan_outputs: dict[str, str] = {}
 
-            def run_plan(label: str, multinode_approved: bool) -> list[int]:
+            def run_plan(label: str, multinode_approved: bool) -> Counter:
                 out = root / f"out-{label}-{multinode_approved}"
                 out.write_text("", encoding="utf-8")
                 env = {
                     **os.environ,
                     "PATH": f"{fake_bin}:{os.pathsep.join((str(Path(sys.executable).parent), os.environ['PATH']))}",
+                    "GIT_DIR": git_dir,
                     "TIER": "model_sanity",
+                    "HARDWARE_FILTER": "",
                     "INPUT_REF": "",
                     "INPUT_TARGET_REF": "",
                     "MODEL_FILTER": "",
@@ -11420,7 +11557,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 }
                 proc = subprocess.run(
                     ["bash", "-c", plan_step],
-                    cwd=REPO_ROOT,
+                    cwd=root,
                     env=env,
                     capture_output=True,
                     text=True,
@@ -11432,15 +11569,16 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 )
                 last_plan_outputs.clear()
                 last_plan_outputs.update(parsed)
-                return [
-                    len(json.loads(parsed[k])["include"])
-                    for k in ("models", "models_810e", "multinode_models")
-                ]
+                return Counter(
+                    (key, item["model"])
+                    for key in ("models", "models_810e", "multinode_models")
+                    for item in json.loads(parsed[key])["include"]
+                )
 
-            # 1) Nightly label schedules 12 M890P + 8 OAM-810E single-node + 0 multi-node.
+            # 1) Nightly approval alone schedules only single-node jobs on both boards.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 8, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), single_node)
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -11451,22 +11589,25 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 json.dumps(
                     {
                         "jobs": [
-                            {"name": "Model Sanity (glm-5.3)", "conclusion": "skipped"}
+                            {
+                                "name": "Model Sanity (single-m890)",
+                                "conclusion": "skipped",
+                            }
                         ]
                     }
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), all_tasks)
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
                 json.dumps(
                     {
                         "jobs": [
-                            {"name": "Model Sanity (glm-5.3)", "conclusion": None},
+                            {"name": "Model Sanity (single-m890)", "conclusion": None},
                             {
-                                "name": "Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
+                                "name": "Model Sanity (multi-m890, 2x8)",
                                 "conclusion": "skipped",
                             },
                         ]
@@ -11474,7 +11615,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), multi_node)
 
             # 4) Overlapping earlier in-progress run (id 100 < 123) that passed pr-gate or plan
             #    before named single-node matrix jobs materialize also suppresses duplicate single-node jobs.
@@ -11510,7 +11651,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 jobs_json.write_text(
                     json.dumps({"jobs": inflight_jobs}), encoding="utf-8"
                 )
-                self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+                self.assertEqual(run_plan("run-ci-ppu-multinode", True), multi_node)
 
             # 5) Prior run that only has gang job (no single-node ownership) must NOT suppress single-node.
             jobs_json.write_text(
@@ -11518,7 +11659,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     {
                         "jobs": [
                             {
-                                "name": "Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
+                                "name": "Model Sanity (multi-m890, 2x8)",
                                 "status": "in_progress",
                                 "conclusion": None,
                             }
@@ -11527,7 +11668,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), all_tasks)
 
             # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
             runs_json.write_text(
@@ -11555,7 +11696,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                                 "conclusion": "success",
                             },
                             {
-                                "name": "release-v100 / Model Sanity (glm-5.3)",
+                                "name": "release-v100 / Model Sanity (single-m890)",
                                 "status": "in_progress",
                                 "conclusion": None,
                             },
@@ -11564,7 +11705,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), multi_node)
 
             jobs_json.write_text(
                 json.dumps(
@@ -11585,7 +11726,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), multi_node)
 
             # 7a) Planner deduplicates active (queued) and succeeded gang jobs, but retries
             #     failed or timed-out gang jobs instead of emitting deduped_noop=true.
@@ -11598,14 +11739,14 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 exp_nightly,
                 exp_noop,
             ) in (
-                ("in_progress", None, "queued", None, [0, 0, 0], [12, 8, 0], "true"),
+                ("in_progress", None, "queued", None, Counter(), single_node, "true"),
                 (
                     "completed",
                     "failure",
                     "completed",
                     "success",
-                    [0, 0, 0],
-                    [12, 8, 0],
+                    Counter(),
+                    single_node,
                     "true",
                 ),
                 (
@@ -11613,8 +11754,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "failure",
                     "completed",
                     "failure",
-                    [0, 0, 1],
-                    [12, 8, 1],
+                    multi_node,
+                    all_tasks,
                     "false",
                 ),
                 (
@@ -11622,8 +11763,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "failure",
                     "completed",
                     "timed_out",
-                    [0, 0, 1],
-                    [12, 8, 1],
+                    multi_node,
+                    all_tasks,
                     "false",
                 ),
             ):
@@ -11647,12 +11788,12 @@ class MultiNodeRecipeTest(unittest.TestCase):
                             {
                                 "jobs": [
                                     {
-                                        "name": "release-v100 / Model Sanity (glm-5.3)",
+                                        "name": "release-v100 / Model Sanity (single-m890)",
                                         "status": "completed",
                                         "conclusion": "success",
                                     },
                                     {
-                                        "name": "release-v100 / Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
+                                        "name": "release-v100 / Model Sanity (multi-m890, 2x8)",
                                         "status": gang_status,
                                         "conclusion": gang_concl,
                                     },
@@ -11667,7 +11808,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     self.assertEqual(last_plan_outputs["deduped_noop"], "false")
 
             # 7b) End-to-end two-event replay with ppu_approval.cjs across both arrival orders
-            #     and both label-visibility timings: qwen3.8-2.4t-mxfp4 is scheduled once.
+            #     and both label timings: each task is scheduled exactly once.
             if shutil.which("node"):
                 gate_js = """
 const fs = require('node:fs');
@@ -11734,41 +11875,18 @@ const policy = req('./ppu_approval.cjs');
                                 c1 = run_plan(
                                     first_lbl, g1["run-ci-ppu-multinode"]["approved"]
                                 )
-                                out1 = dict(
-                                    line.split("=", 1)
-                                    for line in (
-                                        root
-                                        / f"out-{first_lbl}-{g1['run-ci-ppu-multinode']['approved']}"
+                                prior_jobs = []
+                                for key, model in c1.elements():
+                                    suffix = (
+                                        ", 2x8" if key == "multinode_models" else ""
                                     )
-                                    .read_text()
-                                    .splitlines()
-                                )
-                                single_names = [
-                                    r["model"]
-                                    for k in ("models", "models_810e")
-                                    for r in json.loads(out1[k])["include"]
-                                ]
-                                multi_names = [
-                                    r["model"]
-                                    for r in json.loads(out1["multinode_models"])[
-                                        "include"
-                                    ]
-                                ]
-                                prior_jobs = [
-                                    {
-                                        "name": f"release-v100 / Model Sanity ({m})",
-                                        "status": "queued",
-                                        "conclusion": None,
-                                    }
-                                    for m in single_names
-                                ] + [
-                                    {
-                                        "name": f"release-v100 / Model Sanity ({m}, 2x8)",
-                                        "status": "queued",
-                                        "conclusion": None,
-                                    }
-                                    for m in multi_names
-                                ]
+                                    prior_jobs.append(
+                                        {
+                                            "name": f"release-v100 / Model Sanity ({model}{suffix})",
+                                            "status": "queued",
+                                            "conclusion": None,
+                                        }
+                                    )
                                 runs_json.write_text(
                                     json.dumps(
                                         {
@@ -11788,7 +11906,7 @@ const policy = req('./ppu_approval.cjs');
                                 )
                             else:
                                 self.assertFalse(g1["run-ci-ppu-nightly"]["approved"])
-                                c1 = [0, 0, 0]
+                                c1 = Counter()
 
                             g2 = run_gate(
                                 second_lbl,
@@ -11800,9 +11918,7 @@ const policy = req('./ppu_approval.cjs');
                             c2 = run_plan(
                                 second_lbl, g2["run-ci-ppu-multinode"]["approved"]
                             )
-                            self.assertEqual(
-                                [c1[i] + c2[i] for i in range(3)], [12, 8, 1]
-                            )
+                            self.assertEqual(c1 + c2, all_tasks)
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
         self,
@@ -12713,7 +12829,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
     def _setup_cluster_test_env(self, root: Path, staging: Path):
         ws = root / "ws"
         ws.mkdir(parents=True)
-        shutil.copytree(DEFAULT_POLICY_ROOT, ws / "test/ppu/policy")
+        _copy_policy_inputs(ws)
         (ws / "scripts/ci/ppu").mkdir(parents=True)
         for fn in (REPO_ROOT / "scripts/ci/ppu").glob("*"):
             if fn.is_file():
@@ -13340,7 +13456,6 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 ws, runner_temp, fake_bin, gh_out, env, _ = (
                     self._setup_cluster_test_env(root, staging)
                 )
-                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
                 shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
                 (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                     "# stub\n", encoding="utf-8"
@@ -13984,7 +14099,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14147,7 +14261,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14251,7 +14364,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14433,7 +14545,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, run_id = (
                 self._setup_cluster_test_env(root, staging)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14580,7 +14691,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, run_id = (
                 self._setup_cluster_test_env(root, staging)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14639,7 +14749,6 @@ exit 0
             ws2, runner_temp2, fake_bin2, gh_out2, env2, _ = (
                 self._setup_cluster_test_env(root2, staging2)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws2 / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws2 / "test/ppu/golden")
             (ws2 / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14703,7 +14812,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, run_id = (
                 self._setup_cluster_test_env(root, staging)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -14816,7 +14924,6 @@ exit 0
                 ws, runner_temp, fake_bin, gh_out, env, run_id = (
                     self._setup_cluster_test_env(sub_root, staging)
                 )
-                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
                 shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
                 (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                     "# stub\n", encoding="utf-8"
@@ -14920,7 +15027,6 @@ exit 0
             ws, runner_temp, fake_bin, _, env, run_id = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             real_mktemp = shutil.which("mktemp")
             (fake_bin / "mktemp").write_text(
@@ -14996,7 +15102,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -15099,7 +15204,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, run_id = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
@@ -15307,7 +15411,6 @@ exit 0
             for fn in (ws / "scripts/ci/ppu").glob("*"):
                 if fn.is_file():
                     shutil.copy2(fn, trusted_dir / fn.name)
-            shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
             shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_cluster_config.py").write_text(
                 'BACKEND_SHA = "0" * 40\nraise SystemExit("Cluster Run revision mismatch")\n',
@@ -15405,7 +15508,6 @@ exit 0
                 ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                     root, staging
                 )
-                shutil.copytree(REPO_ROOT / "test/ppu/recipes", ws / "test/ppu/recipes")
                 shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
                 (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                     "# stub\n", encoding="utf-8"

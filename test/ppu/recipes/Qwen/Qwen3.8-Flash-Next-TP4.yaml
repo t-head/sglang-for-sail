@@ -72,28 +72,6 @@ variants:
       - --ple-offload-embedding
     extra_env:
       SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
-presets:
-  light_perf_prefill:
-    hardware: zhenwu_m890
-    variants: [default]
-    remove_args:
-      - --max-running-requests
-      - --reasoning-parser
-      - --chunked-prefill-size
-    args:
-      - --max-total-tokens
-      - "106496"
-  light_perf_decode:
-    hardware: zhenwu_m890
-    variants: [default]
-    remove_args:
-      - --max-running-requests
-      - --reasoning-parser
-    args:
-      - --cuda-graph-max-bs-decode
-      - "64"
-      - --max-total-tokens
-      - "360448"
 notes:
   - Qwen3.8-Flash-Next best-practice doc 2.1.1 FP8-Channelwise Prefill TP4 and 2.2.1 MXFP4-FP8 Prefill TP4.
   - Removed from the doc per schema; --host/--port/--disable-radix-cache/--model-path and CUDA_VISIBLE_DEVICES; the doc's export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 is kept.

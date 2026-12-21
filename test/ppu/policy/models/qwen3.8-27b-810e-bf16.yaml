@@ -1,8 +1,6 @@
 schema_version: ppu-test-policy/v1
-model_id: Qwen/Qwen3.8-27B
 recipe: test/ppu/recipes/Qwen/Qwen3.8-27B.yaml
 variant: bf16_810e
-hardware: zhenwu_810e
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -66,3 +64,22 @@ tiers:
         warmup_count_by_concurrency:
           1: 2
           16: 8
+  light_perf:
+    engine: one_batch
+    kv_cache_tokens: 262144
+    dummy_weights: true
+    cases:
+      - id: qwen3_8_27b_bf16_tp2_prefill
+        input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
+        threshold:
+          metric: prefill_throughput
+          allowed_drop_ratio: 0.10
+          min_tokens_per_s:
+            4096: 4469.653661581481
+            16384: 4269.563597533726
+            65536: 3402.371773636592
+            102400: 2950.388888501222
+      - id: qwen3_8_27b_bf16_tp2_decode
+        cache: disabled
+        input: {batch_size: 16, input_len: [4096], output_len: 1536}
+        threshold: {metric: median_decode_throughput, min_tokens_per_s: 407.432807601131, allowed_drop_ratio: 0.10}

@@ -16,9 +16,9 @@ from ppu_recipe import (
     _load_yaml,
     golden_path_for,
     resolve_launched_gpu_ids,
-    resolve_recipe,
     validate_paths,
 )
+from recipe_policy import load_policy, policy_hardware, resolve_test
 
 _BASE_DEFAULT_POLICY_ROOT = DEFAULT_POLICY_ROOT
 
@@ -37,47 +37,34 @@ BOARD_BY_HARDWARE: dict[str, str] = {
 SINGLE_NODE_CLUSTER_WIDTHS = frozenset({2, 4, 8})
 ALL_CLUSTER_WIDTHS = frozenset({1, 2, 4, 8, 16})
 
-LIGHT_PERF_BOARDS = {
-    "zhenwu_m890": ("ZW-M890P", {2, 4, 8}),
-    "zhenwu_810e": ("OAM-810E", {1}),
-}
 
-
-def cluster_allocation(policy_path, tier):
-    policy = _load_yaml(policy_path)
-    recipe = REPO_ROOT / policy["recipe"]
-    topology = _load_yaml(recipe)["ppu"]["topology"]
-    if tier == "light_perf":
-        settings = policy["tiers"][tier]
-        _, allowed_widths = LIGHT_PERF_BOARDS[settings["hardware"]]
-        plans = [
-            resolve_recipe(
-                recipe, policy_path=policy_path, tier=tier, case_id=case["id"]
-            )
-            for case in settings["cases"]
-        ]
-        allocations = {(plan["ppu_count"], plan["nodes"]) for plan in plans}
-        if len(allocations) != 1:
-            raise ValueError("light_perf cases must use the same allocation")
-        ((total, nodes),) = allocations
-        if nodes != 1 and (
-            nodes != 2
-            or settings["hardware"] != "zhenwu_m890"
-            or total != 16
-            or any(plan["benchmark_engine"] != "one_batch_server" for plan in plans)
-        ):
-            raise ValueError(
-                "multi-node light_perf requires one_batch_server on 2×8 890P"
-            )
-        width = total // nodes
-    else:
-        width = resolve_recipe(recipe, policy_path=policy_path, tier=tier)["ppu_count"]
-        nodes = 1
-        allowed_widths = {topology["devices_per_node"]} & {1, 2, 4, 8, 16}
-    if (
-        topology["kind"] != "single_node"
-        or topology["nodes"] != 1
-        or width not in allowed_widths
+def cluster_allocation(policy_path, tier, *, settings=None):
+    if tier != "light_perf":
+        return cluster_width(policy_path, tier), 1
+    if settings is None:
+        settings = load_policy(policy_path, tier=tier)["tiers"][tier]
+    plans = [
+        resolve_test(policy_path, tier=tier, case_id=case["id"])
+        for case in settings["cases"]
+    ]
+    allocations = {
+        (plan["hardware"], plan["ppu_count"], plan["nodes"]) for plan in plans
+    }
+    if len(allocations) != 1:
+        raise ValueError("light_perf cases must use the same allocation")
+    ((board, total, nodes),) = allocations
+    if nodes != 1 and (
+        nodes != 2
+        or board != "zhenwu_m890"
+        or total != 16
+        or any(plan["benchmark_engine"] != "one_batch_server" for plan in plans)
+    ):
+        raise ValueError("multi-node light_perf requires one_batch_server on 2×8 890P")
+    width = total // nodes
+    if width not in SINGLE_NODE_WIDTHS_BY_HARDWARE[board] or any(
+        plan["devices_per_node"] != width
+        or plan["topology"]["kind"] != ("single_node" if nodes == 1 else "multi_node")
+        for plan in plans
     ):
         raise ValueError(f"unsupported cluster topology for policy {policy_path.stem}")
     return width, nodes
@@ -122,21 +109,10 @@ def cluster_topology(
     *,
     max_devices: int | None = None,
     resolved: dict | None = None,
-    recipe_doc: dict | None = None,
 ) -> tuple[int, int]:
-    if resolved is None or recipe_doc is None:
-        policy_doc = _load_yaml(policy_path)
-        recipe = REPO_ROOT / policy_doc["recipe"]
-        if recipe_doc is None:
-            recipe_doc = _load_yaml(recipe)
-        if resolved is None:
-            resolved = resolve_recipe(recipe, policy_path=policy_path, tier=tier)
-    raw_ppu_topo = recipe_doc.get("ppu", {}).get("topology")
-    topology = (
-        raw_ppu_topo
-        if set(recipe_doc) == {"ppu"} and isinstance(raw_ppu_topo, dict)
-        else resolved["topology"]
-    )
+    if resolved is None:
+        resolved = resolve_test(policy_path, tier=tier)
+    topology = resolved["topology"]
     total_width = int(resolved["ppu_count"])
     hw = resolved["hardware"]
     kind = topology["kind"]
@@ -175,14 +151,12 @@ def cluster_width(
     *,
     max_devices: int | None = None,
     resolved: dict | None = None,
-    recipe_doc: dict | None = None,
 ) -> int:
     nodes, devices_per_node = cluster_topology(
         policy_path,
         tier,
         max_devices=max_devices,
         resolved=resolved,
-        recipe_doc=recipe_doc,
     )
     if nodes != 1:
         raise ValueError(f"unsupported cluster topology for policy {policy_path.stem}")
@@ -258,7 +232,15 @@ def select(
         include = []
         for key in requested:
             pol_path, pol_doc = models[key], policy_docs[key]
-            declared_hw = pol_doc.get("hardware")
+            try:
+                declared_hw = (
+                    policy_hardware(pol_doc, context=str(pol_path))
+                    if hardware
+                    else None
+                )
+            except (ValueError, TypeError, KeyError, OSError, OverflowError):
+                include.append({"model": key, "validation_error": True})
+                continue
             if (
                 hardware is not None
                 and isinstance(declared_hw, str)
@@ -271,11 +253,8 @@ def select(
                     )
                 continue
             try:
-                rec_path = REPO_ROOT / pol_doc["recipe"]
-                resolved = resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
-                nodes, width = cluster_topology(
-                    pol_path, tier, resolved=resolved, recipe_doc=_load_yaml(rec_path)
-                )
+                resolved = resolve_test(pol_path, tier=tier)
+                nodes, width = cluster_topology(pol_path, tier, resolved=resolved)
                 if hardware is not None and resolved["hardware"] != hardware:
                     raise ValueError("hardware mismatch")
                 if max_devices is not None and width > max_devices:
@@ -308,9 +287,9 @@ def select(
             )
         include = []
         for key in requested:
-            settings = policy_docs[key]["tiers"][tier]
+            settings = load_policy(models[key], tier=tier)["tiers"][tier]
             board_hw = settings["hardware"]
-            width, nodes = cluster_allocation(models[key], tier)
+            width, nodes = cluster_allocation(models[key], tier, settings=settings)
             if hardware is not None and hardware != board_hw:
                 continue
             if max_devices is not None and width > max_devices:
@@ -344,10 +323,7 @@ def select(
         include: list[dict[str, int | str]] = []
         for key in requested:
             pol_path = models[key]
-            pol_doc = policy_docs[key]
-            rec_path = REPO_ROOT / pol_doc["recipe"]
-            rec_doc = _load_yaml(rec_path)
-            resolved = resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
+            resolved = resolve_test(pol_path, tier=tier)
             topo = resolved["topology"]
             res_hw = resolved["hardware"]
             if topo["kind"] == "pd_disagg" or (
@@ -386,16 +362,8 @@ def select(
                     f"recipe policy {key!r} requires {resolved['ppu_count']} devices, "
                     f"exceeding single-node {res_hw!r} CI runner limit ({eff_max})"
                 )
-            nodes, devices_per_node = (
-                cluster_topology(pol_path, tier)
-                if max_devices is None
-                else cluster_topology(
-                    pol_path,
-                    tier,
-                    max_devices=eff_max,
-                    resolved=resolved,
-                    recipe_doc=rec_doc,
-                )
+            nodes, devices_per_node = cluster_topology(
+                pol_path, tier, max_devices=eff_max, resolved=resolved
             )
             if topology == "single_node" and nodes != 1:
                 continue
@@ -412,9 +380,7 @@ def select(
     include = []
     for key, pol_path in models.items():
         pol_doc = policy_docs[key]
-        rec_path = REPO_ROOT / pol_doc["recipe"]
-        rec_doc = _load_yaml(rec_path)
-        resolved = resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
+        resolved = resolve_test(pol_path, tier=tier)
         topo = resolved["topology"]
         res_hw = resolved["hardware"]
         width = int(resolved["ppu_count"])
@@ -427,16 +393,8 @@ def select(
                 continue
             if hardware is not None and res_hw != hardware:
                 continue
-            nodes, devices_per_node = (
-                cluster_topology(pol_path, tier)
-                if max_devices is None
-                else cluster_topology(
-                    pol_path,
-                    tier,
-                    max_devices=None,
-                    resolved=resolved,
-                    recipe_doc=rec_doc,
-                )
+            nodes, devices_per_node = cluster_topology(
+                pol_path, tier, resolved=resolved
             )
             include.append(_matrix_entry(key, nodes, devices_per_node, res_hw))
             continue
@@ -468,11 +426,7 @@ def select(
             if not is_pr_default and not touched:
                 continue
         validated_width = cluster_width(
-            pol_path,
-            tier,
-            max_devices=eff_max,
-            resolved=resolved,
-            recipe_doc=rec_doc,
+            pol_path, tier, max_devices=eff_max, resolved=resolved
         )
         include.append(_matrix_entry(key, 1, validated_width, res_hw))
 

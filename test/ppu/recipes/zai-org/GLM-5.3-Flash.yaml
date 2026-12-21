@@ -276,66 +276,6 @@ variants:
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
       SGLANG_ENABLE_JIT_DEEPGEMM: "1"
 presets:
-  light_perf_prefill:
-    hardware: zhenwu_m890
-    variants: [default]
-    remove_args:
-      - --attn-dp-size
-      - --enable-dp-lm-head
-      - --ep-size
-      - --moe-a2a-backend
-      - --kv-cache-dtype
-      - --max-running-requests
-      - --disable-overlap-schedule
-      - --disable-prefill-cuda-graph
-      - --disable-custom-all-reduce
-      - --reasoning-parser
-      - --tool-call-parser
-      - --speculative-algorithm
-      - --speculative-num-steps
-      - --speculative-eagle-topk
-      - --speculative-num-draft-tokens
-    args:
-      - --attention-backend
-      - dsa
-      - --dsa-decode-backend
-      - tilelang
-      - --mem-fraction-static
-      - "0.9"
-      - --max-total-tokens
-      - "106496"
-  light_perf_decode:
-    hardware: zhenwu_m890
-    variants: [default]
-    remove_args:
-      - --attn-dp-size
-      - --enable-dp-lm-head
-      - --ep-size
-      - --moe-a2a-backend
-      - --kv-cache-dtype
-      - --max-running-requests
-      - --disable-overlap-schedule
-      - --disable-prefill-cuda-graph
-      - --disable-custom-all-reduce
-      - --reasoning-parser
-      - --tool-call-parser
-      - --speculative-algorithm
-      - --speculative-num-steps
-      - --speculative-eagle-topk
-      - --speculative-num-draft-tokens
-    args:
-      - --attention-backend
-      - dsa
-      - --dsa-decode-backend
-      - tilelang
-      - --mem-fraction-static
-      - "0.9"
-      - --chunked-prefill-size
-      - "8192"
-      - --cuda-graph-max-bs-decode
-      - "64"
-      - --max-total-tokens
-      - "360448"
   # Doc 3.1.1 W8A8-INT8 Prefill TP16 CP16
   prefill:
     hardware: zhenwu_810e

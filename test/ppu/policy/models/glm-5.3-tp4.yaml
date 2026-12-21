@@ -1,7 +1,5 @@
 schema_version: ppu-test-policy/v1
-model_id: zai-org/GLM-5.3
 recipe: test/ppu/recipes/zai-org/GLM-5.3-TP4.yaml
-hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02

@@ -1,7 +1,5 @@
 schema_version: ppu-test-policy/v1
-model_id: deepseek-ai/DeepSeek-V4.1-Flash
 recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml
-hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -57,40 +55,7 @@ tiers:
           1: 2
           16: 8
   e2e_perf:
-    pd:
-      nodes:
-        prefill-0: {rank: 0, devices: 8}
-        prefill-1: {rank: 1, devices: 8}
-        decode-0: {rank: 2, devices: 8}
-        decode-1: {rank: 3, devices: 8}
-      roles:
-        prefill-0:
-          preset: pd_prefill
-          placements:
-            - {node: prefill-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
-          port: 2000
-          nccl_port: 2020
-          bootstrap_port: 2030
-        prefill-1:
-          preset: pd_prefill
-          placements:
-            - {node: prefill-1, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
-          port: 2000
-          nccl_port: 2020
-          bootstrap_port: 2030
-        decode:
-          preset: pd_decode
-          placements:
-            - {node: decode-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
-            - {node: decode-1, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
-          port: 2000
-          nccl_port: 2020
-          bootstrap_port: 2030
-          dist_port: 2040
-      router: {node: prefill-0, port: 8008, policy: round_robin}
-      network: {host_network: true, rdma: true}
-      ready_timeout_s: 3600
-      request_timeout_s: 3600
+    pd: "2p1d"
     stages:
       - id: bench-100k-1k-c128-prefix97
         kind: bench

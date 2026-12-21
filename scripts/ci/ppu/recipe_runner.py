@@ -32,9 +32,19 @@ from ppu_recipe import (
     _load_yaml,
     golden_path_for,
     resolve_launched_gpu_ids,
-    resolve_recipe,
     substitute_validation_placeholders,
     validate_flags_with_parser,
+)
+from recipe_commands import (
+    bench_argv,
+    eval_task_options,
+    light_perf_argv,
+    probe_payload,
+)
+from recipe_policy import (
+    default_checkpoint,
+    load_policy,
+    resolve_test,
     validate_policy_structure,
 )
 
@@ -854,25 +864,7 @@ def server(
 
 def probes(cfg, *, fast):
     phase("chat_probe")
-    payload = {
-        "model": MODEL,
-        "messages": [{"role": "user", "content": cfg["prompt"]}],
-        "temperature": 0.0,
-        "seed": cfg.get("seed", 42),
-        "max_tokens": cfg["max_tokens"],
-    }
-    if fast:
-        payload.update(
-            (key, cfg[key]) for key in ("temperature", "top_p", "top_k") if key in cfg
-        )
-    else:
-        if "thinking" in cfg:
-            if cfg["thinking"] is not None:
-                payload["thinking"] = cfg["thinking"]
-        else:
-            payload["thinking"] = {"type": "disabled"}
-        if "chat_template_kwargs" in cfg:
-            payload["chat_template_kwargs"] = cfg["chat_template_kwargs"]
+    payload = probe_payload(cfg, model=MODEL, fast=fast)
     with request(
         "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
     ) as response:
@@ -1029,27 +1021,16 @@ def evaluate(stage, config):
     ):
         raise ValueError("golden evaluation contract mismatch")
     directory = RESULTS / "evalscope"
-    report = run_task(
-        task_cfg=TaskConfig(
-            model=MODEL,
-            api_url=HOST + "/v1",
-            api_key="EMPTY",
-            eval_type="openai_api",
-            datasets=["gsm8k"],
-            dataset_args={
-                "gsm8k": {
-                    **dataset_options,
-                    "filters": dataset["filters"],
-                    "dataset_id": os.environ.get("PPU_CI_GSM8K_PATH", "/assets/gsm8k"),
-                }
-            },
-            generation_config=stage["generation"],
-            eval_batch_size=stage["eval_batch_size"],
-            seed=stage["seed"],
-            limit=None,
-            work_dir=str(directory),
-        )
-    )["gsm8k"]
+    options = eval_task_options(
+        stage,
+        model=MODEL,
+        api_url=HOST + "/v1",
+        dataset_options=dataset_options,
+        filters=dataset["filters"],
+        dataset_path=os.environ.get("PPU_CI_GSM8K_PATH", "/assets/gsm8k"),
+        work_dir=directory,
+    )
+    report = run_task(task_cfg=TaskConfig(**options))["gsm8k"]
     score = float(
         report.score
         if getattr(report, "score", None) is not None
@@ -1106,70 +1087,18 @@ def bench(
 ):
     phase("micro_e2e")
     output = RESULTS / f"bench-{label}-{concurrency}.jsonl"
-    spec = stage["input"]
-    args = [
-        "python3",
-        "-I",
-        "-B",
-        "-m",
-        bench_module_name(),
-        "--backend",
-        "sglang",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "9985",
-        "--model",
-        config["resolved_model"],
-        "--served-model-name",
-        served_name,
-        "--tokenizer",
-        config["resolved_tokenizer"],
-        "--dataset-name",
-        "random-ids",
-        "--random-input-len",
-        str(spec["input_length"]),
-        "--random-output-len",
-        str(spec["output_length"]),
-        "--random-range-ratio",
-        str(spec["range_ratio"]),
-        "--num-prompts",
-        str(requests),
-        "--max-concurrency",
-        str(concurrency),
-        "--warmup-requests",
-        "0",
-        "--seed",
-        str(stage["seed"]) if gsp else "42",
-        "--ready-check-timeout-sec",
-        "0",
-        "--output-file",
-        str(output),
-    ]
-    if base_url is not None:
-        args[args.index("--host") : args.index("--model")] = ["--base-url", base_url]
-    if gsp:
-        args[args.index("--dataset-name") + 1] = "generated-shared-prefix"
-        args += [
-            "--tokenize-prompt",
-            "--output-details",
-            "--cache-report",
-            "--gsp-num-groups",
-            "1",
-            "--gsp-prompts-per-group",
-            str(requests),
-            "--gsp-system-prompt-len",
-            str(spec["prefix_length"]),
-            "--gsp-question-len",
-            str(spec["input_length"] - spec["prefix_length"]),
-            "--gsp-output-len",
-            str(spec["output_length"]),
-            "--gsp-range-ratio",
-            "1",
-            "--gsp-num-turns",
-            "1",
-            "--gsp-ordered",
-        ]
+    args = bench_argv(
+        stage,
+        module_name=bench_module_name(),
+        model_path=config["resolved_model"],
+        tokenizer_path=config["resolved_tokenizer"],
+        served_name=served_name,
+        concurrency=concurrency,
+        requests=requests,
+        output=output,
+        base_url=base_url,
+        gsp=gsp,
+    )
     with (RESULTS / f"bench-{label}-{concurrency}.log").open("wb") as log:
         if check is None:
             subprocess.run(
@@ -1204,7 +1133,9 @@ def bench(
     if parsed["completed"] != requests or parsed["max_concurrency"] != concurrency:
         raise ValueError("native benchmark did not complete every request")
     if gsp:
-        _pd_bench_metrics(parsed, spec, concurrency, requests, config["ppu_count"])
+        _pd_bench_metrics(
+            parsed, stage["input"], concurrency, requests, config["ppu_count"]
+        )
     return parsed
 
 
@@ -1969,11 +1900,15 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
         for length in shape["input_len"]
     }
     threshold = case["threshold"]
-    floor = threshold["min_tokens_per_s"]
-    floors = (
-        floor if isinstance(floor, dict) else dict.fromkeys(shape["input_len"], floor)
-    )
-    throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
+    collecting = threshold.get("baseline_established") is False
+    if not collecting:
+        floor = threshold["min_tokens_per_s"]
+        floors = (
+            floor
+            if isinstance(floor, dict)
+            else dict.fromkeys(shape["input_len"], floor)
+        )
+        throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
     measured = set()
     measurements = []
@@ -2001,7 +1936,10 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
                     "tokens_per_s": value,
                 }
             )
-        passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
+        if collecting:
+            passed &= valid_throughput and value > 0
+        else:
+            passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
     if measured != expected:
         raise ValueError(
             f"{case['id']}: missing one_batch results for {sorted(expected - measured)}"
@@ -2049,20 +1987,14 @@ def run_light_perf_peer(argv, env, log, leader_done, peer_done):
 
 
 def run_light_perf(policy_path, assets_map, queue_s):
-    policy = _load_yaml(policy_path)
-    validate_policy_structure(policy, context=str(policy_path))
-    recipe = REPO_ROOT / policy["recipe"]
+    policy = load_policy(policy_path, tier="light_perf")
+    validate_policy_structure(policy, context=str(policy_path), tier="light_perf")
     settings = policy["tiers"]["light_perf"]
     cases = settings["cases"]
     snapshot_revision = None
     if assets_map is None:
         phase("model_cache_check")
-        config = resolve_recipe(
-            recipe,
-            policy_path=policy_path,
-            tier="light_perf",
-            case_id=cases[0]["id"],
-        )
+        config = resolve_test(policy_path, tier="light_perf", case_id=cases[0]["id"])
         model_path, snapshot_revision = cached_model_path(
             config["hf_model_id"],
             os.environ.get("PPU_CI_HF_MODEL_REVISION"),
@@ -2074,9 +2006,8 @@ def run_light_perf(policy_path, assets_map, queue_s):
         )
     phase("light_perf")
     plans = [
-        resolve_recipe(
-            recipe,
-            policy_path=policy_path,
+        resolve_test(
+            policy_path,
             tier="light_perf",
             case_id=case["id"],
             assets_map_path=assets_map,
@@ -2122,28 +2053,15 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
             shared_results = Path(os.environ["PPU_CI_WORKER_ARTIFACT_DIR"])
             leader_done = shared_results / f"{case_id}.leader-done"
             peer_done = shared_results / f"{case_id}.peer-done"
-        shape = case["input"]
         output = output_dir / f"{case_id}.jsonl"
         log_path = output.with_suffix(".log")
         if node_rank:
             with log_path.open("wb") as log:
                 run_light_perf_peer(worker_args, env, log, leader_done, peer_done)
             continue
-        argv = [
-            *worker_args,
-            "--batch-size",
-            str(shape["batch_size"]),
-            "--input-len",
-            *map(str, shape["input_len"]),
-            "--output-len",
-            str(shape["output_len"]),
-            "--run-name",
-            case_id,
-            "--result-filename",
-            str(output),
-        ]
-        if config["benchmark_engine"] == "one_batch_server":
-            argv.extend(["--dataset-name", "random-ids"])
+        argv = light_perf_argv(
+            worker_args, case, engine=config["benchmark_engine"], output=output
+        )
         if os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case":
             worker = REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"
             bridge = REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"
@@ -2199,6 +2117,9 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
                 "rows": measurements,
             },
         }
+        if case["threshold"].get("baseline_established") is False:
+            results[case_id]["baseline_established"] = False
+            print(f"{case_id}: collecting baseline, no regression threshold applied")
     return {
         "queue_s": queue_s,
         "cases": results,
@@ -2209,10 +2130,9 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
 
 
 def run(policy_path, tier, queue_s):
-    policy = _load_yaml(policy_path)
-    recipe = REPO_ROOT / policy["recipe"]
+    policy = load_policy(policy_path, tier=tier)
     assets = RESULTS.parent / "assets.json"
-    effective = resolve_recipe(recipe, policy_path=policy_path, tier=tier)
+    effective = resolve_test(policy_path, tier=tier)
     eff_topo = effective["topology"]
     pd_perf = tier == "e2e_perf"
     expected_nnodes = int(
@@ -2289,11 +2209,7 @@ def run(policy_path, tier, queue_s):
         else 1800
     )
     if revision is None and not uses_cache_ref and not pd_perf:
-        recipe_doc = _load_yaml(recipe)
-        default_hf_id = recipe_doc.get("ppu", {}).get("hf_model_id") or recipe_doc.get(
-            "model", {}
-        ).get("model_id")
-        if effective["hf_model_id"] != default_hf_id:
+        if effective["hf_model_id"] != default_checkpoint(policy):
             raise ValueError(
                 "container model mount only supports the default recipe checkpoint"
             )
@@ -2316,14 +2232,13 @@ def run(policy_path, tier, queue_s):
     assets.write_text(json.dumps({effective["assets"]["model"]: model_path}))
 
     resolve = dict(
-        policy_path=policy_path,
         tier=tier,
         assets_map_path=assets,
         served_model_name=MODEL,
     )
     if uses_cache_ref or pd_perf:
         resolve["cache_revision"] = snapshot_revision
-    config = resolve_recipe(recipe, **resolve)
+    config = resolve_test(policy_path, **resolve)
     if (
         config["nodes"] != expected_nnodes
         or config["devices_per_node"] != expected_width
@@ -2418,7 +2333,7 @@ def run(policy_path, tier, queue_s):
                 raise
             cold_total = time.monotonic() - start
             result["fallback_reason"] = str(error)
-            config = resolve_recipe(recipe, **resolve, layer_override=None)
+            config = resolve_test(policy_path, **resolve, layer_override=None)
             with server(config, "fast_full", result, full_ready_timeout):
                 probes(sanity["probe"], fast=True)
         result.update(
@@ -2447,7 +2362,7 @@ def run(policy_path, tier, queue_s):
             ):
                 raise ValueError("incorrect micro-performance scope")
             start = time.monotonic()
-            for concurrency in (1, 16):
+            for concurrency in stage["concurrencies"]:
                 flush()
                 result["kv_gauge_zero_verified"] = True
                 bench(
