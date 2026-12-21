@@ -513,6 +513,20 @@ class TreeCacheNamespace(SimpleNamespace):
         pass
 
 
+def _prepare_prefill_batch(batch: ScheduleBatch, model_runner):
+    batch.prepare_for_extend()
+    _maybe_prepare_mlp_sync_batch(batch, model_runner)
+    # The benchmark bypasses the scheduler that transfers staged prefill IDs.
+    if (
+        batch.input_ids is None
+        and getattr(batch, "prefill_input_ids_cpu", None) is not None
+    ):
+        batch.input_ids = batch.prefill_input_ids_cpu.to(
+            batch.device, non_blocking=True
+        )
+        batch.prefill_input_ids_cpu = None
+
+
 @torch.no_grad
 def extend(reqs, model_runner):
     # Create dummy tree_cache for benchmarks (no prefix caching, just allocation)
@@ -532,16 +546,7 @@ def extend(reqs, model_runner):
         enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
-    batch.prepare_for_extend()
-    _maybe_prepare_mlp_sync_batch(batch, model_runner)
-    if (
-        batch.input_ids is None
-        and getattr(batch, "prefill_input_ids_cpu", None) is not None
-    ):
-        batch.input_ids = batch.prefill_input_ids_cpu.to(
-            batch.device, non_blocking=True
-        )
-        batch.prefill_input_ids_cpu = None
+    _prepare_prefill_batch(batch, model_runner)
 
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -652,8 +657,7 @@ class _SpecBenchRunner:
             enable_overlap=False,
             spec_algorithm=self.spec_algorithm,
         )
-        batch.prepare_for_extend()
-        _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
+        _prepare_prefill_batch(batch, self._model_runner)
         result = self.model_worker.forward_batch_generation(batch)
         return self._apply_result(batch, result, is_decode=False)
 
