@@ -816,7 +816,14 @@ class ModelRunner:
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
         )
-        allocate_mega_moe_buffers(self.model)
+        mega_moe_streams = [self.forward_stream]
+        if not cuda_graph_fully_disabled():
+            from sglang.srt.model_executor.runner_utils.pool import (
+                get_or_create_global_graph_capture_stream,
+            )
+
+            mega_moe_streams.append(get_or_create_global_graph_capture_stream())
+        allocate_mega_moe_buffers(self.model, streams=mega_moe_streams)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
