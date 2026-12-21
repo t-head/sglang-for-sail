@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -26,7 +27,7 @@ from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
-from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+from sglang.srt.layers.dp_attention import get_dp_global_num_tokens, require_mlp_sync
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm80 import (
     SM80_INT8_MMA_TYPE,
@@ -56,6 +57,144 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
+
+_NON_STAGED_ENV_KEYS = (
+    "DG_MEGAMOE_FP4_PREFER_STAGED",
+    "DG_MEGAMOE_FP4_DECODE_BM",
+)
+
+
+def _ppu_mega_moe_staged_env_enabled() -> bool:
+    return (
+        os.environ.get("DG_MEGAMOE_STAGED") == "1"
+        or os.environ.get("DG_MEGAMOE_FP4_STAGED") == "1"
+    )
+
+
+def _local_forward_mode_is_extend(forward_batch) -> bool:
+    mode = getattr(forward_batch, "forward_mode", None)
+    if mode is None:
+        return False
+    is_decode = getattr(mode, "is_decode", None)
+    if callable(is_decode) and is_decode():
+        return False
+    is_extend = getattr(mode, "is_extend", None)
+    if callable(is_extend):
+        return bool(is_extend())
+    is_decode_or_idle = getattr(mode, "is_decode_or_idle", None)
+    if callable(is_decode_or_idle):
+        return not bool(is_decode_or_idle())
+    return False
+
+
+def _use_ced_decoder_non_staged(moe, forward_batch) -> bool:
+    if not (_is_sail and not _use_amd_flydsl_mega_moe()):
+        return False
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().device_sm < 89:
+        return False
+    if not envs.SGLANG_OPT_SAIL_CED_DECODER_NON_STAGED.get():
+        return False
+    if not _ppu_mega_moe_staged_env_enabled():
+        return False
+    if _mega_moe_mma_type(moe.experts) != "mxf4xmxf4":
+        return False
+    if forward_batch is None:
+        return False
+    # is_extend_in_batch is the MLP-sync global (max over DP ranks): every rank,
+    # including an idle rank on a prefill/verify step, makes the same decision.
+    # Captured prefill graphs clear that flag, so their runner scope counts as
+    # extend; without MLP sync the decision is local and may use forward_mode.
+    is_extend = bool(getattr(forward_batch, "is_extend_in_batch", False))
+    if not is_extend:
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            is_in_prefill_graph_scope,
+        )
+
+        if is_in_prefill_graph_scope():
+            mode = getattr(forward_batch, "forward_mode", None)
+            is_decode = getattr(mode, "is_decode", None)
+            is_extend = not (callable(is_decode) and is_decode())
+        elif not require_mlp_sync():
+            is_extend = _local_forward_mode_is_extend(forward_batch)
+    if not is_extend:
+        return False
+    if getattr(moe, "_sail_ced_decoder_tail", False):
+        return True
+    config = getattr(moe, "config", None)
+    layer_id = getattr(moe, "layer_id", None)
+    candidate = getattr(config, "candidate_source_layer_id", -1)
+    kv_sources = getattr(config, "kv_source_layer_ids", None)
+    if (
+        layer_id is None
+        or layer_id < 0
+        or candidate is None
+        or candidate < 0
+        or layer_id < candidate
+        or not kv_sources
+        or layer_id < max(kv_sources)
+    ):
+        return False
+    from sglang.srt.runtime_context import get_exec
+
+    return bool(get_exec().features.enable_decoder_swa_bounded_replay)
+
+
+def _ced_decoder_non_staged_hit_state():
+    from sglang.srt.runtime_context import get_buffer
+
+    return get_buffer("mega_moe.ced_decoder_non_staged_hit", lambda: {"logged": False})
+
+
+def _log_ced_decoder_non_staged(moe) -> None:
+    state = _ced_decoder_non_staged_hit_state()
+    if state["logged"]:
+        return
+    state["logged"] = True
+    _MEGA_HIT_LOGGER.warning(
+        "SAIL CED Decoder non-staged env hit: layer_id=%s mma=%s "
+        "hit_count=1 (one-shot marker, per rank)",
+        getattr(moe, "layer_id", "?"),
+        _mega_moe_mma_type(moe.experts),
+    )
+
+
+@contextmanager
+def _ppu_mega_moe_non_staged_env(
+    groups: int,
+    top_k: int,
+    num_tokens: int,
+    *,
+    num_experts: Optional[int] = None,
+    global_num_tokens: Optional[int] = None,
+):
+    """Env-only override selecting the non-staged MegaMoE decode protocol.
+
+    DeepGEMM's public call signature stays unchanged: the launch sets
+    ``DG_MEGAMOE_FP4_PREFER_STAGED=0`` so newer DeepGEMM builds use the
+    non-staged fused path while older builds ignore the unknown variable and
+    stay on their staged default. The BM tile follows the non-staged rule (128
+    above 32 avg rows, else 64) unless the caller already pinned it. The
+    global-token hint avoids choosing BM from an idle or skewed rank's own
+    outgoing rows when the average across all experts is available.
+    """
+    saved = {key: os.environ.get(key) for key in _NON_STAGED_ENV_KEYS}
+    try:
+        os.environ["DG_MEGAMOE_FP4_PREFER_STAGED"] = "0"
+        if saved.get("DG_MEGAMOE_FP4_DECODE_BM") is None:
+            if global_num_tokens is not None and num_experts:
+                avg_m = global_num_tokens * top_k / num_experts
+            else:
+                avg_m = (num_tokens * top_k / groups) if groups > 0 else 0.0
+            os.environ["DG_MEGAMOE_FP4_DECODE_BM"] = "128" if avg_m > 32.0 else "64"
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -354,6 +493,9 @@ def forward_mega_moe(
         )
 
     num_tokens = hidden_states.shape[0]
+    non_staged = _use_ced_decoder_non_staged(moe, forward_batch)
+    if non_staged:
+        _log_ced_decoder_non_staged(moe)
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
         moe.alt_stream is not None
@@ -389,6 +531,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
+            non_staged=non_staged,
         )
 
     if fork_mega_moe:
@@ -514,6 +657,7 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
+    non_staged: bool = False,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -585,6 +729,7 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        non_staged=non_staged,
     )
 
 
@@ -630,6 +775,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    non_staged: bool = False,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -825,7 +971,18 @@ def run_mega_routed_experts(
         # PPU's fp4_fp4_mega_moe takes the shared experts outside the kernel.
         kernel_kwargs["shared_l1_weights"] = shared_l1_weights
         kernel_kwargs["shared_l2_weights"] = shared_l2_weights
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    non_staged_ctx = (
+        _ppu_mega_moe_non_staged_env(
+            max(buf.num_experts // buf.group.size(), 1),
+            top_k,
+            num_tokens,
+            num_experts=buf.num_experts,
+            global_num_tokens=global_num_tokens,
+        )
+        if non_staged
+        else nullcontext()
+    )
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm), non_staged_ctx:
         if _is_sail:
             kernel_name = {
                 "mxf4xmxf4": "fp4_fp4_mega_moe",

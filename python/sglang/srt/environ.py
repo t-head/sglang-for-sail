@@ -2244,6 +2244,10 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # SAIL CED decoder tail: run statically selected decoder-tail layers through the
+    # non-staged MegaMoE decode protocol on global extend steps. Enabled by default
+    # on SAIL; set to 0 to opt out.
+    SGLANG_OPT_SAIL_CED_DECODER_NON_STAGED = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
