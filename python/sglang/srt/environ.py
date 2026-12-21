@@ -2255,6 +2255,10 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # Strict-BF16 SAIL DSpark draft: route pure-SWA draft attention through the
+    # fused MegaAttention BF16 decode path. Enabled by default on SAIL; set to 0
+    # to opt out.
+    SGLANG_SAIL_DSPARK_MEGA_ATTN = EnvBool(_default_sail)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
     # Fuse the MegaMHC boundary on the actual SAIL interleave CP prefill batch.

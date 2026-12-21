@@ -550,6 +550,178 @@ class TestMegaAttentionPpu(CustomTestCase):
                 layer.wo_a.weight_scale = scale
                 MQALayer.setup_mega_attention(layer)
 
+    def test_dspark_bf16_output_with_permuted_wo_a_and_graph_replay(self):
+        import flash_mla
+        import torch.nn.functional as F
+
+        from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            flash_mla_mega_decode,
+        )
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_mega_supports_bf16_output,
+        )
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+            interleave_query_rows,
+            pack_query,
+        )
+
+        if not flash_mla_mega_supports_bf16_output():
+            self.skipTest(
+                "Installed flash_mla wheel does not support BF16 MegaAttention output"
+            )
+
+        torch.manual_seed(7)
+        page_size, npages, topk = 256, 8, 192
+        seqlen_cache = npages * page_size
+        rd = 64
+        payload = torch.randint(
+            0, 0x70, (npages, page_size, HEAD_DIM), dtype=torch.uint8, device="cuda"
+        )
+        scales = torch.full(
+            (npages, page_size, 16), 127, dtype=torch.uint8, device="cuda"
+        )
+        cache = torch.cat([payload, scales], -1).reshape(npages, page_size, 1, 528)
+        sink = torch.randn(HEADS, dtype=torch.float32, device="cuda") * 0.1
+        freqs_cuda = self.freqs_cis.cuda()
+
+        def legacy(q_raw, positions, indices, topk_length):
+            q = q_raw.clone()
+            fused_rope_inplace(q[..., -rd:], None, freqs_cuda, positions=positions)
+            sched = flash_mla.get_mla_metadata()[0]
+            o = flash_mla.flash_mla_with_kvcache(
+                q=q.unsqueeze(1),
+                k_cache=cache,
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=sched,
+                num_splits=None,
+                softmax_scale=self.scale,
+                causal=False,
+                is_fp8_kvcache=True,
+                indices=indices.unsqueeze(1),
+                attn_sink=sink,
+                topk_length=topk_length,
+            )[0].squeeze(1)
+            fused_rope_inplace(
+                o[..., -rd:], None, freqs_cuda, positions=positions, inverse=True
+            )
+            return o.view(o.shape[0], GROUPS, -1)
+
+        wo = torch.randn(
+            GROUPS,
+            O_LORA_RANK,
+            HEAD_DIM * HEADS // GROUPS,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        wo_permuted = interleave_output_columns(wo).contiguous()
+        for rows in (24, 96, 192):
+            with self.subTest(rows=rows):
+                q_raw = torch.randn(
+                    rows, HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+                )
+                positions = torch.randint(
+                    0, 1500, (rows,), dtype=torch.int32, device="cuda"
+                )
+                indices = torch.stack(
+                    [
+                        torch.randperm(seqlen_cache, dtype=torch.int32, device="cuda")[
+                            :topk
+                        ]
+                        for _ in range(rows)
+                    ]
+                )
+                topk_length = torch.randint(
+                    topk // 2, topk + 1, (rows,), dtype=torch.int32, device="cuda"
+                )
+                ref = legacy(q_raw, positions, indices, topk_length)
+                y_ref = torch.einsum("tgd,grd->tgr", ref, wo)
+                om, sf, _ = flash_mla_mega_decode(
+                    pack_query(q_raw, HEADS),
+                    cache,
+                    indices,
+                    positions,
+                    self.cos_sin,
+                    self.scale,
+                    attn_sink=sink,
+                    topk_length=topk_length,
+                    enable_q_norm=False,
+                    use_legacy=True,
+                    bf16_output=True,
+                )
+                self.assertIsNone(sf)
+                self.assertEqual(om.dtype, torch.bfloat16)
+                self.assertEqual(tuple(om.shape), (rows, GROUPS, 4096))
+                y_mega = torch.einsum("tgd,grd->tgr", om, wo_permuted)
+                error = (y_mega.float() - y_ref.float()).abs()
+                rel_l2 = (error.norm() / y_ref.float().norm()).item()
+                self.assertLess(rel_l2, 5e-3)
+                self.assertLessEqual(
+                    error.max().item(), 0.01 * y_ref.float().abs().max().item()
+                )
+
+        rows = 192
+        x = torch.randn(rows, 1280, dtype=torch.bfloat16, device="cuda")
+        weight = torch.randn(
+            HEADS * HEAD_DIM, 1280, dtype=torch.bfloat16, device="cuda"
+        )
+        q_permuted = F.linear(x, interleave_query_rows(weight, HEADS)).view(
+            rows, HEADS, HEAD_DIM
+        )
+        q_packed = pack_query(F.linear(x, weight).view(rows, HEADS, HEAD_DIM), HEADS)
+        self.assertTrue(torch.equal(q_permuted, q_packed))
+
+        q_static = pack_query(q_raw, HEADS).clone()
+        ind_static = indices.clone()
+        tl_static = topk_length.clone()
+        pos_static = positions.clone()
+
+        def run_mega(qp, ind, tl, pos):
+            om, _, _ = flash_mla_mega_decode(
+                qp,
+                cache,
+                ind,
+                pos,
+                self.cos_sin,
+                self.scale,
+                attn_sink=sink,
+                topk_length=tl,
+                enable_q_norm=False,
+                use_legacy=True,
+                bf16_output=True,
+            )
+            return torch.einsum("tgd,grd->tgr", om, wo_permuted)
+
+        for _ in range(3):
+            run_mega(q_static, ind_static, tl_static, pos_static)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_static = run_mega(q_static, ind_static, tl_static, pos_static)
+        torch.cuda.synchronize()
+        q2 = torch.randn(rows, HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        p2 = torch.randint(0, 1500, (rows,), dtype=torch.int32, device="cuda")
+        i2 = torch.stack(
+            [
+                torch.randperm(seqlen_cache, dtype=torch.int32, device="cuda")[:topk]
+                for _ in range(rows)
+            ]
+        )
+        l2 = torch.randint(
+            topk // 2, topk + 1, (rows,), dtype=torch.int32, device="cuda"
+        )
+        eager = run_mega(pack_query(q2, HEADS), i2, l2, p2)
+        q_static.copy_(pack_query(q2, HEADS))
+        ind_static.copy_(i2)
+        tl_static.copy_(l2)
+        pos_static.copy_(p2)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(out_static, eager))
+
 
 if __name__ == "__main__":
     unittest.main()

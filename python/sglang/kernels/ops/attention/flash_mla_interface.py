@@ -281,10 +281,23 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    bf16_output: bool = False,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """MegaAttention decode over a paged cache: (out, out_sf, lse).
+
+    ``bf16_output`` is accepted for shared dispatch with the SAIL wrapper, but
+    the CUDA FlashMLA kernels only emit FP8 block-scaled output
+    (``num_per_channels`` 32 or 4096); BF16 output is a SAIL-only mode.
+    """
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    if bf16_output:
+        raise NotImplementedError(
+            "flash_mla_mega_decode(bf16_output=True) is not supported by the CUDA "
+            "FlashMLA kernels: both kernel sets require num_per_channels in "
+            "{32, 4096} (FP8 block-scaled output). BF16 MegaAttention decode is "
+            "provided by the SAIL replacement only."
+        )
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,

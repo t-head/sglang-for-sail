@@ -376,9 +376,30 @@ class TestEPLBWeightUpdateOrdering(_WeightUpdaterManagerTestBase):
                     [name for name, _, _ in target.mock_calls],
                     [
                         "eplb_manager.drain_for_weight_update",
+                        # Derived-weight preflight reads the model before writing.
+                        "weight_updater.get_model",
                         f"weight_updater.{method}",
                     ],
                 )
+
+    def test_disk_and_ipc_preflight_rejects_draft_before_target_write(self):
+        # A draft-only derived-weight guard (pre-permuted MegaAttention weights)
+        # must reject the whole update before the target runner is written,
+        # instead of failing after a partial target/draft update.
+        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
+            with self.subTest(method=method):
+                target, draft = _runner(), _runner()
+                draft.weight_updater.get_model.return_value._derived_weight_cache_error = "SGLANG_SAIL_DSPARK_MEGA_ATTN pre-permutes wq_b/wo_a"
+                manager = self._manager(target, draft, session=False)
+                with patch(
+                    "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+                    return_value=False,
+                ):
+                    result = getattr(manager, method)(_request())
+                self.assertFalse(result.success)
+                self.assertIn("SGLANG_SAIL_DSPARK_MEGA_ATTN", result.message)
+                getattr(target.weight_updater, method).assert_not_called()
+                getattr(draft.weight_updater, method).assert_not_called()
 
     def test_tensor_and_distributed_writes_stay_inside_one_drain(self):
         target = _runner()

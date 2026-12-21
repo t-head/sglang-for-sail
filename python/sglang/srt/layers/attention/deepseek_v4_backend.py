@@ -4695,6 +4695,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        mega_bf16_output: bool = False,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4868,6 +4869,7 @@ class DeepseekV4AttnBackend(
                     if extra_indices is None
                     else extra_indices.squeeze(1),
                     extra_topk_lengths=extra_topk_lengths,
+                    bf16_output=mega_bf16_output,
                 )
 
             if (

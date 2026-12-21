@@ -55,6 +55,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
 )
@@ -1909,6 +1910,47 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
                 target_device or torch.device(current_platform.device_type)
             )
+        architectures = (
+            getattr(getattr(model_config, "hf_config", None), "architectures", None)
+            or ()
+        )
+        if isinstance(architectures, str):
+            architectures = (architectures,)
+        if any("dspark" in str(arch).lower() for arch in architectures):
+            # DSpark MegaAttention pre-permutes wq_b rows at load time; keep
+            # optimization selection and architecture in the cache key.
+            def _safe_value(fn, default):
+                try:
+                    return fn()
+                except (AssertionError, AttributeError, RuntimeError, ValueError):
+                    return default
+
+            def _bf16_supported() -> bool:
+                from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                    flash_mla_mega_supports_bf16_output,
+                )
+
+                return bool(flash_mla_mega_supports_bf16_output())
+
+            shard_config["sail_dspark_mega_attn_layout"] = {
+                "enabled_env": bool(envs.SGLANG_SAIL_DSPARK_MEGA_ATTN.get()),
+                "backend": _safe_value(
+                    lambda: get_exec().kernel.dsv4_attn_backend, None
+                ),
+                "is_sail": bool(_safe_value(lambda: get_platform().is_sail, False)),
+                "device_sm": _safe_value(lambda: get_platform().device_sm, 0),
+                "bf16_output_supported": _safe_value(_bf16_supported, False),
+                # CP-decode attention TP disables the Mega pre-permutation, so a
+                # cache written with Mega on must not load with it off (the
+                # canonical query layout would never be restored).
+                "cp_decode_attn_tp": _safe_value(
+                    lambda: bool(
+                        get_parallel().enable_cp_decode_attn_tp
+                        and get_parallel().attn_cp_size > 1
+                    ),
+                    False,
+                ),
+            }
         return shard_config
 
     @staticmethod
@@ -2615,6 +2657,9 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            post_presharded = getattr(model, "post_presharded_load", None)
+            if callable(post_presharded):
+                post_presharded()
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)

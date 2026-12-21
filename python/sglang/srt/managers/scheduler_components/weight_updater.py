@@ -184,9 +184,15 @@ class SchedulerWeightUpdaterManager:
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             self._drain_eplb()
+            runners = self._select_runners()
+            if error := self._preflight_derived_weight_guard(runners, from_disk=True):
+                logger.error(error)
+                return UpdateWeightFromDiskReqOutput(
+                    success=False, message=error, num_paused_requests=0
+                )
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
+            for role, runner in runners:
                 success, message = runner.weight_updater.update_weights_from_disk(
                     recv_req.model_path,
                     recv_req.load_format,
@@ -229,6 +235,29 @@ class SchedulerWeightUpdaterManager:
         if "draft" in roles and self.draft_worker is not None:
             runners += self.draft_worker.weight_update_runners()
         return runners
+
+    def _preflight_derived_weight_guard(
+        self, runners: List[Tuple[str, Any]], *, from_disk: bool
+    ) -> Optional[str]:
+        """Check every selected runner's derived-weight guard before any write.
+
+        Disk and IPC updates fan out without a begin/end session, so a draft-only
+        rejection (e.g. pre-permuted MegaAttention weights) must be caught before
+        the target runner is written; otherwise the API reports failure after a
+        partial target/draft update. The guard is startup-determined and
+        rank-uniform, so all ranks reject together.
+        """
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        for _, runner in runners:
+            error = _unsupported_derived_weight_cache_error(
+                runner.weight_updater.get_model(), from_disk=from_disk
+            )
+            if error is not None:
+                return error
+        return None
 
     def _session_error(self, operation: str, selector: str) -> Optional[str]:
         if self._session is None:
@@ -331,9 +360,13 @@ class SchedulerWeightUpdaterManager:
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
             self._drain_eplb()
+            runners = self._select_runners()
+            if error := self._preflight_derived_weight_guard(runners, from_disk=False):
+                logger.error(error)
+                return UpdateWeightsFromIPCReqOutput(success=False, message=error)
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
+            for role, runner in runners:
                 success, message = runner.weight_updater.update_weights_from_ipc(
                     recv_req
                 )
