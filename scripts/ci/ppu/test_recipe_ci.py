@@ -555,6 +555,7 @@ class TestLightPerf(unittest.TestCase):
                         "cases": {
                             case_id: {
                                 "passed": True,
+                                "baseline_established": False,
                                 "results": relative,
                                 "throughput": throughput,
                             }
@@ -598,6 +599,7 @@ class TestLightPerf(unittest.TestCase):
                 f"| `{case_id}` | 1 | 4096 | 1 | `prefill_throughput` | 10229.67 |",
                 summary.read_text(),
             )
+            self.assertIn("Baseline collection only", summary.read_text())
             self.assertNotIn("/private/benchmark", summary.read_text())
             with self.assertRaisesRegex(
                 ValueError, "invalid Light Perf throughput measurement"
