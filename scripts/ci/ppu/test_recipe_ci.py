@@ -1948,7 +1948,7 @@ class RecipeContractTest(unittest.TestCase):
             resolve_recipe(glm_recipe, policy_path=glm_policy, tier="fast_sanity")[
                 "enabled_features"
             ],
-            [],
+            ["reasoning"],
         )
 
     def test_checked_in_recipe_matrix_doc_is_up_to_date(self):
@@ -5001,6 +5001,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ("default", "decode_ep", "zhenwu_m890"),
                 ("default", "pd_prefill", "zhenwu_m890"),
                 ("default", "pd_decode", "zhenwu_m890"),
+                ("default", "eval_longctx", "zhenwu_m890"),
                 ("fp8", None, "zhenwu_m890"),
                 ("fp8", "prefill", "zhenwu_m890"),
                 ("fp8", "decode", "zhenwu_m890"),
@@ -5017,7 +5018,39 @@ class PresetCatalogContractTest(unittest.TestCase):
             parser=_sample_sglang_parser(),
         )
         self.assertTrue(report["parser_checked"])
-        self.assertEqual(report["checked_combinations"], 15)
+        self.assertEqual(report["checked_combinations"], 16)
+
+        def flag_values(flags, name):
+            return [flags[i + 1] for i, flag in enumerate(flags) if flag == name]
+
+        for path, tp, context, reasoning, mem_fraction in (
+            (glm_path, ["8"], [], ["glm45"], ["0.85"]),
+            (glm_path.with_name("GLM-5.3-Flash.yaml"), ["2"], ["16384"], [], []),
+        ):
+            with self.subTest(recipe=path.name):
+                resolved_base = resolve_recipe(path)
+                baseline = resolved_base["flags"]
+                longctx = resolve_recipe(path, preset="eval_longctx")
+                self.assertEqual(longctx["hardware"], "zhenwu_m890")
+                self.assertEqual(longctx["ppu_count"], 8)
+                self.assertEqual(
+                    longctx["topology"],
+                    {"kind": "single_node", "nodes": 1, "devices_per_node": 8},
+                )
+                flags = longctx["flags"]
+                for flag, before, after in (
+                    ("--tp-size", tp, ["8"]),
+                    ("--context-length", context, ["40960"]),
+                    ("--reasoning-parser", reasoning, ["glm45"]),
+                    ("--mem-fraction-static", mem_fraction, mem_fraction),
+                ):
+                    self.assertEqual(flag_values(baseline, flag), before, flag)
+                    self.assertEqual(flag_values(flags, flag), after, flag)
+                if path == glm_path:
+                    self.assertEqual(resolved_base["enabled_features"], ["reasoning"])
+                    self.assertEqual(longctx["enabled_features"], ["reasoning"])
+                    self.assertNotIn("--tool-call-parser", flags)
+                    self.assertNotIn("--speculative-algorithm", flags)
 
         fp8 = resolve_recipe(glm_path, variant="fp8", preset="decode")
         self.assertEqual(fp8["hardware"], "zhenwu_m890")
@@ -5029,7 +5062,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertEqual(fp8["golden_model_key"], "glm_5_3_fp8")
         self.assertEqual(fp8["served_name"], "glm-5.3-fp8")
         self.assertEqual(
-            fp8["enabled_features"], ["tool_calling", "reasoning", "spec_decoding"]
+            fp8["enabled_features"], ["reasoning", "tool_calling", "spec_decoding"]
         )
 
         bf16_810e = resolve_recipe(glm_path, variant="bf16_810e")
