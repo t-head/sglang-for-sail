@@ -1,5 +1,6 @@
 """Unit tests for the DeepGEMM MegaMoE interface."""
 
+import os
 import sys
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -2102,6 +2103,239 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 intermediate_hidden=256,
                 mma_type="fp8xfp4",
             )
+
+
+class TestDualStreamLowSmemScope(CustomTestCase):
+    _CUTE_ENV = "DG_FP8_CUTE_FREE_MED_M"
+    _GATE_ENV = "DG_MEGA_GATE_LOW_SMEM_TILE"
+
+    @contextmanager
+    def _flags(self, *, enabled=True, min_tokens=65, max_tokens=128):
+        with (
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM.override(enabled),
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MIN_TOKENS.override(
+                min_tokens
+            ),
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MAX_TOKENS.override(
+                max_tokens
+            ),
+        ):
+            yield
+
+    @contextmanager
+    def _forward_env(self, *, is_sail=True, device_sm=89):
+        with (
+            patch.object(mega_moe, "_is_sail", is_sail),
+            patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+            patch.object(
+                mega_moe, "_record_mega_moe_recv_counts", return_value=nullcontext()
+            ),
+            patch.object(mega_moe, "get_is_capture_mode", return_value=True),
+            patch(
+                "sglang.srt.runtime_context.get_platform",
+                return_value=SimpleNamespace(device_sm=device_sm),
+            ),
+        ):
+            yield
+
+    def _clear_scope_envs(self):
+        for key in (self._CUTE_ENV, self._GATE_ENV):
+            os.environ.pop(key, None)
+
+    def _call_forward(
+        self,
+        *,
+        num_tokens,
+        fused_shared=False,
+        alt_stream=True,
+        shared_error=None,
+        routed_error=None,
+    ):
+        observed = {"shared": [], "routed": []}
+
+        def forward_shared(hidden_states):
+            observed["shared"].append(
+                (os.environ.get(self._CUTE_ENV), os.environ.get(self._GATE_ENV))
+            )
+            if shared_error is not None:
+                raise shared_error
+            return torch.zeros_like(hidden_states)
+
+        def run_routed(moe, hidden_states, *args, **kwargs):
+            observed["routed"].append(
+                (os.environ.get(self._CUTE_ENV), os.environ.get(self._GATE_ENV))
+            )
+            if routed_error is not None:
+                raise routed_error
+            return torch.zeros_like(hidden_states)
+
+        moe = SimpleNamespace(
+            config=SimpleNamespace(hidden_size=4),
+            experts=SimpleNamespace(
+                _mega_moe_mma_type="fp8xfp8",
+                _mega_moe_nvfp4=False,
+                _mega_moe_w4a4=False,
+                w13_weight=SimpleNamespace(dtype=torch.float8_e4m3fn),
+            ),
+            mega_shared_l1_weights=object() if fused_shared else None,
+            alt_stream=MagicMock() if alt_stream else None,
+            num_fused_shared_experts=0,
+            _forward_shared_experts=forward_shared,
+        )
+        hidden_states = torch.zeros((num_tokens, 4), dtype=torch.bfloat16)
+        caught = None
+        with (
+            patch.object(mega_moe, "_run_mega_routed", side_effect=run_routed),
+            patch.object(
+                mega_moe.torch.cuda, "current_stream", return_value=MagicMock()
+            ),
+            patch.object(
+                mega_moe.torch.cuda,
+                "stream",
+                side_effect=lambda stream: nullcontext(),
+            ),
+        ):
+            try:
+                mega_moe.forward_mega_moe(moe, hidden_states)
+            except Exception as exc:
+                caught = exc
+        return observed, caught
+
+    def test_window_env_scoping_and_restoration(self):
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            for num_tokens in (64, 65, 96, 128, 129, 256):
+                with self.subTest(num_tokens=num_tokens):
+                    self._clear_scope_envs()
+                    observed, caught = self._call_forward(num_tokens=num_tokens)
+                    self.assertIsNone(caught)
+                    if 65 <= num_tokens <= 128:
+                        self.assertEqual(observed["shared"], [("1", None)])
+                        self.assertEqual(observed["routed"], [(None, "1")])
+                    else:
+                        self.assertEqual(observed["shared"], [(None, None)])
+                        self.assertEqual(observed["routed"], [(None, None)])
+                    self.assertNotIn(self._CUTE_ENV, os.environ)
+                    self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_scope_restores_env_on_exception(self):
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(
+                num_tokens=96, shared_error=RuntimeError("shared")
+            )
+            self.assertIsInstance(caught, RuntimeError)
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+            observed, caught = self._call_forward(
+                num_tokens=96, routed_error=RuntimeError("routed")
+            )
+            self.assertIsInstance(caught, RuntimeError)
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [(None, "1")])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_gating_isolation(self):
+        with self._flags(), patch.dict(os.environ, {}, clear=False):
+            self._clear_scope_envs()
+            with self._forward_env():
+                observed, caught = self._call_forward(num_tokens=96, alt_stream=False)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+
+                observed, caught = self._call_forward(num_tokens=96, fused_shared=True)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [])
+                self.assertEqual(observed["routed"], [(None, None)])
+            with self._forward_env(is_sail=False):
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+            with self._forward_env(device_sm=88):
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_switch_and_custom_bounds(self):
+        with (
+            self._forward_env(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            self._clear_scope_envs()
+            with self._flags(enabled=False):
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+
+            with self._flags(min_tokens=80, max_tokens=100):
+                for num_tokens, enabled in (
+                    (79, False),
+                    (80, True),
+                    (100, True),
+                    (101, False),
+                ):
+                    with self.subTest(min_max=(80, 100), num_tokens=num_tokens):
+                        observed, caught = self._call_forward(num_tokens=num_tokens)
+                        self.assertIsNone(caught)
+                        if enabled:
+                            self.assertEqual(observed["shared"], [("1", None)])
+                            self.assertEqual(observed["routed"], [(None, "1")])
+                        else:
+                            self.assertEqual(observed["shared"], [(None, None)])
+                            self.assertEqual(observed["routed"], [(None, None)])
+                        self.assertNotIn(self._CUTE_ENV, os.environ)
+                        self.assertNotIn(self._GATE_ENV, os.environ)
+
+            for min_tokens, max_tokens in ((10, 5), (0, 128), (-1, 128)):
+                with self.subTest(min_tokens=min_tokens, max_tokens=max_tokens):
+                    with self._flags(min_tokens=min_tokens, max_tokens=max_tokens):
+                        observed, caught = self._call_forward(num_tokens=96)
+                        self.assertIsNone(caught)
+                        self.assertEqual(observed["shared"], [(None, None)])
+                        self.assertEqual(observed["routed"], [(None, None)])
+
+    def test_external_env_is_respected(self):
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            for value in ("0", "1"):
+                with self.subTest(external="cute", value=value):
+                    self._clear_scope_envs()
+                    os.environ[self._CUTE_ENV] = value
+                    observed, caught = self._call_forward(num_tokens=96)
+                    self.assertIsNone(caught)
+                    self.assertEqual(observed["shared"], [(value, None)])
+                    self.assertEqual(observed["routed"], [(value, "1")])
+                    self.assertEqual(os.environ[self._CUTE_ENV], value)
+                    self.assertNotIn(self._GATE_ENV, os.environ)
+                with self.subTest(external="gate", value=value):
+                    self._clear_scope_envs()
+                    os.environ[self._GATE_ENV] = value
+                    observed, caught = self._call_forward(num_tokens=96)
+                    self.assertIsNone(caught)
+                    self.assertEqual(observed["shared"], [("1", value)])
+                    self.assertEqual(observed["routed"], [(None, value)])
+                    self.assertNotIn(self._CUTE_ENV, os.environ)
+                    self.assertEqual(os.environ[self._GATE_ENV], value)
 
 
 if __name__ == "__main__":
