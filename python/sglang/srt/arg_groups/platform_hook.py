@@ -325,11 +325,26 @@ def _disable_sail_unsupported_mhc_paths() -> None:
 def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k3
     from sglang.srt.hardware_backend.sail.kernels.kda import configure_pla
 
     configure_pla()
     _disable_sail_unsupported_mhc_paths()
+
+    cfg = resolving_view(server_args)
+    if is_kimi_k3(model_config_of(server_args).hf_config):
+        # Override explicit opt-ins to Kimi's fused paths that SAIL cannot run.
+        for field in (
+            envs.SGLANG_K3_AR_FUSION,
+            envs.SGLANG_K3_SP_COLLECTIVE,
+            envs.SGLANG_K3_SP_ATTN_RES,
+            envs.SGLANG_K3_FUSED_FRONT,
+        ):
+            if field.is_set() and field.get():
+                logger.warning(
+                    "%s is not supported on SAIL Kimi and will be disabled.", field.name
+                )
+            field.set(False)
 
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
@@ -344,7 +359,6 @@ def handle_sail_backends(server_args: Any):
     if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
 
-    cfg = resolving_view(server_args)
     from sglang.srt.hardware_backend.sail.attention import dsa_decode_backend_defaults
 
     dsa_defaults = dsa_decode_backend_defaults(
@@ -353,19 +367,15 @@ def handle_sail_backends(server_args: Any):
     if dsa_defaults:
         declare_resolution(server_args, "_handle_sail_backends", **dsa_defaults)
         logger.info("SAIL DSA decode defaults to flashmla_kv.")
-    # mega_moe_hook validates MegaMoE device and vendor API requirements.
-    valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
-    mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
     # The flags are not published yet, so hand the guard the values being
     # resolved. Its hardware half stays with the quant method: probing the device
     # or the DeepGEMM build here would fail before the model is even built.
-    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import validate_w4a16_modes
+    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import resolved_mxfp4_modes
 
-    validate_w4a16_modes(
-        valu_enabled,
-        mma_enabled,
+    resolved_mxfp4_modes(
         runner_backend=cfg.moe_runner_backend,
         a2a_backend=cfg.moe_a2a_backend,
+        enable_eplb=getattr(cfg, "enable_eplb", False),
         check_hardware=False,
     )
     # A captured prefill graph pins MLA to the absorbed path, which hands the
@@ -470,7 +480,15 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
     if view.speculative_draft_attention_backend == "flashmla":
-        incompatible.append("draft flashmla")
+        # The DFLASH FlashMLA runner allocates compute-dtype KV separately.
+        if not (
+            view.speculative_algorithm == "DFLASH"
+            and prefill_backend == decode_backend == "dsa"
+            and view.dsa_prefill_backend
+            == view.dsa_decode_backend
+            == "flashmla_sparse_q8"
+        ):
+            incompatible.append("draft flashmla")
     if not incompatible:
         return {}
 

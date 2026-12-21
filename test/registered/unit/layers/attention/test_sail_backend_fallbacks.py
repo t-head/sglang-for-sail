@@ -18,6 +18,100 @@ class TestSailBackendFallbacks(CustomTestCase):
     def setUp(self):
         self.enterContext(get_context().override_server_args())
 
+    def test_attn_res_sail_requires_matching_platform_and_sm(self):
+        """A matching CUDA architecture alone must not select the SAIL path."""
+        from sglang.srt.layers.attn_residual import AttnResidual
+
+        x = torch.ones((1, 7168), dtype=torch.bfloat16)
+        proj = SimpleNamespace(weight=x)
+        norm = Mock(weight=x[0], variance_epsilon=1e-6, return_value=sentinel.generic)
+        for sail, sm, expected in (
+            (False, 89, sentinel.generic),
+            (False, 100, sentinel.generic),
+            (True, 75, sentinel.generic),
+            (True, 80, sentinel.fused),
+            (True, 86, sentinel.fused),
+            (True, 89, sentinel.fused),
+            (True, 90, sentinel.fused),
+            (True, 100, sentinel.fused),
+        ):
+            with (
+                self.subTest(sail=sail, sm=sm),
+                override_platform(is_sail=sail, device_sm=sm),
+                patch(
+                    "sglang.kernels.ops.attention.attn_res_sail.attn_res_sail",
+                    return_value=(sentinel.fused, x),
+                ),
+            ):
+                residual = AttnResidual(x, block_num=1)
+                out, prefix = residual.forward(x, None, proj, norm, norm, write=True)
+                self.assertIs(out, expected)
+                self.assertIs(prefix, x)
+                self.assertEqual(residual.num_valid_blocks, 1)
+
+    def test_attn_res_sail_registry_sm_bounds(self):
+        from sglang.kernels.registry import registry
+        from sglang.kernels.spec import KernelBackend, PlatformInfo
+
+        spec = registry.get_backend("attention.attn_res_sail", KernelBackend.TRITON)
+        for major, minor, expected in (
+            (7, 5, False),
+            (8, 0, True),
+            (8, 6, True),
+            (8, 9, True),
+            (9, 0, True),
+            (10, 0, True),
+        ):
+            with self.subTest(sm=(major, minor)):
+                self.assertEqual(
+                    spec.is_available(PlatformInfo("cuda", major, minor)), expected
+                )
+
+    def test_dflash_flashmla_draft_keeps_sparse_q8_target_kv(self):
+        from sglang.srt.arg_groups.platform_hook import (
+            _sail_flashmla_fp8_kv_cache_fallback,
+        )
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+        view = SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3",
+            attention_backend="dsa",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            dsa_prefill_backend="flashmla_sparse_q8",
+            dsa_decode_backend="flashmla_sparse_q8",
+            speculative_algorithm="DFLASH",
+            speculative_draft_attention_backend="flashmla",
+        )
+        dtype_args = dict(
+            server_args_kv_cache_dtype=view.kv_cache_dtype,
+            quant_config=None,
+            model_dtype=torch.bfloat16,
+            is_dflash=True,
+            speculative_draft_attention_backend="flashmla",
+        )
+        with override_platform(is_sail=True, device_sm=89):
+            self.assertEqual(_sail_flashmla_fp8_kv_cache_fallback(view), {})
+            self.assertEqual(
+                configure_kv_cache_dtype(**dtype_args, is_draft_worker=False),
+                ("fp8_e4m3", torch.float8_e4m3fn),
+            )
+            self.assertEqual(
+                configure_kv_cache_dtype(**dtype_args, is_draft_worker=True),
+                ("auto", torch.bfloat16),
+            )
+            for overrides in (
+                {"speculative_algorithm": "EAGLE"},
+                {"kv_cache_dtype": "fp8_e5m2"},
+                {"decode_attention_backend": "flashmla"},
+            ):
+                with self.subTest(overrides=overrides):
+                    settings = SimpleNamespace(**(vars(view) | overrides))
+                    self.assertEqual(
+                        _sail_flashmla_fp8_kv_cache_fallback(settings),
+                        {"kv_cache_dtype": "auto"},
+                    )
+
     def test_kda_packed_decode_keeps_lower_bound_and_replay_on_triton(self):
         from sglang.srt.hardware_backend.sail.attention.kda_triton import (
             SailTritonKDAKernel,

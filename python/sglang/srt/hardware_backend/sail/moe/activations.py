@@ -5,9 +5,49 @@ serves also need the oai-swiglu gating, so that variant lives here and the
 shared runner keeps its upstream activation path.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+
+def deepgemm_activation_and_mul(
+    gateup_output: torch.Tensor,
+    config: "MoeRunnerConfig",
+    quant_mode=None,
+    *,
+    masked_m: torch.Tensor | None = None,
+    expected_m: int | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    import deep_gemm
+
+    if quant_mode is None:
+        quant_mode = deep_gemm.QuantMode.BF16
+    if config.activation == "situ":
+        mode = deep_gemm.ActivationMode.SITU
+        activation_args = dict(
+            beta=config.gemm1_alpha if config.gemm1_alpha is not None else 4.0,
+            linear_beta=config.gemm1_clamp_limit,
+        )
+    else:
+        mode = deep_gemm.ActivationMode.SILU
+        activation_args = dict(swiglu_limit=config.swiglu_limit)
+    if masked_m is None:
+        return deep_gemm.activation_and_mul(
+            mode, quant_mode, gateup_output, **activation_args
+        )
+    return deep_gemm.activation_and_mul_masked(
+        mode,
+        quant_mode,
+        gateup_output,
+        masked_m,
+        expected_m=expected_m,
+        **activation_args,
+    )
 
 
 def apply_oai_swiglu(

@@ -583,6 +583,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
     def _create_kernel_dispatcher(self, backends):
         return KDAKernelDispatcher(backends.decode, backends.prefill, backends.verify)
 
+    def _prefill_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
+        return {}
+
     def _needs_intermediate_states(self, track_ssm: bool) -> bool:
         """Keep the default tracking schedule; platforms may specialize it."""
         return track_ssm
@@ -1330,6 +1333,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
         )
 
+    def _prefill_initial_state_mask(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        return forward_batch.extend_prefix_lens > 0
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1355,7 +1361,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             layer.bias,
             activation="silu",
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_initial_state_mask(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -1537,6 +1543,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ),
             state_checkpoint_indices=self.forward_metadata.state_checkpoint_indices,
             track_ssm_h_batch_src=self.forward_metadata.track_ssm_h_batch_src,
+            **self._prefill_kernel_metadata(forward_batch),
         )
         # Kernels that emit per-chunk states return (out, h); the rest return a
         # bare output tensor.

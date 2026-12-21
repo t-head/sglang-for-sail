@@ -123,6 +123,9 @@ class ForwardMetadata:
     # layer that stages and shared by the rest of the forward.
     prefill_state_staging: Optional["PoolStaging"] = None
 
+    # Shared by SAIL KDA prefill convolutions in this forward.
+    prefill_has_initial_state: Optional[torch.Tensor] = None
+
     has_mamba_track_mask: bool = False
     mamba_track_mask_indices: Optional[torch.Tensor] = None
     conv_states_mask_indices: Optional[torch.Tensor] = None

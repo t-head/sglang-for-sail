@@ -40,7 +40,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_sail
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _draft_build():
@@ -2096,7 +2096,10 @@ return self.runner.run(dispatch_output, quant_info)
                     self.assertNotIn("activation", get_buffer.call_args.kwargs)
                 if ppu:
                     dispatch_args = deep_gemm.mega_moe_pre_dispatch.call_args.args
-                    self.assertEqual(dispatch_args[1].dtype, torch.int64)
+                    self.assertEqual(dispatch_args[1].dtype, torch.int32)
+                    if num_tokens:
+                        self.assertIs(dispatch_args[1], topk_output.topk_ids)
+                        self.assertIs(dispatch_args[2], topk_output.topk_weights)
                     for tensor in dispatch_args[:3]:
                         self.assertTrue(tensor.is_contiguous())
                     for actual, expected in zip(
@@ -2183,12 +2186,12 @@ return self.runner.run(dispatch_output, quant_info)
             self.assertEqual(num_tokens, 3)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
-            self.assertEqual(ids.dtype, torch.int64)
+            self.assertEqual(ids.dtype, torch.int32)
             self.assertTrue(torch.isfinite(x).all())
             valid = int(valid_token_count)
             self.assertTrue(torch.all(ids[valid:] == -1))
-            self.assertTrue(torch.all(weights[valid:] == 0))
-            staged.update(x=x, weights=weights)
+            self.assertIs(weights, topk.topk_weights)
+            staged.update(x=x, weights=weights.masked_fill(ids < 0, 0))
 
         def kernel(y, l1, l2, buf, **kwargs):
             y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
@@ -2250,6 +2253,204 @@ return self.runner.run(dispatch_output, quant_info)
                             expected = torch.zeros_like(routed_input)
                             expected[:valid] = routed_input[:valid] * 2
                             torch.testing.assert_close(actual, expected)
+
+    def test_kimi_sail_unmerged_routed_front_uses_side_stream(self):
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        current, side = MagicMock(), MagicMock()
+        inputs = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+        trace = []
+
+        @contextmanager
+        def use_stream(stream):
+            trace.append(stream)
+            yield
+            trace.append(current)
+
+        def gate(x):
+            self.assertIs(trace[-1], side)
+            return x.sum(-1)
+
+        def down(x):
+            self.assertIs(trace[-1], current)
+            return x[:, :2] * 2, None
+
+        weights = torch.ones((2, 1))
+        ids = torch.zeros((2, 1), dtype=torch.int32)
+        owner = SimpleNamespace(
+            _ep_front_eligible=False,
+            _use_mega_moe=True,
+            use_latent_moe=True,
+            alt_stream=side,
+            gate=gate,
+            topk=lambda x, logits: topk_module.StandardTopKOutput(weights, ids, logits),
+            routed_expert_down_proj=down,
+        )
+        registered = []
+        with (
+            patch("sglang.srt.models.kimi_k3._is_sail", True),
+            patch.object(
+                sail_mega_moe, "is_in_breakable_cuda_graph", return_value=False
+            ) as in_graph,
+            patch("torch.cuda.current_stream", return_value=current),
+            patch("torch.cuda.stream", side_effect=use_stream),
+            patch.object(
+                torch.Tensor,
+                "record_stream",
+                lambda tensor, stream: registered.append((tensor, stream)),
+            ),
+        ):
+            routes, routed = KimiK3MoE._ep_front_overlap(owner, inputs)
+            torch.testing.assert_close(routes.router_logits, inputs.sum(-1))
+            torch.testing.assert_close(routed, inputs[:, :2] * 2)
+            side.wait_stream.assert_called_once_with(current)
+            current.wait_stream.assert_called_once_with(side)
+            self.assertEqual(len(registered), 2)
+            self.assertIs(registered[0][0], weights)
+            self.assertIs(registered[1][0], ids)
+            self.assertTrue(all(stream is current for _, stream in registered))
+
+            owner._use_mega_moe = False
+            registered.clear()
+            routes, _ = KimiK3MoE._ep_front_overlap(owner, inputs)
+            self.assertEqual(len(registered), 3)
+            self.assertIs(registered[-1][0], routes.router_logits)
+
+            in_graph.return_value = True
+            self.assertIsNone(KimiK3MoE._ep_front_overlap(owner, inputs))
+
+        with patch("sglang.srt.models.kimi_k3._is_sail", False):
+            self.assertIsNone(KimiK3MoE._ep_front_overlap(owner, inputs))
+            owner._ep_front_eligible = True
+            with patch(
+                "sglang.kernels.ops.moe.moe_front.get_front_strategy",
+                return_value="merged_fp32",
+            ) as strategy:
+                self.assertIsNone(KimiK3MoE._ep_front_overlap(owner, inputs))
+                strategy.assert_called_once_with(len(inputs), inputs.device)
+
+    def test_kimi_sail_megamoe_keeps_explicit_norm_without_shared_tp(self):
+        """A BF16 norm is eligible on CUDA but SAIL combine returns unnormalized rows."""
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        for sail in (True, False):
+            owner = SimpleNamespace(
+                routed_expert_norm=SimpleNamespace(
+                    weight=torch.ones(4, dtype=torch.bfloat16)
+                ),
+                experts=SimpleNamespace(
+                    should_fuse_routed_scaling_factor_in_topk=False
+                ),
+                routed_scaling_factor=1.0,
+            )
+            with (
+                self.subTest(sail=sail),
+                patch("sglang.srt.models.kimi_k3._is_sail", sail),
+            ):
+                self.assertEqual(KimiK3MoE._can_fuse_mega_moe_norm(owner), not sail)
+
+    def test_kimi_sail_shared_tp_collectives_overlap_routed_front_and_tail(self):
+        """Bracket MegaMoE with AG and RS while the routed tail runs beside RS."""
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        trace = []
+
+        class Stream:
+            def __init__(self, name):
+                self.name = name
+
+            def wait_stream(self, stream):
+                trace.append((self.name, "wait", stream.name))
+
+            def wait_event(self, event):
+                trace.append((self.name, "wait", event))
+
+            def record_event(self):
+                return len(trace)
+
+        current, compute, comm = (Stream(name) for name in ("main", "mlp", "tp"))
+        active = current
+
+        @contextmanager
+        def use_stream(stream):
+            nonlocal active
+            previous, active = active, stream
+            try:
+                yield
+            finally:
+                active = previous
+
+        def run(name, value):
+            trace.append((active.name, name))
+            return value
+
+        owner = SimpleNamespace(
+            _shared_experts_stream=None,
+            _shared_experts_tp_group=None,
+            _shared_serial=False,
+            _can_overlap_shared_experts_npu=lambda x: False,
+            _sbo_shared_overlap=True,
+            _shared_experts_tp_comm=True,
+            _shared_experts_tp1=False,
+            alt_stream=compute,
+            shared_experts=object(),
+            _shared_mlp=lambda x: run("shared", x * 2),
+            _gather_shared_expert_inputs=lambda x: run("gather", x.repeat(2, 1)),
+            _reduce_scatter_shared_experts=lambda x, h: run(
+                "scatter", x[: len(h)] + x[len(h) :]
+            ),
+            _use_mega_moe=True,
+            _can_fuse_mega_moe_norm=lambda: KimiK3MoE._can_fuse_mega_moe_norm(owner),
+            _ep_front=lambda x: None,
+            _ep_front_overlap=lambda x: None,
+            gate=lambda x: run("gate", x),
+            topk=lambda x, logits: logits,
+            use_latent_moe=True,
+            routed_expert_down_proj=lambda x: (x, None),
+            _forward_mega_experts=lambda x, *args, **kwargs: run("routed", x * 3),
+            _reduce_latent=lambda x: run("norm", x),
+            routed_expert_up_proj=lambda x: run("up", (x, None)),
+            tp_size=2,
+        )
+        x = torch.ones(2, 4)
+        create = sail_mega_moe.KimiSharedExpertComm.create_if_supported
+        self.assertIsNone(create(owner, None))
+        owner._shared_expert_comm = create(owner, comm)
+        can_overlap = owner._shared_expert_comm.can_overlap
+        self.assertFalse(can_overlap(owner, x, shared_on_stream=True))
+        self.assertFalse(can_overlap(owner, x[:0], shared_on_stream=False))
+        with patch.object(
+            sail_mega_moe, "is_in_breakable_cuda_graph", return_value=True
+        ):
+            self.assertFalse(can_overlap(owner, x, shared_on_stream=False))
+        with (
+            patch("sglang.srt.models.kimi_k3._is_sail", True),
+            patch("sglang.srt.models.kimi_k3._is_npu", False),
+            patch("torch.cuda.current_stream", side_effect=lambda: active),
+            patch("torch.cuda.stream", side_effect=use_stream),
+        ):
+            result = KimiK3MoE._forward_unfused(owner, x, prefix_sum=None)
+
+        torch.testing.assert_close(result, 7 * x)
+        self.assertEqual(
+            trace,
+            [
+                ("tp", "wait", "main"),
+                ("tp", "gather"),
+                ("main", "gate"),
+                ("main", "wait", 2),
+                ("mlp", "wait", "main"),
+                ("mlp", "shared"),
+                ("main", "routed"),
+                ("mlp", "wait", "main"),
+                ("mlp", "scatter"),
+                ("main", "norm"),
+                ("main", "up"),
+                ("main", "wait", 9),
+                ("tp", "wait", "main"),
+                ("mlp", "wait", "main"),
+            ],
+        )
 
     def test_mxf4_l1_uses_packed_gate_up_interleave(self):
         source = torch.arange(32).reshape(1, 32)

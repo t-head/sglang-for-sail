@@ -8,6 +8,7 @@ PLA-less install falls back to the inherited implementations.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -63,6 +64,12 @@ def _pla_prefill_backend(
     return LinearAttnKernelBackend.TRITON
 
 
+@dataclass
+class SailKdaPrefillContext:
+    host_offsets: Optional[tuple[int, ...]] = None
+    indexed_state_eligible: Optional[bool] = None
+
+
 class SailKDAKernelDispatcher(KDAKernelDispatcher):
     """KDA kernel dispatcher that binds the PLA-backed kernel slots.
 
@@ -107,6 +114,33 @@ class SailKDAAttnBackend(KDAAttnBackend):
         return SailKDAKernelDispatcher(
             backends.decode, backends.prefill, backends.verify
         )
+
+    def init_forward_metadata(self, forward_batch):
+        super().init_forward_metadata(forward_batch)
+        self.sail_kda_prefill_context = SailKdaPrefillContext()
+        if forward_batch.forward_mode.is_extend_without_speculative():
+            prefix_lens = forward_batch.extend_prefix_lens
+            if prefix_lens is not None:
+                self.forward_metadata.prefill_has_initial_state = prefix_lens > 0
+            if self.kernel_dispatcher.prefill_backend.is_flashkda():
+                indices = forward_batch.req_pool_indices_cpu
+                if indices is not None and indices.device.type == "cpu":
+                    slots = indices.tolist()
+                    self.sail_kda_prefill_context.indexed_state_eligible = (
+                        len(set(slots))
+                        == len(slots)
+                        == self.forward_metadata.mamba_cache_indices.numel()
+                        and min(slots, default=0) > 0
+                    )
+
+    def _prefill_kernel_metadata(self, forward_batch):
+        return {"sail_kda_context": getattr(self, "sail_kda_prefill_context", None)}
+
+    def _prefill_initial_state_mask(self, forward_batch):
+        mask = self.forward_metadata.prefill_has_initial_state
+        if mask is not None:
+            return mask
+        return super()._prefill_initial_state_mask(forward_batch)
 
     def _needs_intermediate_states(self, track_ssm: bool) -> bool:
         # Chunk-aligned tracked rows read the final state, not per-chunk h.
