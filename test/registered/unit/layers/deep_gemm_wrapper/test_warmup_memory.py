@@ -1,9 +1,10 @@
 """CPU checks for DeepGEMM wrapper and warmup contracts."""
 
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from weakref import ref
 
 import torch
 
@@ -280,6 +281,167 @@ class TestInt8Int4Contracts(CustomTestCase):
 
 
 class TestBf16NopadWarmup(CustomTestCase):
+    _N, _K, _E = 2048, 768, 128
+    _FIXED_BYTES = _E * _N * _K * 2
+    _ROW_BYTES = _K * 2 + _N * 2 + 4
+
+    @contextmanager
+    def _warmup_device(self, budget, *, limit=None, allocation_error=MemoryError):
+        # Use meta empty for both factories: only storage sizes and lifetimes matter.
+        allocations, buffers, launched_rows = [], [], []
+        on_meta = _allocate_on_meta(torch.empty)
+        limit_bytes = budget if limit is None else limit
+
+        def allocate(shape, **kwargs):
+            live_bytes = sum(size for buffer, size in buffers if buffer() is not None)
+            allocations.append((shape, live_bytes))
+            tensor = on_meta(shape, **kwargs)
+            size = _storage_bytes(tensor)
+            if live_bytes + size > limit_bytes:
+                raise allocation_error("simulated allocation failure")
+            buffers.append((ref(tensor), size))
+            return tensor
+
+        def nopad(lhs, rhs, out, *, m_indices):
+            m = lhs.shape[0]
+            self.assertEqual((out.shape[0], m_indices.shape[0]), (m, m))
+            launched_rows.append(m)
+
+        native = SimpleNamespace(
+            m_grouped_gemm_bf16_bf16_bf16_nt_nopad=nopad,
+            get_compile_mode=Mock(return_value=2),
+            set_compile_mode=Mock(),
+        )
+        saved_context = object()
+        with (
+            patch.multiple(
+                compile_utils,
+                _BUILTIN_M_LIST=list(range(1, 1025)),
+                _INITIALIZATION_DICT={},
+                _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                _DO_COMPILE_ALL=True,
+                _IN_PRECOMPILE_STAGE=True,
+                _local_rank_compile_lock=Mock(return_value=nullcontext()),
+                get_available_gpu_memory=Mock(return_value=budget / (1 << 30)),
+                disable_symmetric_memory_context=Mock(return_value=saved_context),
+                restore_symmetric_memory_context=Mock(),
+            ),
+            patch.multiple(
+                torch.cuda,
+                current_device=Mock(return_value=0),
+                current_stream=Mock(),
+                empty_cache=Mock(),
+                is_current_stream_capturing=Mock(return_value=False),
+            ),
+            patch.object(compile_utils, "deep_gemm", native, create=True),
+            patch.multiple(torch, empty=allocate, zeros=allocate),
+        ):
+            yield allocations, launched_rows, native.set_compile_mode
+            compile_utils.restore_symmetric_memory_context.assert_called_once_with(
+                saved_context
+            )
+            self.assertFalse(any(buffer() is not None for buffer, _ in buffers))
+
+    def _warmup(self, **kwargs):
+        compile_utils._maybe_compile_deep_gemm_one_type_all(
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD,
+            self._N,
+            self._K,
+            self._E,
+            nopad_top_k=8,
+            **kwargs,
+        )
+
+    def test_routed_sweep_fits_budget(self):
+        """A routed sweep must not OOM when the largest fitting M is below 2048."""
+        for budget_mib, capacity in ((432, 8192), (392, 1488)):
+            with self.subTest(budget_mib=budget_mib):
+                with self._warmup_device(budget_mib << 20) as (allocations, rows, _):
+                    self._warmup()
+                    self._warmup()  # Do not repeat even a partial sweep for this key.
+
+                self.assertEqual(rows, list(range(8, capacity + 1, 8)))
+                self.assertEqual(allocations[0], ((capacity, self._K), 0))
+                self.assertEqual(len(allocations), 4)
+
+    def test_sparse_explicit_sweep_includes_exact_fit(self):
+        """Keep explicit samples in order, including one that fills the budget."""
+        budget = self._FIXED_BYTES + 17 * self._ROW_BYTES
+        with self._warmup_device(budget) as (_, rows, _):
+            self._warmup(m_list=(17, 63, 5))
+
+        self.assertEqual(rows, [17, 5])
+
+    def test_skips_when_no_sample_fits(self):
+        """Skip allocation if the weights or the smallest sampled M cannot fit."""
+        for budget in (383 << 20, self._FIXED_BYTES + 4 * self._ROW_BYTES):
+            with self.subTest(budget=budget):
+                with (
+                    self._warmup_device(budget) as (allocations, rows, set_mode),
+                    self.assertLogs(compile_utils.logger, "WARNING") as logs,
+                ):
+                    self._warmup(m_list=(5, 17))
+                    self._warmup(m_list=(5, 17))
+
+                self.assertEqual(allocations, [])
+                self.assertEqual(rows, [])
+                set_mode.assert_not_called()
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("no sampled M fits", logs.output[0])
+
+    def test_allocation_oom_releases_partial_buffers_before_retry(self):
+        """A late OOM must not leave the next attempt competing with old buffers."""
+        for error, exhausted in (
+            (MemoryError, False),
+            (torch.cuda.OutOfMemoryError, False),
+            (MemoryError, True),
+        ):
+            with self.subTest(error=error, exhausted=exhausted):
+                # Fail at the output allocation after lhs, rhs and indices exist.
+                partial_bytes = self._FIXED_BYTES + 17 * (self._K * 2 + 4)
+                limit = (
+                    partial_bytes
+                    if exhausted
+                    else self._FIXED_BYTES + 5 * self._ROW_BYTES
+                )
+                with (
+                    self._warmup_device(
+                        432 << 20, limit=limit, allocation_error=error
+                    ) as (allocations, rows, set_mode),
+                    self.assertLogs(compile_utils.logger, "WARNING") as logs,
+                ):
+                    self._warmup(m_list=(17, 5))
+                    self._warmup(m_list=(17, 5))
+
+                self.assertIn(((17, self._N), partial_bytes), allocations)
+                lhs_attempts = [
+                    (shape[0], live_bytes)
+                    for shape, live_bytes in allocations
+                    if len(shape) == 2 and shape[1] == self._K
+                ]
+                self.assertEqual(lhs_attempts, [(17, 0), (5, 0)])
+                self.assertEqual(rows, [] if exhausted else [5])
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("allocation OOM", logs.output[0])
+                if exhausted:
+                    self.assertIn("Skipping", logs.output[0])
+                    set_mode.assert_not_called()
+                else:
+                    self.assertIn("1/2 sampled M values through M=5", logs.output[0])
+
+    def test_non_oom_allocation_error_propagates(self):
+        """Setup errors other than allocation OOM must not be swallowed."""
+        limit = self._FIXED_BYTES + 5 * self._ROW_BYTES
+        with self._warmup_device(
+            432 << 20, limit=limit, allocation_error=RuntimeError
+        ) as (allocations, rows, set_mode):
+            with self.assertRaisesRegex(RuntimeError, "simulated allocation failure"):
+                self._warmup(m_list=(17, 5))
+
+        self.assertEqual(len(allocations), 4)
+        self.assertEqual(rows, [])
+        set_mode.assert_not_called()
+
     def test_fused_gemm2_passes_layer_top_k(self):
         from sglang.srt.layers.moe.moe_runner import ppu_deepgemm_moe as moe
 
