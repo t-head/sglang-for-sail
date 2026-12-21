@@ -308,6 +308,17 @@ _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
 
 
+def _ordinary_wo_a_layout() -> bool:
+    return not (
+        envs.SGLANG_OPT_DSV41_WO_A_DIRECT_256.get()
+        or envs.SGLANG_OPT_DSV41_WO_A_PACK_256.get()
+    )
+
+
+if _WO_NATIVE and not _ordinary_wo_a_layout():
+    raise RuntimeError("WO native layout requires the ordinary FlashMLA A output")
+
+
 def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     """Select quantized wo_a einsum; PPU also supports channelwise INT8.
 
@@ -1900,6 +1911,28 @@ class MQALayer(MqaAttentionBase):
             cp8 and 20 <= self.layer_id < 40 and os.getenv("DG_CP8_WOTAIL704") == "1"
         )
         self._cp8_dense16 = self._cp8_tail and os.getenv("DG_CP8_DENSE16_704") == "1"
+        self._ep8_wo_rows = ()
+        if (
+            sm90
+            and envs.SGLANG_SAIL_DSV41_EP8_FUSED_WO.get()
+            and not _WO_NATIVE
+            and self.attn_tp_size == 1
+            and parallel.moe_ep_size == parallel.attn_dp_size == 8
+            and _ordinary_wo_a_layout()
+            and os.getenv("DG_EP16_VERIFY_GEMM") == "1"
+            and os.getenv("DG_PPU_FP8_1X3", "1") == "1"
+        ):
+            self._ep8_wo_rows = (128, 256) if _WO_SMALL else (256,)
+
+    def _ep8_fused_wo(self, rows: int, forward_batch: ForwardBatch) -> bool:
+        # WO_B can be repacked after initialization or weight reload.
+        return (
+            rows in self._ep8_wo_rows
+            and forward_batch.forward_mode.is_target_verify()
+            and self.wo_b.weight.shape == (5120, 8192)
+            and self.wo_b.input_is_parallel
+            and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
+        )
 
     def _mega_core(
         self,
@@ -1922,6 +1955,7 @@ class MQALayer(MqaAttentionBase):
         )
         quantize_wo_b = can_quantize_wo_b and 1 < q.shape[0] <= 192
         options = {}
+        ep8_fused = can_pack and self._ep8_fused_wo(q.shape[0], forward_batch)
         if quantize_wo_b and q.shape[1] == 64:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
                 wo_a_grouped_gemm,
@@ -1983,6 +2017,13 @@ class MQALayer(MqaAttentionBase):
             **options,
         )
         if packed and self.mega_wo_a_einsum:
+            # The native warmup reference uses grouped GEMM, not MXFP8 einsum.
+            if ep8_fused:
+                raise RuntimeError(
+                    "EP8 fused WO is incompatible with MXFP8 einsum. "
+                    "Set SGLANG_SAIL_DSV41_EP8_FUSED_WO=0 to keep einsum "
+                    "or SGLANG_OPT_FP8_WO_A_GEMM=0 to select native WO."
+                )
             return _ppu_mega_wo_a_einsum(result, *self.mega_wo_a, out, quantize_wo_b)
         if packed and len(result) == 3:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
@@ -2033,7 +2074,7 @@ class MQALayer(MqaAttentionBase):
                         return project_packed_wo_a(x, sf, full, *self.mega_wo_a)
 
             if (
-                (_WO_NATIVE and _WO_QUANT and _WO_SMALL)
+                ((_WO_NATIVE and _WO_QUANT and _WO_SMALL) or ep8_fused)
                 and q.shape[0] in (32, 64, 128)
                 and options.get("grouped_wo_a", False)
                 and forward_batch.forward_mode.is_target_verify()
@@ -2082,6 +2123,10 @@ class MQALayer(MqaAttentionBase):
                             raise RuntimeError(
                                 f"WO_A grouped bytes differ layer={self.layer_id} m={m}"
                             )
+                        if ep8_fused and not torch.equal(
+                            self._project_wo_b((qa, sa)), self._project_wo_b((qr, sr))
+                        ):
+                            raise RuntimeError("EP8 grouped WO_B mismatch")
                         self._wo_small_checked = (*warm, m)
                     return qa, sa
             return project_packed_wo_a(*result, *self.mega_wo_a)
@@ -2173,7 +2218,7 @@ class MQALayer(MqaAttentionBase):
                     return wo20_q, wo20_s
 
             if (
-                _WO_NATIVE
+                (_WO_NATIVE or (ep8_fused and q.shape[0] == 256))
                 and self.is_dsv41
                 and groups == 8
                 and self.o_lora_rank == 1024
@@ -2191,7 +2236,7 @@ class MQALayer(MqaAttentionBase):
                 # These are the original WO_B tuple eligibility checks. They
                 # do not enable any grouped or alternate FlashMLA writer.
                 wo_fused = (
-                    _WO_QUANT
+                    (_WO_QUANT or ep8_fused)
                     and self.wo_b.input_is_parallel
                     and self.wo_b.weight.shape[1] == 8192
                     and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None)
@@ -2201,7 +2246,7 @@ class MQALayer(MqaAttentionBase):
                     if self._wo_ep32:
                         wo_op = getattr(native_ops, "ppu0017_try_ep32_wo_a_flash", None)
                     if (
-                        self._wo_ep32
+                        (self._wo_ep32 or (ep8_fused and _WO_VERIFY))
                         and torch.cuda.is_current_stream_capturing()
                         and not getattr(self, "_wo_checked", False)
                     ):
@@ -2253,6 +2298,10 @@ class MQALayer(MqaAttentionBase):
                             raise RuntimeError(
                                 f"WO_B MXFP8 mismatch layer={self.layer_id}"
                             )
+                        if ep8_fused and not torch.equal(
+                            self._project_wo_b((q1, s1)), self._project_wo_b(wo_ref)
+                        ):
+                            raise RuntimeError("EP8 WO_B mismatch")
                         self._wo_checked = True
                     return (wo_q, wo_s) if wo_fused else wo_y
             # This opts into an FP8 pair only at the projection. Keep FlashMLA's

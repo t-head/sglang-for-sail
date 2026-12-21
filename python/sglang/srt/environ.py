@@ -1983,6 +1983,11 @@ class Envs:
     # Legacy per-mode opt-ins for regular attention when FP8_WO_A_GEMM=0.
     SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL = EnvBool(False)
     SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE = EnvBool(False)
+    # Fuse WO_A with the WO_B input quantizer on EP8 target verify graphs.
+    SGLANG_SAIL_DSV41_EP8_FUSED_WO = EnvBool(False)
+    # Alternative FlashMLA WO_A layouts are incompatible with native WO.
+    SGLANG_OPT_DSV41_WO_A_DIRECT_256 = EnvBool(False)
+    SGLANG_OPT_DSV41_WO_A_PACK_256 = EnvBool(False)
     # ROCm gfx950: fuse inverse-RoPE into the wo_a mxfp8 quant (aiter
     # inverse_rope_group_quant) instead of a separate fused_rope_inplace + Triton
     # quant. Off by default; requires SGLANG_OPT_FP8_WO_A_GEMM and the aiter op.
