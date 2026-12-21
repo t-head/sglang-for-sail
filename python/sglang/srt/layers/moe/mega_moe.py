@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -28,7 +29,11 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
-from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
+from sglang.srt.layers.moe.mega_gate import (
+    mega_gate_dispatch_eligible,
+    run_mega_gate,
+    should_use_mega_gate,
+)
 from sglang.srt.layers.moe.mega_moe_sm80 import (
     SM80_INT8_MMA_TYPE,
     run_sm80_mega_routed,
@@ -43,7 +48,7 @@ from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip, is_sail, is_sm100_supported
-from sglang.srt.utils.common import ceil_div
+from sglang.srt.utils.common import ceil_div, temp_set_env
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -57,6 +62,33 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
+
+
+def _use_sail_dual_stream_low_smem(
+    num_tokens: int, fork_mega_moe: bool, fused_shared: bool
+) -> bool:
+    # Cheap gates first; the caller already early-returned for AMD FlyDSL.
+    if not (_is_sail and fork_mega_moe and not fused_shared):
+        return False
+    if not envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM.get():
+        return False
+    min_tokens = envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MIN_TOKENS.get()
+    max_tokens = envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MAX_TOKENS.get()
+    if not (
+        min_tokens > 0
+        and max_tokens >= min_tokens
+        and min_tokens <= num_tokens <= max_tokens
+    ):
+        return False
+    from sglang.srt.runtime_context import get_platform
+
+    return get_platform().device_sm >= 89
+
+
+def _scoped_default_env(key: str, value: str, enabled: bool):
+    if not enabled or key in os.environ:
+        return nullcontext()
+    return temp_set_env(**{key: value})
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -377,6 +409,22 @@ def forward_mega_moe(
         and mega_moe_mma_type(moe.experts) != SM80_INT8_MMA_TYPE
     )
 
+    # Cheap dual-stream gates first; only consult the MegaGate eligibility checks
+    # when they pass, so a disabled, unsupported or dispatch-fallback (lp/fake)
+    # MegaGate path keeps the prior heuristic instead of enabling Cute-Free for
+    # shared experts outside the concurrent low-SMEM MegaGate case this policy
+    # targets. The dispatch check is shared with run_mega_gate so the two cannot
+    # drift on when an in-kernel MegaGate actually launches. routing_inputs() may
+    # lazily initialize GPU routing maps on the current stream, so the whole
+    # eligibility calculation must complete BEFORE alt_stream.wait_stream below;
+    # otherwise a cold in-window warmup could let the in-buffer MegaGate on the
+    # alternate stream read those maps before initialization is ordered.
+    use_low_smem = (
+        _use_sail_dual_stream_low_smem(num_tokens, fork_mega_moe, fused_shared)
+        and should_use_mega_gate(moe, hidden_states, forward_batch)
+        and mega_gate_dispatch_eligible(moe.topk.routing_inputs()[1])
+    )
+
     if fork_mega_moe:
         current_stream = torch.cuda.current_stream()
         moe.alt_stream.wait_stream(current_stream)
@@ -384,17 +432,22 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    if fused_shared:
+        shared_output = None
+    else:
+        with _scoped_default_env("DG_FP8_CUTE_FREE_MED_M", "1", use_low_smem):
+            shared_output = moe._forward_shared_experts(hidden_states)
 
     with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
-        y = _run_mega_routed(
-            moe,
-            hidden_states,
-            forward_batch,
-            input_ids_global,
-            num_tokens,
-            eplb_load_row=eplb_load_row,
-        )
+        with _scoped_default_env("DG_MEGA_GATE_LOW_SMEM_TILE", "1", use_low_smem):
+            y = _run_mega_routed(
+                moe,
+                hidden_states,
+                forward_batch,
+                input_ids_global,
+                num_tokens,
+                eplb_load_row=eplb_load_row,
+            )
 
     if fork_mega_moe:
         current_stream.wait_stream(moe.alt_stream)

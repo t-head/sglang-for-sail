@@ -1,5 +1,6 @@
 """Unit tests for the DeepGEMM MegaMoE interface."""
 
+import os
 import sys
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -2102,6 +2103,470 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 intermediate_hidden=256,
                 mma_type="fp8xfp4",
             )
+
+
+class TestDualStreamLowSmemScope(CustomTestCase):
+    _CUTE_ENV = "DG_FP8_CUTE_FREE_MED_M"
+    _GATE_ENV = "DG_MEGA_GATE_LOW_SMEM_TILE"
+
+    @contextmanager
+    def _flags(self, *, enabled=True, min_tokens=65, max_tokens=128):
+        with (
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM.override(enabled),
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MIN_TOKENS.override(
+                min_tokens
+            ),
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MAX_TOKENS.override(
+                max_tokens
+            ),
+        ):
+            yield
+
+    @contextmanager
+    def _forward_env(self, *, is_sail=True, device_sm=89):
+        with (
+            patch.object(mega_moe, "_is_sail", is_sail),
+            patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+            patch.object(
+                mega_moe, "_record_mega_moe_recv_counts", return_value=nullcontext()
+            ),
+            patch.object(mega_moe, "get_is_capture_mode", return_value=True),
+            patch(
+                "sglang.srt.runtime_context.get_platform",
+                return_value=SimpleNamespace(device_sm=device_sm),
+            ),
+            # Make the real should_use_mega_gate eligible so the scoping cases
+            # that expect low-SMEM still fire after use_low_smem gained the
+            # MegaGate gate; the regression test below disables it explicitly.
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(160),
+            patch.object(
+                mega_gate_runtime,
+                "get_forward",
+                return_value=SimpleNamespace(sp_active=False),
+            ),
+        ):
+            yield
+
+    def _clear_scope_envs(self):
+        for key in (self._CUTE_ENV, self._GATE_ENV):
+            os.environ.pop(key, None)
+
+    def _call_forward(
+        self,
+        *,
+        num_tokens,
+        fused_shared=False,
+        alt_stream=True,
+        shared_error=None,
+        routed_error=None,
+        mega_gate_supported=True,
+        dispatch_algorithm="static",
+    ):
+        observed = {"shared": [], "routed": [], "order": []}
+
+        def forward_shared(hidden_states):
+            observed["order"].append("shared_launch")
+            observed["shared"].append(
+                (os.environ.get(self._CUTE_ENV), os.environ.get(self._GATE_ENV))
+            )
+            if shared_error is not None:
+                raise shared_error
+            return torch.zeros_like(hidden_states)
+
+        def run_routed(moe, hidden_states, *args, **kwargs):
+            observed["routed"].append(
+                (os.environ.get(self._CUTE_ENV), os.environ.get(self._GATE_ENV))
+            )
+            if routed_error is not None:
+                raise routed_error
+            return torch.zeros_like(hidden_states)
+
+        def routing_inputs():
+            observed["order"].append("routing_inputs")
+            return (None, SimpleNamespace(ep_dispatch_algorithm=dispatch_algorithm))
+
+        alt_stream_obj = MagicMock() if alt_stream else None
+        if alt_stream_obj is not None:
+            alt_stream_obj.wait_stream.side_effect = lambda stream: observed[
+                "order"
+            ].append("alt_wait")
+
+        moe = SimpleNamespace(
+            config=SimpleNamespace(hidden_size=4),
+            experts=SimpleNamespace(
+                _mega_moe_mma_type="fp8xfp8",
+                _mega_moe_nvfp4=False,
+                _mega_moe_w4a4=False,
+                w13_weight=SimpleNamespace(dtype=torch.float8_e4m3fn),
+            ),
+            mega_shared_l1_weights=object() if fused_shared else None,
+            alt_stream=alt_stream_obj,
+            num_fused_shared_experts=0,
+            mega_gate_supported=mega_gate_supported,
+            topk=SimpleNamespace(routing_inputs=MagicMock(side_effect=routing_inputs)),
+            _forward_shared_experts=forward_shared,
+        )
+        hidden_states = torch.zeros((num_tokens, 4), dtype=torch.bfloat16)
+        forward_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        caught = None
+        with (
+            patch.object(mega_moe, "_run_mega_routed", side_effect=run_routed),
+            patch.object(
+                mega_moe.torch.cuda, "current_stream", return_value=MagicMock()
+            ),
+            patch.object(
+                mega_moe.torch.cuda,
+                "stream",
+                side_effect=lambda stream: nullcontext(),
+            ),
+        ):
+            try:
+                mega_moe.forward_mega_moe(moe, hidden_states, forward_batch)
+            except Exception as exc:
+                caught = exc
+        return observed, caught
+
+    def test_window_env_scoping_and_restoration(self):
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            for num_tokens in (64, 65, 96, 128, 129, 256):
+                with self.subTest(num_tokens=num_tokens):
+                    self._clear_scope_envs()
+                    observed, caught = self._call_forward(num_tokens=num_tokens)
+                    self.assertIsNone(caught)
+                    if 65 <= num_tokens <= 128:
+                        self.assertEqual(observed["shared"], [("1", None)])
+                        self.assertEqual(observed["routed"], [(None, "1")])
+                    else:
+                        self.assertEqual(observed["shared"], [(None, None)])
+                        self.assertEqual(observed["routed"], [(None, None)])
+                    self.assertNotIn(self._CUTE_ENV, os.environ)
+                    self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_scope_restores_env_on_exception(self):
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(
+                num_tokens=96, shared_error=RuntimeError("shared")
+            )
+            self.assertIsInstance(caught, RuntimeError)
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+            observed, caught = self._call_forward(
+                num_tokens=96, routed_error=RuntimeError("routed")
+            )
+            self.assertIsInstance(caught, RuntimeError)
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [(None, "1")])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_gating_isolation(self):
+        with self._flags(), patch.dict(os.environ, {}, clear=False):
+            self._clear_scope_envs()
+            with self._forward_env():
+                observed, caught = self._call_forward(num_tokens=96, alt_stream=False)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+
+                observed, caught = self._call_forward(num_tokens=96, fused_shared=True)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [])
+                self.assertEqual(observed["routed"], [(None, None)])
+            with self._forward_env(is_sail=False):
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+            with self._forward_env(device_sm=88):
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_switch_and_custom_bounds(self):
+        with (
+            self._forward_env(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            self._clear_scope_envs()
+            with self._flags(enabled=False):
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+
+            with self._flags(min_tokens=80, max_tokens=100):
+                for num_tokens, enabled in (
+                    (79, False),
+                    (80, True),
+                    (100, True),
+                    (101, False),
+                ):
+                    with self.subTest(min_max=(80, 100), num_tokens=num_tokens):
+                        observed, caught = self._call_forward(num_tokens=num_tokens)
+                        self.assertIsNone(caught)
+                        if enabled:
+                            self.assertEqual(observed["shared"], [("1", None)])
+                            self.assertEqual(observed["routed"], [(None, "1")])
+                        else:
+                            self.assertEqual(observed["shared"], [(None, None)])
+                            self.assertEqual(observed["routed"], [(None, None)])
+                        self.assertNotIn(self._CUTE_ENV, os.environ)
+                        self.assertNotIn(self._GATE_ENV, os.environ)
+
+            for min_tokens, max_tokens in ((10, 5), (0, 128), (-1, 128)):
+                with self.subTest(min_tokens=min_tokens, max_tokens=max_tokens):
+                    with self._flags(min_tokens=min_tokens, max_tokens=max_tokens):
+                        observed, caught = self._call_forward(num_tokens=96)
+                        self.assertIsNone(caught)
+                        self.assertEqual(observed["shared"], [(None, None)])
+                        self.assertEqual(observed["routed"], [(None, None)])
+
+    def test_external_env_is_respected(self):
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            for value in ("0", "1"):
+                with self.subTest(external="cute", value=value):
+                    self._clear_scope_envs()
+                    os.environ[self._CUTE_ENV] = value
+                    observed, caught = self._call_forward(num_tokens=96)
+                    self.assertIsNone(caught)
+                    self.assertEqual(observed["shared"], [(value, None)])
+                    self.assertEqual(observed["routed"], [(value, "1")])
+                    self.assertEqual(os.environ[self._CUTE_ENV], value)
+                    self.assertNotIn(self._GATE_ENV, os.environ)
+                with self.subTest(external="gate", value=value):
+                    self._clear_scope_envs()
+                    os.environ[self._GATE_ENV] = value
+                    observed, caught = self._call_forward(num_tokens=96)
+                    self.assertIsNone(caught)
+                    self.assertEqual(observed["shared"], [("1", value)])
+                    self.assertEqual(observed["routed"], [(None, value)])
+                    self.assertNotIn(self._CUTE_ENV, os.environ)
+                    self.assertEqual(os.environ[self._GATE_ENV], value)
+
+    def test_inactive_paths_skip_device_sm_query(self):
+        probe = MagicMock(return_value=SimpleNamespace(device_sm=89))
+        with (
+            self._flags(),
+            patch.object(mega_moe, "_is_sail", True),
+            patch("sglang.srt.runtime_context.get_platform", probe),
+        ):
+            for num_tokens, fork, fused in (
+                (96, False, False),
+                (96, True, True),
+                (64, True, False),
+                (129, True, False),
+            ):
+                with self.subTest(num_tokens=num_tokens, fork=fork, fused=fused):
+                    self.assertFalse(
+                        mega_moe._use_sail_dual_stream_low_smem(num_tokens, fork, fused)
+                    )
+            with self._flags(enabled=False):
+                self.assertFalse(
+                    mega_moe._use_sail_dual_stream_low_smem(96, True, False)
+                )
+            with self._flags(min_tokens=10, max_tokens=5):
+                self.assertFalse(
+                    mega_moe._use_sail_dual_stream_low_smem(96, True, False)
+                )
+            with patch.object(mega_moe, "_is_sail", False):
+                self.assertFalse(
+                    mega_moe._use_sail_dual_stream_low_smem(96, True, False)
+                )
+            probe.assert_not_called()
+            self.assertTrue(mega_moe._use_sail_dual_stream_low_smem(96, True, False))
+            probe.assert_called_once()
+
+    def test_scoped_default_env_nullcontext_and_restoration(self):
+        key = self._CUTE_ENV
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(key, None)
+            self.assertIsInstance(
+                mega_moe._scoped_default_env(key, "1", False), nullcontext
+            )
+            self.assertNotIn(key, os.environ)
+
+            os.environ[key] = "0"
+            self.assertIsInstance(
+                mega_moe._scoped_default_env(key, "1", True), nullcontext
+            )
+            with mega_moe._scoped_default_env(key, "1", True):
+                self.assertEqual(os.environ[key], "0")
+            self.assertEqual(os.environ[key], "0")
+
+            os.environ.pop(key, None)
+            with mega_moe._scoped_default_env(key, "1", True):
+                self.assertEqual(os.environ[key], "1")
+            self.assertNotIn(key, os.environ)
+
+            with self.assertRaises(RuntimeError):
+                with mega_moe._scoped_default_env(key, "1", True):
+                    self.assertEqual(os.environ[key], "1")
+                    raise RuntimeError("boom")
+            self.assertNotIn(key, os.environ)
+
+    def test_dual_stream_low_smem_defaults(self):
+        # The scoping tests override all three settings, so a wrong SAIL-only
+        # default or a shifted 65..128 window would still pass them. Clear the
+        # settings and read the bare defaults on SAIL and non-SAIL, mocking
+        # is_sail() and refreshing the cached _default_sail between cases.
+        from sglang.srt import environ
+
+        fields = (
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM,
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MIN_TOKENS,
+            envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MAX_TOKENS,
+        )
+        try:
+            for sail, expected in ((True, (True, 65, 128)), (False, (False, 65, 128))):
+                with self.subTest(is_sail=sail):
+                    with (
+                        patch.dict(os.environ),
+                        patch("sglang.srt.utils.device.is_sail", return_value=sail),
+                    ):
+                        for field in fields:
+                            field.clear()
+                        environ._default_sail.cache_clear()
+                        self.assertEqual(tuple(f.get() for f in fields), expected)
+                    environ._default_sail.cache_clear()
+        finally:
+            environ._default_sail.cache_clear()
+
+    def test_low_smem_requires_mega_gate(self):
+        # use_low_smem must also require should_use_mega_gate: with MegaGate
+        # disabled (SGLANG_OPT_DEEPGEMM_MEGA_GATE=0) or unsupported, an otherwise
+        # eligible SAIL dual-stream capture must keep the prior shared-expert
+        # heuristic and not enable DG_FP8_CUTE_FREE_MED_M outside the concurrent
+        # low-SMEM MegaGate case this policy targets.
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            # Mutation guard: the dual-stream helper alone still reports
+            # eligible, so pre-fix (use_low_smem without the should_use_mega_gate
+            # gate) the disabled cases below would wrongly set Cute-Free.
+            self.assertTrue(mega_moe._use_sail_dual_stream_low_smem(96, True, False))
+
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(num_tokens=96)
+            self.assertIsNone(caught)
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [(None, "1")])
+
+            with envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(False):
+                self._clear_scope_envs()
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["shared"], [(None, None)])
+                self.assertEqual(observed["routed"], [(None, None)])
+                self.assertNotIn(self._CUTE_ENV, os.environ)
+                self.assertNotIn(self._GATE_ENV, os.environ)
+
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(
+                num_tokens=96, mega_gate_supported=False
+            )
+            self.assertIsNone(caught)
+            self.assertEqual(observed["shared"], [(None, None)])
+            self.assertEqual(observed["routed"], [(None, None)])
+            self.assertNotIn(self._CUTE_ENV, os.environ)
+            self.assertNotIn(self._GATE_ENV, os.environ)
+
+    def test_low_smem_requires_mega_gate_dispatch(self):
+        # lp/fake dispatch makes run_mega_gate fall back to the regular router
+        # (no concurrent in-kernel MegaGate), so an otherwise eligible in-window
+        # SAIL dual-stream capture must not enable either low-SMEM default. The
+        # dispatch eligibility is shared with run_mega_gate so the two cannot
+        # drift on when an in-kernel MegaGate actually launches.
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            for algorithm in ("lp", "fake"):
+                with self.subTest(algorithm=algorithm):
+                    self._clear_scope_envs()
+                    observed, caught = self._call_forward(
+                        num_tokens=96, dispatch_algorithm=algorithm
+                    )
+                    self.assertIsNone(caught)
+                    self.assertEqual(observed["shared"], [(None, None)])
+                    self.assertEqual(observed["routed"], [(None, None)])
+                    self.assertNotIn(self._CUTE_ENV, os.environ)
+                    self.assertNotIn(self._GATE_ENV, os.environ)
+
+            # Mutation guard: the dual-stream helper and should_use_mega_gate
+            # alone still report eligible for static dispatch, so pre-fix
+            # (use_low_smem without the shared dispatch gate) the lp/fake cases
+            # above would wrongly set Cute-Free / the low-SMEM gate tile.
+            self.assertTrue(mega_moe._use_sail_dual_stream_low_smem(96, True, False))
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(num_tokens=96)
+            self.assertIsNone(caught)
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [(None, "1")])
+
+    def test_low_smem_eligibility_precedes_alt_stream_wait(self):
+        # routing_inputs() can lazily initialize GPU routing maps on the current
+        # stream, so the whole use_low_smem eligibility calculation must complete
+        # before alt_stream.wait_stream(current_stream) for the wait to order that
+        # initialization ahead of the alternate-stream MegaGate; the shared-expert
+        # launch must stay after the wait.
+        with (
+            self._forward_env(),
+            self._flags(),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(num_tokens=96)
+            self.assertIsNone(caught)
+            self.assertEqual(
+                observed["order"], ["routing_inputs", "alt_wait", "shared_launch"]
+            )
+            # The reordered eligibility still gates the env flags correctly.
+            self.assertEqual(observed["shared"], [("1", None)])
+            self.assertEqual(observed["routed"], [(None, "1")])
+
+            # Inactive paths short-circuit before routing_inputs(): outside the
+            # token window no dispatch query runs at all.
+            self._clear_scope_envs()
+            observed, caught = self._call_forward(num_tokens=64)
+            self.assertIsNone(caught)
+            self.assertEqual(observed["order"], ["alt_wait", "shared_launch"])
+
+        for env_kwargs, flag_kwargs in (
+            ({}, {"enabled": False}),
+            ({"is_sail": False}, {}),
+        ):
+            with (
+                self._forward_env(**env_kwargs),
+                self._flags(**flag_kwargs),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                self._clear_scope_envs()
+                observed, caught = self._call_forward(num_tokens=96)
+                self.assertIsNone(caught)
+                self.assertEqual(observed["order"], ["alt_wait", "shared_launch"])
 
 
 if __name__ == "__main__":

@@ -156,6 +156,17 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     return use_mega_gate
 
 
+def mega_gate_dispatch_eligible(dispatch_info) -> bool:
+    # lp/fake dispatch makes run_mega_gate fall back to the regular router (no
+    # concurrent in-kernel MegaGate launch), so the dual-stream low-SMEM policy
+    # must not fire for them. Shared by run_mega_gate and the use_low_smem gate
+    # so the eligibility the two rely on cannot drift apart.
+    return not (
+        dispatch_info is not None
+        and dispatch_info.ep_dispatch_algorithm in ("lp", "fake")
+    )
+
+
 def _captures_routed_experts(moe) -> bool:
     return (
         not moe.is_hash
@@ -233,10 +244,7 @@ def run_mega_gate(
     moe, hidden_states, input_ids, buf=None, forward_batch=None
 ) -> Optional[MegaGateRouting]:
     bound, dispatch_info = moe.topk.routing_inputs()
-    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
-        "lp",
-        "fake",
-    ):
+    if not mega_gate_dispatch_eligible(dispatch_info):
         print_info_once(_FALLBACK_MSG)
         return None
     if moe.is_hash and input_ids is None:
