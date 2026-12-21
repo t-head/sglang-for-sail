@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -131,6 +132,99 @@ class TestDeepSeekV41DeepGemmProjectionsPPU(CustomTestCase):
                     @ self.dequantize(wo).T
                 )
                 self.assert_projection_close(y, reference)
+
+    def test_tail_direct_output_breakable_graph_rows_and_padding(self):
+        from unittest import mock
+
+        import torch.nn.functional as F
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+            BreakableCUDAGraph,
+            BreakableCUDAGraphCapture,
+        )
+        from sglang.srt.models import deepseek_v4
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        torch = self.torch
+        torch.manual_seed(44891)
+        wv = self.quantize(torch.randn((8, 1024, 4096), device=self.device) * 0.02)
+        wo = self.quantize(torch.randn((5120, 8192), device=self.device) * 0.02)
+        wo_bf16 = self.dequantize(wo).to(torch.bfloat16)
+        max_rows = 12
+        data_pool = torch.randn((max_rows, 8, 4096), device=self.device).to(
+            torch.float8_e4m3fn
+        )
+        scale_pool = torch.rand((max_rows, 8, 1), device=self.device) * 0.01 + 0.01
+        backend = SimpleNamespace(
+            forward=lambda **kwargs: (
+                data_pool[: kwargs["q"].shape[0]],
+                scale_pool[: kwargs["q"].shape[0]],
+            )
+        )
+
+        def make_layer(*, direct):
+            layer = object.__new__(MQALayer)
+            layer.attn_tp_size = 1
+            layer._v41f_o_weight = wo if direct else None
+            layer.wo_b = SimpleNamespace(deepgemm_mxfp8_input=False)
+            layer.mega_wo_a = wv
+            layer.mega_wo_a_recipe = (1, 1, 4096)
+            layer.n_local_groups = 8
+            layer.compress_ratio = 0
+            layer.mega_cos_sin_cache = None
+            layer.attn_mqa = object()
+            layer._v41f_reported = set()
+            layer._log_v41f_projection = lambda *a, **k: None
+            layer._project_wo_b = lambda o, defer=False: F.linear(
+                o.flatten(1).float(), wo_bf16.float()
+            ).to(torch.bfloat16)
+            return layer
+
+        layer = make_layer(direct=True)
+        fallback_layer = make_layer(direct=False)
+        query = torch.randn((max_rows, 64, 512), device=self.device).to(torch.bfloat16)
+        sink = torch.randn((64,), device=self.device, dtype=torch.float32) * 0.1
+        output = torch.zeros((max_rows, 5120), dtype=torch.bfloat16, device=self.device)
+        context = SimpleNamespace(
+            forward_batch=SimpleNamespace(global_num_token_non_padded_cpu=max_rows)
+        )
+        graph = BreakableCUDAGraph()
+        stream = torch.cuda.Stream()
+        fallback = torch.empty_like(output)
+        with (
+            mock.patch.object(
+                deepseek_v4,
+                "get_tc_piecewise_forward_context",
+                return_value=context,
+            ),
+            mock.patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
+        ):
+            with BreakableCUDAGraphCapture(graph, stream=stream):
+                deepseek_v4.bcg_deepseek_v4_mega_attention_with_output(
+                    layer, query, output, sink
+                )
+            output_ptr = output.data_ptr()
+            for rows in (1, 3, 7, max_rows):
+                with self.subTest(rows=rows):
+                    context.forward_batch = SimpleNamespace(
+                        global_num_token_non_padded_cpu=rows
+                    )
+                    output.fill_(-7)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertEqual(output.data_ptr(), output_ptr)
+                    if rows < max_rows:
+                        self.assertTrue((output[rows:] == 0).all())
+                    fallback_layer._mega_core(
+                        query[:rows],
+                        sink,
+                        SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+                        backend,
+                        out=fallback[:rows],
+                    )
+                    torch.cuda.synchronize()
+                    self.assert_projection_close(output[:rows], fallback[:rows])
 
     def test_cp_packed_cache_scatter(self):
         torch = self.torch
