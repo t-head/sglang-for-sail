@@ -14,6 +14,26 @@ _ENABLED = envs.SGLANG_PROFILE_NVTX.get()
 _PLA_ENABLED = os.getenv("PPU_LIB_PERF_INSTRUMENT") == "1"
 _NO_RANGE = nullcontext()
 _LAYER = ContextVar("gdn_layer", default=None)
+_VERIFY_OFFSETS = ContextVar("gdn_verify_offsets", default=None)
+
+
+def _uniform_verify_offsets(batch):
+    # Hybrid linear attention builds arange(0, tokens + 1, draft_token_num)
+    # only for dense target verification. Graph padding and ragged layouts
+    # can occupy the same physical number of rows.
+    mode = getattr(batch, "forward_mode", None)
+    padding = getattr(batch, "num_padding", None)
+    if (
+        not getattr(mode, "is_target_verify", lambda: False)()
+        or getattr(batch, "ragged_verify_layout", True) is not None
+        or (padding is not None and (type(padding) is not int or padding != 0))
+    ):
+        return None
+    width = getattr(getattr(batch, "spec_info", None), "draft_token_num", None)
+    count = getattr(batch, "batch_size", None)
+    if type(width) is int and width > 0 and type(count) is int and count > 0:
+        return range(0, count * width + 1, width)
+    return None
 
 
 def profile_gdn_layer(fn):
@@ -23,11 +43,13 @@ def profile_gdn_layer(fn):
 
     @wraps(fn)
     def wrapped(self, layer, forward_batch, *args, **kwargs):
+        verify = _VERIFY_OFFSETS.set(_uniform_verify_offsets(forward_batch))
         token = _LAYER.set(layer)
         try:
             return fn(self, layer, forward_batch, *args, **kwargs)
         finally:
             _LAYER.reset(token)
+            _VERIFY_OFFSETS.reset(verify)
 
     return wrapped
 
@@ -127,16 +149,19 @@ def gdn_range(
         return _NO_RANGE
     if not _ENABLED and not (_PLA_ENABLED and backend == "pla"):
         return _NO_RANGE
-    # Both backends can fold and verify in one call. A fixed verify case
-    # describes neither the combined launch nor a ragged packed batch.
-    if op == "verify" and impl == "replayssm":
-        if (
-            launch_mode != "verify"
-            or not seqlen
-            or batch <= 0
-            or x.shape[0] != batch * seqlen
-        ):
+    if op == "verify":
+        if impl == "replayssm" and launch_mode != "verify":
             return _NO_RANGE
+        if not seqlen or batch <= 0:
+            return _NO_RANGE
+        offsets = _VERIFY_OFFSETS.get()
+        if offsets != range(0, batch * seqlen + 1, seqlen):
+            return _NO_RANGE
+        rows = x.shape[0] * x.shape[1] if x.ndim == 4 else x.shape[0]
+        if rows != batch * seqlen:
+            return _NO_RANGE
+        if backend == "pla" and impl == "recurrent":
+            offsets = tuple(offsets)
     if backend == "pla":
         return _pla_metadata(impl, _LAYER.get(), offsets) if _PLA_ENABLED else _NO_RANGE
     if backend != "triton" or not x.is_cuda:

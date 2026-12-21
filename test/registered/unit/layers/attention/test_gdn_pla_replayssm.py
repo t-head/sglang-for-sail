@@ -303,6 +303,65 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             )
         return stack
 
+    def test_verify_needs_dense_host_layout_on_both_backends(self):
+        layer = SimpleNamespace(activation="silu", conv_weights=torch.empty(16, 4))
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: True),
+            batch_size=3,
+            spec_info=SimpleNamespace(draft_token_num=4),
+            ragged_verify_layout=None,
+            num_padding=0,
+        )
+        state = torch.empty(3, 4, 32, 64)
+        ring = torch.empty(3, 4, 16, 32)
+        with (
+            patch.object(gdn_nvtx, "_ENABLED", True),
+            patch.object(gdn_nvtx, "_PLA_ENABLED", True),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(torch, "get_device_module", return_value=torch.cuda),
+            patch.object(torch.cuda.nvtx, "range") as timed,
+            patch.object(
+                gdn_nvtx, "_pla_metadata", return_value=contextlib.nullcontext()
+            ) as metadata,
+        ):
+
+            @gdn_nvtx.profile_gdn_layer
+            def launch(self, layer, batch, rows, impl):
+                q = torch.empty(rows, 2, 64, dtype=torch.bfloat16)
+                for backend in ("triton", "pla"):
+                    with gdn_nvtx.gdn_range(
+                        "verify",
+                        backend,
+                        q,
+                        state,
+                        3,
+                        impl=impl,
+                        seqlen=4,
+                        ring=ring,
+                        launch_mode="verify",
+                    ):
+                        pass
+
+            for impl in ("recurrent", "replayssm"):
+                timed.reset_mock()
+                metadata.reset_mock()
+                batch.ragged_verify_layout = SimpleNamespace(verify_lens=[4, 0, 2])
+                launch(None, layer, batch, 6, impl)
+                launch(None, layer, batch, 12, impl)
+                batch.ragged_verify_layout = None
+                batch.num_padding = 1
+                launch(None, layer, batch, 12, impl)
+                batch.num_padding = 0
+                launch(None, layer, batch, 6, impl)
+                launch(None, layer, SimpleNamespace(), 12, impl)
+                timed.assert_not_called()
+                metadata.assert_not_called()
+                launch(None, layer, batch, 12, impl)
+                timed.assert_called_once()
+                metadata.assert_called_once()
+                self.assertEqual(tuple(metadata.call_args.args[-1]), (0, 4, 8, 12))
+                self.assertIsNone(gdn_nvtx._VERIFY_OFFSETS.get())
+
     def test_operator_tag_follows_dispatch(self):
         q = torch.empty(8, 2, 64, dtype=torch.bfloat16)
         state = torch.empty(2, 4, 32, 64)
@@ -332,7 +391,12 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 ):
                     pass
 
-            batch = SimpleNamespace(forward_mode=None)
+            batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(is_target_verify=lambda: True),
+                batch_size=2,
+                spec_info=SimpleNamespace(draft_token_num=4),
+                ragged_verify_layout=None,
+            )
             launch(None, layer, batch, "pla")
             marker.assert_not_called()
             timed.assert_not_called()
