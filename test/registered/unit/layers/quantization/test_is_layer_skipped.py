@@ -338,44 +338,50 @@ class TestMxfp4Attention(CustomTestCase):
 
 
 class TestMxfp4FusedCheckpointExclusion(CustomTestCase):
-    def test_sail_complete_mtp_projection_exclusion(self):
+    def test_sail_mtp_projections_keep_bf16_weight_shapes(self):
         from unittest.mock import Mock, patch
+
+        import torch
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization import mxfp4
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
-        layer = Mock(spec=FusedMoE, num_experts=2)
         prefix = "mtp.layers.0.mlp.experts"
+        num_experts = 512
         entries = [
             f"{prefix}.{idx}.{proj}_proj"
-            for idx in range(2)
+            for idx in range(num_experts)
             for proj in ("down", "gate", "up")
         ]
-        with (
-            patch.object(mxfp4, "_is_sail", True),
-            patch.object(mxfp4, "Mxfp4MoEMethod") as packed,
-        ):
-            for ignored, native in (
-                (entries, True),
-                (entries[:-1] + [entries[0]], False),
-                (entries[:3], False),
-                ([prefix], True),
-            ):
-                with self.subTest(ignored=ignored):
-                    cfg = mxfp4.Mxfp4Config.from_config(
-                        {"quant_method": "mxfp4", "ignore": ignored}
-                    )
-                    self.assertIs(
-                        cfg.get_quant_method(layer, prefix),
-                        None if native else packed.return_value,
-                    )
-            self.assertEqual(packed.call_count, 2)
+        with patch.object(mxfp4, "_is_sail", True):
+            config = mxfp4.Mxfp4Config.from_config(
+                {"quant_method": "mxfp4", "ignore": entries}
+            )
+            method = config.get_quant_method(Mock(spec=FusedMoE), prefix)
+        self.assertIsInstance(method, UnquantizedFusedMoEMethod)
 
-    def test_sail_ignored_mtp_experts_keep_native_weights(self):
+        # Check Qwen3.5's actual expert dimensions without allocating the weights.
+        weights = torch.nn.Module()
+        weights.moe_runner_config = Mock(is_gated=True)
+        with torch.device("meta"):
+            method.create_weights(
+                weights,
+                num_experts=num_experts,
+                hidden_size=4096,
+                intermediate_size_per_partition=1024,
+                params_dtype=torch.bfloat16,
+            )
+        self.assertEqual(weights.w2_weight.dtype, torch.bfloat16)
+        self.assertEqual(weights.w2_weight.shape, (num_experts, 4096, 1024))
+        self.assertEqual(weights.w13_weight.shape, (num_experts, 2048, 4096))
+
+    def test_sail_fused_experts_follow_module_and_child_exclusions(self):
         from unittest.mock import Mock, patch
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization import mxfp4
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
         mtp = "mtp.layers.0.mlp.experts"
         target = "model.layers.0.mlp.experts"
@@ -384,13 +390,19 @@ class TestMxfp4FusedCheckpointExclusion(CustomTestCase):
             patch.object(mxfp4, "_is_sail", True),
             patch.object(mxfp4, "Mxfp4MoEMethod") as packed,
         ):
-            config = mxfp4.Mxfp4Config.from_config(
-                {"quant_method": "mxfp4", "ignore": [mtp, target + ".0.down_proj"]}
-            )
-            self.assertIsNone(config.get_quant_method(layer, mtp))
-            packed.assert_not_called()
-            self.assertIs(config.get_quant_method(layer, target), packed.return_value)
-            packed.assert_called_once_with(prefix=target)
+            for prefix, other in ((mtp, target), (target, mtp)):
+                for entry in (prefix, f"{prefix}.0.down_proj"):
+                    with self.subTest(entry=entry):
+                        config = mxfp4.Mxfp4Config.from_config(
+                            {"quant_method": "mxfp4", "ignore": [entry]}
+                        )
+                        self.assertIsInstance(
+                            config.get_quant_method(layer, prefix),
+                            UnquantizedFusedMoEMethod,
+                        )
+                        self.assertIs(
+                            config.get_quant_method(layer, other), packed.return_value
+                        )
 
     def test_mapped_bf16_vision_qkv_loads_without_packing(self):
         import torch

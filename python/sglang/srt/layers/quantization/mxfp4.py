@@ -49,7 +49,11 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.batch_invariant_quant import (
     use_flashinfer_bi_quantizers,
 )
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
@@ -388,7 +392,6 @@ class Mxfp4Config(QuantizationConfig):
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
@@ -423,21 +426,14 @@ class Mxfp4Config(QuantizationConfig):
             else:
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
+            # A checkpoint may list the fused module or an individual expert projection.
+            if self.ignored_layers and should_ignore_layer(
+                prefix,
+                ignore=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedFusedMoEMethod()
             if self.is_checkpoint_mxfp4_serialized:
-                if _is_sail and self.ignored_layers:
-                    if prefix in self.ignored_layers:
-                        return None
-                    # Qwen3.5 lists each BF16 MTP projection separately. A
-                    # partial exclusion must not change the fused allocation.
-                    if prefix.startswith("mtp.") and prefix.endswith(".mlp.experts"):
-                        ignored = set(self.ignored_layers)
-                        count = layer.num_experts
-                        if count > 0 and all(
-                            f"{prefix}.{expert}.{proj}_proj" in ignored
-                            for expert in range(count)
-                            for proj in ("down", "gate", "up")
-                        ):
-                            return None
                 return Mxfp4MoEMethod(prefix=prefix)
             elif _is_hip:
                 return Mxfp4DynamicQuantMoEMethod()
