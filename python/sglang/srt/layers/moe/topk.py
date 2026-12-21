@@ -286,6 +286,8 @@ class TopKConfig:
     # Draft-side MoE blocks set this False so they never write the target's
     # process-global routed-experts capture buffer.
     allow_routed_experts_capture: bool = True
+    # Internal PPU MXFP4 W4A4 MegaMoE contract: mask IDs in route preparation.
+    defer_padded_mask_to_megamoe: bool = False
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
@@ -2720,7 +2722,11 @@ def _post_process_topk_ids(
                     expert_location_dispatch_info,
                     (
                         None
-                        if padded_rows_masked and expert_location_dispatch_info is None
+                        if (
+                            padded_rows_masked
+                            or topk_config.defer_padded_mask_to_megamoe
+                        )
+                        and expert_location_dispatch_info is None
                         else num_token_non_padded
                     ),
                     cast_to_int64=cast_to_int64,

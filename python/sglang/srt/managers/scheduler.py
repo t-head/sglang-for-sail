@@ -1198,12 +1198,47 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
+    def _preallocate_mega_moe_for_scheduler_stream(self, schedule_stream) -> None:
+        from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
+
+        runners = []
+        model_runner = getattr(self.tp_worker, "model_runner", None)
+        if model_runner is not None:
+            runners.append(model_runner)
+        draft_worker = self.draft_worker
+        if draft_worker is not None:
+            if hasattr(draft_worker, "model_runner"):
+                runners.append(draft_worker.model_runner)
+            get_draft_runners = getattr(draft_worker, "_draft_model_runners", None)
+            if callable(get_draft_runners):
+                runners.extend(get_draft_runners())
+        for runner in runners:
+            model = getattr(runner, "model", None)
+            if model is None:
+                continue
+            streams = [schedule_stream]
+            forward_stream = getattr(runner, "forward_stream", None)
+            if forward_stream is not None:
+                streams.append(forward_stream)
+            allocate_mega_moe_buffers(model, streams=streams)
+
     def init_model_worker(self):
         # Load model weights.
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
+
+        # Create the scheduler stream before sizing KV so eager MegaMoE
+        # workspaces on it are charged against the same memory budget.
+        device_module = torch.get_device_module(self.tp_worker.model_runner.device)
+        self.schedule_stream = (
+            None
+            if use_mlx()
+            else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
+        )
+        if self.schedule_stream is not None:
+            self._preallocate_mega_moe_for_scheduler_stream(self.schedule_stream)
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
@@ -1229,11 +1264,6 @@ class Scheduler(
                 ),
             )
         device_module = torch.get_device_module(model_runner.device)
-        self.schedule_stream = (
-            None
-            if use_mlx()
-            else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
-        )
         # Match run_batch / _pp_launch_batch so warmup allocations stay reusable.
         forward_stream = (
             model_runner.forward_stream
