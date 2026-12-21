@@ -4972,9 +4972,22 @@ class DeepseekV4Model(nn.Module):
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
         for i in range(self.start_layer, self.end_layer):
+            engram_fused = False
             if _is_cuda:
                 layer = self.layers[i]
-                if (
+                if layer.engram is not None and self.hc_pre_from_prev_sublayer:
+                    fused_state = hc_boundary.materialize_engram(
+                        hidden_states,
+                        forward_batch,
+                        engram=layer.engram,
+                        hash_ids=hash_ids[:, layer.engram.layer_hash_index],
+                        input_ids=local_input_ids,
+                        cp_all_tokens=cp_extend,
+                    )
+                    if fused_state is not None:
+                        hidden_states = state = fused_state
+                        engram_fused = True
+                if not engram_fused and (
                     (
                         (tail is not None or use_tail_graph)
                         and i == self.late_layer_start
@@ -5108,7 +5121,7 @@ class DeepseekV4Model(nn.Module):
                         else None
                     )
             engram = self.layers[i].engram
-            if engram is not None:
+            if engram is not None and not engram_fused:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 hidden_states = engram(
@@ -5121,6 +5134,8 @@ class DeepseekV4Model(nn.Module):
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
+            elif engram_fused:
+                hidden_states = residual_batch.set_written(state, forward_batch)
             if capture_dspark and i in self.dspark_layers_to_capture:
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 

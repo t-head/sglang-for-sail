@@ -164,7 +164,10 @@ def _engram_gather_kernel(
 
 def _gather_rows_per_program() -> int:
     """Rows per program of the local gather: 16 on SM103 and SM107, where one row
-    per program is bound by its chain of dependent loads; 1 on GPUs not measured."""
+    per program is bound by its chain of dependent loads; 32 on SAIL SM89+ PPU
+    (measured 2.5x over one row per program on 393K rows); 1 elsewhere."""
+    if is_sail() and get_device_sm() >= 89:
+        return 32
     cuda = current_arch().cuda
     return 16 if cuda is not None and cuda.capability in ((10, 3), (10, 7)) else 1
 
