@@ -8,7 +8,7 @@ registered for the PPU suite instead.
 """
 
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -210,7 +210,7 @@ class TestPpuBf16DenseSwitch(CustomTestCase):
 class TestPpuBf16DenseLinear(CustomTestCase):
     def setUp(self):
         self._saved_stats = dict(unquant._ppu_bf16_dense_stats())
-        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        unquant._ppu_bf16_dense_stats().update(hit=0, logged_hit=0, fallback=0, error=0)
 
     def tearDown(self):
         unquant._ppu_bf16_dense_stats().update(self._saved_stats)
@@ -287,6 +287,919 @@ class TestPpuBf16DenseLinear(CustomTestCase):
         self.assertEqual(out.dtype, torch.bfloat16)
         self.assertTrue(torch.equal(out, F.linear(x, weight)))
         self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 1)
+
+    def test_log_hits_false_silences_success_marker_only(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        kernel = Mock(side_effect=lambda lhs, rhs, out: out.fill_(1.0))
+
+        # 25 successes cross the first-20 marker window without a single log.
+        with (
+            patch.object(unquant, "_ppu_gemm_nt_bf16", kernel),
+            self.assertNoLogs(unquant.logger, level="WARNING"),
+        ):
+            for _ in range(25):
+                unquant._ppu_bf16_dense_linear(x, weight, log_hits=False)
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 25)
+
+        # The default keeps the validation marker even after quiet hits.
+        with (
+            patch.object(unquant, "_ppu_gemm_nt_bf16", kernel),
+            self.assertLogs(unquant.logger, level="WARNING") as logs,
+        ):
+            unquant._ppu_bf16_dense_linear(x, weight)
+        self.assertTrue(any("SAIL-DG-BF16-HIT" in m for m in logs.output))
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 26)
+
+        # Error/fallback diagnostics survive log_hits=False.
+        with (
+            patch.object(
+                unquant, "_ppu_gemm_nt_bf16", side_effect=RuntimeError("boom")
+            ),
+            self.assertLogs(unquant.logger, level="WARNING") as logs,
+        ):
+            out = unquant._ppu_bf16_dense_linear(x, weight, log_hits=False)
+        self.assertTrue(any("fallback" in m for m in logs.output))
+        self.assertTrue(torch.equal(out, F.linear(x, weight)))
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 1)
+
+    def test_quiet_hits_do_not_consume_the_logged_marker_cadence(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        kernel = Mock(side_effect=lambda lhs, rhs, out: out.fill_(1.0))
+        with patch.object(unquant, "_ppu_gemm_nt_bf16", kernel):
+            for _ in range(30):
+                unquant._ppu_bf16_dense_linear(x, weight, log_hits=False)
+            with self.assertLogs(unquant.logger, level="WARNING") as logs:
+                for _ in range(500):
+                    unquant._ppu_bf16_dense_linear(x, weight)
+        markers = [m for m in logs.output if "SAIL-DG-BF16-HIT" in m]
+        # First 20 logged hits plus the 500th, despite 30 quiet hits before them.
+        self.assertEqual(len(markers), 21)
+        stats = unquant._ppu_bf16_dense_stats()
+        self.assertEqual(stats["hit"], 530)
+        self.assertEqual(stats["logged_hit"], 500)
+
+
+class TestDsv41IndexerWeightsProjRoute(CustomTestCase):
+    @staticmethod
+    def _route(
+        *,
+        ppu=True,
+        flag=True,
+        jit=True,
+        backend="auto",
+        batch_invariant=False,
+        compiling=False,
+        dtype=torch.bfloat16,
+    ):
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+
+        class _FakeTensor:
+            is_cuda = True
+            device = "cuda"
+
+            def __init__(self, shape):
+                self.shape = shape
+                self.dtype = dtype
+
+            def dim(self):
+                return len(self.shape)
+
+            def is_contiguous(self):
+                return True
+
+            def data_ptr(self):
+                return 0
+
+        x = _FakeTensor((8, 64))
+        w = _FakeTensor((32, 64))
+        sentinel = object()
+        with (
+            patch.object(dsv41_sparse, "is_sail", return_value=ppu),
+            dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                flag
+            ),
+            patch.object(
+                dsv41_sparse, "get_platform", return_value=SimpleNamespace(device_sm=89)
+            ),
+            patch.object(dsv41_sparse.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", jit),
+            patch.object(
+                dsv41_sparse,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend(backend),
+            ),
+            patch.object(
+                dsv41_sparse,
+                "is_batch_invariant_mode_enabled",
+                return_value=batch_invariant,
+            ),
+            patch.object(torch.compiler, "is_compiling", return_value=compiling),
+            patch.object(
+                dsv41_sparse,
+                "_ppu_bf16_dense_linear",
+                return_value=sentinel,
+            ) as shared,
+        ):
+            got = dsv41_sparse._sail_deepgemm_bf16_linear(x, w)
+        return got, shared
+
+    def test_routes_eligible_inputs_through_shared_helper(self):
+        got, shared = self._route()
+        self.assertIs(got, shared.return_value)
+        shared.assert_called_once()
+        # The default-on indexer route bounds cold-cache warmup and must not
+        # spam SAIL-DG-BF16-HIT markers.
+        self.assertEqual(
+            shared.call_args.kwargs, {"indexer_weights": True, "log_hits": False}
+        )
+
+    def test_flag_defaults_to_sail(self):
+        from sglang.srt.environ import _default_sail
+
+        self.assertIs(
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.default,
+            _default_sail,
+        )
+
+    def test_rejects_explicit_opt_outs_and_guards(self):
+        for kwargs in (
+            dict(ppu=False),
+            dict(flag=False),
+            dict(jit=False),
+            dict(backend="torch"),
+            dict(batch_invariant=True),
+            dict(compiling=True),
+            dict(dtype=torch.float16),
+        ):
+            with self.subTest(**kwargs):
+                got, shared = self._route(**kwargs)
+                self.assertIsNone(got)
+                shared.assert_not_called()
+
+    def test_indexer_opt_out_holds_under_generic_dense_switch(self):
+        # SGLANG_SAIL_DEEPGEMM_DENSE_BF16=1 must not re-route the indexer
+        # weights_proj when its dedicated flag is 0: the rollback promise is
+        # projection-only, and other dense layers keep the DeepGEMM route.
+        x = torch.zeros(8, 64, dtype=torch.bfloat16)
+        weight = torch.zeros(32, 64, dtype=torch.bfloat16)
+        proj = SimpleNamespace(weight=weight, _dsv41_indexer_weights_proj=True)
+        other = SimpleNamespace(weight=weight)
+        method = unquant.UnquantizedLinearMethod()
+        sentinel = object()
+        fallback_before = unquant._ppu_bf16_dense_stats()["fallback"]
+        with (
+            unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(True),
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(False),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=sentinel
+            ) as dense,
+        ):
+            got_proj = method.apply(proj, x)
+            got_other = method.apply(other, x)
+        self.assertIs(got_other, sentinel)
+        dense.assert_called_once()
+        torch.testing.assert_close(got_proj, F.linear(x, weight))
+        # A deliberate opt-out is not a kernel fallback.
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["fallback"], fallback_before)
+
+    def test_head_weights_raw_keeps_lora_wrapper_forward(self):
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        fast_out, wrapped_out = object(), object()
+
+        class _LoraWrapped(ReplicatedLinear):
+            def forward(self, x):
+                return wrapped_out, None
+
+        x = SimpleNamespace(shape=(8, 64))
+        for proj, expected in (
+            (ReplicatedLinear(64, 32, bias=False), fast_out),
+            (_LoraWrapped(64, 32, bias=False), wrapped_out),
+        ):
+            indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+            with (
+                patch.object(dsv41_sparse, "is_sail", return_value=True),
+                dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                    True
+                ),
+                patch.object(
+                    dsv41_sparse,
+                    "get_platform",
+                    return_value=SimpleNamespace(device_sm=89),
+                ),
+                patch.object(
+                    dsv41_sparse, "_sail_deepgemm_bf16_linear", return_value=fast_out
+                ) as fast,
+            ):
+                got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+            self.assertIs(got, expected)
+            if expected is fast_out:
+                fast.assert_called_once_with(x, proj.weight)
+            else:
+                fast.assert_not_called()
+
+    def test_head_weights_raw_observation_guard(self):
+        from torch.nn.modules import module as torch_module
+
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers import linear as linear_layers
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        x = torch.zeros(8, 64)
+        # An exact ReplicatedLinear instance with a mocked forward: a subclass
+        # would fail the type check before the guard, making every case vacuous.
+        proj = ReplicatedLinear(64, 32, bias=False)
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        fast_out = object()
+        base = torch.ones(8, 32)
+
+        def _call():
+            with (
+                patch.object(dsv41_sparse, "is_sail", return_value=True),
+                dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                    True
+                ),
+                patch.object(
+                    dsv41_sparse,
+                    "get_platform",
+                    return_value=SimpleNamespace(device_sm=89),
+                ),
+                patch.object(
+                    dsv41_sparse, "_sail_deepgemm_bf16_linear", return_value=fast_out
+                ) as fast,
+            ):
+                got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+            return got, fast
+
+        # Unobserved: the raw-weight fast path runs and forward is never called.
+        with patch.object(
+            proj, "forward", side_effect=AssertionError("unexpected module call")
+        ) as fwd:
+            got, fast = _call()
+        self.assertIs(got, fast_out)
+        fast.assert_called_once_with(x, proj.weight)
+        fwd.assert_not_called()
+
+        @contextmanager
+        def _registered(register, hook):
+            handle = register(hook)
+            try:
+                yield
+            finally:
+                handle.remove()
+
+        def _assert_module_call(ctx, expect):
+            with ctx, patch.object(proj, "forward", return_value=(base, None)) as fwd:
+                got, fast = _call()
+            fast.assert_not_called()
+            fwd.assert_called_once()
+            self.assertTrue(torch.all(got == expect))
+
+        # Per-module hooks run and their output edits survive.
+        _assert_module_call(
+            _registered(
+                proj.register_forward_hook,
+                lambda m, args, out: (out[0] + 1.0, out[1]),
+            ),
+            2.0,
+        )
+        _assert_module_call(
+            _registered(proj.register_forward_pre_hook, lambda m, args: None), 1.0
+        )
+        # Global hook registries observe every module call too.
+        _assert_module_call(
+            _registered(
+                torch_module.register_module_forward_hook,
+                lambda m, args, out: (out[0] + 1.0, out[1]),
+            ),
+            2.0,
+        )
+        _assert_module_call(
+            _registered(
+                torch_module.register_module_forward_pre_hook, lambda m, args: None
+            ),
+            1.0,
+        )
+        _assert_module_call(
+            _registered(
+                lambda h: torch_module.register_module_forward_hook(
+                    h, with_kwargs=True
+                ),
+                lambda m, args, kwargs, out: (out[0] + 1.0, out[1]),
+            ),
+            2.0,
+        )
+        _assert_module_call(
+            _registered(
+                lambda h: torch_module.register_module_forward_hook(
+                    h, always_call=True
+                ),
+                lambda m, args, out: (out[0] + 1.0, out[1]),
+            ),
+            2.0,
+        )
+        # Profiler and NVTX instrumentation also require the module call.
+        _assert_module_call(
+            patch.object(torch.autograd, "_profiler_enabled", return_value=True), 1.0
+        )
+        _assert_module_call(
+            patch.object(
+                dsv41_sparse.envs.SGLANG_PROFILE_NVTX, "get", return_value=True
+            ),
+            1.0,
+        )
+        _assert_module_call(
+            patch.object(linear_layers, "SGLANG_PROFILE_NVTX", True), 1.0
+        )
+
+    def test_head_weights_raw_compiling_skips_observation_guard(self):
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        proj = ReplicatedLinear(64, 32, bias=False)
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        x = torch.zeros(8, 64)
+        module_out = (torch.ones(8, 32), None)
+        # Under compilation the guard itself must not run: _profiler_enabled()
+        # graph-breaks under Dynamo (and fails fullgraph=True), so compiling
+        # forwards must take the plain module call without touching either.
+        with (
+            patch.object(torch.compiler, "is_compiling", return_value=True),
+            patch.object(
+                dsv41_sparse,
+                "_indexer_weights_deepgemm_eligible",
+                side_effect=AssertionError("eligibility check ran while compiling"),
+            ) as eligible,
+            patch.object(
+                dsv41_sparse,
+                "_weights_proj_observed",
+                side_effect=AssertionError("observation guard ran while compiling"),
+            ) as observed,
+            patch.object(
+                torch.autograd,
+                "_profiler_enabled",
+                side_effect=AssertionError("_profiler_enabled ran while compiling"),
+            ) as profiler,
+            patch.object(
+                dsv41_sparse, "_sail_deepgemm_bf16_linear", return_value=object()
+            ) as fast,
+            patch.object(proj, "forward", return_value=module_out) as fwd,
+        ):
+            got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+        self.assertIs(got, module_out[0])
+        eligible.assert_not_called()
+        observed.assert_not_called()
+        profiler.assert_not_called()
+        fast.assert_not_called()
+        fwd.assert_called_once_with(x)
+
+    def test_head_weights_raw_ineligible_skips_observation_guard(self):
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        proj = ReplicatedLinear(64, 32, bias=False)
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        x = torch.zeros(8, 64)
+        module_out = (torch.ones(8, 32), None)
+        # Non-SAIL devices, explicit opt-outs, and pre-SM89 SAIL parts must
+        # reach the module call without inspecting hook registries, profiler
+        # state, or the raw-weight fast path; a non-SAIL device must not even
+        # read the dedicated flag.
+        for sail, flag, sm in ((False, True, 89), (True, False, 89), (True, True, 80)):
+            with self.subTest(sail=sail, flag=flag, sm=sm):
+                flag_ctx = (
+                    dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                        flag
+                    )
+                    if sail
+                    else patch.object(
+                        dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM,
+                        "get",
+                        side_effect=AssertionError("flag read on non-SAIL"),
+                    )
+                )
+                with (
+                    patch.object(dsv41_sparse, "is_sail", return_value=sail),
+                    flag_ctx,
+                    patch.object(
+                        dsv41_sparse,
+                        "get_platform",
+                        return_value=SimpleNamespace(device_sm=sm),
+                    ),
+                    patch.object(
+                        dsv41_sparse,
+                        "_weights_proj_observed",
+                        side_effect=AssertionError(
+                            "observation guard ran while ineligible"
+                        ),
+                    ) as observed,
+                    patch.object(
+                        dsv41_sparse,
+                        "_sail_deepgemm_bf16_linear",
+                        side_effect=AssertionError("fast path ran while ineligible"),
+                    ) as fast,
+                    patch.object(proj, "forward", return_value=module_out) as fwd,
+                ):
+                    got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+                self.assertIs(got, module_out[0])
+                observed.assert_not_called()
+                fast.assert_not_called()
+                fwd.assert_called_once_with(x)
+
+    def test_observed_module_call_keeps_indexer_deepgemm_under_profiler(self):
+        # An active profiler forces head_weights_raw through the module call;
+        # with the flag on, UnquantizedLinearMethod.apply must keep the same
+        # bounded-warmup indexer DeepGEMM (generic dense switch off), so
+        # profiling measures the same projection. Flag off keeps F.linear.
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        proj = ReplicatedLinear(64, 32, bias=False, params_dtype=torch.bfloat16)
+        # DeepseekV41Indexer.__init__ marks its projection; this test builds
+        # the indexer namespace by hand, so set the marker explicitly.
+        proj._dsv41_indexer_weights_proj = True
+        proj.weight.data.normal_()
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        x = torch.randn(8, 64, dtype=torch.bfloat16)
+        deepgemm_out = torch.ones(8, 32, dtype=torch.bfloat16)
+
+        def _call(flag):
+            with (
+                patch.object(dsv41_sparse, "is_sail", return_value=True),
+                dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                    flag
+                ),
+                patch.object(
+                    dsv41_sparse,
+                    "get_platform",
+                    return_value=SimpleNamespace(device_sm=89),
+                ),
+                unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(False),
+                patch.object(torch.autograd, "_profiler_enabled", return_value=True),
+                patch.object(unquant, "_is_ppu", True),
+                patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+                patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(
+                    unquant,
+                    "get_bf16_gemm_backend",
+                    return_value=unquant.Bf16GemmBackend.AUTO,
+                ),
+                patch.object(
+                    unquant, "is_batch_invariant_mode_enabled", return_value=False
+                ),
+                patch.object(torch.Tensor, "is_cuda", True),
+                patch.object(
+                    unquant, "_ppu_bf16_dense_linear", return_value=deepgemm_out
+                ) as dense,
+                patch.object(dsv41_sparse, "_sail_deepgemm_bf16_linear") as fast,
+            ):
+                got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+            return got, dense, fast
+
+        got, dense, fast = _call(True)
+        self.assertIs(got, deepgemm_out)
+        fast.assert_not_called()
+        dense.assert_called_once()
+        self.assertIs(dense.call_args.args[0], x)
+        self.assertIs(dense.call_args.args[1], proj.weight)
+        self.assertEqual(
+            dense.call_args.kwargs,
+            {"decode_only": False, "indexer_weights": True, "log_hits": False},
+        )
+
+        got, dense, fast = _call(False)
+        fast.assert_not_called()
+        dense.assert_not_called()
+        torch.testing.assert_close(got, F.linear(x, proj.weight), rtol=0, atol=0)
+
+    def test_indexer_opt_in_respects_platform_and_mode_guards(self):
+        x = torch.zeros(8, 64, dtype=torch.bfloat16)
+        weight = torch.zeros(32, 64, dtype=torch.bfloat16)
+        proj = SimpleNamespace(weight=weight, _dsv41_indexer_weights_proj=True)
+        method = unquant.UnquantizedLinearMethod()
+        for kwargs in (
+            dict(ppu=False),
+            dict(sm=80),
+            dict(flag=False),
+            dict(jit=False),
+            dict(backend="torch"),
+            dict(batch_invariant=True),
+            dict(compiling=True),
+        ):
+            with self.subTest(**kwargs):
+                with (
+                    unquant.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                        kwargs.get("flag", True)
+                    ),
+                    unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(False),
+                    patch.object(unquant, "_is_ppu", kwargs.get("ppu", True)),
+                    patch.object(
+                        unquant, "_PPU_BF16_DENSE_DEVICE_SM", kwargs.get("sm", 89)
+                    ),
+                    patch.object(
+                        unquant.deep_gemm_wrapper,
+                        "ENABLE_JIT_DEEPGEMM",
+                        kwargs.get("jit", True),
+                    ),
+                    patch.object(
+                        unquant,
+                        "get_bf16_gemm_backend",
+                        return_value=unquant.Bf16GemmBackend(
+                            kwargs.get("backend", "auto")
+                        ),
+                    ),
+                    patch.object(
+                        unquant,
+                        "is_batch_invariant_mode_enabled",
+                        return_value=kwargs.get("batch_invariant", False),
+                    ),
+                    patch.object(
+                        torch.compiler,
+                        "is_compiling",
+                        return_value=kwargs.get("compiling", False),
+                    ),
+                    patch.object(torch.Tensor, "is_cuda", True),
+                    patch.object(unquant, "_ppu_bf16_dense_linear") as dense,
+                ):
+                    got = method.apply(proj, x)
+                dense.assert_not_called()
+                torch.testing.assert_close(got, F.linear(x, weight), rtol=0, atol=0)
+
+    def test_indexer_flag_on_uses_bounded_warmup_under_generic_switch(self):
+        # With both switches on, the marked projection keeps the same
+        # bounded-warmup quiet kernel as its raw-weight fast path, while
+        # unmarked dense layers keep the generic logged kernel.
+        x = torch.zeros(8, 64, dtype=torch.bfloat16)
+        weight = torch.zeros(32, 64, dtype=torch.bfloat16)
+        proj = SimpleNamespace(weight=weight, _dsv41_indexer_weights_proj=True)
+        other = SimpleNamespace(weight=weight)
+        method = unquant.UnquantizedLinearMethod()
+        sentinel = object()
+        with (
+            unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(True),
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(True),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=sentinel
+            ) as dense,
+        ):
+            self.assertIs(method.apply(proj, x), sentinel)
+            self.assertEqual(
+                dense.call_args.kwargs,
+                {"decode_only": False, "indexer_weights": True, "log_hits": False},
+            )
+            self.assertIs(method.apply(other, x), sentinel)
+            self.assertEqual(
+                dense.call_args.kwargs,
+                {"decode_only": False, "indexer_weights": False, "log_hits": True},
+            )
+        self.assertEqual(dense.call_count, 2)
+
+    def test_indexer_backend_opt_out_holds_under_generic_dense_switch(self):
+        # --bf16-gemm-backend=torch disables the indexer's own DeepGEMM guard;
+        # with both switches on, the generic dense arm must not re-route the
+        # marked projection (its own guards are authoritative), while unmarked
+        # dense layers keep the generic route.
+        x = torch.zeros(8, 64, dtype=torch.bfloat16)
+        weight = torch.zeros(32, 64, dtype=torch.bfloat16)
+        proj = SimpleNamespace(weight=weight, _dsv41_indexer_weights_proj=True)
+        other = SimpleNamespace(weight=weight)
+        method = unquant.UnquantizedLinearMethod()
+        sentinel = object()
+        fallback_before = unquant._ppu_bf16_dense_stats()["fallback"]
+        with (
+            unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(True),
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(True),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend("torch"),
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=sentinel
+            ) as dense,
+        ):
+            got_proj = method.apply(proj, x)
+            got_other = method.apply(other, x)
+        torch.testing.assert_close(got_proj, F.linear(x, weight), rtol=0, atol=0)
+        self.assertIs(got_other, sentinel)
+        dense.assert_called_once()
+        # A deliberate backend opt-out is not a kernel fallback.
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["fallback"], fallback_before)
+
+    def test_head_weights_raw_keeps_debug_wrapped_quant_apply(self):
+        # Kernel API logging wraps quant_method.apply on the instance; the
+        # raw-weight fast path must keep the module call so the wrapper's logs
+        # and crash dumps still see the projection, and the wrapped apply must
+        # still select the same indexer DeepGEMM route.
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.kernels import kernel_api_logging
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        proj = ReplicatedLinear(64, 32, bias=False, params_dtype=torch.bfloat16)
+        proj._dsv41_indexer_weights_proj = True
+        proj.weight.data.normal_()
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        x = torch.randn(8, 64, dtype=torch.bfloat16)
+        deepgemm_out = torch.ones(8, 32, dtype=torch.bfloat16)
+
+        with (
+            patch.object(kernel_api_logging, "_KERNEL_API_LOG_LEVEL", 1),
+            patch.object(dsv41_sparse, "is_sail", return_value=True),
+            dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                True
+            ),
+            patch.object(
+                dsv41_sparse,
+                "get_platform",
+                return_value=SimpleNamespace(device_sm=89),
+            ),
+            patch.object(dsv41_sparse, "_sail_deepgemm_bf16_linear") as fast,
+        ):
+            kernel_api_logging.wrap_method_with_debug_kernel_once(
+                proj.quant_method,
+                "apply",
+                op_name="sglang.quant_method.UnquantizedLinearMethod.apply",
+            )
+            self.assertTrue(
+                getattr(proj.quant_method.apply, "_debug_kernel_wrapped", False)
+            )
+
+            # Guard detection: the real wrapper logs the module-call apply on
+            # CPU instead of the raw-weight fast path silently skipping it.
+            with self.assertLogs(kernel_api_logging._logger, level="DEBUG") as logs:
+                got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+            fast.assert_not_called()
+            self.assertTrue(
+                any("UnquantizedLinearMethod.apply" in m for m in logs.output)
+            )
+            torch.testing.assert_close(got, F.linear(x, proj.weight), rtol=0, atol=0)
+
+            # Same GEMM: on eligible SAIL the wrapped apply still hits the
+            # bounded-warmup indexer DeepGEMM route.
+            with (
+                unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(False),
+                patch.object(unquant, "_is_ppu", True),
+                patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+                patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(
+                    unquant,
+                    "get_bf16_gemm_backend",
+                    return_value=unquant.Bf16GemmBackend.AUTO,
+                ),
+                patch.object(
+                    unquant, "is_batch_invariant_mode_enabled", return_value=False
+                ),
+                patch.object(torch.Tensor, "is_cuda", True),
+                patch.object(
+                    unquant, "_ppu_bf16_dense_linear", return_value=deepgemm_out
+                ) as dense,
+            ):
+                got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+            self.assertIs(got, deepgemm_out)
+            fast.assert_not_called()
+            dense.assert_called_once()
+            self.assertEqual(
+                dense.call_args.kwargs,
+                {"decode_only": False, "indexer_weights": True, "log_hits": False},
+            )
+
+    @staticmethod
+    def _unaligned_bf16_view(rows, cols):
+        # A contiguous BF16 view whose base pointer is not 16-byte aligned.
+        base = torch.randn(rows * cols + 8, dtype=torch.bfloat16)
+        for off in range(1, 9):
+            view = base[off : off + rows * cols].view(rows, cols)
+            if view.data_ptr() % 16 != 0:
+                assert view.is_contiguous()
+                return view
+        raise AssertionError("could not build an unaligned contiguous view")
+
+    def test_unaligned_view_declined_by_fast_path_falls_back_in_apply(self):
+        # The raw-weight path declines a contiguous view with an unaligned
+        # base pointer; the subsequent module call must fall back to F.linear
+        # instead of routing the same input back into the DeepGEMM kernel.
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        proj = ReplicatedLinear(64, 32, bias=False, params_dtype=torch.bfloat16)
+        proj._dsv41_indexer_weights_proj = True
+        proj.weight.data.normal_()
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        x = self._unaligned_bf16_view(8, 64)
+        deepgemm_out = torch.ones(8, 32, dtype=torch.bfloat16)
+        with (
+            patch.object(dsv41_sparse, "is_sail", return_value=True),
+            dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                True
+            ),
+            unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(False),
+            patch.object(
+                dsv41_sparse,
+                "get_platform",
+                return_value=SimpleNamespace(device_sm=89),
+            ),
+            patch.object(dsv41_sparse.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                dsv41_sparse,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                dsv41_sparse, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=deepgemm_out
+            ) as dense_apply,
+            patch.object(
+                dsv41_sparse, "_ppu_bf16_dense_linear", return_value=deepgemm_out
+            ) as dense_fast,
+        ):
+            got = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x)
+        dense_fast.assert_not_called()
+        dense_apply.assert_not_called()
+        torch.testing.assert_close(got, F.linear(x, proj.weight), rtol=0, atol=0)
+
+    def test_hook_forced_apply_respects_pointer_alignment(self):
+        # A forward hook forces the module call; unaligned inputs must still
+        # fall back to F.linear there, while aligned inputs hit DeepGEMM.
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        proj = ReplicatedLinear(64, 32, bias=False, params_dtype=torch.bfloat16)
+        proj._dsv41_indexer_weights_proj = True
+        proj.weight.data.normal_()
+        indexer = SimpleNamespace(weights_proj=proj, weights_proj_small_max_m=0)
+        x_bad = self._unaligned_bf16_view(8, 64)
+        x_ok = torch.randn(8, 64, dtype=torch.bfloat16)
+        self.assertEqual(x_ok.data_ptr() % 16, 0)
+        deepgemm_out = torch.ones(8, 32, dtype=torch.bfloat16)
+        hook_calls = []
+        handle = proj.register_forward_hook(
+            lambda m, args, out: hook_calls.append(None)
+        )
+        try:
+            with (
+                patch.object(dsv41_sparse, "is_sail", return_value=True),
+                dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(
+                    True
+                ),
+                unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(False),
+                patch.object(
+                    dsv41_sparse,
+                    "get_platform",
+                    return_value=SimpleNamespace(device_sm=89),
+                ),
+                patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(
+                    unquant,
+                    "get_bf16_gemm_backend",
+                    return_value=unquant.Bf16GemmBackend.AUTO,
+                ),
+                patch.object(
+                    unquant, "is_batch_invariant_mode_enabled", return_value=False
+                ),
+                patch.object(unquant, "_is_ppu", True),
+                patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+                patch.object(torch.Tensor, "is_cuda", True),
+                patch.object(
+                    unquant, "_ppu_bf16_dense_linear", return_value=deepgemm_out
+                ) as dense,
+            ):
+                got_bad = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(
+                    indexer, x_bad
+                )
+                dense.assert_not_called()
+                got_ok = dsv41_sparse.DeepseekV41Indexer.head_weights_raw(indexer, x_ok)
+            torch.testing.assert_close(
+                got_bad, F.linear(x_bad, proj.weight), rtol=0, atol=0
+            )
+            self.assertIs(got_ok, deepgemm_out)
+            dense.assert_called_once()
+            self.assertIs(dense.call_args.args[0], x_ok)
+            self.assertEqual(
+                dense.call_args.kwargs,
+                {"decode_only": False, "indexer_weights": True, "log_hits": False},
+            )
+            self.assertEqual(len(hook_calls), 2)
+        finally:
+            handle.remove()
+
+    def test_unaligned_weight_falls_back_in_apply(self):
+        x = torch.randn(8, 64, dtype=torch.bfloat16)
+        weight = self._unaligned_bf16_view(32, 64)
+        proj = SimpleNamespace(weight=weight, _dsv41_indexer_weights_proj=True)
+        method = unquant.UnquantizedLinearMethod()
+        with (
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.override(True),
+            unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(False),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(unquant, "_ppu_bf16_dense_linear") as dense,
+        ):
+            got = method.apply(proj, x)
+        dense.assert_not_called()
+        torch.testing.assert_close(got, F.linear(x, weight), rtol=0, atol=0)
+
+    def test_indexer_route_uses_bounded_warmup_kernel(self):
+        kernel = Mock(side_effect=lambda lhs, rhs, out: out.fill_(1.0))
+        generic = Mock()
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        saved = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, logged_hit=0, fallback=0, error=0)
+        try:
+            with (
+                patch.object(unquant, "_ppu_indexer_weights_gemm_nt_bf16", kernel),
+                patch.object(unquant, "_ppu_gemm_nt_bf16", generic),
+            ):
+                out = unquant._ppu_bf16_dense_linear(
+                    x, weight, indexer_weights=True, log_hits=False
+                )
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved)
+        kernel.assert_called_once()
+        generic.assert_not_called()
+        self.assertEqual(out.shape, (4, 32))
+        self.assertTrue(torch.all(out == 1.0))
+
+    def test_indexer_op_warmup_list_is_bounded_to_configured_sizes(self):
+        schedule = SimpleNamespace(
+            max_running_requests=32,
+            chunked_prefill_size=4096,
+            max_prefill_tokens=16384,
+        )
+        graph = SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8),
+                prefill=SimpleNamespace(bs=[512, 1024], max_bs=1024),
+            )
+        )
+        with (
+            patch.object(unquant, "get_schedule", return_value=schedule),
+            patch.object(
+                unquant, "get_exec", return_value=SimpleNamespace(graph=graph)
+            ),
+            patch(
+                "sglang.srt.runtime_context.max_decode_batch_tokens",
+                return_value=64,
+            ),
+            patch.object(unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16bf16") as gemm,
+        ):
+            # Bypass the CUDA-only custom-op dispatcher for this CPU test.
+            unquant._ppu_indexer_weights_gemm_nt_bf16.__wrapped__(
+                torch.zeros(2, 4), torch.zeros(3, 4), torch.zeros(2, 3)
+            )
+        gemm.assert_called_once()
+        # Configured serving/capture sizes only, never the generic 16K sweep.
+        self.assertEqual(
+            gemm.call_args.kwargs["warmup_m_list"],
+            (1, 2, 4, 8, 32, 64, 512, 1024, 4096, 16384),
+        )
 
 
 class TestPpuBf16DenseWarmupExecutor(CustomTestCase):
@@ -370,7 +1283,7 @@ class TestPpuEngramWkvRoute(CustomTestCase):
                 return_value=64,
             ),
         ):
-            rows = unquant._engram_wkv_warmup_m_list()
+            rows = unquant._bounded_gemm_warmup_m_list()
         self.assertEqual(rows, (1, 2, 4, 8, 32, 64, 512, 1024, 4096, 16384))
 
     def test_engram_route_uses_bounded_warmup_kernel(self):
@@ -383,7 +1296,7 @@ class TestPpuEngramWkvRoute(CustomTestCase):
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         weight = torch.randn(32, 64, dtype=torch.bfloat16)
         saved = dict(unquant._ppu_bf16_dense_stats())
-        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        unquant._ppu_bf16_dense_stats().update(hit=0, logged_hit=0, fallback=0, error=0)
         try:
             with patch.object(unquant, "_ppu_engram_wkv_gemm_nt_bf16", kernel):
                 out = unquant._ppu_bf16_dense_linear(x, weight, engram_wkv=True)
@@ -396,7 +1309,7 @@ class TestPpuEngramWkvRoute(CustomTestCase):
 
     def test_engram_wkv_op_passes_bounded_warmup_list(self):
         with (
-            patch.object(unquant, "_engram_wkv_warmup_m_list", return_value=(1, 32)),
+            patch.object(unquant, "_bounded_gemm_warmup_m_list", return_value=(1, 32)),
             patch.object(unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16bf16") as gemm,
         ):
             # Bypass the CUDA-only custom-op dispatcher for this CPU test.

@@ -200,7 +200,7 @@ def _index_q_inputs(tokens: int, heads: int, kind: str, gen: torch.Generator):
 def test_index_q_rope_pack_prefill_matches_decode_kernel(kind, pos_dtype) -> None:
     """Calls of >= 8192 (token, head) rows take the one-thread-per-fp4-block kernel
     on SM100-family GPUs; 128-token calls keep the warp-per-row kernel. Both must
-    write the same bytes."""
+    write the same bytes, for fp32 and bf16 head weights alike."""
     from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
         index_q_rope_pack_weights,
     )
@@ -212,15 +212,31 @@ def test_index_q_rope_pack_prefill_matches_decode_kernel(kind, pos_dtype) -> Non
     x, positions, head_weights = _index_q_inputs(tokens, heads, kind, gen)
     positions = positions.to(pos_dtype)
 
-    def call(rows: slice):
+    def call(rows: slice, weights_dtype):
         return index_q_rope_pack_weights(
-            x[rows], freqs, positions[rows], head_weights[rows], 0.0625
+            x[rows],
+            freqs,
+            positions[rows],
+            head_weights[rows],
+            0.0625,
+            weights_dtype=weights_dtype,
         )
 
-    whole = call(slice(None))
-    parts = [call(slice(i, i + 128)) for i in range(0, tokens, 128)]
-    for j, name in enumerate(("payload", "scale", "weights")):
-        assert torch.equal(whole[j], torch.cat([p[j] for p in parts])), name
+    fp32_whole = call(slice(None), torch.float32)
+    bf16_whole = call(slice(None), torch.bfloat16)
+    for dtype, whole in ((torch.float32, fp32_whole), (torch.bfloat16, bf16_whole)):
+        parts = [call(slice(i, i + 128), dtype) for i in range(0, tokens, 128)]
+        assert whole[2].dtype == dtype
+        for j, name in enumerate(("payload", "scale", "weights")):
+            assert torch.equal(whole[j], torch.cat([p[j] for p in parts])), (
+                name,
+                dtype,
+            )
+    # The bf16 weights are the fp32 result rounded, and the quantized bytes do
+    # not depend on the weights dtype.
+    assert torch.equal(bf16_whole[2], fp32_whole[2].to(torch.bfloat16))
+    assert torch.equal(bf16_whole[0], fp32_whole[0])
+    assert torch.equal(bf16_whole[1], fp32_whole[1])
 
 
 @pytest.mark.skipif(_is_xpu, reason="The fused FP4 Q path requires CUDA")

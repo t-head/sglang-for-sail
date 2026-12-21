@@ -47,6 +47,7 @@ struct IndexQParams {
   // the same (token, head) rows.
   const bf16_t* __restrict__ head_weights;  // [num_tokens * heads] bf16, or nullptr
   float* __restrict__ weights_out;          // [num_tokens * heads] fp32, or nullptr
+  bf16_t* __restrict__ weights_out_bf16;    // [num_tokens * heads] bf16, or nullptr
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
@@ -331,7 +332,11 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
     // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
     if (lane == 0) {
       const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
+      const auto w_bf16 = cast<bf16_t>(w);
+      if (params.weights_out_bf16 != nullptr)
+        params.weights_out_bf16[row] = w_bf16;
+      else
+        params.weights_out[row] = cast<float>(w_bf16);
     }
   }
 }
@@ -473,11 +478,134 @@ __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(cons
     // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
     if (blk == 0) {
       const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
+      const auto w_bf16 = cast<bf16_t>(w);
+      if (params.weights_out_bf16 != nullptr)
+        params.weights_out_bf16[row] = w_bf16;
+      else
+        params.weights_out[row] = cast<float>(w_bf16);
     }
   }
 }
 #endif  // !USE_ROCM && !__HGGCCC__
+
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+/// Threads per CTA of the SAIL block kernel: 64 (token, head) rows.
+constexpr uint32_t kIndexQBlockThreads = 256;
+
+SGL_DEVICE float index_block_absmax_sail(const float (&v)[deepseek_v4::fp4::kBlockSize]) {
+  float m = 0.0f;
+#pragma unroll
+  for (int i = 0; i < deepseek_v4::fp4::kBlockSize; ++i)
+    m = fmaxf(m, fabsf(v[i]));
+  return m;
+}
+
+/// SAIL (PPU sm89+) specialization of `index_q_block_kernel`: one thread owns
+/// one 32-element fp4 block, using 16-byte vector loads and the exact PPU
+/// pack/rotation order of `index_rope_quant_pack`.
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
+__global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(const IndexQParams params) {
+  using namespace device;
+  namespace fp4 = deepseek_v4::fp4;
+
+  static_assert(kHeadDim == 128 && kRopeDim == 64, "the block split assumes a 64 + 64 (RoPE tail) row");
+  constexpr uint32_t kBlock = fp4::kBlockSize;
+  constexpr uint32_t kBlocksPerRow = kHeadDim / kBlock;
+  constexpr uint32_t kRopeBlock = (kHeadDim - kRopeDim) / kBlock;
+  constexpr uint32_t kHalf = kIndexQBlockThreads / 2;
+  static_assert(kBlocksPerRow == 2 * kRopeBlock, "each half of the CTA owns two blocks per row");
+
+  const bool rope = threadIdx.x >= kHalf;
+  const auto t = threadIdx.x % kHalf;
+  const auto row = blockIdx.x * (kIndexQBlockThreads / kBlocksPerRow) + t / kRopeBlock;
+  const auto blk = (rope ? kRopeBlock : 0) + t % kRopeBlock;
+  if (row >= params.num_rows) return;
+
+  const auto token = row / params.heads;
+  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[token]);
+  PDLWaitPrimary<kUsePDL>();
+
+  using vec_t = AlignedVector<uint32_t, 4>;  // 16 bytes = 8 bf16
+  const auto* in =
+      params.input + static_cast<int64_t>(row) * kHeadDim + token * params.input_token_padding + blk * kBlock;
+  vec_t raw[kBlock / 8];
+#pragma unroll
+  for (uint32_t i = 0; i < kBlock / 8; ++i)
+    raw[i].load(in, i);
+
+  float v[kBlock];
+#pragma unroll
+  for (uint32_t i = 0; i < kBlock / 8; ++i) {
+#pragma unroll
+    for (uint32_t w = 0; w < 4; ++w) {
+      const bf16x2_t pair = *reinterpret_cast<const bf16x2_t*>(&raw[i][w]);
+      const auto f = cast<fp32x2_t>(pair);
+      v[2 * (i * 4 + w)] = f.x;
+      v[2 * (i * 4 + w) + 1] = f.y;
+    }
+  }
+
+  if (rope) {
+    using freq_vec_t = AlignedVector<float, 4>;  // 16 bytes = 4 floats
+    const auto* fptr = params.freqs_cis + position * kRopeDim + (blk - kRopeBlock) * kBlock;
+    freq_vec_t fv[kBlock / 4];
+#pragma unroll
+    for (uint32_t i = 0; i < kBlock / 4; ++i)
+      fv[i].load(fptr, i);
+#pragma unroll
+    for (uint32_t j = 0; j < kBlock / 2; ++j) {
+      const float x = v[2 * j], y = v[2 * j + 1];
+      const float fx = fv[(2 * j) / 4][(2 * j) % 4];
+      const float fy = fv[(2 * j + 1) / 4][(2 * j + 1) % 4];
+      const auto rotated = cast<fp32x2_t>(cast<bf16x2_t>(fp32x2_t{x * fx - y * fy, x * fy + y * fx}));
+      v[2 * j] = rotated.x;
+      v[2 * j + 1] = rotated.y;
+    }
+  }
+
+  // Stage 1: fake quantization to the e2m1 grid (PPU instruction path).
+  const auto [scale, inv_scale] = fp4::block_scale(index_block_absmax_sail(v));
+#pragma unroll
+  for (uint32_t i = 0; i < kBlock; i += 2) {
+    const auto code =
+        index_q_pack_e2m1(fp32x2_t{__fmaf_rn(v[i], inv_scale, 0.0f), __fmaf_rn(v[i + 1], inv_scale, 0.0f)});
+    const fp32x2_t q{fp4::e2m1_value(code) * scale, fp4::e2m1_value(code >> 4) * scale};
+    v[i] = q.x;
+    v[i + 1] = q.y;
+  }
+
+  // Stage 2: packer scale (floor 1e-4 after /6) and final nibble packing.
+  const auto exponent = index_pack_exponent(index_block_absmax_sail(v));
+  const auto inv_scale2 = deepseek_v4::fp8::inv_scale_ue8m0(static_cast<int32_t>(exponent));
+  using out_vec_t = AlignedVector<uint32_t, 4>;  // 16 payload bytes = one block
+  out_vec_t out;
+#pragma unroll
+  for (uint32_t w = 0; w < 4; ++w) {
+    uint32_t word = 0;
+#pragma unroll
+    for (uint32_t b = 0; b < 4; ++b) {
+      const uint32_t i = (w * 4 + b) * 2;
+      const auto code = index_q_pack_e2m1(fp32x2_t{v[i] * inv_scale2, v[i + 1] * inv_scale2});
+      word |= (static_cast<uint32_t>(code) & 0xFFu) << (b * 8);
+    }
+    out[w] = clear_negative_zero(word);
+  }
+  out.store(params.payload + static_cast<int64_t>(row) * (kHeadDim / 2) + blk * (kBlock / 2));
+  reinterpret_cast<uint8_t*>(params.scale)[static_cast<int64_t>(row) * kBlocksPerRow + blk] =
+      static_cast<uint8_t>(exponent);
+
+  if constexpr (kWeights) {
+    if (blk == 0) {
+      const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
+      const auto w_bf16 = cast<bf16_t>(w);
+      if (params.weights_out_bf16 != nullptr)
+        params.weights_out_bf16[row] = w_bf16;
+      else
+        params.weights_out[row] = cast<float>(w_bf16);
+    }
+  }
+}
+#endif  // SGL_SAIL_DSV4_INDEX_Q_BUILD
 
 /// \brief Host side of `index_k_kernel`.
 template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, uint32_t kRatio, bool kUsePDL>
@@ -553,6 +681,13 @@ struct IndexQKernel {
   /// prefill chunks, and decode / verify batches that reach it (e.g. 64 requests x
   /// 4-token verify x 32 heads). Smaller batches keep the warp-per-row kernel.
   static constexpr uint32_t kBlockKernelMinRows = 8192;
+#elif defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+  template <typename PosT, bool kWeights>
+  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
+  /// (token, head) rows from which SAIL sm89+ takes `index_q_block_kernel`:
+  /// long prefill chunks. Same crossover as the SM100 branch above; smaller
+  /// batches keep the warp-per-row kernel.
+  static constexpr uint32_t kBlockKernelMinRows = 8192;
 #endif
 
   /// \param input `[num_tokens, heads, kHeadDim]` bf16, `wq_b(q_lora)`.
@@ -562,8 +697,9 @@ struct IndexQKernel {
   /// \param scale `[num_tokens * heads]` int32, the four ue8m0 block exponents
   ///        packed little-endian.
   /// \param head_weights `[num_tokens, heads]` bf16, the raw `weights_proj(x)`.
-  /// \param weights_out `[num_tokens, heads]` fp32, receives
-  ///        `float(bf16(head_weights * weight_scale))`, i.e. `head_weights(x).float()`.
+  /// \param weights_out `[num_tokens, heads]` fp32 or bf16, receives
+  ///        `bf16(head_weights * weight_scale)` (widened to fp32 for an fp32
+  ///        output), i.e. `head_weights(x)` in the output dtype.
   /// \param weight_scale `softmax_scale * heads^-0.5`, applied in fp32.
   static void run_index_q_weights(
       const tvm::ffi::TensorView input,
@@ -619,9 +755,12 @@ struct IndexQKernel {
     TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(scale);
     const auto weights = head_weights.has_value();
     RuntimeCheck(weights == weights_out.has_value(), "head_weights and weights_out come together");
+    auto weights_out_dtype = SymbolicDType{};
+    auto weights_out_bf16 = false;
     if (weights) {
       TensorMatcher({N, H}).with_dtype<bf16_t>().with_device(device_).verify(*head_weights);
-      TensorMatcher({N, H}).with_dtype<fp32_t>().with_device(device_).verify(*weights_out);
+      TensorMatcher({N, H}).with_dtype<fp32_t, bf16_t>(weights_out_dtype).with_device(device_).verify(*weights_out);
+      weights_out_bf16 = weights_out_dtype.is_type<bf16_t>();
     }
     RuntimeCheck(
         R.unwrap() == N.unwrap() * H.unwrap(),
@@ -643,7 +782,8 @@ struct IndexQKernel {
         .payload = static_cast<int8_t*>(payload.data_ptr()),
         .scale = static_cast<int32_t*>(scale.data_ptr()),
         .head_weights = weights ? static_cast<const bf16_t*>(head_weights->data_ptr()) : nullptr,
-        .weights_out = weights ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
+        .weights_out = weights && !weights_out_bf16 ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
+        .weights_out_bf16 = weights && weights_out_bf16 ? static_cast<bf16_t*>(weights_out->data_ptr()) : nullptr,
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),
@@ -659,6 +799,19 @@ struct IndexQKernel {
       TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().ensure_alignment(32).verify(input);
       TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().ensure_alignment(32).verify(freqs_cis);
       TensorMatcher({R, kHeadDim / 2}).with_dtype<int8_t>().ensure_alignment(16).verify(payload);
+      const auto bk = weights ? (i32 ? block_kernel<int32_t, true> : block_kernel<int64_t, true>)
+                              : (i32 ? block_kernel<int32_t, false> : block_kernel<int64_t, false>);
+      constexpr uint32_t kRowsPerCTA = kIndexQBlockThreads / (kHeadDim / deepseek_v4::fp4::kBlockSize);
+      LaunchKernel(div_ceil(num_rows, kRowsPerCTA), kIndexQBlockThreads, device_.unwrap())  //
+          .enable_pdl(kUsePDL)(bk, params);
+      return;
+    }
+#endif
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+    if (num_rows >= kBlockKernelMinRows && token_padding % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(freqs_cis.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(payload.data_ptr()) % 16 == 0) {
       const auto bk = weights ? (i32 ? block_kernel<int32_t, true> : block_kernel<int64_t, true>)
                               : (i32 ? block_kernel<int32_t, false> : block_kernel<int64_t, false>);
       constexpr uint32_t kRowsPerCTA = kIndexQBlockThreads / (kHeadDim / deepseek_v4::fp4::kBlockSize);

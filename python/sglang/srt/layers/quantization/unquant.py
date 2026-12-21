@@ -282,11 +282,12 @@ def _ppu_decode_router_gemm_nt_bf16(
     deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C, warmup_m_list=tuple(range(2, 33)))
 
 
-def _engram_wkv_warmup_m_list() -> tuple[int, ...]:
-    """Configured serving/capture row sizes for the Engram WKV BF16 route.
+def _bounded_gemm_warmup_m_list() -> tuple[int, ...]:
+    """Configured serving/capture row sizes for bounded-warmup BF16 routes
+    (Engram WKV, indexer weights_proj).
 
     The generic dense precompile sweeps every M up to 16K+, which delays the
-    first eligible call even for decode. Bound this route to the configured
+    first eligible call even for decode. Bound these routes to the configured
     decode/verify/prefill sizes; other row counts compile on demand at launch.
     """
     rows = {1}
@@ -326,20 +327,32 @@ def _ppu_engram_wkv_gemm_nt_bf16(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
 ) -> None:
     deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
-        A, B, C, warmup_m_list=_engram_wkv_warmup_m_list()
+        A, B, C, warmup_m_list=_bounded_gemm_warmup_m_list()
+    )
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_indexer_weights_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
+        A, B, C, warmup_m_list=_bounded_gemm_warmup_m_list()
     )
 
 
 # Counters used as evidence for the DeepGEMM bf16 dense route:
-#   hit      - the DeepGEMM kernel was called successfully
-#   fallback - the switch is on but the shape/dtype gate did not match; every
-#              bias-carrying layer lands here by construction
-#              (see _is_k_major_bf16_dense), behaviour is acblas
-#   error    - the kernel raised and we fell back; this is a DEFECT signal and
-#              must be 0 in a validation run
+#   hit        - the DeepGEMM kernel was called successfully
+#   logged_hit - log_hits=True successes only; throttles the SAIL-DG-BF16-HIT
+#                marker so quiet default-on routes cannot swallow it
+#   fallback   - the switch is on but the shape/dtype gate did not match; every
+#                bias-carrying layer lands here by construction
+#                (see _is_k_major_bf16_dense), behaviour is acblas
+#   error      - the kernel raised and we fell back; this is a DEFECT signal and
+#                must be 0 in a validation run
 def _ppu_bf16_dense_stats():
     return get_buffer(
-        "sail_bf16_dense_stats", lambda: {"hit": 0, "fallback": 0, "error": 0}
+        "sail_bf16_dense_stats",
+        lambda: {"hit": 0, "logged_hit": 0, "fallback": 0, "error": 0},
     )
 
 
@@ -349,6 +362,8 @@ def _ppu_bf16_dense_linear(
     *,
     decode_only: bool = False,
     engram_wkv: bool = False,
+    indexer_weights: bool = False,
+    log_hits: bool = True,
 ) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
@@ -366,6 +381,8 @@ def _ppu_bf16_dense_linear(
             _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
         elif engram_wkv:
             _ppu_engram_wkv_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        elif indexer_weights:
+            _ppu_indexer_weights_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
         else:
             _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
     except Exception as exc:  # noqa: BLE001
@@ -394,20 +411,22 @@ def _ppu_bf16_dense_linear(
         exc.__cause__ = None
         exc.__context__ = None
         return F.linear(x, weight)
-    _ppu_bf16_dense_stats()["hit"] += 1
+    stats = _ppu_bf16_dense_stats()
+    stats["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
-    # validation; keep the message and cadence stable.
-    if (
-        _ppu_bf16_dense_stats()["hit"] <= 20
-        or _ppu_bf16_dense_stats()["hit"] % 500 == 0
-    ):
-        logger.warning(
-            "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
-            _ppu_bf16_dense_stats()["hit"],
-            m,
-            weight.shape[0],
-            weight.shape[1],
-        )
+    # validation; keep the message and cadence stable. The cadence counts only
+    # log_hits=True calls so quiet default-on routes (indexer weights_proj)
+    # cannot swallow later markers; n still reports the aggregate hit count.
+    if log_hits:
+        stats["logged_hit"] += 1
+        if stats["logged_hit"] <= 20 or stats["logged_hit"] % 500 == 0:
+            logger.warning(
+                "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
+                stats["hit"],
+                m,
+                weight.shape[0],
+                weight.shape[1],
+            )
     return out.view(*x_shapes[:-1], -1)
 
 
@@ -1332,9 +1351,46 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             and not is_batch_invariant_mode_enabled()
         )
-        if _ppu_bf16_dense_enabled() or layer_opt_in:
+        # The indexer weights_proj is routed only by its own dedicated switch
+        # and guards, never by the generic dense arm: flag off forces F.linear
+        # here even when the generic dense switch is on (the rollback promise
+        # is projection-only, other dense layers are unaffected), and flag on
+        # keeps the bounded-warmup DeepGEMM GEMM even when hooks/profiler
+        # instrumentation force the module call, so profiling measures the
+        # same projection as the raw-weight fast path. When the indexer's own
+        # guards decline (e.g. --bf16-gemm-backend=torch), the generic arm must
+        # not re-route the marked projection either.
+        indexer_marked = getattr(layer, "_dsv41_indexer_weights_proj", False)
+        indexer_opt_in = (
+            indexer_marked
+            and envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.get()
+            and _is_ppu
+            and _PPU_BF16_DENSE_DEVICE_SM >= 89
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and get_bf16_gemm_backend().is_auto()
+            and not is_batch_invariant_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and x.is_cuda
+            # Same 16-byte base-pointer guards as _sail_deepgemm_bf16_linear:
+            # a contiguous view with an unaligned base pointer that the
+            # raw-weight fast path declined must fall back to F.linear here
+            # too, not route back into the same DeepGEMM kernel.
+            and x.data_ptr() % 16 == 0
+            and layer.weight.data_ptr() % 16 == 0
+        )
+        if (
+            indexer_opt_in
+            or (_ppu_bf16_dense_enabled() and not indexer_marked)
+            or layer_opt_in
+        ):
             if _is_k_major_bf16_dense(x, layer.weight, bias):
-                return _ppu_bf16_dense_linear(x, layer.weight, decode_only=layer_opt_in)
+                return _ppu_bf16_dense_linear(
+                    x,
+                    layer.weight,
+                    decode_only=layer_opt_in,
+                    indexer_weights=indexer_opt_in,
+                    log_hits=not indexer_opt_in,
+                )
             _ppu_bf16_dense_stats()["fallback"] += 1
 
         if bias is not None:
