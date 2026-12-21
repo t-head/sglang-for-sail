@@ -1846,11 +1846,9 @@ class Envs:
     # for small/medium intra-node decode collectives (world_size 2..16) on Sail/PPU.
     SGLANG_OPT_SAIL_IPC_COLLECTIVES = EnvBool(True)
     # Bounded spin-wait timeout (milliseconds) in Sail IPC peer synchronization.
-    # Allow for cold DeepGEMM precompilation on the first local rank while
-    # other ranks wait in a collective.
     # Exceeding the threshold prints (rank, tile, epoch, peer, observed) and calls
     # __trap() instead of hanging silently. Set <= 0 to disable timeout trapping.
-    SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS = EnvInt(3_600_000)
+    SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS = EnvInt(30000)
 
     # ===================================================================
     # RoPE cache
