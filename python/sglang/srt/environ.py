@@ -2251,6 +2251,9 @@ class Envs:
     # Opt-in SAIL DeepGEMM route for eligible Engram BF16 WKV projections.
     # Disabled by default; set to 1 to enable.
     SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM = EnvBool(False)
+    # Fuse the pending mHC post (including a deferred shared-expert add) with the
+    # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
+    SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
