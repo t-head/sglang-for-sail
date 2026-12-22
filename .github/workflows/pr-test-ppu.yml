@@ -4,7 +4,9 @@ run-name: >-
       (github.event.action == 'converted_to_draft' && format('PPU cleanup for PR #{0}', github.event.pull_request.number) ||
        ((github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
          github.event.label.name == 'run-ci-ppu') &&
-        format('PPU CI for PR #{0}', github.event.pull_request.number))) || 'PR Test (PPU)' }}
+        format('PPU CI for PR #{0}', github.event.pull_request.number)) ||
+       (github.event.label.name == 'run-ci-ppu-e2e-perf' &&
+        format('PPU Performance for PR #{0}', github.event.pull_request.number))) || 'PR Test (PPU)' }}
 
 # Approve the candidate on the default branch, then call the trusted target-branch workflow.
 on:

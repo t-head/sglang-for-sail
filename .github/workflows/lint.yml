@@ -84,6 +84,7 @@ jobs:
 
       - name: Test PPU workflow triggers and approval
         run: |
+          node --test .github/actions/ppu-rerun-cooldown/cooldown.test.cjs
           node --test scripts/ci/ppu/test_nightly_dispatch.cjs
           node --test scripts/ci/ppu/test_ppu_approval.cjs
           python scripts/ci/ppu/test_workflow_triggers.py

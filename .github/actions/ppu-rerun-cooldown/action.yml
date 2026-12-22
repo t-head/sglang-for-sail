@@ -1,0 +1,14 @@
+name: PPU PR rerun cooldown
+description: Check the current attempt before running any PR code or allocating PPU resources
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@v8
+      env:
+        COOLDOWN_ACTION_PATH: ${{ github.action_path }}
+      with:
+        retries: 3
+        script: |
+          const {checkAttempt} = require(process.env.COOLDOWN_ACTION_PATH + '/cooldown.cjs');
+          const message = await checkAttempt({github, context, attempt: Number(process.env.GITHUB_RUN_ATTEMPT)});
+          if (message) core.setFailed(message);
