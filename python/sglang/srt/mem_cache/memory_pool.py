@@ -521,6 +521,66 @@ class ReqToTokenPool:
             )
 
 
+GDN_STEP_FOLD_RING_LEN = 16
+GDN_STEP_FOLD_DECAYS = 5
+
+
+def use_pla_gdn_step_fold(
+    cache_params, draft_tokens, topk, *, state_slots: int, replay_rows: int
+) -> bool:
+    """Check physical capacities including the padding slot and PD rows."""
+    if not (
+        envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.get()
+        and envs.SGLANG_SAIL_PLA_CUDA.get()
+        and is_sail()
+        and 1 <= state_slots <= 65536
+        and 1 <= replay_rows <= 16384
+        and not cache_params.is_kda
+        and topk == 1
+        and draft_tokens in (2, 3, 4)
+        and cache_params.dtype.temporal
+        in (torch.bfloat16, torch.float16, torch.float32)
+        and cache_params.dtype.conv == torch.bfloat16
+        and tuple(cache_params.shape.temporal) == (48, 128, 128)
+        and cache_params.shape.num_k_heads_per_tp == 16
+    ):
+        return False
+
+    from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+        pla_step_fold_verify,
+    )
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_memory,
+        get_spec,
+        linear_attn_tp_size,
+    )
+
+    # Mooncake imports H and Conv only. Step Fold history starts on the
+    # decode worker and must not survive a change of slot ownership.
+    disagg, memory = get_disagg(), get_memory()
+    parallel, spec = get_parallel(), get_spec()
+    return (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_transfer_backend in ("fake", "mooncake")
+        and not disagg.enable_pd_role_switch
+        and memory.disable_radix_cache
+        and not memory.enable_hierarchical_cache
+        and not memory.enable_unified_memory
+        and not memory.enable_page_major_kv_layout
+        and parallel.pp_size == 1
+        and parallel.attn_tp_size == 1
+        and linear_attn_tp_size() == 1
+        and spec.speculative_algorithm in ("EAGLE", "NEXTN")
+        and not spec.speculative_adaptive
+        and spec.speculative_num_draft_tokens == draft_tokens
+        and spec.speculative_num_steps == draft_tokens - 1
+        and spec.speculative_eagle_topk == topk
+        and torch.cuda.get_device_name() == "ZW-M890P"
+        and pla_step_fold_verify(draft_tokens, cache_params.dtype.temporal) is not None
+    )
+
+
 class MambaPool:
     host_capacity_tokens: Optional[int] = None
     host_capacity_bytes: Optional[int] = None
@@ -532,6 +592,7 @@ class MambaPool:
     # Slot-lifecycle side states (see ple_state_pool.SlotIndexedState);
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
+    _pending_rows: Optional[torch.Tensor] = None
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -563,7 +624,7 @@ class MambaPool:
             for f in fields(self):
                 name = f.name
                 v = getattr(self, name)
-                if v is None:
+                if v is None or name == "replayssm_pending_rows":
                     kwargs[name] = None
                 elif name in ("conv", "intermediate_conv_window"):
                     kwargs[name] = [conv[layer] for conv in v]
@@ -586,6 +647,8 @@ class MambaPool:
         # full-state snapshots are never produced or consumed.
         intermediate_ssm: Optional[torch.Tensor]
         intermediate_conv_window: List[torch.Tensor]
+        replayssm_fold_decays: Optional[torch.Tensor] = None  # [layer,row,HV,5]
+        replayssm_pending_rows: Optional[torch.Tensor] = None  # state slot -> row
 
     def _detect_conv_window_axis(
         self, conv_state_shape: List[Tuple[int, int]], win_len: int
@@ -672,6 +735,7 @@ class MambaPool:
         enable_linear_replayssm_spec: bool = False,
         replayssm_request_ring: bool = False,
         allocate_intermediate_ssm: bool = True,
+        allow_gdn_step_fold: bool = True,
     ):
         conv_state_shape = cache_params.shape.conv
         temporal_state_shape = cache_params.shape.temporal
@@ -782,10 +846,28 @@ class MambaPool:
             # (--enable-linear-replayssm-spec) shares this allocation.
             replayssm_d = replayssm_k = replayssm_g = None
             replayssm_rawv = replayssm_rawk = replayssm_beta = None
+            fold_decays = pending_rows = None
             if _replayssm_on:
                 hv, v_dim, k_dim = temporal_state_shape
                 h_k = getattr(cache_params.shape, "num_k_heads_per_tp", hv)
-                L = linear_replayssm_cache_len
+                step_fold = (
+                    enable_linear_replayssm_spec
+                    and not envelope_layout
+                    and temporal_state.is_cuda
+                    and allow_gdn_step_fold
+                    and use_pla_gdn_step_fold(
+                        cache_params,
+                        speculative_num_draft_tokens,
+                        speculative_eagle_topk,
+                        state_slots=size + 1,
+                        replay_rows=spec_state_size + 1,
+                    )
+                )
+                # The PLA ABI uses 16 physical slots, independent of the user's
+                # multi-step ring setting. Only one accepted prefix is pending.
+                if step_fold:
+                    self.linear_replayssm_cache_len = GDN_STEP_FOLD_RING_LEN
+                L = self.linear_replayssm_cache_len
                 if enable_linear_replayssm_spec and not cache_params.is_kda:
                     # The GDN verify writes its window at ring positions
                     # [write_pos, write_pos + T) and drops stores past L; the
@@ -818,6 +900,17 @@ class MambaPool:
                 # Decode records follow the SSM dtype. Spec-verify compact d/k
                 # records follow the activation dtype; g stays fp32.
                 ring_dtype = conv_dtype if enable_linear_replayssm_spec else ssm_dtype
+                if step_fold:
+                    # One FP32 record replaces each BF16 high/low pair.
+                    ring_dtype = torch.float32
+                    fold_decays = torch.zeros(
+                        (num_mamba_layers, num_slots, hv, GDN_STEP_FOLD_DECAYS),
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    pending_rows = torch.full(
+                        (size + 1,), -1, device=device, dtype=torch.int32
+                    )
                 # Fold-every-commit: one verify window, no chunked (d, k)
                 # records. KDA is the exception on both counts: its window
                 # stays L-sized (the fused verify ring-write drops
@@ -1014,6 +1107,8 @@ class MambaPool:
                     temporal=temporal_state,
                     intermediate_ssm=intermediate_ssm_state_cache,
                     intermediate_conv_window=intermediate_conv_window_cache,
+                    replayssm_fold_decays=fold_decays,
+                    replayssm_pending_rows=pending_rows,
                     replayssm_d=replayssm_d,
                     replayssm_k=replayssm_k,
                     replayssm_g=replayssm_g,
@@ -1076,6 +1171,7 @@ class MambaPool:
             # Gate granularity of the linear-attn layers (drives the kernel's
             # IS_KDA path + the g_cache layout). Read by the backend metadata to
             # decide the per-K (KDA) vs scalar (GDN) flush/advance handling.
+            self._pending_rows = pending_rows
             self.replayssm_is_kda = bool(_replayssm_on and cache_params.is_kda)
             # Decode ReplaySSM remains keyed by persistent mamba slots.
             self.replayssm_write_pos = (
@@ -1194,8 +1290,54 @@ class MambaPool:
             (time.perf_counter() - started) * 1000,
         )
 
+    def invalidate_step_fold(self, slots):
+        if self._pending_rows is not None:
+            self._pending_rows[slots] = -1
+
+    def materialize_step_fold(self, indices):
+        """Drain only the requested slots before a non-VERIFY reader of H."""
+        if self._pending_rows is None:
+            return
+        indices = torch.as_tensor(indices, device=self._pending_rows.device).reshape(-1)
+        if indices.numel() == 0:
+            return
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            commit_gdn_replayssm_circular,
+        )
+
+        # Keep the launch shape fixed under graph replay. Each requested slot
+        # commits at most once, even for repeated copy-on-write sources.
+        pending = self._pending_rows
+        slots = indices.long()
+        if slots.numel() > 1:
+            slots = slots.sort().values
+        safe = slots.clamp(0, pending.numel() - 1)
+        rows = pending.index_select(0, safe)
+        active = (slots == safe) & (rows >= 0)
+        active[1:] &= slots[1:] != slots[:-1]
+        state = self.mamba_cache
+        commit_gdn_replayssm_circular(
+            checkpoint_state=state.temporal,
+            d_cache=state.replayssm_d,
+            k_cache=state.replayssm_k,
+            g_cache=state.replayssm_g,
+            d_residual_cache=None,
+            k_residual_cache=None,
+            state_batch_indices=torch.where(active, slots, -1),
+            replay_indices=torch.where(active, rows, 0),
+            write_pos=self.replayssm_spec_write_pos,
+            cache_base=self.replayssm_cache_base,
+            is_flush=self.replayssm_is_flush,
+            accept_lens=torch.zeros_like(rows),
+            fold_decays=state.replayssm_fold_decays,
+        )
+        # Padding can alias a real boundary slot after clamping. Only an
+        # active entry contributes -1, which wins over duplicate old values.
+        pending.scatter_reduce_(0, safe, torch.where(active, -1, rows), "amin")
+
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        self.invalidate_step_fold(indices)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1245,6 +1387,8 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        self.materialize_step_fold(src_indices)
+        self.invalidate_step_fold(dst_indices)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1276,6 +1420,7 @@ class MambaPool:
             sibling.copy_slots(src_indices, dst_indices)
 
     def get_cpu_copy(self, indices):
+        self.materialize_step_fold(indices)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1291,6 +1436,7 @@ class MambaPool:
         return conv_cpu, temporal_cpu
 
     def load_cpu_copy(self, mamba_cache_cpu, indices):
+        self.invalidate_step_fold(indices)
         # The trailing element exists exactly when this instance registered siblings:
         # the pool that saved the copy is the pool that loads it.
         siblings_cpu = None
@@ -1324,6 +1470,8 @@ class MambaPool:
             "replayssm_rawv",
             "replayssm_rawk",
             "replayssm_beta",
+            "replayssm_fold_decays",
+            "replayssm_pending_rows",
         }
     )
 
@@ -1520,6 +1668,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        allow_gdn_step_fold: bool = True,
     ):
         self.state = StateStorage.empty(self.state_sub_pool)
         self.mamba_pool = self.mamba_pool_cls(
@@ -1537,6 +1686,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            allow_gdn_step_fold=allow_gdn_step_fold,
         )
         self.mamba_allocator = MambaSlotAllocator(
             size=mamba_size,

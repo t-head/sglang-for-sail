@@ -697,5 +697,284 @@ class TestGDNPLAReplaySSM(CustomTestCase):
                 self.assertTrue(torch.equal(bundle["write_pos"], eager_wp))
 
 
+@unittest.skipUnless(is_sail(), "requires PPU")
+class TestPLAStepFoldVerify(unittest.TestCase):
+    def test_pending_fold_uses_prepared_decays(self):
+        # A large first gate makes subtracting FP32 prefixes lose the second
+        # gate. Use distinct layer factors, slot 0, row 1 and ring wraparound.
+        import math
+
+        def zeros(*shape, dtype=torch.float32):
+            return torch.zeros(*shape, device="cuda", dtype=dtype)
+
+        h = zeros(2, 1, 1, 128, 128, dtype=torch.bfloat16)
+        d = zeros(2, 2, 1, 16, 128)
+        k = torch.zeros_like(d)
+        g = zeros(2, 2, 1, 16)
+        decays = zeros(2, 2, 1, 5)
+        d[:, 1, 0, 15, 0] = k[:, 1, 0, 15, 0] = 1
+        g[:, 1, 0, 15] = -(2**24)
+        for layer, factor in enumerate((0.5, 0.25)):
+            g[layer, 1, 0, 0] = math.log(factor)
+            decays[layer, 1, 0, 1] = factor
+            decays[layer, 1, 0, 2] = 1
+        slot = zeros(1, dtype=torch.int32)
+        wp = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+        base = torch.tensor([0, 15], device="cuda", dtype=torch.int32)
+        flush = torch.tensor([0, 1], device="cuda", dtype=torch.int8)
+        gdn_mod.commit_gdn_replayssm_circular(
+            checkpoint_state=h,
+            d_cache=d,
+            k_cache=k,
+            g_cache=g,
+            d_residual_cache=None,
+            k_residual_cache=None,
+            state_batch_indices=slot,
+            replay_indices=slot + 1,
+            write_pos=wp,
+            cache_base=base,
+            is_flush=flush,
+            accept_lens=slot,
+            fold_decays=decays,
+        )
+        self.assertEqual(h[:, 0, 0, 0, 0].tolist(), [0.5, 0.25])
+        self.assertEqual((wp[1].item(), base[1].item(), flush[1].item()), (0, 1, 0))
+
+    def test_next_verify_folds_once(self):
+        from unittest.mock import patch
+
+        from sglang.srt import runtime_context as ctx
+        from sglang.srt.mem_cache import memory_pool as mem
+
+        launch = gdn_mod._load_step_fold_verify()
+        if launch is None or torch.cuda.get_device_name() != "ZW-M890P":
+            self.skipTest("requires the M890P PLA Step Fold extension")
+        spec = SimpleNamespace(
+            speculative_algorithm="EAGLE",
+            speculative_adaptive=False,
+            speculative_eagle_topk=1,
+        )
+        parallel = SimpleNamespace(
+            attn_tp_size=1, pp_size=1, tp_size=8, enable_cp_tp_group_sharing=False
+        )
+        memory = SimpleNamespace(
+            enable_page_major_kv_layout=False,
+            disable_radix_cache=True,
+            enable_unified_memory=False,
+            enable_hierarchical_cache=False,
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="fake",
+            enable_pd_role_switch=False,
+        )
+        with (
+            envs.SGLANG_SAIL_PLA_CUDA.override(True),
+            envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.override(True),
+            patch.object(ctx, "get_parallel", return_value=parallel),
+            patch.object(mem, "get_parallel", return_value=parallel),
+            patch.object(ctx, "get_disagg", return_value=disagg),
+            patch.object(ctx, "get_memory", return_value=memory),
+            patch.object(ctx, "get_spec", return_value=spec),
+            patch.object(
+                mem, "maybe_init_custom_mem_pool", return_value=(False, None, None)
+            ),
+            patch.object(mem.MambaPool, "_warmup_fused_copy_slot_kernel"),
+        ):
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                launch = gdn_mod._load_step_fold_verify(dtype)
+                if launch is None:
+                    with self.subTest(dtype=dtype):
+                        self.skipTest(f"installed PLA lacks {dtype} Step Fold")
+                    continue
+                for width, ring in ((2, 8), (3, 16), (4, 32)):
+                    with self.subTest(width=width, requested_ring=ring, dtype=dtype):
+                        spec.speculative_num_steps = width - 1
+                        spec.speculative_num_draft_tokens = width
+                        disagg.disaggregation_transfer_backend = (
+                            "mooncake" if width == 4 else "fake"
+                        )
+                        self._compare_steps(mem, launch, width, ring, dtype)
+
+    def _compare_steps(self, mem, launch, width, ring, dtype):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+
+        def pool(length, *, allow_step_fold=True):
+            return mem.MambaPool(
+                size=6,
+                spec_state_size=5,
+                cache_params=SimpleNamespace(
+                    is_kda=False,
+                    shape=SimpleNamespace(
+                        conv=[(10240, 3)],
+                        temporal=(48, 128, 128),
+                        num_k_heads_per_tp=16,
+                        disable_conv_window_dedup=False,
+                        conv_kernel=4,
+                    ),
+                    dtype=SimpleNamespace(conv=torch.bfloat16, temporal=dtype),
+                ),
+                mamba_layer_ids=[0, 1],
+                device="cuda:0",
+                speculative_num_draft_tokens=width,
+                speculative_eagle_topk=1,
+                enable_linear_replayssm_spec=True,
+                allow_gdn_step_fold=allow_step_fold,
+                linear_replayssm_cache_len=length,
+            )
+
+        torch.manual_seed(1337)
+        fused = pool(ring)
+        self.assertEqual(fused.linear_replayssm_cache_len, 16)
+        self.assertEqual(fused.mamba_cache.temporal.dtype, dtype)
+        self.assertIsNotNone(fused.mamba_cache.replayssm_fold_decays)
+        self.assertEqual(fused.mamba_cache.replayssm_d.dtype, torch.float32)
+        # A smaller final request cap must respect the solver's native layout.
+        if width == 4:
+            native = pool(32, allow_step_fold=False)
+        else:
+            with envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.override(False):
+                native = pool(32)
+        self.assertEqual(native.linear_replayssm_cache_len, 32)
+        self.assertIsNone(native.mamba_cache.replayssm_fold_decays)
+        native.mamba_cache.temporal.normal_(0, 0.1)
+        fused.mamba_cache.temporal.copy_(native.mamba_cache.temporal)
+        for p in (native, fused):
+            p.replayssm_cache_base.fill_(15)
+        src = torch.arange(5, device="cuda", dtype=torch.int32)
+        slots = torch.tensor([0, 5, 2, 1, -1], device="cuda")
+        rows = src.flip(0)
+        offsets = width * torch.arange(6, device="cuda", dtype=torch.int32)
+        layer = SimpleNamespace(
+            num_k_heads=16,
+            num_v_heads=48,
+            head_k_dim=128,
+            head_v_dim=128,
+            A_log=torch.zeros(48, device="cuda"),
+            dt_bias=torch.zeros(48, device="cuda", dtype=torch.bfloat16),
+        )
+
+        def step(p):
+            outputs = []
+            for i in range(2):
+                q, k, v = x[i].split((16, 16, 48), dim=1)
+                a, b = ab[i].split(48, dim=-1)
+                outputs.append(
+                    GDNAttnBackend._replayssm_target_verify(
+                        None,
+                        layer=layer,
+                        query=q,
+                        key=k,
+                        value=v,
+                        a=a,
+                        b=b,
+                        mamba_pool=p,
+                        layer_cache=p.mamba2_layer_cache(i),
+                        cache_indices=slots,
+                        replay_indices=rows,
+                        query_start_loc=offsets,
+                        draft_token_num=width,
+                        fixed_verify_width=True,
+                    )
+                )
+            h = p.mamba_cache.temporal.clone()
+            commit_gdn_replayssm_after_verify(
+                spec_state=p.mamba_cache,
+                write_pos=p.replayssm_spec_write_pos,
+                cache_base=p.replayssm_cache_base,
+                is_flush=p.replayssm_is_flush,
+                state_batch_indices=slots,
+                replay_indices=rows,
+                accept_lens=accept,
+                last_correct_step_indices=accept - 1,
+                # Reference materializes every round. Pass the actual upstream
+                # FP32 policy to the deferred pool to test its override.
+                fold_every_commit=p is native or dtype != torch.float32,
+                max_spec_len=width,
+                src_indices_raw=src,
+            )
+            return torch.stack(outputs), h
+
+        hits = []
+
+        fixed = getattr(
+            gdn_mod._pla_gdn_replayssm_module(), "supports_fixed_step_fold", False
+        )
+
+        def record(*args, **kwargs):
+            self.assertIs(args[12], None if fixed else offsets)
+            result = launch(*args, **kwargs)
+            hits.append(result)
+            return result
+
+        peak = 0.0
+
+        def check(actual, expected):
+            nonlocal peak
+            error = (actual.float() - expected.float()).norm()
+            rel = (error / expected.float().norm().clamp_min(1e-8)).item()
+            self.assertLess(rel, 1e-3, f"step={i}, shape={actual.shape}")
+            peak = max(peak, rel)
+
+        for i in range(8):
+            slots[:-1] = slots[:-1].roll(1)
+            rows[:-1] = rows[:-1].roll(1)
+            accept = (src + i) % width + 1
+            accept[-1] = 0
+            x = torch.randn(2, 5 * width, 80, 128, device="cuda", dtype=torch.bfloat16)
+            ab = torch.randn(2, 5 * width, 96, device="cuda", dtype=torch.bfloat16)
+            # FP16 bias forces a pre-launch decline. FP32 must resume fusion.
+            bias_dtype = {4: torch.float16, 5: torch.float32}.get(i, torch.bfloat16)
+            layer.dt_bias = layer.dt_bias.to(bias_dtype)
+            expected, old_h = step(native)
+            with (
+                patch.object(gdn_mod, "_load_step_fold_verify", return_value=record),
+                envs.SGLANG_SAIL_PLA_CUDA.override(i != 6),
+            ):
+                previous = len(hits)
+                if i == 2:
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        actual, new_h = step(fused)
+                    graph.replay()
+                else:
+                    actual, new_h = step(fused)
+            self.assertEqual(hits[previous:], [] if i == 6 else [i != 4] * 2)
+            active = rows[:-1].long()
+            if i == 6:  # PLA disabled at runtime: commit immediately.
+                self.assertTrue(torch.all(fused.replayssm_spec_write_pos[active] == 0))
+                self.assertTrue(torch.all(fused.replayssm_is_flush[active] == 0))
+            else:
+                self.assertTrue(
+                    torch.equal(fused.replayssm_spec_write_pos[active], accept[:-1])
+                )
+                self.assertTrue(torch.all(fused.replayssm_is_flush[active] != 0))
+            self.assertEqual(actual[:, -width:].count_nonzero().item(), 0)
+            check(actual, expected)
+            check(new_h, old_h)
+        self.assertEqual(len(hits), 14)
+        # Reuse one capture for duplicates, padding and changing source slots.
+        requested = torch.full_like(slots, -1)
+        fused.materialize_step_fold(requested)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fused.materialize_step_fold(requested)
+        pending = fused.mamba_cache.replayssm_pending_rows
+        expected_pending = pending.clone()
+        requested[:2] = slots[:1]
+        expected_pending[slots[0]] = -1
+        graph.replay()
+        self.assertTrue(torch.equal(pending, expected_pending))
+        requested.copy_(slots)
+        for _ in range(2):
+            graph.replay()
+            check(fused.mamba_cache.temporal, native.mamba_cache.temporal)
+        print(
+            f"Step Fold {dtype} width={width} hits={sum(hits)}/{len(hits)} max_rel_l2={peak:.6g}"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

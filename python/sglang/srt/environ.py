@@ -2853,6 +2853,8 @@ class Envs:
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # Fold the previous accepted GDN prefix into the next target VERIFY (PLA).
+    SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY = EnvBool(False)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.

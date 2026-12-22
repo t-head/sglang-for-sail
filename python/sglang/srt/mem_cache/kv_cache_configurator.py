@@ -73,6 +73,8 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
+    GDN_STEP_FOLD_DECAYS,
+    GDN_STEP_FOLD_RING_LEN,
     DSATokenToKVPool,
     HybridLinearKVPool,
     HybridReqToTokenPool,
@@ -87,6 +89,7 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
     get_minimax_sparse_index_dtype,
+    use_pla_gdn_step_fold,
 )
 from sglang.srt.mem_cache.page_interleave import (
     PageShardSpec,
@@ -179,6 +182,20 @@ _KV_POOL_BASE_FOR_KIND: dict[str, type] = {
     "mla": MLATokenToKVPool,
     "dsa": DSATokenToKVPool,
 }
+
+
+def _replayssm_ring_bytes_per_row(
+    params, layers: int, ring_len: int, *, step_fold: bool = False
+) -> int:
+    # Compact GDN D/K use either two BF16 parts or one FP32 value.
+    length = GDN_STEP_FOLD_RING_LEN if step_fold else ring_len
+    per_layer = params.replayssm_ring_bytes_per_req(record_len=length) // max(
+        len(params.layers), 1
+    )
+    if step_fold:
+        per_layer += params.shape.temporal[0] * GDN_STEP_FOLD_DECAYS * 4
+    # GDN cursors are shared across layers: two int32 offsets and an int8 flag.
+    return layers * per_layer + (0 if params.is_kda else 9)
 
 
 def replayssm_ring_memory_charge(
@@ -450,6 +467,7 @@ class KVCacheConfigurator:
     modelslim_cache_layout: Optional[Any] = field(init=False, default=None)
     _unified_plan: Any = field(init=False, default=None)
     _unified_sized: Any = field(init=False, default=None)
+    _allow_gdn_step_fold: bool = field(init=False, default=True)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -1737,6 +1755,7 @@ class KVCacheConfigurator:
             **self._get_ple_req_pool_kwargs(),
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
+            allow_gdn_step_fold=self._allow_gdn_step_fold,
             # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
             # fold); activate the pool machinery only for those, so any other
             # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
@@ -3845,34 +3864,16 @@ class KVCacheConfigurator:
         replayssm_active = get_exec().mamba.enable_linear_replayssm_spec and (
             self.hybrid_gdn_config is not None or self.hybrid_kda_config is not None
         )
+        # Size the native layout first. Step Fold requires PD decode with
+        # radix cache disabled, so its pool capacity is request- or user-sized.
+        self._allow_gdn_step_fold = False
+        replayssm_ring_per_req = 0
         if replayssm_active:
-            # GDN sizes the fold window to the draft maximum; the KDA ring
-            # stays --linear-replayssm-cache-len long (mirrors MambaPool).
-            max_draft_tokens = max_speculative_num_draft_tokens()
-            if self.hybrid_kda_config is not None:
-                record_len = get_exec().mamba.linear_replayssm_cache_len
-            elif max_draft_tokens is not None:
-                record_len = max_draft_tokens
-            else:
-                record_len = get_exec().mamba.linear_replayssm_cache_len
-            replayssm_ring_per_req = (
-                config.mamba2_cache_params.replayssm_ring_bytes_per_req(
-                    record_len=record_len
-                )
-            )
-        else:
-            replayssm_ring_per_req = 0
-        replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
-        if decode_nextn_layers:
-            # MambaPool allocates the replay rings over
-            # num_mamba_layers = len(mamba_layer_ids), which
-            # _get_mamba_layer_ids_for_req_pool extends with the nextn draft
-            # layers, so the ring bytes carry the same nextn factor as the
-            # per-slot state above.
-            replayssm_ring_per_req = int(
-                replayssm_ring_per_req
-                * (max_stage_mamba_layers + decode_nextn_layers)
-                / max_stage_mamba_layers
+            params = config.mamba2_cache_params
+            ring_layers = max_stage_mamba_layers + decode_nextn_layers
+            ring_len = get_exec().mamba.linear_replayssm_cache_len
+            replayssm_ring_per_req = _replayssm_ring_bytes_per_row(
+                params, ring_layers, ring_len
             )
         request_scoped = replayssm_active and (
             self.hybrid_kda_config is None or host_only_mamba_checkpoint()
@@ -4032,12 +4033,26 @@ class KVCacheConfigurator:
             )
             main_per_slot = decode_stage_per_req + extra_per_slot
             if request_scoped:
-                # Replay rings use spec_state_size, including PD transfer slots.
-                previous_ring = replayssm_fixed_bytes
-                replayssm_fixed_bytes = replayssm_ring_per_req * (
-                    max(1, decode_req_bound) + decode_pre_alloc_size + 1
+                # Resolve after the PD slot bump and include both padding rows.
+                # A later KV token cap may shrink the pool, but must not turn
+                # a budgeted native layout into an unbudgeted Step Fold pool.
+                replay_rows = max(1, decode_req_bound) + decode_pre_alloc_size + 1
+                if envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.get():
+                    self._allow_gdn_step_fold = use_pla_gdn_step_fold(
+                        params,
+                        max_speculative_num_draft_tokens(),
+                        get_spec().speculative_eagle_topk,
+                        state_slots=main_slots + 1,
+                        replay_rows=replay_rows,
+                    )
+                if self._allow_gdn_step_fold:
+                    replayssm_ring_per_req = _replayssm_ring_bytes_per_row(
+                        params, ring_layers, ring_len, step_fold=True
+                    )
+                    main_per_slot += 4  # int32 pending row per physical H slot
+                fixed_state_bytes += (
+                    replay_rows * replayssm_ring_per_req - replayssm_fixed_bytes
                 )
-                fixed_state_bytes += replayssm_fixed_bytes - previous_ring
         mamba_state_memory = ((main_slots + 1) * main_per_slot + fixed_state_bytes) / (
             1 << 30
         )

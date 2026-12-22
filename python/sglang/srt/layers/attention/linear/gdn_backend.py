@@ -1098,6 +1098,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_d = layer_cache.replayssm_d
         replayssm_k = layer_cache.replayssm_k
         replayssm_g = layer_cache.replayssm_g
+        if getattr(layer_cache, "replayssm_fold_decays", None) is not None:
+            if layer.layer_id == self.state_pool.mamba_layer_ids[0]:
+                self.state_pool.materialize_step_fold(cache_indices)
+            # The pending prefix is now in H. This is not a decode ring.
+            replayssm_d = replayssm_k = replayssm_g = None
 
         return_z = False
         conv_already_applied = False
@@ -1478,6 +1483,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
+        if (
+            not is_target_verify
+            and getattr(mamba_cache_params, "replayssm_fold_decays", None) is not None
+            and layer.layer_id == self.state_pool.mamba_layer_ids[0]
+        ):
+            self.state_pool.materialize_step_fold(cache_indices)
+
         if self.mis_metadata is not None:
             if is_target_verify:
                 raise ValueError("GDN MIS does not support target verify")
@@ -1661,6 +1673,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.replayssm_ring_indices,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    fixed_verify_width=forward_batch.ragged_verify_layout is None,
                 )
             else:
                 # The recurrent fallback needs the per-draft snapshots, which
@@ -2006,6 +2019,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
+        fixed_verify_width: bool = False,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -2072,8 +2086,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # index (valid slots start at 0), so the kernel's "null block"
             # sentinel is -1, not the vLLM default of 0.
             null_block_id=-1,
-            # Capacity folds are committed once across every GDN layer after
-            # acceptance; the active path is therefore a single launch/layer.
+            fold_decays=layer_cache.replayssm_fold_decays,
+            fixed_verify_width=fixed_verify_width,
             launch_mode="verify",
         )
         # Match the recurrent target_verify output shape (== value.shape).

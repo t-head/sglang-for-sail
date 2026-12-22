@@ -169,6 +169,11 @@ class StateStorage:
                 self.pool.replayssm_write_pos.index_fill_(
                     0, self.slots.translate(mids).to(torch.int64), 0
                 )
+            # A PD receiver can reuse a slot before its first VERIFY.
+            # Forget only its old owner, preserving the incoming H and Conv.
+            invalidate = getattr(self.pool, "invalidate_step_fold", None)
+            if needing and invalidate is not None:
+                invalidate(self.slots.translate(mids))
             # A PD decode slot runs no extend before its first verify.
             if needing and self.own_state is not None:
                 self.own_state.reset_state_slots(
