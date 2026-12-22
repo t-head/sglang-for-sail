@@ -4093,6 +4093,18 @@ class KVCacheConfigurator:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
         config = self.config_from_budget(available_bytes)
+        if (
+            get_platform().is_sail
+            and self.req_to_token_pool is None
+            and not get_memory().enable_unified_memory
+            and is_deepseek_dsa(self.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.sail.dsa_storage import (
+                dsa_request_table_bytes,
+            )
+
+            req_pool_bytes = dsa_request_table_bytes(self, config.max_total_num_tokens)
+            config = self.config_from_budget(max(available_bytes - req_pool_bytes, 0))
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
@@ -4745,6 +4757,16 @@ def calculate_mla_kv_cache_dim(
 
     if uses_raw_fp8_kv_layout:
         return kv_cache_dim
+
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_uses_raw_fp8_kv_layout,
+        )
+
+        if dsa_uses_raw_fp8_kv_layout(
+            get_exec().kernel.dsa_prefill_backend, get_exec().kernel.dsa_decode_backend
+        ):
+            return kv_cache_dim
 
     # On HIP, TileLang and AITER DSA kernels consume the raw MLA KV layout:
     # nope(512 fp8) + rope(64 fp8), without extra per-block scales.

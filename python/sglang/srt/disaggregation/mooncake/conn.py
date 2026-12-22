@@ -140,6 +140,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_observability,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
@@ -605,7 +606,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
         key = MooncakeBufferKey(BufferKind.STAGING, len(self._staging_keys))
-        self.transport.register(key, ptr, size, self.kv_args.gpu_id)
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.dsa_storage import (
+                register_staging_memory,
+            )
+
+            register_staging_memory(self, key, ptr, size)
+        else:
+            self.transport.register(key, ptr, size, self.kv_args.gpu_id)
         self._staging_keys[ptr] = key
 
     def _init_staging_buffers(self, count: int):
@@ -1062,7 +1070,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return None
 
     def _publish_peer_registration(
-        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+        self,
+        mooncake_session_id: str,
+        decode_kv_args: KVArgsRegisterInfo,
+        rejection_reason: Optional[str] = None,
     ) -> Optional[str]:
         """Record this peer's state-layout verdict, then publish its metadata.
 
@@ -1072,7 +1083,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
-        mismatch = kv_layout_mismatch or state_mismatch
+        mismatch = rejection_reason or kv_layout_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -1764,7 +1775,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
         if (
             page_bytes != page_size * (value_bytes + scale_bytes)
-            or (page_size * value_bytes) % scale_bytes
+            or (scale_bytes and (page_size * value_bytes) % scale_bytes)
+            or (not scale_bytes and not get_platform().is_sail)
         ):
             raise ValueError(
                 f"DSA index-K page of {page_bytes} bytes does not split into "
@@ -1774,6 +1786,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE(kpham-sgl): a page holds its tokens' keys, then their scales;
         # each part is addressed in units of its own width.
         for width, offset in ((value_bytes, 0), (scale_bytes, page_size * value_bytes)):
+            # BF16 index-K has only a key region, with no scale region.
+            if width == 0:
+                continue
             units_per_page = page_bytes // width
             src_units = (
                 src_rows // page_size * units_per_page
@@ -4138,6 +4153,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             decode_kv_args.dst_dcp_size,
             decode_kv_args.dst_dcp_rank,
         )
+        pack_buffer_failure = None
         if decode_kv_args.requires_dcp_relayout:
             num_entries = len(self.kv_args.kv_item_lens)
             num_draft = self.kv_args.num_draft_entries
@@ -4163,12 +4179,29 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 decode_kv_args.dst_dcp_size,
                 draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
             )
-            self._init_dcp_pack_buffers_once(
-                decode_kv_args.dst_dcp_size, include_draft=True
+            if get_platform().is_sail:
+                from sglang.srt.hardware_backend.sail.dsa_storage import (
+                    init_dcp_pack_buffers,
+                )
+
+                pack_buffer_failure = init_dcp_pack_buffers(
+                    self, decode_kv_args.dst_dcp_size
+                )
+            else:
+                self._init_dcp_pack_buffers_once(
+                    decode_kv_args.dst_dcp_size, include_draft=True
+                )
+        if pack_buffer_failure is not None:
+            # Publish the failure with the metadata before any send thread sees the peer.
+            layout_mismatch = self._publish_peer_registration(
+                mooncake_session_id,
+                decode_kv_args,
+                rejection_reason=pack_buffer_failure,
             )
-        layout_mismatch = self._publish_peer_registration(
-            mooncake_session_id, decode_kv_args
-        )
+        else:
+            layout_mismatch = self._publish_peer_registration(
+                mooncake_session_id, decode_kv_args
+            )
         if layout_mismatch is not None:
             logger.error(
                 "Rejecting transfers to decode session %s: %s",

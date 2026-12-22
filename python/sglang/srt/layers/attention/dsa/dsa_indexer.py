@@ -343,6 +343,10 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+    def gather_attention_kv_cache(self, key, forward_batch):
+        """Thin attention-KV overlap hook; index-K retains the original CP gather."""
+        return get_cp_strategy().gather_kv_cache(key, forward_batch)
+
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
     _HEAD_DIM_WITH_SF = 132
@@ -1538,6 +1542,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             key=key,
             act_quant=act_quant,
             out_cache_loc=out_cache_loc,
+        )
+
+    @staticmethod
+    def _slice_query(q, start, end):
+        return q[start:end]
+
+    def _graph_head_gates(self, x, weights_raw, q_scale, weights_proj_lora):
+        if self.use_dsa_indexer_fusion:
+            if _is_cuda:
+                return scale_head_gate_graph(
+                    weights_raw, self.n_heads**-0.5, self.softmax_scale, q_scale
+                )
+            return self._scale_head_gates(weights_raw, q_scale)
+        if weights_proj_lora:
+            raise RuntimeError(GRAPH_WEIGHTS_PROJ_LORA_ERROR)
+        return logits_head_gate_graph(
+            x,
+            self.weights_proj.weight,
+            self.n_heads**-0.5,
+            self.softmax_scale,
+            q_scale,
         )
 
     def _quantize_query(
@@ -2849,21 +2874,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # MLA: use dummy logits with topk kernel's fast path to generate indices
         # When length <= 2048, naive_topk_cuda directly generates [0,1,...,length-1,-1,...]
-        seq_lens_expanded = metadata.get_seqlens_expanded()
-        # TODO(dark): replace the stupid transform with 1 kernel launch here
-        dummy_logits = torch.zeros(
-            seq_lens_expanded.shape[0],
-            self.index_topk,
-            dtype=torch.float32,
-            device=x_meta.device,
-        )
-        raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
+        raw_topk_result = self._k_only_topk(metadata, forward_batch, x_meta.device)
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
             topk_result[: raw_topk_result.shape[0]] = raw_topk_result
             return None
         return raw_topk_result
+
+    def _k_only_topk(self, metadata, forward_batch, device):
+        seq_lens_expanded = metadata.get_seqlens_expanded()
+        dummy_logits = torch.zeros(
+            seq_lens_expanded.shape[0],
+            self.index_topk,
+            dtype=torch.float32,
+            device=device,
+        )
+        return metadata.topk_transform(dummy_logits, self.index_topk)
 
     def _store_index_k_cache(
         self,
@@ -3323,27 +3350,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 x_for_gate = x
 
             if in_piecewise_or_breakable_cuda_graph:
-                if self.use_dsa_indexer_fusion:
-                    weights = (
-                        scale_head_gate_graph(
-                            weights_raw,
-                            self.n_heads**-0.5,
-                            self.softmax_scale,
-                            q_scale,
-                        )
-                        if _is_cuda
-                        else self._scale_head_gates(weights_raw, q_scale)
-                    )
-                else:
-                    if weights_proj_lora:
-                        raise RuntimeError(GRAPH_WEIGHTS_PROJ_LORA_ERROR)
-                    weights = logits_head_gate_graph(
-                        x_for_gate,
-                        self.weights_proj.weight,
-                        self.n_heads**-0.5,
-                        self.softmax_scale,
-                        q_scale,
-                    )
+                weights = self._graph_head_gates(
+                    x_for_gate, weights_raw, q_scale, weights_proj_lora
+                )
             elif self.use_dsa_indexer_fusion:
                 weights = self._scale_head_gates(weights_raw, q_scale)
             elif weights_proj_lora:
