@@ -91,8 +91,69 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         self.assertCountEqual(
             nightly["workflow_dispatch"]["inputs"],
-            "target_ref model_filter image_tag image_digest skip_wheel_build wheel_artifact_run_id".split(),
+            "target_ref model_filter image_ref image_tag image_digest skip_wheel_build wheel_artifact_run_id hardware_filter".split(),
         )
+
+    def test_nightly_test_manual_dispatch_uses_shared_planner(self):
+        nightly = self.workflows["nightly"]
+        form = nightly["on"]["workflow_dispatch"]["inputs"]
+        dispatch = self.dispatch["on"]["workflow_dispatch"]["inputs"]
+        contract = self.dispatch["on"]["workflow_call"]
+        manual = nightly["jobs"]["manual"]
+        self.assertEqual(manual["uses"], "./.github/workflows/nightly-dispatch-ppu.yml")
+        self.assertEqual(form["image_ref"], dispatch["image_ref"])
+        self.assertEqual(form["target_ref"]["default"], "release/v1.0.0")
+        self.assertEqual(
+            {key: spec["type"] for key, spec in form.items()},
+            {key: spec["type"] for key, spec in contract["inputs"].items()},
+        )
+        self.assertEqual(
+            manual["with"], {key: f"${{{{ inputs.{key} }}}}" for key in form}
+        )
+        self.assertEqual(manual["secrets"], nightly["jobs"]["release-v100"]["secrets"])
+        self.assertLessEqual(manual["secrets"].keys(), contract["secrets"].keys())
+        for name in BRANCHES:
+            job = self.dispatch["jobs"][name]
+            self.assertLessEqual(job["secrets"].keys(), contract["secrets"].keys())
+            for run_id in ("", "1234567"):
+                scope = self.nightly_scope(event="workflow_dispatch")
+                scope["inputs"].update(
+                    skip_wheel_build=True, wheel_artifact_run_id=run_id
+                )
+                fields = self.evaluate_workflow(
+                    {
+                        key: job["with"][key]
+                        for key in ("skip_wheel_build", "wheel_artifact_run_id")
+                    },
+                    scope,
+                )
+                self.assertEqual(
+                    fields, {"skip_wheel_build": True, "wheel_artifact_run_id": run_id}
+                )
+
+    def test_nightly_test_manual_dispatch_is_isolated_from_pr_approval(self):
+        jobs = self.workflows["nightly"]["jobs"]
+        conditions = {
+            name: jobs[name]["if"] for name in ("manual", "require-target-branch")
+        }
+        for event, branch, repo, expected, rejected in (
+            ("workflow_dispatch", "sail_ci_cd", "t-head/sglang-for-sail", True, False),
+            ("workflow_dispatch", "feature", "t-head/sglang-for-sail", False, True),
+            ("workflow_dispatch", "sail_ci_cd", "contributor/fork", False, False),
+            (
+                "pull_request_target",
+                "sail_ci_cd",
+                "t-head/sglang-for-sail",
+                False,
+                False,
+            ),
+        ):
+            with self.subTest(event=event, branch=branch, repo=repo):
+                scope = self.nightly_scope(event=event, branch=branch, repository=repo)
+                result = self.evaluate_workflow(conditions, scope)
+                self.assertEqual(
+                    result, {"manual": expected, "require-target-branch": rejected}
+                )
 
     def test_nightly_image_policy_comes_from_trusted_settings(self):
         job = self.dispatch["jobs"]["plan"]
@@ -493,6 +554,7 @@ console.log(JSON.stringify(Object.fromEntries(
         return {
             "github": {
                 "repository": repository,
+                "ref": f"refs/heads/{branch}",
                 "ref_name": branch,
                 "event_name": event,
                 "event": {"schedule": cron},
@@ -966,6 +1028,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         for name, event, prop, required in (
             ("pr", "pull_request_target", "types", "synchronize"),
             ("nightly", "pull_request_target", "types", "synchronize"),
+            ("nightly", "workflow_dispatch", "inputs", "image_ref"),
             ("pr", "workflow_dispatch", "inputs", "run_legacy_sanity"),
         ):
             with self.subTest(workflow=name, event=event, required=required):
