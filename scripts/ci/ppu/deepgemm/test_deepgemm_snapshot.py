@@ -72,6 +72,53 @@ class SnapshotTest(unittest.TestCase):
                 with writer.writer(self.store, timeout=0):
                     self.fail("lock was stolen")
 
+    def test_failed_switches_do_not_displace_published_revisions(self):
+        inputs = [self.source(i) for i in range(4)]
+        versions = self.store / "snapshots"
+
+        def fail_switch():
+            with patch.object(writer, "select", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    writer.publish(self.store, inputs[3])
+
+        fail_switch()
+        self.assertEqual(writer.revisions(versions), [])
+        published = [writer.publish(self.store, s) for s in inputs[:3]]
+        fail_switch()
+        fail_switch()
+        self.assertEqual(writer.revisions(versions), published)
+        self.assertEqual(dg.current(self.store), published[-1])
+        latest = writer.publish(self.store, inputs[-1])
+        self.assertEqual(writer.revisions(versions), [*published[1:], latest])
+        self.assertEqual(dg.restore(self.store, self.root / "read"), 4)
+
+    def test_recover_interrupted_publication_and_expiration(self):
+        inputs = [self.source(i) for i in range(4)]
+        names = [writer.publish(self.store, s) for s in inputs[:3]]
+        versions = self.store / "snapshots"
+        # Simulate interruption before and after the atomic pointer switch.
+        active = versions / names[-1] / ".pending"
+        active.touch()
+        orphan = versions / "v000000000004"
+        orphan.mkdir()
+        (orphan / ".pending").touch()
+        (versions / ".building").mkdir()
+        self.assertEqual(writer.publish(self.store, inputs[0]), names[-1])
+        self.assertFalse(active.exists())
+        self.assertFalse(orphan.exists())
+        self.assertFalse((versions / ".building").exists())
+        self.assertEqual(writer.revisions(versions), names)
+
+        with patch.object(writer.shutil, "rmtree", side_effect=OSError("busy")):
+            latest = writer.publish(self.store, inputs[3])
+        self.assertEqual(dg.current(self.store), latest)
+        self.assertFalse((versions / names[0]).exists())
+        self.assertTrue((versions / ".expired").exists())
+        self.assertEqual(dg.restore(self.store, self.root / "read"), 4)
+        self.assertEqual(writer.publish(self.store, inputs[3]), latest)
+        self.assertFalse((versions / ".expired").exists())
+        self.assertEqual(writer.revisions(versions), [*names[1:], latest])
+
     def test_reject_unsafe_or_corrupt_snapshots(self):
         with self.assertRaises(ValueError):
             dg.namespace(self.root, "..", "lib", "board")
