@@ -21,7 +21,8 @@ tiers:
             16384: 2085.9040232923985
             65536: 1848.4829787946683
             102400: 1597.309804276172
-      - id: qwen3_8_27b_bf16_tp1_decode
-        preset: light_perf_decode
-        input: {batch_size: 16, input_len: [4096], output_len: 1536}
-        threshold: {metric: median_decode_throughput, min_tokens_per_s: 435.45709350654283, allowed_drop_ratio: 0.10}
+      # TODO: Re-enable TP1 decode once 810E CI throughput is stable (run 51013754748).
+      # - id: qwen3_8_27b_bf16_tp1_decode
+      #   preset: light_perf_decode
+      #   input: {batch_size: 16, input_len: [4096], output_len: 1536}
+      #   threshold: {metric: median_decode_throughput, min_tokens_per_s: 435.45709350654283, allowed_drop_ratio: 0.10}
