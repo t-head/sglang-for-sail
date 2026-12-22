@@ -12773,6 +12773,24 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
+    def _read_verified_public_recipe(self, ws: Path, env: dict[str, str]):
+        public_path = ws / "ppu-public/recipe.json"
+        verify = subprocess.run(
+            [
+                sys.executable,
+                str(ws / "scripts/ci/ppu/recipe_publish.py"),
+                "--verify-only",
+                str(public_path),
+            ],
+            cwd=ws,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        return json.loads(public_path.read_text(encoding="utf-8"))
+
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
         if not source or not (Path(source) / "runner.sh").is_file():
@@ -13483,9 +13501,9 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 pub = json.loads(
                     (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
                 )
+                self.assertEqual(pub["queue_s"], 3598)
                 if expected_rc == 0:
                     self.assertEqual(pub["outcome"], "pass")
-                    self.assertEqual(pub["queue_s"], 3598)
                 else:
                     self.assertEqual(pub["outcome"], "fail")
 
@@ -13519,6 +13537,10 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             )[0]
             retained = Path(env["PPU_CI_PRIVATE_RESULTS_ROOT"])
             job_name = "sglang-recipe-canceltest1234"
+            (raw_dir / "results").mkdir()
+            (raw_dir / "results/summary.json").write_text(
+                json.dumps({"outcome": "pass", "queue_s": 0}), encoding="utf-8"
+            )
             (log_dir / "_setup").mkdir(parents=True, exist_ok=True)
             (log_dir / job_name).mkdir(parents=True, exist_ok=True)
             (log_dir / job_name / "monitor.log").write_text(
@@ -13589,6 +13611,7 @@ exit 0
                     "WORKFLOW_CANCELLED": "true",
                     "CLUSTER_JOB_NAME": "",
                     "CLUSTER_JOB_STATUS": "",
+                    "CLUSTER_QUEUE_SECONDS": "",
                 },
                 capture_output=True,
                 text=True,
@@ -13623,12 +13646,11 @@ exit 0
                 (arc / "recipe-phase.txt").read_text(encoding="utf-8").strip(),
                 "cluster_worker",
             )
-            pub = json.loads(
-                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
-            )
+            pub = self._read_verified_public_recipe(ws, env)
             self.assertEqual(pub["outcome"], "fail")
             self.assertTrue(pub["private_retention"])
             self.assertEqual(pub["failure_phase"], "server_startup")
+            self.assertNotIn("queue_s", pub)
             self.assertFalse(log_dir.exists())
             self.assertFalse(ctx_path.exists())
             self.assertFalse(staged_job.exists())
@@ -14111,18 +14133,20 @@ exit 0
                     "CLUSTER_OUTCOME": "success",
                     "CLUSTER_JOB_NAME": job_name,
                     "CLUSTER_JOB_STATUS": "succeeded",
-                    "CLUSTER_QUEUE_SECONDS": "6600",
+                    "CLUSTER_QUEUE_SECONDS": "5401",
                 },
                 capture_output=True,
                 text=True,
                 timeout=20,
             )
             self.assertNotEqual(fin.returncode, 0)
-            pub = json.loads(
-                (ws / "ppu-public/recipe.json").read_text(encoding="utf-8")
-            )
+            pub = self._read_verified_public_recipe(ws, env)
             self.assertEqual(pub["outcome"], "fail")
             self.assertEqual(pub["failure_phase"], "cluster_submit")
+            self.assertEqual(pub["queue_s"], 5401)
+            self.assertEqual(
+                pub["runtime_image"], f"@{env['PPU_CI_RUNTIME_IMAGE_DIGEST']}"
+            )
 
     def test_finalize_rejects_untrusted_preexisting_raw_pod_status_when_snapshots_missing(
         self,
@@ -14472,12 +14496,17 @@ exit 0
                 ("unit_test", "ppu-unit-0", "1", "PPU unit test", 60),
             ):
                 prefix = f"PPU_CI_{mode.upper()}"
-                for forward, override, overrun in (
-                    (True, False, True),
-                    (True, True, False),
-                    (False, False, False),
+                for forward, override, queue_s in (
+                    (True, False, 5401),
+                    (True, True, 5460),
+                    (False, False, 5400),
+                    (True, False, ""),
+                    (True, False, "invalid"),
+                    (True, False, "86401"),
+                    # 2**64 wraps to zero in Bash arithmetic.
+                    (True, False, "18446744073709551616"),
                 ):
-                    with self.subTest(mode=mode, forward=forward, override=override):
+                    with self.subTest(mode=mode, forward=forward, queue_s=queue_s):
                         # Prepare removes the pinned action checkout before staging.
                         stage_script.parent.mkdir(parents=True, exist_ok=True)
                         stage_script.write_text(stage_source)
@@ -14485,7 +14514,9 @@ exit 0
                             "inputs:\n  execution_timeout_minutes:\n    default: ''\n"
                         )
                         queue_m, exec_m = (91, 45) if override else (90, default_exec)
-                        queue_s = queue_m * 60 + int(overrun)
+                        queue_valid = isinstance(queue_s, int)
+                        overrun = queue_valid and queue_s > queue_m * 60
+                        expect_fail = not queue_valid or overrun
                         overrides = {
                             f"{prefix}_QUEUE_TIMEOUT_MINUTES": str(queue_m)
                             if override
@@ -14494,20 +14525,21 @@ exit 0
                             if override
                             else "",
                         }
+                        run_env = {
+                            **env,
+                            "TIER": mode,
+                            "MODEL_KEY": model,
+                            "RECIPE_PPU_COUNT": width,
+                            "GITHUB_RUN_ATTEMPT": str(next(attempts)),
+                            "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"
+                            if forward
+                            else "false",
+                            **overrides,
+                        }
                         prep, outputs, fin, _ = _run_prepare_then_finalize(
                             scripts,
                             ws,
-                            {
-                                **env,
-                                "TIER": mode,
-                                "MODEL_KEY": model,
-                                "RECIPE_PPU_COUNT": width,
-                                "GITHUB_RUN_ATTEMPT": str(next(attempts)),
-                                "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"
-                                if forward
-                                else "false",
-                                **overrides,
-                            },
+                            run_env,
                             queue_seconds=str(queue_s),
                             simulate_cluster=simulate_cluster,
                         )
@@ -14530,15 +14562,22 @@ exit 0
                             outputs["command"],
                         )
                         self.assertEqual(
-                            fin.returncode, int(overrun), fin.stdout + fin.stderr
+                            fin.returncode, int(expect_fail), fin.stdout + fin.stderr
                         )
-                        public = json.loads((ws / "ppu-public/recipe.json").read_text())
+                        public = self._read_verified_public_recipe(ws, run_env)
+                        self.assertEqual(
+                            public["outcome"], "fail" if expect_fail else "pass"
+                        )
                         if overrun:
-                            self.assertEqual(public["outcome"], "fail")
                             self.assertEqual(public["failure_phase"], "cluster_submit")
-                        else:
-                            self.assertEqual(public["outcome"], "pass")
+                        if queue_valid:
                             self.assertEqual(public["queue_s"], queue_s)
+                        else:
+                            self.assertNotIn("queue_s", public)
+                        self.assertEqual(
+                            public.get("runtime_image"),
+                            f"@{env['PPU_CI_RUNTIME_IMAGE_DIGEST']}",
+                        )
 
     def test_interrupted_finalize_cleanup_preserves_logs_and_context_for_retry(self):
         result = dict(fast_result(), model="glm-5.3")

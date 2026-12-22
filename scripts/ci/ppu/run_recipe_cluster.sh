@@ -1115,28 +1115,48 @@ if ! collect_pod_statuses; then
     [[ "$mode" == legacy ]] || phase image_resolution
 fi
 
-if (( rc == 0 )); then
-    [[ "$queue_s" =~ ^[0-9]+$ ]] || rc=1
-    if (( rc == 0 )) && [[ "${QUEUE_TIMEOUT_MINUTES:-}" =~ ^[1-9][0-9]*$ ]] &&
+worker_ok=false
+(( rc == 0 )) && worker_ok=true
+queue_valid=false
+# Bound the decimal input before arithmetic and normalize any zero padding for jq.
+if [[ "${queue_s:-}" =~ ^0*([0-9]{1,5})$ ]] && (( 10#${BASH_REMATCH[1]} <= 86400 )); then
+    queue_s=$(( 10#${BASH_REMATCH[1]} ))
+    queue_valid=true
+fi
+queue_overrun=false
+if [[ "$worker_ok" == true ]]; then
+    if [[ "$queue_valid" != true ]]; then
+        rc=1
+    elif [[ "${QUEUE_TIMEOUT_MINUTES:-}" =~ ^[1-9][0-9]*$ ]] &&
         (( queue_s > QUEUE_TIMEOUT_MINUTES * 60 )); then
         echo "[finalize] [error] queue duration ${queue_s}s exceeded ${QUEUE_TIMEOUT_MINUTES}m budget"
         rc=1
-        if [[ "$INPUT_WORKFLOW_STATUS" != cancelled ]]; then
-            printf 'cluster_submit\n' > "$raw/worker-phase.txt" 2>/dev/null || true
-            phase cluster_submit
+        queue_overrun=true
+    fi
+fi
+if [[ "$queue_overrun" == true && "$INPUT_WORKFLOW_STATUS" != cancelled ]]; then
+    printf 'cluster_submit\n' > "$raw/worker-phase.txt" 2>/dev/null || true
+    phase cluster_submit
+fi
+
+if [[ "$mode" != legacy ]]; then
+    # Replace or remove the worker's placeholder even when finalization fails.
+    if [[ -f "$raw/results/summary.json" && ! -L "$raw/results/summary.json" ]]; then
+        if [[ "$queue_valid" == true ]]; then
+            jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" \
+                > "$raw/summary.tmp" && mv -- "$raw/summary.tmp" "$raw/results/summary.json" || rc=1
+        else
+            jq 'del(.queue_s)' "$raw/results/summary.json" \
+                > "$raw/summary.tmp" && mv -- "$raw/summary.tmp" "$raw/results/summary.json" || rc=1
         fi
     fi
-    if (( rc == 0 )) && [[ "$mode" != legacy ]]; then
+    if (( rc == 0 )); then
         phase image_resolution
         if ! record_runtime_image; then
             rc=1
-        elif ! jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" > "$raw/summary.tmp" ||
-            ! mv -- "$raw/summary.tmp" "$raw/results/summary.json"; then
-            rc=1
         fi
-    fi
-else
-    if [[ "$mode" != legacy && ! -f "$raw/provenance.json" ]]; then
+    elif [[ ! -f "$raw/provenance.json" ]]; then
+        # Preserve the phase that already failed.
         record_runtime_image || true
     fi
 fi
