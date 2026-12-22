@@ -352,6 +352,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         self.assertIn("github.run_attempt", gate["outputs"]["cooldown-attempt"])
         self.assertEqual(approval["permissions"]["actions"], "read")
+        self.assertEqual(approval["permissions"]["pull-requests"], "read")
 
         for name, parent, protected in (
             ("pr-test-ppu", "check-changes", ("ppu-ci-selftest", "ppu-build")),
@@ -387,6 +388,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
                     )
                     permissions = job.get("permissions", workflow["permissions"])
                     self.assertEqual(permissions["actions"], "read")
+                    self.assertEqual(permissions["pull-requests"], "read")
 
     def test_runtime_image_is_only_configured_by_runner_environment(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"

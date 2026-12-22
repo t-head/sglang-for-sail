@@ -242,6 +242,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     steps:
       - name: Recheck PPU cooldown on partial reruns
         if: github.event_name == 'pull_request_target' && needs.check-changes.outputs.cooldown-attempt != github.run_attempt
@@ -329,6 +330,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     container:
       image: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-hggcrt3-py312-20261005
     env:
