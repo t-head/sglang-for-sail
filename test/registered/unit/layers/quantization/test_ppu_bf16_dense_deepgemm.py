@@ -7,8 +7,9 @@ test/registered/kernels/ops/gemm/test_ppu_bf16_dense_gemm.py, which is
 registered for the PPU suite instead.
 """
 
+import traceback
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -16,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 import sglang.srt.layers.deep_gemm_wrapper.compile_utils as compile_utils
+import sglang.srt.layers.deep_gemm_wrapper.entrypoint as dg_entrypoint
 import sglang.srt.layers.quantization.unquant as unquant
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -1345,6 +1347,1250 @@ class TestPpuEngramWkvRoute(CustomTestCase):
             out = unquant.try_ppu_engram_wkv_bf16(layer, x)
         self.assertIs(out, expected)
         linear.assert_called_once_with(x, layer.weight, engram_wkv=True)
+
+
+class TestSailDeepgemmBf16Warmup(CustomTestCase):
+    @staticmethod
+    def _gate_patches():
+        stack = ExitStack()
+        stack.enter_context(patch.object(unquant, "_is_ppu", True))
+        stack.enter_context(patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89))
+        stack.enter_context(
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True)
+        )
+        stack.enter_context(
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            )
+        )
+        stack.enter_context(
+            patch.object(unquant, "is_batch_invariant_mode_enabled", return_value=False)
+        )
+        stack.enter_context(
+            patch.object(torch.compiler, "is_compiling", return_value=False)
+        )
+        stack.enter_context(
+            patch.object(unquant, "_is_k_major_bf16_dense", return_value=True)
+        )
+        return stack
+
+    def test_helper_forwards_bounded_warmup_m_list(self):
+        x = SimpleNamespace(
+            is_cuda=True, dim=lambda: 2, shape=(3, 64), data_ptr=lambda: 0
+        )
+        weight = SimpleNamespace(dim=lambda: 2, shape=(32, 64), data_ptr=lambda: 0)
+        expected = object()
+        with (
+            self._gate_patches(),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as dense,
+        ):
+            out = unquant.sail_deepgemm_bf16_linear(
+                x, weight, warmup_m_list=(8, 3, 4, 3)
+            )
+        self.assertIs(out, expected)
+        dense.assert_called_once_with(
+            x, weight, warmup_m_list=(3, 4, 8), log_hits=False
+        )
+
+    def test_helper_keeps_default_dense_warmup_when_unbounded(self):
+        x = SimpleNamespace(
+            is_cuda=True, dim=lambda: 2, shape=(3, 64), data_ptr=lambda: 0
+        )
+        weight = SimpleNamespace(dim=lambda: 2, shape=(32, 64), data_ptr=lambda: 0)
+        expected = object()
+        with (
+            self._gate_patches(),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as dense,
+        ):
+            out = unquant.sail_deepgemm_bf16_linear(x, weight)
+        self.assertIs(out, expected)
+        dense.assert_called_once_with(x, weight, log_hits=False)
+
+    def test_op_forwards_warmup_list_to_deep_gemm(self):
+        with patch.object(unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16bf16") as gemm:
+            unquant._ppu_gemm_nt_bf16.__wrapped__(
+                _bf16(2, 64),
+                _bf16(32, 64),
+                _bf16(2, 32),
+                warmup_m_list=[3, 4, 8],
+            )
+        gemm.assert_called_once()
+        self.assertEqual(gemm.call_args.kwargs["warmup_m_list"], (3, 4, 8))
+
+    def test_linear_passes_warmup_list_to_kernel(self):
+        kernel = Mock()
+
+        def _fake_kernel(lhs, rhs, out, **kwargs):
+            out.fill_(1.0)
+
+        kernel.side_effect = _fake_kernel
+        saved = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with patch.object(unquant, "_ppu_gemm_nt_bf16", kernel):
+                out = unquant._ppu_bf16_dense_linear(
+                    _bf16(3, 64), _bf16(32, 64), warmup_m_list=(3, 4, 8)
+                )
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved)
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.kwargs["warmup_m_list"], [3, 4, 8])
+        self.assertEqual(out.shape, (3, 32))
+
+
+class _ModeAwareDeepGemmBackend:
+    """CPU stand-in for the SAIL DeepGEMM runtime.
+
+    Compile mode 1 is ONLY_COMPILE: the real backend compiles the kernel but
+    skips the launch, leaving the output buffer unwritten. Mode 0 launches.
+    """
+
+    def __init__(self):
+        self.compile_mode = 0
+        self.launches = 0
+
+    def get_compile_mode(self):
+        return self.compile_mode
+
+    def set_compile_mode(self, mode):
+        self.compile_mode = mode
+
+    def bf16_gemm_nt(self, lhs, rhs, out, **kwargs):
+        if self.compile_mode == 1:
+            return
+        self.launches += 1
+        out.copy_(lhs @ rhs.T)
+
+
+class _FakeWarmupExecutor:
+    def __init__(self, backend, max_m, n, k, fail_ms):
+        self.backend = backend
+        self.max_m = max_m
+        self.fail_ms = fail_ms
+        self.warmed = []
+        self.lhs = torch.zeros((max_m, k), dtype=torch.bfloat16)
+        self.rhs = torch.zeros((n, k), dtype=torch.bfloat16)
+        self.out = torch.zeros((max_m, n), dtype=torch.bfloat16)
+
+    def execute(self, m):
+        self.warmed.append(m)
+        if m in self.fail_ms:
+            raise RuntimeError("injected warmup failure")
+        self.backend.bf16_gemm_nt(self.lhs[:m], self.rhs, self.out[:m])
+
+
+class TestWarmupFailureRecovery(CustomTestCase):
+    """A failed shared warmup must not poison later projections.
+
+    If executor.execute() raises mid-sweep, the process must leave
+    ONLY_COMPILE mode and the warmup key must be cleared for a bounded
+    retry; otherwise the next call skips the kernel launch, counts a hit,
+    and returns the unwritten torch.empty output buffer. Once the retry
+    budget is exhausted the key stays marked so a persistently failing
+    sweep stops re-running, while runtime shapes still execute on demand.
+    """
+
+    def test_warmup_failure_restores_mode_and_next_call_executes(self):
+        backend = _ModeAwareDeepGemmBackend()
+        fail_ms = {4}  # inject at the second warmup size
+        executors = []
+        m_list = (2, 4, 8)
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            executor = _FakeWarmupExecutor(backend, max_m, n, k, fail_ms)
+            executors.append(executor)
+            return executor
+
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        expected = F.linear(x, weight)
+        init_dict = {}
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with (
+                patch.object(compile_utils, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "is_sail", return_value=True),
+                patch.object(compile_utils, "_INITIALIZATION_DICT", init_dict),
+                patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", {}),
+                patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+                patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+                patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+                patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+                patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+                patch.object(
+                    compile_utils,
+                    "_local_rank_compile_lock",
+                    side_effect=lambda *args: nullcontext(),
+                ),
+                patch.object(
+                    compile_utils, "get_available_gpu_memory", return_value=100.0
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "create",
+                    side_effect=create_executor,
+                ),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "current_stream"),
+                patch.object(torch.cuda, "empty_cache"),
+                patch.object(
+                    unquant, "_ppu_gemm_nt_bf16", unquant._ppu_gemm_nt_bf16.__wrapped__
+                ),
+            ):
+                # First call: warmup dies at m=4; the projection must fall
+                # back to F.linear and leave no poisoned state behind. The
+                # best-effort single-shape warm of the current m=4 also fails
+                # here (same injected failure), leaving compile mode restored.
+                with self.assertLogs(unquant.logger, level="WARNING"):
+                    out1 = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=m_list
+                    )
+                self.assertTrue(torch.equal(out1, expected))
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 1)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 0)
+                self.assertEqual(executors[0].warmed, [2, 4])
+                self.assertEqual(executors[1].warmed, [4])
+                self.assertEqual(len(executors), 2)
+                self.assertEqual(backend.compile_mode, 0)
+                self.assertEqual(backend.launches, 0)
+                self.assertEqual(init_dict, {})
+
+                # Second call: warmup retries from scratch, then the real
+                # projection must launch the kernel and write the output.
+                fail_ms.clear()
+                out2 = unquant._ppu_bf16_dense_linear(x, weight, warmup_m_list=m_list)
+                self.assertEqual(len(executors), 3)
+                self.assertEqual(executors[2].warmed, [2, 4, 8])
+                self.assertEqual(backend.compile_mode, 0)
+                self.assertEqual(backend.launches, 1)
+                self.assertTrue(torch.equal(out2, expected))
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 1)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 1)
+                self.assertEqual(len(init_dict), 1)
+
+                # Third call: the successful warmup is reused, the kernel
+                # still launches.
+                out3 = unquant._ppu_bf16_dense_linear(x, weight, warmup_m_list=m_list)
+                self.assertEqual(len(executors), 3)
+                self.assertEqual(backend.launches, 2)
+                self.assertTrue(torch.equal(out3, expected))
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    def test_persistent_warmup_failure_stops_repeating_bulk_sweep(self):
+        """After the bounded retry is exhausted, later eager calls must not
+        re-run the full sweep, its allocations or the cross-rank lock; the
+        kernel still executes on demand and other warmup keys keep sweeping.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        executors = []
+        locks = []
+        m_list = (2, 4, 8)
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            executor = _FakeWarmupExecutor(backend, max_m, n, k, {4})
+            executors.append(executor)
+            return executor
+
+        def counting_lock(*args):
+            locks.append(args)
+            return nullcontext()
+
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        expected = F.linear(x, weight)
+        init_dict = {}
+        failure_counts = {}
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with (
+                patch.object(compile_utils, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "is_sail", return_value=True),
+                patch.object(compile_utils, "_INITIALIZATION_DICT", init_dict),
+                patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", failure_counts),
+                patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+                patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+                patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+                patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+                patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+                patch.object(
+                    compile_utils, "_local_rank_compile_lock", side_effect=counting_lock
+                ),
+                patch.object(
+                    compile_utils, "get_available_gpu_memory", return_value=100.0
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "create",
+                    side_effect=create_executor,
+                ),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "current_stream"),
+                patch.object(torch.cuda, "empty_cache"),
+                patch.object(
+                    unquant, "_ppu_gemm_nt_bf16", unquant._ppu_gemm_nt_bf16.__wrapped__
+                ),
+            ):
+                # Initial attempt fails; the key is cleared for one retry.
+                # The best-effort single-shape warm of m=4 hits the same
+                # injected failure, so each failed call adds sweep + single.
+                with self.assertLogs(unquant.logger, level="WARNING"):
+                    out1 = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=m_list
+                    )
+                self.assertTrue(torch.equal(out1, expected))
+                self.assertEqual(len(executors), 2)
+                self.assertEqual(len(locks), 1)
+                self.assertEqual(backend.compile_mode, 0)
+                self.assertEqual(init_dict, {})
+                self.assertEqual(list(failure_counts.values()), [1])
+
+                # Bounded retry fails too; the key stays marked as handled.
+                with self.assertLogs(compile_utils.logger, level="WARNING"):
+                    out2 = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=m_list
+                    )
+                self.assertTrue(torch.equal(out2, expected))
+                self.assertEqual(len(executors), 4)
+                self.assertEqual(len(locks), 2)
+                self.assertEqual(backend.compile_mode, 0)
+                self.assertEqual(len(init_dict), 1)
+                self.assertEqual(list(failure_counts.values()), [2])
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+
+                # Later eager calls skip the sweep and the lock entirely but
+                # still launch the kernel on demand and compute correctly.
+                for call in range(2):
+                    out = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=m_list
+                    )
+                    self.assertTrue(torch.equal(out, expected))
+                    self.assertEqual(len(executors), 4)
+                    self.assertEqual(len(locks), 2)
+                    self.assertEqual(backend.compile_mode, 0)
+                    self.assertEqual(backend.launches, call + 1)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 2)
+
+                # The cap is per key: a different warmup list still sweeps.
+                other = unquant._ppu_bf16_dense_linear(x, weight, warmup_m_list=(2, 8))
+                self.assertTrue(torch.equal(other, expected))
+                self.assertEqual(len(executors), 5)
+                self.assertEqual(executors[4].warmed, [2, 8])
+                self.assertEqual(len(init_dict), 2)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    def test_capture_after_two_failed_warmups_launches_warmed_shape(self):
+        """Two sweep failures may consume both eager warmups; the best-effort
+        single-shape warm must leave the current shape compiled so an
+        immediately following graph capture launches it without any sweep,
+        lock, or first-use setup inside capture.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        executors = []
+        locks = []
+        m_list = (2, 4, 8)
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            executor = _FakeWarmupExecutor(backend, max_m, n, k, {4})
+            executors.append(executor)
+            return executor
+
+        def counting_lock(*args):
+            locks.append(args)
+            return nullcontext()
+
+        # Current projection shape m=3 is not the failing warmup size, so the
+        # single-shape eager warm succeeds while the sweep keeps dying at 4.
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        expected = F.linear(x, weight)
+        init_dict = {}
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        capturing = False
+        try:
+            with (
+                patch.object(compile_utils, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "is_sail", return_value=True),
+                patch.object(compile_utils, "_INITIALIZATION_DICT", init_dict),
+                patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", {}),
+                patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+                patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+                patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+                patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+                patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+                patch.object(
+                    compile_utils, "_local_rank_compile_lock", side_effect=counting_lock
+                ),
+                patch.object(
+                    compile_utils, "get_available_gpu_memory", return_value=100.0
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "create",
+                    side_effect=create_executor,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "is_current_stream_capturing",
+                    side_effect=lambda: capturing,
+                ),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "current_stream"),
+                patch.object(torch.cuda, "empty_cache"),
+                patch.object(
+                    unquant, "_ppu_gemm_nt_bf16", unquant._ppu_gemm_nt_bf16.__wrapped__
+                ),
+            ):
+                # Both eager warmups fail their sweep at m=4 and fall back to
+                # F.linear, but each warms the current m=3 shape eagerly.
+                # unquant logs only the first error; compile_utils logs the
+                # retry-budget exhaustion on the second failure.
+                for attempt, log_owner in enumerate(
+                    (unquant.logger, compile_utils.logger)
+                ):
+                    with self.assertLogs(log_owner, level="WARNING"):
+                        out = unquant._ppu_bf16_dense_linear(
+                            x, weight, warmup_m_list=m_list
+                        )
+                    self.assertTrue(torch.equal(out, expected))
+                    self.assertEqual(executors[2 * attempt].warmed, [2, 4])
+                    self.assertEqual(executors[2 * attempt + 1].warmed, [3])
+                    self.assertEqual(backend.compile_mode, 0)
+                self.assertEqual(len(executors), 4)
+                self.assertEqual(len(locks), 2)
+                self.assertEqual(backend.launches, 0)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+
+                # Capture immediately after: no sweep, no single-shape warm,
+                # no lock; the already-warmed kernel launches and computes.
+                capturing = True
+                out = unquant._ppu_bf16_dense_linear(x, weight, warmup_m_list=m_list)
+                self.assertTrue(torch.equal(out, expected))
+                self.assertEqual(len(executors), 4)
+                self.assertEqual(len(locks), 2)
+                self.assertEqual(backend.compile_mode, 0)
+                self.assertEqual(backend.launches, 1)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 1)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    @staticmethod
+    @contextmanager
+    def _mocked_sweep(sweep):
+        with (
+            patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+            patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", {}),
+            patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+            patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+            patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+            patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+            patch.object(
+                compile_utils,
+                "_local_rank_compile_lock",
+                side_effect=lambda *args: nullcontext(),
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(compile_utils, "_compile_deep_gemm_one_type_all", sweep),
+        ):
+            yield
+
+    def test_recovery_only_applies_to_dense_bf16_executor(self):
+        """FP8 and several grouped executors skip m >= max_m, and grouped
+        contiguous layouts drop unaligned row counts, so a single-shape
+        recovery sweep there would allocate buffers without ever warming the
+        requested shape; only the dense BF16 executor may recover.
+        """
+        kernel_types = compile_utils.DeepGemmKernelType
+        for kernel_type, expect_recovery in (
+            (kernel_types.GEMM_NT_BF16BF16BF16, True),
+            (kernel_types.GEMM_NT_BF16BF16F32, False),
+            (kernel_types.GEMM_NT_F8F8BF16, False),
+            (kernel_types.GROUPED_GEMM_NT_BF16_CONTIG, False),
+            (kernel_types.GROUPED_GEMM_NT_F8F8BF16_CONTIG, False),
+        ):
+            with self.subTest(kernel_type=kernel_type.name):
+                sweep = Mock(side_effect=RuntimeError("injected warmup failure"))
+                with self._mocked_sweep(sweep):
+                    with self.assertRaises(RuntimeError):
+                        compile_utils._maybe_compile_deep_gemm_one_type_all(
+                            kernel_type=kernel_type,
+                            n=32,
+                            k=64,
+                            num_groups=1,
+                            m_list=(2, 4, 8),
+                            current_m=3,
+                        )
+                if expect_recovery:
+                    self.assertEqual(sweep.call_count, 2)
+                    self.assertEqual(sweep.call_args_list[1].kwargs["m_list"], [3])
+                else:
+                    self.assertEqual(sweep.call_count, 1)
+
+    def test_recovery_propagates_interrupt_and_exit(self):
+        """A KeyboardInterrupt or SystemExit raised by the recovery warm must
+        propagate instead of being swallowed in favor of the sweep error;
+        an ordinary recovery error still falls back to the sweep error.
+        """
+        for recovery_error, expected_error in (
+            (KeyboardInterrupt(), KeyboardInterrupt),
+            (SystemExit(1), SystemExit),
+            (ValueError("recovery"), RuntimeError),
+        ):
+            with self.subTest(recovery=type(recovery_error).__name__):
+                sweep = Mock(
+                    side_effect=[
+                        RuntimeError("injected warmup failure"),
+                        recovery_error,
+                    ]
+                )
+                with self._mocked_sweep(sweep):
+                    with self.assertRaises(expected_error):
+                        compile_utils._maybe_compile_deep_gemm_one_type_all(
+                            kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+                            n=32,
+                            k=64,
+                            num_groups=1,
+                            m_list=(2, 4, 8),
+                            current_m=3,
+                        )
+                self.assertEqual(sweep.call_count, 2)
+
+    def test_sweep_interrupt_skips_recovery_and_restores_mode(self):
+        """A KeyboardInterrupt or SystemExit raised by the bulk sweep must
+        propagate without starting more GPU work: no stream synchronize, no
+        recovery compile, while the ONLY_COMPILE mode is still restored.
+        """
+        for interrupt in (KeyboardInterrupt(), SystemExit(1)):
+            with self.subTest(exc=type(interrupt).__name__):
+                backend = _ModeAwareDeepGemmBackend()
+                executors = []
+
+                class InterruptingExecutor(_FakeWarmupExecutor):
+                    def execute(self, m):
+                        self.warmed.append(m)
+                        if m == 4:
+                            raise interrupt
+                        self.backend.bf16_gemm_nt(self.lhs[:m], self.rhs, self.out[:m])
+
+                def create_executor(kernel_type, *, max_m, n, k, num_groups):
+                    executor = InterruptingExecutor(backend, max_m, n, k, set())
+                    executors.append(executor)
+                    return executor
+
+                with (
+                    patch.object(compile_utils, "deep_gemm", backend, create=True),
+                    patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+                    patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", {}),
+                    patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+                    patch.object(
+                        compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True
+                    ),
+                    patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+                    patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+                    patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+                    patch.object(
+                        compile_utils,
+                        "_local_rank_compile_lock",
+                        side_effect=lambda *args: nullcontext(),
+                    ),
+                    patch.object(
+                        compile_utils, "get_available_gpu_memory", return_value=100.0
+                    ),
+                    patch.object(
+                        compile_utils._BaseWarmupExecutor,
+                        "create",
+                        side_effect=create_executor,
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=False
+                    ),
+                    patch.object(torch.cuda, "current_device", return_value=0),
+                    patch.object(torch.cuda, "current_stream") as stream,
+                    patch.object(torch.cuda, "empty_cache"),
+                ):
+                    with self.assertRaises(type(interrupt)):
+                        compile_utils._maybe_compile_deep_gemm_one_type_all(
+                            kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+                            n=32,
+                            k=64,
+                            num_groups=1,
+                            m_list=(2, 4, 8),
+                            current_m=3,
+                        )
+                self.assertEqual(len(executors), 1)
+                self.assertEqual(executors[0].warmed, [2, 4])
+                self.assertEqual(backend.compile_mode, 0)
+                stream.return_value.synchronize.assert_not_called()
+
+    def test_recovery_releases_failed_executor_before_allocating(self):
+        """The failed sweep's traceback pins its executor's activation,
+        weight, and output buffers; recovery must release them before
+        allocating a second executor so the two buffer sets do not stack,
+        while the re-raised error keeps its file/line diagnostics.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        m_list = (2, 4, 8)
+        refs = []
+        warmed = []
+        alive_at_recovery = []
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            if refs:
+                # Recovery allocation: the failed sweep executor must already
+                # be garbage, not kept alive by its exception traceback.
+                alive_at_recovery.append(refs[0]() is not None)
+            executor = _FakeWarmupExecutor(
+                backend, max_m, n, k, {4} if not refs else set()
+            )
+            refs.append(weakref.ref(executor))
+            warmed.append(executor.warmed)
+            return executor
+
+        with (
+            patch.object(compile_utils, "deep_gemm", backend, create=True),
+            patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+            patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", {}),
+            patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+            patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+            patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+            patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+            patch.object(
+                compile_utils,
+                "_local_rank_compile_lock",
+                side_effect=lambda *args: nullcontext(),
+            ),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=100.0),
+            patch.object(
+                compile_utils._BaseWarmupExecutor,
+                "create",
+                side_effect=create_executor,
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            # assertRaises strips the traceback, so capture the error by hand
+            # to also check its diagnostics.
+            caught = None
+            try:
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+                    n=32,
+                    k=64,
+                    num_groups=1,
+                    m_list=m_list,
+                    current_m=3,
+                )
+            except RuntimeError as exc:
+                caught = exc
+        self.assertIsNotNone(caught)
+        self.assertEqual(alive_at_recovery, [False])
+        self.assertEqual(len(refs), 2)
+        self.assertIsNone(refs[0]())
+        self.assertEqual(warmed[0], [2, 4])
+        self.assertEqual(warmed[1], [3])
+        self.assertEqual(backend.compile_mode, 0)
+        # Clearing frame locals must keep the failure site in the traceback.
+        frames = traceback.extract_tb(caught.__traceback__)
+        self.assertTrue(any(f.name == "execute" for f in frames))
+
+    def test_recovery_releases_chained_failed_executor_before_allocating(self):
+        """A wrapped compilation error keeps the failed executor alive through
+        its cause/context traceback; recovery must clear the whole chain so
+        the buffers are released before a second executor is allocated.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        refs = []
+        alive_at_recovery = []
+
+        class ChainedFailExecutor(_FakeWarmupExecutor):
+            def _fail(self, m):
+                # This deeper frame holds self (the executor) and appears only
+                # in the inner exception's traceback, not the outer one, so
+                # clearing just the outer traceback would keep the executor
+                # alive through the cause chain.
+                raise ValueError("inner compile failure")
+
+            def execute(self, m):
+                self.warmed.append(m)
+                if m == 4:
+                    try:
+                        self._fail(m)
+                    except ValueError as inner:
+                        raise RuntimeError("injected warmup failure") from inner
+                self.backend.bf16_gemm_nt(self.lhs[:m], self.rhs, self.out[:m])
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            if refs:
+                alive_at_recovery.append(refs[0]() is not None)
+            executor = ChainedFailExecutor(backend, max_m, n, k, set())
+            refs.append(weakref.ref(executor))
+            return executor
+
+        with (
+            patch.object(compile_utils, "deep_gemm", backend, create=True),
+            patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+            patch.object(compile_utils, "_WARMUP_FAILURE_COUNTS", {}),
+            patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+            patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+            patch.object(compile_utils, "_IS_FIRST_RANK_ON_NODE", False),
+            patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+            patch.object(
+                compile_utils,
+                "_local_rank_compile_lock",
+                side_effect=lambda *args: nullcontext(),
+            ),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=100.0),
+            patch.object(
+                compile_utils._BaseWarmupExecutor,
+                "create",
+                side_effect=create_executor,
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            with self.assertRaises(RuntimeError):
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+                    n=32,
+                    k=64,
+                    num_groups=1,
+                    m_list=(2, 4, 8),
+                    current_m=3,
+                )
+        self.assertEqual(alive_at_recovery, [False])
+        self.assertEqual(len(refs), 2)
+        self.assertIsNone(refs[0]())
+        self.assertEqual(backend.compile_mode, 0)
+
+    def test_pruned_recovery_falls_back_to_linear_during_capture(self):
+        """Memory pruning can remove recovery's only row count without
+        compiling a kernel (modelled on M=4096, N=32768, K=256 with ~0.20 GiB
+        free). That shape must not be treated as prepared: an immediately
+        following capture falls back to F.linear instead of launching an
+        unprepared kernel, until an eager launch prepares it.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        executors = []
+        fail_ms = {4}
+        budget = [0.20]
+        capturing = [False]
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            executor = _FakeWarmupExecutor(backend, max_m, n, k, set(fail_ms))
+            executors.append(executor)
+            return executor
+
+        def memory_requirement(kernel_type, *, max_m, n, k, num_groups, **kwargs):
+            # 4096 rows need ~0.27 GiB (above the 0.20 budget); 2048 fit.
+            return 0.27 if max_m >= 4096 else 0.14
+
+        x = torch.randn(4096, 64, dtype=torch.bfloat16)
+        weight = torch.randn(512, 64, dtype=torch.bfloat16)
+        expected = F.linear(x, weight)
+        shape_key = (
+            compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+            512,
+            64,
+            1,
+            4096,
+        )
+        unprepared = set()
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with (
+                patch.object(compile_utils, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "is_sail", return_value=True),
+                patch.multiple(
+                    compile_utils,
+                    _INITIALIZATION_DICT={},
+                    _WARMUP_FAILURE_COUNTS={},
+                    _UNPREPARED_CAPTURE_SHAPES=unprepared,
+                    _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                    _DO_COMPILE_ALL=True,
+                    _IS_FIRST_RANK_ON_NODE=False,
+                    _IN_PRECOMPILE_STAGE=True,
+                ),
+                patch.object(
+                    compile_utils,
+                    "_local_rank_compile_lock",
+                    side_effect=lambda *args: nullcontext(),
+                ),
+                patch.object(
+                    compile_utils,
+                    "get_available_gpu_memory",
+                    side_effect=lambda **kwargs: budget[0],
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "get_memory_requirement",
+                    side_effect=memory_requirement,
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "create",
+                    side_effect=create_executor,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "is_current_stream_capturing",
+                    side_effect=lambda: capturing[0],
+                ),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "current_stream"),
+                patch.object(torch.cuda, "empty_cache"),
+                patch.object(
+                    unquant, "_ppu_gemm_nt_bf16", unquant._ppu_gemm_nt_bf16.__wrapped__
+                ),
+            ):
+                # Eager call: the sweep fails at 4096 and recovery's only row
+                # count is pruned away, so nothing is compiled for m=4096.
+                with self.assertLogs(unquant.logger, level="WARNING"):
+                    out1 = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=(2, 4, 8)
+                    )
+                self.assertTrue(torch.equal(out1, expected))
+                self.assertEqual(executors[0].warmed, [2, 4])
+                self.assertEqual(executors[1].warmed, [])
+                self.assertIn(shape_key, unprepared)
+                self.assertEqual(backend.launches, 0)
+
+                # Capture immediately after: the unprepared shape must fall
+                # back to F.linear, never launching the kernel inside the graph.
+                capturing[0] = True
+                out2 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out2, expected))
+                self.assertEqual(backend.launches, 0)
+                self.assertIn(shape_key, unprepared)
+
+                # With memory headroom an eager launch prepares the shape and
+                # clears the mark, so a later capture may use the kernel again.
+                capturing[0] = False
+                budget[0] = 100.0
+                fail_ms.clear()
+                out3 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out3, expected))
+                self.assertNotIn(shape_key, unprepared)
+                self.assertEqual(backend.launches, 1)
+
+                capturing[0] = True
+                out4 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out4, expected))
+                self.assertEqual(backend.launches, 2)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    def test_allocation_shrink_marks_shape_unprepared_for_capture(self):
+        """Allocation retries can shrink the recovery executor below the
+        requested row count (4096 -> 3072); execute() then silently skips
+        m=4096. The returned row counts must reflect the executor's final
+        max_m so the shape is marked unprepared and capture falls back to
+        F.linear instead of launching an unprepared kernel.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        executors = []
+        fail_ms = {4}
+        capturing = [False]
+        orig_create = compile_utils._BaseWarmupExecutor.create
+        orig_execute = compile_utils._NormalWarmupExecutor_bf16.execute
+
+        def create_executor(kernel_type, **kwargs):
+            executor = orig_create(kernel_type, **kwargs)
+            executors.append(executor)
+            return executor
+
+        def setup_tensors(self, max_m, n, k, num_groups):
+            # Model an allocation failure above 3072 rows: the real
+            # _BaseWarmupExecutor.__init__ retry loop shrinks max_m by 1024.
+            if max_m > 3072:
+                raise RuntimeError("injected allocation failure")
+            self.lhs = torch.zeros((max_m, k), dtype=torch.bfloat16)
+            self.rhs = torch.zeros((n, k), dtype=torch.bfloat16)
+            self.out = torch.zeros((max_m, n), dtype=torch.bfloat16)
+
+        def failing_execute(self, m):
+            if m in fail_ms:
+                raise RuntimeError("injected warmup failure")
+            return orig_execute(self, m)
+
+        x = torch.randn(4096, 64, dtype=torch.bfloat16)
+        weight = torch.randn(512, 64, dtype=torch.bfloat16)
+        expected = F.linear(x, weight)
+        shape_key = (
+            compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+            512,
+            64,
+            1,
+            4096,
+        )
+        unprepared = set()
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with (
+                patch.object(compile_utils, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "is_sail", return_value=True),
+                patch.multiple(
+                    compile_utils,
+                    _INITIALIZATION_DICT={},
+                    _WARMUP_FAILURE_COUNTS={},
+                    _UNPREPARED_CAPTURE_SHAPES=unprepared,
+                    _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                    _DO_COMPILE_ALL=True,
+                    _IS_FIRST_RANK_ON_NODE=False,
+                    _IN_PRECOMPILE_STAGE=True,
+                ),
+                patch.object(
+                    compile_utils,
+                    "_local_rank_compile_lock",
+                    side_effect=lambda *args: nullcontext(),
+                ),
+                patch.object(
+                    compile_utils, "get_available_gpu_memory", return_value=100.0
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "create",
+                    side_effect=create_executor,
+                ),
+                patch.object(
+                    compile_utils._NormalWarmupExecutor_bf16,
+                    "setup_tensors",
+                    setup_tensors,
+                ),
+                patch.object(
+                    compile_utils._NormalWarmupExecutor_bf16,
+                    "execute",
+                    failing_execute,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "is_current_stream_capturing",
+                    side_effect=lambda: capturing[0],
+                ),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "current_stream"),
+                patch.object(torch.cuda, "empty_cache"),
+                patch.object(
+                    unquant, "_ppu_gemm_nt_bf16", unquant._ppu_gemm_nt_bf16.__wrapped__
+                ),
+            ):
+                # Eager call: the sweep fails and recovery's executor shrinks
+                # from 4096 to 3072 rows, so m=4096 is skipped, not compiled.
+                with self.assertLogs(unquant.logger, level="WARNING"):
+                    out1 = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=(2, 4, 8)
+                    )
+                self.assertTrue(torch.equal(out1, expected))
+                self.assertEqual(executors[1].max_m, 3072)
+                self.assertIn(shape_key, unprepared)
+                self.assertEqual(backend.launches, 0)
+
+                # Capture immediately after: the skipped shape must fall back
+                # to F.linear, never launching an unprepared kernel.
+                capturing[0] = True
+                out2 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out2, expected))
+                self.assertEqual(backend.launches, 0)
+                self.assertIn(shape_key, unprepared)
+
+                # An eager launch prepares the shape on demand and clears the
+                # mark, so a later capture may use the kernel again.
+                capturing[0] = False
+                fail_ms.clear()
+                out3 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out3, expected))
+                self.assertNotIn(shape_key, unprepared)
+                self.assertEqual(backend.launches, 1)
+
+                capturing[0] = True
+                out4 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out4, expected))
+                self.assertEqual(backend.launches, 2)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    def test_capture_guard_checks_membership_before_cuda_query(self):
+        """Healthy callers (prepared shapes, FP8/grouped kernels) must not pay
+        a CUDA capture-state query on every shared-hook call: the guard checks
+        the unprepared-shape set first and only queries CUDA on a hit.
+        """
+        kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16
+        shape_key = (kernel_type, 32, 64, 1, 3)
+        query = Mock(return_value=True)
+        with (
+            patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+            patch.object(compile_utils, "_UNPREPARED_CAPTURE_SHAPES", set()),
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", False),
+            patch.object(torch.cuda, "is_current_stream_capturing", query),
+        ):
+            compile_utils._maybe_compile_deep_gemm_one_type_all(
+                kernel_type=kernel_type,
+                n=32,
+                k=64,
+                num_groups=1,
+                m_list=(2, 4, 8),
+                current_m=3,
+            )
+            query.assert_not_called()
+
+            # A healthy FP8 caller also skips the query even when the set is
+            # non-empty, because its own shape is not marked.
+            compile_utils._UNPREPARED_CAPTURE_SHAPES.add(shape_key)
+            compile_utils._maybe_compile_deep_gemm_one_type_all(
+                kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_F8F8BF16,
+                n=32,
+                k=64,
+                num_groups=1,
+                m_list=(2, 4, 8),
+                current_m=3,
+            )
+            query.assert_not_called()
+
+            # Only a marked shape triggers the CUDA query, and capture raises.
+            with self.assertRaises(RuntimeError):
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    kernel_type=kernel_type,
+                    n=32,
+                    k=64,
+                    num_groups=1,
+                    m_list=(2, 4, 8),
+                    current_m=3,
+                )
+            query.assert_called_once()
+
+    def test_successful_recovery_clears_stale_unprepared_mark(self):
+        """First sweep and recovery both fail (shape marked unprepared), then
+        the second sweep fails but its recovery compiles the shape: the stale
+        mark must be cleared so the following capture launches the DeepGEMM
+        kernel instead of recording F.linear on every replay.
+        """
+        backend = _ModeAwareDeepGemmBackend()
+        executors = []
+        # Per-executor failure plan: sweep 1 fails at 4, recovery 1 fails at
+        # 3, sweep 2 fails at 4, recovery 2 succeeds.
+        fail_plan = [{4}, {3}, {4}, set()]
+        capturing = [False]
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            executor = _FakeWarmupExecutor(
+                backend, max_m, n, k, fail_plan[len(executors)]
+            )
+            executors.append(executor)
+            return executor
+
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        expected = F.linear(x, weight)
+        shape_key = (
+            compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+            32,
+            64,
+            1,
+            3,
+        )
+        unprepared = set()
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with (
+                patch.object(compile_utils, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+                patch.object(dg_entrypoint, "is_sail", return_value=True),
+                patch.multiple(
+                    compile_utils,
+                    _INITIALIZATION_DICT={},
+                    _WARMUP_FAILURE_COUNTS={},
+                    _UNPREPARED_CAPTURE_SHAPES=unprepared,
+                    _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                    _DO_COMPILE_ALL=True,
+                    _IS_FIRST_RANK_ON_NODE=False,
+                    _IN_PRECOMPILE_STAGE=True,
+                ),
+                patch.object(
+                    compile_utils,
+                    "_local_rank_compile_lock",
+                    side_effect=lambda *args: nullcontext(),
+                ),
+                patch.object(
+                    compile_utils, "get_available_gpu_memory", return_value=100.0
+                ),
+                patch.object(
+                    compile_utils._BaseWarmupExecutor,
+                    "create",
+                    side_effect=create_executor,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "is_current_stream_capturing",
+                    side_effect=lambda: capturing[0],
+                ),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(torch.cuda, "current_stream"),
+                patch.object(torch.cuda, "empty_cache"),
+                patch.object(
+                    unquant, "_ppu_gemm_nt_bf16", unquant._ppu_gemm_nt_bf16.__wrapped__
+                ),
+            ):
+                # Eager call 1: sweep and recovery both fail -> marked.
+                with self.assertLogs(unquant.logger, level="WARNING"):
+                    out1 = unquant._ppu_bf16_dense_linear(
+                        x, weight, warmup_m_list=(2, 4, 8)
+                    )
+                self.assertTrue(torch.equal(out1, expected))
+                self.assertEqual(executors[1].warmed, [3])
+                self.assertIn(shape_key, unprepared)
+
+                # Eager call 2: sweep fails again but recovery compiles m=3,
+                # which must clear the stale mark from the first failure.
+                out2 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out2, expected))
+                self.assertEqual(executors[3].warmed, [3])
+                self.assertNotIn(shape_key, unprepared)
+                self.assertEqual(backend.launches, 0)
+
+                # Capture: the kernel is prepared, so it launches inside the
+                # graph instead of falling back to F.linear.
+                capturing[0] = True
+                out3 = unquant._ppu_bf16_dense_linear(
+                    x, weight, warmup_m_list=(2, 4, 8)
+                )
+                self.assertTrue(torch.equal(out3, expected))
+                self.assertEqual(backend.launches, 1)
+                stats = unquant._ppu_bf16_dense_stats()
+                self.assertEqual(stats["hit"], 1)
+                self.assertEqual(stats["error"], 2)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    def test_bf16_fp32_executor_without_max_m_reports_all_rows(self):
+        """_BF16F32WarmupExecutor never sets max_m; the compiled-row report
+        must read the attribute defensively (as check_and_skip_execute does)
+        and return every completed row instead of raising AttributeError
+        after an otherwise successful BF16->FP32 warmup.
+        """
+
+        class CountingBackend(_ModeAwareDeepGemmBackend):
+            def __init__(self):
+                super().__init__()
+                self.compiles = []
+
+            def bf16_gemm_nt(self, lhs, rhs, out, **kwargs):
+                self.compiles.append(lhs.shape[0])
+                super().bf16_gemm_nt(lhs, rhs, out, **kwargs)
+
+        backend = CountingBackend()
+        executors = []
+        orig_create = compile_utils._BaseWarmupExecutor.create
+        orig_empty = torch.empty
+
+        def create_executor(kernel_type, **kwargs):
+            executor = orig_create(kernel_type, **kwargs)
+            executors.append(executor)
+            return executor
+
+        def cpu_empty(*args, **kwargs):
+            kwargs["device"] = "cpu"
+            return orig_empty(*args, **kwargs)
+
+        with (
+            patch.object(compile_utils, "deep_gemm", backend, create=True),
+            patch.multiple(
+                compile_utils,
+                _INITIALIZATION_DICT={},
+                _WARMUP_FAILURE_COUNTS={},
+                _UNPREPARED_CAPTURE_SHAPES=set(),
+                _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                _DO_COMPILE_ALL=True,
+                _IS_FIRST_RANK_ON_NODE=False,
+                _IN_PRECOMPILE_STAGE=True,
+            ),
+            patch.object(
+                compile_utils,
+                "_local_rank_compile_lock",
+                side_effect=lambda *args: nullcontext(),
+            ),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=100.0),
+            patch.object(
+                compile_utils._BaseWarmupExecutor,
+                "create",
+                side_effect=create_executor,
+            ),
+            patch.object(torch, "empty", cpu_empty),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            warmed = compile_utils._compile_deep_gemm_one_type_all(
+                kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16F32,
+                n=32,
+                k=64,
+                num_groups=1,
+                m_list=[2, 4, 8],
+            )
+            self.assertEqual(warmed, [2, 4, 8])
+            self.assertEqual(backend.compiles, [2, 4, 8])
+            self.assertFalse(hasattr(executors[0], "max_m"))
+            self.assertEqual(backend.compile_mode, 0)
+
+            # The shared warmup entry (the linear_bf16_fp32 startup path) must
+            # also complete without the AttributeError reaching callers.
+            compile_utils._maybe_compile_deep_gemm_one_type_all(
+                kernel_type=compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16F32,
+                n=32,
+                k=64,
+                num_groups=1,
+                m_list=(2, 4, 8),
+                current_m=3,
+            )
+            self.assertEqual(backend.compiles, [2, 4, 8, 2, 4, 8])
+            self.assertEqual(backend.compile_mode, 0)
 
 
 if __name__ == "__main__":
