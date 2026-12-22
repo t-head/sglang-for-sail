@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const {setTimeout: delay} = require("node:timers/promises");
 const approval = require("../../scripts/ci/ppu/ppu_approval.cjs");
+const {findCooldown} = require("../actions/ppu-rerun-cooldown/cooldown.cjs");
 
 const {firstLine, unedited} = require("../../scripts/ci/ppu/ppu_slash_approval.cjs");
 
@@ -81,17 +82,6 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
       continue;
     }
 
-    // Failed-job retries inherit successful gates. Recheck the live PR against
-    // the original revision immediately before either restart.
-    const live = await approval.resolve({
-      github, label, ref: sha,
-      context: {repo, eventName: "pull_request_target", payload: {pull_request: pr}},
-    });
-    if (!live.approved || live.sha !== sha || live.targetBranch !== "release/v1.0.0") {
-      return reply("This commit still needs PPU CI approval. Post `/approve-ci`.");
-    }
-    if (!await unedited(github, comment)) return;
-
     // The list can lag behind cancellation or a new attempt.
     const target = {...repo, run_id: candidate.id};
     const {data: run} = await github.rest.actions.getWorkflowRun(target);
@@ -101,6 +91,25 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     }
     if (retry && run.conclusion === "success") {
       return reply(`PPU CI has already succeeded. Use \`/approve-ci\` for a full run. ${run.html_url}`);
+    }
+
+    const cooldown = await findCooldown({github, repo, pr, run});
+    if (cooldown) return reply(`${cooldown} ${run.html_url}`);
+
+    // Failed-job retries inherit successful gates. Recheck the live PR and
+    // attempt after history pagination, immediately before either restart.
+    const live = await approval.resolve({
+      github, label, ref: sha,
+      context: {repo, eventName: "pull_request_target", payload: {pull_request: pr}},
+    });
+    if (!live.approved || live.sha !== sha || live.targetBranch !== "release/v1.0.0") {
+      return reply("This commit still needs PPU CI approval. Post `/approve-ci`.");
+    }
+    if (!await unedited(github, comment)) return;
+    const {data: checked} = await github.rest.actions.getWorkflowRun(target);
+    if (checked.run_attempt !== run.run_attempt) return;
+    if (run.status !== "completed" && checked.status === "completed") {
+      return handlePpuCommand({github, context, completedRun: checked});
     }
 
     if (retry) {

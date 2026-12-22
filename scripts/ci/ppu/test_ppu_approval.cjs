@@ -133,6 +133,7 @@ function commandFixture() {
   const run = {
     event: "pull_request_target", path: ".github/workflows/pr-test-ppu.yml", head_sha: head, run_attempt: 1,
     id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
+    updated_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
   const marker = {name: "PPU approval missing", conclusion: "success"};
@@ -141,7 +142,9 @@ function commandFixture() {
   github.paginate = async (route, args) => {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
-      assert.equal(args.branch, pr.head.ref);
+      if (args.created) assert.equal(args.branch, pr.head.ref);
+      if (args.workflow_id === "nightly-test-ppu.yml") return [];
+      if (!args.created) return [run];
       return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
     }
     if (route !== github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
@@ -196,6 +199,26 @@ test("same-second edits cannot authorize the dispatcher", async () => {
   await f.post("/rerun-failed-ci");
   assert.deepEqual(f.restarts, [["all", 12]]);
   assert.match(f.replies.at(-1), /approve-ci/);
+});
+
+test("cooldown applies before failed-only and full PPU restarts", async () => {
+  for (const command of ["/rerun-failed-ci", "/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"]) {
+    const f = commandFixture();
+    f.pr.labels.push({name: "run-ci-ppu"});
+    await f.post("/approve-ci");
+    f.marker.conclusion = "skipped";
+    f.run.run_started_at = new Date(Date.now() - 300_000).toISOString();
+    f.run.updated_at = new Date(Date.now() - 60_000).toISOString();
+    f.github.paginate.iterator = async function* () {
+      yield {data: [{started_at: f.run.run_started_at, steps: [
+        {name: "Run PPU job via Cluster Run action", conclusion: "failure"},
+      ]}]};
+    };
+    await f.post(command, "other-writer");
+    assert.match(f.replies.at(-1), /PPU CI cooldown.*15 minutes.*Retry at/);
+    assert.deepEqual(f.restarts, [["all", 12]], command);
+    assert.deepEqual(f.cancellations, []);
+  }
 });
 
 test("fresh approval fully restarts failed, cancelled and timed-out gates", async () => {
