@@ -133,7 +133,6 @@ function commandFixture() {
   const run = {
     event: "pull_request_target", path: ".github/workflows/pr-test-ppu.yml", head_sha: head, run_attempt: 1,
     id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
-    updated_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
   const marker = {name: "PPU approval missing", conclusion: "success"};
@@ -142,9 +141,7 @@ function commandFixture() {
   github.paginate = async (route, args) => {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
-      if (args.created) assert.equal(args.branch, pr.head.ref);
-      if (args.workflow_id === "nightly-test-ppu.yml") return [];
-      if (!args.created) return [run];
+      assert.equal(args.branch, pr.head.ref);
       return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
     }
     if (route !== github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
@@ -201,23 +198,34 @@ test("same-second edits cannot authorize the dispatcher", async () => {
   assert.match(f.replies.at(-1), /approve-ci/);
 });
 
-test("cooldown applies before failed-only and full PPU restarts", async () => {
+test("authorized PPU commands identify the exact retry for the cooldown exemption", async () => {
   for (const command of ["/rerun-failed-ci", "/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"]) {
     const f = commandFixture();
-    f.pr.labels.push({name: "run-ci-ppu"});
-    await f.post("/approve-ci");
+    await f.post("/tag-and-rerun-ci ppu");
     f.marker.conclusion = "skipped";
-    f.run.run_started_at = new Date(Date.now() - 300_000).toISOString();
-    f.run.updated_at = new Date(Date.now() - 60_000).toISOString();
-    f.github.paginate.iterator = async function* () {
-      yield {data: [{started_at: f.run.run_started_at, steps: [
-        {name: "Run PPU job via Cluster Run action", conclusion: "failure"},
-      ]}]};
-    };
+    f.run.run_attempt = 4;
+    f.run.updated_at = new Date().toISOString();
     await f.post(command, "other-writer");
-    assert.match(f.replies.at(-1), /PPU CI cooldown.*15 minutes.*Retry at/);
-    assert.deepEqual(f.restarts, [["all", 12]], command);
+    const kind = command.startsWith("/rerun") ? "failed" : "all";
+    assert.deepEqual(f.restarts, [["all", 12], [kind, 12]], command);
+    assert.ok(f.replies.at(-1).endsWith("<!-- ppu-rerun 12 5 2 -->"), command);
     assert.deepEqual(f.cancellations, []);
+  }
+});
+
+test("cooldown exemptions do not grant PPU command access", async () => {
+  for (const permission of ["none", "read", "triage", "write", "maintain", "admin"]) {
+    const f = commandFixture();
+    f.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission}});
+    await f.post("/tag-and-rerun-ci ppu");
+    if (["write", "maintain", "admin"].includes(permission)) {
+      assert.deepEqual(f.restarts, [["all", 12]]);
+      assert.ok(f.replies.at(-1).endsWith("<!-- ppu-rerun 12 2 1 -->"));
+    } else {
+      assert.deepEqual(f.restarts, []);
+      assert.deepEqual(f.pr.labels, []);
+      assert.match(f.replies.at(-1), /write access/);
+    }
   }
 });
 
