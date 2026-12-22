@@ -32,6 +32,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
 )
+from sglang.srt.layers.quantization.unquant import sail_deepgemm_bf16_linear
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -67,6 +68,7 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_platform,
 )
@@ -411,6 +413,37 @@ class MarkovW2ShardGeometry(msgspec.Struct, frozen=True):
     num_embeddings_padded: int
 
 
+# DSpark Markov steps run on decode batches, whose graph buckets stay within
+# the int8 Markov walk's MAX_BS (64). Used only when no runtime graph config
+# has been published (e.g. isolated unit tests).
+_MARKOV_W2_FALLBACK_WARMUP_M = tuple(range(1, 65))
+
+
+def _markov_w2_warmup_m_list() -> Tuple[int, ...]:
+    """Bounded DeepGEMM warmup rows for the DSpark Markov w2 BF16 projection.
+
+    ``step_bias`` projects the padded draft decode batch (one row per request)
+    and ``project_bias`` from ``forward`` reuses that row layout. Warm only the
+    configured decode graph buckets plus the max decode batch instead of
+    inheriting the generic dense 16K-row prefill sweep.
+    """
+    rows = set()
+    try:
+        decode = get_exec().graph.cuda_graph_config.decode
+    except (AttributeError, ValueError):
+        decode = None
+    if decode is not None:
+        for bs in decode.bs or ():
+            if isinstance(bs, int) and bs > 0:
+                rows.add(bs)
+        max_bs = getattr(decode, "max_bs", None)
+        if isinstance(max_bs, int) and max_bs > 0:
+            rows.add(max_bs)
+    if not rows:
+        rows.update(_MARKOV_W2_FALLBACK_WARMUP_M)
+    return tuple(sorted(rows))
+
+
 class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def __init__(
         self, *, vocab_size: int, markov_rank: int, is_dsv41: bool = False
@@ -434,6 +467,7 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         )
         self._tp_shard: Optional[MarkovW2ShardGeometry] = None
         self._shard_group = None
+        self._markov_w2_warmup_m: Optional[Tuple[int, ...]] = None
 
     def configure_tp_shard(self, *, lm_head: nn.Module) -> None:
         if not self._opt_markov_w2_tp_shard:
@@ -504,6 +538,13 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     ) -> torch.Tensor:
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
+            out = sail_deepgemm_bf16_linear(
+                latent_states.to(weight.dtype),
+                weight,
+                warmup_m_list=self._markov_w2_warmup(),
+            )
+            if out is not None:
+                return out.float()
             return F.linear(latent_states.to(weight.dtype), weight).float()
         return F.linear(latent_states.float(), weight)
 
@@ -524,8 +565,22 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         ]
         if self._opt_markov_w2_bf16:
             # Keep the bias in BF16; the step add upcasts it to FP32.
+            out = sail_deepgemm_bf16_linear(
+                latent.to(weight_local.dtype),
+                weight_local,
+                warmup_m_list=self._markov_w2_warmup(),
+            )
+            if out is not None:
+                return out, state
             return F.linear(latent.to(weight_local.dtype), weight_local), state
         return F.linear(latent.float(), weight_local), state
+
+    def _markov_w2_warmup(self) -> Tuple[int, ...]:
+        warmup = getattr(self, "_markov_w2_warmup_m", None)
+        if warmup is None:
+            warmup = _markov_w2_warmup_m_list()
+            self._markov_w2_warmup_m = warmup
+        return warmup
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias is FP32 or upcast into an FP32 add, sharded or not.

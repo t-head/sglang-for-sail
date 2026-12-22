@@ -8,7 +8,7 @@ registered for the PPU suite instead.
 """
 
 import weakref
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -337,6 +337,105 @@ class TestPpuBf16DenseWarmupExecutor(CustomTestCase):
             executor.execute(m=9)  # only m > max_m is skipped
 
         self.assertEqual(deep_gemm.bf16_gemm_nt.call_count, 2)
+
+
+class TestSailDeepgemmBf16Warmup(CustomTestCase):
+    @staticmethod
+    def _gate_patches():
+        stack = ExitStack()
+        stack.enter_context(patch.object(unquant, "is_sail", return_value=True))
+        stack.enter_context(
+            patch.object(
+                unquant,
+                "get_platform",
+                return_value=SimpleNamespace(device_sm=89),
+            )
+        )
+        stack.enter_context(
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True)
+        )
+        stack.enter_context(
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            )
+        )
+        stack.enter_context(
+            patch.object(unquant, "is_batch_invariant_mode_enabled", return_value=False)
+        )
+        stack.enter_context(
+            patch.object(torch.compiler, "is_compiling", return_value=False)
+        )
+        stack.enter_context(
+            patch.object(unquant, "_is_k_major_bf16_dense", return_value=True)
+        )
+        return stack
+
+    def test_helper_forwards_bounded_warmup_m_list(self):
+        x = SimpleNamespace(
+            is_cuda=True, dim=lambda: 2, shape=(3, 64), data_ptr=lambda: 0
+        )
+        weight = SimpleNamespace(dim=lambda: 2, shape=(32, 64), data_ptr=lambda: 0)
+        expected = object()
+        with (
+            self._gate_patches(),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as dense,
+        ):
+            out = unquant.sail_deepgemm_bf16_linear(
+                x, weight, warmup_m_list=(8, 3, 4, 3)
+            )
+        self.assertIs(out, expected)
+        dense.assert_called_once_with(x, weight, warmup_m_list=(3, 4, 8))
+
+    def test_helper_keeps_default_dense_warmup_when_unbounded(self):
+        x = SimpleNamespace(
+            is_cuda=True, dim=lambda: 2, shape=(3, 64), data_ptr=lambda: 0
+        )
+        weight = SimpleNamespace(dim=lambda: 2, shape=(32, 64), data_ptr=lambda: 0)
+        expected = object()
+        with (
+            self._gate_patches(),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as dense,
+        ):
+            out = unquant.sail_deepgemm_bf16_linear(x, weight)
+        self.assertIs(out, expected)
+        dense.assert_called_once_with(x, weight)
+
+    def test_op_forwards_warmup_list_to_deep_gemm(self):
+        with patch.object(unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16bf16") as gemm:
+            unquant._ppu_gemm_nt_bf16.__wrapped__(
+                _bf16(2, 64),
+                _bf16(32, 64),
+                _bf16(2, 32),
+                warmup_m_list=[3, 4, 8],
+            )
+        gemm.assert_called_once()
+        self.assertEqual(gemm.call_args.kwargs["warmup_m_list"], (3, 4, 8))
+
+    def test_linear_passes_warmup_list_to_kernel(self):
+        kernel = Mock()
+
+        def _fake_kernel(lhs, rhs, out, **kwargs):
+            out.fill_(1.0)
+
+        kernel.side_effect = _fake_kernel
+        saved = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with patch.object(unquant, "_ppu_gemm_nt_bf16", kernel):
+                out = unquant._ppu_bf16_dense_linear(
+                    _bf16(3, 64), _bf16(32, 64), warmup_m_list=(3, 4, 8)
+                )
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved)
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.kwargs["warmup_m_list"], [3, 4, 8])
+        self.assertEqual(out.shape, (3, 32))
 
 
 if __name__ == "__main__":
