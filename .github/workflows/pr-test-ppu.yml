@@ -393,3 +393,29 @@ jobs:
               core.notice(result.message);
               await core.summary.addRaw(`### AWAITING APPROVAL — ${result.message}`, true).write();
             }
+
+  pr-test-ppu-revoke:
+    # The finish job's name is already set when it rechecks same-head history.
+    name: >-
+      ${{ (needs.pr-gate.result == 'success' &&
+           needs.pr-gate.outputs.approved == 'false' &&
+           needs.pr-gate.outputs.finish_mode == 'awaiting_approval' &&
+           needs.pr-test-ppu-finish.result != 'success' &&
+           !(github.event_name == 'pull_request_target' &&
+             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+             github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
+          'pr-test-ppu-finish' || 'ignored-ppu-revoke-finish' }}
+    needs: [pr-gate, pr-test-ppu-finish]
+    if: >-
+      always() &&
+      needs.pr-gate.result == 'success' &&
+      needs.pr-gate.outputs.approved == 'false' &&
+      needs.pr-gate.outputs.finish_mode == 'awaiting_approval' &&
+      needs.pr-test-ppu-finish.result != 'success' &&
+      !(github.event_name == 'pull_request_target' &&
+        contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        github.event.label.name == 'run-ci-ppu-e2e-perf')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo '::error::Unapproved Fast Sanity awaiting-approval check failed or detected a concurrent required check; failing pr-test-ppu-finish closed.' && exit 1

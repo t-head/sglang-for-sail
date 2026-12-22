@@ -8,6 +8,12 @@ const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
 const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
 const ALLOWED_LABELS = new Set(["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
 const DOCS_SKIP_REASONS = ["missing_label", "missing_label_has_run_ci", "draft_pr"];
+const AWAITING_APPROVAL_REASONS = new Set([
+  "missing_label", "missing_label_has_run_ci", "draft_pr", "stale_label", "label_actor_not_authorized",
+]);
+const NON_REQUIRED_FINISH_JOBS = new Set([
+  "pr-test-ppu-awaiting-approval", "ignored-ppu-dispatch-finish", "pr-test-ppu-e2e-perf-finish",
+]);
 
 function deny(reason) {
   return Object.freeze({approved: false, sha: "", reason});
@@ -140,6 +146,7 @@ function runGit(...args) {
 async function canSkipPpu({github, context, needs}, git = runGit) {
   const gate = needs["pr-gate"];
   if (gate.result !== "success" || gate.outputs.approved !== "false" ||
+      (gate.outputs.finish_mode && gate.outputs.finish_mode !== "docs_skip") ||
       !DOCS_SKIP_REASONS.includes(gate.outputs.reason) ||
       needs["release-v0523"].result !== "skipped" || needs["release-v100"].result !== "skipped") {
     return false;
@@ -194,6 +201,13 @@ async function hasPriorFinishJob({github, context, headSha, finishJobName = "pr-
         ...context.repo, run_id: run.id, filter: "all", per_page: 100,
       });
       if (hasFinish(jobs)) return true;
+      // A terminal job from an earlier attempt does not resolve this one.
+      // An unsuccessful awaiting-approval job can still trigger revocation.
+      if (run.status && run.status !== "completed" && !jobs.some(job =>
+        NON_REQUIRED_FINISH_JOBS.has(job.name) && job.run_attempt === run.run_attempt &&
+        job.status === "completed" &&
+        (job.name !== "pr-test-ppu-awaiting-approval" || job.conclusion === "success")
+      )) return true;
     }
     return false;
   } catch {
@@ -202,7 +216,15 @@ async function hasPriorFinishJob({github, context, headSha, finishJobName = "pr-
   }
 }
 
+function isAwaitingApprovalReason(reason) {
+  return AWAITING_APPROVAL_REASONS.has(reason);
+}
+
 async function classifyUnapprovedFastSanity({github, context, reason}, git = runGit) {
+  if (!isAwaitingApprovalReason(reason)) return "enforce_failure";
+  if (context.payload?.action === "unlabeled") return "enforce_failure";
+  const headSha = context.payload?.pull_request?.head?.sha || "";
+  if (await hasPriorFinishJob({github, context, headSha})) return "enforce_failure";
   if (DOCS_SKIP_REASONS.includes(reason)) {
     try {
       if (await isLiveDocsOnlySkip({github, context}, git)) return "docs_skip";
@@ -210,9 +232,7 @@ async function classifyUnapprovedFastSanity({github, context, reason}, git = run
       return "enforce_failure";
     }
   }
-  if (context.payload?.action === "unlabeled") return "enforce_failure";
-  const headSha = context.payload?.pull_request?.head?.sha || "";
-  return await hasPriorFinishJob({github, context, headSha}) ? "enforce_failure" : "awaiting_approval";
+  return "awaiting_approval";
 }
 
 function isDocumentationOnly(git, base, head) {
@@ -397,5 +417,6 @@ ppuApproved.resolve = resolve;
 ppuApproved.canSkipPpu = canSkipPpu;
 ppuApproved.hasPriorFinishJob = hasPriorFinishJob;
 ppuApproved.classifyUnapprovedFastSanity = classifyUnapprovedFastSanity;
+ppuApproved.isAwaitingApprovalReason = isAwaitingApprovalReason;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;

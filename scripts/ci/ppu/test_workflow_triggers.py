@@ -206,6 +206,9 @@ class TestWorkflowTriggers(unittest.TestCase):
             approval_workflow["permissions"],
             {"actions": "read", "contents": "read", "pull-requests": "read"},
         )
+        self.assertEqual(
+            self.workflows["pr"]["permissions"], approval_workflow["permissions"]
+        )
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
             self.assertEqual(
@@ -305,6 +308,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         plan="success",
         has_cases="true",
         finish_mode="",
+        finish_result="success",
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -328,6 +332,8 @@ class TestWorkflowTriggers(unittest.TestCase):
             ),
             "v0523": jobs["release-v0523"]["if"],
             "finish_if": jobs["pr-test-ppu-finish"]["if"],
+            "revoke": jobs["pr-test-ppu-revoke"]["name"],
+            "revoke_if": jobs["pr-test-ppu-revoke"]["if"],
         }
         scope = {
             "inputs": {
@@ -369,6 +375,7 @@ class TestWorkflowTriggers(unittest.TestCase):
                     "result": plan,
                     "outputs": {"has_cases": has_cases},
                 },
+                "pr-test-ppu-finish": {"result": finish_result},
             },
         }
         return self.evaluate_workflow(expressions, scope)
@@ -652,7 +659,12 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         for mode in ("", "enforce_failure", "docs_skip", "awaiting_approval"):
             with self.subTest(mode=mode):
                 route = self.routing(
-                    action="opened", approved="false", finish_mode=mode
+                    action="opened",
+                    approved="false",
+                    finish_mode=mode,
+                    finish_result=(
+                        "success" if mode == "awaiting_approval" else "failure"
+                    ),
                 )
                 self.assertTrue(route["finish_if"])
                 self.assertEqual(route["finish_lane"], "fast_sanity")
@@ -662,16 +674,60 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     if mode == "awaiting_approval"
                     else "pr-test-ppu-finish",
                 )
-        route = self.routing(
-            "run-ci-ppu-e2e-perf", approved="false", finish_mode="awaiting_approval"
-        )
-        self.assertEqual(route["finish"], "pr-test-ppu-e2e-perf-finish")
-        for approved, gate in (("true", "success"), ("false", "failure")):
+                self.assertFalse(route["revoke_if"])
+                self.assertEqual(route["revoke"], "ignored-ppu-revoke-finish")
+        for action in ("labeled", "unlabeled"):
+            with self.subTest(action=action):
+                route = self.routing(
+                    "run-ci-ppu-e2e-perf",
+                    action=action,
+                    approved="false",
+                    finish_mode="awaiting_approval",
+                    finish_result="failure",
+                )
+                self.assertEqual(route["finish"], "pr-test-ppu-e2e-perf-finish")
+                self.assertFalse(route["revoke_if"])
+                self.assertEqual(route["revoke"], "ignored-ppu-revoke-finish")
+        for approved, gate in (
+            ("true", "success"),
+            ("false", "failure"),
+            ("false", "cancelled"),
+        ):
             with self.subTest(approved=approved, gate=gate):
                 route = self.routing(
-                    approved=approved, gate=gate, finish_mode="awaiting_approval"
+                    approved=approved,
+                    gate=gate,
+                    finish_mode="awaiting_approval",
+                    finish_result="failure",
                 )
                 self.assertEqual(route["finish"], "pr-test-ppu-finish")
+                self.assertFalse(route["revoke_if"])
+                self.assertEqual(route["revoke"], "ignored-ppu-revoke-finish")
+
+    def test_failed_awaiting_approval_job_fails_the_required_check_closed(self):
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                route = self.routing(
+                    action="opened",
+                    approved="false",
+                    finish_mode="awaiting_approval",
+                    finish_result=result,
+                )
+                self.assertEqual(route["finish"], "pr-test-ppu-awaiting-approval")
+                self.assertTrue(route["revoke_if"])
+                self.assertEqual(route["revoke"], "pr-test-ppu-finish")
+
+        revoke = self.workflows["pr"]["jobs"]["pr-test-ppu-revoke"]
+        self.assertEqual(revoke["needs"], ["pr-gate", "pr-test-ppu-finish"])
+        self.assertIn("always()", revoke["if"])
+        self.assertEqual(revoke["runs-on"], "ubuntu-latest")
+        self.assertEqual(revoke["permissions"], {})
+        (step,) = revoke["steps"]
+        result = subprocess.run(
+            ["bash", "-ec", step["run"]], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("failing pr-test-ppu-finish closed", result.stdout)
 
     def test_approve_ci_rerun_of_synchronize_delegates_in_fast_sanity_group(self):
         route = self.routing(action="synchronize", cancellation="failure", attempt=2)

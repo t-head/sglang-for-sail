@@ -91,7 +91,8 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
         : "");
     const message = approval.formatDenialMessage(reason, {label: config.label, sha: headSha});
     if (lane === "fast_sanity" && gate?.result === "success" && gate.outputs?.approved === "false" &&
-        gate.outputs?.finish_mode === "awaiting_approval" && context.payload?.action !== "unlabeled" &&
+        gate.outputs?.finish_mode === "awaiting_approval" && approval.isAwaitingApprovalReason(reason) &&
+        context.payload?.action !== "unlabeled" &&
         /^[0-9a-f]{40}$/.test(headSha) &&
         !(await approval.hasPriorFinishJob({github, context, headSha, finishJobName: config.finish}))) {
       return {status: "awaiting-approval", reason, message};
