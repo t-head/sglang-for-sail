@@ -4637,6 +4637,9 @@ exit 1
                 self.assertNotIn(tag_key, job_env, f"{job_name}.env.{tag_key}")
                 self.assertIn(tag_key, prep_env)
 
+    def test_release_bare_metal_build_workflow_is_retired(self):
+        self.assertFalse((REPO_ROOT / ".github/workflows/ppu-linux-build.yml").exists())
+
     def test_nightly_model_sanity_throttles_concurrency(self):
         import yaml
 
@@ -4664,6 +4667,10 @@ exit 1
             "inputs.tier == 'fast_sanity' && 135 || 360",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
         )
+        for name in ("recipe-sanity", "recipe-sanity-810e"):
+            timeout = workflow["jobs"][name]["timeout-minutes"]
+            self.assertIn("inputs.tier == 'light_perf' && 195", timeout)
+            self.assertIn("inputs.tier == 'ppu_unit_test' && 165", timeout)
         self.assertEqual(
             workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
             "${{ inputs.tier == 'fast_sanity' && 195 || 360 }}",
@@ -14404,6 +14411,134 @@ exit 0
                 )
                 self.assertEqual(ctx["queue_timeout_minutes"], exp_queue)
                 self.assertEqual(ctx["exec_timeout_minutes"], exp_exec)
+
+    def test_light_perf_and_unit_test_execution_timeout_and_queue_cap(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root).resolve()
+            staging = root / "staging"
+            staging.mkdir(mode=0o700)
+            ws, runner_temp, fake_bin, _, env, _ = self._setup_cluster_test_env(
+                root, staging
+            )
+            scripts = ws / "scripts/ci/ppu"
+            (scripts / "recipe_bundle.py").write_text("# stub wheel verification\n")
+            (ws / "wheels").mkdir()
+            (ws / "wheels/recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": "b" * 64})
+            )
+            (ws / "unit-test-deps").mkdir()
+            infra = ws / ".ppu-infra/cluster-run"
+            stage_script = infra / "scripts/stage-source.sh"
+            stage_source = stage_script.read_text()
+            (fake_bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            (fake_bin / "kubectl").chmod(0o755)
+            env.update(
+                PPU_CI_SKIP_WHEEL_INSTALL="false",
+                PPU_CI_TARGET_MODEL_PATH="/models/target",
+                PPU_CI_EAGLE3_MODEL_PATH="/models/eagle3",
+                PPU_CI_DFLASH_MODEL_PATH="/models/dflash",
+                PPU_CI_EVAL_CACHE="/cache/eval",
+            )
+
+            def simulate_cluster(_outputs, worker_env, job_log_dir):
+                pod_status = {
+                    "status": {
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://"
+                                + env["PPU_CI_K8S_RUNTIME_DIGEST"],
+                            }
+                        ]
+                    }
+                }
+                (job_log_dir / "pod-status-worker-0.json").write_text(
+                    json.dumps(pod_status)
+                )
+                context = json.loads(
+                    (runner_temp / "ppu-cluster-context.json").read_text()
+                )
+                results = Path(context["raw"]) / "results"
+                results.mkdir()
+                summary = {"outcome": "pass", "queue_s": 0}
+                if worker_env["TIER"] == "light_perf":
+                    summary["cases"] = {"light_perf_decode": {"passed": True}}
+                (results / "summary.json").write_text(json.dumps(summary))
+                return "success", "succeeded"
+
+            attempts = itertools.count(1)
+            for mode, model, width, label, default_exec in (
+                ("light_perf", "glm-5.3", "8", "Light perf", 90),
+                ("unit_test", "ppu-unit-0", "1", "PPU unit test", 60),
+            ):
+                prefix = f"PPU_CI_{mode.upper()}"
+                for forward, override, overrun in (
+                    (True, False, True),
+                    (True, True, False),
+                    (False, False, False),
+                ):
+                    with self.subTest(mode=mode, forward=forward, override=override):
+                        # Prepare removes the pinned action checkout before staging.
+                        stage_script.parent.mkdir(parents=True, exist_ok=True)
+                        stage_script.write_text(stage_source)
+                        (infra / "action.yml").write_text(
+                            "inputs:\n  execution_timeout_minutes:\n    default: ''\n"
+                        )
+                        queue_m, exec_m = (91, 45) if override else (90, default_exec)
+                        queue_s = queue_m * 60 + int(overrun)
+                        overrides = {
+                            f"{prefix}_QUEUE_TIMEOUT_MINUTES": str(queue_m)
+                            if override
+                            else "",
+                            f"{prefix}_EXEC_TIMEOUT_MINUTES": str(exec_m)
+                            if override
+                            else "",
+                        }
+                        prep, outputs, fin, _ = _run_prepare_then_finalize(
+                            scripts,
+                            ws,
+                            {
+                                **env,
+                                "TIER": mode,
+                                "MODEL_KEY": model,
+                                "RECIPE_PPU_COUNT": width,
+                                "GITHUB_RUN_ATTEMPT": str(next(attempts)),
+                                "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true"
+                                if forward
+                                else "false",
+                                **overrides,
+                            },
+                            queue_seconds=str(queue_s),
+                            simulate_cluster=simulate_cluster,
+                        )
+                        self.assertEqual(prep.returncode, 0, prep.stdout + prep.stderr)
+                        self.assertEqual(
+                            outputs["timeout_minutes"],
+                            str(queue_m if forward else queue_m + exec_m),
+                        )
+                        self.assertEqual(
+                            outputs["execution_timeout_minutes"],
+                            str(exec_m) if forward else "",
+                        )
+                        self.assertTrue(
+                            outputs["command"].startswith(
+                                f"timeout --signal=TERM --kill-after=30s {exec_m * 60}s "
+                            )
+                        )
+                        self.assertIn(
+                            f"{label} queue time exceeded {queue_m}m budget",
+                            outputs["command"],
+                        )
+                        self.assertEqual(
+                            fin.returncode, int(overrun), fin.stdout + fin.stderr
+                        )
+                        public = json.loads((ws / "ppu-public/recipe.json").read_text())
+                        if overrun:
+                            self.assertEqual(public["outcome"], "fail")
+                            self.assertEqual(public["failure_phase"], "cluster_submit")
+                        else:
+                            self.assertEqual(public["outcome"], "pass")
+                            self.assertEqual(public["queue_s"], queue_s)
 
     def test_interrupted_finalize_cleanup_preserves_logs_and_context_for_retry(self):
         result = dict(fast_result(), model="glm-5.3")
