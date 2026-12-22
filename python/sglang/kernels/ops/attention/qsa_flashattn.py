@@ -1,6 +1,10 @@
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
+
+_SM_COUNT_CACHE = {}
 
 
 @triton.jit(do_not_specialize=["CONTEXT", "TABLE_STRIDE", "CACHE_ROWS"])
@@ -132,6 +136,56 @@ def qsa_flashattn_supported(q, k_cache, v_cache, kv_head_base=-1):
     )
 
 
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    count = _SM_COUNT_CACHE.get(idx)
+    if count is None:
+        count = torch.cuda.get_device_properties(idx).multi_processor_count
+        _SM_COUNT_CACHE[idx] = count
+    return count
+
+
+def recommended_num_splits(
+    rows: int,
+    kv_heads: int,
+    max_seqlen_k: int,
+    *,
+    device: Optional[torch.device] = None,
+    fp8: bool = False,
+    sm_count: Optional[int] = None,
+    min_tokens_per_split: int = 64,
+    max_splits: int = 64,
+) -> int:
+    """Choose a static CUDA-graph-safe num_splits for SAIL FA3 QSA decode.
+
+    For BF16 with pack_gqa=True, flash_attn_3's num_splits=0 heuristic targets
+    only ~64 CTAs, leaving 39-SM devices severely underutilized at small/medium
+    batch sizes. On SM89 (head_dim=256, ~1 CTA/SM resident occupancy),
+    5 * sm_count (= 195 CTAs on 39 SMs) targets ~5 full hardware waves to hide
+    memory latency. When splits >= 3, floor division is used to avoid spilling a
+    few straggler CTAs into an extra tail wave on non-power-of-2 buckets (e.g.
+    base_ctas in {20, 28, 40}). For FP8, optimal split counts depend on the
+    kernel's (q_heads, kv_heads) dispatch, so we defer to 0.
+    """
+    if rows <= 0 or kv_heads <= 0 or max_seqlen_k <= 0:
+        return 1
+    if fp8:
+        return 0
+    if sm_count is None:
+        if device is None or device.type != "cuda":
+            return 0
+        sm_count = _get_sm_count(device)
+    if sm_count <= 0:
+        return 0
+    base_ctas = rows * kv_heads
+    target_ctas = 5 * sm_count
+    splits = (target_ctas + base_ctas // 2) // base_ctas
+    if splits >= 3:
+        splits = target_ctas // base_ctas
+    cap = min(max_splits, max(1, max_seqlen_k // max(min_tokens_per_split, 1)))
+    return max(1, min(cap, splits))
+
+
 def sparse_qsa_flashattn(
     q,
     k_cache,
@@ -147,6 +201,7 @@ def sparse_qsa_flashattn(
     flash_attn_with_kvcache=None,
     cu_seqlens_q=None,
     dynamic_q_scale: bool = False,
+    num_splits: Optional[int] = None,
 ):
     """Run sparse attention with a QSA-enabled SAIL FlashAttention build.
 
@@ -235,6 +290,10 @@ def sparse_qsa_flashattn(
         q_descale = kv_descale = torch.ones(
             (rows, kv_heads), device=q.device, dtype=torch.float32
         )
+    if num_splits is None:
+        num_splits = recommended_num_splits(
+            rows, kv_heads, width, device=q.device, fp8=fp8
+        )
     return flash_attn_with_kvcache(
         query,
         k_cache.view(-1, 64, kv_heads, dim),
@@ -246,7 +305,7 @@ def sparse_qsa_flashattn(
         max_seqlen_k=width,
         softmax_scale=softmax_scale if softmax_scale is not None else dim**-0.5,
         causal=True,
-        num_splits=0,
+        num_splits=num_splits,
         pack_gqa=True,
         qsa_allow_aiu=False,
         q_descale=q_descale,
