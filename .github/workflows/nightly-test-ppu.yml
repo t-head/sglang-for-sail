@@ -207,6 +207,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      cooldown-attempt: ${{ needs.pr-gate.outputs.cooldown-attempt }}
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
@@ -634,6 +635,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Recheck PPU cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
       - name: Initialize private build directories and Git configuration
         run: |
           umask 077
@@ -678,6 +682,9 @@ jobs:
     outputs:
       artifact-id: ${{ steps.wheels.outputs.artifact-id }}
     steps:
+      - name: Recheck PPU cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -740,6 +747,9 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
+      - name: Recheck PPU cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -1001,6 +1011,9 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
+      - name: Recheck PPU cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -1261,6 +1274,9 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
+      - name: Recheck PPU cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}

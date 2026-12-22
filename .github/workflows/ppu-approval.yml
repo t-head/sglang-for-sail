@@ -13,6 +13,9 @@ on:
         type: boolean
         default: false
     outputs:
+      cooldown-attempt:
+        description: Run attempt for which the PR cooldown was checked
+        value: ${{ jobs.approval.outputs.cooldown-attempt }}
       approved:
         value: ${{ jobs.approval.outputs.approved }}
       sha:
@@ -21,13 +24,18 @@ on:
         description: Effective PR target (the release root for a stacked PR)
         value: ${{ jobs.approval.outputs.target_branch }}
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 jobs:
   approval:
     runs-on: ubuntu-latest
     outputs:
-      approved: ${{ steps.policy.outputs.result }}
+      approved: >-
+        ${{ steps.policy.outputs.result == 'true' &&
+            (github.event_name != 'pull_request_target' || inputs.label == 'run-ci-ppu-multinode' ||
+             steps.cooldown.outcome == 'success') && 'true' || 'false' }}
+      cooldown-attempt: ${{ steps.cooldown.outcome == 'success' && github.run_attempt || '' }}
       sha: ${{ steps.policy.outputs.sha }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
     steps:
@@ -60,3 +68,7 @@ jobs:
             core.setOutput('sha', res.sha);
             core.setOutput('target_branch', res.targetBranch || '');
             return res.approved;
+      - name: Check PPU rerun cooldown
+        id: cooldown
+        if: github.event_name == 'pull_request_target' && inputs.label != 'run-ci-ppu-multinode' && steps.policy.outputs.result == 'true'
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd

@@ -1,5 +1,9 @@
 # SGLang PPU Recipe CI
 
+For a given PR and head SHA, wait **15 minutes after the first failed PPU run, 30 after the second, and 60 after each subsequent failure**. The clock starts when the attempt finishes. The limit covers PR-triggered PPU workflows, including a fresh label on the same commit, comment commands where supported, and GitHub's full, failed-job and individual-job reruns. GitHub can accept a manual retry during cooldown, but the workflow stops before building or running tests. Check the error for the earliest retry time in UTC.
+
+Each failed attempt that actually ran a build or test counts once, regardless of how many shards failed. Missing approvals, cancelled runs and blocked retries do not extend the wait. A new commit starts fresh and still needs normal approval. Scheduled runs and manual workflow dispatches are unaffected.
+
 The release branch owns the SGLang serving recipes, test policies and chip-specific accuracy references (`accuracy_<key>_<chip>.json`) in `test/ppu`. Native SAIL wheels and their Recipe bundle carry the same source revision. The runner verifies the wheel inventory, archive and recipe tree before installation and records the release runtime's manifest digest.
 
 - **Fast Sanity** runs single-node `fast_sanity` policies (all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs, expanding touched `OAM-810E` models on recipe/policy changes). The current models start directly with full-layer dummy weights. The model policy controls prefix caching. Both non-streaming and streaming probes must complete.
