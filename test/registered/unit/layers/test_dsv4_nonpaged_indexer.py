@@ -764,6 +764,45 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
     row chunks the indexer loops over; a mismatch would silently score rows
     with another chunk's schedule."""
 
+    def test_sail_chunk_schedule_rebases_dummy_owners(self):
+        rows = 8
+        lens = torch.tensor([3, 0, 4, 5, 6, 7, 8, 0], dtype=torch.int32)
+        req = torch.tensor([5, 5, 6, 7, 8, -1, 9, 10], dtype=torch.int32)
+        # Global prepared owners: zero rows carry -(global_row + 1).
+        schedule = torch.tensor([5, -2, 6, 7, 8, -6, 9, -8], dtype=torch.int32)
+        captured = []
+
+        def fake_meta(*args, prepared_indices=None, **kwargs):
+            captured.append(prepared_indices)
+            return SimpleNamespace(tag=len(captured))
+
+        with (
+            patch(f"{_METADATA}.is_sail", return_value=True),
+            patch(f"{_METADATA}.is_hip", return_value=False),
+            patch(f"{_METADATA}.plan_indexer_row_chunks", return_value=4),
+            patch(f"{_METADATA}.sail_paged_mqa_metadata", side_effect=fake_meta),
+        ):
+            metadata = PagedIndexerMetadata(
+                page_size=256,
+                compressed_page_size=64,
+                page_table=torch.zeros((rows, 4), dtype=torch.int32),
+                compressed_seq_lens=lens.clone(),
+                use_topk_v2=False,
+                compress_ratio=4,
+                request_indices=req,
+                sail_schedule_indices=schedule,
+                build_paged_mqa_logits_metadata=True,
+                force_deep_gemm_metadata=True,
+                q_fp8_shape=torch.Size((rows, 1, 32, 64)),
+                q_dtype=torch.int8,
+                use_prefill_cuda_graph=True,
+            )
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0].tolist(), [5, -2, 6, 7])
+        # The second chunk must rebase global dummy ids to chunk-local ones.
+        self.assertEqual(captured[1].tolist(), [8, -2, 9, -4])
+        self.assertEqual(len(metadata.deep_gemm_metadata), 2)
+
     def test_capture_warmup_skips_dynamic_budget_but_eager_forward_uses_it(self):
         metadata = SimpleNamespace(
             use_prefill_cuda_graph=False,
