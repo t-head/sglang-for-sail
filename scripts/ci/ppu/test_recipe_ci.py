@@ -4113,6 +4113,87 @@ class ClusterTransportTest(unittest.TestCase):
 
 
 class RuntimeImageAndPrebuiltModeTest(unittest.TestCase):
+    def test_full_image_ref_uses_requested_repo_and_preserves_runner_policy(self):
+        import recipe_image
+
+        default_repo = "registry.internal/team/sglang"
+        repo = "ghcr.io/example/sglang-sail-nightly"
+        digest = "sha256:" + "b" * 64
+        env = {
+            "PPU_CI_K8S_RUNTIME_DIGEST": f"{default_repo}@sha256:" + "a" * 64,
+            "PPU_CI_RECIPE_IMAGE_REPO": default_repo,
+        }
+        with self.assertRaisesRegex(ValueError, "allowlist"):
+            recipe_image.resolve_target(env, image_ref=f"{repo}:nightly")
+
+        env["PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS"] = f"{default_repo},{repo}"
+        for other in (repo + "-other", repo + "/child", "evil.example/sglang"):
+            with (
+                self.subTest(other=other),
+                self.assertRaisesRegex(ValueError, "allowlist"),
+            ):
+                recipe_image.resolve_target(env, image_ref=f"{other}:nightly")
+
+        tag = recipe_image.resolve_target(env, image_ref=f"{repo}:nightly")
+        self.assertEqual(tag["pull_ref"], f"{repo}:nightly")
+        self.assertEqual(tag["expected_repo"], repo)
+        self.assertEqual(tag["expected_digest"], "")
+        default_tag = recipe_image.resolve_target(env, image_tag="nightly")
+        self.assertEqual(default_tag["pull_ref"], f"{default_repo}:nightly")
+        self.assertNotEqual(tag["image_key"], default_tag["image_key"])
+        self.assertEqual(
+            recipe_image.resolve_target(env)["pull_ref"],
+            env["PPU_CI_K8S_RUNTIME_DIGEST"],
+        )
+
+        pin = recipe_image.resolve_target(env, image_ref=f"{repo}@{digest}")
+        self.assertEqual(pin["pull_ref"], f"{repo}@{digest}")
+        self.assertEqual(pin["expected_repo"], repo)
+        self.assertEqual(pin["expected_digest"], digest)
+        self.assertEqual(pin["image_key"], "b" * 64)
+        for image_id in (f"{default_repo}@{digest}", f"{repo}@sha256:" + "c" * 64):
+            with self.subTest(image_id=image_id), self.assertRaises(ValueError):
+                recipe_image.verify_pullable_image_id(
+                    image_id,
+                    env,
+                    expected_repo=pin["expected_repo"],
+                    expected_digest=pin["expected_digest"],
+                )
+
+    def test_full_image_ref_requires_registry_and_one_explicit_version(self):
+        import recipe_image
+
+        repo = "registry.example:5000/team/runtime"
+        digest = "sha256:" + "a" * 64
+        self.assertEqual(recipe_image.parse_image_ref(f"{repo}:v1"), (repo, "v1", ""))
+        self.assertEqual(
+            recipe_image.parse_image_ref(f"{repo}@{digest}"), (repo, "", digest)
+        )
+        for ref in (
+            "nightly",
+            "team/runtime:tag",
+            "registry.example:5000",
+            "registry.example:bad/team/runtime:tag",
+            "registry.example:65536/team/runtime:tag",
+            "registry.example/team:tag/other:tag",
+            "registry.example/../runtime:tag",
+            repo,
+            f"https://{repo}:tag",
+            f"{repo}:",
+            f"{repo}:tag@{digest}",
+            f"{repo}@sha256:bad",
+            f"{repo}:tag\nkey=value",
+            f"{repo}:tag extra",
+        ):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                recipe_image.parse_image_ref(ref)
+        for legacy in ({"image_tag": "v1"}, {"image_digest": digest}):
+            with (
+                self.subTest(legacy=legacy),
+                self.assertRaisesRegex(ValueError, "cannot be combined"),
+            ):
+                recipe_image.resolve_target({}, image_ref=f"{repo}:v1", **legacy)
+
     def test_rejects_illegal_tags_digests_and_cross_repo_injection(self):
         import recipe_image
 
@@ -4238,6 +4319,12 @@ exit 1
                     image_tag="nightly-20261122",
                     image_digest=digest,
                 )
+                full_ref = "registry.internal/team/sglang-nightly:full-ref"
+                pulled_ref = recipe_image.docker_pull_and_verify(
+                    env, root / "pull-ref.log", image_ref=full_ref
+                )
+                self.assertEqual(pulled_ref["public_digest"], f"@{digest}")
+                self.assertIn(f"pull {full_ref}\n", calls_log.read_text())
             finally:
                 os.environ["PATH"] = old_path
             self.assertEqual(pulled["image_id"], image_id)
@@ -4422,6 +4509,13 @@ exit 1
     def test_cluster_transport_prebuilt_image_mode_skips_wheels_and_exports_fingerprint(
         self,
     ):
+        self._check_prebuilt_image(full_ref=False)
+        self._check_prebuilt_image(full_ref=True)
+
+    def _check_prebuilt_image(self, *, full_ref):
+        repo = (
+            "ghcr.io/example/runtime" if full_ref else "registry.internal/team/sglang"
+        )
         digest = "sha256:" + "e" * 64
         tree_sha = "1" * 64
         source_sha = "a" * 40
@@ -4463,7 +4557,7 @@ exit 1
                         "containerStatuses": [
                             {
                                 "name": "worker",
-                                "imageID": f"docker-pullable://registry.internal/team/sglang@{digest}",
+                                "imageID": f"docker-pullable://{repo}@{digest}",
                             }
                         ]
                     }
@@ -4504,15 +4598,19 @@ exit 1
                 "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
                 "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang@sha256:"
                 + "a" * 64,
-                "PPU_CI_RUNTIME_IMAGE_TAG": "nightly-20261122",
-                "PPU_CI_RUNTIME_IMAGE_DIGEST": digest,
+                "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": "registry.internal/team/sglang,ghcr.io/example/runtime",
+                "PPU_CI_RUNTIME_IMAGE_REF": f"{repo}:nightly" if full_ref else "",
+                "PPU_CI_RUNTIME_IMAGE_TAG": "" if full_ref else "nightly-20261122",
+                "PPU_CI_RUNTIME_IMAGE_DIGEST": "" if full_ref else digest,
                 "PPU_CI_SKIP_WHEEL_INSTALL": "true",
             }
 
             def simulate(outputs, worker_env, job_log_dir):
                 self.assertEqual(
-                    outputs["image"], f"registry.internal/team/sglang@{digest}"
+                    outputs["image"],
+                    f"{repo}:nightly" if full_ref else f"{repo}@{digest}",
                 )
+                self.assertNotIn("PPU_CI_RUNTIME_IMAGE_REF", worker_env)
                 self.assertEqual(worker_env["PPU_CI_SKIP_WHEEL_INSTALL"], "true")
                 self.assertEqual(worker_env["PPU_CI_RECIPE_TREE_SHA256"], tree_sha)
                 worker_art = Path(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"])
@@ -4550,15 +4648,16 @@ exit 1
                 public_record["runtime_versions"],
                 {"sglang": "0.5.23+sail", "torch": "2.13.0"},
             )
-            self.assertNotIn(
-                "registry.internal",
+            public_text = (
                 (workspace / "ppu-public/recipe.json").read_text()
                 + job_summary.read_text()
                 + _strip_mask_commands(prep_proc.stdout)
                 + prep_proc.stderr
                 + fin_proc.stdout
-                + fin_proc.stderr,
+                + fin_proc.stderr
             )
+            self.assertNotIn("registry.internal", public_text)
+            self.assertNotIn("ghcr.io", public_text)
 
     def test_nightly_workflow_has_no_plaintext_runtime_image_and_exposes_safe_inputs(
         self,
@@ -4570,10 +4669,15 @@ exit 1
         self.assertNotIn("docker_" + "test/sglang", raw)
         self.assertNotIn("runtime_image:", raw)
         workflow = yaml.load(raw, Loader=yaml.BaseLoader)
+        plan = next(
+            s for s in workflow["jobs"]["plan"]["steps"] if s.get("id") == "plan"
+        )
+        self.assertEqual(plan["env"]["IMAGE_REF"], "${{ inputs.image_ref || '' }}")
         dispatch_inputs = workflow["on"]["workflow_dispatch"]["inputs"]
         for key in (
             "target_ref",
             "model_filter",
+            "image_ref",
             "image_tag",
             "image_digest",
             "skip_wheel_build",
@@ -4588,6 +4692,7 @@ exit 1
             "ref",
             "target_ref",
             "model_filter",
+            "image_ref",
             "image_tag",
             "image_digest",
             "skip_wheel_build",
@@ -4633,9 +4738,10 @@ exit 1
                 expected_expr = f"${{{{ secrets.{secret_key} }}}}"
                 self.assertEqual(prep_env[secret_key], expected_expr)
                 self.assertEqual(fin_env[secret_key], expected_expr)
-            for tag_key in ("PPU_CI_RUNTIME_IMAGE_TAG", "PPU_CI_RUNTIME_IMAGE_DIGEST"):
-                self.assertNotIn(tag_key, job_env, f"{job_name}.env.{tag_key}")
-                self.assertIn(tag_key, prep_env)
+            for key in ("image_ref", "image_tag", "image_digest"):
+                env_key = f"PPU_CI_RUNTIME_{key.upper()}"
+                self.assertNotIn(env_key, job_env, f"{job_name}.env.{env_key}")
+                self.assertEqual(prep_env[env_key], f"${{{{ inputs.{key} || '' }}}}")
 
     def test_nightly_model_sanity_throttles_concurrency(self):
         import yaml
@@ -12309,6 +12415,8 @@ const policy = req('./ppu_approval.cjs');
             event_name: str = "workflow_dispatch",
             tier: str = "model_sanity",
             model_filter: str = "",
+            image_ref: str = "",
+            image_tag: str = "v1.0.0-test",
             pr_head: str = "",
             wheel_id: str = "",
             workflow_ref: str = "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
@@ -12326,7 +12434,8 @@ const policy = req('./ppu_approval.cjs');
                     "INPUT_TARGET_REF": "",
                     "MODEL_FILTER": model_filter,
                     "HARDWARE_FILTER": hw_filter,
-                    "IMAGE_TAG": "v1.0.0-test",
+                    "IMAGE_REF": image_ref,
+                    "IMAGE_TAG": image_tag,
                     "IMAGE_DIGEST": "",
                     "APPROVED_SHA": sha,
                     "PR_HEAD": pr_head,
@@ -12359,6 +12468,19 @@ const policy = req('./ppu_approval.cjs');
                     else {}
                 )
                 return proc, parsed
+
+        ref = "ghcr.io/example/sglang-sail-nightly:feat-ppu-sdk2.2.1-a02120d"
+        prebuilt, plan = exec_plan("zhenwu_m890", image_ref=ref, image_tag="")
+        self.assertEqual(prebuilt.returncode, 0, prebuilt.stdout + prebuilt.stderr)
+        self.assertEqual(plan["skip_wheel_install"], "true")
+        conflict, _ = exec_plan("zhenwu_m890", image_ref=ref)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("cannot be combined", conflict.stderr)
+        missing_tag = "ghcr.io/example/sglang-sail-nightly"
+        invalid, _ = exec_plan("zhenwu_m890", image_ref=missing_tag, image_tag="")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("image_ref must be", invalid.stderr)
+        self.assertNotIn(missing_tag, invalid.stderr)
 
         bad_proc, _ = exec_plan("810e")
         self.assertNotEqual(bad_proc.returncode, 0)

@@ -497,6 +497,8 @@ payload = {
     "has_log_root": "PPU_CI_LOG_ROOT" in os.environ,
     "stage_root_env": os.environ.get("PPU_CI_K8S_STAGE_ROOT", ""),
     "has_stage_root_env": "PPU_CI_K8S_STAGE_ROOT" in os.environ,
+    "runtime_image_ref": os.environ.get("PPU_CI_RUNTIME_IMAGE_REF", ""),
+    "has_runtime_image_ref": "PPU_CI_RUNTIME_IMAGE_REF" in os.environ,
     "runtime_image_tag": os.environ.get("PPU_CI_RUNTIME_IMAGE_TAG", ""),
     "has_runtime_image_tag": "PPU_CI_RUNTIME_IMAGE_TAG" in os.environ,
     "runtime_image_digest": os.environ.get("PPU_CI_RUNTIME_IMAGE_DIGEST", ""),
@@ -726,6 +728,7 @@ PY
             [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=100
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
+                --image-ref="${PPU_CI_RUNTIME_IMAGE_REF:-}" \
                 --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
                 --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
             INPUT_IMAGE=$(jq -er '.pull_ref' <<< "$resolved_image_json")
@@ -739,7 +742,7 @@ PY
             export EXPECTED_IMAGE_REPO EXPECTED_IMAGE_DIGEST
             phase wheel_verification
             if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
-                [[ -n "${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]
+                [[ -n "${PPU_CI_RUNTIME_IMAGE_REF:-}${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]
                 [[ ! -e wheels ]]
                 RECIPE_TREE_SHA256=$(python3 -I -B "$SCRIPT_DIR/recipe_bundle.py" checkout-digest "$PPU_CI_SOURCE_SHA")
                 [[ "$RECIPE_TREE_SHA256" =~ ^[0-9a-f]{64}$ ]]
@@ -986,6 +989,7 @@ policy_restore = [
     ("PPU_CI_PRIVATE_RESULTS_ROOT", "results_root", "has_results_root"),
     ("PPU_CI_LOG_ROOT", "log_root", "has_log_root"),
     ("PPU_CI_K8S_STAGE_ROOT", "stage_root_env", "has_stage_root_env"),
+    ("PPU_CI_RUNTIME_IMAGE_REF", "runtime_image_ref", "has_runtime_image_ref"),
     ("PPU_CI_RUNTIME_IMAGE_TAG", "runtime_image_tag", "has_runtime_image_tag"),
     ("PPU_CI_RUNTIME_IMAGE_DIGEST", "runtime_image_digest", "has_runtime_image_digest"),
     ("PPU_CI_K8S_RUNTIME_DIGEST", "runtime_digest", "has_runtime_digest"),

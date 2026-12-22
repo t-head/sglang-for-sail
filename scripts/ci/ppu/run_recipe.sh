@@ -54,6 +54,7 @@ fi
 
 phase image_resolution
 pulled_json=$("$host_python" -B scripts/ci/ppu/recipe_image.py docker-pull "$private/image-pull.log" \
+    --image-ref="${PPU_CI_RUNTIME_IMAGE_REF:-}" \
     --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
     --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
 image_id=$("$host_python" -B -c 'import json, sys; print(json.loads(sys.argv[1])["image_id"])' "$pulled_json")

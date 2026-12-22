@@ -16,6 +16,8 @@ TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 PUBLIC_DIGEST_RE = re.compile(r"^@sha256:[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._:/-]*[a-z0-9])?$")
+HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+PATH_COMPONENT_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
 
 
 def validate_tag(tag: str) -> str:
@@ -46,6 +48,54 @@ def validate_repo(repo: str) -> str:
     if ":" in last_segment:
         raise ValueError("runtime image repository must not include a tag")
     return repo
+
+
+def parse_image_ref(image_ref: str) -> tuple[str, str, str]:
+    """Require an explicit registry and exactly one tag or sha256 digest."""
+    if "@" in image_ref:
+        repo, _, digest = image_ref.partition("@")
+        validate_digest(digest)
+        tag = ""
+    else:
+        # Split from the right so that a registry port stays part of the repo.
+        repo, _, tag = image_ref.rpartition(":")
+        validate_tag(tag)
+        digest = ""
+
+    validate_repo(repo)
+    registry, _, path = repo.partition("/")
+    host, has_port, port = registry.partition(":")
+    if (
+        len(repo) > 255
+        or ("." not in host and host != "localhost" and not has_port)
+        or not all(HOST_LABEL_RE.fullmatch(label) for label in host.split("."))
+        or (has_port and (not port.isdigit() or not 1 <= int(port) <= 65535))
+        or not all(PATH_COMPONENT_RE.fullmatch(part) for part in path.split("/"))
+    ):
+        raise ValueError("image_ref must include a valid registry and repository")
+    return repo, tag, digest
+
+
+def parse_image_inputs(
+    image_ref: str, image_tag: str, image_digest: str
+) -> tuple[str, str, str]:
+    if image_ref:
+        if image_tag or image_digest:
+            raise ValueError(
+                "image_ref cannot be combined with image_tag or image_digest"
+            )
+        try:
+            return parse_image_ref(image_ref)
+        except ValueError as exc:
+            raise ValueError(
+                "image_ref must be registry/repository:tag or "
+                "registry/repository@sha256:<64 lowercase hex digits>"
+            ) from exc
+    if image_tag:
+        validate_tag(image_tag)
+    if image_digest:
+        validate_digest(image_digest)
+    return "", image_tag, image_digest
 
 
 def extract_repo(image_ref: str) -> str:
@@ -107,19 +157,22 @@ def _default_image_and_repo(env: dict[str, str]) -> tuple[str, str]:
 
 
 def resolve_target(
-    env: dict[str, str], *, image_tag: str = "", image_digest: str = ""
+    env: dict[str, str],
+    *,
+    image_ref: str = "",
+    image_tag: str = "",
+    image_digest: str = "",
 ) -> dict[str, str]:
+    repo, image_tag, image_digest = parse_image_inputs(
+        image_ref, image_tag, image_digest
+    )
     default_ref, default_repo = _default_image_and_repo(env)
     allowlist = _parse_allowlist(env, default_repo)
-    target_repo = env.get("PPU_CI_RECIPE_IMAGE_REPO", "").strip() or default_repo
-    validate_repo(target_repo)
+    target_repo = (
+        repo or env.get("PPU_CI_RECIPE_IMAGE_REPO", "").strip() or default_repo
+    )
     if not repo_allowed(target_repo, allowlist):
         raise ValueError("runtime image repository is not in the runner allowlist")
-
-    if image_tag:
-        validate_tag(image_tag)
-    if image_digest:
-        validate_digest(image_digest)
 
     if not image_tag and not image_digest:
         if not default_ref:
@@ -263,10 +316,13 @@ def docker_pull_and_verify(
     env: dict[str, str],
     pull_log: Path,
     *,
+    image_ref: str = "",
     image_tag: str = "",
     image_digest: str = "",
 ) -> dict[str, str]:
-    target = resolve_target(env, image_tag=image_tag, image_digest=image_digest)
+    target = resolve_target(
+        env, image_ref=image_ref, image_tag=image_tag, image_digest=image_digest
+    )
     pull_ref = target["pull_ref"]
     expected_repo = target["expected_repo"]
     expected_digest = target["expected_digest"]
@@ -367,12 +423,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_val = sub.add_parser("validate-inputs")
-    p_val.add_argument("--image-tag", default="")
-    p_val.add_argument("--image-digest", default="")
-
     p_res = sub.add_parser("resolve")
-    p_res.add_argument("--image-tag", default="")
-    p_res.add_argument("--image-digest", default="")
 
     p_pod = sub.add_parser("verify-pod")
     p_pod.add_argument("pod_status", type=Path)
@@ -386,20 +437,20 @@ def main() -> int:
 
     p_pull = sub.add_parser("docker-pull")
     p_pull.add_argument("pull_log", type=Path)
-    p_pull.add_argument("--image-tag", default="")
-    p_pull.add_argument("--image-digest", default="")
+    for command in (p_val, p_res, p_pull):
+        command.add_argument("--image-ref", default="")
+        command.add_argument("--image-tag", default="")
+        command.add_argument("--image-digest", default="")
 
     args = parser.parse_args()
     try:
         if args.command == "validate-inputs":
-            if args.image_tag:
-                validate_tag(args.image_tag)
-            if args.image_digest:
-                validate_digest(args.image_digest)
+            parse_image_inputs(args.image_ref, args.image_tag, args.image_digest)
             return 0
         if args.command == "resolve":
             result = resolve_target(
                 os.environ,
+                image_ref=args.image_ref,
                 image_tag=args.image_tag,
                 image_digest=args.image_digest,
             )
@@ -427,6 +478,7 @@ def main() -> int:
             result = docker_pull_and_verify(
                 os.environ,
                 args.pull_log,
+                image_ref=args.image_ref,
                 image_tag=args.image_tag,
                 image_digest=args.image_digest,
             )

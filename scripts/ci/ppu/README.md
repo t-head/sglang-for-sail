@@ -231,6 +231,28 @@ gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
   --ref release/x.x.x -f model_filter=glm-5.3-flash,deepseek-v4-flash
 ```
 
+### Choose a Recipe runtime image
+
+For `release/v1.0.0`, both Nightly Dispatch on `sail_ci_cd` and Nightly Test on
+the release branch accept `image_ref`. Supply an allowlisted
+`registry/repository:tag` or `registry/repository@sha256:<64 lowercase hex digits>`.
+Use only references safe to expose in workflow inputs. Keep credentials and
+private registry names in runner configuration.
+
+```bash
+gh workflow run nightly-dispatch-ppu.yml --repo t-head/sglang-for-sail \
+  --ref sail_ci_cd -f target_ref=release/v1.0.0 \
+  -f 'image_ref=ghcr.io/t-head/sglang-sail-nightly:<tag>' \
+  -f skip_wheel_build=true
+```
+
+Replace `<tag>` with a published tag. For a reproducible run, pin the digest.
+With `skip_wheel_build=true` and no wheel artifact, Model Sanity tests the
+packages in the image. Omit that flag to build and install the target wheels
+over the selected runtime. Leave `image_tag` and `image_digest` blank when
+using `image_ref`. Without `image_ref`, the existing default, tag and digest
+selection rules still apply. For `release/v0.5.23`, use those existing inputs.
+
 ### Troubleshooting Skipped Reruns & Stale-Label Failures
 
 - **Skipped approval gate.** A failed-job retry can reuse a successful gate with `approved=false`. For routine PPU CI, request fresh approval using the command or label in the table above. For nightly or multi-node tests, refresh the corresponding labels.
@@ -256,12 +278,31 @@ The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests 
 | `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view. |
 | `PPU_CI_K8S_PRIVATE_WORKER_ROOT` | Worker view of the task-scoped private scratch directory (`PPU_CI_K8S_HOST_SCRATCH_ROOT`) |
 | `PPU_CI_K8S_RUNTIME_DIGEST` | Optional manifest reference for the designated release runtime tag |
+| `PPU_CI_RECIPE_IMAGE_REPO` | Repository used for tag-only and digest-only overrides, defaulting to the configured runtime repository |
+| `PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS` | Comma-separated allowlist of runtime repositories. An empty value allows only the default repository. |
 | `PPU_CI_RUNTIME_IMAGE` | Existing single-device test image |
 | `PPU_CI_TARGET_MODEL_PATH`, `PPU_CI_EAGLE3_MODEL_PATH`, `PPU_CI_DFLASH_MODEL_PATH`, `PPU_CI_EVAL_CACHE` | Existing single-device assets in the worker view |
 
 The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_HUB_CACHE` at the shared cache. The Recipe's `hf_model_id` resolves the checkpoint offline before server launch. Models without an explicit runner pin use the cache's local `refs/main`; the worker resolves it once to a concrete snapshot and includes that revision in the configuration digest. The Pod must see the cache and the targets of its snapshot links. Besides standard `tokenizer.json` snapshots, `kimi_k25` checkpoints can use their complete TikToken files.
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
+
+### Allow another runtime repository
+
+The pinned runner configuration overrides matching workflow secrets, including
+empty values. Check `settings.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS` in the active
+configuration loaded by `recipe_cluster_config.py`. If the key is absent, edit
+the GitHub Actions secret of the same name. Preserve existing entries and add
+`ghcr.io/t-head/sglang-sail-nightly` as an exact repository, without a tag,
+digest or trailing slash. When creating the list, include the default runtime
+repository and any separately configured tag/digest repository as well.
+
+For a pinned configuration change, save the updated JSON as
+`config.<sha256>.json` in the same private configuration directory, using the
+SHA-256 of the exact file bytes. Keep the old configuration available to
+existing runs. Update `PPU_CI_K8S_CONFIG_SHA256` in the consuming release
+workflow after deploying the file. Verify that a worker can pull the image
+and that a single-model run reports the expected digest.
 
 ### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 

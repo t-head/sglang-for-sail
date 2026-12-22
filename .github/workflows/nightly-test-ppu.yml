@@ -29,6 +29,10 @@ on:
         description: Optional comma-separated Recipe model policy slugs (blank = all)
         type: string
         default: ''
+      image_ref:
+        description: 'Full allowlisted image (registry/repo:tag or registry/repo@sha256:<hex>). Leave image_tag and image_digest blank.'
+        type: string
+        default: ''
       image_tag:
         description: Allowed runtime image tag (tag only, no registry or repository prefix)
         type: string
@@ -61,6 +65,9 @@ on:
         type: string
         default: ''
       model_filter:
+        type: string
+        default: ''
+      image_ref:
         type: string
         default: ''
       image_tag:
@@ -236,6 +243,7 @@ jobs:
           INPUT_TARGET_REF: ${{ inputs.target_ref || '' }}
           MODEL_FILTER: ${{ inputs.model_filter || '' }}
           HARDWARE_FILTER: ${{ inputs.hardware_filter || '' }}
+          IMAGE_REF: ${{ inputs.image_ref || '' }}
           IMAGE_TAG: ${{ inputs.image_tag || '' }}
           IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           SKIP_BUILD: ${{ inputs.skip_wheel_build || false }}
@@ -254,8 +262,12 @@ jobs:
             echo "::error::Conflicting ref and target_ref inputs" >&2
             exit 1
           fi
-          python3 -B scripts/ci/ppu/recipe_image.py validate-inputs \
-            --image-tag "$IMAGE_TAG" --image-digest "$IMAGE_DIGEST"
+          image_args=(--image-tag "$IMAGE_TAG" --image-digest "$IMAGE_DIGEST")
+          # Older PR checkouts do not know the optional --image-ref flag.
+          if [[ -n "${IMAGE_REF:-}" ]]; then
+            image_args+=(--image-ref="$IMAGE_REF")
+          fi
+          python3 -B scripts/ci/ppu/recipe_image.py validate-inputs "${image_args[@]}"
           is_nightly_dispatch=false
           if [[ "$TIER" == model_sanity && ( "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ) && ( "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@* || "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@* ) ]]; then
             is_nightly_dispatch=true
@@ -433,7 +445,7 @@ jobs:
                 exit 1
               fi
               [[ -z "$PR_HEAD" ]]
-              [[ -n "$IMAGE_TAG" || -n "$IMAGE_DIGEST" ]]
+              [[ -n "${IMAGE_REF:-}" || -n "$IMAGE_TAG" || -n "$IMAGE_DIGEST" ]]
               SKIP_WHEEL_INSTALL=true
             fi
           else
@@ -694,6 +706,7 @@ jobs:
         id: prepare
         env:
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
+          PPU_CI_RUNTIME_IMAGE_REF: ${{ inputs.image_ref || '' }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -956,6 +969,7 @@ jobs:
         id: prepare
         env:
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
+          PPU_CI_RUNTIME_IMAGE_REF: ${{ inputs.image_ref || '' }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -1199,6 +1213,7 @@ jobs:
         id: prepare
         env:
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
+          PPU_CI_RUNTIME_IMAGE_REF: ${{ inputs.image_ref || '' }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
