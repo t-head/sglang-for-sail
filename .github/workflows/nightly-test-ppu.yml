@@ -19,10 +19,6 @@ on:
         description: Optional comma-separated Recipe model policy slugs (blank = all)
         type: string
         default: ''
-      image_ref:
-        description: 'Full allowlisted image for release/v1.0.0 (registry/repo:tag or registry/repo@sha256:<hex>). Leave image_tag and image_digest blank.'
-        type: string
-        default: ''
       image_tag:
         description: Allowed runtime image tag (tag only, no registry or repository prefix)
         type: string

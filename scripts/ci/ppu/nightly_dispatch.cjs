@@ -9,6 +9,46 @@ const schedulePoolByCron = Object.freeze({
 });
 const concreteHardwarePools = new Set(["zhenwu_m890", "zhenwu_810e"]);
 
+function validRepository(repo) {
+  if (repo.length > 255) return false;
+  const [registry, ...path] = repo.split("/");
+  const match = /^([^:]+)(?::([0-9]{1,5}))?$/.exec(registry);
+  if (!match || !path.length) return false;
+  const [, host, port] = match;
+  if (port && (Number(port) < 1 || Number(port) > 65535)) return false;
+  // An unqualified namespace such as "team/runtime" resolves via Docker Hub.
+  if (!port && host !== "localhost" && !host.includes(".")) return false;
+  return host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) &&
+    path.every(part => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
+}
+
+function resolveImage({imageRef = "", imageTag = "", imageDigest = "", hasImagePolicy}) {
+  // The release workflows retain their existing tag/digest validation and precedence.
+  if (imageRef === "") return {repo: "", tag: imageTag, digest: imageDigest};
+  if (imageTag || imageDigest) {
+    throw new Error("image_ref cannot be combined with image_tag or image_digest");
+  }
+  // Without a trusted default or allowlist the release resolver would treat
+  // the caller-supplied repository as its own default and implicitly allow it.
+  if (!hasImagePolicy) {
+    throw new Error("image_ref requires a configured default runtime or repository allowlist");
+  }
+  const invalid = new Error("image_ref must be registry/repository:tag or registry/repository@sha256:<64 lowercase hex digits>");
+  if (typeof imageRef !== "string" || /\s/.test(imageRef)) throw invalid;
+  const pinned = imageRef.includes("@");
+  // A registry port precedes the final slash and cannot stand in for a tag.
+  const separator = pinned ? imageRef.indexOf("@") : imageRef.lastIndexOf(":");
+  const repo = imageRef.slice(0, separator);
+  const version = imageRef.slice(separator + 1);
+  if (separator <= imageRef.lastIndexOf("/") || !validRepository(repo)) throw invalid;
+  if (pinned) {
+    if (!/^sha256:[0-9a-f]{64}$/.test(version)) throw invalid;
+    return {repo, tag: "", digest: version};
+  }
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(version) || version.includes("..")) throw invalid;
+  return {repo, tag: version, digest: ""};
+}
+
 function validateHardwareFilter(hardwareFilter) {
   if (hardwareFilter === undefined || hardwareFilter === "") return "zhenwu_m890";
   if (typeof hardwareFilter !== "string" || !concreteHardwarePools.has(hardwareFilter)) {
@@ -64,4 +104,4 @@ async function selectRefs({event, activeRefs, target, getHead}) {
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");
 }
 
-module.exports = {resolveHardwarePool, schedulePoolByCron, selectRefs, validateHardwareFilter};
+module.exports = {resolveHardwarePool, resolveImage, schedulePoolByCron, selectRefs, validateHardwareFilter};
