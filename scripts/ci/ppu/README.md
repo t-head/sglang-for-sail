@@ -1,6 +1,8 @@
 # SGLang PPU Recipe CI
 
-For a given PR and head SHA, wait **15 minutes after the first failed PPU run, 30 after the second, and 60 after each subsequent failure**. The clock starts when the attempt finishes. The limit covers PR-triggered PPU workflows, including a fresh label on the same commit, comment commands where supported, and GitHub's full, failed-job and individual-job reruns. GitHub can accept a manual retry during cooldown, but the workflow stops before building or running tests. Check the error for the earliest retry time in UTC.
+**Requesters with Write, Maintain or Admin access can retry immediately.** GitHub's Re-run controls and the PPU comment commands already require write access. The workflow checks who requested this attempt. For a comment retry, it verifies the bot's receipt for this run and attempt and checks the original commenter's current access. The exemption only removes the wait. All normal PR approval checks still apply.
+
+Other requests, including automated retries without a verified writer, wait **15 minutes after the first failed PPU run, 30 after the second, and 60 after each subsequent failure** on the same PR and head SHA. The clock starts when the attempt finishes. Reapplying a label or retrying only failed jobs preserves that history. GitHub can accept a retry during cooldown, but the workflow stops before building or running tests. Check the error for the earliest retry time in UTC.
 
 Each failed attempt that actually ran a build or test counts once, regardless of how many shards failed. Missing approvals, cancelled runs and blocked retries do not extend the wait. A new commit starts fresh and still needs normal approval. Scheduled runs and manual workflow dispatches are unaffected.
 
