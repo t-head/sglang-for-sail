@@ -79,6 +79,7 @@ class TestEP8Projection(unittest.TestCase):
             n_local_groups=8,
             o_lora_rank=1024,
             mega_wo_a_einsum=False,
+            _v41f_wo_weights=None,
             attn_mqa=None,
             compress_ratio=2,
             mega_cos_sin_cache=None,

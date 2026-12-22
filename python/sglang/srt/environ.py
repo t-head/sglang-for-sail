@@ -1891,6 +1891,8 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS = EnvBool(False)
 
     # Kernels and indexer
+    SGLANG_OPT_V41F_QKV_LORA = EnvBool(_default_sail)
+    SGLANG_OPT_V41F_WV_O = EnvBool(_default_sail)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     # Auto-enable only on SAIL; still requires SM89+ and a compatible MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)

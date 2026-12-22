@@ -208,6 +208,7 @@ class HcReadCall(HcRead):
             accepts_mxfp8=self.attention
             and self.layer.self_attn.accepts_mxfp8_swizzled_input(),
             hc=hc,
+            v41f_column_major=self.attention and self.layer.self_attn._v41f_qkv_enabled,
             accepts_mxfp8_deepgemm=self.attention
             and self.layer.self_attn.accepts_deepgemm_mxfp8_input(),
             mega_moe_input=(

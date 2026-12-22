@@ -149,6 +149,13 @@ class HcNormed(NamedTuple):
     rows: torch.Tensor
 
 
+class V41FInput(NamedTuple):
+    """MXFP8 activation with logical column-major UE8M0 words, not PPU tiles."""
+
+    values: torch.Tensor
+    scale: torch.Tensor
+
+
 class HcQuantized(NamedTuple):
     """Normed, and already quantized for the sublayer's first projection."""
 
@@ -255,6 +262,7 @@ class HcNextBoundary(NamedTuple):
     norm_fusable: bool
     hc: Optional[HcSubLayer] = None
     accepts_mxfp8_deepgemm: bool = False
+    v41f_column_major: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
 
 
@@ -286,6 +294,7 @@ def make_boundary(
     accepts_mxfp8: bool,
     hc: Optional[HcSubLayer] = None,
     accepts_mxfp8_deepgemm: bool = False,
+    v41f_column_major: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
@@ -303,6 +312,7 @@ def make_boundary(
         ),
         hc=hc,
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
+        v41f_column_major=v41f_column_major,
         mega_moe_input=mega_moe_input,
     )
 
@@ -760,7 +770,9 @@ def _post_fusion(
         next_hc = next.hc
         y_fp8 = y_sf = moe_input = None
         ep16_direct = packed_sfa = False
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
+        if next.v41f_column_major and fused_mxfp8_rows(y.shape[0]):
+            y_fp8, y_sf = empty_deepgemm_mxfp8_pair(*y.shape, y.device)
+        elif next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
             rows, hidden = y.shape
             ep16_direct = _ep16_use_mhc_sfa(rows, hidden, next_hc.cfg, forward_batch)
             packed_sfa = ep16_direct or (
@@ -811,7 +823,7 @@ def _post_fusion(
             if y_fp8 is not None:
                 if packed_sfa:
                     y_sf = y_sf.view(-1, y.shape[1] // 128)
-                elif _is_sail:
+                elif _is_sail and not next.v41f_column_major:
                     # MegaMHC emits column-major UE8M0 words. Only the small
                     # scale matrix needs the PPU 128-row TMA permutation.
                     from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
@@ -877,9 +889,10 @@ def _post_fusion(
                                     f"MHC SFA mismatch rank={rank} slot={slot} output={i}"
                                 )
                         _EP16_SFA_CHECKED.add(slot)
-                return HcState(
-                    updated, pre, HcQuantized(normalized, (y_fp8, y_sf)), stats
+                pair = (
+                    V41FInput(y_fp8, y_sf) if next.v41f_column_major else (y_fp8, y_sf)
                 )
+                return HcState(updated, pre, HcQuantized(normalized, pair), stats)
             if moe_input is not None:
                 moe_input.mark(normalized)
             return HcState(updated, pre, HcNormed(normalized), stats)

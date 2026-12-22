@@ -295,6 +295,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     req_rows=tensor,
                     positions=tensor,
                     paged_metadata=metadata,
+                    projected_index_q=None,
                 )
                 inputs.indexer.use_int8 = int8
                 inputs.indexer.queries.return_value = tensor
@@ -330,6 +331,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     "get_index_k_cache": Mock(return_value=tensor),
                 }
                 load_function(scoring_path, "_decode_logits_by_deep_gemm", namespace)
+                load_function(scoring_path, "_call_indexer_queries", namespace)
                 decode = load_function(scoring_path, "decode_score_chunks", namespace)
                 environ = ModuleType("sglang.srt.environ")
                 environ.envs = Mock()

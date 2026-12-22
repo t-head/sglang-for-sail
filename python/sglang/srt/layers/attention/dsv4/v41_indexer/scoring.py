@@ -147,18 +147,34 @@ def get_index_k_cache(
     return k_cache.view(k_cache.shape[0], page_size, 1, 68)
 
 
+def _call_indexer_queries(
+    indexer: DeepseekV41Indexer,
+    q_lora: Optional[torch.Tensor],
+    freqs_cis: torch.Tensor,
+    projected_index_q: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    # Older test fixtures expose queries(q, freqs) without the optional keyword;
+    # only forward projected_index_q when one was actually supplied.
+    if projected_index_q is None:
+        return indexer.queries(q_lora, freqs_cis)
+    return indexer.queries(q_lora, freqs_cis, projected_index_q=projected_index_q)
+
+
 def _index_q_and_weights(
     *,
     indexer: DeepseekV41Indexer,
     x: torch.Tensor,
-    q_lora: torch.Tensor,
+    q_lora: Optional[torch.Tensor],
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
+    projected_index_q: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
     ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
     rows, heads = x.shape[0], indexer.n_local_heads
-    q, _ = indexer.wq_b(q_lora)
+    q = projected_index_q
+    if q is None:
+        q, _ = indexer.wq_b(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
@@ -179,6 +195,7 @@ def get_deep_gemm_decode_data(
         indexer=indexer,
         x=inputs.x,
         q_lora=inputs.q_lora,
+        projected_index_q=inputs.projected_index_q,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
     )
@@ -284,6 +301,7 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
         indexer=inputs.indexer,
         x=inputs.x,
         q_lora=inputs.q_lora,
+        projected_index_q=inputs.projected_index_q,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
     )
@@ -498,7 +516,9 @@ def prefill_requests(
         )
     )
     inputs.reset_outputs()
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    q = _call_indexer_queries(
+        indexer, inputs.q_lora, inputs.freqs_cis[pos], inputs.projected_index_q
+    )
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
@@ -671,7 +691,9 @@ def decode_score_chunks(
     lmax = min(metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
     if lmax == 0:
         return
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    q = _call_indexer_queries(
+        indexer, inputs.q_lora, inputs.freqs_cis[pos], inputs.projected_index_q
+    )
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:

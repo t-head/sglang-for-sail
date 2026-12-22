@@ -109,18 +109,26 @@ def pack_ppu_gemm_scales(scales: torch.Tensor) -> torch.Tensor:
     )
 
 
+def unpack_ppu_gemm_scales(packed: torch.Tensor) -> torch.Tensor:
+    """Undo the PPU tile permutation into grouped or dense column-major words."""
+    *batch, rows, width = packed.shape
+    return (
+        packed.view(*batch, rows // 128, width, 32, 4)
+        .movedim(-3, -4)
+        .transpose(-1, -2)
+        .contiguous()
+        .view(*batch, width, rows)
+        .transpose(-1, -2)
+    )
+
+
 def interleave_packed_query_scales(packed: torch.Tensor, heads: int) -> torch.Tensor:
     from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
         interleave_query_rows,
     )
 
     # Invert the 128-row TMA tile without decoding or rounding UE8M0 bytes.
-    rows, width = packed.shape
-    logical = (
-        packed.reshape(rows // 128, width, 32, 4)
-        .permute(0, 3, 2, 1)
-        .reshape(rows, width)
-    )
+    logical = unpack_ppu_gemm_scales(packed)
     return pack_ppu_gemm_scales(interleave_query_rows(logical, heads))
 
 

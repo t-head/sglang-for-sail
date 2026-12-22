@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import inspect
 import logging
+import re
 import os
 import time
 from array import array
@@ -224,6 +226,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -829,6 +832,68 @@ def _ppu_mega_wo_a_einsum(result, weight, weight_scale, out, quantize_wo_b):
         # F8_128x4 tiles already match WO_B's 2D packed scale storage.
         return y.flatten(1), sfd.view(-1, groups * rank // 128)
     return projected
+
+
+def _v41f_has_interface(function, parameters: tuple[str, ...]) -> bool:
+    if not callable(function):
+        return False
+    try:
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):
+        # DeepGEMM exposes pybind signatures in the first line of __doc__.
+        declaration = (function.__doc__ or "").partition("\n")[0]
+        return tuple(re.findall(r"(?:\(|,\s*)(\w+):", declaration)) == parameters
+    try:
+        signature.bind(*parameters)
+    except TypeError:
+        return False
+    return tuple(signature.parameters) == parameters
+
+
+def _v41f_enabled_projections() -> tuple[bool, bool]:
+    qkv_enabled = envs.SGLANG_OPT_V41F_QKV_LORA.get()
+    wv_o_enabled = envs.SGLANG_OPT_V41F_WV_O.get()
+    if not (qkv_enabled or wv_o_enabled) or not ppu_mega_packed_scales():
+        return False, False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        or is_batch_invariant_mode_enabled()
+        or get_lora().enable_lora
+    ):
+        return False, False
+
+    try:
+        import deep_gemm
+    except ImportError:
+        return False, False
+
+    experimental = getattr(deep_gemm, "experimental", None)
+    return (
+        qkv_enabled
+        and _v41f_has_interface(
+            getattr(experimental, "ppu0017_v41f_qkv_lora", None),
+            (
+                "x",
+                "qkv_weight",
+                "q_b_weight",
+                "q_norm_weight",
+                "kv_norm_weight",
+                "positions",
+                "cos_sin",
+                "slots",
+                "q",
+                "cache",
+                "eps",
+            ),
+        ),
+        wv_o_enabled
+        and _v41f_has_interface(
+            getattr(experimental, "ppu0017_v41f_wv_o_proj", None),
+            ("x", "wv_weight", "o_weight", "y"),
+        ),
+    )
 
 
 def _apply_gguf_grouped_wo_a(
@@ -1684,6 +1749,8 @@ class MQALayer(MqaAttentionBase):
             )
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
+        self._v41f_qkv_enabled = self._v41f_wo_enabled = False
+        self._v41f_qkv_weights = self._v41f_wo_weights = None
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
@@ -1781,6 +1848,37 @@ class MQALayer(MqaAttentionBase):
             ):
                 self.wq_b.ppu_mega_query_heads = self.n_local_heads
             self.mega_wo_a = prepare_wo_a(self.wo_a.weight.data, G)
+            if self.attn_tp_size == 1 and (G, R, self.n_local_heads, self.head_dim) == (
+                8,
+                1024,
+                64,
+                512,
+            ):
+                from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                    select_dsv4_kv_layout,
+                )
+
+                qkv, wo = _v41f_enabled_projections()
+                self._v41f_qkv_enabled = (
+                    qkv
+                    and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+                    and select_dsv4_kv_layout()[0] is KVLayout.V41_NEW
+                    and self.fuse_wqa_wkv
+                    and self.q_lora_rank == 1280
+                    and self.qk_rope_head_dim == 64
+                    and self.q_norm.weight.dtype
+                    == self.kv_norm.weight.dtype
+                    == torch.bfloat16
+                    and self.q_norm.variance_epsilon == self.kv_norm.variance_epsilon
+                    and self.compress_ratio in (0, 1, 2)
+                    and (
+                        self.indexer is None
+                        or isinstance(self.indexer, DeepseekV41Indexer)
+                    )
+                )
+                self._v41f_wo_enabled = wo and not self.wo_b.use_decode_attn_tp
+                self._v41f_pending = self._v41f_qkv_enabled or self._v41f_wo_enabled
             self.mega_wo_a_einsum = _use_ppu_mega_wo_a_einsum()
         elif _is_sail:
             # The non-packed PPU backend emits one
@@ -1800,6 +1898,191 @@ class MQALayer(MqaAttentionBase):
         else:
             wo_a = self.wo_a.weight.view(G, R, -1)
             self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
+
+    _v41f_pending = False
+
+    @torch.no_grad()
+    def _prepare_v41f_projections(self):
+        # The block32 loader interleaves WQ-B after setup_mega_attention.
+        from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+            unpack_ppu_gemm_scales,
+        )
+
+        def weight(linear, rows, cols):
+            w = linear.weight.data
+            sf = getattr(linear, "weight_scale_inv_ppu_packed", None)
+            if (
+                sf is None
+                or sf.dtype != torch.int32
+                or w.dtype != torch.float8_e4m3fn
+                or not w.is_contiguous()
+                or w.shape != (rows, cols)
+                or linear.bias is not None
+            ):
+                return None
+            return w, unpack_ppu_gemm_scales(sf)
+
+        def refresh(previous, tensors):
+            if previous is None:
+                return tensors
+            # Captured graphs keep the original buffer addresses.
+            for dst, src in zip(previous, tensors):
+                dst.copy_(src)
+            return previous
+
+        if self._v41f_wo_enabled:
+            o = weight(self.wo_b, 5120, 8192)
+            if o is not None:
+                wv, packed = self.mega_wo_a
+                sf = unpack_ppu_gemm_scales(packed)
+                self._v41f_wo_weights = refresh(self._v41f_wo_weights, (wv, sf, *o))
+        self._v41f_pending = False
+        if not self._v41f_qkv_enabled or not self._mega_query_is_packed():
+            return
+        a = weight(self.wqkv_a, 1792, 5120)
+        qb = weight(self.wq_b, 32768, 1280)
+        if a is None or qb is None:
+            return
+        if self.indexer is not None:
+            index = weight(self.indexer.wq_b, 4096, 1280)
+            if index is None:
+                return
+            qb = (torch.cat((qb[0], index[0])), torch.cat((qb[1].T, index[1].T), 1).T)
+        # DeepGemm doubles the Q-A RMSNorm weight, but not the KV weight.
+        self._v41f_qkv_weights = refresh(
+            self._v41f_qkv_weights,
+            (*a, *qb, self.q_norm.weight.data * 0.5, self.kv_norm.weight.data),
+        )
+
+    def _can_use_v41f_qkv(self, forward_batch, rows):
+        from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+        if (
+            rows == 0
+            or is_in_breakable_cuda_graph()
+            or in_replay_tail_graph()
+            or forward_batch.forward_mode.is_idle()
+        ):
+            return False
+        if not is_cp_active(forward_batch):
+            return True
+        if (
+            not is_interleave_extend(forward_batch)
+            or not self._v41f_cp_layout_supported
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        metadata = forward_batch.attn_cp_metadata
+        rank_rows = tuple(metadata.per_rank_actual_token or ())
+        logical_rows = tuple(metadata.per_rank_logical_token or rank_rows)
+        return bool(rank_rows) and all(n > 0 for n in rank_rows + logical_rows)
+
+    def _try_v41f_qkv_lora(self, x, x_quant, forward_batch, attn_backend):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.kernels.ops.attention.dsv4.v41f_swa import store_rank_ordered_rows
+
+        rows = x.shape[0]
+        if x.dtype != torch.bfloat16:
+            return None
+        core = attn_backend.get_v41f_qkv_core_metadata()
+        if core is None:
+            return None
+        positions = core.positions
+        if (
+            positions.shape != (rows,)
+            or positions.dtype != torch.int32
+            or not positions.is_contiguous()
+        ):
+            return None
+        pool = get_token_to_kv_pool()
+        if pool.kv_layout != KVLayout.V41_NEW or pool.request_window is not None:
+            return None
+        use_cp = is_cp_active(forward_batch)
+        slots = core.swa_out_cache_loc if use_cp else core.v41f_qkv_slots
+        if slots is None:
+            return None
+        cp = forward_batch.attn_cp_metadata if use_cp else None
+        if use_cp:
+            physical_rows = max(cp.per_rank_actual_token)
+            kernel_slots = core.v41f_local_slots
+            if (
+                slots.numel() != cp.total_seq_lens
+                or kernel_slots is None
+                or kernel_slots.numel() != physical_rows
+                or rows > physical_rows
+            ):
+                return None
+            kernel_slots = kernel_slots[:rows]
+        else:
+            if slots.numel() != rows:
+                return None
+            kernel_slots = slots
+        pool.wait_layer_transfer(self.layer_id)
+        buffer = pool.get_swa_raw_buffer(self.layer_id)
+        page_size = pool.swa_page_size
+        slot_bytes = KVLayout.V41_NEW.bytes_per_token
+        if (
+            buffer.ndim != 2
+            or buffer.dtype != torch.uint8
+            or buffer.stride(1) != 1
+            or buffer.stride(0) % 16 != 0
+            or buffer.shape[1] < page_size * slot_bytes
+        ):
+            return None
+        if use_cp:
+            kernel_cache = buffer.new_empty((1, physical_rows, 1, slot_bytes))
+        else:
+            kernel_cache = buffer.as_strided(
+                (buffer.shape[0], page_size, 1, slot_bytes),
+                (buffer.stride(0), slot_bytes, slot_bytes, 1),
+            )
+        qkv_w, qkv_s, qb_w, qb_s, q_norm, kv_norm = self._v41f_qkv_weights
+        activation = x_quant
+        if activation is None:
+            activation = sglang_per_token_group_quant_fp8(
+                x.contiguous(),
+                group_size=32,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=True,
+            )
+        q = x.new_empty((rows, qb_w.shape[0]))
+        import deep_gemm
+
+        deep_gemm.experimental.ppu0017_v41f_qkv_lora(
+            activation,
+            (qkv_w, qkv_s),
+            (qb_w, qb_s),
+            q_norm,
+            kv_norm,
+            positions,
+            self.mega_cos_sin_cache,
+            kernel_slots,
+            q,
+            kernel_cache,
+            self.eps,
+        )
+        if use_cp:
+            cp_size = len(cp.per_rank_actual_token)
+            with use_symmetric_memory(
+                get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+            ):
+                gathered = buffer.new_empty((cp_size * physical_rows, slot_bytes))
+            attn_cp_all_gather_into_tensor(
+                gathered, kernel_cache.view(physical_rows, slot_bytes)
+            )
+            store_rank_ordered_rows(
+                gathered,
+                slots,
+                cp.gather_index,
+                buffer,
+                physical_rows,
+                cp_size,
+                page_size,
+            )
+        if q.shape[1] == self.n_local_heads * self.head_dim:
+            return q.view(-1, self.n_local_heads, self.head_dim)
+        return q
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         if _is_sail:
@@ -1872,6 +2155,7 @@ class MQALayer(MqaAttentionBase):
     def _init_ppu_projection(self):
         sm90 = _is_sail and get_platform().is_sm90 and self.is_dsv41
         parallel = get_parallel()
+        self._v41f_cp_layout_supported = getattr(parallel, "cp_kv_layout", None) is None
         self._wo_b_quantizable = (
             self.n_local_groups == 8
             and self.o_lora_rank == 1024
@@ -1956,7 +2240,15 @@ class MQALayer(MqaAttentionBase):
         quantize_wo_b = can_quantize_wo_b and 1 < q.shape[0] <= 192
         options = {}
         ep8_fused = can_pack and self._ep8_fused_wo(q.shape[0], forward_batch)
-        if quantize_wo_b and q.shape[1] == 64:
+        use_v41f_wo = (
+            self._v41f_wo_weights is not None
+            and allow_mxfp8_output
+            and out is None
+            and q.shape[0] > 0
+            and not _WO_NATIVE
+            and not ep8_fused
+        )
+        if not use_v41f_wo and quantize_wo_b and q.shape[1] == 64:
             from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
                 wo_a_grouped_gemm,
             )
@@ -2016,6 +2308,28 @@ class MQALayer(MqaAttentionBase):
             cos_sin_cache=self.mega_cos_sin_cache,
             **options,
         )
+        if use_v41f_wo and len(result) == 2:
+            data, sf = result
+            rows = q.shape[0]
+            if (
+                data.dtype == torch.float8_e4m3fn
+                and data.is_contiguous()
+                and data.shape == (rows, 8, 4096)
+                and sf.dtype == torch.int32
+                and sf.shape == (rows, 8, 32)
+                and (rows == 1 or sf.stride(0) == 1)
+                and sf.stride(1) == 32 * sf.stride(2)
+                and sf.stride(2) >= rows
+                and sf.stride(2) % 4 == 0
+            ):
+                import deep_gemm
+
+                wv, wv_sf, wo, wo_sf = self._v41f_wo_weights
+                y = q.new_empty((rows, 5120))
+                deep_gemm.experimental.ppu0017_v41f_wv_o_proj(
+                    (data, sf), (wv, wv_sf), (wo, wo_sf), y
+                )
+                return y
         if packed and self.mega_wo_a_einsum:
             # The native warmup reference uses grouped GEMM, not MXFP8 einsum.
             if ep8_fused:
@@ -3725,8 +4039,52 @@ class MQALayer(MqaAttentionBase):
             else self.attn_sink
         )
 
-        mega_cp_prefill = not unified and self._can_mega_cp_prefill(
-            x, forward_batch, attn_backend
+        # Reload and draft workers can bypass the post-load precompile hook.
+        if self._v41f_pending:
+            self._prepare_v41f_projections()
+
+        q = None
+        column_major = isinstance(x_quant, mhc.V41FInput)
+        if (
+            self._v41f_qkv_weights is not None
+            and (column_major or x_quant is None)
+            and self._can_use_v41f_qkv(forward_batch, x.shape[0])
+        ):
+            q = self._try_v41f_qkv_lora(x, x_quant, forward_batch, attn_backend)
+            index_q = None
+            if q is not None and q.ndim == 2:
+                q, index_q = q.split(
+                    (
+                        self.n_local_heads * self.head_dim,
+                        q.shape[1] - self.n_local_heads * self.head_dim,
+                    ),
+                    dim=-1,
+                )
+                # MegaAttention accepts the padded token stride from the joint Q projection.
+                q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+            # KV and index sources are configured independently.
+            if (
+                q is not None
+                and self.compress_ratio in (1, 2)
+                and (self.compressor is not None or self.indexer is not None)
+            ):
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=None,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    projected_index_q=index_q,
+                )
+        if column_major:
+            # A fallback linear expects TMA-packed scales, never the raw pair.
+            x_quant = None
+
+        mega_cp_prefill = (
+            q is None
+            and self._v41f_wo_weights is None
+            and not unified
+            and self._can_mega_cp_prefill(x, forward_batch, attn_backend)
         )
         if mega_cp_prefill:
             q, _ = self._forward_prepare(
@@ -3742,7 +4100,9 @@ class MQALayer(MqaAttentionBase):
             )
             return self._project_wo_b(o, defer_all_reduce)
 
-        if enable_multi_stream:
+        if q is not None:
+            kv = None
+        elif enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
             if _is_hip:
@@ -3806,6 +4166,12 @@ class MQALayer(MqaAttentionBase):
             o = self._forward_mega(
                 q, kernel_num_heads, attn_sink, forward_batch, attn_backend
             )
+            if (
+                self._v41f_wo_weights is not None
+                and isinstance(o, torch.Tensor)
+                and o.shape == (x.shape[0], 5120)
+            ):
+                return o
             return self._project_wo_b(o, defer_all_reduce)
 
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
@@ -5808,6 +6174,23 @@ class DeepseekV4ForCausalLM(nn.Module):
         },
     )
 
+    @property
+    def _direct_weight_update_error(self) -> Optional[str]:
+        # Use deployment configuration, not the caches on this PP rank, so
+        # all ranks reject direct updates before any parameters are modified.
+        if (
+            _is_sail
+            and getattr(self.config, "model_type", None) == "deepseek_v41"
+            and get_parallel().attn_tp_size == 1
+            and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+            and any(_v41f_enabled_projections())
+        ):
+            return (
+                "load_format='direct' does not refresh the DeepSeek V4.1 "
+                "DeepGEMM projection buffers; use the default load format."
+            )
+        return None
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         # The loader hands this mapper to every quant config; other formats were
@@ -6318,6 +6701,8 @@ class DeepseekV4ForCausalLM(nn.Module):
             register_fused_all_reduce_comm()
 
         for module in self.modules():
+            if isinstance(module, MQALayer) and module._v41f_pending:
+                module._prepare_v41f_projections()
             if (
                 (_FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get())
                 and isinstance(module, MQALayer)
