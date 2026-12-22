@@ -532,6 +532,253 @@ def _case_softmax_temp(tc):
     torch.testing.assert_close(got2, ref2, rtol=1e-5, atol=1e-7)
 
 
+def _case_simulated_bonus(tc):
+    from unittest import mock
+
+    from sglang.kernels.ops.sampling import argmax as sampling_argmax
+    from sglang.kernels.ops.speculative.dspark import dspark_accept
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import override_platform
+    from sglang.srt.speculative.dspark_components import dspark_verify
+
+    def check(sim_len, logits, rows_per_request, bs, label):
+        target_predict = sampling_argmax(logits)
+        got_len, got_bonus = dspark_accept.simulated_bonus_from_target_predict(
+            target_predict=target_predict,
+            simulated_correct_len=sim_len,
+            bs=bs,
+            target_logits=logits,
+            rows_per_request=rows_per_request,
+        )
+        correct = int(sim_len.item())
+        exp_len = sim_len.repeat(bs).to(torch.int32)
+        exp_rows = torch.arange(bs, device=DEVICE) * rows_per_request + correct
+        exp_bonus = logits.index_select(0, exp_rows).argmax(dim=-1).to(torch.int64)
+        tc.assertTrue(torch.equal(got_len, exp_len), label)
+        tc.assertTrue(torch.equal(got_bonus, exp_bonus), label)
+
+    torch.manual_seed(1234)
+    for bs, rows_per_request, vocab in (
+        (7, 4, 1000),
+        (17, 5, 32768),
+        (9, 4, 129280),
+    ):
+        logits = torch.randn(
+            bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+        )
+        logits[0].fill_(-1.0)
+        logits[0, 17] = 5.0
+        logits[0, 999 % vocab] = 5.0
+        for correct in (0, rows_per_request - 1):
+            sim_len = torch.tensor([correct], dtype=torch.int64, device=DEVICE)
+            exp_rows = torch.arange(bs, device=DEVICE) * rows_per_request + correct
+            # Non-NaN rows recycle the caller's sampling_argmax ids (ties included).
+            check(sim_len, logits, rows_per_request, bs, f"recycled/{vocab}/{correct}")
+
+            # NaNs confined to chunk 0 on multiple rows.
+            chunk0 = logits.clone()
+            chunk0[exp_rows[0], 0] = float("nan")
+            chunk0[exp_rows[2], 19] = float("nan")
+            chunk0[exp_rows[2], 3] = float("nan")
+            check(sim_len, chunk0, rows_per_request, bs, f"chunk0/{vocab}/{correct}")
+
+            # A NaN only in a later chunk: a reduction that stopped at chunk 0
+            # would miss it.
+            late_only_col = min(vocab - 1, 5 * 4096 + 13)
+            if vocab > 4096:
+                tc.assertGreaterEqual(late_only_col, 4096)
+            later_only = logits.clone()
+            later_only[exp_rows[0], late_only_col] = float("nan")
+            check(
+                sim_len,
+                later_only,
+                rows_per_request,
+                bs,
+                f"later-chunk-only/{vocab}/{correct}",
+            )
+
+            # Competing NaNs in different chunks resolve to the lowest column,
+            # even when the later-chunk NaN is written first.
+            if vocab > 4096:
+                early_col = min(2 * 4096 + 7, vocab - 1)
+                late_col = min(7 * 4096 + 3, vocab - 1)
+                if late_col <= early_col:
+                    early_col, late_col = 5, vocab - 1
+            else:
+                early_col, late_col = 5, vocab - 1
+            tc.assertLess(early_col, late_col)
+            competing = logits.clone()
+            competing[exp_rows[1], late_col] = float("nan")
+            competing[exp_rows[1], early_col] = float("nan")
+            check(
+                sim_len,
+                competing,
+                rows_per_request,
+                bs,
+                f"competing-chunks/{vocab}/{correct}",
+            )
+
+            # The last vocabulary column, including 129280's partial tail chunk.
+            tail = logits.clone()
+            tail[exp_rows[2], vocab - 1] = float("nan")
+            check(sim_len, tail, rows_per_request, bs, f"tail/{vocab}/{correct}")
+
+    # Changed-input graph replay: vary cl_static across replays (the simulated
+    # length is redrawn every step) and compare with the independent
+    # index_select(...).argmax() oracle, not the eager kernel.
+    bs, rows_per_request, vocab = 5, 4, 129280
+    logits_static = torch.randn(
+        bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+    )
+    pred_static = sampling_argmax(logits_static)
+    cl_static = torch.tensor([0], dtype=torch.int64, device=DEVICE)
+    dspark_accept.simulated_bonus_from_target_predict(
+        target_predict=pred_static,
+        simulated_correct_len=cl_static,
+        bs=bs,
+        target_logits=logits_static,
+        rows_per_request=rows_per_request,
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_len, graph_bonus = dspark_accept.simulated_bonus_from_target_predict(
+            target_predict=pred_static,
+            simulated_correct_len=cl_static,
+            bs=bs,
+            target_logits=logits_static,
+            rows_per_request=rows_per_request,
+        )
+    varied = []
+    for seed, correct in ((7, 0), (11, 3), (13, 2), (17, 1)):
+        torch.manual_seed(seed)
+        new_logits = torch.randn(
+            bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+        )
+        exp_rows = torch.arange(bs, device=DEVICE) * rows_per_request + correct
+        new_logits[exp_rows[1], 4097] = float("nan")
+        new_logits[exp_rows[3], vocab - 1] = float("nan")
+        logits_static.copy_(new_logits)
+        pred_static.copy_(sampling_argmax(logits_static))
+        cl_static.fill_(correct)
+        varied.append(correct)
+        graph.replay()
+        torch.cuda.synchronize()
+        exp_len = torch.full((bs,), correct, dtype=torch.int32, device=DEVICE)
+        exp_bonus = (
+            logits_static.index_select(0, exp_rows).argmax(dim=-1).to(torch.int64)
+        )
+        tc.assertTrue(torch.equal(graph_len, exp_len), f"graph len seed={seed}")
+        tc.assertTrue(torch.equal(graph_bonus, exp_bonus), f"graph bonus seed={seed}")
+    tc.assertEqual(sorted(varied), list(range(rows_per_request)))
+
+    # build_accept_outs: real platform/flag dispatch (fused vs fallback).
+    bs, rows_per_request, vocab = 5, 4, 64
+    logits = torch.randn(
+        bs * rows_per_request, vocab, device=DEVICE, dtype=torch.bfloat16
+    )
+    candidates = torch.randint(
+        0, vocab, (bs, rows_per_request), device=DEVICE, dtype=torch.int64
+    )
+    target_predict = sampling_argmax(logits)
+    correct0, bonus0, cap0 = dspark_accept.AcceptGreedy.execute(
+        candidates=candidates,
+        target_logits=logits,
+        verify_num_draft_tokens=rows_per_request,
+        target_predict=target_predict,
+    )
+    prefix_lens = torch.arange(10, 10 + bs, device=DEVICE, dtype=torch.int64)
+    sim_len = torch.tensor([rows_per_request - 1], dtype=torch.int64, device=DEVICE)
+    exp_rows = torch.arange(bs, device=DEVICE) * rows_per_request + (
+        rows_per_request - 1
+    )
+    logits[exp_rows[0], 0] = float("nan")
+    logits[exp_rows[3], 7] = float("nan")
+    target_predict = sampling_argmax(logits)
+    expected_len = sim_len.repeat(bs).to(torch.int32)
+    expected_bonus = logits.index_select(0, exp_rows).argmax(dim=-1).to(torch.int64)
+    tp_sync = types.SimpleNamespace(sync=lambda site, value: None)
+    base_kw = dict(
+        prefix_lens=prefix_lens,
+        draft_tokens=candidates[:, 1:].contiguous(),
+        gamma=rows_per_request - 1,
+        verify_num_draft_tokens=rows_per_request,
+        tp_sync=tp_sync,
+        sync_site=None,
+        simulated_correct_len=sim_len,
+        target_logits=logits,
+        simulate_bonus_sampling_info=None,
+    )
+
+    def build_and_count(*, is_sail, device_sm, flag):
+        with (
+            override_platform(is_sail=is_sail, device_sm=device_sm),
+            envs.SGLANG_OPT_SAIL_DSPARK_REUSE_BONUS_ARGMAX.override(flag),
+            mock.patch.object(
+                dspark_accept,
+                "simulated_bonus_from_target_predict",
+                wraps=dspark_accept.simulated_bonus_from_target_predict,
+            ) as fused,
+        ):
+            out = dspark_verify.build_accept_outs(
+                correct_len=correct0,
+                bonus=bonus0,
+                cap_trim_lens=cap0,
+                target_predict=target_predict,
+                **base_kw,
+            )
+        return out, fused.call_count
+
+    out_fast, fused_calls = build_and_count(is_sail=True, device_sm=89, flag=True)
+    tc.assertEqual(fused_calls, 1)
+    tc.assertTrue(torch.equal(out_fast.correct_len.long(), expected_len.long()))
+    tc.assertTrue(torch.equal(out_fast.bonus, expected_bonus))
+    for is_sail, device_sm, flag, label in (
+        (True, 89, False, "flag disabled"),
+        (False, 89, True, "non-SAIL platform"),
+        (True, 80, True, "SM below 89"),
+    ):
+        out_off, fused_calls = build_and_count(
+            is_sail=is_sail, device_sm=device_sm, flag=flag
+        )
+        tc.assertEqual(fused_calls, 0, label)
+        tc.assertTrue(
+            torch.equal(out_off.correct_len.long(), expected_len.long()), label
+        )
+        tc.assertTrue(torch.equal(out_off.bonus, expected_bonus), label)
+
+    # Folded accept epilogue (simulate_fold=False) stays on the original path
+    # and must not hit the reuse kernel.
+    epilogue = dspark_verify.DsparkVerifyEpilogue(
+        max_bs=bs,
+        verify_num_draft_tokens=rows_per_request,
+        device=DEVICE,
+        tp_sync=tp_sync,
+        simulated_correct_len=sim_len,
+        simulate_fold=False,
+    )
+    with (
+        override_platform(is_sail=True, device_sm=89),
+        envs.SGLANG_OPT_SAIL_DSPARK_REUSE_BONUS_ARGMAX.override(True),
+        mock.patch.object(
+            dspark_accept,
+            "simulated_bonus_from_target_predict",
+            wraps=dspark_accept.simulated_bonus_from_target_predict,
+        ) as fused_epilogue,
+    ):
+        epilogue._accept(
+            candidates=candidates,
+            logits=logits,
+            draft_tokens=candidates[:, 1:].contiguous(),
+            seq_lens=prefix_lens,
+            cutoff_verify_lens=None,
+        )
+    tc.assertEqual(fused_epilogue.call_count, 0)
+    epilogue_out = epilogue.read_accept(bs)
+    tc.assertTrue(torch.equal(epilogue_out.correct_len.long(), expected_len.long()))
+    tc.assertTrue(torch.equal(epilogue_out.bonus, expected_bonus))
+
+
 _CASES = [
     ("accept_greedy", _case_accept_greedy),
     ("accept_sampling", _case_accept_sampling),
@@ -552,6 +799,7 @@ _CASES = [
     ("scatter_compact_to_strided", _case_scatter_compact_to_strided),
     ("schedule_verify_lens_topk", _case_schedule_verify_lens_topk),
     ("softmax_temp", _case_softmax_temp),
+    ("simulated_bonus", _case_simulated_bonus),
 ]
 
 

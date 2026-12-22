@@ -74,6 +74,18 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="speculative.simulated_bonus_from_target_predict",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.speculative.dspark.dspark_accept:"
+            "simulated_bonus_from_target_predict"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="speculative.div_argmax",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.speculative.row_argmax:div_argmax",
