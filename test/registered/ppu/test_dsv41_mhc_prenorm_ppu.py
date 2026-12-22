@@ -8,9 +8,10 @@ Run on PPU SM89+ with a DeepGEMM build that exports ``tf32_hc_prenorm_gemm``.
 """
 
 import unittest
+from contextlib import ExitStack, nullcontext
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -125,6 +126,77 @@ class TestMhcPrenormPPU(CustomTestCase):
                     self.assertTrue(torch.equal(out, expected))
                     for actual, ref in zip(got, op(expected.flatten(1)), strict=True):
                         torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
+    def test_draft_pending_stream_is_joined_when_norm_raises(self):
+        from sglang.kernels.ops.layernorm import mhc
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe import mega_gate
+        from sglang.srt.models import deepseek_v4_dspark as dspark
+
+        torch = self.torch
+        main, side = Mock(), Mock()
+        embeds = torch.empty((192, HIDDEN), dtype=torch.bfloat16, device="cuda")
+        input_ids = torch.zeros(192, dtype=torch.int64, device="cuda")
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+        )
+        first = SimpleNamespace(
+            input_layernorm=Mock(
+                side_effect=RuntimeError("injected layernorm failure")
+            ),
+            attn_hc=SimpleNamespace(
+                bf16_parts=object(),
+                scale=object(),
+                base=object(),
+                cfg=SimpleNamespace(sinkhorn_iters=ITERS, rms_eps=RMS_EPS, eps=EPS),
+            ),
+        )
+        model = SimpleNamespace(
+            hc_pre_from_prev_sublayer=True,
+            hc_mult=HC,
+            alt_streams=[side],
+            stages=[first],
+        )
+        method = dspark.DeepseekV4ForCausalLMDSpark
+        model._forward_impl = lambda *args: method._forward_impl(model, *args)
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE.override(True)
+            )
+            stack.enter_context(
+                patch.object(dspark, "get_is_capture_mode", return_value=True)
+            )
+            stack.enter_context(
+                patch.object(
+                    dspark.mhc, "supports_sail_decode_stats", return_value=True
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    mega_gate, "mega_gate_forward_scope", return_value=nullcontext()
+                )
+            )
+            stack.enter_context(
+                patch.object(torch.cuda, "current_stream", return_value=main)
+            )
+            stack.enter_context(
+                patch.object(torch.cuda, "stream", return_value=nullcontext())
+            )
+            stack.enter_context(patch.object(torch.Tensor, "record_stream"))
+            stack.enter_context(
+                patch.object(
+                    mhc, "hc_mix_stats_sinkhorn_bf16x3", return_value=(embeds,)
+                )
+            )
+            clear = stack.enter_context(patch.object(dspark.residual_batch, "clear"))
+            with self.assertRaisesRegex(RuntimeError, "injected layernorm failure"):
+                method.forward(model, input_ids, input_ids, batch, input_embeds=embeds)
+
+        side.wait_stream.assert_called_once_with(main)
+        main.wait_stream.assert_called_once_with(side)
+        clear.assert_called_once_with(batch)
+        self.assertFalse(hasattr(batch, "_ppu_dsv41_draft_initial_residual"))
 
     def test_deepgemm_matches_triton_coefficients(self):
         from sglang.kernels.ops.layernorm.mhc import (

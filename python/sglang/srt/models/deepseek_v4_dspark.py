@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import os
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
 
@@ -932,13 +931,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 positions=positions,
             )
 
-    def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def _lookup_token_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.embed_tokens is None:
             raise ValueError(
                 "DeepseekV4ForCausalLMDSpark requires the target embed_tokens "
                 "(call attach_shared_modules first)."
             )
-        return self._expand_hc(self.embed_tokens(input_ids))
+        return self.embed_tokens(input_ids)
+
+    def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self._expand_hc(self._lookup_token_embeddings(input_ids))
 
     def _expand_hc(self, embeds: torch.Tensor) -> torch.Tensor:
         return embeds.unsqueeze(1).repeat(1, self.hc_mult, 1)
@@ -971,13 +973,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
         num_rows = input_ids.numel()
         if (
-            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE", "1")
-            == "1"
+            envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MHC_MATERIALIZE.get()
             and _is_cuda
             and _is_sail
             and self.hc_pre_from_prev_sublayer
             and self.hc_mult == 4
-            and self.alt_streams is not None
+            and self.alt_streams
             and num_rows in (24, 48, 96, 192, 384, 768)
             and forward_batch.forward_mode.is_target_verify()
             and get_is_capture_mode()
@@ -985,12 +986,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             and (input_embeds is None or input_embeds.ndim == 2)
         ):
             embeds = (
-                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+                self._lookup_token_embeddings(input_ids)
+                if input_embeds is None
+                else input_embeds
             )
             first = self.stages[0]
             main = torch.cuda.current_stream()
             side = self.alt_streams[0]
             side.wait_stream(main)
+            setattr(forward_batch, "_ppu_dsv41_draft_initial_residual", (side,))
             embeds.record_stream(side)
             with torch.cuda.stream(side):
                 from sglang.srt.batch_invariant_ops import (
@@ -1005,7 +1009,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     and hc is not None
                     and hc.bf16_parts is not None
                     and mhc.supports_sail_decode_stats()
-                    and get_platform().device_sm // 10 == 8
                     and not is_batch_invariant_mode_enabled()
                 ):
                     from sglang.kernels.ops.layernorm.mhc import (
@@ -1058,7 +1061,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 tensor.record_stream(main)
             normalized = first.input_layernorm(embeds)
             x = mhc.HcState(residual, input=mhc.HcNormed(normalized), stats=stats)
-            setattr(forward_batch, "_ppu_dsv41_draft_initial_residual", (side,))
         else:
             if input_embeds is None:
                 input_embeds = self.forward_embed(input_ids)
