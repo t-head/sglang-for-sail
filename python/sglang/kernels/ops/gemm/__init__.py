@@ -415,6 +415,15 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.wo_a_bf16_bmm_bf16_sail",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.dsv4_wo_a:wo_a_bf16_bmm_bf16_sail",
+        # BF16 tensor-core tl.dot requires SM80+.
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.hopper_bf16_gemv",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.hopper_bf16_gemv:hopper_bf16_gemv",

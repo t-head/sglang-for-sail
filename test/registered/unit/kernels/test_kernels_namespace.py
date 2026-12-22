@@ -825,6 +825,22 @@ def test_registered_architecture_boundaries(op, sm, expected):
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+def test_wo_a_bf16_bmm_sail_requires_sm80():
+    spec = K.registry.get_backend("gemm.wo_a_bf16_bmm_bf16_sail", KernelBackend.TRITON)
+    assert spec.capabilities == frozenset({Cap.cuda(min_sm=(8, 0))})
+    for sm, expected in (
+        ((7, 5), False),
+        ((8, 0), True),
+        ((8, 9), True),
+        ((9, 0), True),
+    ):
+        platform = PlatformInfo(
+            device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
+        )
+        assert K.capabilities_satisfied(spec.capabilities, platform) is expected
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+
+
 def test_native_h16_registry_is_sm90_only():
     spec = K.select_kernel("attention.cute_sparse_mla_h16_fwd")
     assert spec.backend is KernelBackend.CUTE_DSL
