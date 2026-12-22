@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Optional, Union
 
 import torch
@@ -159,6 +160,14 @@ def dequantize_k_cache_paged_dsv4(
     return out
 
 
+@lru_cache(maxsize=8)
+def _bf16_to_e4m3_lut(device):
+    # Use the same Torch cast as the unfused path for all 65,536 BF16
+    # patterns, including signed zero, overflow and NaNs.
+    encoded = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16)
+    return encoded.view(torch.bfloat16).to(torch.float8_e4m3fn).view(torch.uint8)
+
+
 def dequantize_k_cache_paged_v41(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
@@ -204,10 +213,15 @@ def dequantize_k_cache_paged_v41(
         )
     else:
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
-        assert out.dtype == torch.bfloat16
+        assert out.dtype == torch.bfloat16 or (
+            is_sail_runtime()
+            and layout in (KVLayout.V41_NEW, KVLayout.V41_FP4_NEW)
+            and out.dtype == torch.float8_e4m3fn
+        )
     if num_tokens == 0:
         return out
 
+    direct_e4m3 = out.dtype == torch.float8_e4m3fn
     kernel = (
         _dequantize_k_cache_paged_v41_fp8_kernel
         if layout.encoding is KVLayout.V41
@@ -216,10 +230,11 @@ def dequantize_k_cache_paged_v41(
     data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
     tokens_per_program = 8
     kernel[(triton.cdiv(num_tokens, tokens_per_program),)](
-        out,
+        out.view(torch.uint8) if direct_e4m3 else out,
         buf_fp8,
         buf_uint8,
         page_table_1_flattened,
+        _bf16_to_e4m3_lut(out.device) if direct_e4m3 else None,
         num_tokens,
         out.stride(0),
         BYTES_PER_PAGE=bytes_per_page,
@@ -232,6 +247,7 @@ def dequantize_k_cache_paged_v41(
         SCALE_STRIDE=scale_stride,
         IS_HIP=is_hip_runtime(),
         TOKENS_PER_PROGRAM=tokens_per_program,
+        DIRECT_E4M3=direct_e4m3,
         num_warps=2,
     )
     return out
@@ -418,13 +434,24 @@ def _v41_dequant_to_bf16(value, IS_HIP: tl.constexpr):
 
 
 @triton.jit
+def _store_format_from_bf16(bf16, cast_lut, mask, DIRECT_E4M3: tl.constexpr):
+    if DIRECT_E4M3:
+        index = bf16.to(tl.uint16, bitcast=True).to(tl.int32)
+        return tl.load(cast_lut + index, mask=mask, other=0)
+    else:
+        return bf16
+
+
+@triton.jit
 def _dequantize_k_cache_paged_v41_fp8_kernel(
     output_ptr,
     buf_fp8_ptr,
     buf_uint8_ptr,
     page_table_ptr,
+    cast_lut,
     num_tokens,
     output_stride_0,
+    DIRECT_E4M3: tl.constexpr,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     DATA_BYTES: tl.constexpr,
@@ -465,7 +492,9 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
     out = vals * _ue8m0_to_fp32(scale_u8)
     tl.store(
         output_ptr + token_id[:, None] * output_stride_0 + offs[None, :],
-        _v41_dequant_to_bf16(out, IS_HIP),
+        _store_format_from_bf16(
+            _v41_dequant_to_bf16(out, IS_HIP), cast_lut, mask, DIRECT_E4M3
+        ),
         mask=mask,
     )
 
@@ -476,8 +505,10 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     buf_fp8_ptr,
     buf_uint8_ptr,
     page_table_ptr,
+    cast_lut,
     num_tokens,
     output_stride_0,
+    DIRECT_E4M3: tl.constexpr,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     DATA_BYTES: tl.constexpr,
@@ -521,7 +552,10 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     cols = tl.arange(0, 2 * DATA_BYTES)
     tl.store(
         output_ptr + token_id[:, None] * output_stride_0 + cols[None, :],
-        tl.interleave(lo, hi),
+        tl.interleave(
+            _store_format_from_bf16(lo, cast_lut, mask, DIRECT_E4M3),
+            _store_format_from_bf16(hi, cast_lut, mask, DIRECT_E4M3),
+        ),
         mask=mask,
     )
 
