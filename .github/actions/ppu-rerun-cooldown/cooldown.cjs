@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+const {canWrite} = require("../../../scripts/ci/ppu/ppu_approval.cjs");
+const {retryCommenter} = require("../../scripts/ppu-slash-command.cjs");
+
 const MINUTES = [15, 30, 60];
 const MINUTE = 60_000;
 
@@ -97,6 +100,12 @@ async function checkAttempt({github, context, attempt}) {
   if (run.run_attempt !== attempt || run.head_sha !== pr.head.sha) {
     throw new Error("PPU run no longer matches this attempt or PR revision");
   }
+  // The original actor and PR author can both differ from the current requester.
+  const actor = run.triggering_actor?.login;
+  const requester = actor === "github-actions[bot]"
+    ? await retryCommenter(github, context.repo, pr.number, run)
+    : actor;
+  if (await canWrite(github, context.repo, requester)) return;
   // Decide at the time of the click, even when different shards queue for hours.
   return findCooldown({github, repo: context.repo, pr, run, running: true, at: Date.parse(run.run_started_at)});
 }

@@ -18,6 +18,7 @@ function attempt(n, end, fields = {}) {
 
 function fixture(attempts, others = []) {
   const run = attempts.at(-1);
+  const comments = [];
   const actions = {
     getWorkflowRun: async () => ({data: run}),
     listWorkflowRuns: Symbol("runs"),
@@ -29,8 +30,12 @@ function fixture(attempts, others = []) {
     },
   };
   const github = {
-    rest: {actions},
+    rest: {actions, repos: {}, issues: {listComments: Symbol("comments")}},
     paginate: async (route, args) => {
+      if (route === github.rest.issues.listComments) {
+        assert.deepEqual(args, {...repo, issue_number: pr.number, per_page: 100});
+        return [...comments];
+      }
       assert.equal(route, actions.listWorkflowRuns);
       assert.equal(args.event, "pull_request_target");
       assert.equal(args.head_sha, pr.head.sha);
@@ -51,8 +56,8 @@ function fixture(attempts, others = []) {
   };
   const context = {repo, runId: run.id, payload: {pull_request: pr}};
   return {
-    inspected,
-    comment: at => findCooldown({github, repo, pr, run, at}),
+    github, inspected, comments,
+    history: at => findCooldown({github, repo, pr, run, at}),
     manual: () => checkAttempt({github, context, attempt: run.run_attempt}),
   };
 }
@@ -61,9 +66,9 @@ test("15/30/60 minute cooldowns expire at the exact boundary and cap at three fa
   for (const [count, minutes] of [[1, 15], [2, 30], [3, 60], [5, 60]]) {
     const attempts = Array.from({length: count}, (_, i) => attempt(i + 1, (i + 1 - count) * 90));
     const f = fixture(attempts);
-    assert.match(await f.comment(time(minutes) - 1), new RegExp(minutes + " minutes"));
+    assert.match(await f.history(time(minutes) - 1), new RegExp(minutes + " minutes"));
     assert.equal(f.inspected.length, Math.min(count, 3));
-    assert.equal(await f.comment(time(minutes)), undefined);
+    assert.equal(await f.history(time(minutes)), undefined);
   }
 });
 
@@ -74,7 +79,7 @@ test("a new SHA, different PR or different fork cannot throttle this PR", async 
     attempt(1, -1, {id: 3, head_repository: {id: 456}}),
   ]);
   assert.equal(await f.manual(), undefined);
-  assert.equal(await f.comment(time(2)), undefined);
+  assert.equal(await f.history(time(2)), undefined);
   assert.deepEqual(f.inspected, []);
 });
 
@@ -90,6 +95,51 @@ test("manual failed-job retries use attempt start even if the queue outlasts coo
   assert.deepEqual(f.inspected, [[7, 1]]);
 });
 
+test("only the current requester's repository permission can exempt a retry", async () => {
+  for (const permission of ["write", "maintain", "admin", "read", "triage", "none", "404"]) {
+    const f = fixture([attempt(1, 0), attempt(2, 6, {
+      actor: {login: "original"}, triggering_actor: {login: "requester"}, conclusion: null,
+    })]);
+    f.github.rest.repos.getCollaboratorPermissionLevel = async args => {
+      assert.deepEqual(args, {...repo, username: "requester"});
+      if (permission === "404") throw Object.assign(new Error("missing"), {status: 404});
+      return {data: {permission}};
+    };
+    if (["write", "maintain", "admin"].includes(permission)) {
+      assert.equal(await f.manual(), undefined);
+      assert.deepEqual(f.inspected, []);
+    } else {
+      assert.match(await f.manual(), /15 minutes/);
+    }
+  }
+});
+
+test("bot retries need an unedited receipt and a current writer on the same PR and attempt", async () => {
+  for (const scenario of ["valid", "revoked", "wrong run", "old attempt", "forged",
+    "edited receipt", "edited command", "missing command", "unrelated comment", "no receipt"]) {
+    const bot = "github-actions[bot]";
+    const f = fixture([attempt(1, 0), attempt(2, 6, {triggering_actor: {login: bot}, conclusion: null})]);
+    const command = {id: 21, node_id: "command", user: {login: "writer"}, body: "/rerun-failed-ci ppu"};
+    if (scenario === "unrelated comment") command.body = "Looks good";
+    const receipt = {
+      node_id: "receipt", user: {login: scenario === "forged" ? "reader" : bot},
+      body: `Retrying failed PPU jobs.\n\n<!-- ppu-rerun ${scenario === "wrong run" ? 8 : 7} ${scenario === "old attempt" ? 1 : 2} 21 -->`,
+    };
+    if (scenario !== "missing command") f.comments.push(command);
+    if (scenario !== "no receipt") f.comments.push(receipt);
+    f.github.graphql = async (_, {id}) => ({node: {
+      body: f.comments.find(item => item.node_id === id).body,
+      lastEditedAt: scenario === "edited " + id ? iso(0) : null,
+    }});
+    f.github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => {
+      assert.equal(username, "writer");
+      return {data: {permission: scenario === "revoked" ? "read" : "write"}};
+    };
+    if (scenario === "valid") assert.equal(await f.manual(), undefined);
+    else assert.match(await f.manual(), /15 minutes/, scenario);
+  }
+});
+
 test("denials, cancellations and carried-over green jobs never move the deadline", async () => {
   const f = fixture([
     attempt(1, 0),
@@ -102,8 +152,8 @@ test("denials, cancellations and carried-over green jobs never move the deadline
       ]},
     ]}),
   ]);
-  assert.match(await f.comment(time(14)), /15 minutes.*12:15:00/);
-  assert.equal(await f.comment(time(15)), undefined);
+  assert.match(await f.history(time(14)), /15 minutes.*12:15:00/);
+  assert.equal(await f.history(time(15)), undefined);
   assert.ok(f.inspected.every(([, n]) => n !== 2));
 });
 
@@ -128,12 +178,12 @@ test("one timed-out attempt with multiple test shards counts once", async () => 
     steps: [{name: "Run registered CPU tests", conclusion: "cancelled"}],
   };
   const f = fixture([attempt(1, 0, {conclusion: "timed_out", jobs: [job, job]})]);
-  assert.match(await f.comment(time(1)), /15 minutes/);
-  assert.equal(await f.comment(time(15)), undefined);
+  assert.match(await f.history(time(1)), /15 minutes/);
+  assert.equal(await f.history(time(15)), undefined);
 });
 
 test("a retry after an hour avoids any job-history requests", async () => {
   const f = fixture([attempt(12, 0)]);
-  assert.equal(await f.comment(time(60)), undefined);
+  assert.equal(await f.history(time(60)), undefined);
   assert.deepEqual(f.inspected, []);
 });
