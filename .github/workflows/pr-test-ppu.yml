@@ -325,13 +325,18 @@ jobs:
           exit 1
 
   pr-test-ppu-finish:
+    # A first unapproved Fast Sanity run must not report a passing required check.
     name: >-
       ${{ needs.pr-gate.result == 'skipped' &&
           'ignored-ppu-dispatch-finish' ||
           ((github.event_name == 'pull_request_target' &&
             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
             github.event.label.name == 'run-ci-ppu-e2e-perf') &&
-           'pr-test-ppu-e2e-perf-finish' || 'pr-test-ppu-finish') }}
+           'pr-test-ppu-e2e-perf-finish' ||
+           ((needs.pr-gate.result == 'success' &&
+             needs.pr-gate.outputs.approved == 'false' &&
+             needs.pr-gate.outputs.finish_mode == 'awaiting_approval') &&
+            'pr-test-ppu-awaiting-approval' || 'pr-test-ppu-finish')) }}
     needs: [pr-gate, plan-performance, release-v0523, release-v100]
     if: always() && needs.pr-gate.result != 'skipped'
     runs-on: ubuntu-latest
@@ -384,4 +389,7 @@ jobs:
               const message = 'No E2E Performance cases are configured for the approved PR head.';
               core.notice(message);
               await core.summary.addRaw(`### SKIP — ${message}`, true).write();
+            } else if (result?.status === 'awaiting-approval') {
+              core.notice(result.message);
+              await core.summary.addRaw(`### AWAITING APPROVAL — ${result.message}`, true).write();
             }

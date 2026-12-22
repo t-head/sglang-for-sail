@@ -78,20 +78,25 @@ async function verifyCurrentApproval({github, context, pr, targetBranch, config}
 module.exports = async function requirePpuLane({github, context, needs, runAttempt, lane = "fast_sanity"}) {
   const config = lanes.get(lane);
   if (!config) throw new Error(`Unsupported PPU lane: ${lane}`);
-  const pr = context.payload.pull_request;
+  const pr = context.payload?.pull_request;
+  const headSha = pr?.head?.sha || "";
   const gate = needs["pr-gate"];
   const targetBranch = gate?.outputs?.target_branch;
   if (gate?.result !== "success" || gate.outputs?.approved !== "true" ||
-      gate.outputs.sha !== pr.head.sha || !/^[0-9a-f]{40}$/.test(pr.head.sha)) {
+      gate.outputs.sha !== headSha || !/^[0-9a-f]{40}$/.test(headSha)) {
     const reason = gate?.result === "cancelled"
       ? "gate_cancelled"
       : (gate?.result === "success" && gate.outputs?.approved !== "true"
         ? (gate.outputs?.reason || "")
         : "");
-    throw new Error(approval.formatDenialMessage(reason, {
-      label: config.label,
-      sha: pr.head.sha,
-    }));
+    const message = approval.formatDenialMessage(reason, {label: config.label, sha: headSha});
+    if (lane === "fast_sanity" && gate?.result === "success" && gate.outputs?.approved === "false" &&
+        gate.outputs?.finish_mode === "awaiting_approval" && context.payload?.action !== "unlabeled" &&
+        /^[0-9a-f]{40}$/.test(headSha) &&
+        !(await approval.hasPriorFinishJob({github, context, headSha, finishJobName: config.finish}))) {
+      return {status: "awaiting-approval", reason, message};
+    }
+    throw new Error(message);
   }
   const target = targets.get(targetBranch);
   if (lane === "e2e-perf") {

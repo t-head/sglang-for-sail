@@ -7,6 +7,7 @@ const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
 const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
 const ALLOWED_LABELS = new Set(["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
+const DOCS_SKIP_REASONS = ["missing_label", "missing_label_has_run_ci", "draft_pr"];
 
 function deny(reason) {
   return Object.freeze({approved: false, sha: "", reason});
@@ -139,11 +140,14 @@ function runGit(...args) {
 async function canSkipPpu({github, context, needs}, git = runGit) {
   const gate = needs["pr-gate"];
   if (gate.result !== "success" || gate.outputs.approved !== "false" ||
-      !["missing_label", "missing_label_has_run_ci", "draft_pr"].includes(gate.outputs.reason) ||
+      !DOCS_SKIP_REASONS.includes(gate.outputs.reason) ||
       needs["release-v0523"].result !== "skipped" || needs["release-v100"].result !== "skipped") {
     return false;
   }
+  return isLiveDocsOnlySkip({github, context}, git);
+}
 
+async function isLiveDocsOnlySkip({github, context}, git) {
   // Re-read the PR even on a rerun of just the finish job.
   const {pr, targetBranch} = await currentPullRequest(github, context);
   if (!pr || !Array.isArray(pr.labels) || hasLabel(pr.labels, "run-ci-ppu")) return false;
@@ -162,6 +166,53 @@ async function canSkipPpu({github, context, needs}, git = runGit) {
   const live = await currentPullRequest(github, context);
   return live.targetBranch === targetBranch && Array.isArray(live.pr?.labels) &&
     !hasLabel(live.pr.labels, "run-ci-ppu");
+}
+
+async function hasPriorFinishJob({github, context, headSha, finishJobName = "pr-test-ppu-finish"}) {
+  if (!isSha(headSha)) return true;
+  try {
+    const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+      ...context.repo, head_sha: headSha, per_page: 100,
+    });
+    const attempt = Number(process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || 1);
+    if (!Number.isSafeInteger(attempt) || attempt < 1) return true;
+    const hasFinish = jobs => jobs.some(job => job.name === finishJobName);
+
+    // Only earlier attempts count for this run. Check them even if the
+    // current run isn't visible in the SHA-filtered listing yet.
+    for (let attempt_number = 1; attempt_number < attempt; attempt_number++) {
+      const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+        ...context.repo, run_id: context.runId, attempt_number, per_page: 100,
+      });
+      if (hasFinish(jobs)) return true;
+    }
+
+    for (const run of runs) {
+      if (run.id === context.runId ||
+          (run.path && run.path.split("@", 1)[0] !== ".github/workflows/pr-test-ppu.yml")) continue;
+      const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+        ...context.repo, run_id: run.id, filter: "all", per_page: 100,
+      });
+      if (hasFinish(jobs)) return true;
+    }
+    return false;
+  } catch {
+    // Treat unknown history as a prior finish, not as evidence of its absence.
+    return true;
+  }
+}
+
+async function classifyUnapprovedFastSanity({github, context, reason}, git = runGit) {
+  if (DOCS_SKIP_REASONS.includes(reason)) {
+    try {
+      if (await isLiveDocsOnlySkip({github, context}, git)) return "docs_skip";
+    } catch {
+      return "enforce_failure";
+    }
+  }
+  if (context.payload?.action === "unlabeled") return "enforce_failure";
+  const headSha = context.payload?.pull_request?.head?.sha || "";
+  return await hasPriorFinishJob({github, context, headSha}) ? "enforce_failure" : "awaiting_approval";
 }
 
 function isDocumentationOnly(git, base, head) {
@@ -344,5 +395,7 @@ async function ppuApproved(args) {
 ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
 ppuApproved.canSkipPpu = canSkipPpu;
+ppuApproved.hasPriorFinishJob = hasPriorFinishJob;
+ppuApproved.classifyUnapprovedFastSanity = classifyUnapprovedFastSanity;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;

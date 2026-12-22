@@ -194,6 +194,18 @@ class TestWorkflowTriggers(unittest.TestCase):
         self.assertIn("target_branch", approval_workflow["jobs"]["approval"]["outputs"])
         self.assertIn("reason", approval_workflow["on"]["workflow_call"]["outputs"])
         self.assertIn("reason", approval_workflow["jobs"]["approval"]["outputs"])
+        self.assertEqual(
+            approval_workflow["on"]["workflow_call"]["outputs"]["finish_mode"]["value"],
+            "${{ jobs.approval.outputs.finish_mode }}",
+        )
+        self.assertEqual(
+            approval_workflow["jobs"]["approval"]["outputs"]["finish_mode"],
+            "${{ steps.policy.outputs.finish_mode }}",
+        )
+        self.assertEqual(
+            approval_workflow["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
+        )
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
             self.assertEqual(
@@ -292,6 +304,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         attempt=1,
         plan="success",
         has_cases="true",
+        finish_mode="",
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -349,6 +362,7 @@ class TestWorkflowTriggers(unittest.TestCase):
                         "approved": approved,
                         "sha": "a" * 40,
                         "target_branch": branch,
+                        "finish_mode": finish_mode,
                     },
                 },
                 "plan-performance": {
@@ -634,6 +648,31 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     self.assertTrue(route["docs_if"])
                     self.assertEqual(route["finish"], "pr-test-ppu-finish")
 
+    def test_only_unapproved_fast_sanity_routes_to_awaiting_approval(self):
+        for mode in ("", "enforce_failure", "docs_skip", "awaiting_approval"):
+            with self.subTest(mode=mode):
+                route = self.routing(
+                    action="opened", approved="false", finish_mode=mode
+                )
+                self.assertTrue(route["finish_if"])
+                self.assertEqual(route["finish_lane"], "fast_sanity")
+                self.assertEqual(
+                    route["finish"],
+                    "pr-test-ppu-awaiting-approval"
+                    if mode == "awaiting_approval"
+                    else "pr-test-ppu-finish",
+                )
+        route = self.routing(
+            "run-ci-ppu-e2e-perf", approved="false", finish_mode="awaiting_approval"
+        )
+        self.assertEqual(route["finish"], "pr-test-ppu-e2e-perf-finish")
+        for approved, gate in (("true", "success"), ("false", "failure")):
+            with self.subTest(approved=approved, gate=gate):
+                route = self.routing(
+                    approved=approved, gate=gate, finish_mode="awaiting_approval"
+                )
+                self.assertEqual(route["finish"], "pr-test-ppu-finish")
+
     def test_approve_ci_rerun_of_synchronize_delegates_in_fast_sanity_group(self):
         route = self.routing(action="synchronize", cancellation="failure", attempt=2)
         self.assertEqual(route["run_name"], "PPU CI for PR #589")
@@ -870,6 +909,8 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         )
         self.assertIn("lane: process.env.PPU_LANE", script)
         self.assertIn("runAttempt: Number(process.env.PPU_RUN_ATTEMPT)", script)
+        self.assertIn("core.notice(result.message)", script)
+        self.assertIn("### AWAITING APPROVAL — ${result.message}", script)
 
     def test_documentation_skip_only_applies_to_fast_sanity(self):
         self.assertTrue(self.routing("run-ci-ppu", approved="false")["docs_if"])

@@ -16,6 +16,8 @@ const head = "a".repeat(40);
 const other = "b".repeat(40);
 const v100Sha = "c".repeat(40);
 const base = "release/v0.5.23";
+const finishJob = {name: "pr-test-ppu-finish", conclusion: "success"};
+const awaitingJob = {name: "pr-test-ppu-awaiting-approval", conclusion: "success"};
 
 function fixture(label = "run-ci-ppu") {
   const repo = {owner: "t-head", repo: "sglang-for-sail", defaultBranch: "main"};
@@ -477,6 +479,25 @@ test("unrequested and revoked PRs stay required on both release branches; retire
   assert.deepEqual(await approved.resolve(retired), {approved: false, sha: ""});
 });
 
+function mockFinishHistory(f, {runs = [], runJobs = {}, attemptJobs = {}} = {}) {
+  f.context.runId ??= 821;
+  const calls = [];
+  const routes = {
+    listWorkflowRunsForRepo: () => runs,
+    listJobsForWorkflowRun: ({run_id}) => runJobs[run_id] || [],
+    listJobsForWorkflowRunAttempt: ({attempt_number}) => attemptJobs[attempt_number] || [],
+  };
+  Object.assign(f.github.rest.actions ??= {}, routes);
+  const paginate = f.github.paginate;
+  f.github.paginate = async (route, args) => {
+    const method = Object.keys(routes).find(key => routes[key] === route);
+    if (!method) return paginate(route, args);
+    calls.push([method, args]);
+    return route(args);
+  };
+  return calls;
+}
+
 test("finish can skip PPU only for documentation changes without an explicit request", async t => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ppu-docs-"));
   t.after(() => fs.rmSync(cwd, {recursive: true, force: true}));
@@ -492,7 +513,11 @@ test("finish can skip PPU only for documentation changes without an explicit req
   const gate = {result: "success", outputs: {approved: String(decision.approved), reason: decision.reason}};
   f.needs = {"pr-gate": gate, "release-v0523": {result: "skipped"}, "release-v100": {result: "skipped"}};
   // Both revisions are local. Run the same merge-base and diff commands as CI.
-  const skip = () => approved.canSkipPpu(f, (cmd, ...args) => cmd === "fetch" ? "" : git(cmd, ...args));
+  const localGit = (cmd, ...args) => cmd === "fetch" ? "" : git(cmd, ...args);
+  const skip = () => approved.canSkipPpu(f, localGit);
+  const classify = (reason = gate.outputs.reason, readGit = localGit) =>
+    approved.classifyUnapprovedFastSanity({...f, reason}, readGit);
+  const historyCalls = mockFinishHistory(f);
   const event = f.context.payload.pull_request;
   async function check(files, expected) {
     f.pr.base.sha = git("rev-parse", "HEAD").trim();
@@ -510,6 +535,11 @@ test("finish can skip PPU only for documentation changes without an explicit req
 
   await check({}, false);
   await check({"intro.MD": "a", "docs/a b\n.MdX": "b"}, true);
+  for (const reason of ["missing_label", "missing_label_has_run_ci", "draft_pr"]) {
+    assert.equal(await classify(reason), "docs_skip", reason);
+  }
+  assert.deepEqual(historyCalls, []);
+  assert.equal(await classify("missing_label", () => { throw new Error("fetch failed"); }), "enforce_failure");
   const docsBase = f.pr.base.sha;
   await check({"intro.MD": "follow-up"}, true);
   f.pr.base.sha = docsBase;
@@ -527,6 +557,8 @@ test("finish can skip PPU only for documentation changes without an explicit req
   assert.equal(await approved.canSkipPpu(f, requestDuringFetch), false);
   assert.equal(await skip(), false); // A rerun of finish must see the new label.
   f.pr.labels = [];
+  assert.equal(await classify("missing_label", requestDuringFetch), "awaiting_approval");
+  f.pr.labels = [];
   gate.outputs.reason = "stale_label";
   assert.equal(await skip(), false);
   gate.outputs.reason = "missing_label";
@@ -539,6 +571,10 @@ test("finish can skip PPU only for documentation changes without an explicit req
   await check({"tool.py": null, "guide.md": "a"}, false);
   await check({"guide.md": null}, true);
   await check({"README.md": "doc", ".github/workflows/lint.yml": "ci"}, false);
+  for (const action of ["opened", "synchronize"]) {
+    f.context.payload.action = action;
+    assert.equal(await classify(), "awaiting_approval", action);
+  }
   const releaseBase = f.pr.base.sha;
   await check({"README.md": "more docs"}, true);
   f.github.rest.repos.getBranch = async () => ({data: {commit: {sha: releaseBase}}});
@@ -552,6 +588,74 @@ test("finish can skip PPU only for documentation changes without an explicit req
   await check({}, false);
   fs.chmodSync(path.join(cwd, "README.md"), 0o755);
   await check({}, false);
+});
+
+test("stale approval stays pending only when the same head has no prior required finish", async () => {
+  const f = {...fixture(), reason: "stale_label"};
+  const runJobs = {11: [awaitingJob], 12: [finishJob], 13: [awaitingJob]};
+  const calls = mockFinishHistory(f, {
+    runs: [
+      {id: 11, path: ".github/workflows/pr-test-ppu.yml@refs/heads/sail_ci_cd"},
+      {id: 12, path: ".github/workflows/nightly-test-ppu.yml"},
+      {id: 13}, // Older run snapshots can omit path.
+    ],
+    runJobs,
+  });
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "awaiting_approval");
+  assert.deepEqual(calls[0], ["listWorkflowRunsForRepo", {...f.context.repo, head_sha: head, per_page: 100}]);
+  assert.deepEqual(calls.filter(([method]) => method === "listJobsForWorkflowRun"), [11, 13].map(run_id =>
+    ["listJobsForWorkflowRun", {...f.context.repo, run_id, filter: "all", per_page: 100}],
+  ));
+  runJobs[11].push(finishJob);
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure");
+  runJobs[11].pop();
+  runJobs[13].push(finishJob);
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure");
+});
+
+test("reruns look for the required finish in earlier attempts, not the current attempt", async t => {
+  const original = process.env.GITHUB_RUN_ATTEMPT;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_RUN_ATTEMPT;
+    else process.env.GITHUB_RUN_ATTEMPT = original;
+  });
+  process.env.GITHUB_RUN_ATTEMPT = "2";
+  const f = {...fixture(), reason: "stale_label"};
+  Object.assign(f.context, {runId: 821, runAttempt: 1});
+  const attemptJobs = {1: [awaitingJob], 2: [finishJob]};
+  const runs = [{id: f.context.runId}];
+  const calls = mockFinishHistory(f, {runs, attemptJobs, runJobs: {821: [finishJob]}});
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "awaiting_approval");
+  assert.deepEqual(calls.slice(1), [["listJobsForWorkflowRunAttempt", {
+    ...f.context.repo, run_id: 821, attempt_number: 1, per_page: 100,
+  }]]);
+  attemptJobs[1].push(finishJob);
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure");
+  runs.pop(); // The current run can be missing from the filtered listing.
+  delete process.env.GITHUB_RUN_ATTEMPT;
+  f.context.runAttempt = 2;
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure");
+});
+
+test("unlabeling and unavailable same-head history fail closed", async () => {
+  const f = {...fixture(), reason: "stale_label"};
+  const calls = mockFinishHistory(f, {runs: [{id: 12}]});
+  f.context.payload.action = "unlabeled";
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure");
+  f.context.payload.action = "synchronize";
+  delete f.context.payload.pull_request.head;
+  assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure");
+  assert.deepEqual(calls, []);
+  f.context.payload.pull_request.head = f.pr.head;
+
+  const paginate = f.github.paginate;
+  for (const endpoint of ["listWorkflowRunsForRepo", "listJobsForWorkflowRun"]) {
+    f.github.paginate = async (route, args) => {
+      if (route === f.github.rest.actions[endpoint]) throw new Error("API unavailable");
+      return paginate(route, args);
+    };
+    assert.equal(await approved.classifyUnapprovedFastSanity(f), "enforce_failure", endpoint);
+  }
 });
 
 function fastSanityFixture(branch = base, lane = "fast_sanity") {
@@ -610,6 +714,43 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
   }
   return {...f, lane, jobs, artifacts, target, calls};
 }
+
+test("only a successful Fast Sanity denial explicitly awaiting approval can finish without tests", async () => {
+  const f = fixture();
+  const gate = {result: "success", outputs: {approved: "false", reason: "stale_label", finish_mode: "awaiting_approval"}};
+  f.needs = {"pr-gate": gate};
+  const message = approved.formatDenialMessage("stale_label", {sha: head});
+  const denied = {name: "Error", message};
+  const runs = [];
+  const calls = mockFinishHistory(f, {runs, runJobs: {12: [finishJob]}});
+  assert.deepEqual(await requireFastSanity(f), {status: "awaiting-approval", reason: "stale_label", message});
+
+  // History changed between the policy step and finish. Do not report success.
+  runs.push({id: 12});
+  await assert.rejects(requireFastSanity(f), denied);
+  runs.pop();
+  f.github.paginate = async () => { throw new Error("API unavailable"); };
+  await assert.rejects(requireFastSanity(f), denied);
+
+  // These paths must deny even when the history query would return no jobs.
+  const deniedCalls = mockFinishHistory(f);
+  for (const mode of [undefined, "", "enforce_failure", "docs_skip"]) {
+    gate.outputs.finish_mode = mode;
+    await assert.rejects(requireFastSanity(f), denied);
+  }
+  gate.outputs.finish_mode = "awaiting_approval";
+  gate.result = "cancelled";
+  await assert.rejects(requireFastSanity(f), /gate was cancelled/);
+  gate.result = "success";
+  f.context.payload.action = "unlabeled";
+  await assert.rejects(requireFastSanity(f), denied);
+  f.context.payload.action = "synchronize";
+  await assert.rejects(requireFastSanity({...f, lane: "e2e-perf"}), /E2E Performance.*predates the latest push/);
+  delete f.context.payload.pull_request;
+  await assert.rejects(requireFastSanity(f), /predates the latest push/);
+  assert.ok(calls.some(([method]) => method === "listWorkflowRunsForRepo"));
+  assert.deepEqual(deniedCalls, []);
+});
 
 test("both target branches require successful PPU execution on the approved head", async () => {
   for (const branch of [base, "release/v1.0.0"]) {
