@@ -99,6 +99,28 @@ test("missing earlier branch (404/null) does not block later head SHA lookup, wh
   );
 });
 
+test("image_ref rejects v0.5.23 by branch or head SHA before dispatch", async () => {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const plan = new AsyncFunction("github", "context", "core", "require", "process", extractPlannerScript());
+  const sha = "a".repeat(40);
+  const github = {rest: {repos: {getBranch: async () => ({data: {commit: {sha}}})}}};
+  const context = {eventName: "workflow_dispatch"};
+  const outputs = {};
+  const core = {setOutput: (key, value) => { outputs[key] = value; }};
+  const run = (target, image) => plan(
+    github, context, core, id => require(resolve(__dirname, "../../..", id)),
+    {env: {TARGET: target, IMAGE_REF: image}},
+  );
+  const image = "ghcr.io/example/runtime:nightly";
+  for (const target of ["release/v0.5.23", sha]) {
+    await assert.rejects(run(target, image), /image_ref requires release\/v1\.0\.0/);
+  }
+  await run("release/v0.5.23", "");
+  assert.equal(outputs.v0523, "release/v0.5.23");
+  await run("release/v1.0.0", image);
+  assert.equal(outputs.v100, "release/v1.0.0");
+});
+
 test("workflow planner script treats 404 branch lookup as absent and rethrows other API errors", async t => {
   const script = extractPlannerScript();
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
