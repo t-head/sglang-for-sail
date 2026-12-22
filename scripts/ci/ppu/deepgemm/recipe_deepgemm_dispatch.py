@@ -6,11 +6,31 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+DEEPGEMM_CACHE_ROOT = Path("/nas_aisw/sglang_ci")
+SEED_DIRECTORY = ".deepgemm-seeds-v2"
+
+
+def cache_directory():
+    """Resolve the same private NAS directory for the runner and branch cleanup."""
+    if DEEPGEMM_CACHE_ROOT.resolve() != DEEPGEMM_CACHE_ROOT:
+        raise ValueError("noncanonical DeepGEMM cache root")
+    # Only create the project directory on an existing NAS mount.
+    DEEPGEMM_CACHE_ROOT.mkdir(mode=0o700, exist_ok=True)
+    directory = DEEPGEMM_CACHE_ROOT / SEED_DIRECTORY
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("invalid private DeepGEMM cache directory")
+    if info.st_uid != os.geteuid():
+        raise ValueError("the runner does not own the DeepGEMM cache directory")
+    return directory
 
 
 @contextmanager
@@ -75,7 +95,7 @@ def branch_guard(target, *, publishing):
     # copies and commits, while unrelated branches can publish concurrently.
     for directory in target.parents:
         dispatch = directory.parent
-        if dispatch.name != "dispatch" or dispatch.parent.name != ".deepgemm-seeds-v2":
+        if dispatch.name != "dispatch" or dispatch.parent.name != SEED_DIRECTORY:
             continue
         ref = tested_branch()
         if (
@@ -95,11 +115,11 @@ def branch_guard(target, *, publishing):
     yield
 
 
-def delete_branch(root, event):
+def delete_branch(event):
     if event["ref_type"] != "branch":
         return
     ref = "refs/heads/" + event["ref"]
-    dispatch = root / ".deepgemm-seeds-v2" / "dispatch"
+    dispatch = cache_directory() / "dispatch"
     target = branch_dir(dispatch, ref)
     if dispatch.resolve() != dispatch:
         raise ValueError("noncanonical dispatch root")
@@ -141,7 +161,9 @@ def protected_scope():
 
 if __name__ == "__main__":
     scope = None
-    if sys.argv[1:] == ["--protected-scope"]:
+    if sys.argv[1:] == ["--cache-directory"]:
+        print(cache_directory())
+    elif sys.argv[1:] == ["--protected-scope"]:
         scope = protected_scope()
     elif ref := tested_branch():
         scope = branch_dir(Path("dispatch"), ref)

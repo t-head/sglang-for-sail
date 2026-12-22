@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,105 @@ class DeepGemmSeedTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.shared = self.root / "shared"
+
+    def nas_component(self):
+        # Run the isolated CLI against a temporary NAS, even on a real runner.
+        component = self.root / "component"
+        shutil.copytree(Path(__file__).resolve().parent, component)
+        dispatch = component / "recipe_deepgemm_dispatch.py"
+        source = dispatch.read_text()
+        self.assertEqual(branches.DEEPGEMM_CACHE_ROOT, Path("/nas_aisw/sglang_ci"))
+        root = str(branches.DEEPGEMM_CACHE_ROOT)
+        self.assertIn(root, source)
+        dispatch.write_text(source.replace(root, str(self.shared)))
+        return component
+
+    def test_nas_requires_a_private_canonical_snapshot_directory(self):
+        with patch.object(branches, "DEEPGEMM_CACHE_ROOT", self.shared):
+            self.shared.symlink_to(self.root)
+            with self.assertRaises(ValueError):
+                branches.cache_directory()
+            self.shared.unlink()
+            cache = branches.cache_directory()
+            self.assertEqual(cache, self.shared / ".deepgemm-seeds-v2")
+            cache.chmod(0o755)
+            with self.assertRaises(ValueError):
+                branches.cache_directory()
+            cache.rmdir()
+            cache.symlink_to(self.root)
+            with self.assertRaises(ValueError):
+                branches.cache_directory()
+
+    def test_fast_sanity_restores_and_publishes_on_nas_only(self):
+        component = self.nas_component()
+        scratch = self.root / "scratch"
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        ref = "refs/heads/release/test"
+        case = (
+            branches.branch_dir(Path("protected/branches"), ref)
+            / ("a" * 64)
+            / "ZW-M890P/8/model"
+        )
+        old = scratch / ".deepgemm-seeds-v2" / case
+        kernel(old, "old")
+        with patch.object(branches, "DEEPGEMM_CACHE_ROOT", self.shared):
+            shared = branches.cache_directory() / case
+        kernel(shared, "keep")
+        export = workspace / "deepgemm-cache-export"
+        kernel(export, "new")
+        (export / "USED").write_text('["kernel.keep", "kernel.new"]')
+        env = {
+            **os.environ,
+            "PATH": os.pathsep.join(
+                [str(Path(sys.executable).parent), os.environ["PATH"]]
+            ),
+            "GITHUB_WORKSPACE": str(workspace),
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": ref,
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_SHA": "b" * 40,
+            "PPU_CI_SOURCE_SHA": "b" * 40,
+            "PPU_CI_K8S_CONFIG_SHA256": "c" * 64,
+            "EXPECTED_IMAGE_DIGEST": "sha256:" + "a" * 64,
+            "PPU_CI_BOARD": "ZW-M890P",
+            "RECIPE_PPU_COUNT": "8",
+            "RECIPE_NNODES": "1",
+            "MODEL_KEY": "model",
+            "TIER": "fast_sanity",
+        }
+        subprocess.run(
+            [
+                "bash",
+                "-euc",
+                """
+exec 3>&1
+source "$1/runner.sh"
+deepgemm_prepare fast_sanity "$2"
+[[ "$PPU_CI_DEEPGEMM_SEED_MODE" == refresh ]]
+deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
+
+# A manual run first reads the protected snapshot and publishes to its own scope.
+export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_WORKSPACE="$GITHUB_WORKSPACE/manual"
+mkdir "$GITHUB_WORKSPACE"
+deepgemm_prepare fast_sanity "$2"
+[[ "$PPU_CI_DEEPGEMM_SEED_MODE" == refresh ]]
+[[ "$deepgemm_seed_publish" == "$3/.deepgemm-seeds-v2/dispatch/"* ]]
+""",
+                "run",
+                component,
+                scratch,
+                self.shared,
+            ],
+            env=env,
+            check=True,
+        )
+        self.assertEqual(dg.keys(workspace / ".ppu-deepgemm-seed"), {"kernel.keep"})
+        self.assertEqual(dg.snapshot(shared), {"kernel.keep", "kernel.new"})
+        self.assertEqual(
+            dg.keys(workspace / "manual/.ppu-deepgemm-seed"), dg.snapshot(shared)
+        )
+        self.assertEqual(dg.keys(old), {"kernel.old"})
 
     def test_protected_scope_uses_approved_target_for_prs(self):
         protected = Path("protected/branches")
@@ -266,7 +366,9 @@ deepgemm_worker_run test-policy fast_sanity
             self.assertFalse(export.exists())
 
     def test_light_perf_cases_record_restore_and_publish_independently(self):
-        component = Path(__file__).resolve().parent
+        component = self.nas_component()
+        self.shared.mkdir()
+        (self.shared / ".deepgemm-seeds-v2").mkdir(mode=0o700)
         ref = "refs/heads/release/test"
         scope = branches.branch_dir(
             self.shared / ".deepgemm-seeds-v2/protected/branches", ref
@@ -317,6 +419,7 @@ if case == os.environ.get("INCOMPLETE_CASE"):
                 "GITHUB_REF_PROTECTED": "true",
                 "GITHUB_SHA": "b" * 40,
                 "PPU_CI_SOURCE_SHA": "b" * 40,
+                "PPU_CI_K8S_CONFIG_SHA256": "c" * 64,
                 "EXPECTED_IMAGE_DIGEST": "sha256:" + "a" * 64,
                 "PPU_CI_BOARD": "OAM-810E",
                 "RECIPE_PPU_COUNT": "1",
@@ -345,7 +448,7 @@ deepgemm_finalize "$rc" "$PPU_CI_ARTIFACT_DIR" ""
 """,
                     "run",
                     str(component),
-                    str(self.shared),
+                    str(self.root / "scratch"),
                     str(benchmark),
                     str(status),
                     *case_modes.values(),

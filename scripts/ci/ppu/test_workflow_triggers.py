@@ -113,58 +113,44 @@ class TestWorkflowTriggers(unittest.TestCase):
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         steps = workflow["jobs"]["cleanup"]["steps"]
         self.assertEqual(steps[0]["with"]["ref"], "${{ github.sha }}")
-        self.assertEqual(steps[1]["with"]["repository"], "t-head/ci-infra")
+        self.assertEqual(steps[0]["with"]["sparse-checkout"], "scripts/ci/ppu/deepgemm")
+        self.assertEqual(len(steps), 2)
         self.assertEqual(
             steps[-1]["run"],
             "python3 -I -B scripts/ci/ppu/deepgemm/cleanup_deepgemm_branch.py",
         )
 
-    def test_cleanup_resolves_scratch_and_removes_only_deleted_branch(self):
+    def test_cleanup_removes_only_deleted_branch_on_nas(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            stage_script = root / ".ppu-infra/cluster-run/scripts/stage-source.sh"
-            stage_script.parent.mkdir(parents=True)
-            stage_script.write_text(
-                f'STAGE_TARBALL="{root}/staging/${{GITHUB_RUN_ID}}-bundle.tar.gz"\n'
-            )
-            config = root / "staging" / branch_cleanup.CONFIG_NAME
-            scratch = config / "output/retained"
-            scratch.mkdir(parents=True, mode=0o700)
-            config.chmod(0o700)
+            nas = root / "sglang_ci"
+            scratch = root / "scratch"
             archive = root / "evidence"
-            payload = json.dumps(
-                {"settings": {"PPU_CI_PRIVATE_RESULTS_ROOT": str(archive)}}
-            ).encode()
-            digest = hashlib.sha256(payload).hexdigest()
-            (config / f"config.{digest}.json").write_bytes(payload)
-            (config / f"config.{digest}.json").chmod(0o600)
-
             scope = hashlib.sha256(b"refs/heads/topic/deleted").hexdigest()
-            cache = scratch / ".deepgemm-seeds-v2"
+            cache = nas / ".deepgemm-seeds-v2"
+            cache.mkdir(mode=0o700, parents=True)
             deleted = cache / "dispatch" / scope
             other_scope = hashlib.sha256(b"refs/heads/topic/other").hexdigest()
             other = cache / "dispatch" / other_scope
-            protected = cache / "protected"
+            protected = cache / "protected/branches" / scope
+            old_copy = scratch / ".deepgemm-seeds-v2/dispatch" / scope
             archived_copy = archive / ".deepgemm-seeds-v2/dispatch" / scope
-            for path in (deleted, other, protected, archived_copy):
+            preserved = (other, protected, old_copy, archived_copy)
+            for path in (deleted, *preserved):
                 (path / "image/board/4/model").mkdir(parents=True)
+                (path / "light_perf/image/board/4/model/prefill").mkdir(parents=True)
 
             event = root / "delete.json"
             event.write_text(json.dumps({"ref_type": "branch", "ref": "topic/deleted"}))
             env = {
                 "GITHUB_EVENT_NAME": "delete",
                 "GITHUB_EVENT_PATH": str(event),
-                "GITHUB_WORKSPACE": str(root),
-                "PPU_CI_K8S_CONFIG_SHA256": digest,
+                "PPU_CI_K8S_HOST_SCRATCH_ROOT": str(scratch),
                 "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
             }
             with (
                 patch.dict(os.environ, env),
-                patch.object(
-                    branch_cleanup.subprocess,
-                    "check_output",
-                    return_value=branch_cleanup.BACKEND_SHA.encode(),
-                ),
+                patch.object(branch_dispatch, "DEEPGEMM_CACHE_ROOT", nas),
                 patch.object(
                     branch_dispatch, "branch_head", return_value="live"
                 ) as head,
@@ -177,8 +163,11 @@ class TestWorkflowTriggers(unittest.TestCase):
                 branch_cleanup.main()
 
             self.assertFalse(deleted.exists())
-            for path in (other, protected, archived_copy):
-                self.assertTrue(path.is_dir())
+            for path in preserved:
+                self.assertTrue((path / "image/board/4/model").is_dir())
+                self.assertTrue(
+                    (path / "light_perf/image/board/4/model/prefill").is_dir()
+                )
 
     def test_live_workflow_events_and_delegation(self):
         self.assert_events(

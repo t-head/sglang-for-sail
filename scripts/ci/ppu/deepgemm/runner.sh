@@ -23,7 +23,7 @@ _deepgemm_snapshot_mode() {
 }
 
 deepgemm_prepare() {
-    local mode=$1 root=$2
+    local mode=$1 cache_dir
     local scope base_scope="" case_path target fallback="" stage worker_component
     local can_publish=false case_id case_mode seed_mode publish=""
     local -a case_ids
@@ -51,9 +51,18 @@ deepgemm_prepare() {
         read -r -a case_ids <<< "$PPU_CI_LIGHT_PERF_CASE_IDS"
         case_path="light_perf/$case_path"
     fi
-    target="$root/.deepgemm-seeds-v2/$scope/$case_path"
+    if [[ -n "${PPU_CI_K8S_CONFIG_SHA256:-}" ]]; then
+        if ! cache_dir=$(python3 -I -B "$_deepgemm_component/recipe_deepgemm_dispatch.py" --cache-directory); then
+            echo 'DeepGEMM shared cache unavailable. Using the job-local cache.' >&3
+            return 0
+        fi
+    else
+        # Standalone Recipe callers pass their own isolated scratch directory.
+        cache_dir="$2/.deepgemm-seeds-v2"
+    fi
+    target="$cache_dir/$scope/$case_path"
     if [[ -n "$base_scope" ]]; then
-        fallback="$root/.deepgemm-seeds-v2/$base_scope/$case_path"
+        fallback="$cache_dir/$base_scope/$case_path"
     fi
     if [[ "$mode" == light_perf ]]; then
         mkdir -m 700 -- "$stage" || return 1
