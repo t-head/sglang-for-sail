@@ -54,9 +54,19 @@ atomically replaces `current` with a link to `snapshots/vNNNNNNNNNNNN`.
 Duplicate inputs leave the active revision unchanged. Treat published files as
 immutable. Editing a hard-linked file in place would change older revisions too.
 
-Publication keeps the latest three revisions and protects the active revision.
-Rollback verifies the target before switching. A subsequent publish extends the
-selected revision. Readers retry once on a filesystem error during copying, so
+Each successful publish keeps the active revision and the two newest other
+published revisions in this namespace. Retention is count-based. It does not
+age out individual keys or remove other SDK, DeepGEMM or board directories.
+Rollback verifies the target before switching. A subsequent publish extends
+that selected revision. Duplicate publications also retry deferred cleanup.
+
+The atomic switch is the commit point. Under the lock, a writer reclaims
+unfinished `.building` directories and checks revisions marked `.pending` against
+`current`. An unselected candidate cannot displace a committed revision. Expired
+revisions move to `.expired` before deletion. If deletion fails, the new revision
+stays active and cleanup retries at the next publication.
+
+Readers retry once on a filesystem error during copying, so
 they need no write access for leases. If a publisher dies, verify that no writer
 is active before removing its stale `.publishing` directory. Writers time out
 after 60 seconds and never steal a lock.
