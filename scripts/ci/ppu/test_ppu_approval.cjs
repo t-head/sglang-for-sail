@@ -528,7 +528,8 @@ test("finish can skip PPU only for documentation changes without an explicit req
   const classify = (reason = gate.outputs.reason, readGit = localGit) =>
     approved.classifyUnapprovedFastSanity({...f, reason}, readGit);
   const runs = [];
-  mockFinishHistory(f, {runs, runJobs: {12: [finishJob]}});
+  const attemptJobs = {};
+  const historyCalls = mockFinishHistory(f, {runs, runJobs: {12: [finishJob]}, attemptJobs});
   const event = f.context.payload.pull_request;
   async function check(files, expected) {
     f.pr.base.sha = git("rev-parse", "HEAD").trim();
@@ -577,6 +578,66 @@ test("finish can skip PPU only for documentation changes without an explicit req
     assert.equal(await skip(), true); // Older snapshots may omit the mode or carry an empty output.
     delete gate.outputs.finish_mode;
   });
+  await t.test("finish rechecks revocation and same-head history for a docs skip", async t => {
+    gate.outputs.finish_mode = await classify();
+    t.after(() => { delete gate.outputs.finish_mode; });
+    assert.equal(gate.outputs.finish_mode, "docs_skip");
+    assert.equal(await skip(), true);
+
+    const expectDenied = async (readGit = localGit) => {
+      assert.equal(await approved.canSkipPpu(f, readGit), false);
+      await assert.rejects(requireFastSanity(f), /does not have the `run-ci-ppu` label/);
+    };
+    await t.test("a required check appears after pr-gate", async t => {
+      runs.push({id: 12});
+      t.after(() => { runs.pop(); });
+      const beforeFinish = historyCalls.length;
+      await expectDenied();
+      assert.deepEqual(historyCalls[beforeFinish], ["listWorkflowRunsForRepo", {
+        ...f.context.repo, head_sha: f.pr.head.sha, per_page: 100,
+      }]);
+    });
+    await t.test("a required check appears during the finish fetch", async t => {
+      t.after(() => { runs.length = 0; });
+      await expectDenied((cmd, ...args) => {
+        if (cmd === "fetch") {
+          runs.push({id: 12});
+          return "";
+        }
+        return localGit(cmd, ...args);
+      });
+    });
+    await t.test("a finish-only rerun sees an earlier attempt's required check", async t => {
+      const original = process.env.GITHUB_RUN_ATTEMPT;
+      t.after(() => {
+        if (original === undefined) delete process.env.GITHUB_RUN_ATTEMPT;
+        else process.env.GITHUB_RUN_ATTEMPT = original;
+        delete attemptJobs[1];
+      });
+      process.env.GITHUB_RUN_ATTEMPT = "2";
+      attemptJobs[1] = [finishJob];
+      await expectDenied();
+    });
+    await t.test("history API errors fail closed", async t => {
+      const paginate = f.github.paginate;
+      t.mock.method(f.github, "paginate", (route, args) => {
+        if (route === f.github.rest.actions.listWorkflowRunsForRepo) throw new Error("API unavailable");
+        return paginate(route, args);
+      });
+      await expectDenied();
+    });
+    await t.test("a label removal cannot reuse a docs skip", async t => {
+      f.context.payload.action = "unlabeled";
+      t.after(() => { f.context.payload.action = "synchronize"; });
+      await expectDenied();
+    });
+    await t.test("an event without a head SHA cannot reuse a docs skip", async t => {
+      const eventHead = event.head;
+      delete event.head;
+      t.after(() => { event.head = eventHead; });
+      await expectDenied();
+    });
+  });
   assert.equal(await classify("missing_label", () => { throw new Error("fetch failed"); }), "enforce_failure");
   const docsBase = f.pr.base.sha;
   await check({"intro.MD": "follow-up"}, true);
@@ -615,6 +676,10 @@ test("finish can skip PPU only for documentation changes without an explicit req
       assert.equal(await classify(reason), "awaiting_approval", `${action}: ${reason}`);
     }
   }
+  gate.outputs.finish_mode = await classify();
+  assert.equal(await skip(), false);
+  assert.equal((await requireFastSanity(f)).status, "awaiting-approval");
+  delete gate.outputs.finish_mode;
   const releaseBase = f.pr.base.sha;
   await check({"README.md": "more docs"}, true);
   f.github.rest.repos.getBranch = async () => ({data: {commit: {sha: releaseBase}}});

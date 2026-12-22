@@ -151,7 +151,12 @@ async function canSkipPpu({github, context, needs}, git = runGit) {
       needs["release-v0523"].result !== "skipped" || needs["release-v100"].result !== "skipped") {
     return false;
   }
-  return isLiveDocsOnlySkip({github, context}, git);
+  const headSha = context.payload?.pull_request?.head?.sha;
+  if (context.payload?.action === "unlabeled" || !isSha(headSha)) return false;
+  if (!(await isLiveDocsOnlySkip({github, context}, git))) return false;
+
+  // Recheck same-head history after the fetch and live PR recheck, including on reruns.
+  return !(await hasPriorFinishJob({github, context, headSha}));
 }
 
 async function isLiveDocsOnlySkip({github, context}, git) {
