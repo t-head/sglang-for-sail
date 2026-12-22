@@ -16,8 +16,10 @@ Set these variables on the trusted Recipe runner for the pinned worker image.
 
 The runner already supplies `PPU_CI_BOARD`. Update the build values with the image.
 Use the same underlying store for vLLM SAIL and SGLang, even if the mount paths
-differ. Grant write access only to the offline publisher. Digests detect corruption.
-They cannot authenticate an untrusted writer.
+differ. Both repositories ship the same offline publisher. Run both trusted
+publishers under one storage identity so that either can acquire the same lock,
+hard-link existing files and prune old revisions. Give CI workers read-only
+mounts. Digests detect corruption but cannot authenticate an untrusted writer.
 
 The runner resolves `v1/<sdk>/<deepgemm>/<board>/current`, verifies each file
 against the manifest and stages a copy once per eligible single-node job.
