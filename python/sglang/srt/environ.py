@@ -626,6 +626,7 @@ class Envs:
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_GREEDY_TOP1 = EnvBool(True)
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)

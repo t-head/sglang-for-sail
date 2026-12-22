@@ -348,7 +348,7 @@ class TargetVerifyExecutor:
 
         greedy_stage = nullcontext(False)
         if allow_greedy_top1:
-            from sglang.kernels.ops.gemm.verify_greedy_top1 import arm
+            from sglang.srt.layers.verify_greedy_top1 import arm
 
             greedy_stage = arm(verify_ids_2d.device, allow_greedy_top1)
         with greedy_stage as stage_armed:
@@ -361,7 +361,9 @@ class TargetVerifyExecutor:
         greedy_ids = result.logits_output.verify_greedy_ids
         if stage_armed and greedy_ids is not None:
             result.logits_output.next_token_logits = None
-            return TargetVerifyResult(result.logits_output, result.can_run_cuda_graph, greedy_ids)
+            return TargetVerifyResult(
+                result.logits_output, result.can_run_cuda_graph, greedy_ids
+            )
 
         if sampling_info is not None:
             apply_dflash_verify_logits_adjustments(
@@ -1178,9 +1180,13 @@ def build_accept_outs(
                 seed=simulated_bonus_seed,
             )
         elif simulated_torch_predict is not None:
-            bonus = simulated_torch_predict.index_select(
-                0, _simulated_rows(correct_len, verify_num_draft_tokens)
-            ).to(bonus.dtype).view_as(bonus)
+            bonus = (
+                simulated_torch_predict.index_select(
+                    0, _simulated_rows(correct_len, verify_num_draft_tokens)
+                )
+                .to(bonus.dtype)
+                .view_as(bonus)
+            )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
             bonus = (
