@@ -322,6 +322,12 @@ class CompressedTensorsConfig(QuantizationConfig):
                 logger.info_once(
                     "Using Mxfp4MoEMethod for MXFP4 compressed-tensors MoE"
                 )
+                if _is_sail:
+                    from sglang.srt.hardware_backend.sail.quantization.moe import (
+                        make_mxfp4_moe_method,
+                    )
+
+                    return make_mxfp4_moe_method(prefix)
                 return Mxfp4MoEMethod(prefix=prefix)
 
             layer.scheme = self._get_moe_scheme_from_dict(
@@ -1225,6 +1231,12 @@ class CompressedTensorsConfig(QuantizationConfig):
             if _is_cpu:
                 logger.info_once("Using CompressedTensorsW8A16Fp8MoE (CPU fallback)")
                 return CompressedTensorsW8A16Fp8MoE(weight_quant, input_quant)
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.quantization.moe import (
+                    make_compressed_fp8_moe_scheme,
+                )
+
+                return make_compressed_fp8_moe_scheme(weight_quant, input_quant)
             logger.info_once("Using CompressedTensorsW8A8Fp8MoE")
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)
         elif self._is_dynamic_token_w8a8(weight_quant, input_quant):

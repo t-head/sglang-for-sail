@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_npu
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
@@ -1231,22 +1232,38 @@ def _static_state_entries(
                     )
                     # The draft's index cache and tail follow the target's in the
                     # same components, as in the plain DSA branch below.
-                    if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                    draft_dsa_pool = draft_token_to_kv_pool
+                    dsa_layer_ids = None
+                    if get_platform().is_sail:
+                        from sglang.srt.hardware_backend.sail.dsa_storage import (
+                            hybrid_dsa_state_layout,
+                        )
+
+                        draft_dsa_pool, dsa_layer_ids = hybrid_dsa_state_layout(
+                            token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+                        )
+                    if isinstance(draft_dsa_pool, DSATokenToKVPool):
                         draft_ptrs, draft_lens, draft_item_lens = (
-                            draft_token_to_kv_pool.get_state_buf_infos()
+                            draft_dsa_pool.get_state_buf_infos()
                         )
                         dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
                         dsa_lens = list(dsa_lens) + list(draft_lens)
                         dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
                         draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                            draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                            draft_dsa_pool.get_compress_tail_buf_infos()
                         )
                         tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
                         tail_lens = list(tail_lens) + list(draft_tail_lens)
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                    add(
+                        StateType.DSA,
+                        dsa_ptrs,
+                        dsa_lens,
+                        dsa_item_lens,
+                        layer_ids=dsa_layer_ids,
+                    )
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):

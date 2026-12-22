@@ -429,6 +429,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             # keeps falling through to the unhandled branch below.
             or (_is_sail and moe_runner_backend.is_deep_gemm())
         ):
+            if _is_sail and moe_runner_backend.is_deep_gemm():
+                # DeepEP can override the configured FlashInfer runner.
+                self.use_flashinfer_trtllm = False
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         elif not moe_runner_backend.is_lora():
             # Under a lora_* runner the LoRA MoE runner owns the expert forward.
@@ -504,7 +507,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 a2_scale=layer.w2_input_scale,
             )
             return self.runner.run(dispatch_output, quant_info)
-        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:
+        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK and not (
+            _is_sail and self.runner.runner_backend.is_deep_gemm()
+        ):
             if self.use_flashinfer_trtllm:
                 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                     get_activation_type,
@@ -545,7 +550,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                     == QuantizationStrategy.CHANNEL,
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
-                    block_shape=None,
+                    block_shape=self.weight_block_size if _is_sail else None,
                 )
             else:
                 quant_info = self.get_triton_quant_info(layer)

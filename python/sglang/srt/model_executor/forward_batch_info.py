@@ -74,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_parallel,
+    get_platform,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -1569,8 +1570,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         from sglang.srt.layers.dp_attention import require_mlp_tp_gather
 
         if self.global_num_tokens_cpu is not None:
-            # DP / MLP-sync path: per-DP padded width.
-            if require_mlp_tp_gather():
+            # On SAIL the draft scope can disable MLP gather after the batch
+            # was gathered. The batch itself still identifies its DP slot.
+            if require_mlp_tp_gather() or get_platform().is_sail:
                 num_tokens_per_dp = self.global_num_tokens_cpu[
                     dp_slot_in(self.global_num_tokens_cpu)
                 ]

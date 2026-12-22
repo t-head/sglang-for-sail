@@ -554,6 +554,31 @@ def is_deepseek_v4(config) -> bool:
     )
 
 
+def _resolve_dsv4_expert_layout(
+    model_config: "ModelConfig", *, fp4_override: Optional[bool] = None
+) -> None:
+    """Probe the checkpoint unless the resolved quantization fixes the layout."""
+    if fp4_override is None:
+        model_config.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
+        if (
+            not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
+            or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
+        ):
+            from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+
+            detected = try_detect_fp4_experts(model_config.model_path)
+            if detected is not None:
+                model_config.is_fp4_experts = detected
+                logger.info(
+                    "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
+                    model_config.is_fp4_experts,
+                )
+    else:
+        model_config.is_fp4_experts = fp4_override
+    if envs.SGLANG_DSV4_FP4_DEQUANT.get():
+        envs.SGLANG_DSV4_FP4_DEQUANT.set(model_config.is_fp4_experts is not None)
+
+
 HYV4_ARCHS = (
     "HYV4ForCausalLM",
     "HYV4ForCausalLMNextN",
@@ -1079,23 +1104,14 @@ class ModelConfig:
                 logger.info("Detected HYV4 MXFP4 routed experts (expert_dtype).")
 
         # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
+        defer_sail_expert_layout = False
         if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
-            self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
-            if (
-                not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
-                or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
-            ):
-                from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+            if get_platform().is_sail:
+                from sglang.srt.hardware_backend.sail.moe import mega_moe_sm80
 
-                detected = try_detect_fp4_experts(self.model_path)
-                if detected is not None:
-                    self.is_fp4_experts = detected
-                    logger.info(
-                        "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
-                        self.is_fp4_experts,
-                    )
-            if envs.SGLANG_DSV4_FP4_DEQUANT.get():
-                envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
+                defer_sail_expert_layout = mega_moe_sm80.defer_expert_layout()
+            if not defer_sail_expert_layout:
+                _resolve_dsv4_expert_layout(self)
 
             # HF config.json inherits topk_group=4 from the V3 template, but
             # DSV4 trains with no group limiting (sqrtsoftplus + full-expert
@@ -1239,6 +1255,8 @@ class ModelConfig:
         # Verify quantization
         self._verify_quantization()
         self._apply_load_format_quantization(load_format)
+        if defer_sail_expert_layout:
+            mega_moe_sm80.infer_expert_layout(self, quantization_config)
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(

@@ -130,6 +130,11 @@ class EnvField:
         os.environ[self.name] = str(value)
         _drop_frozen_reads()
 
+    def set_default(self, value: Any):
+        """Update the fallback without marking the environment variable as set."""
+        self.default = value
+        _drop_frozen_reads()
+
     @contextmanager
     def override(self, value: Any):
         backup_value = os.environ.get(self.name)
@@ -1768,6 +1773,8 @@ class Envs:
     # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
     # Marlin/VALU mode above.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Select FP8 activations for SAIL MegaMoE; mutually exclusive with W4A16.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
     # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
@@ -2693,6 +2700,17 @@ class Envs:
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    # SAIL DSA multi-format cache and weighted indexer; non-SAIL paths do not read these flags.
+    SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
+    SGLANG_OPT_USE_FP4_INDEXER_CACHE = EnvBool(True)
+    SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8 = EnvBool(True)
+    SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
+    SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)
+    SGLANG_DSA_TOPK_NO_SIMT = EnvBool(False)
+    SGLANG_DSA_DEEPSELECT_DECODE = EnvBool(False)
+    SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
+    SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
+    SGLANG_OPT_USE_CUDA_MLA_K_CACHE_QUANT = EnvBool(False)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
