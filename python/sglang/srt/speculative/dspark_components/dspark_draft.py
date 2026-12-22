@@ -274,7 +274,6 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
-    first_bias: Optional[torch.Tensor] = None,
     cached_bias=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
@@ -292,11 +291,12 @@ def draft_markov_block(
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
     for step in range(gamma):
-        bias = first_bias if step == 0 else None
+        bias = None
         if step > 0 and cached_bias is not None:
             cache, weight = cached_bias
-            latent = markov_head.get_prev_embeddings(prev_tokens).to(weight.dtype)
-            bias, _ = cache.project(prev_tokens, latent, weight)
+            bias, _ = cache.project(
+                prev_tokens, markov_head.get_prev_embeddings, weight
+            )
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
