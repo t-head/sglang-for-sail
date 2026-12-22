@@ -91,8 +91,22 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         self.assertCountEqual(
             nightly["workflow_dispatch"]["inputs"],
-            "target_ref model_filter image_tag image_digest skip_wheel_build wheel_artifact_run_id".split(),
+            "target_ref model_filter image_ref image_tag image_digest skip_wheel_build wheel_artifact_run_id".split(),
         )
+
+    def test_full_image_ref_is_forwarded_only_to_v100_dispatch(self):
+        for workflow in (self.dispatch, self.workflows["nightly"]):
+            image = workflow["on"]["workflow_dispatch"]["inputs"]["image_ref"]
+            self.assertEqual(image["default"], "")
+            self.assertEqual(image["type"], "string")
+        jobs = self.dispatch["jobs"]
+        planner = next(s for s in jobs["plan"]["steps"] if s.get("id") == "refs")
+        self.assertEqual(planner["env"]["IMAGE_REF"], "${{ inputs.image_ref }}")
+        self.assertEqual(
+            jobs["release-v100"]["with"]["image_ref"], "${{ inputs.image_ref || '' }}"
+        )
+        for job in ("release-v0523", "performance"):
+            self.assertNotIn("image_ref", jobs[job]["with"])
 
     def test_branch_delete_delegates_to_same_commit_cleanup(self):
         path = ROOT / ".github/workflows/ppu-deepgemm-delete.yml"

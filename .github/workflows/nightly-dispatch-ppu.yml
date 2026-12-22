@@ -15,6 +15,10 @@ on:
         description: 'Optional comma-separated Recipe model policy slugs (blank = all)'
         type: string
         default: ''
+      image_ref:
+        description: 'Full allowlisted image for release/v1.0.0 (registry/repo:tag or registry/repo@sha256:<hex>). Leave image_tag and image_digest blank.'
+        type: string
+        default: ''
       image_tag:
         description: 'Allowed runtime image tag (tag only, no registry or repository prefix)'
         type: string
@@ -70,6 +74,7 @@ jobs:
         id: refs
         env:
           TARGET: ${{ inputs.target_ref }}
+          IMAGE_REF: ${{ inputs.image_ref }}
           ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
           HARDWARE_FILTER: ${{ inputs.hardware_filter }}
           SCHEDULE_CRON: ${{ github.event.schedule }}
@@ -94,6 +99,9 @@ jobs:
               event: context.eventName, activeRefs: process.env.ACTIVE_REFS,
               target: process.env.TARGET, getHead,
             });
+            if (process.env.IMAGE_REF && refs.v0523) {
+              throw new Error("image_ref requires release/v1.0.0 or its current head SHA");
+            }
             core.setOutput("v0523", refs.v0523);
             core.setOutput("v100", refs.v100);
             core.setOutput("hardware", hardware);
@@ -129,6 +137,7 @@ jobs:
       target_ref: ${{ needs.plan.outputs.v100 }}
       model_filter: ${{ inputs.model_filter || '' }}
       hardware_filter: ${{ needs.plan.outputs.hardware }}
+      image_ref: ${{ inputs.image_ref || '' }}
       image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
       image_digest: ${{ inputs.image_digest || '' }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
