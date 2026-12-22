@@ -22,7 +22,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, attn_tp_size_of, get_platform
 from sglang.srt.utils.device import get_device_memory_capacity
 
 logger = logging.getLogger(__name__)
@@ -160,6 +160,19 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = max(
             1, cfg.max_running_requests // cfg.attn_dp_size
         )
+
+        # A DP gather can pad even one request to a full attention-TP
+        # group. The decode runner filters out every smaller bucket. Keep
+        # room for that first physical bucket without raising admission.
+        if (
+            decode_cuda_graph_config.bs is None
+            and cfg.device != "cpu"
+            and get_platform().is_sail
+            and attn_dp_enabled_of(cfg)
+        ):
+            decode_cuda_graph_config.max_bs = max(
+                decode_cuda_graph_config.max_bs, attn_tp_size_of(cfg)
+            )
 
     from sglang.srt.arg_groups.model_overrides.qwen3_vl import (
         expand_multimodal_decode_graph_to_running_limit,
