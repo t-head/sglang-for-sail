@@ -135,3 +135,97 @@ def wo_a_bf16_small_batch_mxfp8(x: torch.Tensor, weight: torch.Tensor):
         x, weight, partial, m, x.stride(0), num_warps=4, num_stages=3
     )
     return _quantize_partial(partial)
+
+
+# Single M-tile BF16 batched decode GEMM (T <= BM): BM=128, BN=128, BK=64,
+# 8 warps, 3 stages; the weight [G, R, D] streams once per call.
+SAIL_WO_A_BMM_CONFIG = {
+    "BM": 128,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 3,
+}
+
+
+@triton.jit
+def _wo_a_bf16_bmm_decode_kernel(
+    O,
+    W,
+    Y,
+    T,
+    G: tl.constexpr,
+    R: tl.constexpr,
+    D: tl.constexpr,
+    stride_ot,
+    stride_og,
+    stride_wg,
+    stride_yt,
+    stride_yg,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    g = tl.program_id(2)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    mask_m = offs_m < T
+    o_ptrs = O + g * stride_og + offs_m[:, None] * stride_ot + offs_k[None, :]
+    # W is [G, R, D] row-major (NT): B tile is [BK, BN] with K contiguous.
+    w_ptrs = W + g * stride_wg + offs_k[:, None] + offs_n[None, :] * D
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in range(0, D, BK):
+        a = tl.load(o_ptrs, mask=mask_m[:, None], other=0.0)
+        w = tl.load(w_ptrs)
+        acc = tl.dot(a, w, acc)
+        o_ptrs += BK
+        w_ptrs += BK
+    y_ptrs = Y + g * stride_yg + offs_m[:, None] * stride_yt + offs_n[None, :]
+    tl.store(y_ptrs, acc.to(tl.bfloat16), mask=mask_m[:, None])
+
+
+def wo_a_bf16_bmm_bf16_sail(
+    x: torch.Tensor, weight: torch.Tensor, *, config: dict = SAIL_WO_A_BMM_CONFIG
+) -> torch.Tensor:
+    """SAIL token-major ``einsum('tgd,grd->tgr', x, weight)`` for decode batches.
+
+    ``x`` is a [T, G, D] BF16 view (strided over G is allowed), ``weight`` is a
+    contiguous [G, R, D] BF16 tensor. The output is contiguous [T, G, R], so no
+    acBLAS split-k reduction and no permute copy follow the GEMM.
+    """
+    assert x.ndim == weight.ndim == 3
+    T, G, D = x.shape
+    assert weight.shape[0] == G and weight.shape[2] == D
+    R = weight.shape[1]
+    assert x.dtype == weight.dtype == torch.bfloat16
+    assert x.is_cuda and weight.is_cuda and x.device == weight.device
+    assert x.stride(2) == 1 and weight.is_contiguous()
+    BM = int(config["BM"])
+    BN = int(config["BN"])
+    BK = int(config["BK"])
+    assert D % BK == 0 and R % BN == 0 and BM >= 16 and BN >= 16
+    out = torch.empty((T, G, R), dtype=x.dtype, device=x.device)
+    grid = (R // BN, triton.cdiv(T, BM), G)
+    _wo_a_bf16_bmm_decode_kernel[grid](
+        x,
+        weight,
+        out,
+        T,
+        G=G,
+        R=R,
+        D=D,
+        stride_ot=x.stride(0),
+        stride_og=x.stride(1),
+        stride_wg=weight.stride(0),
+        stride_yt=out.stride(0),
+        stride_yg=out.stride(1),
+        BM=BM,
+        BN=BN,
+        BK=BK,
+        num_warps=int(config["num_warps"]),
+        num_stages=int(config["num_stages"]),
+    )
+    return out

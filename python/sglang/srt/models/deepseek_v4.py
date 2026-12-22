@@ -37,6 +37,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
+    SAIL_WO_A_BMM_CONFIG,
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
@@ -545,6 +546,53 @@ def _wo_a_bf16_bmm_token_major(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Ten
     return result
 
 
+_wo_a_sail_bmm_disabled = False
+
+
+def _sail_wo_a_bf16_bmm(o: torch.Tensor, wo_a: torch.Tensor) -> Optional[torch.Tensor]:
+    global _wo_a_sail_bmm_disabled
+    if (
+        _wo_a_sail_bmm_disabled
+        or not get_platform().is_sail
+        or get_platform().device_sm < 89
+        or not envs.SGLANG_OPT_SAIL_DSPARK_WO_A_BMM.get()
+    ):
+        return None
+    if not (
+        o.ndim == 3
+        and wo_a.ndim == 3
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        # Single M-tile gate (T <= BM): one M-tile streams the weight once; past
+        # BM a second M-tile re-reads the whole [G, R, D] weight and loses to the
+        # acBLAS einsum path. Small T below 48 is launch/weight-bound, and
+        # shapes with fewer output tiles than SMs underfill the device.
+        and 48 <= o.shape[0] <= SAIL_WO_A_BMM_CONFIG["BM"]
+        and o.shape[1] == wo_a.shape[0]
+        and o.shape[2] == wo_a.shape[2]
+        and o.is_cuda
+        and wo_a.is_cuda
+        and o.shape[2] % SAIL_WO_A_BMM_CONFIG["BK"] == 0
+        and wo_a.shape[1] % SAIL_WO_A_BMM_CONFIG["BN"] == 0
+        and wo_a.shape[0] * (wo_a.shape[1] // SAIL_WO_A_BMM_CONFIG["BN"])
+        >= _cuda_sm_count()
+        and o.stride(2) == 1
+        and wo_a.is_contiguous()
+    ):
+        return None
+    try:
+        from sglang.kernels.ops.gemm.dsv4_wo_a import wo_a_bf16_bmm_bf16_sail
+
+        return wo_a_bf16_bmm_bf16_sail(o, wo_a)
+    except Exception as err:
+        _wo_a_sail_bmm_disabled = True
+        logger.warning(
+            "SAIL wo_a batched BF16 GEMM failed; disabling it and falling back "
+            "to einsum for the rest of this process: %s",
+            err,
+        )
+        return None
+
+
 def _apply_wo_a_bf16_matmul(
     o: torch.Tensor,
     wo_a: torch.Tensor,
@@ -555,6 +603,7 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    sail_draft_bmm: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
@@ -623,6 +672,12 @@ def _apply_wo_a_bf16_matmul(
         and wo_a.is_contiguous()
     ):
         return _wo_a_bf16_bmm_token_major(o, wo_a)
+    # Dedicated DSpark-draft eligibility keeps this SAIL Triton path off
+    # target-model projections, whose numerics are validated on the other paths.
+    if fast_path and sail_draft_bmm and _is_cuda:
+        sail_out = _sail_wo_a_bf16_bmm(o, wo_a)
+        if sail_out is not None:
+            return sail_out
     # the 16-row decode kernels also serve V4.1's target-verify rows
     if (is_decode or is_target_verify) and hip_fast_path:
         y = _hip.wo_a_fp8_grid_matmul(o, wo_a, fp8_grid, emit_fp8=emit_fp8)

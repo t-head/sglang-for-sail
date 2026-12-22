@@ -2814,6 +2814,10 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # SAIL SM89+: route the DSpark draft attention's BF16 wo_a batched einsum
+    # (o [T,G,D] @ wo_a [G,R,D] -> [T,G,R]) to one token-major Triton GEMM
+    # instead of torch.einsum's acBLAS bmm + split-k reduction + permute copy.
+    SGLANG_OPT_SAIL_DSPARK_WO_A_BMM = EnvBool(_default_sail)
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
