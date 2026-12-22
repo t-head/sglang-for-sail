@@ -121,5 +121,5 @@ if __name__ == "__main__":
             namespace(args.root, args.sdk, args.version, args.board), args.private
         )
     except (OSError, ValueError, RuntimeError):
-        raise SystemExit("Shared DeepGEMM snapshot unavailable")
+        raise SystemExit("Shared DeepGEMM snapshot unavailable") from None
     print(f"DeepGEMM snapshot restored_keys={count}")
