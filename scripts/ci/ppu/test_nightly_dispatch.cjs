@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {resolve} = require("node:path");
 const test = require("node:test");
-const {resolveHardwarePool, schedulePoolByCron, selectRefs, validateHardwareFilter} = require("./nightly_dispatch.cjs");
+const {resolveHardwarePool, resolveImage, schedulePoolByCron, selectRefs, validateHardwareFilter} = require("./nightly_dispatch.cjs");
 const ppuApproved = require("./ppu_approval.cjs");
 
 function extractPlannerScript(stepId = "refs") {
@@ -99,26 +99,65 @@ test("missing earlier branch (404/null) does not block later head SHA lookup, wh
   );
 });
 
-test("image_ref rejects v0.5.23 by branch or head SHA before dispatch", async () => {
+test("image_ref requires an explicit registry, valid version and independent runner policy", () => {
+  const repo = "registry.example:5000/team/runtime";
+  const digest = "sha256:" + "a".repeat(64);
+  const parse = imageRef => resolveImage({imageRef, hasImagePolicy: true});
+  assert.deepEqual(parse(`${repo}:v1`), {repo, tag: "v1", digest: ""});
+  assert.deepEqual(parse(`${repo}@${digest}`), {repo, tag: "", digest});
+  assert.throws(() => resolveImage({imageRef: `${repo}:v1`}), /configured default/);
+  for (const overrides of [{imageTag: "v1"}, {imageDigest: digest}]) {
+    assert.throws(
+      () => resolveImage({imageRef: `${repo}:v1`, hasImagePolicy: true, ...overrides}),
+      /cannot be combined/,
+    );
+  }
+  for (const ref of [
+    "nightly", "team/runtime:tag", "registry.example:5000", "registry.example:bad/team:tag",
+    "registry.example:0/team:tag", "registry.example:65536/team:tag", "registry.example/../team:tag",
+    "registry.example/team:tag/other:tag", "registry.example//runtime:tag", "ghcr.io/team/Runtime:tag",
+    `https://${repo}:tag`, repo, `${repo}:`, `${repo}:tag@${digest}`, `${repo}@sha256:bad`,
+    `${repo}@sha256:${"A".repeat(64)}`, `${repo}:${"a".repeat(129)}`, `${repo}:bad..tag`,
+    `${repo}:tag\nkey=value`, `${repo}:tag extra`, `${repo}:tag\n`,
+  ]) {
+    assert.throws(() => parse(ref), /image_ref must be/, ref);
+  }
+});
+
+test("planner splits full images for both release branches and their current head SHAs", async () => {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const plan = new AsyncFunction("github", "context", "core", "require", "process", extractPlannerScript());
-  const sha = "a".repeat(40);
-  const github = {rest: {repos: {getBranch: async () => ({data: {commit: {sha}}})}}};
+  const heads = {"release/v0.5.23": "a".repeat(40), "release/v1.0.0": "b".repeat(40)};
+  const github = {rest: {repos: {
+    getBranch: async ({branch}) => ({data: {commit: {sha: heads[branch]}}}),
+  }}};
   const context = {eventName: "workflow_dispatch"};
-  const outputs = {};
-  const core = {setOutput: (key, value) => { outputs[key] = value; }};
-  const run = (target, image) => plan(
-    github, context, core, id => require(resolve(__dirname, "../../..", id)),
-    {env: {TARGET: target, IMAGE_REF: image}},
-  );
-  const image = "ghcr.io/example/runtime:nightly";
-  for (const target of ["release/v0.5.23", sha]) {
-    await assert.rejects(run(target, image), /image_ref requires release\/v1\.0\.0/);
+  const run = async env => {
+    const outputs = {};
+    const core = {setOutput: (key, value) => { outputs[key] = value; }};
+    await plan(github, context, core, id => require(resolve(__dirname, "../../..", id)), {env});
+    return {...outputs, image: JSON.parse(outputs.image)};
+  };
+  const repo = "ghcr.io/t-head/sglang-sail-nightly";
+  const tag = "feat-ppu-cudafree-docker-workflow-20261218-hggcrt3-sdk2.2.1-a02120d";
+  const digest = "sha256:" + "c".repeat(64);
+  for (const [branch, key] of [["release/v0.5.23", "v0523"], ["release/v1.0.0", "v100"]]) {
+    for (const target of [branch, heads[branch]]) {
+      const env = {TARGET: target, HAS_IMAGE_POLICY: "true"};
+      const tagged = await run({...env, IMAGE_REF: `${repo}:${tag}`});
+      assert.equal(tagged[key], target);
+      assert.deepEqual(tagged.image, {repo, tag, digest: ""});
+      const pinned = await run({...env, IMAGE_REF: `${repo}@${digest}`});
+      assert.equal(pinned[key], target);
+      assert.deepEqual(pinned.image, {repo, tag: "", digest});
+    }
   }
-  await run("release/v0.5.23", "");
-  assert.equal(outputs.v0523, "release/v0.5.23");
-  await run("release/v1.0.0", image);
-  assert.equal(outputs.v100, "release/v1.0.0");
+  const full = {IMAGE_REF: `${repo}:${tag}`, HAS_IMAGE_POLICY: "true"};
+  await assert.rejects(run({...full, IMAGE_TAG: tag}), /cannot be combined/);
+  await assert.rejects(run({...full, IMAGE_DIGEST: digest}), /cannot be combined/);
+  await assert.rejects(run({...full, HAS_IMAGE_POLICY: "false"}), /configured default/);
+  const legacy = await run({IMAGE_TAG: tag, IMAGE_DIGEST: digest});
+  assert.deepEqual(legacy.image, {repo: "", tag, digest});
 });
 
 test("workflow planner script treats 404 branch lookup as absent and rethrows other API errors", async t => {
@@ -166,7 +205,10 @@ test("workflow planner script treats 404 branch lookup as absent and rethrows ot
     },
   };
   await runPlanner(github404, context, core, localRequire);
-  assert.deepEqual(outputs, {v0523: "", v100: v1Sha, hardware: "zhenwu_m890"});
+  assert.deepEqual(JSON.parse(outputs.image), {repo: "", tag: "", digest: ""});
+  assert.equal(outputs.v0523, "");
+  assert.equal(outputs.v100, v1Sha);
+  assert.equal(outputs.hardware, "zhenwu_m890");
 
   const github503 = {
     rest: {

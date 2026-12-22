@@ -16,7 +16,7 @@ on:
         type: string
         default: ''
       image_ref:
-        description: 'Full allowlisted image for release/v1.0.0 (registry/repo:tag or registry/repo@sha256:<hex>). Leave image_tag and image_digest blank.'
+        description: 'Full allowlisted image (registry/repo:tag or registry/repo@sha256:<hex>). Leave image_tag and image_digest blank.'
         type: string
         default: ''
       image_tag:
@@ -65,6 +65,9 @@ jobs:
       v0523: ${{ steps.refs.outputs.v0523 }}
       v100: ${{ steps.refs.outputs.v100 }}
       hardware: ${{ steps.refs.outputs.hardware }}
+      # Decode the repository and version together so a missing job output
+      # fails before the release workflow can select a different repository.
+      image: ${{ steps.refs.outputs.image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,12 +78,21 @@ jobs:
         env:
           TARGET: ${{ inputs.target_ref }}
           IMAGE_REF: ${{ inputs.image_ref }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          HAS_IMAGE_POLICY: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST != '' || secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS != '' }}
           ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
           HARDWARE_FILTER: ${{ inputs.hardware_filter }}
           SCHEDULE_CRON: ${{ github.event.schedule }}
         with:
           script: |
-            const {resolveHardwarePool, selectRefs} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const {resolveHardwarePool, resolveImage, selectRefs} = require('./scripts/ci/ppu/nightly_dispatch.cjs');
+            const image = resolveImage({
+              imageRef: process.env.IMAGE_REF,
+              imageTag: process.env.IMAGE_TAG,
+              imageDigest: process.env.IMAGE_DIGEST,
+              hasImagePolicy: process.env.HAS_IMAGE_POLICY === "true",
+            });
             const hardware = resolveHardwarePool({
               event: context.eventName,
               scheduleCron: process.env.SCHEDULE_CRON,
@@ -99,9 +111,7 @@ jobs:
               event: context.eventName, activeRefs: process.env.ACTIVE_REFS,
               target: process.env.TARGET, getHead,
             });
-            if (process.env.IMAGE_REF && refs.v0523) {
-              throw new Error("image_ref requires release/v1.0.0 or its current head SHA");
-            }
+            core.setOutput("image", JSON.stringify(image));
             core.setOutput("v0523", refs.v0523);
             core.setOutput("v100", refs.v100);
             core.setOutput("hardware", hardware);
@@ -114,12 +124,12 @@ jobs:
       target_ref: ${{ needs.plan.outputs.v0523 }}
       model_filter: ${{ inputs.model_filter || '' }}
       hardware_filter: ${{ needs.plan.outputs.hardware }}
-      image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523) || '' }}
-      image_digest: ${{ inputs.image_digest || '' }}
+      image_tag: ${{ fromJSON(needs.plan.outputs.image).tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523) || '' }}
+      image_digest: ${{ fromJSON(needs.plan.outputs.image).digest }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
-      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ fromJSON(needs.plan.outputs.image).repo || secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
       PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}
       PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
@@ -137,13 +147,12 @@ jobs:
       target_ref: ${{ needs.plan.outputs.v100 }}
       model_filter: ${{ inputs.model_filter || '' }}
       hardware_filter: ${{ needs.plan.outputs.hardware }}
-      image_ref: ${{ inputs.image_ref || '' }}
-      image_tag: ${{ inputs.image_tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
-      image_digest: ${{ inputs.image_digest || '' }}
+      image_tag: ${{ fromJSON(needs.plan.outputs.image).tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
+      image_digest: ${{ fromJSON(needs.plan.outputs.image).digest }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
-      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ fromJSON(needs.plan.outputs.image).repo || secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
       PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}
       PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
