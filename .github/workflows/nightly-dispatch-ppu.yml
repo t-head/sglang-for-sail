@@ -35,6 +35,41 @@ on:
         description: 'Target hardware pool (zhenwu_m890 or zhenwu_810e; default: zhenwu_m890)'
         type: string
         default: 'zhenwu_m890'
+  # Manual Nightly Test runs use the same planner and release calls.
+  workflow_call:
+    inputs:
+      target_ref:
+        type: string
+      model_filter:
+        type: string
+      image_ref:
+        type: string
+      image_tag:
+        type: string
+      image_digest:
+        type: string
+      skip_wheel_build:
+        type: boolean
+      wheel_artifact_run_id:
+        type: string
+      hardware_filter:
+        type: string
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST:
+        required: false
+      PPU_CI_RECIPE_IMAGE_REPO:
+        required: false
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS:
+        required: false
+      # Nightly Test only passes the three runtime secrets above.
+      PPU_CI_NOTIFY_TARGETS_JSON:
+        required: false
+      PPU_CI_NOTIFY_WEBHOOK_URL:
+        required: false
+      PPU_CI_NOTIFY_SIGNING_SECRET:
+        required: false
+      PPU_CI_NOTIFY_ROSTER_JSON:
+        required: false
 
 permissions:
   actions: read
@@ -127,6 +162,7 @@ jobs:
       image_tag: ${{ fromJSON(needs.plan.outputs.image).tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V0523) || '' }}
       image_digest: ${{ fromJSON(needs.plan.outputs.image).digest }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
+      wheel_artifact_run_id: ${{ inputs.wheel_artifact_run_id || '' }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
       PPU_CI_RECIPE_IMAGE_REPO: ${{ fromJSON(needs.plan.outputs.image).repo || secrets.PPU_CI_RECIPE_IMAGE_REPO }}
@@ -150,6 +186,7 @@ jobs:
       image_tag: ${{ fromJSON(needs.plan.outputs.image).tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V100) || '' }}
       image_digest: ${{ fromJSON(needs.plan.outputs.image).digest }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
+      wheel_artifact_run_id: ${{ inputs.wheel_artifact_run_id || '' }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
       PPU_CI_RECIPE_IMAGE_REPO: ${{ fromJSON(needs.plan.outputs.image).repo || secrets.PPU_CI_RECIPE_IMAGE_REPO }}
