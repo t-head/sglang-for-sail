@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Optional
 
@@ -62,12 +61,16 @@ class DsparkDraftSampler:
         self._anchor_w2_stream = None
         if (
             is_sail()
-            and os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP", "1")
-            == "1"
+            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            and envs.SGLANG_DSPARK_ENABLE_MULTI_STREAM.get()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_ANCHOR_W2_OVERLAP.get()
         ):
             from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
 
-            if type(self.markov_head) is DSparkV4MarkovHead and self.markov_head._is_dsv41:
+            if (
+                type(self.markov_head) is DSparkV4MarkovHead
+                and self.markov_head._is_dsv41
+            ):
                 self._anchor_w2_stream = torch.cuda.Stream(device=device)
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
