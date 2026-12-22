@@ -20,10 +20,12 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils import is_gfx95_supported, is_sail
 
@@ -76,12 +78,10 @@ class RMSNorm(nn.Module):
 
 
 def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
-    req = forward_batch.req_pool_indices.to(torch.int64)
-    if forward_batch.forward_mode.is_decode():
-        return req
     if forward_batch.forward_mode.is_target_verify():
         layout = forward_batch.ragged_verify_layout
         if layout is not None:
+            req = forward_batch.req_pool_indices.to(torch.int64)
             # Tokens past qo_indptr[-1] take pool slot 0, like the padded rows of
             # a dense verify graph.
             rows = ragged_verify_token_rows(
@@ -89,9 +89,29 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
                 forward_batch.positions.shape[0] if num_tokens is None else num_tokens,
             )
             return torch.cat([req, req.new_zeros(1)])[rows]
-        return torch.repeat_interleave(
-            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
-        )
+        repeats = int(forward_batch.spec_info.draft_token_num)
+        if (
+            get_platform().is_sail
+            and get_platform().device_sm >= 89
+            and envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.get()
+            and forward_batch.req_pool_indices.is_cuda
+            and (
+                num_tokens is None
+                or num_tokens == forward_batch.req_pool_indices.numel() * repeats
+            )
+        ):
+            from sglang.kernels.ops.attention.dsv4.sail_verify_meta import (
+                sail_repeat_indices,
+            )
+
+            return sail_repeat_indices(
+                forward_batch.req_pool_indices, repeats, num_tokens
+            )
+        req = forward_batch.req_pool_indices.to(torch.int64)
+        return torch.repeat_interleave(req, repeats, output_size=num_tokens)
+    req = forward_batch.req_pool_indices.to(torch.int64)
+    if forward_batch.forward_mode.is_decode():
+        return req
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )

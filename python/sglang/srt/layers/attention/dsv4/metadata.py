@@ -197,6 +197,9 @@ class PagedIndexerMetadata:
     q_fp8_shape: Optional[torch.Size] = None
     q_dtype: Optional[torch.dtype] = None
     request_indices: Optional[torch.Tensor] = None
+    # SAIL: already-masked paged-MQA request indices (zero-length rows replaced by
+    # their dummy negative id) computed alongside compressed_seq_lens.
+    sail_schedule_indices: Optional[torch.Tensor] = None
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     build_paged_mqa_logits_metadata: bool = True
     deep_gemm_metadata: Any = field(init=False, repr=False)
@@ -253,6 +256,18 @@ class PagedIndexerMetadata:
                     head_dim *= 2  # Packed MXFP4 storage width -> logical D.
                     if self.request_indices is not None:
                         indices = self.request_indices[rows]
+                prepared_indices = None
+                if indices is not None and self.sail_schedule_indices is not None:
+                    prepared_indices = self.sail_schedule_indices[rows]
+                    chunk_start = rows.start or 0
+                    if chunk_start:
+                        # Prepared owners carry global dummy ids -(row + 1);
+                        # rebase them to chunk-local -(chunk_row + 1).
+                        prepared_indices = torch.where(
+                            prepared_indices < 0,
+                            prepared_indices + chunk_start,
+                            prepared_indices,
+                        )
                 return sail_paged_mqa_metadata(
                     self.compressed_seq_lens[rows],
                     self.compressed_page_size,
@@ -260,6 +275,7 @@ class PagedIndexerMetadata:
                     head_dim,
                     q_dtype,
                     indices,
+                    prepared_indices=prepared_indices,
                 )
 
             if self.rows_per_chunk is not None:
@@ -463,7 +479,7 @@ class PagedIndexerMetadata:
                 "deep_gemm_indices",
             ]
             assign_fields = ["nonpaged_plan"]
-        copy_fields += ["topk_metadata", "request_indices"]
+        copy_fields += ["topk_metadata", "request_indices", "sail_schedule_indices"]
         assign_fields += [
             "rows_per_chunk",
             "mqa_logits_budget_bytes",
