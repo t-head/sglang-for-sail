@@ -1,7 +1,8 @@
 """Packed PLA GDN parity, physical views, state writes and cold Graph fallback."""
 
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -89,6 +90,131 @@ def run(kernel, d, pool, **extra):
     "native PLA GDN regressions are validated on SAIL SM89",
 )
 class TestPLAPrefillNumerics(CustomTestCase):
+    def test_indexed_pool_matches_staged_across_continuations(self):
+        for hq, hv in ((4, 16), (16, 48)):
+            with self.subTest(hq=hq, hv=hv):
+                self._check_indexed_continuations(hq, hv)
+
+    def _check_indexed_continuations(self, hq, hv):
+        from pla.prefill import flashqla
+
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+        torch.manual_seed(45)
+        d = data(hq=hq, hv=hv)
+        d["slots"] = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
+        meta = ForwardMetadata(query_start_loc=d["cu"], mamba_cache_indices=d["slots"])
+        kernel = TritonGDNKernel()
+        for dtype in (torch.float32, torch.bfloat16):
+            staged = torch.randn(6, hv, 128, 128, device="cuda", dtype=dtype) * 0.02
+            staged[0].zero_()
+            direct = staged.clone()
+            with envs.SGLANG_SAIL_PLA_CUDA.override(True):
+                for _ in range(2):
+                    expected = run(kernel, d, staged)[0]
+                    with patch.object(
+                        flashqla,
+                        "gdn_prefill_packed_qkv_fwd",
+                        wraps=flashqla.gdn_prefill_packed_qkv_fwd,
+                    ) as native:
+                        actual = run(
+                            kernel,
+                            d,
+                            direct,
+                            req_pool_indices_cpu=torch.tensor([7, 1]),
+                            pla_prefill_metadata=meta,
+                        )[0]
+                    self.assertIs(native.call_args.kwargs["initial_state"], direct)
+                    self.assertIs(
+                        native.call_args.kwargs["initial_state_indices"], d["slots"]
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(direct, staged, rtol=0, atol=0)
+
+    def test_backend_exclusions_use_scratch_and_restore_the_full_pool(self):
+        from pla.prefill import flashqla
+
+        from sglang.srt.layers.attention.linear.gdn_backend import (
+            GDNAttnBackend,
+            GDNKernelDispatcher,
+        )
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        torch.manual_seed(46)
+        d = data()
+        d["slots"] = torch.tensor([4, 2], device="cuda", dtype=torch.int32)
+        initial = torch.randn(6, d["hv"], 128, 128, device="cuda") * 0.02
+        layer = SimpleNamespace(
+            layer_id=0,
+            num_q_heads=d["hq"],
+            num_k_heads=d["hq"],
+            num_v_heads=d["hv"],
+            head_q_dim=128,
+            head_k_dim=128,
+            head_v_dim=128,
+            A_log=d["A_log"],
+            dt_bias=d["dt_bias"],
+        )
+        backend = object.__new__(GDNAttnBackend)
+        backend.mis_metadata = None
+        backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
+        kernel = backend.kernel_dispatcher.extend_kernel = TritonGDNKernel()
+        backend._convolve_prefill = Mock(return_value=d["packed"])
+        # Force an outer staging pass for a pitched pool only.
+        backend._prefill_kernels_follow_slot_pitch = Mock(return_value=False)
+        with envs.SGLANG_SAIL_PLA_CUDA.override(True):
+            reference = initial.clone()
+            expected = run(kernel, d, reference)[0]
+            for case in ("missing_host", "mixed", "tbo", "staged"):
+                with self.subTest(case=case):
+                    batch = SimpleNamespace(
+                        forward_mode=ForwardMode.MIXED
+                        if case == "mixed"
+                        else ForwardMode.EXTEND,
+                        tbo_parent_token_range=(0, sum(d["lengths"]))
+                        if case == "tbo"
+                        else None,
+                        extend_seq_lens_cpu=d["lengths"],
+                    )
+                    if case != "missing_host":
+                        batch.req_pool_indices_cpu = torch.tensor([7, 1])
+                    meta = ForwardMetadata(
+                        query_start_loc=d["cu"], mamba_cache_indices=d["slots"]
+                    )
+                    backend.forward_metadata = meta
+                    pool = initial.clone()
+                    if case == "staged":
+                        pool = initial.new_empty(12, *initial.shape[1:])[::2].copy_(
+                            initial
+                        )
+                    backend.state_layer_cache = Mock(
+                        return_value=SimpleNamespace(
+                            conv=[initial.new_zeros(6, 1, 2)], temporal=pool
+                        )
+                    )
+                    with patch.object(
+                        flashqla,
+                        "gdn_prefill_packed_qkv_fwd",
+                        wraps=flashqla.gdn_prefill_packed_qkv_fwd,
+                    ) as native:
+                        actual = backend.forward_extend(
+                            layer, batch, d["packed"], d["a"], d["b"]
+                        )
+                    native.assert_called_once()
+                    args = native.call_args.kwargs
+                    self.assertEqual(args["initial_state"].shape[0], len(d["lengths"]))
+                    torch.testing.assert_close(
+                        args["initial_state_indices"],
+                        torch.arange(2, dtype=torch.int32, device="cuda"),
+                    )
+                    self.assertEqual(
+                        meta.prefill_state_staging is not None, case == "staged"
+                    )
+                    self.assertIsNone(meta.pla_prefill_host_offsets)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(pool, reference, rtol=0, atol=0)
+
     def test_packed_raw_gating_matches_triton_and_preserves_inputs(self):
         from pla.prefill import flashqla
 

@@ -1590,6 +1590,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 cache_indices=state_cache_indices,
                 query_start_loc=query_start_loc,
                 seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                req_pool_indices_cpu=getattr(
+                    forward_batch, "req_pool_indices_cpu", None
+                ),
+                pla_prefill_metadata=(
+                    forward_metadata
+                    if not needs_state_gather
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and forward_batch.tbo_parent_token_range is None
+                    else None
+                ),
                 num_state_checkpoints=forward_metadata.num_state_checkpoints,
                 needs_track_state=(
                     forward_metadata.has_mamba_track_mask
