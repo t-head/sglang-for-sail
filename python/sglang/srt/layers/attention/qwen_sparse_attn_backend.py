@@ -1825,17 +1825,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         cu_seqlens_q: Optional[torch.Tensor] = None,
         max_seqlen_q: int = 1,
         *,
+        packed_draft: bool = False,
         row_to_batch: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
-        Entries are physical KV-pool slots (the kernel reads one pool token
-        per entry and skips negative padding itself), so the K/V buffers are
-        presented with page size 1.  cache_seqlens carries the full per-request
-        length: the causal column bound then never cuts a front-packed valid
-        entry (the indexer's selection is causal by construction), for both
-        one-row decode and multi-row extend batches. With an explicit
-        row-to-request mapping, compact each query's slots independently.
+        Entries are physical slots with page size 1. For draft reuse,
+        each query has its own packed row and its own valid column count.
+        Multi-query extend retains request lengths for causal alignment.
+        With an explicit row-to-request mapping, compact each row separately.
         """
         flash_attn_with_kvcache = _resolve_ppu_fa3_qsa_with_kvcache()
         rows = topk_indices.shape[0]
@@ -1861,12 +1859,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Eager metadata owns the slot table; graph replay owns a persistent
         # request-pool mapping instead. Reuse both paths' row-length mask.
         slots = self._logical_to_physical(topk_indices, metadata).contiguous()
+        cache_seqlens = metadata.sequence_lengths
+        if packed_draft:
+            # Draft reuse returns a packed prefix. FA3 masks sparse columns
+            # by length, not by the physical slot stored in each column.
+            cache_seqlens = (slots >= 0).sum(dim=1, dtype=torch.int32)
         total_slots, num_kv_heads, head_dim = k_buffer.shape
         output = flash_attn_with_kvcache(
             q=q.contiguous(),
             k_cache=k_buffer.view(total_slots, 1, num_kv_heads, head_dim),
             v_cache=v_buffer.view(total_slots, 1, num_kv_heads, head_dim),
-            cache_seqlens=metadata.sequence_lengths,
+            cache_seqlens=cache_seqlens,
             page_table=slots.unsqueeze(1),
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
@@ -2641,6 +2644,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 cu_seqlens_q,
                 max_seqlen_q=1,
+                packed_draft=self.should_reuse_mtp_sparse_indices(forward_batch),
             )
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
