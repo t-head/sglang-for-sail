@@ -1119,7 +1119,7 @@ class TestQSATileLang(CustomTestCase):
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa
 
         k = torch.zeros(4, 1, 256, dtype=torch.bfloat16)
-        cache = NS(key=lambda: k, value=lambda: k)
+        cache = NS(view=NS(), key=lambda: k, value=lambda: k, kv=lambda: (k, k))
         backend = qsa.QwenSparseAttnBackend()
         backend.token_to_kv_pool = NS(layer_router=NS(read=lambda _: cache))
         backend._resolve_metadata = lambda _: NS()
