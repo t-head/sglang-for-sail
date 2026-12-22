@@ -31,14 +31,22 @@ deepgemm_prepare() {
     [[ "$RECIPE_NNODES" == 1 && "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
        "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ &&
        "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]] || return 0
-    scope=$(python3 -I -B "$_deepgemm_component/recipe_deepgemm_dispatch.py") || return 0
-    [[ -n "$scope" ]] || return 0
-    if [[ "$scope" == dispatch/* ]]; then
-        base_scope=$(python3 -I -B "$_deepgemm_component/recipe_deepgemm_dispatch.py" --protected-scope) || return 0
-        can_publish=true
-    elif [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true &&
-            "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]]; then
-        can_publish=true
+    local shared_mode=""
+    if [[ -n "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ]]; then
+        # All jobs, including protected pushes, are read-only consumers.
+        # The offline publisher has separate credentials and never sees PR output.
+        shared_mode=private
+        scope=""
+    else
+        scope=$(python3 -I -B "$_deepgemm_component/recipe_deepgemm_dispatch.py") || return 0
+        [[ -n "$scope" ]] || return 0
+        if [[ "$scope" == dispatch/* ]]; then
+            base_scope=$(python3 -I -B "$_deepgemm_component/recipe_deepgemm_dispatch.py" --protected-scope) || return 0
+            can_publish=true
+        elif [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_PROTECTED:-}" == true &&
+                "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]]; then
+            can_publish=true
+        fi
     fi
     case_path="${EXPECTED_IMAGE_DIGEST#sha256:}/$PPU_CI_BOARD/$RECIPE_PPU_COUNT/$MODEL_KEY"
     stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
@@ -51,20 +59,35 @@ deepgemm_prepare() {
         read -r -a case_ids <<< "$PPU_CI_LIGHT_PERF_CASE_IDS"
         case_path="light_perf/$case_path"
     fi
+    if [[ -n "$shared_mode" ]]; then
+        # Stage one verified snapshot per job. Workers copy it into separate JIT dirs.
+        mkdir -m 700 -- "$stage" || return 1
+        if python3 -I -B "$_deepgemm_component/deepgemm_snapshot.py" \
+            --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "${PPU_CI_DEEPGEMM_SDK:-}" \
+            --version "${PPU_CI_DEEPGEMM_VERSION:-}" --board "$PPU_CI_BOARD" \
+            "$stage/.shared" >&3; then
+            shared_mode=shared
+        fi
+    fi
     target="$root/.deepgemm-seeds-v2/$scope/$case_path"
     if [[ -n "$base_scope" ]]; then
         fallback="$root/.deepgemm-seeds-v2/$base_scope/$case_path"
     fi
     if [[ "$mode" == light_perf ]]; then
-        mkdir -m 700 -- "$stage" || return 1
+        [[ -n "$shared_mode" ]] || mkdir -m 700 -- "$stage" || return 1
         for case_id in "${case_ids[@]}"; do
             echo "DeepGEMM preparing case=$case_id" >&3
-            case_mode=$(_deepgemm_snapshot_mode "$target/$case_id" "${fallback:+$fallback/$case_id}" "$stage/$case_id" "$can_publish")
+            case_mode=$shared_mode
+            if [[ -z "$case_mode" ]]; then
+                case_mode=$(_deepgemm_snapshot_mode "$target/$case_id" "${fallback:+$fallback/$case_id}" "$stage/$case_id" "$can_publish")
+            fi
             mkdir -p -- "$stage/$case_id" || return 1
             printf '%s\n' "${case_mode:-private}" > "$stage/$case_id/MODE" || return 1
         done
         seed_mode=per_case
         if [[ "$can_publish" == true ]]; then publish=$target; fi
+    elif [[ -n "$shared_mode" ]]; then
+        seed_mode=$shared_mode
     else
         seed_mode=$(_deepgemm_snapshot_mode "$target" "$fallback" "$stage" "$can_publish")
         case "$seed_mode" in

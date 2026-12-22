@@ -1,0 +1,60 @@
+# Shared DeepGEMM snapshots for PPU recipes
+
+A trusted offline job can publish DeepGEMM kernels for multiple frameworks.
+Fast Sanity and Light Perf are read-only consumers in this mode. Leave
+`PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` unset to keep the existing per-branch cache.
+
+## Configure a reader
+
+Set these variables on the trusted Recipe runner for the pinned worker image.
+
+| Variable | Value |
+| --- | --- |
+| `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` | Absolute, canonical read-only mount of the snapshot store |
+| `PPU_CI_DEEPGEMM_SDK` | Complete `Release version` value from `hgcc --version` inside that image |
+| `PPU_CI_DEEPGEMM_VERSION` | Complete `importlib.metadata.version("deep-gemm")`, including the local build suffix |
+
+The runner already supplies `PPU_CI_BOARD`. Update the build values with the image.
+Use the same underlying store for vLLM SAIL and SGLang, even if the mount paths
+differ. Grant write access only to the offline publisher. Digests detect corruption.
+They cannot authenticate an untrusted writer.
+
+The runner resolves `v1/<sdk>/<deepgemm>/<board>/current`, verifies each file
+against the manifest and stages a copy once per eligible single-node job.
+Each case gets its own writable copy, including separate prefill and decode cases.
+DeepGEMM looks up its native keys and compiles missing kernels locally. A restored
+key count measures available kernels, not actual hits. Missing or invalid snapshots
+fall back to private JIT. Even protected pushes cannot publish in this mode.
+
+## Publish or roll back
+
+Run from the repository root with Python 3.10+ on a trusted host. Use a writable
+mount for the publisher. Point `TRUSTED_JIT_DIR` at the absolute JIT directory
+from a completed and independently validated warmup. Never ingest PR artifacts.
+The input must contain `cache/kernel.<name>.<32 lowercase hex digits>/` with
+`kernel.cu` and exactly one of `kernel.cubin` or `kernel.hgbin`.
+
+```bash
+umask 022
+publisher=(python3 -IB scripts/ci/ppu/deepgemm/publish_deepgemm_snapshot.py
+    --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "$PPU_CI_DEEPGEMM_SDK"
+    --version "$PPU_CI_DEEPGEMM_VERSION" --board "$PPU_CI_BOARD")
+"${publisher[@]}" --publish "$TRUSTED_JIT_DIR"
+# To roll back, select an existing revision printed by a previous publish.
+"${publisher[@]}" --rollback v000000000001
+```
+
+The filesystem must support exclusive directory creation across nodes, hard links,
+relative symlinks and atomic rename within one mount. Under the namespace lock,
+the writer merges new keys with the active revision. It hard-links unchanged
+files, rejects conflicting bytes for the same key, verifies the result, then
+atomically replaces `current` with a link to `snapshots/vNNNNNNNNNNNN`.
+Duplicate inputs leave the active revision unchanged. Treat published files as
+immutable. Editing a hard-linked file in place would change older revisions too.
+
+Publication keeps the latest three revisions and protects the active revision.
+Rollback verifies the target before switching. A subsequent publish extends the
+selected revision. Readers retry once on a filesystem error during copying, so
+they need no write access for leases. If a publisher dies, verify that no writer
+is active before removing its stale `.publishing` directory. Writers time out
+after 60 seconds and never steal a lock.

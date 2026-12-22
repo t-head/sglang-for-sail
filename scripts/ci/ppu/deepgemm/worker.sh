@@ -9,6 +9,9 @@ deepgemm_worker_prepare() {
     cache_export="$artifact_dir/deepgemm-cache-export${1:+/$1}"
     unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
+    if [[ "$seed_mode" == shared ]]; then
+        seed_stage="$source_dir/.ppu-deepgemm-seed/.shared"
+    fi
     if [[ -n "$seed_mode" ]]; then
         cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX") || return 1
         cleanup_dirs+=("$cache_work")
