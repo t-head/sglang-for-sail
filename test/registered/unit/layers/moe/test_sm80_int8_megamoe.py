@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 
 from sglang.srt.arg_groups import mega_moe_hook
+from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
 from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend, mega_moe_sm80
 from sglang.srt.layers.moe.fused_moe_triton import layer as layer_module
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
@@ -25,6 +26,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_exec,
     get_flags,
+    get_model,
     get_parallel,
     override_platform,
 )
@@ -795,7 +797,7 @@ class TestGlm5NextSm80Int8MegaMoe(CustomTestCase):
         # locations, so the checkpoint only fills the routed experts and the
         # replica slots must not be required by finish().
         owner, _ = self._model()
-        with get_flags().moe.override(in_speculative_scope=True):
+        with get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT)):
             experts = self._experts(num_experts=3)
         owner.model.layers[0].mlp.experts = experts
         self.assertTrue(experts.is_draft)
