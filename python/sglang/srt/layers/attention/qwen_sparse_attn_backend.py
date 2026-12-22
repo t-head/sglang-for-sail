@@ -1816,6 +1816,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         max_seqlen_q: int = 1,
         *,
         row_to_batch: Optional[torch.Tensor] = None,
+        num_splits: int = 0,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
@@ -1846,6 +1847,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 req_indices=metadata.row_req_pool_indices,
                 seq_lens=metadata.sequence_lengths,
                 flash_attn_with_kvcache=flash_attn_with_kvcache,
+                num_splits=0,
             ).reshape(rows, -1)
         # Logical token indices -> physical pool slots, one row per query row.
         # Eager metadata owns the slot table; graph replay owns a persistent
@@ -1862,7 +1864,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             max_seqlen_q=max_seqlen_q,
             softmax_scale=layer.scaling,
             causal=True,
-            num_splits=0,
+            num_splits=num_splits,
             pack_gqa=True,
             qsa_allow_aiu=False,
         )
@@ -2584,11 +2586,16 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cu_seqlens_q = torch.arange(
                     topk_indices.shape[0] + 1, dtype=torch.int32, device=q.device
                 )
-            if k_buffer.dtype == torch.float8_e4m3fn:
-                from sglang.kernels.ops.attention.qsa_flashattn import (
-                    sparse_qsa_flashattn,
-                )
+            from sglang.kernels.ops.attention.qsa_flashattn import (
+                qsa_flashattn_supported,
+                sparse_qsa_flashattn,
+            )
 
+            is_fp8 = k_buffer.dtype == torch.float8_e4m3fn
+            if is_fp8 or (
+                torch.cuda.get_device_capability(q.device) == (8, 9)
+                and qsa_flashattn_supported(q, k_buffer, v_buffer)
+            ):
                 if topk_indices.numel() == 0:
                     return q.new_zeros(
                         (q.shape[0], layer.tp_q_head_num * layer.head_dim)
@@ -2619,9 +2626,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                     seq_lens=metadata.sequence_lengths,
                     flash_attn_with_kvcache=_resolve_ppu_fa3_qsa_with_kvcache(),
                     cu_seqlens_q=cu_seqlens_q,
-                    dynamic_q_scale=True,
+                    dynamic_q_scale=is_fp8,
                 )
                 return output.reshape(q.shape[0], layer.tp_q_head_num * layer.head_dim)
+            num_splits = 0
+            if torch.cuda.get_device_capability(q.device) == (8, 9):
+                from sglang.kernels.ops.attention.qsa_flashattn import (
+                    recommended_num_splits,
+                )
+
+                num_splits = recommended_num_splits(
+                    topk_indices.shape[0],
+                    k_buffer.shape[1],
+                    topk_indices.shape[1],
+                    device=q.device,
+                    fp8=is_fp8,
+                )
             return self._forward_fa3_qsa_sparse(
                 q,
                 k_buffer,
@@ -2631,6 +2651,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 cu_seqlens_q,
                 max_seqlen_q=1,
+                num_splits=num_splits,
             )
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
