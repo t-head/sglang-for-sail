@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.overrides import resolution_result
@@ -79,6 +80,67 @@ class TestAttnDpSize(CustomTestCase):
             resolution_result(sharded, "mem_fraction_static"),
             resolution_result(unsharded, "mem_fraction_static"),
         )
+
+    def test_sail_small_dp_decode_has_one_aligned_bucket(self):
+        def resolve_graph(**kwargs):
+            args = self.resolve(tp_size=32, attn_dp_size=2, **kwargs)
+            self.assertEqual(
+                resolution_result(args, "max_running_requests"),
+                kwargs["max_running_requests"],
+            )
+            return resolution_result(args, "cuda_graph_config").decode
+
+        with patch("sglang.srt.arg_groups.memory_hook.get_platform") as platform:
+            platform.return_value.is_xpu = False
+            platform.return_value.is_sail = True
+            graph = resolve_graph(max_running_requests=16)
+            self.assertEqual(graph.max_bs, 16)
+            self.assertEqual([n for n in graph.bs if n % 16 == 0], [16])
+            self.assertEqual(resolve_graph(max_running_requests=64).max_bs, 32)
+            self.assertEqual(
+                resolve_graph(
+                    max_running_requests=16, cuda_graph_max_bs_decode=8
+                ).max_bs,
+                8,
+            )
+            self.assertEqual(
+                resolve_graph(max_running_requests=16, cuda_graph_bs_decode=[4, 8]).bs,
+                [4, 8],
+            )
+            platform.return_value.is_sail = False
+            self.assertEqual(resolve_graph(max_running_requests=16).max_bs, 8)
+
+    def test_sail_dp_capture_preserves_small_mamba_pool(self):
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+            get_batch_sizes_to_capture,
+        )
+
+        with patch("sglang.srt.arg_groups.memory_hook.get_platform") as platform:
+            platform.return_value.is_xpu = False
+            platform.return_value.is_sail = True
+            args = self.resolve(tp_size=32, attn_dp_size=2, max_running_requests=16)
+
+        # A separate state-cache cap leaves only two real request slots.
+        pool = SimpleNamespace(size=2)
+        model = SimpleNamespace(
+            req_to_token_pool=pool,
+            server_args=SimpleNamespace(dllm_algorithm=None),
+        )
+        with get_context().override_server_args(
+            tp_size=32,
+            attn_dp_size=2,
+            attn_cp_size=1,
+            enable_prefill_cp=False,
+            enable_cp_decode_attn_tp=False,
+            enable_torch_compile=False,
+            enable_two_batch_overlap=False,
+            cuda_graph_config=resolution_result(args, "cuda_graph_config"),
+        ):
+            capture, _ = get_batch_sizes_to_capture(
+                model, gathered_buffer_required=True
+            )
+        self.assertEqual(capture, [16])
+        self.assertEqual(pool.size, 2)
 
     def test_rejected_layouts(self):
         for fields, message in (
