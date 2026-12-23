@@ -549,5 +549,318 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         self.assertEqual(calls, {})
 
 
+class TestPLAStepFoldGate(unittest.TestCase):
+    def test_step_fold_contract(self):
+        from sglang.srt import runtime_context as ctx
+        from sglang.srt.mem_cache import memory_pool as mem
+
+        spec = SimpleNamespace(
+            speculative_algorithm="EAGLE",
+            speculative_adaptive=False,
+            speculative_num_draft_tokens=4,
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+        )
+        parallel = SimpleNamespace(
+            attn_tp_size=1, pp_size=1, tp_size=8, enable_cp_tp_group_sharing=False
+        )
+        memory = SimpleNamespace(
+            enable_page_major_kv_layout=False,
+            disable_radix_cache=True,
+            enable_unified_memory=False,
+            enable_hierarchical_cache=False,
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="fake",
+            enable_pd_role_switch=False,
+        )
+        params = SimpleNamespace(
+            is_kda=False,
+            dtype=SimpleNamespace(conv=torch.bfloat16, temporal=torch.bfloat16),
+            shape=SimpleNamespace(temporal=(48, 128, 128), num_k_heads_per_tp=16),
+        )
+
+        def eligible(slots=65536, rows=16384):
+            return mem.use_pla_gdn_step_fold(
+                params,
+                spec.speculative_num_draft_tokens,
+                1,
+                state_slots=slots,
+                replay_rows=rows,
+            )
+
+        switch = envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY
+        with (
+            patch.object(mem, "is_sail", return_value=True),
+            patch.object(gdn_mod, "is_sail", return_value=True),
+            patch.object(ctx, "get_parallel", return_value=parallel),
+            patch.object(mem, "get_parallel", return_value=parallel),
+            patch.object(ctx, "get_disagg", return_value=disagg),
+            patch.object(ctx, "get_memory", return_value=memory),
+            patch.object(ctx, "get_spec", return_value=spec),
+            patch.object(torch.cuda, "get_device_name", return_value="ZW-M890P"),
+            patch.object(
+                gdn_mod, "_load_step_fold_verify", return_value=Mock()
+            ) as load,
+            envs.SGLANG_SAIL_PLA_CUDA.override(True),
+            switch.override(True),
+        ):
+            for flag in (switch, envs.SGLANG_SAIL_PLA_CUDA):
+                with flag.override(False):
+                    self.assertFalse(eligible())
+            self.assertFalse(eligible(slots=65537))
+            self.assertFalse(eligible(rows=16385))
+            load.assert_not_called()
+            with patch.object(disagg, "disaggregation_transfer_backend", "mooncake"):
+                self.assertTrue(eligible())
+                with patch.object(disagg, "disaggregation_mode", "prefill"):
+                    self.assertFalse(eligible())
+            for steps, width in ((1, 2), (2, 3), (3, 4)):
+                spec.speculative_num_steps = steps
+                spec.speculative_num_draft_tokens = width
+                for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                    with patch.object(params.dtype, "temporal", dtype):
+                        self.assertTrue(eligible())
+                        load.assert_called_with(dtype)
+            for obj, key, value in (
+                (parallel, "attn_tp_size", 2),
+                (parallel, "pp_size", 2),
+                (parallel, "enable_cp_tp_group_sharing", True),
+                (params.dtype, "temporal", torch.float64),
+                (params.dtype, "conv", torch.float16),
+                (params.shape, "temporal", (48, 64, 128)),
+                (params.shape, "temporal", (48, 128, 64)),
+                (params.shape, "temporal", (24, 128, 128)),
+                (params.shape, "num_k_heads_per_tp", 8),
+                (params, "is_kda", True),
+                (spec, "speculative_num_steps", 2),
+                (spec, "speculative_num_draft_tokens", 5),
+                (spec, "speculative_eagle_topk", 2),
+                (spec, "speculative_adaptive", True),
+                (spec, "speculative_algorithm", "DFLASH"),
+                (disagg, "disaggregation_mode", "prefill"),
+                (disagg, "disaggregation_transfer_backend", "nixl"),
+                (disagg, "enable_pd_role_switch", True),
+                (memory, "disable_radix_cache", False),
+                (memory, "enable_unified_memory", True),
+                (memory, "enable_page_major_kv_layout", True),
+            ):
+                with self.subTest(key=key, value=value), patch.object(obj, key, value):
+                    self.assertFalse(eligible())
+            load.return_value = None
+            self.assertFalse(eligible())
+
+    def test_step_fold_wrapper_without_runtime_context(self):
+        from sglang.srt import runtime_context as ctx
+
+        launch = Mock()
+        with (
+            patch.object(ctx, "get_spec", side_effect=AssertionError),
+            patch.object(ctx, "get_parallel", side_effect=AssertionError),
+            patch.object(gdn_mod, "is_sail", return_value=True),
+            patch.object(gdn_mod, "_load_step_fold_verify", return_value=launch),
+            envs.SGLANG_SAIL_PLA_CUDA.override(True),
+            envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.override(True),
+        ):
+            self.assertIs(gdn_mod.pla_step_fold_verify(4, torch.bfloat16), launch)
+            self.assertIsNone(gdn_mod.pla_step_fold_verify(5, torch.bfloat16))
+
+    def test_materialize_only_requested_slots(self):
+        from sglang.srt.mem_cache.memory_pool import MambaPool
+
+        pool = MambaPool.__new__(MambaPool)
+        pool._pending_rows = torch.full((128,), -1, dtype=torch.int32)
+        pool._pending_rows[[0, 5, 23, 127]] = torch.tensor(
+            [4, 7, 2, 8], dtype=torch.int32
+        )
+        pool.mamba_cache = Mock()
+        pool.replayssm_spec_write_pos = pool.replayssm_cache_base = Mock()
+        pool.replayssm_is_flush = Mock()
+        with patch.object(gdn_mod, "commit_gdn_replayssm_circular") as commit:
+            pool.materialize_step_fold([])
+            commit.assert_not_called()
+            for indices, expected in (
+                ([5], {5: 7}),
+                ([23, -1, 23, 5, 128, 2**32], {23: 2}),
+                ([0, 0, -1], {0: 4}),
+                ([-1, 128, 23], {}),
+            ):
+                before = pool._pending_rows.clone()
+                pool.materialize_step_fold(indices)
+                args = commit.call_args.kwargs
+                slots = args["state_batch_indices"]
+                rows = args["replay_indices"]
+                self.assertEqual(slots.numel(), len(indices))
+                active = slots >= 0
+                self.assertEqual(active.sum().item(), len(expected))
+                self.assertEqual(
+                    dict(zip(slots[active].tolist(), rows[active].tolist())), expected
+                )
+                for slot in expected:
+                    before[slot] = -1
+                self.assertTrue(torch.equal(pool._pending_rows, before))
+
+            commit.side_effect = RuntimeError("commit failed")
+            with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                pool.materialize_step_fold([127])
+            self.assertEqual(pool._pending_rows[127].item(), 8)
+
+    def test_pd_rebind_invalidates_only_new_slots(self):
+        from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+        from sglang.srt.mem_cache.memory_pool import MambaPool
+
+        storage = StateStorage.empty("mamba")
+        storage.pool = object.__new__(MambaPool)
+        storage.pool.replayssm_write_pos = None
+        # Slot 1 is being recycled. Its old row 2 now belongs to slot 2.
+        storage.pool._pending_rows = torch.tensor([-1, 2, 2], dtype=torch.int32)
+        storage.slots = MambaSlotAllocator(2, "cpu")
+        table = SimpleNamespace(
+            device="cpu",
+            enable_mamba_extra_buffer=False,
+            req_index_to_mamba_index_mapping=torch.zeros(3, dtype=torch.int32),
+        )
+        fresh = SimpleNamespace(kv=SimpleNamespace(holds_mamba=False))
+        live = SimpleNamespace(
+            kv=SimpleNamespace(holds_mamba=True, mamba_pool_idx=torch.tensor(2))
+        )
+        storage.acquire(table, [fresh, live], [1, 2])
+        self.assertEqual(storage.pool._pending_rows.tolist(), [-1, -1, 2])
+        self.assertEqual(table.req_index_to_mamba_index_mapping.tolist(), [0, 1, 2])
+
+    def test_legacy_pla_does_not_opt_in(self):
+        for mod in (
+            None,
+            SimpleNamespace(),
+            SimpleNamespace(try_step_fold_verify=Mock()),
+        ):
+            with patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": mod}):
+                self.assertIsNone(gdn_mod._load_step_fold_verify.__wrapped__())
+
+    def test_pla_loader_error_falls_back_to_triton(self):
+        args = _make_verify_inputs()
+        with (
+            patch.object(gdn_mod, "is_sail", return_value=True),
+            envs.SGLANG_SAIL_PLA_CUDA.override(True),
+            patch.object(gdn_mod, "_launch_gdn_spec") as triton_verify,
+            patch.object(
+                gdn_mod.importlib, "import_module", side_effect=OSError("ABI")
+            ),
+        ):
+            cache = gdn_mod._get_pla_gdn_replayssm_module_cached
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
+            self.assertIsNone(gdn_mod._load_step_fold_verify.__wrapped__())
+            self.assertIs(gdn_mod.gdn_replayssm_spec_decode(**args), args["out"])
+            triton_verify.assert_called_once()
+
+    def test_fp32_pending_prefix_controls_cursor_policy(self):
+        scatter_mod = ModuleType("sglang.kernels.ops.mamba.mamba_state_scatter_triton")
+        scatter_mod.fused_conv_window_scatter_with_mask = Mock()
+        for fused in (False, True):
+            prepare = Mock()
+            pla = SimpleNamespace(prepare_step_fold_decays=prepare)
+            args = _make_after_verify_inputs(
+                fold_every_commit=False, max_spec_len=4, with_tracking=False
+            )
+            state = args["spec_state"]
+            state.temporal = state.temporal.float()
+            if fused:
+                state.replayssm_fold_decays = torch.zeros(2, 6, 48, 5)
+                state.replayssm_pending_rows = torch.full((6,), -1, dtype=torch.int32)
+            with (
+                self.subTest(fused=fused),
+                patch.dict(sys.modules, {scatter_mod.__name__: scatter_mod}),
+                patch.object(gdn_mod, "_pla_gdn_replayssm_module", return_value=None),
+                patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": pla}),
+                envs.SGLANG_SAIL_PLA_CUDA.override(True),
+                envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.override(True),
+                patch.object(gdn_mod, "commit_gdn_replayssm_spec") as cursors,
+                patch.object(gdn_mod, "commit_gdn_replayssm_circular") as commit,
+            ):
+                gdn_mod.commit_gdn_replayssm_after_verify(**args)
+                self.assertEqual(cursors.call_args.kwargs["fold_every_commit"], fused)
+                self.assertEqual(commit.call_count, int(not fused))
+                self.assertEqual(prepare.call_count, int(fused))
+
+    def test_requires_both_step_fold_operations(self):
+        launch = Mock()
+        mod = SimpleNamespace(
+            try_step_fold_verify=launch,
+            supports_step_fold_state=lambda dtype: dtype == torch.bfloat16,
+        )
+        with patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": mod}):
+            resolve = gdn_mod._load_step_fold_verify.__wrapped__
+            self.assertIsNone(resolve(torch.bfloat16))
+            mod.prepare_step_fold_decays = Mock()
+            self.assertIs(resolve(torch.bfloat16), launch)
+            self.assertIsNone(resolve(torch.float16))
+            self.assertIsNone(resolve(torch.float32))
+            mod.try_step_fold_verify = None
+            self.assertIsNone(resolve(torch.bfloat16))
+
+    def test_step_fold_projection_matches_native_verify(self):
+        for dtype, dot, projection in (
+            (torch.bfloat16, "tf32", None),
+            (torch.float16, "tf32", "bf16"),
+            (torch.float32, "tf32", "tf32"),
+            (torch.float32, "ieee", "ieee"),
+        ):
+            with self.subTest(dtype=dtype, dot=dot):
+                args = _make_verify_inputs(B=1, H=16, HV=48, state_dtype=dtype)
+                args.update(
+                    dot_precision=dot,
+                    fold_decays=torch.zeros((4, 48, 5)),
+                    fixed_verify_width=True,
+                )
+                launch = Mock(return_value=True)
+                with patch.object(gdn_mod, "pla_step_fold_verify", return_value=launch):
+                    out = gdn_mod.gdn_replayssm_spec_decode(**args)
+                self.assertIs(out, args["out"])
+                launch.assert_called_once()
+                self.assertEqual(
+                    launch.call_args.kwargs.get("projection_precision"), projection
+                )
+
+    def test_fixed_verify_offsets_and_native_fallback(self):
+        args = _make_verify_inputs(B=2, H=16, HV=48, state_dtype=torch.bfloat16)
+        args["fold_decays"] = torch.zeros((5, 48, 5))
+        launch = Mock(return_value=True)
+        mod = SimpleNamespace()
+        with (
+            patch.object(gdn_mod, "pla_step_fold_verify", return_value=launch),
+            patch.object(gdn_mod, "_pla_gdn_replayssm_module", return_value=mod),
+            patch.object(gdn_mod, "commit_gdn_replayssm_circular") as fold,
+            patch.object(gdn_mod, "_launch_gdn_spec") as native,
+        ):
+            gdn_mod.gdn_replayssm_spec_decode(**args, fixed_verify_width=True)
+            self.assertIs(launch.call_args.args[12], args["query_start_loc"])
+            mod.supports_fixed_step_fold = True
+            gdn_mod.gdn_replayssm_spec_decode(**args, fixed_verify_width=True)
+            self.assertIsNone(launch.call_args.args[12])
+            fold.assert_not_called()
+            # Equal row counts alone must not opt a ragged batch into fusion.
+            gdn_mod.gdn_replayssm_spec_decode(**args, fixed_verify_width=False)
+            self.assertEqual(launch.call_count, 2)
+            fold.assert_called_once()
+            self.assertIs(native.call_args.args[15], args["query_start_loc"])
+
+    def test_launch_error_is_not_retried(self):
+        args = _make_verify_inputs(B=1, H=16, HV=48, state_dtype=torch.bfloat16)
+        args["fold_decays"] = torch.zeros((4, 48, 5))
+        args["fixed_verify_width"] = True
+        launch = Mock(side_effect=RuntimeError("launch error"))
+        with (
+            patch.object(gdn_mod, "pla_step_fold_verify", return_value=launch),
+            patch.object(gdn_mod, "commit_gdn_replayssm_circular") as fallback,
+            self.assertRaisesRegex(RuntimeError, "launch error"),
+        ):
+            gdn_mod.gdn_replayssm_spec_decode(**args)
+        launch.assert_called_once()
+        fallback.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

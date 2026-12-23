@@ -129,6 +129,7 @@ def gdn_replayssm_spec_circular_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    BF16_PROJECTION: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -287,6 +288,9 @@ def gdn_replayssm_spec_circular_kernel(
         else:
             q_tile = q_precise.to(q.dtype.element_ty)
             k_tile = k_store_tile
+            if k_tile.dtype == tl.float32:
+                # Preserve BF16 Q rounding when the deferred FP32 ring falls back.
+                q_tile = q_tile.to(tl.float32)
 
         p_h0 = (
             h0
@@ -318,9 +322,15 @@ def gdn_replayssm_spec_circular_kernel(
             hw_q += tl.dot(sc_tile, qT, input_precision=DOT_PRECISION)
             hw_k += tl.dot(sc_tile, kT, input_precision=DOT_PRECISION)
         else:
+            if BF16_PROJECTION:
+                sc_tile = sc_tile.to(tl.bfloat16)
             sc_tile = sc_tile.to(k_tile.dtype)
-            hw_q += tl.dot(sc_tile, qT)
-            hw_k += tl.dot(sc_tile, kT)
+            if k_tile.dtype == tl.float32:
+                hw_q += tl.dot(sc_tile, qT, input_precision=DOT_PRECISION)
+                hw_k += tl.dot(sc_tile, kT, input_precision=DOT_PRECISION)
+            else:
+                hw_q += tl.dot(sc_tile, qT)
+                hw_k += tl.dot(sc_tile, kT)
             if STORE_K_RESIDUAL:
                 hw_k += tl.dot(sc_tile, k_residual_T)
 
@@ -685,6 +695,8 @@ def gdn_replayssm_compact_commit_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    fold_decays=None,
+    FOLD_LAYER_STRIDE: tl.constexpr = 0,
 ):
     """Materialize the checkpoint directly from compact ReplaySSM D/K/G."""
     i_v = tl.program_id(0)
@@ -779,23 +791,40 @@ def gdn_replayssm_compact_commit_kernel(
 
     if fold_active:
         active_mask = o_t < n_history
-        active_g = tl.where(active_mask, gates, 0.0)
-        active_prefix = tl.cumsum(active_g, axis=0)
-        active_total = tl.sum(active_g, axis=0)
-        active_decay = tl.where(active_mask, tl.exp(active_total - active_prefix), 0.0)
+        if fold_decays is not None:
+            # PLA prepared [H decay, update 0..3] in logical acceptance order.
+            # Subtracting rounded gate prefixes here can lose a whole update.
+            factors = (
+                fold_decays + i_layer * FOLD_LAYER_STRIDE + (replay_idx * HV + i_hv) * 5
+            )
+            state_decay = tl.load(factors)
+            active_decay = tl.load(
+                factors + 1 + o_t, mask=active_mask & (o_t < 4), other=0.0
+            )
+        else:
+            active_g = tl.where(active_mask, gates, 0.0)
+            active_prefix = tl.cumsum(active_g, axis=0)
+            active_total = tl.sum(active_g, axis=0)
+            state_decay = tl.exp(active_total)
+            active_decay = tl.where(
+                active_mask, tl.exp(active_total - active_prefix), 0.0
+            )
         active_updates = updates * active_decay[:, None]
         active_hi = active_updates.to(k_cache.dtype.element_ty)
         active_lo = (active_updates - active_hi.to(tl.float32)).to(
             k_cache.dtype.element_ty
         )
-        active_delta = tl.dot(tl.trans(keys), active_hi)
-        active_delta += tl.dot(tl.trans(keys), active_lo)
+        if keys.dtype == tl.float32 and not HAS_RESIDUAL:
+            active_delta = tl.dot(tl.trans(keys), active_hi, input_precision="ieee")
+        else:
+            active_delta = tl.dot(tl.trans(keys), active_hi)
+            active_delta += tl.dot(tl.trans(keys), active_lo)
         if HAS_RESIDUAL:
             active_delta += tl.dot(tl.trans(key_residual), active_hi)
             active_delta += tl.dot(tl.trans(key_residual), active_lo)
         tl.store(
             p_h0,
-            (old_state * tl.exp(active_total) + active_delta).to(p_h0.dtype.element_ty),
+            (old_state * state_decay + active_delta).to(p_h0.dtype.element_ty),
             mask=mask_v[None, :],
         )
 
@@ -995,6 +1024,7 @@ def _launch_gdn_spec(
     bs_min,
     null_block_id,
     dot_precision,
+    bf16_projection=False,
 ):
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
@@ -1085,6 +1115,7 @@ def _launch_gdn_spec(
         IS_FLUSH=is_flush_kernel,
         NULL_BLOCK_ID=null_block_id,
         DOT_PRECISION=dot_precision,
+        BF16_PROJECTION=bf16_projection,
         num_warps=num_warps,
         num_stages=num_stages,
         STRIDE_WP=write_pos.stride(0),
@@ -1179,7 +1210,7 @@ def _get_pla_gdn_replayssm_module_cached(is_sail_device: bool, use_pla_cuda: boo
         return None
     try:
         mod = importlib.import_module("pla.decode.gdn_replayssm_sglang")
-    except ImportError:
+    except (ImportError, OSError):
         print_info_once(
             "PPU PLA module pla.decode.gdn_replayssm_sglang is unavailable; "
             "using the Triton GDN ReplaySSM kernel."
@@ -1200,6 +1231,37 @@ def _pla_gdn_replayssm_module():
     return _get_pla_gdn_replayssm_module_cached(
         is_sail(), envs.SGLANG_SAIL_PLA_CUDA.get()
     )
+
+
+@functools.lru_cache(maxsize=3)
+def _load_step_fold_verify(state_dtype=torch.bfloat16):
+    try:
+        mod = importlib.import_module("pla.decode.gdn_replayssm_sglang")
+    except (ImportError, OSError):
+        return None
+    # Allocate a deferred pool only when both halves of the protocol are present.
+    supports = getattr(mod, "supports_step_fold_state", None)
+    if not (
+        callable(supports)
+        and supports(state_dtype)
+        and callable(getattr(mod, "prepare_step_fold_decays", None))
+    ):
+        return None
+    launch = getattr(mod, "try_step_fold_verify", None)
+    return launch if callable(launch) else None
+
+
+def pla_step_fold_verify(width, state_dtype):
+    """Check explicit VERIFY inputs and the installed PLA capability."""
+    if not (
+        envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.get()
+        and envs.SGLANG_SAIL_PLA_CUDA.get()
+        and is_sail()
+        and width in (2, 3, 4)
+        and state_dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return None
+    return _load_step_fold_verify(state_dtype)
 
 
 def gdn_replayssm_spec_decode(
@@ -1241,6 +1303,8 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
+    fold_decays: torch.Tensor | None = None,
+    fixed_verify_width: bool = False,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1263,7 +1327,96 @@ def gdn_replayssm_spec_decode(
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
             raise ValueError("raw replay buffers are required for exact-fold launch")
 
-    pla_mod = _pla_gdn_replayssm_module()
+    # SRT passes decays only for a pool eligible for deferred Step Fold.
+    if fold_decays is not None:
+        if launch_mode != "verify" or null_block_id != -1:
+            raise ValueError("Pending Step Fold requires SGLang target VERIFY")
+        # Padded ragged batches can have the same row count as fixed VERIFY.
+        step_fold = pla_step_fold_verify(max_spec_len, checkpoint_state.dtype)
+        offsets = query_start_loc
+        if fixed_verify_width and getattr(
+            _pla_gdn_replayssm_module(), "supports_fixed_step_fold", False
+        ):
+            offsets = None
+        # Match native VERIFY with a BF16 residual ring, including the FP16
+        # checkpoint projection.
+        projection = {}
+        if checkpoint_state.dtype == torch.float16:
+            projection["projection_precision"] = "bf16"
+        elif checkpoint_state.dtype == torch.float32:
+            projection["projection_precision"] = dot_precision
+        if (
+            step_fold is not None
+            and fixed_verify_width
+            and q.shape[0] == ssm_state_indices.shape[0] * max_spec_len
+            and use_qk_l2norm_in_kernel
+            and max_cache_len == 16
+            and rawv_cache is None
+            and rawk_cache is None
+            and beta_cache is None
+            and step_fold(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                out,
+                checkpoint_state,
+                d_cache,
+                k_cache,
+                g_cache,
+                offsets,
+                ssm_state_indices.int(),
+                replay_indices.int(),
+                write_pos,
+                cache_base,
+                is_flush,
+                fold_decays,
+                scale,
+                spec_len=max_spec_len,
+                **projection,
+            )
+        ):
+            print_info_once("USE PPU SAIL CUDA PLA kernel: GDN Step Fold + VERIFY")
+            return out
+
+        print_info_once(
+            "GDN Step Fold declined before launch. Materializing H before VERIFY."
+        )
+        if checkpoint_state.dtype != torch.float32:
+            dot_precision = "ieee"
+        # PLA declined before launch. Fold just this layer before ordinary
+        # VERIFY. All layers still need the same cursors until sampling.
+        write_pos, cache_base, is_flush = (
+            write_pos.clone(),
+            cache_base.clone(),
+            is_flush.clone(),
+        )
+        commit_gdn_replayssm_circular(
+            checkpoint_state=checkpoint_state.unsqueeze(0),
+            d_cache=d_cache.unsqueeze(0),
+            k_cache=k_cache.unsqueeze(0),
+            g_cache=g_cache.unsqueeze(0),
+            d_residual_cache=rawv_cache,
+            k_residual_cache=rawk_cache,
+            state_batch_indices=ssm_state_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            accept_lens=torch.zeros_like(ssm_state_indices),
+            null_block_id=null_block_id,
+            fold_decays=fold_decays.unsqueeze(0),
+        )
+
+    # Native PLA infers projection precision from the ring dtype. The compact
+    # FP32 ring needs an explicit BF16 projection for FP16 H in the fallback.
+    bf16_projection = (
+        fold_decays is not None and checkpoint_state.dtype == torch.float16
+    )
+    pla_mod = None if bf16_projection else _pla_gdn_replayssm_module()
     if pla_mod is not None:
         key_dim = q.shape[-1]
         steps = triton.next_power_of_2(max(1, max_spec_len))
@@ -1407,6 +1560,7 @@ def gdn_replayssm_spec_decode(
             bs_min,
             null_block_id,
             dot_precision,
+            bf16_projection=bf16_projection,
         )
     if launch_mode in ("both", "flush"):
         _launch_gdn_spec(
@@ -1544,6 +1698,7 @@ def commit_gdn_replayssm_circular(
     mamba_track_indices: torch.Tensor | None = None,
     mamba_steps_to_track: torch.Tensor | None = None,
     null_block_id: int = -1,
+    fold_decays: torch.Tensor | None = None,
 ) -> None:
     """Materialize circular history only for capacity and track rows.
 
@@ -1552,7 +1707,15 @@ def commit_gdn_replayssm_circular(
     the exact state at the requested accepted step without disturbing the active
     checkpoint.
     """
-    pla_mod = _pla_gdn_replayssm_module()
+    # Ordinary PLA commit has no input for the prepared per-step factors.
+    if fold_decays is not None and (
+        fold_decays.shape != (*g_cache.shape[:-1], 5)
+        or fold_decays.dtype != torch.float32
+        or fold_decays.device != checkpoint_state.device
+        or not fold_decays.is_contiguous()
+    ):
+        raise ValueError("Expected contiguous FP32 fold_decays [layers, rows, HV, 5]")
+    pla_mod = _pla_gdn_replayssm_module() if fold_decays is None else None
     if pla_mod is not None:
         key_dim = checkpoint_state.shape[-1]
         max_cache_len = d_cache.shape[-2]
@@ -1650,6 +1813,8 @@ def commit_gdn_replayssm_circular(
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
         HAS_RESIDUAL=has_residual,
+        fold_decays=fold_decays,
+        FOLD_LAYER_STRIDE=fold_decays.stride(0) if fold_decays is not None else 0,
         num_warps=4,
         num_stages=2,
         STRIDE_WP=write_pos.stride(0),
@@ -1700,7 +1865,17 @@ def commit_gdn_replayssm_after_verify(
     ``temporal``, and rolls back the conv state. Rejected drafts are never
     read: the next verify overwrites them.
     """
-    pla_mod = _pla_gdn_replayssm_module()
+    decays = getattr(spec_state, "replayssm_fold_decays", None)
+    defer_fold = (
+        decays is not None
+        and mamba_track_indices is None
+        and envs.SGLANG_SAIL_PLA_CUDA.get()
+        and envs.SGLANG_SAIL_GDN_REPLAYSSM_FUSE_FOLD_INTO_VERIFY.get()
+    )
+    # Upstream FP32 normally defers materialization until the ring is full.
+    # A Step Fold pool always owns exactly the latest accepted prefix.
+    fold_every_commit = fold_every_commit or decays is not None
+    pla_mod = None if defer_fold else _pla_gdn_replayssm_module()
     if pla_mod is not None:
         key_dim = spec_state.temporal.shape[-1]
         max_cache_len = spec_state.replayssm_d.shape[-2]
@@ -1760,25 +1935,38 @@ def commit_gdn_replayssm_after_verify(
         fold_every_commit=fold_every_commit,
         null_block_id=null_block_id,
     )
-    # Capacity rows fold all layers in one launch; track rows snapshot the
-    # exact crossing state without disturbing the active circular history.
-    commit_gdn_replayssm_circular(
-        checkpoint_state=spec_state.temporal,
-        d_cache=spec_state.replayssm_d,
-        k_cache=spec_state.replayssm_k,
-        g_cache=spec_state.replayssm_g,
-        d_residual_cache=spec_state.replayssm_rawv,
-        k_residual_cache=spec_state.replayssm_rawk,
-        state_batch_indices=state_batch_indices,
-        replay_indices=replay_indices,
-        write_pos=write_pos,
-        cache_base=cache_base,
-        is_flush=is_flush,
-        accept_lens=accept_lens,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-    )
+    if defer_fold:
+        from pla.decode.gdn_replayssm_sglang import prepare_step_fold_decays
+
+        prepare_step_fold_decays(
+            spec_state.replayssm_g,
+            decays,
+            spec_state.replayssm_pending_rows,
+            state_batch_indices,
+            replay_indices,
+            write_pos,
+            cache_base,
+        )
+    else:
+        # Capacity rows fold all layers in one launch; track rows snapshot the
+        # exact crossing state without disturbing the active circular history.
+        commit_gdn_replayssm_circular(
+            checkpoint_state=spec_state.temporal,
+            d_cache=spec_state.replayssm_d,
+            k_cache=spec_state.replayssm_k,
+            g_cache=spec_state.replayssm_g,
+            d_residual_cache=spec_state.replayssm_rawv,
+            k_residual_cache=spec_state.replayssm_rawk,
+            state_batch_indices=state_batch_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            accept_lens=accept_lens,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+        )
     # Roll back the active conv state and snapshot its interval-crossing window.
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
