@@ -979,8 +979,8 @@ def _num_idx_heads_after_tp(sparse_cfg, attn_tp_size: int) -> int:
 
 def _sail_msa_bool_with_arch_default(name: str, sm_default: bool) -> bool:
     """Return explicit env value if set, otherwise the architecture default."""
-    option = getattr(envs, name)
-    return option.get() if option.is_set() else sm_default
+    value = getattr(envs, name).get()
+    return sm_default if value is None else value
 
 
 def _ragged_verify_compact(speculative_algorithm) -> bool:
@@ -1048,6 +1048,13 @@ def _msa_ppu_config_reason(
         return "non-disable-value sparse layers exist (MSA produces no idx_o)"
     if main_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         return "main KV dtype must be bf16 or fp8_e4m3"
+    # Direct FP8 attention needs matching FP8 Q/K/V and a PPU0015 kernel.
+    if (
+        sm < 89
+        and main_dtype == torch.float8_e4m3fn
+        and envs.SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND.get()
+    ):
+        return "SAIL direct attention with FP8 main KV requires SM89+"
     if model_dtype != torch.bfloat16:
         return "SAIL MSA requires bf16 model Q"
     if _aligned_max_k_tiles(max_context_len) >= _MAX_TOPK_SELECT_K_TILES:

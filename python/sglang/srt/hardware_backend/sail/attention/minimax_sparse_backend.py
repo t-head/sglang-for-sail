@@ -15,21 +15,12 @@ from sglang.srt.hardware_backend.sail.attention.msa_jit import (
 from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
     MiniMaxBF16SparseAttnBackend,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
-
-
-def requires_eager_msa_prefill(backend) -> bool:
-    """Only BF16 index caches can use the captured Triton prefill fallback."""
-    # Resolve two-batch overlap before inspecting the MiniMax hybrid wrapper.
-    backend = backend.resolve(ForwardMode.EXTEND)
-    sparse = getattr(backend, "sparse", backend)
-    return isinstance(sparse, SailMiniMaxSparseAttnBackend) and sparse._fp8_index
 
 
 class SailMiniMaxSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
@@ -70,6 +61,11 @@ class SailMiniMaxSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         else:
             self._check_triton_fallback(reason)
             logger.info("SAIL MSA disabled (%s), using Triton", reason)
+
+    @property
+    def requires_eager_prefill(self) -> bool:
+        # Captured prefill falls back to Triton, which cannot read FP8 index K.
+        return self._fp8_index
 
     def _check_triton_fallback(self, reason: str):
         if self._fp8_index:

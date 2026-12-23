@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for MiniMax-M3's direct-NHD SAIL MSA path."""
 
-import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -59,7 +58,7 @@ class _MsaGateFixture(CustomTestCase):
         sm=89,
         msa_enabled=True,
         api_available=True,
-        indexer_fp8="1",
+        indexer_fp8=True,
         attend=True,
         speculative=None,
         eagle_topk=None,
@@ -120,19 +119,16 @@ class _MsaGateFixture(CustomTestCase):
                 "sglang.srt.mem_cache.memory_pool.current_platform.is_sail",
                 return_value=True,
             ),
-            mock.patch.dict(
-                os.environ,
-                {
-                    "SGLANG_SAIL_MINIMAX_M3_MSA": str(int(msa_enabled)),
-                    "SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8": indexer_fp8,
-                    "SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16": "1",
-                    "SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND": str(int(attend)),
-                },
-            ),
+            envs.SGLANG_SAIL_MINIMAX_M3_MSA.override(msa_enabled),
+            envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8.override(indexer_fp8),
+            envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16.override(None),
+            envs.SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND.override(attend),
         ):
-            if indexer_fp8 == "":
-                os.environ.pop("SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8")
-                os.environ.pop("SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16")
+            if indexer_fp8 is None:
+                envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8.clear()
+                envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16.clear()
+            if msa_enabled is None:
+                envs.SGLANG_SAIL_MINIMAX_M3_MSA.clear()
             index_dtype = get_minimax_sparse_index_dtype(
                 fp8_attn_gemm=fp8_attn_gemm,
                 kv_cache_dtype=main_dtype,
@@ -225,7 +221,7 @@ class _MsaGateFixture(CustomTestCase):
                     main_pool_cls=partial(MHATokenToKVPool, enable_alt_stream=False),
                 ),
             ),
-            mock.patch.dict(os.environ, {"SGLANG_USE_HND_KVCACHE": "0"}),
+            envs.SGLANG_USE_HND_KVCACHE.override(False),
         ):
             pool = kvc._build_minimax_sparse_kv_pool(max_total_num_tokens=PAGE)
         cell_bytes = DefaultPoolConfigurator(kvc)._cell_size
@@ -241,7 +237,9 @@ class TestSailMsaGate(_MsaGateFixture):
         for sm in (80, 89):
             with self.subTest(sm=sm):
                 dtype, backend, reason = self._evaluate(
-                    sm=sm, indexer_fp8="", main_dtype=torch.float8_e4m3fn
+                    sm=sm,
+                    indexer_fp8=None,
+                    main_dtype=torch.float8_e4m3fn if sm >= 89 else torch.bfloat16,
                 )
                 self.assertIsNone(reason)
                 self.assertTrue(backend._ppu_msa_attend)
@@ -255,6 +253,29 @@ class TestSailMsaGate(_MsaGateFixture):
                     torch.bfloat16 if sm >= 89 else torch.float32,
                 )
 
+    def test_sm80_fp8_main_kv_requires_triton_attention(self):
+        for fp8 in (None, True):
+            dtype, _, reason = self._evaluate(
+                sm=80, main_dtype=torch.float8_e4m3fn, indexer_fp8=fp8
+            )
+            self.assertEqual(dtype, torch.bfloat16)
+            self.assertIn("FP8 main KV", reason or "")
+        _, backend, reason = self._evaluate(
+            sm=80, main_dtype=torch.float8_e4m3fn, indexer_fp8=None, attend=False
+        )
+        self.assertIsNone(reason)
+        self.assertFalse(backend._ppu_msa_attend)
+
+    def test_sail_msa_switch_is_independent_of_sm100(self):
+        with envs.SGLANG_DISABLE_MSA.override(True):
+            dtype, _, reason = self._evaluate(msa_enabled=None, indexer_fp8=None)
+            self.assertIsNone(reason)
+            self.assertEqual(dtype, torch.float8_e4m3fn)
+        with envs.SGLANG_DISABLE_MSA.override(False):
+            dtype, _, reason = self._evaluate(msa_enabled=False)
+            self.assertIsNotNone(reason)
+            self.assertEqual(dtype, torch.bfloat16)
+
     def test_padded_graph_capacity(self):
         for tbo, expected in ((False, 5), (True, 6)):
             _, backend, reason = self._evaluate(tbo=tbo)
@@ -263,7 +284,7 @@ class TestSailMsaGate(_MsaGateFixture):
 
     def test_tree_verify_rejected_before_index_allocation(self):
         for algo in ("EAGLE", "EAGLE3", "NGRAM", "STANDALONE", "UNO"):
-            for fp8 in ("0", "1"):
+            for fp8 in (False, True):
                 with self.assertRaisesRegex(ValueError, "linear verification"):
                     self._evaluate(speculative=algo, eagle_topk=2, indexer_fp8=fp8)
             self.assertIsNone(self._evaluate(speculative=algo, eagle_topk=1)[2])
@@ -281,7 +302,6 @@ class TestSailMsaIndexerFp8Allocation(_MsaGateFixture):
     def test_allocation_and_backend_share_gate(self):
         for options in (
             {"page_size": 1, "main_dtype": torch.float8_e4m3fn, "fp8_attn_gemm": True},
-            {"msa_enabled": False},
             {"sm": 79},
             {"api_available": False},
             # The allocator adds decode headroom beyond the last legal tile.
@@ -357,13 +377,13 @@ class TestSailMsaIndexerFp8Allocation(_MsaGateFixture):
                 self.assertEqual(dtype, expected)
 
     def test_indexer_disabled_keeps_bf16_and_backend_usable(self):
-        dtype, _, reason = self._evaluate(indexer_fp8="0")
+        dtype, _, reason = self._evaluate(indexer_fp8=False)
         self.assertEqual(dtype, torch.bfloat16)
         self.assertIsNone(reason)
 
     def test_compact_ragged_verify_blocks_fp8_indexer(self):
         self.assertIsNone(self._evaluate(speculative="DSPARK")[2])
-        with mock.patch.dict(os.environ, {"SGLANG_RAGGED_VERIFY_MODE": "compact"}):
+        with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
             dtype, _, reason = self._evaluate(speculative="DSPARK")
         self.assertIsNotNone(reason)
         self.assertEqual(dtype, torch.bfloat16)
@@ -373,7 +393,7 @@ class TestSailMsaIndexerFp8Allocation(_MsaGateFixture):
         for options in (
             {},
             {"page_size": 1},
-            {"indexer_fp8": "0"},
+            {"indexer_fp8": False},
             {"main_dtype": torch.float8_e4m3fn},
         ):
             with self.subTest(options=options):
@@ -550,19 +570,33 @@ class TestSailMiniMaxBackend(CustomTestCase):
             batch.seq_lens.add_(1)
 
     def test_fp8_never_falls_back_to_triton(self):
-        from sglang.srt.hardware_backend.sail.attention.minimax_sparse_backend import (
-            requires_eager_msa_prefill,
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import (
+            MiniMaxHybridAttnBackend,
         )
+        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+        from sglang.srt.runtime_context import get_context
 
-        backend = make_sail_msa_backend(fp8_index=True)
-        self.assertEqual(backend._ppu_msa_score_dtype, torch.bfloat16)
-        wrapped = SimpleNamespace(resolve=lambda mode: SimpleNamespace(sparse=backend))
-        self.assertTrue(requires_eager_msa_prefill(wrapped))
+        fp8 = make_sail_msa_backend(fp8_index=True)
+        bf16 = make_sail_msa_backend()
+        self.assertEqual(fp8._ppu_msa_score_dtype, torch.bfloat16)
         with self.assertRaisesRegex(RuntimeError, "FP8 index-K"):
-            backend._can_run_msa(None, "fp8")
-        backend = make_sail_msa_backend()
-        self.assertFalse(requires_eager_msa_prefill(wrapped))
-        self.assertFalse(backend._can_run_msa(None, "fp8"))
+            fp8._can_run_msa(None, "fp8")
+        self.assertFalse(bf16._can_run_msa(None, "fp8"))
+
+        runner = SimpleNamespace(
+            kv_cache_dtype=torch.bfloat16,
+            token_to_kv_pool=None,
+            req_to_token_pool=None,
+            runner_ids=None,
+        )
+        with get_context().override_server_args(speculative_attention_mode="decode"):
+            for prefill, decode in ((fp8, bf16), (bf16, fp8)):
+                hybrid = MiniMaxHybridAttnBackend(AttentionBackend(), prefill, [1])
+                backend = HybridAttnBackend(runner, hybrid, decode)
+                wrapped = TboAttnBackend(backend, [])
+                self.assertEqual(wrapped.requires_eager_prefill, prefill is fp8)
 
     def test_padded_prefill_keeps_only_real_output_rows(self):
         from sglang.srt.hardware_backend.sail.attention import msa
