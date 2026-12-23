@@ -20,11 +20,10 @@ from typing import (
     Union,
 )
 
+import sglang.srt.models.deepseek_v2 as deepseek_v2
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-import sglang.srt.models.deepseek_v2 as deepseek_v2
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
     fused_q_norm_rope,
@@ -384,7 +383,6 @@ def _flashinfer_hc_pre(
     sinkhorn_iters: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     from flashinfer.mhc import mhc_pre_big_fuse
-
     from sglang.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
 
     num_tokens, hc_mult, hidden_size = x.shape
@@ -1796,6 +1794,23 @@ class MQALayer(MqaAttentionBase):
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        if (
+            _is_sail
+            and out is None
+            and (
+                envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
+                or envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get()
+            )
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import try_project_native
+
+            fused = try_project_native(self, o_fp8, o_s, *self.mega_wo_a)
+            if fused is not None:
+                return fused
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows,
@@ -3352,6 +3367,21 @@ class MQALayer(MqaAttentionBase):
                     o_fp8, o_s = sglang_per_token_quant_fp8(
                         o.reshape(T * G, D).contiguous()
                     )
+                    if envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get() and (
+                        forward_batch.forward_mode.is_decode()
+                        or forward_batch.forward_mode.is_target_verify()
+                    ):
+                        from sglang.srt.layers.ppu_dsv41_output_projection import try_project
+
+                        fused = try_project(
+                            self,
+                            o_fp8.view(T, G, D),
+                            o_s.view(T, G),
+                            wo_a_weight_3d,
+                            wo_a_scale,
+                        )
+                        if fused is not None:
+                            return fused
                     output = torch.empty(T, G, R, device=o.device, dtype=torch.bfloat16)
                     deep_gemm.fp8_einsum(
                         "bhr,hdr->bhd",
@@ -3480,6 +3510,15 @@ class MQALayer(MqaAttentionBase):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
+        if _is_sail and (
+            envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_WV_O.get()
+            or envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.get()
+        ):
+            from sglang.srt.layers.ppu_dsv41_deepgemm_wv_o import ProjectedOutput
+
+            if isinstance(o, ProjectedOutput):
+                assert self.attn_tp_size == 1
+                return o.tensor
         defer_all_reduce = defer_all_reduce and (
             self.attn_tp_size > 1
             and (
@@ -6441,6 +6480,8 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    on_pair: Optional[Callable[[str, torch.Tensor, torch.Tensor], None]] = None,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     pending: dict[str, dict[str, torch.Tensor]] = {}
     emitted = False
@@ -6453,6 +6494,8 @@ def _dequant_fp8_wo_a_streaming(
             if scale is not None:
                 pending.pop(prefix, None)
                 emitted = True
+                if on_pair is not None:
+                    on_pair(name, tensor, scale)
                 yield name, _dequant(tensor, scale)
             else:
                 bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
@@ -6473,6 +6516,8 @@ def _dequant_fp8_wo_a_streaming(
             if weight is not None:
                 pending.pop(prefix, None)
                 emitted = True
+                if on_pair is not None:
+                    on_pair(prefix + ".weight", weight, tensor)
                 yield prefix + ".weight", _dequant(weight, tensor)
             else:
                 bucket["scale"] = _clone_if_runai_streamed_tensor(tensor)
