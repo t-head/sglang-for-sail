@@ -1,0 +1,56 @@
+name: PPU Review Shadow
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  # The setup PR can also rerun this snapshot if no bot submitted a review.
+  pull_request:
+    branches: ['release/v1.0.0']
+    paths:
+      - '.github/workflows/ppu-review-shadow.yml'
+      - '.github/copilot-instructions.md'
+      - '.gemini/**'
+      - 'scripts/ci/ppu/*review_shadow.py'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  observe:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event.pull_request.base.ref == 'release/v1.0.0' &&
+      (github.event_name == 'pull_request' ||
+       github.event.review.user.id == 175728472 ||
+       github.event.review.user.id == 176961590)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Read reviews and inline comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          for endpoint in reviews comments; do
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/$endpoint?per_page=100" \
+              | jq 'add // []' > "$RUNNER_TEMP/$endpoint.json"
+          done
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/ppu
+            test/ppu
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet PyYAML
+      - name: Report both reviewers without scheduling any cases
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B scripts/ci/ppu/review_shadow.py "$PR_HEAD" \
+            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" >> "$GITHUB_STEP_SUMMARY"

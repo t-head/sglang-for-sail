@@ -33,6 +33,18 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
 
+## Review shadow experiment
+
+On `release/v1.0.0` PRs, open **PPU Review Shadow** in Actions to compare
+Copilot and Gemini recommendations for the recorded head SHA. The workflow
+reads submitted reviews and their top-level inline comments. It reports missing
+reviews, malformed responses and explicit skips separately. Each proposed
+policy must be in the runnable Model Sanity catalog and have a reason.
+
+The setup PR also requests a separate hypothetical TP8 example to test
+nonempty selection on a CI-only change. The report is informational.
+It has no PPU runner, workflow dispatch, fallback selection or merge gate.
+
 ## Registered Unit Tests
 
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
