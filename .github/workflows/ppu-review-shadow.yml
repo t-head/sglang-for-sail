@@ -1,8 +1,7 @@
 name: PPU Review Shadow
 
 on:
-  # Copilot-authored pull_request_review runs can require approval. Collect
-  # from PR events and allow a maintainer to rerun the snapshot after review.
+  # Copilot-authored pull_request_review runs can require separate approval.
   pull_request:
     branches: ['release/v1.0.0']
     types: [opened, reopened, synchronize, ready_for_review, labeled]
@@ -13,24 +12,46 @@ permissions:
 
 jobs:
   observe:
+    name: Select Model Sanity cases (shadow)
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
       (github.run_attempt > 1 || github.event.action != 'labeled' ||
        github.event.label.name == 'run-ci-ppu')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    concurrency:
+      group: ppu-review-shadow-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    timeout-minutes: 10
     continue-on-error: true
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
-      - name: Read reviews and inline comments
+      - name: Wait for Copilot on this revision and read line comments
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          for endpoint in reviews comments; do
-            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/$endpoint?per_page=100" \
-              | jq 'add // []' > "$RUNNER_TEMP/$endpoint.json"
+          api="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          deadline=$((SECONDS + 420))
+          while true; do
+            gh api --paginate --slurp "$api/reviews?per_page=100" \
+              | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
+            if jq -e --arg sha "$PR_HEAD" 'any(.[]; .user.id == 175728472 and
+              .user.type == "Bot" and .commit_id == $sha and .submitted_at != null)' \
+              "$RUNNER_TEMP/reviews.json" >/dev/null; then
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "No current Copilot review yet. Reporting the available snapshot."
+              break
+            fi
+            sleep 20
           done
+          gh api --paginate --slurp "$api/comments?per_page=100" \
+            | jq 'add // []' > "$RUNNER_TEMP/comments.json"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -41,12 +62,49 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
-      - name: Test the review parser
+      - name: Test review parsing and matrix selection
         run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_review_shadow.py
-      - name: Report both reviewers without scheduling any cases
+      - name: Preview the selected Model Sanity matrix
+        id: plan
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # Review text is data, including anything resembling a runner command.
+          token=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$token"
           python3 -B scripts/ci/ppu/review_shadow.py "$PR_HEAD" \
-            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" | tee "$GITHUB_STEP_SUMMARY"
+            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
+            --output "$GITHUB_OUTPUT" | tee "$GITHUB_STEP_SUMMARY"
+          echo "::$token::"
+
+  preview:
+    needs: observe
+    if: needs.observe.outputs.count > 0
+    name: Model Sanity (${{ matrix.source }}) · ${{ matrix.model }} · ${{ matrix.board }} · ${{ matrix.nnodes }}×${{ matrix.ppu_count }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.observe.outputs.matrix) }}
+    steps:
+      - name: Show the proposed case without running it
+        env:
+          MODEL: ${{ matrix.model }}
+          BOARD: ${{ matrix.board }}
+          NODES: ${{ matrix.nnodes }}
+          WIDTH: ${{ matrix.ppu_count }}
+          REASON: ${{ matrix.reason }}
+          SOURCE: ${{ matrix.source }}
+        run: |
+          token=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$token"
+          {
+            printf '### Model Sanity (%s) · `%s`\n\n' "$SOURCE" "$MODEL"
+            printf '%s · %s node(s) × %s PPUs per node\n\n' "$BOARD" "$NODES" "$WIDTH"
+            printf '    %s\n\n' "$REASON"
+            printf 'Preview only. No model ran and no PPUs were allocated.\n'
+          } | tee "$GITHUB_STEP_SUMMARY"
+          echo "::$token::"

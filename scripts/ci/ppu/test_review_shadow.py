@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import unittest
+from unittest.mock import patch
 
-from review_shadow import PLAN, PROBE, describe, report
+from review_shadow import PLAN, PROBE, describe, preview_matrix, report
 
 
 class ReviewShadowTest(unittest.TestCase):
@@ -139,3 +141,62 @@ class ReviewShadowTest(unittest.TestCase):
     def test_reason_stays_in_one_indented_code_line(self):
         result = describe([PLAN + '{"model-a":"a\\n# heading"}'], PLAN, self.catalog)
         self.assertEqual(result, "    model-a — a # heading")
+
+    def test_real_selector_expands_both_boards_and_multinode(self):
+        plan = {
+            "deepseek-v4-flash-tp8": "KV cache",
+            "deepseek-v4-flash-810e-w8a8": "Attention DP",
+            "qwen3.8-2.4t-mxfp4": "Multi-node topology",
+        }
+        comment = {**self.comment, "body": PLAN + json.dumps(plan)}
+        matrix = preview_matrix("head", [self.review], [comment], set(plan))
+        rows = matrix["include"]
+        self.assertEqual([row["model"] for row in rows], list(plan))
+        self.assertEqual([row["reason"] for row in rows], list(plan.values()))
+        self.assertEqual(
+            [(r["board"], r["nnodes"], r["ppu_count"]) for r in rows],
+            [("ZW-M890P", 1, 8), ("OAM-810E", 1, 8), ("ZW-M890P", 2, 8)],
+        )
+        self.assertTrue(all(row["source"] == "shadow" for row in rows))
+
+    @patch("recipe_select.select")
+    def test_preview_rejects_missing_invalid_or_non_inline_input(self, select):
+        for body in (
+            "",
+            PLAN + '{"skip":"Docs"}',
+            PLAN + '{"unknown":"Reason"}',
+            PLAN + '{"model-a":""}',
+            PLAN + "not json",
+            self.marker + "\n" + self.marker,
+            PLAN + '{"skip":"Docs"}\n' + PROBE + '{"model-b":"Example"}',
+        ):
+            comment = {**self.comment, "body": body}
+            matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+            self.assertEqual(matrix["include"], [])
+        for change in (
+            {"original_commit_id": "old", "commit_id": "head"},
+            {"pull_request_review_id": 2},
+            {"subject_type": "file"},
+            {"in_reply_to_id": 10},
+            {"user": {"id": 176961590, "type": "Bot"}},
+        ):
+            comment = {**self.comment, **change}
+            matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+            self.assertEqual(matrix["include"], [])
+        select.assert_not_called()
+
+    @patch("recipe_select.select")
+    def test_probe_rows_are_labeled_and_never_mixed_with_real_cases(self, select):
+        select.return_value = {"include": [{"model": "model-b", "ppu_count": 4}]}
+        probe = PROBE + '{"model-b":"Example\\nreason"}'
+        comment = {**self.comment, "body": probe}
+        matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+        select.assert_called_once_with("model_sanity", model_filter="model-b")
+        self.assertEqual(matrix["include"][0]["source"], "shadow probe")
+        self.assertEqual(matrix["include"][0]["reason"], "Example reason")
+        comment["body"] = self.marker + "\n" + probe
+        select.return_value = {"include": [{"model": "model-a", "ppu_count": 8}]}
+        matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+        select.assert_called_with("model_sanity", model_filter="model-a")
+        self.assertEqual(matrix["include"][0]["source"], "shadow")
+        self.assertEqual(len(matrix["include"]), 1)

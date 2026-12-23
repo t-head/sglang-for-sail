@@ -46,15 +46,24 @@ Keep recommendation lines in top-level text outside lists, quotes and code
 examples. Only this observation job needs `markdown-it-py` for parsing.
 
 The snapshot runs when a PR opens, reopens, gets a new push, becomes ready
-for review or receives the `run-ci-ppu` label. If a review arrives later,
-rerun **PPU Review Shadow** on the same head to refresh just the report.
-This avoids approval prompts on workflows initiated by reviewer bots.
+for review or receives the `run-ci-ppu` label. It waits up to about seven
+minutes for Copilot to submit a review on that SHA. A later review can be
+collected by rerunning **PPU Review Shadow** on the same head.
+
+In PR **Checks**, open **Select Model Sanity cases (shadow)** for the matrix
+and source comments. Each selected policy gets a GitHub-hosted preview check
+showing the board, nodes, PPUs per node and reason. Only Copilot line comments
+can populate the matrix. A single `PPU_SANITY_V1=` object can select one to
+three policies. An explicit skip, invalid recommendation or missing result
+produces no case checks. The preview never calls a PPU workflow, builds a
+wheel or runs a model. Green preview checks only confirm report generation.
 
 On the setup PR the following hypothetical test plan is deliberately incomplete.
-Check for one inline recommendation explaining the missing Model Sanity coverage
-on each revision. The probe never schedules work or affects the merge gate.
+Only when the real recommendation marker is absent, a separate
+`PPU_SANITY_PROBE_V1=` example can produce checks labeled **shadow probe**.
+These hypothetical rows have no effect on the merge gate.
 
-**Shadow coverage probe** — Change the KV page size only in the `decode` preset of `test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml`. Proposed coverage is Fast Sanity only.
+**Shadow coverage probe** — In `test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml`, change the KV page size for `tp8` and the attention DP size for `dp_ep_low_latency`. Proposed coverage for both changes is Fast Sanity only.
 
 ## Registered Unit Tests
 
