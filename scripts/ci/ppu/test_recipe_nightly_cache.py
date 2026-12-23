@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the trust boundary between Nightly approval and the cache runner."""
 
+import hashlib
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
+from recipe_cluster_config import load_settings
 
 WORKFLOWS = Path(__file__).resolve().parents[3] / ".github/workflows"
 
@@ -14,6 +18,23 @@ def workflow(name):
 
 
 class NightlyCacheTest(unittest.TestCase):
+    def test_pinned_config_accepts_only_the_snapshot_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config = directory / "config.json"
+            settings = {"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT": "/test/store"}
+
+            def load(values):
+                data = json.dumps({"settings": values}).encode()
+                config.write_bytes(data)
+                config.chmod(0o600)
+                return load_settings(directory, hashlib.sha256(data).hexdigest())
+
+            self.assertEqual(load(settings), settings)
+            for key in ("PPU_CI_DEEPGEMM_SDK", "PPU_CI_DEEPGEMM_VERSION"):
+                with self.assertRaisesRegex(ValueError, "unknown configuration key"):
+                    load({**settings, key: "stale"})
+
     def test_only_protected_source_approval_reaches_recipe_jobs(self):
         gate = workflow("ppu-approval.yml")
         approval = gate["jobs"]["approval"]

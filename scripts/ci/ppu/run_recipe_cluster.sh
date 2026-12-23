@@ -488,6 +488,8 @@ payload = {
     "expected_image_repo": os.environ.get("EXPECTED_IMAGE_REPO", ""),
     "expected_image_digest": os.environ.get("EXPECTED_IMAGE_DIGEST", ""),
     "deepgemm_seed_publish": os.environ.get("deepgemm_seed_publish", ""),
+    "deepgemm_root": os.environ.get("PPU_CI_DEEPGEMM_SNAPSHOT_ROOT", ""),
+    "has_deepgemm_root": "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" in os.environ,
     "recipe_tree_sha256": os.environ.get("RECIPE_TREE_SHA256", ""),
     "scratch_root": os.environ.get("PPU_CI_K8S_HOST_SCRATCH_ROOT", ""),
     "has_scratch_root": "PPU_CI_K8S_HOST_SCRATCH_ROOT" in os.environ,
@@ -982,6 +984,7 @@ for k, v in fields.items():
     print(f"export {k}={shlex.quote(v)}")
 
 policy_restore = [
+    ("PPU_CI_DEEPGEMM_SNAPSHOT_ROOT", "deepgemm_root", "has_deepgemm_root"),
     ("PPU_CI_K8S_HOST_SCRATCH_ROOT", "scratch_root", "has_scratch_root"),
     ("PPU_CI_PRIVATE_RESULTS_ROOT", "results_root", "has_results_root"),
     ("PPU_CI_LOG_ROOT", "log_root", "has_log_root"),

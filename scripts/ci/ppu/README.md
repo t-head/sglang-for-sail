@@ -273,11 +273,21 @@ result validation.
 
 #### Shared snapshots
 
-When the trusted runner sets `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT`,
-`PPU_CI_DEEPGEMM_SDK` and `PPU_CI_DEEPGEMM_VERSION`, Fast Sanity, Light Perf,
-Nightly Model Sanity and E2E Perf share kernels by SDK build, DeepGEMM build
-and board. Workers compile missing kernels privately. Successful protected
-pushes can bootstrap an empty store and publish only the new keys.
+Set only `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` on the trusted runner or in the
+release workflow's pinned private Cluster Run settings. The private settings
+take precedence and the runner preserves the selected path through finalize.
+Leave it unset for the per-branch cache. The runner and Pods must see the
+same absolute path. Grant workers read-only access throughout the store and
+give the trusted publisher write access. A default host mount alone does
+not guarantee those permissions.
+
+Fast Sanity, Light Perf, Nightly Model Sanity and E2E Perf detect the exact
+SDK and DeepGEMM builds inside the Pod. A new image can restore an existing
+compatible snapshot on its first run. Each worker reads the snapshot for
+its builds and board into a private JIT directory. Missing or writable
+storage, unreadable versions and corrupt snapshots cause a private run
+without export. Successful protected pushes can bootstrap an empty store
+and publish only the new keys.
 
 Scheduled and manual jobs can also publish when the approval gate identifies
 the tested SHA as protected. A protected dispatcher alone is insufficient.
@@ -285,7 +295,7 @@ PRs, unprotected targets and dispatches reusing an external wheel artifact
 cannot publish shared keys. Multi-node workers export to separate rank
 directories. The trusted runner merges them only after job validation.
 See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
-for storage permissions, exact build settings, retention and rollback.
+for storage permissions, runtime version detection, retention and rollback.
 
 #### Default per-branch cache
 
