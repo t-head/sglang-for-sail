@@ -205,6 +205,20 @@ class ExpertDistributionRecorder(ABC):
     ) -> Optional[torch.Tensor]:
         return None
 
+    @contextmanager
+    def with_local_expert_recv_counts(
+        self, *, num_experts: int, ep_rank: int, ep_size: int
+    ):
+        row = self.get_current_pass_local_count_buffer(
+            num_experts=num_experts, ep_rank=ep_rank, ep_size=ep_size
+        )
+        if row is None:
+            yield None
+        else:
+            # The receiver counts the same routes that the router would record.
+            with self.disable_this_region():
+                yield row
+
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -354,7 +368,11 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     ) -> Optional[torch.Tensor]:
         # Physical experts are rank-major, so this rank's experts are one slice of
         # the layer's row. None without a current layer or on a width mismatch.
-        if self._current_layer_idx.value is None:
+        if (
+            self._current_layer_idx.value is None
+            or not isinstance(self._accumulator, _StatAccumulator)
+            or num_experts % ep_size
+        ):
             return None
         counts = self.get_current_pass_count_buffer()
         if counts is None or counts.numel() != num_experts:

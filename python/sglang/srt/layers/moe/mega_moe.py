@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -338,6 +339,19 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _supports_fp4_recv_stats() -> bool:
+    import deep_gemm
+
+    try:
+        return (
+            "cumulative_local_expert_recv_stats"
+            in inspect.signature(deep_gemm.fp4_fp4_mega_moe).parameters
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -372,16 +386,7 @@ def forward_mega_moe(
 
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
-    # MegaMoE counts the layer's EPLB load in-kernel; the router must not count it too.
-    eplb_load_row = _local_eplb_load_row(moe)
-    with (
-        mega_stream_ctx,
-        (
-            get_global_expert_distribution_recorder().disable_this_region()
-            if eplb_load_row is not None
-            else nullcontext()
-        ),
-    ):
+    with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
         y = _run_mega_routed(
             moe,
             hidden_states,
@@ -588,25 +593,23 @@ def _run_mega_routed(
     )
 
 
-def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
-    # MegaMoE adds the rows each local expert receives to this rank's slice of the
-    # physical count row; the cross-rank sum at dump time gives the global counts.
-    if (
-        _device_sm == 90
-        or _mega_moe_mma_type(moe.experts) != "fp8xfp4"
-        # Per-rank shared slots are physical experts EPLB does not know about.
-        or moe.num_fused_shared_experts > 0
+def _record_mega_moe_recv_counts(moe: DeepseekV2MoE):
+    # Shared slots do not belong to the routed expert placement.
+    if _device_sm == 90 or moe.num_fused_shared_experts:
+        return nullcontext()
+    mma_type = _mega_moe_mma_type(moe.experts)
+    if mma_type != "fp8xfp4" and not (
+        _is_sail
+        and mma_type == "mxf4xmxf4"
+        and not getattr(moe.topk, "is_draft", True)
+        and _supports_fp4_recv_stats()
     ):
-        return None
+        return nullcontext()
     from sglang.srt.runtime_context import get_parallel
 
     group = get_parallel().moe_ep_group.device_group
-    return (
-        get_global_expert_distribution_recorder().get_current_pass_local_count_buffer(
-            num_experts=moe.experts.num_experts,
-            ep_rank=group.rank(),
-            ep_size=group.size(),
-        )
+    return get_global_expert_distribution_recorder().with_local_expert_recv_counts(
+        num_experts=moe.experts.num_experts, ep_rank=group.rank(), ep_size=group.size()
     )
 
 

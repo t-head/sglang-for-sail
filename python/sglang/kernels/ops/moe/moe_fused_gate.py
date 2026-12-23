@@ -26,6 +26,7 @@ def _router_triton_kernel(
     bias_alt_ptr,
     input_ids_ptr,
     num_token_non_padded_ptr,
+    static_expert_map_ptr,
     out_weights_ptr,  # [M, K] fp32
     out_indices_ptr,  # [M, K] int32
     out_packed_ptr,  # [M, K] int32 (HAS_PACKED)
@@ -54,6 +55,7 @@ def _router_triton_kernel(
     HAS_PACKED: tl.constexpr,
     RENORMALIZE_EPSILON: tl.constexpr,
     USE_PDL: tl.constexpr,
+    stride_expert_map: tl.constexpr,
     stride_bias,
     stride_bias_alt,
     stride_input_ids,
@@ -219,6 +221,12 @@ def _router_triton_kernel(
         selected_vals = selected_vals / norm
     if APPLY_SCALE:
         selected_vals = selected_vals * routed_scaling_factor
+    if static_expert_map_ptr is not None:
+        selected_idx = tl.load(
+            static_expert_map_ptr + selected_idx * stride_expert_map,
+            mask=live_m[:, None] & mask_k_routed[None, :],
+            other=-1,
+        ).to(tl.int32)
     if K_ROUTED < K:
         # The shared expert's contribution is independent of routed normalization.
         is_shared = (offs_k[None, :] >= K_ROUTED) & mask_k_total[None, :]
@@ -281,6 +289,7 @@ def moe_fused_gate(
     renormalize_epsilon: float = 0.0,
     packed_out: Optional[torch.Tensor] = None,
     sqrtsoftplus_log1p: bool = False,
+    static_expert_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -289,6 +298,7 @@ def moe_fused_gate(
     within). ``scores`` contains raw GEMM logits.
 
     Rows past the device scalar ``num_token_non_padded`` return zero weights and -1 ids.
+    ``static_expert_map`` maps selected logical experts to this rank's physical slots.
     Positive ``renormalize_epsilon`` uses ``sum + epsilon`` instead of the zero-sum guard.
     ``sqrtsoftplus_log1p`` evaluates sqrtsoftplus through ``log1p`` and ranks NaNs first
     (DeepSeek-V4.1); off, the DeepSeek-V4 formula and NaN order are kept.
@@ -326,6 +336,10 @@ def moe_fused_gate(
         assert bias_alt is not None and bias_alt_token_id is not None
         assert bias is not None and bias_alt.shape == bias.shape
         assert input_ids.shape == (scores.size(0),)
+    if static_expert_map is not None:
+        assert static_expert_map.shape == (scores.shape[1],)
+        assert static_expert_map.device == scores.device
+        assert static_expert_map.dtype in (torch.int32, torch.int64)
     if packed_out is not None:
         assert packed_out.dtype == torch.int32, "packed_out must be int32"
         assert packed_out.shape == (
@@ -353,6 +367,7 @@ def moe_fused_gate(
         and num_token_non_padded is None
         and renormalize_epsilon == 0.0
         and packed_out is None
+        and static_expert_map is None
         and bias.stride(0) == 1
     ):
         radix_args = (
@@ -398,6 +413,7 @@ def moe_fused_gate(
             input_ids=input_ids,
             bias_alt=bias_alt,
             bias_alt_token_id=bias_alt_token_id,
+            static_expert_map=static_expert_map,
         )
 
     M, N = scores.shape
@@ -442,6 +458,7 @@ def moe_fused_gate(
         bias_alt,
         input_ids,
         num_token_non_padded,
+        static_expert_map,
         weights,
         indices,
         packed_out if packed_out is not None else _unused_i32,
@@ -470,6 +487,9 @@ def moe_fused_gate(
         HAS_PACKED=packed_out is not None,
         RENORMALIZE_EPSILON=renormalize_epsilon,
         USE_PDL=use_pdl,
+        stride_expert_map=static_expert_map.stride(0)
+        if static_expert_map is not None
+        else 0,
         stride_bias=bias.stride(0) if bias is not None else 0,
         stride_bias_alt=bias_alt.stride(0) if bias_alt is not None else 0,
         stride_input_ids=input_ids.stride(0) if input_ids is not None else 0,
