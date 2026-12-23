@@ -100,6 +100,34 @@ def engram_post_gate_available(
     return smem <= _sail_smem_budget()
 
 
+def can_fuse_second_engram_post_gate(x, y, shared, kv, q_weight, k_weight, ids):
+    """Check the narrower, prefetched 256-row Verify contract."""
+    if (
+        x.shape != (256, 4, 5120)
+        or kv is None
+        or kv.shape != (256, 25600)
+        or q_weight.shape != (4, 5120)
+        or k_weight.shape != q_weight.shape
+        or not engram_post_gate_available(x, y, shared)
+        or get_device_sm() != 89
+    ):
+        return False
+    if not all(
+        t.dtype == torch.bfloat16
+        and t.device == x.device
+        and t.is_contiguous()
+        and t.data_ptr() % 16 == 0
+        for t in (kv, q_weight, k_weight)
+    ):
+        return False
+    return ids is None or (
+        ids.shape == (256,)
+        and ids.device == x.device
+        and ids.dtype in (torch.int32, torch.int64)
+        and ids.is_contiguous()
+    )
+
+
 @triton.jit
 def _engram_gate_kernel(
     X,

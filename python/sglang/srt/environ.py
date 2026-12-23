@@ -2263,6 +2263,7 @@ class Envs:
     # Fuse the pending mHC post (including a deferred shared-expert add) with the
     # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
     SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
+    SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE = EnvBool(False)
     SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD = EnvBool(True)
 
     # Kernels and indexer
