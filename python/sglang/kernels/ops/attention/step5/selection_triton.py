@@ -46,6 +46,39 @@ def scan_lengths(positions, row_to_req, meta, width):
 
 
 @triton.jit
+def _prepare_history_lengths(
+    Positions, Requests, Lengths, ROWS: tl.constexpr, SKIP_SHORT: tl.constexpr
+):
+    row = tl.program_id(0) * 128 + tl.arange(0, 128)
+    position = tl.load(Positions + row, row < ROWS, other=0)
+    request = tl.load(Requests + row, row < ROWS, other=0)
+    length = tl.where(request > 0, position // 8, 0)
+    if SKIP_SHORT:
+        length = tl.where(length > 512, length, 0)
+    tl.store(Lengths + row, length, row < ROWS)
+
+
+def prepare_history_lengths(positions, row_to_req, out, *, skip_short=False):
+    rows = positions.numel()
+    if rows:
+        _prepare_history_lengths[(triton.cdiv(rows, 128),)](
+            positions, row_to_req, out, rows, skip_short, num_warps=4
+        )
+
+
+@triton.jit
+def _store_region(
+    Packed, Starts, offset, physical, logical, active, mask, PLANAR: tl.constexpr
+):
+    if PLANAR:
+        tl.store(Packed + offset, tl.where(active, physical // 8, -1), mask)
+        tl.store(Starts + offset, tl.where(active, logical, -1), mask)
+    else:
+        word = ((physical // 8) << 32) | logical
+        tl.store(Packed + offset, tl.where(active, word, -1), mask)
+
+
+@triton.jit
 def _pack_regions(
     Indices,
     Positions,
@@ -54,10 +87,14 @@ def _pack_regions(
     Counts,
     Mapping,
     Packed,
+    Starts,
     Lengths,
     K: tl.constexpr,
     MAP_STRIDE: tl.constexpr,
     PACKED_WIDTH: tl.constexpr,
+    SORT_HISTORY: tl.constexpr,
+    DEEPSELECT: tl.constexpr,
+    PLANAR: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 512)
@@ -66,11 +103,21 @@ def _pack_regions(
     request = tl.load(Requests + row).to(tl.int64)
     live = request > 0
     count = tl.minimum(current, 512)
-    if K > 0:
-        # The deterministic ragged entry ranks by ID before returning: IDs come
-        # back ascending with the -1 padding last and below the live count, so
-        # filtering and re-sorting here would be no-ops.
+    if DEEPSELECT:
+        ids = lane
+        if live & (current > 512):
+            # A NaN row receives a sentinel in slot zero. Keep a valid
+            # sequential prefix for this row before looking up physical pages.
+            first = tl.load(Indices + row * K)
+            if (first >= 0) & (first < current):
+                ids = tl.sort(tl.load(Indices + row * K + lane), descending=False)
+    elif K > 0:
         ids = tl.load(Indices + row * K + lane, lane < K, other=2147483647).to(tl.int32)
+        if SORT_HISTORY:
+            # Radix scatter assigns slots with atomics. Short rows already
+            # contain all historical IDs in order and need no sort.
+            if live & (current > 512):
+                ids = tl.sort(ids, descending=False)
     else:
         ids = lane
     result = tl.where(lane < count, ids, tl.where(lane == count, current, -1))
@@ -84,8 +131,16 @@ def _pack_regions(
         physical = tl.load(
             Mapping + request * MAP_STRIDE + logical, active, other=0
         ).to(tl.int64)
-        value = ((physical // 8) << 32) | logical
-        tl.store(Packed + row * PACKED_WIDTH + lane, tl.where(active, value, -1))
+        _store_region(
+            Packed,
+            Starts,
+            row * PACKED_WIDTH + lane,
+            physical,
+            logical,
+            active,
+            lane < 512,
+            PLANAR,
+        )
 
         # The current region occupies slot 512 when all history slots are used.
         # Clear the remaining ABI padding for widths 513, 514 and 516 as well.
@@ -97,11 +152,15 @@ def _pack_regions(
             active_tail,
             other=0,
         ).to(tl.int64)
-        value_tail = ((physical_tail // 8) << 32) | logical_tail
-        tl.store(
-            Packed + row * PACKED_WIDTH + 512 + tail,
-            tl.where(active_tail, value_tail, -1),
+        _store_region(
+            Packed,
+            Starts,
+            row * PACKED_WIDTH + 512 + tail,
+            physical_tail,
+            logical_tail,
+            active_tail,
             512 + tail < PACKED_WIDTH,
+            PLANAR,
         )
         tl.store(Lengths + row, tl.where(live, position + 1, 0))
 
@@ -117,7 +176,10 @@ def launch(
     req_to_token=None,
     packed=None,
     causal_lengths=None,
+    sort_history=False,
+    deepselect=False,
 ):
+    planar = packed is not None and packed.ndim == 3
     _pack_regions[(out.shape[0],)](
         indices,
         positions,
@@ -125,10 +187,14 @@ def launch(
         out,
         counts,
         req_to_token,
-        packed,
+        packed[0] if planar else packed,
+        packed[1] if planar else None,
         causal_lengths,
         selected_k,
         req_to_token.stride(0) if packed is not None else 0,
-        packed.shape[1] if packed is not None else 0,
+        packed.shape[-1] if packed is not None else 0,
+        sort_history,
+        deepselect,
+        planar,
         num_warps=1 if packed is not None and out.shape[0] >= 512 else 4,
     )

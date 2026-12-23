@@ -4,6 +4,7 @@ hybrid-linear models and NPU MLA pools."""
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
@@ -14,9 +15,12 @@ from sglang.srt.disaggregation.prefill import (
     _transfer_start_layer,
 )
 from sglang.srt.disaggregation.utils import (
+    _step5_state_layer_ids,
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    encode_step5_pd_layout,
     setup_state_kv_args,
+    validate_step5_pd_peer,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -42,6 +46,107 @@ def _hybrid_pool(*, start_layer: int) -> HybridLinearKVPool:
     pool.full_kv_pool = object()
     pool.full_attention_layer_id_mapping = {}
     return pool
+
+
+class TestStep5PipelineTransfer(CustomTestCase):
+    @staticmethod
+    def _register_pool(full_layers, swa_layers):
+        def buffers(count, stride):
+            return list(range(1, count + 1)), [stride * 32] * count, [stride] * count
+
+        pool = SimpleNamespace(
+            dsa_layer_ids=tuple(full_layers),
+            layers_mapping={
+                layer: (index, True) for index, layer in enumerate(swa_layers)
+            },
+        )
+        args = SimpleNamespace(
+            page_size=64,
+            kv_cache_dtype_str="bfloat16",
+            state_types=[
+                StateType.SWA,
+                StateType.STEP5_COMPRESSED_INDEX_KEY,
+                StateType.STEP5_DSA_TAIL,
+            ],
+            kv_layer_ids=list(full_layers) * 2,
+        )
+        args.state_layer_ids = [
+            _step5_state_layer_ids(pool, st) for st in args.state_types
+        ]
+        args.state_data_ptrs, args.state_data_lens, args.state_item_lens = zip(
+            *(
+                buffers(len(ids), stride)
+                for ids, stride in zip(args.state_layer_ids, (64, 8, 16))
+            )
+        )
+        return args
+
+    def test_stage1_maps_full_kv_and_state_to_tp8_decode(self):
+        """The second stage's compact buffers must skip earlier decode layers."""
+        prefill = self._register_pool([4], [5])
+        decode = self._register_pool([0, 4], [1, 3, 5])
+        self.assertEqual(
+            build_transfer_entry_pairs(prefill.kv_layer_ids, decode.kv_layer_ids, 2, 4),
+            [(0, 1), (1, 3)],
+        )
+        validate_step5_pd_peer(
+            prefill,
+            encode_step5_pd_layout(decode),
+            decode.state_data_ptrs,
+            decode.state_item_lens,
+            src_tp=4,
+            dst_tp=8,
+            pp_size=2,
+            src_dcp=1,
+            dst_dcp=1,
+            src_indices=[[0], [2], [1]],
+            dst_indices=[[4], [7], [31]],
+            require_state=True,
+            dst_layer_ids=decode.state_layer_ids,
+        )
+        self.assertEqual(decode.state_layer_ids[-1], [0, 0, 0, 4, 4, 4])
+        prefill.swa_kv_cache_layout = "nhd"
+        prefill.total_kv_head_num = 4
+        prefill.engine_rank = 0
+        manager = SimpleNamespace(pp_size=2, attn_tp_size=4, kv_args=prefill)
+        blocks = CommonKVManager._get_mha_head_slice_blocks(
+            manager,
+            prefill.state_data_ptrs[0],
+            prefill.state_item_lens[0],
+            decode.state_data_ptrs[0],
+            decode.state_item_lens[0],
+            np.array([0], dtype=np.int32),
+            np.array([4], dtype=np.int32),
+            dst_attn_tp_size=8,
+            dst_tp_rank=1,
+            entry_pairs=build_transfer_entry_pairs(
+                prefill.state_layer_ids[0], decode.state_layer_ids[0], 2, 6
+            ),
+        )
+        for (src, dst, size), (start, target) in zip(
+            blocks, [(1, 259), (2, 262)], strict=True
+        ):
+            np.testing.assert_array_equal(src, np.arange(start, start + 64))
+            np.testing.assert_array_equal(dst, np.arange(target, target + 64))
+            self.assertEqual(size, 1)
+
+        with self.assertRaisesRegex(RuntimeError, "missing a transfer entry"):
+            validate_step5_pd_peer(
+                prefill,
+                encode_step5_pd_layout(decode),
+                decode.state_data_ptrs,
+                decode.state_item_lens,
+                src_tp=4,
+                dst_tp=8,
+                pp_size=2,
+                src_dcp=1,
+                dst_dcp=1,
+                dst_layer_ids=[
+                    decode.state_layer_ids[0],
+                    [0, 1],
+                    decode.state_layer_ids[2],
+                ],
+            )
 
 
 class TestTransferStartLayer(CustomTestCase):

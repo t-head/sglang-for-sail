@@ -82,13 +82,14 @@ class Step5SelectionWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     policy. Selection writes each consumed range before attention reads it.
     """
 
-    packed: torch.Tensor
+    packed: torch.Tensor  # int64 [Q,513] words or paged PPU int32 [2,Q,513] planes
     counts: torch.Tensor
     lengths: torch.Tensor
     region_scores: torch.Tensor
     ids: torch.Tensor | None  # portable selector only; SM10x packs directly
     tiles: tuple[tuple[int, int], ...]
     use_cute: bool
+    ppu_decode_scoring: bool = False
     scoring_workspace: object | None = None
     scoring_metadata_ready: bool = False
     use_deepselect: bool = False
@@ -149,6 +150,8 @@ class Step5IndexerMetadata(msgspec.Struct, frozen=True, kw_only=True):
     compression_enabled: torch.Tensor  # bool [R], input AND layer-ring admission
     compression_success: torch.Tensor  # bool [R], success (including inert padding)
     selection_workspace: Step5SelectionWorkspace
+    # True only for host-planned prefill spans starting on R8 boundaries.
+    region_aligned_prefill: bool = False
     # Interleave-CP local layout: the fields above keep the full-batch packed
     # layout for compression, while select consumes the local q rows described
     # by this local Step5AttentionMetadata (its indexer_metadata query side).

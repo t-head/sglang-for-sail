@@ -913,7 +913,13 @@ class TestPPUCIDevSailDependencies(unittest.TestCase):
         self.write_wheel("runtime-helper", "1.2.0")
         with self.assertRaisesRegex(ValueError, "must preinstall nvidia-cublas-cu13"):
             self.checker.missing_dev_sail(self.wheels, self.packages())
-        for name in ("torch", "acext", "nvidia-cublas-cu13", "torch-for-sail", "sglang"):
+        for name in (
+            "torch",
+            "acext",
+            "nvidia-cublas-cu13",
+            "torch-for-sail",
+            "sglang",
+        ):
             with (
                 self.subTest(name=name),
                 self.assertRaisesRegex(ValueError, "platform or built packages"),

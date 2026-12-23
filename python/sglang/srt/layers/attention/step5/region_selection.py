@@ -37,7 +37,8 @@ from sglang.srt.layers.attention.step5.metadata import (
     query_group_spans,
     selection_tile_rows,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.device import async_h2d, is_sail
 
 
 def _score_group_spans(rows, lengths, device):
@@ -118,6 +119,7 @@ def allocate_selection_workspace(
     score_group_rows,
     device,
     prefill=False,
+    region_planes=None,
     max_score_width=None,
     prefill_spans=None,
     score_lengths=None,
@@ -190,12 +192,6 @@ def allocate_selection_workspace(
             lengths=score_lengths,
             device=region_scores.device,
         )
-    topk_lengths, topk_lengths_ready = None, False
-    if use_deepselect:
-        topk_lengths = torch.empty(rows, dtype=torch.int32, device=device)
-        if row_to_req is not None and positions is not None:
-            topk_lengths.copy_(torch.where(row_to_req > 0, positions // 8, 0))
-            topk_lengths_ready = True
     scoring_workspace = None
     scoring_metadata_ready = False
     if capacity and scoring_cute:
@@ -221,10 +217,7 @@ def allocate_selection_workspace(
         ):
             prepare_scoring(scoring_workspace, req_to_token, row_to_req, positions)
             scoring_metadata_ready = True
-    # Region ids arrive ranked rather than ascending on the PPU radix path, so
-    # only allocate its scratch when that path will actually run. Tiles that fit
-    # in the 512 history slots keep every region, so the selector would be pure
-    # overhead there.
+    # Tiles that fit in the history slots can keep every region without radix scratch.
     ppu_selector = None
     if (
         capacity
@@ -235,14 +228,41 @@ def allocate_selection_workspace(
         and can_use_step5_selection_ppu(region_scores)
     ):
         ppu_selector = allocate_step5_ppu_selector_workspace(
-            rows=capacity, width=score_width, device=device
+            rows=capacity,
+            width=score_width,
+            device=device,
+            allow_deepselect=(
+                envs.SGLANG_SAIL_USE_DEEPSELECT.get()
+                and not get_exec().deterministic.enable_deterministic_inference
+            ),
         )
+    topk_lengths, topk_lengths_ready = None, False
+    if use_deepselect or ppu_selector is not None:
+        from sglang.kernels.ops.attention.step5.selection_triton import (
+            prepare_history_lengths,
+        )
+
+        # Shared across layers, and recomputed inside the captured decode graph.
+        topk_lengths = torch.empty(rows, dtype=torch.int32, device=device)
+        if row_to_req is not None and positions is not None:
+            prepare_history_lengths(
+                positions,
+                row_to_req,
+                topk_lengths,
+                skip_short=ppu_selector is not None and ppu_selector.deepselect,
+            )
+            topk_lengths_ready = True
     return Step5SelectionWorkspace(
-        packed=torch.empty((rows, 513), dtype=torch.int64, device=device),
+        packed=(
+            region_planes
+            if region_planes is not None and not use_cute and not use_deepselect
+            else torch.empty((rows, 513), dtype=torch.int64, device=device)
+        ),
         counts=torch.empty(rows, dtype=torch.int32, device=device),
         lengths=torch.empty(rows, dtype=torch.int32, device=device),
         region_scores=region_scores,
         use_cute=use_cute,
+        ppu_decode_scoring=not prefill and is_sail(),
         scoring_workspace=scoring_workspace,
         scoring_metadata_ready=scoring_metadata_ready,
         ids=(
@@ -398,8 +418,13 @@ def select_step5_regions(
                 use_cute=workspace.use_cute,
                 counts=counts[start:end],
                 ppu_workspace=workspace.ppu_selector,
+                history_lengths=(
+                    workspace.topk_lengths[start:end]
+                    if workspace.topk_lengths_ready
+                    else None
+                ),
                 req_to_token=req_to_token,
-                packed=packed[start:end],
+                packed=packed[:, start:end] if packed.ndim == 3 else packed[start:end],
                 causal_lengths=lengths[start:end],
             )
     return packed, counts, lengths

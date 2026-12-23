@@ -72,3 +72,7 @@ class TestSailKDARecompute(unittest.TestCase):
             )
         for actual, expected in ((w, x), (u, v * 0.5), (kg, x)):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+if __name__ == "__main__":
+    unittest.main()

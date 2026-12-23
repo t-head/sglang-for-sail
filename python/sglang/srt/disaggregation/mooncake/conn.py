@@ -1491,6 +1491,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_item_lens,
             prefill_data_indices,
             dst_data_indices,
+            src_layer_ids=src_layer_ids,
+            dst_layer_ids=dst_layer_ids,
         )
 
         # Scattered pages yield one run per page, so list grouping causes GC churn.
@@ -3144,6 +3146,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             executor=executor,
                             src_keys=src_keys,
                             dst_keys=dst_keys,
+                            src_layer_ids=src_state_layer_ids,
+                            dst_layer_ids=dst_state_layer_ids,
                         )
                         or rc
                     )
@@ -3460,7 +3464,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         executor: concurrent.futures.ThreadPoolExecutor,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        src_layer_ids=None,
+        dst_layer_ids=None,
     ) -> int:
+        pairs = None
+        if src_layer_ids or dst_layer_ids:
+            pairs = build_transfer_entry_pairs(
+                src_layer_ids or [], dst_layer_ids or [], len(src_keys), len(dst_keys)
+            )
         # Zero pointers make the helper's addresses offsets into each entry.
         blocks = self._get_mha_head_slice_blocks(
             src_ptrs=[0] * len(src_keys),
@@ -3471,19 +3482,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_page_indices=np.asarray(dst_swa_page_indices),
             dst_attn_tp_size=dst_attn_tp_size,
             dst_tp_rank=dst_tp_rank,
+            entry_pairs=pairs,
         )
         logger.warning_once(
             "Using SWA state head-slice transfer for different attention TP sizes: "
             f"prefill={self.attn_tp_size}, decode={dst_attn_tp_size}."
         )
-        # Head-slice blocks follow the K-then-V entry order.
-        src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
-            list(range(len(src_keys))),
-            list(range(len(dst_keys))),
-        )
+        if pairs is None:
+            src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
+                list(range(len(src_keys))), list(range(len(dst_keys)))
+            )
+            pairs = list(zip(src_k + src_v, dst_k + dst_v, strict=True))
         futures = []
-        for src_entry, dst_entry, (src_offsets, dst_offsets, length) in zip(
-            src_k + src_v, dst_k + dst_v, blocks, strict=True
+        for (src_entry, dst_entry), (src_offsets, dst_offsets, length) in zip(
+            pairs, blocks, strict=True
         ):
             ranges = np.empty((src_offsets.size, 3), dtype=np.uint64)
             ranges[:, 0] = src_offsets
@@ -3659,6 +3671,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     src_indices=kv_chunk.state_indices,
                                     dst_indices=req.dst_state_indices,
                                     require_state=kv_chunk.is_last_chunk,
+                                    dst_layer_ids=peer.dst_state_layer_ids,
                                 )
                         except (ValueError, RuntimeError) as exc:
                             self.conclude_failure(

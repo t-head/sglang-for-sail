@@ -1326,6 +1326,7 @@ def forward_mega_moe_local_experts(
     *,
     group,
     activation_clamp: Optional[float],
+    expert_ids_are_local: bool = False,
 ) -> torch.Tensor:
     import deep_gemm
 
@@ -1342,7 +1343,7 @@ def forward_mega_moe_local_experts(
     activation = (
         "swiglu_step"
         if _is_sail
-        and mma_type == "mxf4xmxf4"
+        and mma_type in ("mxf4xmxf4", SM80_INT8_MMA_TYPE)
         and experts.moe_runner_config.silu_clamp_mode == "post"
         else "swiglu"
     )
@@ -1359,6 +1360,7 @@ def forward_mega_moe_local_experts(
                     topk_weights[start : start + cap],
                     group=group,
                     activation_clamp=activation_clamp,
+                    expert_ids_are_local=expert_ids_are_local,
                 )
                 for start in range(0, num_tokens, cap)
             ]
@@ -1374,11 +1376,12 @@ def forward_mega_moe_local_experts(
         activation=activation,
     )
     if is_sail() or _device_sm == 90:
-        # Use the PPU/SM90 dispatch ABI and filter IDs by the actual storage shard.
-        local_ids = topk_ids.to(torch.int64) - expert_offset
-        local_ids = torch.where(
-            (local_ids >= 0) & (local_ids < num_local), local_ids, -1
-        )
+        local_ids = topk_ids.to(torch.int64)
+        if not expert_ids_are_local:
+            local_ids = local_ids - expert_offset
+            local_ids = torch.where(
+                (local_ids >= 0) & (local_ids < num_local), local_ids, -1
+            )
         return run_mega_routed_experts(
             experts,
             hidden_states,

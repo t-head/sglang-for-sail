@@ -72,7 +72,9 @@ class TestKimiK3MegaMoENorm(CustomTestCase):
                     binding.MegaMoECombineEpilogue = object
                 moe = SimpleNamespace(
                     routed_expert_norm=norm,
-                    experts=SimpleNamespace(should_fuse_routed_scaling_factor_in_topk=True),
+                    experts=SimpleNamespace(
+                        should_fuse_routed_scaling_factor_in_topk=True
+                    ),
                     _routed_needs_reduce=False,
                     _latent_norm=norm,
                 )

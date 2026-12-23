@@ -335,6 +335,7 @@ def make_runner(
                 starts,
                 ends,
                 heads,
+                case["weights"].stride(0),
                 rows,
                 case["mapping"].stride(0),
                 case["regions"],

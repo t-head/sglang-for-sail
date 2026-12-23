@@ -90,9 +90,16 @@ def build_sm80_mega_moe_experts_weights(experts) -> None:
 
     from deep_gemm import transform_weights_for_mega_moe
 
+    kwargs = (
+        {"activation": "swiglu_step"}
+        if getattr(getattr(experts, "moe_runner_config", None), "silu_clamp_mode", None)
+        == "post"
+        else {}
+    )
     l1, l2 = transform_weights_for_mega_moe(
         (experts.w13_weight.data, experts.w13_weight_scale.data.squeeze(-1)),
         (experts.w2_weight.data, experts.w2_weight_scale.data.squeeze(-1)),
+        **kwargs,
     )
     # Keep the packed weights and 2D kernel scales in registered parameters.
     # This in-place packing does not support online checkpoint reloads.

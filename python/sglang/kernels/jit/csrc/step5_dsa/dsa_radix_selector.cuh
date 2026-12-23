@@ -44,7 +44,7 @@ bool use_w256(const tvm::ffi::TensorView scores) {
 
 /// \brief Select the top-k logical regions of a Step5 DSA score row.
 ///
-/// Ranks only the live prefix [0, position / region_block) of each row, writes
+/// Ranks only the live history prefix of each row, writes
 /// the selected history regions to slots [0, k) and the current region to slot
 /// `topk`; every unwritten slot stays -1. Slots inside [0, k) are unordered:
 /// the staging pass hands them out with atomics, so only the selected set is
@@ -56,7 +56,8 @@ bool use_w256(const tvm::ffi::TensorView scores) {
 ///
 /// \param scores contiguous FP32 [query, heads, regions] scores, -0.0 already
 ///     folded to +0.0
-/// \param query_positions contiguous int64 [query] logical token positions
+/// \param query_bounds contiguous [query] int32 history counts or int64 token
+///     positions
 /// \param block_table contiguous int32 [pages] or [query, pages]
 ///     logical-to-physical pages; only read when \p packed
 /// \param candidate_workspace contiguous int32 [query, heads, capacity] radix
@@ -73,7 +74,7 @@ bool use_w256(const tvm::ffi::TensorView scores) {
 ///     region ids
 void radix_select(
     const tvm::ffi::TensorView scores,
-    const tvm::ffi::TensorView query_positions,
+    const tvm::ffi::TensorView query_bounds,
     const tvm::ffi::TensorView block_table,
     const tvm::ffi::TensorView candidate_workspace,
     const tvm::ffi::TensorView region_output,
@@ -85,7 +86,7 @@ void radix_select(
   if (use_w256(scores)) {
     dsa_selector_w256::dsa_radix_select(
         scores,
-        query_positions,
+        query_bounds,
         block_table,
         candidate_workspace,
         region_output,
@@ -97,7 +98,7 @@ void radix_select(
   } else {
     dsa_selector_w1024::dsa_radix_select(
         scores,
-        query_positions,
+        query_bounds,
         block_table,
         candidate_workspace,
         region_output,

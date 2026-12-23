@@ -41,13 +41,16 @@ def can_use_step5_scoring_compact(device: torch.device) -> bool:
     )
 
 
-def _check(value, *, shape, dtype, device, name):
+def _check(value, *, shape, dtype, device, name, row_strided=False):
     if (
         value.layout != torch.strided
         or tuple(value.shape) != shape
         or value.dtype != dtype
         or value.device != device
-        or not value.is_contiguous()
+        or not (
+            value.is_contiguous()
+            or (row_strided and value.stride(1) == 1 and value.stride(0) >= shape[1])
+        )
     ):
         raise ValueError(
             f"Step5 scoring {name} requires contiguous {shape}/{dtype} on {device}"
@@ -119,7 +122,6 @@ def step5_paged_scores(
     _check(q, shape=tuple(q.shape), dtype=q.dtype, device=q.device, name="q")
     if weights.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("Step5 scoring weights must be BF16 or FP32")
-    explicit_weight_scale = weight_scale is not None
     if weight_scale is None:
         weight_scale = 0.5 if weights.dtype == torch.bfloat16 else 1.0
     _check(
@@ -128,6 +130,7 @@ def step5_paged_scores(
         dtype=weights.dtype,
         device=q.device,
         name="weights",
+        row_strided=True,
     )
     if (
         compressed_index_keys.ndim != 4
@@ -201,7 +204,10 @@ def step5_paged_scores(
             positions,
         ):
             lo = value.data_ptr()
-            if max(a, lo) < min(b, lo + value.numel() * value.element_size()):
+            span = value.numel()
+            if value is weights:
+                span = (tokens - 1) * weights.stride(0) + heads
+            if max(a, lo) < min(b, lo + span * value.element_size()):
                 raise ValueError("Step5 scoring output must not alias inputs")
     if tokens:
         if can_use_step5_scoring_cute(q.device):
@@ -209,7 +215,7 @@ def step5_paged_scores(
 
             launch(
                 q,
-                weights,
+                weights.contiguous(),
                 compressed_index_keys,
                 req_to_token,
                 row_to_req,
@@ -230,9 +236,6 @@ def step5_paged_scores(
             return out
         from sglang.kernels.ops.attention.step5.scoring_triton import launch
 
-        if explicit_weight_scale:
-            weights = weights.float() * weight_scale
-            weight_scale = 1.0
         if (
             compact_workspace is not None
             and heads == 4
@@ -251,7 +254,7 @@ def step5_paged_scores(
 
             launch_compact(
                 q.to(torch.float8_e4m3fn).view(torch.uint8),
-                weights,
+                weights.contiguous(),
                 compressed_index_keys,
                 req_to_token,
                 row_to_req,

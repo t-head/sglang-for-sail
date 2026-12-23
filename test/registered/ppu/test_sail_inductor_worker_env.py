@@ -3,6 +3,10 @@ import os
 import unittest
 from unittest.mock import patch
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
 
 class TestSailInductorEnv(unittest.TestCase):
     def test_defaults_before_scheduler_spawn(self):

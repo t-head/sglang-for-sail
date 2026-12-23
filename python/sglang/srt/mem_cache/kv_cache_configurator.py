@@ -676,7 +676,9 @@ class KVCacheConfigurator:
 
             config = self.memory_pool_config
             if config is None and not self.is_draft_worker:
-                config = self._resolve_memory_pool_config(pre_model_load_memory)
+                config, sparse_kv_hbm_sizing = self._resolve_memory_pool_config(
+                    pre_model_load_memory
+                )
             step5_budget = Step5PoolConfigurator._validate_step5_construction(
                 kvc=self, config=config
             )

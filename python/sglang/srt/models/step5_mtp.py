@@ -9,6 +9,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from sglang.kernels.ops.attention.step5 import is_ppu_device
 from sglang.srt.configs.step5 import (
     Step5Config,
     resolve_step5_layer_selection,
@@ -16,6 +17,7 @@ from sglang.srt.configs.step5 import (
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -60,10 +62,14 @@ class Step5DraftModel(nn.Module):
             (8, 1, 8),
             (8, 2, 4),
             (16, 1, 16),
+            (16, 2, 8),
+            (16, 4, 4),
             (16, 1, 8),
             (16, 1, 4),
         ) or parallel.pp_size != 1:
-            raise ValueError("Step5 draft requires TP4, TP8, TP16, or DP2/TP4 with PP1")
+            raise ValueError(
+                "Step5 draft requires TP4, TP8, TP16, DP2/TP4, or TP16/attention-DP2/DP4 with PP1"
+            )
         use_dp_attention_reduce = parallel.attn_dp_size > 1
         if (
             config.num_hidden_layers,
@@ -96,8 +102,12 @@ class Step5DraftModel(nn.Module):
         self.hnorm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
         )
-        self.eh_proj = nn.Linear(
-            config.hidden_size * 2, config.hidden_size, bias=False, dtype=torch.bfloat16
+        self.eh_proj = ReplicatedLinear(
+            config.hidden_size * 2,
+            config.hidden_size,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            prefix=add_prefix("eh_proj", prefix),
         )
         layer_prefix = add_prefix(f"layers.{layer_id}", prefix)
         with layer_stack():
@@ -148,9 +158,34 @@ class Step5DraftModel(nn.Module):
             if self.mtp_image_token_id is not None or input_embeds is None
             else input_embeds
         )
-        embedded = self.enorm(embedded.bfloat16())
-        normalized_previous = self.hnorm(previous.bfloat16())
-        hidden_states = self.eh_proj(torch.cat((embedded, normalized_previous), dim=-1))
+        if (
+            is_ppu_device(previous.device)
+            and self.hidden_size == 4096
+            and embedded.shape == previous.shape
+            and embedded.device == previous.device
+            and self.enorm.weight.dtype == self.hnorm.weight.dtype == torch.float32
+            and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
+            and self.enorm.weight.is_contiguous()
+            and self.hnorm.weight.is_contiguous()
+            and not any(
+                norm._forward_hooks or norm._forward_pre_hooks
+                for norm in (self.enorm, self.hnorm)
+            )
+        ):
+            from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import mtp_norm_pair
+
+            projected_input = mtp_norm_pair(
+                embedded,
+                previous,
+                self.enorm.weight,
+                self.hnorm.weight,
+                self.enorm.variance_epsilon,
+            )
+        else:
+            embedded = self.enorm(embedded.bfloat16())
+            normalized_previous = self.hnorm(previous.bfloat16())
+            projected_input = torch.cat((embedded, normalized_previous), dim=-1)
+        hidden_states, _ = self.eh_proj(projected_input)
         residual_batch.start(forward_batch)
         hidden_states = self.mtp_block(
             positions=positions,
@@ -208,7 +243,7 @@ class Step5MTP(nn.Module):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(
-            config, valid_vocab_size=valid_vocab_size
+            config, valid_vocab_size=valid_vocab_size, use_sail_deepgemm_lm_head=True
         )
 
     @property
