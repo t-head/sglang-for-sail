@@ -22,19 +22,45 @@ _deepgemm_snapshot_mode() {
     fi
 }
 
+# Check the tested commit in both trusted runner phases. The default branch
+# can dispatch Nightly against a different branch, so its SHA is not proof.
+_deepgemm_shared_target() {
+    [[ "${PPU_CI_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 1
+    case "${GITHUB_EVENT_NAME:-}" in
+        push)
+            [[ "${GITHUB_REF_PROTECTED:-}" == true && "${GITHUB_REF:-}" == refs/heads/?* &&
+               "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] || return 1
+            ;;
+        schedule|workflow_dispatch)
+            [[ "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    [[ -d "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" &&
+       -n "${PPU_CI_DEEPGEMM_SDK:-}" && -n "${PPU_CI_DEEPGEMM_VERSION:-}" ]] || return 1
+    printf '%s/v1/%s/%s/%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" \
+        "$PPU_CI_DEEPGEMM_SDK" "$PPU_CI_DEEPGEMM_VERSION" "$PPU_CI_BOARD"
+}
+
 deepgemm_prepare() {
     local mode=$1 root=$2
     local scope base_scope="" case_path target fallback="" stage worker_component
     local can_publish=false case_id case_mode seed_mode publish=""
     local -a case_ids
-    [[ "$mode" == fast_sanity || "$mode" == light_perf ]] || return 0
-    [[ "$RECIPE_NNODES" == 1 && "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
+    if [[ -n "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ]]; then
+        case "$mode" in
+            fast_sanity|model_sanity|e2e_perf) ;;
+            light_perf) [[ "$RECIPE_NNODES" == 1 ]] || return 0 ;;
+            *) return 0 ;;
+        esac
+    else
+        [[ "$RECIPE_NNODES" == 1 && ( "$mode" == fast_sanity || "$mode" == light_perf ) ]] || return 0
+    fi
+    [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ && "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
        "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ &&
        "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]] || return 0
-    local shared_mode=""
+    local shared_mode="" shared_target
     if [[ -n "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ]]; then
-        # All jobs, including protected pushes, are read-only consumers.
-        # The offline publisher has separate credentials and never sees PR output.
         shared_mode=private
         scope=""
     else
@@ -62,11 +88,23 @@ deepgemm_prepare() {
     if [[ -n "$shared_mode" ]]; then
         # Stage one verified snapshot per job. Workers copy it into separate JIT dirs.
         mkdir -m 700 -- "$stage" || return 1
-        if python3 -I -B "$_deepgemm_component/deepgemm_snapshot.py" \
+        # Decide cold eligibility before reading. Another case can publish
+        # between this check and finalize, where the writer merges under lock.
+        if shared_target=$(_deepgemm_shared_target) &&
+            [[ ! -e "$shared_target/current" && ! -L "$shared_target/current" ]]; then
+            mkdir -m 700 -- "$stage/.shared" || return 1
+            shared_mode=shared_update
+        elif python3 -I -B "$_deepgemm_component/deepgemm_snapshot.py" \
             --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "${PPU_CI_DEEPGEMM_SDK:-}" \
             --version "${PPU_CI_DEEPGEMM_VERSION:-}" --board "$PPU_CI_BOARD" \
             "$stage/.shared" >&3; then
             shared_mode=shared
+            [[ -z "$shared_target" ]] || shared_mode=shared_update
+        fi
+        # An unreadable or corrupt active snapshot stays private for this run.
+        if [[ "$shared_mode" == shared_update ]]; then
+            printf '%s\n' "$PPU_CI_DEEPGEMM_SDK" "$PPU_CI_DEEPGEMM_VERSION" > "$stage/.shared/BUILD"
+            publish="shared:$shared_target"
         fi
     fi
     target="$root/.deepgemm-seeds-v2/$scope/$case_path"
@@ -102,32 +140,54 @@ deepgemm_prepare() {
     fi
 }
 
-_deepgemm_publish_snapshot() {
-    local baseline=$1 incoming=$2 target=$3 token=$4
-    [[ -d "$incoming" ]] || return 0
-    if ! PPU_CI_REF_TOKEN="$token" python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
-        --publish --baseline "$baseline" "$incoming" "$target" >&3; then
+_deepgemm_publish_case() {
+    local stage=$1 raw=$2 token=$3 suffix=${4:+/$4}
+    local incoming="$raw/deepgemm-cache-export$suffix"
+    [[ -d "$incoming" && ! -L "$incoming" ]] || return 0
+    if [[ "$deepgemm_seed_publish" == shared:* ]]; then
+        if ! (umask 022; python3 -I -B "$_deepgemm_component/publish_deepgemm_snapshot.py" \
+            --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "$PPU_CI_DEEPGEMM_SDK" \
+            --version "$PPU_CI_DEEPGEMM_VERSION" --board "$PPU_CI_BOARD" \
+            --publish "$incoming" >&3); then
+            echo 'DeepGEMM shared publication unavailable. Recipe passed.' >&3
+        fi
+    elif ! PPU_CI_REF_TOKEN="$token" python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
+        --publish --baseline "$stage$suffix" "$incoming" "$deepgemm_seed_publish$suffix" >&3; then
         echo 'DeepGEMM seed publication unavailable. Recipe passed.' >&3
     fi
 }
 
 deepgemm_finalize() {
     local rc=$1 raw=$2 token=$3 stage="$GITHUB_WORKSPACE/.ppu-deepgemm-seed"
-    local case_id case_mode
+    local case_id case_mode shared_target rank
     local -a case_ids
     (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" ]] || return 0
+    if [[ "$deepgemm_seed_publish" == shared:* ]]; then
+        shared_target=$(_deepgemm_shared_target) || return 0
+        [[ "$deepgemm_seed_publish" == "shared:$shared_target" ]] || return 0
+    fi
     if [[ "${TIER:-}" == light_perf ]]; then
         # Only publish cases present in the checked result and prepared by the trusted runner.
         read -r -a case_ids <<< "$PPU_CI_LIGHT_PERF_CASE_IDS"
         for case_id in "${case_ids[@]}"; do
             [[ "$case_id" =~ ^[a-z0-9][a-z0-9_-]{0,127}$ ]] || continue
             read -r case_mode < "$stage/$case_id/MODE" || continue
-            [[ "$case_mode" == record || "$case_mode" == refresh ]] || continue
+            if [[ "$deepgemm_seed_publish" == shared:* ]]; then
+                [[ "$case_mode" == shared_update ]] || continue
+            else
+                [[ "$case_mode" == record || "$case_mode" == refresh ]] || continue
+            fi
             jq -e --arg id "$case_id" '.case_status[$id] == true' "$raw/public-candidate.json" >/dev/null || continue
             echo "DeepGEMM publishing case=$case_id" >&3
-            _deepgemm_publish_snapshot "$stage/$case_id" "$raw/deepgemm-cache-export/$case_id" "$deepgemm_seed_publish/$case_id" "$token"
+            _deepgemm_publish_case "$stage" "$raw" "$token" "$case_id"
         done
     else
-        _deepgemm_publish_snapshot "$stage" "$raw/deepgemm-cache-export" "$deepgemm_seed_publish" "$token"
+        _deepgemm_publish_case "$stage" "$raw" "$token"
+        if [[ "$deepgemm_seed_publish" == shared:* ]]; then
+            # Cluster Run puts rank 0 in raw and other ranks in isolated subdirectories.
+            for ((rank=1; rank<${WORKER_POD_COUNT:-1}; rank++)); do
+                _deepgemm_publish_case "$stage" "$raw/ranks/rank-$rank" "$token"
+            done
+        fi
     fi
 }

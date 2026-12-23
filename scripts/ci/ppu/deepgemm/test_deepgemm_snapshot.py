@@ -218,6 +218,194 @@ class SnapshotTest(unittest.TestCase):
         ):
             self.assertEqual(dg.restore(self.store, self.root / "restored"), 1)
 
+    def run_recipe(self, name, *, tier="fast_sanity", rc=0, **overrides):
+        work = self.root / name
+        work.mkdir()
+        # Simulate the pinned worker image without installing PyTorch or DeepGEMM.
+        venv = self.root / "venv"
+        if not venv.exists():
+            subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", venv], check=True
+            )
+            site = next(venv.glob("lib/python*/site-packages"))
+            dist = site / "deep_gemm-1.0+test.dist-info"
+            dist.mkdir()
+            (dist / "METADATA").write_text("Name: deep-gemm\nVersion: 1.0+test\n")
+            compiler = venv / "bin/hgcc"
+            compiler.write_text("#!/bin/sh\necho 'Release version sdk'\n")
+            compiler.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": str(venv / "bin") + os.pathsep + os.environ["PATH"],
+            "TMPDIR": str(work),
+            "GITHUB_WORKSPACE": str(work),
+            "PPU_CI_ARTIFACT_DIR": str(work),
+            "PPU_CI_RECIPE_SOURCE_DIR": str(work),
+            "GITHUB_EVENT_NAME": "push",
+            "PPU_CI_DEEPGEMM_PROTECTED_SHA": "",
+            "GITHUB_REF": "refs/heads/release/test",
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_SHA": "b" * 40,
+            "PPU_CI_SOURCE_SHA": "b" * 40,
+            "EXPECTED_IMAGE_DIGEST": "sha256:" + "a" * 64,
+            "PPU_CI_BOARD": "board",
+            "RECIPE_PPU_COUNT": "1",
+            "RECIPE_NNODES": "1",
+            "MODEL_KEY": "test",
+            "TIER": tier,
+            "PPU_CI_LIGHT_PERF_CASE_IDS": "prefill decode",
+            "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT": str(self.root),
+            "PPU_CI_DEEPGEMM_SDK": "sdk",
+            "PPU_CI_DEEPGEMM_VERSION": "1.0+test",
+            **overrides,
+        }
+        result = subprocess.run(
+            [
+                "bash",
+                "-euc",
+                """
+exec 3>&1
+source "$1/runner.sh"
+export PPU_CI_DEEPGEMM_SEED_MODE="" deepgemm_seed_publish=""
+deepgemm_prepare "$TIER" "$GITHUB_WORKSPACE/legacy"
+runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+cat > bench.sh <<'SH'
+set -eu
+for n in "$@"; do
+    entry=$(printf '%s/cache/kernel.gemm.%032x' "$DG_JIT_CACHE_DIR" "$n")
+    [[ ! -f "$entry/kernel.cubin" ]] || continue
+    mkdir -p "$entry"
+    echo source > "$entry/kernel.cu"
+    echo "binary-$n" > "$entry/kernel.cubin"
+done
+SH
+if [[ "$TIER" == light_perf ]]; then
+    bash "$runtime/worker.sh" prefill bash bench.sh 1 3
+    bash "$runtime/worker.sh" decode bash bench.sh 1 4
+    echo '{"case_status":{"prefill":true,"decode":false}}' > public-candidate.json
+else
+    run_rank() (
+        source_dir=$GITHUB_WORKSPACE
+        artifact_dir=$1
+        shift
+        cleanup_dirs=()
+        source "$runtime/worker.sh"
+        deepgemm_worker_prepare
+        deepgemm_worker_run -- bash bench.sh "$@"
+        rm -rf -- "${cleanup_dirs[@]}"
+    )
+    run_rank "$PPU_CI_ARTIFACT_DIR" ${KEYS-1 2}
+    export WORKER_POD_COUNT=$RECIPE_NNODES
+    for ((rank=1; rank<WORKER_POD_COUNT; rank++)); do
+        run_rank "$PPU_CI_ARTIFACT_DIR/ranks/rank-$rank" 1 "$((rank + 2))"
+    done
+fi
+if [[ -n "${FINAL_EVENT:-}" ]]; then export GITHUB_EVENT_NAME="$FINAL_EVENT"; fi
+deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
+""",
+                "run",
+                str(HERE),
+                str(rc),
+            ],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((work / "legacy").exists())
+        return work / "deepgemm-cache-export"
+
+    def test_protected_push_bootstraps_then_exports_only_missing_keys(self):
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        cold = self.run_recipe("cold")
+        self.assertEqual({p.name for p in (cold / "cache").iterdir()}, {key(1), key(2)})
+        self.assertEqual(dg.restore(store, self.root / "first"), 2)
+        delta = self.run_recipe("next", KEYS="2 3")
+        self.assertEqual({p.name for p in (delta / "cache").iterdir()}, {key(3)})
+        self.assertEqual(dg.restore(store, self.root / "second"), 3)
+        head = dg.current(store)
+        self.assertFalse(self.run_recipe("replay", KEYS="1 2 3").exists())
+        self.assertFalse(
+            self.run_recipe(
+                "pr", GITHUB_EVENT_NAME="pull_request_target", KEYS="4"
+            ).exists()
+        )
+        self.assertEqual(dg.current(store), head)
+        self.assertEqual(len(writer.revisions(store / "snapshots")), 2)
+
+    def test_shared_light_perf_publishes_only_passing_cases(self):
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        self.run_recipe("fast")
+        delta = self.run_recipe("perf", tier="light_perf")
+        for case, i in [("prefill", 3), ("decode", 4)]:
+            self.assertEqual(
+                {p.name for p in (delta / case / "cache").iterdir()}, {key(i)}
+            )
+        _, entries = dg.manifest(store, dg.current(store))
+        self.assertEqual(set(entries), {key(1), key(2), key(3)})
+
+    def test_nightly_uses_approved_target_instead_of_dispatcher(self):
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        nightly = dict(
+            GITHUB_EVENT_NAME="schedule",
+            GITHUB_REF="refs/heads/default",
+            GITHUB_SHA="a" * 40,
+            GITHUB_REF_PROTECTED="false",
+            PPU_CI_DEEPGEMM_PROTECTED_SHA="b" * 40,
+        )
+        self.run_recipe("nightly", tier="model_sanity", **nightly)
+        self.assertEqual(dg.restore(store, self.root / "first"), 2)
+        self.run_recipe("perf", tier="e2e_perf", RECIPE_NNODES="4", **nightly)
+        _, entries = dg.manifest(store, dg.current(store))
+        self.assertEqual(set(entries), {key(i) for i in range(1, 6)})
+        nightly.update(GITHUB_EVENT_NAME="workflow_dispatch")
+        self.run_recipe("manual-nightly", tier="model_sanity", KEYS="6", **nightly)
+        self.assertEqual(dg.restore(store, self.root / "last"), 6)
+
+    def test_corrupt_snapshot_does_not_bootstrap_over_existing_pointer(self):
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        self.run_recipe("first")
+        head = dg.current(store)
+        path, _ = dg.manifest(store, head)
+        (path / key(1) / "kernel.cubin").unlink()
+        self.assertFalse(self.run_recipe("bad", KEYS="3").exists())
+        self.assertEqual(dg.current(store), head)
+
+    def test_shared_snapshot_write_gates(self):
+        for name, overrides in [
+            ("pr", dict(GITHUB_EVENT_NAME="pull_request_target")),
+            ("manual", dict(GITHUB_EVENT_NAME="workflow_dispatch")),
+            ("scheduler_only", dict(GITHUB_EVENT_NAME="schedule")),
+            (
+                "wrong_target",
+                dict(
+                    GITHUB_EVENT_NAME="schedule", PPU_CI_DEEPGEMM_PROTECTED_SHA="a" * 40
+                ),
+            ),
+            (
+                "pr_with_protected_base",
+                dict(
+                    GITHUB_EVENT_NAME="pull_request_target",
+                    PPU_CI_DEEPGEMM_PROTECTED_SHA="b" * 40,
+                ),
+            ),
+            ("unprotected", dict(GITHUB_REF_PROTECTED="false")),
+            ("tag", dict(GITHUB_REF="refs/tags/test")),
+            ("mismatch", dict(PPU_CI_SOURCE_SHA="c" * 40)),
+            ("other_sdk", dict(PPU_CI_DEEPGEMM_SDK="other")),
+            ("other_library", dict(PPU_CI_DEEPGEMM_VERSION="other")),
+            ("empty", dict(KEYS="")),
+        ]:
+            with self.subTest(name=name):
+                self.assertFalse(self.run_recipe(name, **overrides).exists())
+        self.assertTrue(self.run_recipe("failed", rc=1).exists())
+        self.assertTrue(
+            self.run_recipe("changed", FINAL_EVENT="pull_request_target").exists()
+        )
+        self.assertFalse((self.root / "v1").exists())
+
     def test_recipes_share_only_the_read_only_seed(self):
         writer.publish(self.store, self.source(1))
         for mode, version in (
@@ -239,7 +427,7 @@ class SnapshotTest(unittest.TestCase):
                 PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(self.root),
                 PPU_CI_DEEPGEMM_SDK="sdk",
                 PPU_CI_DEEPGEMM_VERSION=version,
-                GITHUB_EVENT_NAME="push",
+                GITHUB_EVENT_NAME="pull_request_target",
                 GITHUB_REF_PROTECTED="true",
                 GITHUB_SHA="sha",
                 PPU_CI_SOURCE_SHA="sha",
