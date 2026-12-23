@@ -4887,6 +4887,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
+    _sail_q8_fuse_io = False
 
     def __init__(
         self,
@@ -5152,6 +5153,26 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             if cache_k_rope is None:
                 cache_k_rope = cache_k_nope[..., self.kv_lora_rank :]
                 cache_k_nope = cache_k_nope[..., : self.kv_lora_rank]
+            if (
+                self._sail_q8_fuse_io
+                and not _is_hip
+                and self.kv_cache_dim == 576
+                and self._write_loc_dcp_span == 1
+                and cache_k_nope.dtype == cache_k_rope.dtype == torch.bfloat16
+                and cache_k_nope.shape[-1] == 512
+                and cache_k_rope.shape[-1] == 64
+                and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
+                and loc.numel() >= 3904
+            ):
+                set_mla_kv_buffer_cast_triton(
+                    dst_buffer.view(fp8_dtype),
+                    loc,
+                    cache_k_nope,
+                    cache_k_rope,
+                    dcp_world_size=1,
+                    dcp_rank=0,
+                )
+                return
             set_mla_kv_buffer_triton_fp8_quant(
                 dst_buffer,
                 loc,
@@ -5594,6 +5615,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             index_head_dim, self.use_fp4_indexer, self.use_bf16_indexer
         )
         self.index_kpool = index_kpool
+        self._sail_q8_fuse_io = (
+            index_kpool == 1 and is_sail() and envs.SGLANG_SAIL_Q8_FUSE_IO.get()
+        )
         self.index_kpool_compress = index_kpool_compress
         self.tail_extra_slots = tail_extra_slots
         assert self.page_size % index_kpool == 0, (

@@ -2445,6 +2445,12 @@ class Envs:
     # Serves the wheel selection through a single page-table gather instead of
     # the per-query index_select expansion the dsv4 path pays for.
     SGLANG_DSA_DEEPSELECT_DECODE = EnvBool(False)
+    # GLM-5.3 native raw E4M3 Q8 on 39-SM SM89. Opt in per worker.
+    # Target prefill, decode and verify require FlashMLA #169 BF16 output.
+    SGLANG_SAIL_Q8_MEGA = EnvBool(False)
+    # Select head-parallel Q and long cast-on-store KV independently of Mega.
+    # Leave both off for the native Q8 kernels.
+    SGLANG_SAIL_Q8_FUSE_IO = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)

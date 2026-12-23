@@ -891,6 +891,8 @@ class DeepseekSparseAttnBackend(
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     _is_ppu_sm89: bool = False
     _ppu_native_flat_fp8: bool = False
+    _sail_q8_mega: bool = False
+    _sail_q8_fuse_io: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1236,6 +1238,9 @@ class DeepseekSparseAttnBackend(
         )
         if self._ppu_native_flat_fp8:
             self._configure_ppu_native_q8()
+            self._sail_q8_fuse_io = envs.SGLANG_SAIL_Q8_FUSE_IO.get()
+            if envs.SGLANG_SAIL_Q8_MEGA.get() and not model_runner.is_draft_worker:
+                self._configure_sail_q8_mega(hf_config)
         elif _is_sail and "flashmla_sparse_q8" in (
             self.dsa_prefill_impl,
             self.dsa_decode_impl,
@@ -3411,6 +3416,12 @@ class DeepseekSparseAttnBackend(
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
                 reuse_buffers=phase == "decode",
+                mega_phase=(
+                    phase
+                    if self._sail_q8_mega
+                    and not forward_batch.forward_mode.is_draft_extend_v2()
+                    else None
+                ),
                 first_prefill_chunk=not any(forward_batch.extend_prefix_lens_cpu or ()),
             )
 
@@ -3869,6 +3880,7 @@ class DeepseekSparseAttnBackend(
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
                 reuse_buffers=True,
+                mega_phase="decode" if self._sail_q8_mega else None,
             )
         elif _is_sail and dsa_impl == "flashmla_sparse_q8":
             if q_all is None:
@@ -4409,6 +4421,32 @@ class DeepseekSparseAttnBackend(
         self._ppu_q8_buffers: dict[tuple, torch.Tensor] = {}
         self._ppu_q8_buffers_eager: dict[tuple, torch.Tensor] = {}
 
+    def _configure_sail_q8_mega(self, hf_config) -> None:
+        # Native Q8 has already validated SM89, raw E4M3, top-k 2048 and no DCP.
+        if not (
+            "GlmMoeDsaForCausalLM" in (getattr(hf_config, "architectures", None) or [])
+            and self.num_q_heads == 64
+            and self.kv_cache_dim == 576
+            and self.dsa_index_kpool == 1
+            and self.physical_page_size == 64
+            and torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            == 39
+        ):
+            print_warning_once(
+                "SGLANG_SAIL_Q8_MEGA ignored. Requires GLM H64, D576, KPool 1, "
+                "page size 64 and 39 SMs. Keeping native Q8."
+            )
+            return
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            validate_sail_q8_mega,
+        )
+
+        # Both phases may run locally during PD warmup and speculative serving.
+        validate_sail_q8_mega(self.device, prefill=True, decode=True)
+        self._sail_q8_mega = True
+
     def _acquire_ppu_q8_buffer(self, kind, shape, dtype, device, reuse, fill=None):
         rows = shape[0]
         capacity = self._ppu_q8_max_num_tokens
@@ -4471,6 +4509,7 @@ class DeepseekSparseAttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         reuse_buffers: bool = False,
         first_prefill_chunk: bool = False,
+        mega_phase: Literal["prefill", "decode"] | None = None,
     ) -> torch.Tensor:
         rows, heads, dim = q_nope.shape
         if q_rope is None:
@@ -4550,9 +4589,22 @@ class DeepseekSparseAttnBackend(
         # Keep the native kernel's Q-cast grid bounded for long prefills.
         for start in range(0, rows, 65536):
             end = min(start + 65536, rows)
-            concat_and_cast_q_fp8_pad(
-                q_fp8[start:end], q_nope[start:end], q_rope[start:end], heads
-            )
+            if (
+                self._sail_q8_fuse_io
+                and heads == 64
+                and flat_dim == 576
+                and not has_kpool
+                and q_nope.dtype == q_rope.dtype == torch.bfloat16
+                and q_nope.stride(-1) == q_rope.stride(-1) == 1
+                and (rows <= 96 or rows >= 3904)
+            ):
+                concat_and_cast_q_fp8_heads(
+                    q_fp8[start:end], q_nope[start:end], q_rope[start:end]
+                )
+            else:
+                concat_and_cast_q_fp8_pad(
+                    q_fp8[start:end], q_nope[start:end], q_rope[start:end], heads
+                )
 
         from sglang.kernels.ops.attention import (
             flash_mla_sparse_quantized_decode_fwd,
@@ -4563,6 +4615,32 @@ class DeepseekSparseAttnBackend(
         if padded_sink is not None and pad_heads != heads:
             padded_sink = torch.nn.functional.pad(
                 padded_sink, (0, pad_heads - heads), value=float("-inf")
+            )
+
+        # Check the original width, not the padded width. A padded KPool
+        # tail must keep the ordinary kernel's length and masking semantics.
+        if (
+            mega_phase is not None
+            and heads == 64
+            and flat_dim == 576
+            and not has_kpool
+            and width == _PPU_Q8_INDEX_TOPK
+            and attn_sink is None
+            and kv_cache.is_contiguous()
+            and kv_cache.numel() > 0
+            and (mega_phase == "prefill" or kv_cache.numel() % (64 * 576) == 0)
+        ):
+            from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                forward_sail_q8_mega,
+            )
+
+            return forward_sail_q8_mega(
+                q_fp8,
+                kv_cache,
+                indices,
+                sm_scale,
+                topk_length,
+                decode=mega_phase == "decode",
             )
 
         if flat_dim == 576 and reuse_buffers and padded_width <= 2048:

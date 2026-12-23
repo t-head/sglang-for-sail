@@ -52,6 +52,107 @@ def _make_backend_stub(
 
 
 class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
+    def test_mega_rejects_old_wv_output_before_serving(self):
+        from sglang.srt.hardware_backend.sail.attention import flash_mla as mla
+
+        with patch.object(mla, "_load_mega") as load:
+            load.return_value.decode.return_value = (
+                torch.empty(1, 8, 4096, dtype=torch.float8_e4m3fn),
+                torch.ones(1, 8, 1),
+                torch.empty(1, 64),
+            )
+            with self.assertRaisesRegex(RuntimeError, "decode startup.*BF16"):
+                mla.validate_sail_q8_mega("cpu", prefill=False, decode=True)
+
+    def test_native_q8_mega_startup_and_dispatch(self):
+        from sglang.kernels.ops import attention as ops
+        from sglang.srt.hardware_backend.sail.attention import flash_mla as mla
+
+        b = _make_backend_stub(num_q_heads=64, device="cpu")
+        b._ppu_q8_topk_capacity = 2176
+        b._ppu_q8_max_num_tokens = 0
+        b._ppu_q8_buffers_eager = {}
+        b.physical_page_size = 64
+        cfg = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        self.assertFalse(b._sail_q8_mega)
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(multi_processor_count=39),
+            ),
+            patch.object(mla, "validate_sail_q8_mega") as validate,
+        ):
+            b._configure_sail_q8_mega(cfg)
+            validate.assert_called_once_with("cpu", prefill=True, decode=True)
+            self.assertTrue(b._sail_q8_mega)
+
+        q = torch.zeros(3, 64, 576, dtype=torch.bfloat16)
+        kv = torch.zeros(128, 1, 576, dtype=torch.float8_e4m3fn)
+        idx = torch.zeros(3, 2048, dtype=torch.int32)
+        lengths = torch.tensor([1, 2, 3], dtype=torch.int32)
+        out = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
+        args = {
+            "q_nope": q[..., :512],
+            "q_rope": q[..., 512:],
+            "kv_cache": kv,
+            "page_table_1": idx,
+            "sm_scale": 0.0625,
+            "v_head_dim": 512,
+            "topk_length": lengths,
+        }
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.concat_and_cast_q_fp8_pad"
+            ) as cast,
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.concat_and_cast_q_fp8_heads"
+            ) as heads_cast,
+            patch.object(mla, "_load_mega") as load,
+            patch.object(
+                ops, "flash_mla_sparse_quantized_decode_fwd", return_value=out
+            ) as dec,
+            patch.object(
+                ops, "flash_mla_sparse_quantized_fwd", return_value=out
+            ) as pre,
+        ):
+            mega = load.return_value
+            mega.prefill.return_value = (out, None, None, None)
+            mega.decode.return_value = (out, None, None)
+            run = b._forward_ppu_native_q8
+            run(**args)
+            run(**args, reuse_buffers=True)
+            run(
+                **args,
+                reuse_buffers=True,
+                mega_phase="decode",
+                attn_sink=torch.zeros(64),
+            )
+            run(
+                **dict(args, page_table_1=idx[:, :1984].contiguous()),
+                mega_phase="prefill",
+            )
+            run(**dict(args, kv_cache=kv[:65]), reuse_buffers=True, mega_phase="decode")
+            self.assertEqual(pre.call_count, 2)
+            self.assertEqual(dec.call_count, 3)
+            load.assert_not_called()
+            self.assertIs(run(**args, mega_phase="prefill"), out)
+            self.assertIs(run(**args, reuse_buffers=True, mega_phase="decode"), out)
+            self.assertEqual(
+                mega.prefill.call_args.kwargs["indices"].shape, (3, 1, 2048)
+            )
+            kw = mega.decode.call_args.kwargs
+            heads_cast.assert_not_called()
+            self.assertEqual(kw["q"].data_ptr(), cast.call_args.args[0].data_ptr())
+            self.assertEqual(kw["q"].dtype, torch.float8_e4m3fn)
+            self.assertEqual(kw["k_cache"].shape, (2, 64, 1, 576))
+            self.assertEqual(kw["num_per_channels"], 0)
+            self.assertTrue(torch.equal(kw["topk_length"], lengths))
+            mega.decode.return_value = (out, torch.ones(1), None)
+            with self.assertRaisesRegex(RuntimeError, "head-major BF16"):
+                run(**args, reuse_buffers=True, mega_phase="decode")
+
     def test_validate_sail_q8_rules(self):
         fake_fm = SimpleNamespace(
             flash_mla_sparse_quantized_fwd=lambda *a, **kw: None,
@@ -355,6 +456,213 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
     "Requires SAIL PPU SM89",
 )
 class TestSAILFlashMLASparseQ8Execution(CustomTestCase):
+    def test_q8_cast_replay_and_buffer_capacity(self):
+        """A captured 6-row query must survive an oversized eager conversion."""
+        from sglang.kernels.ops import attention as ops
+        from sglang.srt.layers.attention import dsa_backend as dsa
+
+        b = _make_backend_stub(num_q_heads=64)
+        b._ppu_q8_topk_capacity = 2048
+        b._ppu_q8_max_num_tokens = 6
+        b._ppu_q8_buffers = {}
+        self.assertFalse(b._sail_q8_fuse_io)
+        kv = torch.empty(64, 1, 576, dtype=torch.float8_e4m3fn, device="cuda")
+        ids = torch.zeros(97, 2048, dtype=torch.int32, device="cuda")
+        x = torch.randn(64, 97, 592, dtype=torch.bfloat16, device="cuda")
+        q = x.transpose(0, 1)
+
+        def convert(n):
+            b._forward_ppu_native_q8(
+                q[:n, :, :512],
+                q[:n, :, -64:],
+                kv,
+                ids[:n],
+                0.0625,
+                512,
+                None,
+                reuse_buffers=True,
+            )
+            return attention.call_args.kwargs["q"]
+
+        def check(actual):
+            rows = q[: actual.shape[0]]
+            expected = torch.cat((rows[..., :512], rows[..., -64:]), -1).to(kv.dtype)
+            self.assertTrue(
+                torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+            )
+
+        # Only the consumer is mocked. Both query kernels write real device buffers.
+        with (
+            patch.object(
+                ops,
+                "flash_mla_sparse_quantized_decode_fwd",
+                side_effect=lambda **kw: kw["q"],
+            ) as attention,
+            patch.object(
+                dsa,
+                "concat_and_cast_q_fp8_heads",
+                wraps=dsa.concat_and_cast_q_fp8_heads,
+            ) as fast,
+        ):
+            check(convert(6))
+            fast.assert_not_called()
+            b._sail_q8_fuse_io = True
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                warm = convert(6)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    out = convert(6)
+                self.assertEqual(warm.data_ptr(), out.data_ptr())
+                for n in (96, 97):
+                    fast.reset_mock()
+                    overflow = convert(n)
+                    self.assertNotEqual(overflow.data_ptr(), out.data_ptr())
+                    self.assertEqual(fast.called, n == 96)
+                    check(overflow)
+                    x.normal_()
+                    graph.replay()
+                    check(out)
+            torch.cuda.current_stream().wait_stream(stream)
+
+    def test_q8_long_kv_write_replay(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache import memory_pool as mp
+        from sglang.srt.runtime_context import get_parallel
+
+        layer = SimpleNamespace(layer_id=0)
+        with get_parallel().override(
+            attn_dcp_size=1, attn_dcp_rank=0, dcp_enabled=False
+        ):
+            pools = []
+            for enabled in (False, True):
+                with envs.SGLANG_SAIL_Q8_FUSE_IO.override(enabled):
+                    pools.append(
+                        mp.DSATokenToKVPool(
+                            size=4096,
+                            page_size=64,
+                            dtype=torch.float8_e4m3fn,
+                            kv_lora_rank=512,
+                            qk_rope_head_dim=64,
+                            layer_num=1,
+                            device="cuda",
+                            enable_memory_saver=False,
+                            index_head_dim=128,
+                            kv_cache_dim=576,
+                        )
+                    )
+            buffers = [p.get_key_buffer(0).view(torch.uint8) for p in pools]
+            for rows in (3903, 3904):
+                with self.subTest(rows=rows):
+                    x = torch.randn(rows, 1, 592, device="cuda", dtype=torch.bfloat16)
+                    loc = torch.arange(rows, device="cuda")
+                    args = (layer, loc, x[..., :512], x[..., -64:])
+                    for pool in pools:
+                        pool.set_mla_kv_buffer(*args)
+                    g = torch.cuda.CUDAGraph()
+                    with patch.object(
+                        mp,
+                        "set_mla_kv_buffer_cast_triton",
+                        wraps=mp.set_mla_kv_buffer_cast_triton,
+                    ) as cast:
+                        with torch.cuda.graph(g):
+                            for pool in pools:
+                                pool.set_mla_kv_buffer(*args)
+                        self.assertEqual(cast.call_count, int(rows == 3904))
+                    for shift in (0, 49):
+                        x.normal_()
+                        loc.copy_(
+                            (torch.arange(rows, device="cuda") * 67 + shift) % 4096
+                        )
+                        loc[0] = 0
+                        for buf in buffers:
+                            buf.fill_(0x35)
+                        g.replay()
+                        self.assertTrue(torch.equal(*buffers))
+                        self.assertTrue((buffers[1][0] == 0x35).all().item())
+                        self.assertTrue((buffers[1][loc[1]] != 0x35).any().item())
+
+    def test_mega_q8_bf16_against_fp64(self):
+        from sglang.srt.hardware_backend.sail.attention import flash_mla as mla
+
+        if (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            != 39
+        ):
+            self.skipTest("Requires SM89 with 39 SMs")
+        if mla._import_error is not None:
+            raise mla._import_error
+        if not hasattr(mla._flashmla, "fused_norm_rope_attn_rope_cast"):
+            self.skipTest("FlashMLA wheel lacks the fused module")
+        try:
+            mla.validate_sail_q8_mega("cuda", prefill=True, decode=True)
+        except RuntimeError as exc:
+            # Before #169 these APIs already existed but rejected BF16 on D576.
+            if str(exc).endswith("Q norm disabled, and FP8 channel4096 output"):
+                self.skipTest("FlashMLA wheel predates #169")
+            raise
+        torch.manual_seed(42)
+        q = torch.randn(6, 64, 576, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(4096, 1, 576, device="cuda", dtype=q.dtype).to(
+            torch.float8_e4m3fn
+        )
+        ids = torch.randint(4096, (6, 2048), device="cuda", dtype=torch.int32)
+        ids[1].fill_(-1)
+        ids[:, 7::32] = -1
+        lengths = torch.full((6,), 2048, device="cuda", dtype=torch.int32)
+        b = _make_backend_stub(num_q_heads=64)
+        b._ppu_q8_topk_capacity = 2048
+        b._ppu_q8_max_num_tokens = 6
+        b._ppu_q8_buffers = {}
+        args = {
+            "q_nope": q[..., :512],
+            "q_rope": q[..., 512:],
+            "kv_cache": kv,
+            "page_table_1": ids,
+            "v_head_dim": 512,
+            "sm_scale": 0.0625,
+            "topk_length": lengths,
+        }
+
+        def run():
+            return (
+                b._forward_ppu_native_q8(**args, mega_phase="prefill"),
+                b._forward_ppu_native_q8(
+                    **args, mega_phase="decode", reuse_buffers=True
+                ),
+            )
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = run()
+        q64 = q.to(kv.dtype).float().cpu().double()
+        kv64 = kv[:, 0].float().cpu().double()
+        ids_cpu = ids.cpu()
+        for sizes in ([0, 2048, 1, 64, 65, 2048], [2048, 63, 0, 129, 2047, 1]):
+            lengths.copy_(lengths.new_tensor(sizes))
+            graph.replay()
+            for out in outputs:
+                self.assertEqual(out.shape, (6, 64, 512))
+                self.assertEqual(out.dtype, torch.bfloat16)
+                self.assertTrue(out.is_contiguous())
+                self.assertTrue(torch.isfinite(out).all())
+            for i, size in enumerate(sizes):
+                row = ids_cpu[i, :size]
+                keys = kv64[row[row >= 0].long()]
+                if not keys.numel():
+                    for out in outputs:
+                        self.assertEqual(out[i].count_nonzero().item(), 0)
+                    continue
+                scores = (q64[i] @ keys.T) * args["sm_scale"]
+                ref = scores.softmax(-1) @ keys[:, :512]
+                for out in outputs:
+                    err = (out[i].cpu().double() - ref).norm() / ref.norm()
+                    self.assertLess(err.item(), 0.04)
+
     def test_prefill_bf16_and_raw_fp8_kv_tp8_and_cp8(self):
         import flash_mla
 
