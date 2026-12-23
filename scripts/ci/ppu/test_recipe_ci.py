@@ -1296,6 +1296,31 @@ class RecipeContractTest(unittest.TestCase):
                             ):
                                 probes(settings, fast=fast)
 
+    def test_model_sanity_probe_rejects_wrong_or_partial_city_names(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-tp8.yaml")
+        stages = policy["tiers"]["model_sanity"]["stages"]
+        probe = next(stage["probe"] for stage in stages if stage["kind"] == "sanity")
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            for content in ("42", "London", "Parisian", "NotParis", "Paris2"):
+                with (
+                    self.subTest(content=content),
+                    patch("recipe_runner.request") as request,
+                ):
+                    answer = {
+                        "message": {"content": content, "reasoning_content": "Paris"},
+                        "finish_reason": "stop",
+                    }
+                    request.return_value = io.BytesIO(
+                        json.dumps({"choices": [answer]}).encode()
+                    )
+                    with self.assertRaisesRegex(ValueError, "sanity answer"):
+                        probes(probe, fast=False)
+                    request.assert_called_once()
+
     def test_default_fast_selects_all_models(self):
         self.assertEqual(
             select("fast_sanity", ""),
@@ -10400,7 +10425,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
             if payload.get("stream"):
                 return FakeResp(
                     [
-                        b'data: {"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}]}\n',
+                        b'data: {"choices":[{"delta":{"content":"Paris"},"finish_reason":"stop"}]}\n',
                         b"data: [DONE]\n",
                     ],
                     "text/event-stream",
@@ -10412,8 +10437,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                             "choices": [
                                 {
                                     "message": {
-                                        "content": "42",
-                                        "reasoning_content": "6 * 7 = 42",
+                                        "content": "PARIS.",
+                                        "reasoning_content": "The capital of France is Paris.",
                                     },
                                     "finish_reason": "stop",
                                 }
@@ -10431,24 +10456,11 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 mock.patch.object(recipe_runner, "RESULTS", results_dir),
                 mock.patch.object(recipe_runner, "request", side_effect=fake_request),
             ):
-                recipe_runner.probes(
-                    {
-                        "prompt": "Compute 6 * 7",
-                        "expected_substring": "42",
-                        "max_tokens": 1024,
-                        "thinking": None,
-                        "chat_template_kwargs": {"reasoning_effort": "low"},
-                    },
-                    fast=False,
-                )
-                recipe_runner.probes(
-                    {
-                        "prompt": "Compute 6 * 7",
-                        "expected_substring": "42",
-                        "max_tokens": 128,
-                    },
-                    fast=False,
-                )
+                for model in ("qwen3.8-2.4t-mxfp4", "deepseek-v4-flash-tp8"):
+                    policy = _load_yaml(DEFAULT_POLICY_ROOT / f"models/{model}.yaml")
+                    stages = policy["tiers"]["model_sanity"]["stages"]
+                    probe = next(s["probe"] for s in stages if s["kind"] == "sanity")
+                    recipe_runner.probes(probe, fast=False)
         self.assertNotIn("thinking", captured[0])
         self.assertEqual(
             captured[0]["chat_template_kwargs"], {"reasoning_effort": "low"}
