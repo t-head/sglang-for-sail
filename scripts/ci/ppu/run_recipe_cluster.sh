@@ -693,18 +693,7 @@ PY
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
                 fi
             fi
-            case "$mode" in
-                light_perf)
-                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_LIGHT_PERF_QUEUE_TIMEOUT_MINUTES:-90}
-                    EXEC_TIMEOUT_MINUTES=${PPU_CI_LIGHT_PERF_EXEC_TIMEOUT_MINUTES:-90}
-                    ;;
-                unit_test)
-                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_UNIT_TEST_QUEUE_TIMEOUT_MINUTES:-90}
-                    EXEC_TIMEOUT_MINUTES=${PPU_CI_UNIT_TEST_EXEC_TIMEOUT_MINUTES:-60}
-                    ;;
-            esac
-            if [[ "$mode" == fast_sanity || "$mode" == model_sanity ||
-                  "$mode" == light_perf || "$mode" == unit_test ]]; then
+            if [[ "$mode" == fast_sanity || "$mode" == model_sanity ]]; then
                 [[ "$QUEUE_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
                 if [[ "$forward_exec_timeout" == true ]]; then
                     if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
@@ -733,6 +722,8 @@ PY
             if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
                 export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
+            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=130
+            [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=100
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
                 --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
@@ -788,12 +779,8 @@ PY
         exec_s=$(( EXEC_TIMEOUT_MINUTES * 60 ))
         queue_limit_m=${QUEUE_TIMEOUT_MINUTES:-}
         if [[ -n "$queue_limit_m" ]]; then
-            case "$mode" in
-                fast_sanity) queue_label="Fast sanity" ;;
-                model_sanity) queue_label="Model sanity" ;;
-                light_perf) queue_label="Light perf" ;;
-                unit_test) queue_label="PPU unit test" ;;
-            esac
+            queue_label="Fast sanity"
+            [[ "$mode" == fast_sanity ]] || queue_label="Model sanity"
             export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash -c 'if [[ \"\${PPU_DEADLINE:-}\" =~ ^[0-9]+\$ ]] && (( PPU_DEADLINE - \$(date +%s) < ${exec_s} )); then [[ -n \"\${PPU_CI_WORKER_ARTIFACT_DIR:-}\" ]] && printf \"cluster_submit\\n\" > \"\${PPU_CI_WORKER_ARTIFACT_DIR}/worker-phase.txt\" 2>/dev/null || true; echo \"::error::${queue_label} queue time exceeded ${queue_limit_m}m budget; aborting before truncated execution\" >&2; exit 124; fi; exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh'"
         else
             export INPUT_COMMAND="timeout --signal=TERM --kill-after=30s ${exec_s}s bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
@@ -1115,48 +1102,28 @@ if ! collect_pod_statuses; then
     [[ "$mode" == legacy ]] || phase image_resolution
 fi
 
-worker_ok=false
-(( rc == 0 )) && worker_ok=true
-queue_valid=false
-# Bound the decimal input before arithmetic and normalize any zero padding for jq.
-if [[ "${queue_s:-}" =~ ^0*([0-9]{1,5})$ ]] && (( 10#${BASH_REMATCH[1]} <= 86400 )); then
-    queue_s=$(( 10#${BASH_REMATCH[1]} ))
-    queue_valid=true
-fi
-queue_overrun=false
-if [[ "$worker_ok" == true ]]; then
-    if [[ "$queue_valid" != true ]]; then
-        rc=1
-    elif [[ "${QUEUE_TIMEOUT_MINUTES:-}" =~ ^[1-9][0-9]*$ ]] &&
+if (( rc == 0 )); then
+    [[ "$queue_s" =~ ^[0-9]+$ ]] || rc=1
+    if (( rc == 0 )) && [[ "${QUEUE_TIMEOUT_MINUTES:-}" =~ ^[1-9][0-9]*$ ]] &&
         (( queue_s > QUEUE_TIMEOUT_MINUTES * 60 )); then
         echo "[finalize] [error] queue duration ${queue_s}s exceeded ${QUEUE_TIMEOUT_MINUTES}m budget"
         rc=1
-        queue_overrun=true
-    fi
-fi
-if [[ "$queue_overrun" == true && "$INPUT_WORKFLOW_STATUS" != cancelled ]]; then
-    printf 'cluster_submit\n' > "$raw/worker-phase.txt" 2>/dev/null || true
-    phase cluster_submit
-fi
-
-if [[ "$mode" != legacy ]]; then
-    # Replace or remove the worker's placeholder even when finalization fails.
-    if [[ -f "$raw/results/summary.json" && ! -L "$raw/results/summary.json" ]]; then
-        if [[ "$queue_valid" == true ]]; then
-            jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" \
-                > "$raw/summary.tmp" && mv -- "$raw/summary.tmp" "$raw/results/summary.json" || rc=1
-        else
-            jq 'del(.queue_s)' "$raw/results/summary.json" \
-                > "$raw/summary.tmp" && mv -- "$raw/summary.tmp" "$raw/results/summary.json" || rc=1
+        if [[ "$INPUT_WORKFLOW_STATUS" != cancelled ]]; then
+            printf 'cluster_submit\n' > "$raw/worker-phase.txt" 2>/dev/null || true
+            phase cluster_submit
         fi
     fi
-    if (( rc == 0 )); then
+    if (( rc == 0 )) && [[ "$mode" != legacy ]]; then
         phase image_resolution
         if ! record_runtime_image; then
             rc=1
+        elif ! jq --argjson queue "$queue_s" '.queue_s = $queue' "$raw/results/summary.json" > "$raw/summary.tmp" ||
+            ! mv -- "$raw/summary.tmp" "$raw/results/summary.json"; then
+            rc=1
         fi
-    elif [[ ! -f "$raw/provenance.json" ]]; then
-        # Preserve the phase that already failed.
+    fi
+else
+    if [[ "$mode" != legacy && ! -f "$raw/provenance.json" ]]; then
         record_runtime_image || true
     fi
 fi
