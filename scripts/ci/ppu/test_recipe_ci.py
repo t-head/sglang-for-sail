@@ -24,6 +24,7 @@ from ppu_recipe import (
     DEFAULT_AUTHORING_DOC,
     DEFAULT_MATRIX_DOC,
     DEFAULT_POLICY_ROOT,
+    MAX_DEFAULT_810E_FAST_SANITY,
     REPO_ROOT,
     SGLANG_SENSITIVE_DEST_NAMES,
     ValidationError,
@@ -75,7 +76,7 @@ from recipe_runner import (
     run,
     run_light_perf,
 )
-from recipe_select import cluster_width, select
+from recipe_select import SINGLE_NODE_WIDTHS_BY_HARDWARE, cluster_width, select
 from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
@@ -238,7 +239,7 @@ class TestLightPerf(unittest.TestCase):
     def test_light_perf_calibration_requires_valid_measurements(self):
         path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
         policy = _load_yaml(path)
-        case = policy["tiers"]["light_perf"]["cases"][1]
+        case = policy["tiers"]["light_perf"]["cases"][0]
         threshold = case["threshold"]
         metric = threshold["metric"]
         threshold["baseline_established"] = False
@@ -258,26 +259,39 @@ class TestLightPerf(unittest.TestCase):
                 (-1, False),
                 (None, False),
             ):
-                row = dict(shape, run_name=case["id"], input_len=shape["input_len"][0])
-                row[metric] = value
-                output.write_text(json.dumps(row) + "\n")
+                rows = [
+                    {
+                        **shape,
+                        "run_name": case["id"],
+                        "input_len": length,
+                        metric: value,
+                    }
+                    for length in shape["input_len"]
+                ]
+                output.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 passed, _ = check_one_batch_results(output, case)
                 self.assertEqual(passed, expected)
 
     def test_glm_light_perf_uses_single_node_tp8(self):
-        self.assertEqual(
-            select("light_perf", "glm-5.3"),
-            {
-                "include": [
+        for model in ("glm-5.3", "glm-5.3-flash"):
+            with self.subTest(model=model):
+                path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
+                cases = _load_yaml(path)["tiers"]["light_perf"]["cases"]
+                (job,) = select("light_perf", model)["include"]
+                self.assertEqual(
+                    job,
                     {
-                        "model": "glm-5.3",
+                        "model": model,
                         "ppu_count": 8,
                         "board": "ZW-M890P",
-                        "light_perf_case_ids": "glm_5_3_mxfp4_fp8_tp_prefill glm_5_3_mxfp4_fp8_tp_decode",
-                    }
-                ]
-            },
-        )
+                        "light_perf_case_ids": " ".join(case["id"] for case in cases),
+                    },
+                )
+                for case in cases:
+                    plan = resolve_test(path, tier="light_perf", case_id=case["id"])
+                    self.assertEqual(plan["ppu_count"], 8)
+                    self.assertEqual(plan["hardware"], "zhenwu_m890")
+                    self.assertTrue(plan["dummy_weights"])
 
     def test_multi_node_light_perf_worker_args(self):
         config = {
@@ -313,7 +327,11 @@ class TestLightPerf(unittest.TestCase):
 
     def test_server_decode_requires_full_generation(self):
         policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-flash-next-tp4.yaml")
-        case = policy["tiers"]["light_perf"]["cases"][1]
+        case = next(
+            case
+            for case in policy["tiers"]["light_perf"]["cases"]
+            if case["threshold"]["metric"] == "output_throughput"
+        )
         threshold = case["threshold"]
         floor = threshold["min_tokens_per_s"] * (1 - threshold["allowed_drop_ratio"])
         with tempfile.TemporaryDirectory() as directory:
@@ -348,26 +366,6 @@ class TestLightPerf(unittest.TestCase):
                 check_one_batch_results(output, case, engine="one_batch_server")
 
     def test_manual_workflow_selects_the_light_perf_board_and_width(self):
-        self.assertEqual(
-            select("light_perf", "glm-5.3-flash"),
-            {
-                "include": [
-                    {
-                        "model": "glm-5.3-flash",
-                        "ppu_count": 8,
-                        "board": "ZW-M890P",
-                        "light_perf_case_ids": "glm_5_3_flash_mxfp4_fp8_tp_prefill glm_5_3_flash_mxfp4_fp8_tp_decode",
-                    }
-                ]
-            },
-        )
-        policy_path = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
-        policy = _load_yaml(policy_path)
-        for case in policy["tiers"]["light_perf"]["cases"]:
-            resolved = resolve_test(policy_path, tier="light_perf", case_id=case["id"])
-            self.assertEqual(resolved["ppu_count"], 8)
-            self.assertEqual(resolved["hardware"], "zhenwu_m890")
-            self.assertTrue(resolved["dummy_weights"])
         nightly = yaml.load(
             (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(),
             Loader=yaml.BaseLoader,
@@ -407,13 +405,13 @@ class TestLightPerf(unittest.TestCase):
             self.assertNotIn("matrix.model", component["if"])
             self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
         self.assertIn("model_filter", dispatch)
-        self.assertEqual(
-            {entry["model"] for entry in select("light_perf", "")["include"]},
-            {
+        self.assertCountEqual(
+            [entry["model"] for entry in select("light_perf")["include"]],
+            [
                 path.stem
                 for path in (DEFAULT_POLICY_ROOT / "models").glob("*.yaml")
                 if "light_perf" in _load_yaml(path).get("tiers", {})
-            },
+            ],
         )
         for model, hw, expected_precision, tp in (
             ("qwen3.8-27b", "ZW-M890P", "fp8", 1),
@@ -426,7 +424,7 @@ class TestLightPerf(unittest.TestCase):
                 doc = _load_yaml(path)
                 cases = doc["tiers"]["light_perf"]["cases"]
                 self.assertEqual(
-                    [c["id"].rsplit("_", 1)[-1] for c in cases], ["prefill", "decode"]
+                    job["light_perf_case_ids"].split(), [case["id"] for case in cases]
                 )
                 for case in cases:
                     config = resolve_test(path, tier="light_perf", case_id=case["id"])
@@ -682,13 +680,28 @@ class TestLightPerf(unittest.TestCase):
 
     def test_glm_light_perf_recipe_to_benchmark_results(self):
         policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        doc = _load_yaml(policy)
+        cases = {case["id"]: case for case in doc["tiers"]["light_perf"]["cases"]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             assets = root / "assets.json"
             assets.write_text(json.dumps({"glm-5.3-mxfp4": directory}))
-            for throughput, outcome in [(16000, "pass"), (14000, "fail")]:
+            for failed_case, outcome in [(None, "pass"), (next(iter(cases)), "fail")]:
                 results = root / outcome
                 results.mkdir()
+
+                def sample(case, length):
+                    # Fail one shape only. Other samples stay within the allowed drop.
+                    if (
+                        case["id"] == failed_case
+                        and length == case["input"]["input_len"][0]
+                    ):
+                        return 0.0
+                    threshold = case["threshold"]
+                    baseline = threshold.get("min_tokens_per_s", 1.0)
+                    if isinstance(baseline, dict):
+                        baseline = baseline[length]
+                    return baseline * (1 - threshold.get("allowed_drop_ratio", 0) / 2)
 
                 def benchmark(argv, *, start_new_session, **kwargs):
                     self.assertTrue(start_new_session)
@@ -706,10 +719,10 @@ class TestLightPerf(unittest.TestCase):
                     self.assertEqual(values("--tp-size"), ["8"])
                     self.assertEqual(values("--load-format"), ["dummy"])
                     (run_name,) = values("--run-name")
-                    preset = "prefill" if run_name.endswith("_prefill") else None
+                    case = cases[run_name]
                     serving = resolve_recipe(
-                        REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml",
-                        preset=preset,
+                        REPO_ROOT / doc["recipe"],
+                        preset=case.get("preset"),
                         dummy_weights=True,
                         assets_map_path=assets,
                     )
@@ -727,16 +740,10 @@ class TestLightPerf(unittest.TestCase):
                     )
                     self.assertNotIn("--host", argv)
                     input_lengths = list(map(int, values("--input-len")))
-                    if run_name.endswith("_prefill"):
-                        self.assertEqual(run_name, "glm_5_3_mxfp4_fp8_tp_prefill")
-                        self.assertEqual(input_lengths, [4096, 16384, 65536, 102400])
-                        self.assertEqual(values("--batch-size"), ["1"])
-                        self.assertEqual(values("--output-len"), ["1"])
-                    else:
-                        self.assertEqual(run_name, "glm_5_3_mxfp4_fp8_tp_decode")
-                        self.assertEqual(input_lengths, [4096])
-                        self.assertEqual(values("--batch-size"), ["16"])
-                        self.assertEqual(values("--output-len"), ["1536"])
+                    shape = case["input"]
+                    self.assertEqual(input_lengths, shape["input_len"])
+                    self.assertEqual(values("--batch-size"), [str(shape["batch_size"])])
+                    self.assertEqual(values("--output-len"), [str(shape["output_len"])])
                     output = Path(*values("--result-filename"))
                     rows = [
                         {
@@ -744,8 +751,7 @@ class TestLightPerf(unittest.TestCase):
                             "batch_size": int(values("--batch-size")[0]),
                             "input_len": length,
                             "output_len": int(values("--output-len")[0]),
-                            "prefill_throughput": throughput,
-                            "median_decode_throughput": throughput,
+                            case["threshold"]["metric"]: sample(case, length),
                         }
                         for length in input_lengths
                     ]
@@ -764,30 +770,24 @@ class TestLightPerf(unittest.TestCase):
                     patch("recipe_runner._stop_process_group") as cleanup,
                 ):
                     summary = run_light_perf(policy, assets, 0)
-                self.assertEqual(launch.call_count, 2)
-                self.assertEqual(cleanup.call_count, 2)
+                self.assertEqual(launch.call_count, len(cases))
+                self.assertEqual(cleanup.call_count, len(cases))
                 self.assertEqual(summary["outcome"], outcome)
-                self.assertEqual(
-                    [result["passed"] for result in summary["cases"].values()],
-                    [outcome == "pass", True],
-                )
-                self.assertEqual(
-                    [
-                        (
-                            result["throughput"]["metric"],
-                            len(result["throughput"]["rows"]),
-                        )
-                        for result in summary["cases"].values()
-                    ],
-                    [("prefill_throughput", 4), ("median_decode_throughput", 1)],
-                )
-                for result in summary["cases"].values():
-                    self.assertTrue(
-                        all(
-                            row["tokens_per_s"] == throughput
-                            for row in result["throughput"]["rows"]
-                        )
+                self.assertEqual(list(summary["cases"]), list(cases))
+                for case_id, case in cases.items():
+                    result = summary["cases"][case_id]
+                    self.assertEqual(result["passed"], case_id != failed_case)
+                    data = result["throughput"]
+                    self.assertEqual(data["metric"], case["threshold"]["metric"])
+                    self.assertEqual(
+                        [row["input_len"] for row in data["rows"]],
+                        case["input"]["input_len"],
                     )
+                    for row in data["rows"]:
+                        self.assertEqual(
+                            row["tokens_per_s"],
+                            sample(case, row["input_len"]),
+                        )
 
             with (
                 patch.dict(os.environ, {"RECIPE_PPU_COUNT": "4"}),
@@ -1298,30 +1298,46 @@ class RecipeContractTest(unittest.TestCase):
                             ):
                                 probes(settings, fast=fast)
 
-    def test_default_fast_selects_all_models(self):
-        self.assertEqual(
-            select("fast_sanity", ""),
-            {
-                "include": [
-                    {"model": "deepseek-v4-flash", "ppu_count": 4},
-                    {"model": "deepseek-v4.1-flash-1017", "ppu_count": 8},
-                    {"model": "glm-5.3-flash", "ppu_count": 8},
-                    {"model": "glm-5.3-tp4", "ppu_count": 4},
-                    {"model": "glm-5.3", "ppu_count": 8},
-                    {"model": "minimax-m3-fp8", "ppu_count": 8},
-                    {"model": "minimax-m3.1-flash", "ppu_count": 8},
-                    {"model": "minimax-m3", "ppu_count": 8},
-                    {
-                        "model": "qwen3.8-27b-810e-bf16",
-                        "ppu_count": 2,
-                        "board": "OAM-810E",
-                    },
-                    {"model": "qwen3.8-27b", "ppu_count": 1},
-                    {"model": "qwen3.8-flash-next-tp4", "ppu_count": 4},
-                    {"model": "qwen3.8-flash-next", "ppu_count": 8},
-                ]
-            },
-        )
+    def test_sanity_matrices_match_policy_catalog(self):
+        # Build expectations from the declared tiers, independently of select().
+        paths = sorted((DEFAULT_POLICY_ROOT / "models").glob("*.yaml"))
+        for tier in ("fast_sanity", "model_sanity"):
+            expected = []
+            on_change = set()
+            for path in paths:
+                tiers = _load_yaml(path)["tiers"]
+                if tier not in tiers:
+                    continue
+                plan = resolve_test(path, tier=tier)
+                hardware = plan["hardware"]
+                topology = plan["topology"]
+                width = topology["devices_per_node"]
+                entry = {"model": path.stem, "ppu_count": width}
+                if topology["kind"] == "single_node":
+                    if width not in SINGLE_NODE_WIDTHS_BY_HARDWARE[hardware]:
+                        continue
+                elif tier == "model_sanity" and topology["kind"] == "multi_node":
+                    entry["nnodes"] = topology["nodes"]
+                else:
+                    continue
+                if hardware == "zhenwu_810e":
+                    entry["board"] = "OAM-810E"
+                    if tier == "fast_sanity" and not tiers[tier].get(
+                        "pr_default", True
+                    ):
+                        on_change.add(path.stem)
+                expected.append(entry)
+
+            with self.subTest(tier=tier):
+                self.assertTrue(expected)
+                self.assertEqual(
+                    select(tier)["include"],
+                    [entry for entry in expected if entry["model"] not in on_change],
+                )
+                if tier == "fast_sanity":
+                    self.assertEqual(
+                        select(tier, include_all_810e=True)["include"], expected
+                    )
 
     def test_nightly_exact_filter(self):
         self.assertEqual(
@@ -8311,19 +8327,6 @@ class PresetCatalogContractTest(unittest.TestCase):
                             )
 
     def test_oam_810e_anti_contention_and_changed_files_expansion(self):
-        default_fast = select("fast_sanity", "")["include"]
-        core_810e = [item for item in default_fast if item.get("board") == "OAM-810E"]
-        self.assertEqual(
-            core_810e,
-            [
-                {
-                    "model": "qwen3.8-27b-810e-bf16",
-                    "ppu_count": 2,
-                    "board": "OAM-810E",
-                },
-            ],
-        )
-
         # Touching a recipe expands its on-change 810E policy.
         by_recipe = select(
             "fast_sanity",
@@ -8362,20 +8365,6 @@ class PresetCatalogContractTest(unittest.TestCase):
         )
 
         # Explicit selection includes the on-change 810E policies.
-        all_fast_810e = [
-            item
-            for item in select("fast_sanity", "", include_all_810e=True)["include"]
-            if item.get("board") == "OAM-810E"
-        ]
-        self.assertEqual(
-            {item["model"] for item in all_fast_810e},
-            {
-                "glm-5.3-flash-810e-w8a8",
-                "minimax-m3-810e-w8a8",
-                "qwen3.8-27b-810e-bf16",
-                "qwen3.8-flash-next-810e-w8a8",
-            },
-        )
         self.assertEqual(
             select("fast_sanity", "glm-5.3-flash-810e-w8a8"),
             {
@@ -8389,47 +8378,39 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # The single-node nightly selection excludes multi-node recipes.
-        all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 15)
-        self.assertEqual(
-            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 5
-        )
-        self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 10)
-
         with self.assertRaisesRegex(ValueError, "missing golden_model_key"):
             golden_path_for({"hardware": "zhenwu_810e"})
 
-        # validate_paths rejects >3 pr_default:true 810E policies and non-bool pr_default.
+    def test_default_810e_pool_limit(self):
+        # Exercise the capacity limit without relying on the current PR roster.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
-            fourth = root / "test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"
-            fourth_doc = _load_yaml(fourth)
-            fourth_doc["tiers"]["fast_sanity"]["pr_default"] = True
-            fourth.write_text(yaml.safe_dump(fourth_doc, sort_keys=False))
-            extra = root / "test/ppu/policy/models/glm-5.3-flash-810e-w8a8.yaml"
-            extra_doc = _load_yaml(extra)
-            extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
-            extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
-            fifth = root / "test/ppu/policy/models/qwen3.8-flash-next-810e-w8a8.yaml"
-            fifth_doc = _load_yaml(fifth)
-            fifth_doc["tiers"]["fast_sanity"]["pr_default"] = True
-            fifth.write_text(yaml.safe_dump(fifth_doc, sort_keys=False))
+            models = root / "test/ppu/policy/models"
+            models.mkdir(parents=True)
+            policy = _load_yaml(
+                DEFAULT_POLICY_ROOT / "models/minimax-m3-810e-w8a8.yaml"
+            )
+            policy["tiers"] = {"fast_sanity": policy["tiers"]["fast_sanity"]}
+            policy["tiers"]["fast_sanity"]["pr_default"] = True
+            recipe = root / policy["recipe"]
+            recipe.parent.mkdir(parents=True)
+            shutil.copyfile(REPO_ROOT / policy["recipe"], recipe)
+            for i in range(MAX_DEFAULT_810E_FAST_SANITY + 1):
+                (models / f"pool-{i}.yaml").write_text(yaml.safe_dump(policy))
             with (
                 patch("ppu_recipe.REPO_ROOT", root),
                 patch("recipe_select.REPO_ROOT", root),
             ):
                 with self.assertRaisesRegex(
                     ValidationError,
-                    r"at most 3 single-node zhenwu_810e fast_sanity policies",
+                    rf"at most {MAX_DEFAULT_810E_FAST_SANITY} single-node zhenwu_810e fast_sanity policies",
                 ):
                     validate_paths(
                         sorted((root / "test/ppu/policy").rglob("*.yaml")),
                         sglang_parser_mode="skip",
                     )
 
-            bad_bool = copy.deepcopy(fourth_doc)
+            bad_bool = copy.deepcopy(policy)
             bad_bool["tiers"]["fast_sanity"]["pr_default"] = "yes"
             with self.assertRaisesRegex(
                 ValidationError, r"tiers\.fast_sanity\.pr_default must be a bool"
@@ -12402,7 +12383,7 @@ const policy = req('./ppu_approval.cjs');
         self.assertTrue(all(item.get("board") != "OAM-810E" for item in m890_items))
         self.assertTrue(all(item.get("board") == "OAM-810E" for item in e810_items))
         self.assertIn("deepseek-v4-pro", [item["model"] for item in m890_items])
-        self.assertEqual(len(m890_items) + len(e810_items), len(all_items))
+        self.assertCountEqual(m890_items + e810_items, all_items)
         self.assertEqual(
             run_select(
                 "model_sanity",

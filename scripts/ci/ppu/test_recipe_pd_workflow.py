@@ -669,9 +669,9 @@ class PerformanceWorkflowTest(unittest.TestCase):
                     )
 
     def test_selector_normal_4x8_and_safe_invalid_entry(self):
-        self.assertEqual(
-            recipe_select.select("e2e_perf"),
-            {"include": [{"model": MODEL, "ppu_count": 8, "nnodes": 4}]},
+        self.assertIn(
+            {"model": MODEL, "ppu_count": 8, "nnodes": 4},
+            recipe_select.select("e2e_perf")["include"],
         )
         with mock.patch.object(
             recipe_select,
