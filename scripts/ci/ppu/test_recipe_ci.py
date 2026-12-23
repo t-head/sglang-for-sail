@@ -1227,11 +1227,6 @@ class RecipeContractTest(unittest.TestCase):
                     {"model": "glm-5.3-flash", "ppu_count": 2},
                     {"model": "glm-5.3-tp4", "ppu_count": 4},
                     {"model": "glm-5.3", "ppu_count": 8},
-                    {
-                        "model": "kimi-k2.6-810e-w4a8",
-                        "ppu_count": 8,
-                        "board": "OAM-810E",
-                    },
                     {"model": "kimi-k2.6", "ppu_count": 8},
                     {"model": "minimax-m3-fp8", "ppu_count": 8},
                     {"model": "minimax-m3.1-flash", "ppu_count": 8},
@@ -8162,11 +8157,6 @@ class PresetCatalogContractTest(unittest.TestCase):
             core_810e,
             [
                 {
-                    "model": "kimi-k2.6-810e-w4a8",
-                    "ppu_count": 8,
-                    "board": "OAM-810E",
-                },
-                {
                     "model": "qwen3.8-27b-810e-bf16",
                     "ppu_count": 1,
                     "board": "OAM-810E",
@@ -8211,13 +8201,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             by_golden,
         )
 
-        # Explicit model_filter or include_all_810e=True exposes all 7 fast_sanity 810E policies.
+        # Explicit model_filter or include_all_810e=True exposes all 6 fast_sanity 810E policies.
         all_fast_810e = [
             item
             for item in select("fast_sanity", "", include_all_810e=True)["include"]
             if item.get("board") == "OAM-810E"
         ]
-        self.assertEqual(len(all_fast_810e), 7)
+        self.assertEqual(len(all_fast_810e), 6)
         self.assertEqual(
             select("fast_sanity", "deepseek-v4.1-flash-810e-w8a8"),
             {
@@ -8231,11 +8221,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # Nightly/model_sanity runs all 21 policies (13 M890 + 8 810E).
+        # Nightly/model_sanity runs all 20 policies (13 M890 + 7 810E).
         all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 21)
+        self.assertEqual(len(all_nightly), 20)
         self.assertEqual(
-            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 8
+            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 7
         )
         self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 13)
 
@@ -8254,6 +8244,10 @@ class PresetCatalogContractTest(unittest.TestCase):
             extra_doc = _load_yaml(extra)
             extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
             extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
+            fifth = root / "test/ppu/policy/models/deepseek-v4-pro-810e-w4a8.yaml"
+            fifth_doc = _load_yaml(fifth)
+            fifth_doc["tiers"]["fast_sanity"]["pr_default"] = True
+            fifth.write_text(yaml.safe_dump(fifth_doc, sort_keys=False))
             with (
                 patch("ppu_recipe.REPO_ROOT", root),
                 patch("recipe_select.REPO_ROOT", root),
@@ -8533,7 +8527,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "16",
                     'shm_size: "128Gi"\nmemory: "1600Gi"',
                 ),
-                ("kimi-k2.6-810e-w4a8", "OAM-810E", "8", 'shm_size: "128Gi"'),
+                ("qwen3.8-flash-next-810e-bf16", "OAM-810E", "4", 'shm_size: "128Gi"'),
                 ("glm-5.3", "ZW-M890P", "8", 'shm_size: "128Gi"'),
             ]
             for idx, (model_key, board, ppu_count, expected_opts) in enumerate(

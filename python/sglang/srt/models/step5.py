@@ -270,7 +270,7 @@ def _step5_keep_bf16_experts(quant_config, prefix: str) -> bool:
     if quant_config is None:
         return True
     # Different quantization configs expose the ignore list under different
-    # attribute names: Fp8Config/MixedPrecisionW4 use ``ignored_layers`` while
+    # attribute names: Fp8Config uses ``ignored_layers`` while
     # CompressedTensorsConfig uses ``ignore``.
     ignored = getattr(quant_config, "ignored_layers", None)
     if ignored is None:

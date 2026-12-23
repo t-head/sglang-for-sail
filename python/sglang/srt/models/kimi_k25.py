@@ -25,7 +25,6 @@ from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization import (
-    MixedPrecisionW4Config,
     Mxfp4Config,
     W8A8Int8Config,
 )
@@ -698,7 +697,6 @@ class KimiK25ForConditionalGeneration(nn.Module):
         self.language_model = None
         if not config.encoder_only:
             prefix_config = (
-                MixedPrecisionW4Config,
                 ModelSlimConfig,
                 Mxfp4Config,
                 W8A8Int8Config,
