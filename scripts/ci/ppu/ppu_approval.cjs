@@ -153,31 +153,65 @@ async function canSkipPpu({github, context, needs}, git = runGit) {
   }
   const headSha = context.payload?.pull_request?.head?.sha;
   if (context.payload?.action === "unlabeled" || !isSha(headSha)) return false;
-  if (!(await isLiveDocsOnlySkip({github, context}, git))) return false;
+  if (await classifyDocsSkip({github, context}, git) !== "docs_skip") return false;
 
   // Recheck same-head history after the fetch and live PR recheck, including on reruns.
   return !(await hasPriorFinishJob({github, context, headSha}));
 }
 
-async function isLiveDocsOnlySkip({github, context}, git) {
-  // Re-read the PR even on a rerun of just the finish job.
-  const {pr, targetBranch} = await currentPullRequest(github, context);
-  if (!pr || !Array.isArray(pr.labels) || hasLabel(pr.labels, "run-ci-ppu")) return false;
-
-  // Include changes inherited from parent PRs in a stack.
-  let base = pr.base.sha;
-  if (pr.stack != null) {
-    const {data} = await github.rest.repos.getBranch({...context.repo, branch: targetBranch});
-    base = data.commit?.sha;
+async function hasUniqueOpenPrHead(github, repo, pr) {
+  // The required check is SHA-scoped. List across all forks, refs and bases,
+  // including PRs with no visible run or commit-to-PR association.
+  const seen = new Set();
+  for await (const {data} of github.paginate.iterator(github.rest.pulls.list, {
+    ...repo, state: "open", per_page: 100,
+  })) {
+    if (!Array.isArray(data) || !data.length) return false;
+    for (const item of data) {
+      const number = item?.number;
+      const sha = item?.head?.sha;
+      if (!Number.isSafeInteger(number) || number < 1 || seen.has(number) ||
+          item.state !== "open" || !isSha(sha)) return false;
+      if (number === pr.number) {
+        // Compare the direct base ref; stacked PRs can target a different release root.
+        if (sha !== pr.head.sha || item.base?.ref !== pr.base.ref) return false;
+      } else if (sha === pr.head.sha) {
+        return false;
+      }
+      seen.add(number);
+    }
   }
-  if (!isSha(base)) throw new Error("Missing or invalid PPU base SHA");
-  git("fetch", "--unshallow", "--no-tags", "--filter=blob:none", "origin", base, pr.head.sha);
-  if (!isDocumentationOnly(git, base, pr.head.sha)) return false;
+  return seen.has(pr.number);
+}
 
-  // Fetching history can take minutes. Do not waive a request made meanwhile.
-  const live = await currentPullRequest(github, context);
-  return live.targetBranch === targetBranch && Array.isArray(live.pr?.labels) &&
-    !hasLabel(live.pr.labels, "run-ci-ppu");
+async function classifyDocsSkip({github, context}, git) {
+  try {
+    // Re-read the PR even on a rerun of just the finish job.
+    const {pr, targetBranch} = await currentPullRequest(github, context);
+    if (!pr || !Array.isArray(pr.labels) || !Number.isSafeInteger(pr.number) || pr.number < 1 ||
+        pr.number !== context.payload.pull_request.number ||
+        typeof pr.base.ref !== "string" || !pr.base.ref.trim()) return "enforce_failure";
+    if (hasLabel(pr.labels, "run-ci-ppu")) return "awaiting_approval";
+
+    // Include changes inherited from parent PRs in a stack.
+    let base = pr.base.sha;
+    if (pr.stack != null) {
+      const {data} = await github.rest.repos.getBranch({...context.repo, branch: targetBranch});
+      base = data.commit?.sha;
+    }
+    if (!isSha(base)) return "enforce_failure";
+    git("fetch", "--unshallow", "--no-tags", "--filter=blob:none", "origin", base, pr.head.sha);
+    if (!isDocumentationOnly(git, base, pr.head.sha)) return "awaiting_approval";
+    if (!(await hasUniqueOpenPrHead(github, context.repo, pr))) return "enforce_failure";
+
+    // Do not waive a request made while fetching history or listing PRs.
+    const live = await currentPullRequest(github, context);
+    if (live.targetBranch !== targetBranch || live.pr?.number !== pr.number ||
+        !Array.isArray(live.pr.labels)) return "enforce_failure";
+    return hasLabel(live.pr.labels, "run-ci-ppu") ? "awaiting_approval" : "docs_skip";
+  } catch {
+    return "enforce_failure";
+  }
 }
 
 async function hasPriorFinishJob({github, context, headSha, finishJobName = "pr-test-ppu-finish"}) {
@@ -230,14 +264,9 @@ async function classifyUnapprovedFastSanity({github, context, reason}, git = run
   if (context.payload?.action === "unlabeled") return "enforce_failure";
   const headSha = context.payload?.pull_request?.head?.sha || "";
   if (await hasPriorFinishJob({github, context, headSha})) return "enforce_failure";
-  if (DOCS_SKIP_REASONS.includes(reason)) {
-    try {
-      if (await isLiveDocsOnlySkip({github, context}, git)) return "docs_skip";
-    } catch {
-      return "enforce_failure";
-    }
-  }
-  return "awaiting_approval";
+  return DOCS_SKIP_REASONS.includes(reason)
+    ? classifyDocsSkip({github, context}, git)
+    : "awaiting_approval";
 }
 
 function isDocumentationOnly(git, base, head) {

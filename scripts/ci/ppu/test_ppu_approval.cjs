@@ -529,7 +529,22 @@ test("finish can skip PPU only for documentation changes without an explicit req
     approved.classifyUnapprovedFastSanity({...f, reason}, readGit);
   const runs = [];
   const attemptJobs = {};
-  const historyCalls = mockFinishHistory(f, {runs, runJobs: {12: [finishJob]}, attemptJobs});
+  const historyCalls = mockFinishHistory(f, {runs, runJobs: {11: [awaitingJob], 12: [finishJob]}, attemptJobs});
+  const listedPr = () => ({
+    number: f.pr.number, state: f.pr.state, head: {sha: f.pr.head.sha}, base: {ref: f.pr.base.ref},
+  });
+  let openPages;
+  let openScans = 0;
+  f.github.rest.pulls.list = Symbol("listPulls");
+  f.github.paginate.iterator = async function* (route, args) {
+    assert.equal(route, f.github.rest.pulls.list);
+    assert.deepEqual(args, {...f.context.repo, state: "open", per_page: 100});
+    openScans++;
+    for (const data of openPages ?? [[listedPr()]]) {
+      if (data instanceof Error) throw data;
+      yield {data};
+    }
+  };
   const event = f.context.payload.pull_request;
   async function check(files, expected) {
     f.pr.base.sha = git("rev-parse", "HEAD").trim();
@@ -550,6 +565,51 @@ test("finish can skip PPU only for documentation changes without an explicit req
   for (const reason of ["missing_label", "missing_label_has_run_ci", "draft_pr"]) {
     assert.equal(await classify(reason), "docs_skip", reason);
   }
+  await t.test("a later-page PR on another fork and base invalidates a same-head docs waiver", async t => {
+    const current = listedPr();
+    const sibling = {
+      number: current.number + 1, state: "open", base: {ref: "release/v1.0.0"},
+      head: {sha: current.head.sha, ref: "another/topic", repo: {id: 456}},
+    };
+    const unrelated = {...sibling, number: current.number + 2, head: {...sibling.head, sha: other}};
+    openPages = [[current], [unrelated]];
+    t.after(() => {
+      openPages = undefined;
+      runs.pop();
+      delete gate.outputs.finish_mode;
+    });
+    gate.outputs.finish_mode = await classify();
+    assert.equal(gate.outputs.finish_mode, "docs_skip");
+    assert.equal(await skip(), true);
+
+    openPages[1].push(sibling);
+    runs.push({id: 11, status: "completed"}); // The sibling has no required finish job.
+    assert.equal(await skip(), false); // Finish must not reuse the gate's earlier waiver.
+    assert.equal(await classify(), "enforce_failure");
+    await assert.rejects(requireFastSanity(f), /does not have the `run-ci-ppu` label/);
+  });
+  await t.test("unverifiable open PR listings fail closed at gate and finish", async t => {
+    const current = listedPr();
+    t.after(() => {
+      openPages = undefined;
+      delete gate.outputs.finish_mode;
+    });
+    gate.outputs.finish_mode = await classify();
+    assert.equal(gate.outputs.finish_mode, "docs_skip");
+    for (const [name, pages] of Object.entries({
+      "API error on later page": [[current], new Error("Service unavailable")],
+      "malformed page": [[current], {pulls: []}],
+      "unknown head": [[current, {...current, number: current.number + 1, head: {}}]],
+      "missing current PR": [[{...current, number: current.number + 1, head: {sha: other}}]],
+      "inconsistent current head": [[{...current, head: {sha: other}}]],
+      "inconsistent current base": [[{...current, base: {ref: "release/v1.0.0"}}]],
+      "duplicate PR across pages": [[current], [current]],
+    })) {
+      openPages = pages;
+      assert.equal(await classify(), "enforce_failure", name);
+      assert.equal(await skip(), false, name);
+    }
+  });
   await t.test("docs skip cannot override revocation or a transient gate failure", async () => {
     f.context.payload.action = "unlabeled";
     assert.equal(await classify(), "enforce_failure");
@@ -624,6 +684,7 @@ test("finish can skip PPU only for documentation changes without an explicit req
         if (route === f.github.rest.actions.listWorkflowRunsForRepo) throw new Error("API unavailable");
         return paginate(route, args);
       });
+      f.github.paginate.iterator = paginate.iterator;
       await expectDenied();
     });
     await t.test("a label removal cannot reuse a docs skip", async t => {
@@ -669,6 +730,7 @@ test("finish can skip PPU only for documentation changes without an explicit req
   await check({"guide.rst": null, "tool.py": "a"}, false);
   await check({"tool.py": null, "guide.md": "a"}, false);
   await check({"guide.md": null}, true);
+  const scansBeforeNonDocs = openScans;
   await check({"README.md": "doc", ".github/workflows/lint.yml": "ci"}, false);
   for (const action of ["opened", "synchronize", "reopened", "ready_for_review"]) {
     f.context.payload.action = action;
@@ -679,13 +741,19 @@ test("finish can skip PPU only for documentation changes without an explicit req
   gate.outputs.finish_mode = await classify();
   assert.equal(await skip(), false);
   assert.equal((await requireFastSanity(f)).status, "awaiting-approval");
+  assert.equal(openScans, scansBeforeNonDocs);
   delete gate.outputs.finish_mode;
   const releaseBase = f.pr.base.sha;
   await check({"README.md": "more docs"}, true);
-  f.github.rest.repos.getBranch = async () => ({data: {commit: {sha: releaseBase}}});
   f.pr.stack = {base: {ref: "release/v1.0.0"}};
+  f.pr.base.ref = event.base.ref = "feature/parent";
+  f.github.rest.repos.getBranch = async () => ({data: {commit: {sha: f.pr.base.sha}}});
+  assert.equal(await classify(), "docs_skip");
+  assert.equal(await skip(), true);
+  f.github.rest.repos.getBranch = async () => ({data: {commit: {sha: releaseBase}}});
   assert.equal(await skip(), false); // The parent changed CI.
   delete f.pr.stack;
+  f.pr.base.ref = event.base.ref = base;
   await check({"requirements.txt": "dep"}, false);
   await check({"image.md": "binary\0data"}, false);
   await check({"image.md": null}, false);
