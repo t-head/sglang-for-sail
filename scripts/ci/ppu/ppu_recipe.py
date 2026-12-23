@@ -742,8 +742,9 @@ def _iter_variant_preset_targets(
         baseline_hws = [default_hw] + [
             hw for hw in sorted(compat_hw) if hw != default_hw
         ]
-        for hw in baseline_hws:
-            targets.append((vname, None, hw))
+        if not vcfg.get("pd_only"):
+            for hw in baseline_hws:
+                targets.append((vname, None, hw))
         for pname, pcfg in presets_blk.items():
             if pcfg.get("variants") is not None and vname not in pcfg["variants"]:
                 continue
@@ -755,6 +756,12 @@ def _iter_variant_preset_targets(
             else:
                 for hw in baseline_hws:
                     targets.append((vname, pname, hw))
+        if vcfg.get("pd_only"):
+            roles = {role for name, role, _ in targets if name == vname}
+            if roles != {"pd_prefill", "pd_decode"}:
+                raise ValidationError(
+                    f"{vctx}: pd_only requires exactly pd_prefill and pd_decode"
+                )
     return targets
 
 
@@ -2603,6 +2610,8 @@ def _resolve_server_from_doc(
     )
     eff_identity = _effective_variant_identity(ppu_blk, model_blk, var_blk)
     eff_assets = eff_identity["assets"]
+    if var_blk.get("pd_only") and eff_preset not in {"pd_prefill", "pd_decode"}:
+        raise ValidationError(f"{recipe_label}: select pd_prefill or pd_decode")
     if var_blk.get("requires_assets_map") and runtime:
         missing_assets = sorted(set(eff_assets.values()) - assets_map.keys())
         if missing_assets:
@@ -3372,17 +3381,16 @@ def validate_serving_recipe_structure(
                 "served_name",
                 "allow_shared_fields",
                 "requires_assets_map",
+                "pd_only",
             },
             required={"precision"},
             context=f"{context}.variants.{v_label}",
         )
-        if (
-            "requires_assets_map" in vcfg
-            and type(vcfg["requires_assets_map"]) is not bool
-        ):
-            raise ValidationError(
-                f"{context}.variants.{v_label}.requires_assets_map must be a boolean"
-            )
+        for field in ("requires_assets_map", "pd_only"):
+            if field in vcfg and type(vcfg[field]) is not bool:
+                raise ValidationError(
+                    f"{context}.variants.{v_label}.{field} must be a boolean"
+                )
         if "allow_shared_fields" in vcfg:
             shared = _check_str_list(
                 vcfg["allow_shared_fields"],
@@ -4023,7 +4031,7 @@ def iter_recipe_catalog_entries(
     allow_internal_visibility: bool = False,
     allowed_preset_slots: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
+    """Expand compatible presets and standalone variants."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
     validate_serving_recipe_structure(
         rdoc,
