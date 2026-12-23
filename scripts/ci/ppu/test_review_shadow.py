@@ -80,6 +80,16 @@ class ReviewShadowTest(unittest.TestCase):
         self.assertNotIn("model-a", inline)
         self.assertIn("model-a", body)
 
+    def test_repeated_review_does_not_reuse_a_previous_inline_probe(self):
+        previous = {**self.review, "body": ""}
+        probe = {**self.comment, "body": PROBE + '{"model-a":"Uses this preset"}'}
+        latest = {**previous, "id": 2, "submitted_at": "2026-01-01T01:00:00Z"}
+        self.assertIn("Calibration only", self.summary([previous], [probe]))
+        snapshot = self.summary([latest, previous], [probe])
+        self.assertIn("Review #2", snapshot)
+        self.assertIn("No new line comments", snapshot)
+        self.assertNotIn("model-a", snapshot)
+
     def test_inline_probe_is_independent_of_the_review_body(self):
         probe = PROBE + '{"model-b":"Uses the changed preset"}'
         review = {**self.review, "body": probe}
