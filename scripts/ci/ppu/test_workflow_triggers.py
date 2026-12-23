@@ -155,24 +155,47 @@ class TestWorkflowTriggers(unittest.TestCase):
                     result, {"manual": expected, "require-target-branch": rejected}
                 )
 
-    def test_nightly_image_policy_comes_from_trusted_settings(self):
+    def run_nightly_plan(self, scope):
         job = self.dispatch["jobs"]["plan"]
         planner = next(s for s in job["steps"] if s.get("id") == "refs")
-        expression = planner["env"]["HAS_IMAGE_POLICY"]
-        for default, allowlist, expected in (
-            ("", "", False),
-            ("registry.example/team/runtime:v1", "", True),
-            ("", "ghcr.io/example/runtime", True),
+        outputs = run_node(
+            r"""
+const {script, env, eventName, root} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const localRequire = require('node:module').createRequire(root + '/package.json');
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const plan = new AsyncFunction('context', 'core', 'require', 'process', script);
+const outputs = {};
+plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env})
+  .then(() => console.log(JSON.stringify(outputs)))
+  .catch(error => { console.error(error.message); process.exitCode = 1; });
+""",
+            script=planner["with"]["script"],
+            env=self.evaluate_workflow(planner["env"], scope),
+            eventName=scope["github"]["event_name"],
+            root=str(ROOT),
+        )
+        scope["steps"] = {"refs": {"outputs": outputs}}
+        return self.evaluate_workflow(job["outputs"], scope)
+
+    def test_nightly_image_policy_comes_from_trusted_settings(self):
+        scope = self.nightly_scope(event="workflow_dispatch")
+        repo = "ghcr.io/example/runtime"
+        scope["inputs"]["image_ref"] = f"{repo}:nightly"
+        for default, allowlist in (
+            ("", "   "),
+            ("registry.example/team/runtime:v1", ""),
+            (f"{repo}:v1", "ghcr.io/unrelated/"),
         ):
-            scope = self.nightly_scope(event="workflow_dispatch")
-            scope["inputs"]["image_ref"] = "ghcr.io/example/runtime:nightly"
-            scope["secrets"] = {
-                "PPU_CI_K8S_RUNTIME_DIGEST": default,
-                "PPU_CI_RECIPE_IMAGE_REPO": "registry.example/team/override",
-                "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": allowlist,
-            }
-            result = self.evaluate_workflow({"configured": expression}, scope)
-            self.assertIs(result["configured"], expected)
+            with self.subTest(default=default, allowlist=allowlist):
+                scope["secrets"] = {
+                    "PPU_CI_K8S_RUNTIME_DIGEST": default,
+                    "PPU_CI_RECIPE_IMAGE_REPO": repo,
+                    "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": allowlist,
+                }
+                with self.assertRaises(subprocess.CalledProcessError) as exc:
+                    self.run_nightly_plan(scope)
+                self.assertIn("allowlist", exc.exception.stderr)
+                self.assertNotIn(repo, exc.exception.stderr)
 
     def test_nightly_image_dispatch_uses_existing_release_interfaces(self):
         image = self.dispatch["on"]["workflow_dispatch"]["inputs"]["image_ref"]
@@ -207,29 +230,47 @@ class TestWorkflowTriggers(unittest.TestCase):
             expressions[f"{name}-tag"] = job["with"]["image_tag"]
             expressions[f"{name}-digest"] = job["with"]["image_digest"]
 
-        scope = self.nightly_scope()
-        scope["secrets"] = {"PPU_CI_RECIPE_IMAGE_REPO": original}
+        scope = self.nightly_scope(cron="0 16 * * *")
         scope["vars"].update(
             PPU_NIGHTLY_IMAGE_TAG_V0523="nightly-0523",
             PPU_NIGHTLY_IMAGE_TAG_V100="nightly-100",
         )
-        for event, override, tag, pin in (
-            ("workflow_dispatch", repo, "nightly", ""),
-            ("workflow_dispatch", repo, "", digest),
-            ("workflow_dispatch", "", "legacy", digest),
-            ("workflow_dispatch", "", "", ""),
-            ("schedule", "", "", ""),
+        for event, override, tag, pin, configured, allowed, runtime in (
+            ("workflow_dispatch", repo, "nightly", "", "", repo, ""),
+            ("workflow_dispatch", repo, "", digest, original, "ghcr.io/example/", ""),
+            ("workflow_dispatch", repo, "nightly", "", repo, f"{original},{repo}", ""),
+            ("workflow_dispatch", repo, "", digest, original, f"{original},{repo}", ""),
+            ("workflow_dispatch", repo, "nightly", "", "", "", repo),
+            ("workflow_dispatch", repo, "nightly", "", original, "", f"{repo}:stable"),
+            ("workflow_dispatch", "", "legacy", digest, original, "", ""),
+            ("workflow_dispatch", "", "", "", "", "", ""),
+            ("schedule", "", "", "", original, "", ""),
         ):
-            with self.subTest(event=event, repo=override, tag=tag, digest=pin):
+            with self.subTest(
+                event=event, repo=override, allowed=allowed, configured=configured
+            ):
                 scope["github"]["event_name"] = event
-                payload = json.dumps({"repo": override, "tag": tag, "digest": pin})
-                scope["needs"]["plan"] = {"outputs": {"image": payload}}
+                scope["secrets"] = {
+                    "PPU_CI_K8S_RUNTIME_DIGEST": runtime,
+                    "PPU_CI_RECIPE_IMAGE_REPO": configured,
+                    "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": allowed,
+                }
+                if override:
+                    scope["inputs"] = {
+                        "image_ref": f"{override}@{pin}" if pin else f"{override}:{tag}"
+                    }
+                else:
+                    scope["inputs"] = {"image_tag": tag, "image_digest": pin}
+                outputs = self.run_nightly_plan(scope)
+                for secret in filter(None, scope["secrets"].values()):
+                    self.assertNotIn(secret, outputs["image"])
+                scope["needs"]["plan"] = {"outputs": outputs}
                 values = self.evaluate_workflow(expressions, scope)
                 for name, scheduled in (
                     ("release-v0523", "nightly-0523"),
                     ("release-v100", "nightly-100"),
                 ):
-                    self.assertEqual(values[f"{name}-repo"], override or original)
+                    self.assertEqual(values[f"{name}-repo"], override or configured)
                     self.assertEqual(
                         values[f"{name}-tag"], scheduled if event == "schedule" else tag
                     )

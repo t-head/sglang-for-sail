@@ -22,17 +22,11 @@ function validRepository(repo) {
     path.every(part => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
 }
 
-function resolveImage({imageRef = "", imageTag = "", imageDigest = "", hasImagePolicy}) {
-  // The release workflows retain their existing tag/digest validation and precedence.
-  if (imageRef === "") return {repo: "", tag: imageTag, digest: imageDigest};
-  if (imageTag || imageDigest) {
-    throw new Error("image_ref cannot be combined with image_tag or image_digest");
-  }
-  // Without a trusted default or allowlist the release resolver would treat
-  // the caller-supplied repository as its own default and implicitly allow it.
-  if (!hasImagePolicy) {
-    throw new Error("image_ref requires a configured default runtime or repository allowlist");
-  }
+function validTag(tag) {
+  return /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag) && !tag.includes("..");
+}
+
+function parseImageRef(imageRef) {
   const invalid = new Error("image_ref must be registry/repository:tag or registry/repository@sha256:<64 lowercase hex digits>");
   if (typeof imageRef !== "string" || /\s/.test(imageRef)) throw invalid;
   const pinned = imageRef.includes("@");
@@ -45,8 +39,53 @@ function resolveImage({imageRef = "", imageTag = "", imageDigest = "", hasImageP
     if (!/^sha256:[0-9a-f]{64}$/.test(version)) throw invalid;
     return {repo, tag: "", digest: version};
   }
-  if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(version) || version.includes("..")) throw invalid;
+  if (!validTag(version)) throw invalid;
   return {repo, tag: version, digest: ""};
+}
+
+function checkRepository(repo, allowedRepos, defaultImage) {
+  // The runner can override Actions settings, even with empty values. Check
+  // the independent Actions policy before supplying a per-run repository.
+  const policy = allowedRepos.trim();
+  if (policy) {
+    const entries = policy.split(",").map(entry => entry.trim()).filter(Boolean);
+    if (entries.some(entry => entry.endsWith("/") ? repo.startsWith(entry) : repo === entry)) return;
+  } else {
+    const runtime = defaultImage.trim();
+    if (!runtime) {
+      throw new Error("image_ref requires a configured default runtime or repository allowlist");
+    }
+    // Match the complete name before an optional tag and/or digest. A colon
+    // in the registry port is part of the repository.
+    const name = runtime.replace(/@sha256:[0-9a-f]{64}$/, "");
+    if (name === repo || (name.startsWith(repo + ":") && validTag(name.slice(repo.length + 1)))) return;
+  }
+  throw new Error("image_ref repository is not in the Actions allowlist");
+}
+
+function resolveImage({
+  imageRef = "", imageTag = "", imageDigest = "",
+  configuredRepo = "", allowedRepos = "", defaultImage = "",
+}) {
+  // {0} selects the original repository setting for legacy and scheduled runs.
+  if (imageRef === "") return {repoFormat: "{0}", tag: imageTag, digest: imageDigest};
+  if (imageTag || imageDigest) {
+    throw new Error("image_ref cannot be combined with image_tag or image_digest");
+  }
+  const {repo, tag, digest} = parseImageRef(imageRef);
+  checkRepository(repo, allowedRepos, defaultImage);
+
+  // Actions drops job outputs containing a complete secret. Only substitute
+  // whole secret values, in the order passed to format() by both release jobs.
+  // A CSV list cannot occur in a valid repository. In that case the public
+  // input stays literal. validRepository excludes user-supplied format braces.
+  let repoFormat = repo;
+  for (const [index, secret] of [configuredRepo, allowedRepos, defaultImage].entries()) {
+    if (secret.includes("/") && repo.includes(secret)) {
+      repoFormat = repoFormat.replaceAll(secret, `{${index}}`);
+    }
+  }
+  return {repoFormat, tag, digest};
 }
 
 function validateHardwareFilter(hardwareFilter) {
