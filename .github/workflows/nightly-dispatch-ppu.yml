@@ -115,7 +115,6 @@ jobs:
           IMAGE_REF: ${{ inputs.image_ref }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
-          CONFIGURED_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
           ALLOWED_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
           DEFAULT_IMAGE: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
           ACTIVE_REFS: ${{ vars.PPU_NIGHTLY_ACTIVE_REFS }}
@@ -128,7 +127,6 @@ jobs:
               imageRef: process.env.IMAGE_REF,
               imageTag: process.env.IMAGE_TAG,
               imageDigest: process.env.IMAGE_DIGEST,
-              configuredRepo: process.env.CONFIGURED_REPO,
               allowedRepos: process.env.ALLOWED_REPOS,
               defaultImage: process.env.DEFAULT_IMAGE,
             });
@@ -169,7 +167,7 @@ jobs:
       wheel_artifact_run_id: ${{ inputs.wheel_artifact_run_id || '' }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
-      PPU_CI_RECIPE_IMAGE_REPO: ${{ format(fromJSON(needs.plan.outputs.image).repoFormat, secrets.PPU_CI_RECIPE_IMAGE_REPO, secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS, secrets.PPU_CI_K8S_RUNTIME_DIGEST) }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ join(fromJSON(needs.plan.outputs.image).repoParts, '/') || secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
       PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}
       PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
@@ -193,7 +191,7 @@ jobs:
       wheel_artifact_run_id: ${{ inputs.wheel_artifact_run_id || '' }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
-      PPU_CI_RECIPE_IMAGE_REPO: ${{ format(fromJSON(needs.plan.outputs.image).repoFormat, secrets.PPU_CI_RECIPE_IMAGE_REPO, secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS, secrets.PPU_CI_K8S_RUNTIME_DIGEST) }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ join(fromJSON(needs.plan.outputs.image).repoParts, '/') || secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
       PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}
       PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}

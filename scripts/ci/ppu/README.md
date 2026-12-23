@@ -31,14 +31,16 @@ either setting the planner rejects full references. `PPU_CI_RECIPE_IMAGE_REPO`
 cannot authorize a repository. The release runner independently checks its
 effective allowlist and the resolved image ID.
 
-The planner replaces matching secret values with placeholders in the job
-output. Each release call restores those values in its secret binding. Missing
-job output fails the call before a different repository can be selected.
+The planner passes the validated public repository as path components.
+Each release call joins them with `/`. This avoids a match against an
+individual line of a multiline allowlist. A missing job output stops the
+call. With no `image_ref`, the original repository setting still applies.
 
 Add `ghcr.io/t-head/sglang-sail-nightly` to the comma-separated allowlist as
 an exact repository, without a tag, digest or trailing slash. Include the
 default repository and preserve other approved entries. A trailing slash
-allows every repository below that prefix.
+allows every repository below that prefix. When wrapping the list across
+lines, keep the comma between entries.
 
 Pinned runner settings override Actions secrets, even for empty values.
 Keep `PPU_CI_RECIPE_IMAGE_REPO` out of the pinned configuration so each run

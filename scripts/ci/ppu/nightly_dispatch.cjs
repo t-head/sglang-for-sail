@@ -65,27 +65,20 @@ function checkRepository(repo, allowedRepos, defaultImage) {
 
 function resolveImage({
   imageRef = "", imageTag = "", imageDigest = "",
-  configuredRepo = "", allowedRepos = "", defaultImage = "",
+  allowedRepos = "", defaultImage = "",
 }) {
-  // {0} selects the original repository setting for legacy and scheduled runs.
-  if (imageRef === "") return {repoFormat: "{0}", tag: imageTag, digest: imageDigest};
+  // Legacy and scheduled runs keep the release job's configured repository.
+  if (imageRef === "") return {repoParts: [], tag: imageTag, digest: imageDigest};
   if (imageTag || imageDigest) {
     throw new Error("image_ref cannot be combined with image_tag or image_digest");
   }
   const {repo, tag, digest} = parseImageRef(imageRef);
   checkRepository(repo, allowedRepos, defaultImage);
 
-  // Actions drops job outputs containing a complete secret. Only substitute
-  // whole secret values, in the order passed to format() by both release jobs.
-  // A CSV list cannot occur in a valid repository. In that case the public
-  // input stays literal. validRepository excludes user-supplied format braces.
-  let repoFormat = repo;
-  for (const [index, secret] of [configuredRepo, allowedRepos, defaultImage].entries()) {
-    if (secret.includes("/") && repo.includes(secret)) {
-      repoFormat = repoFormat.replaceAll(secret, `{${index}}`);
-    }
-  }
-  return {repoFormat, tag, digest};
+  // Actions masks each trimmed line of a secret. Send only the validated
+  // public input's path components so a matching allowlist line cannot
+  // suppress the job output. Never derive these parts from a secret.
+  return {repoParts: repo.split("/"), tag, digest};
 }
 
 function validateHardwareFilter(hardwareFilter) {
