@@ -40,6 +40,8 @@ Copilot and Gemini recommendations for the recorded head SHA. The workflow
 reads submitted reviews and their top-level inline comments. It reports missing
 reviews, malformed responses and explicit skips separately. Each proposed
 policy must be in the runnable Model Sanity catalog and have a reason.
+Keep recommendation lines in top-level text outside lists, quotes and code
+examples. Only this observation job needs `markdown-it-py` for parsing.
 
 The snapshot runs when a PR opens, reopens, gets a new push, becomes ready
 for review or receives the `run-ci-ppu` label. If a review arrives later,

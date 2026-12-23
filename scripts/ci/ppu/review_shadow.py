@@ -3,8 +3,9 @@
 
 import argparse
 import json
-import re
 from pathlib import Path
+
+from markdown_it import MarkdownIt
 
 # Copilot's login differs between the review and inline comment endpoints.
 REVIEWERS = {175728472: "Copilot", 176961590: "Gemini"}
@@ -20,18 +21,12 @@ def unique_object(pairs):
 
 
 def review_lines(body):
-    # Only accept standalone recommendations outside Markdown code examples.
-    fence = ""
-    for line in (body or "").splitlines():
-        boundary = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
-        if boundary:
-            marker, rest = boundary.groups()
-            if not fence:
-                fence = marker
-            elif marker.startswith(fence) and not rest.strip():
-                fence = ""
-        elif not fence and not line.expandtabs(4).startswith("    "):
-            yield line.strip()
+    # Only read top-level prose. Lists, quotations and code examples may
+    # contain markers that the reviewer is discussing rather than proposing.
+    for block in MarkdownIt("commonmark").parse(body or ""):
+        if block.type == "inline" and block.level == 1:
+            for line in block.content.splitlines():
+                yield line.strip()
 
 
 def describe(bodies, prefix, catalog):

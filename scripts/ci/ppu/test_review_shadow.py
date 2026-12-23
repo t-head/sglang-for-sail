@@ -89,9 +89,12 @@ class ReviewShadowTest(unittest.TestCase):
             f"    {self.marker}",
             f" \t{self.marker}",
             f"> {self.marker}",
+            f"- ```json\n  {self.marker}\n  ```",
+            f"1. Example\n\n   ~~~\n   {self.marker}\n   ~~~",
+            f"- {self.marker}",
         ):
             self.assertEqual(describe([example], PLAN, self.catalog), "Missing marker")
-            real = example + "\n" + self.marker
+            real = example + "\n\n" + self.marker
             self.assertIn("model-a", describe([real], PLAN, self.catalog))
 
     def test_reason_stays_in_one_indented_code_line(self):
