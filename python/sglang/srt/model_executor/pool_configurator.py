@@ -311,6 +311,19 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc,
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
+        # Reserve the bounded LayerSplit packed broadcast workspace budget so
+        # memory-tight configurations do not OOM on the first sparse broadcast.
+        from sglang.srt.layers.cp.utils import is_glm_dsa_cache_layer_split_enabled
+        from sglang.srt.mem_cache.layer_split_batch_pages import (
+            DEFAULT_BATCH_PAGE_WORKSPACE_MAX_BYTES,
+        )
+
+        if (
+            is_glm_dsa_cache_layer_split_enabled(kvc)
+            and get_parallel().attn_cp_size > 1
+            and envs.SGLANG_ENABLE_DSA_LAYER_SPLIT_BATCH_PAGES.get()
+        ):
+            self._fixed_overhead_bytes += DEFAULT_BATCH_PAGE_WORKSPACE_MAX_BYTES
 
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.

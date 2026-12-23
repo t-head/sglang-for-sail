@@ -29,7 +29,9 @@ PAGE_SIZE = 64
 KV_LORA_RANK = 512
 QK_ROPE = 64
 INDEX_HEAD_DIM = 128
-SIZE = PAGE_SIZE * 3  # a few pages
+SIZE = (
+    PAGE_SIZE * 15
+)  # 16 pages total (including page 0) so sparse plans (< 60%) are exercised
 PORT = 29711
 
 
@@ -137,6 +139,120 @@ def _run(rank: int, world: int, port: int):
                 print(f"[rank {rank}] prefetch layer {layer_id}: got {got}")
                 ok = False
         assert ok, f"rank {rank} prefetch path returned incorrect contents"
+
+        # Sparse BatchPageBroadcastPlan path: cover async prefetch, workspace
+        # reuse across layers, reset between distinct page sets, and byte-exact
+        # selected vs untouched pages in both KV and Indexer buffers.
+        num_pages = pool.remote_kv_buffer.shape[0] // PAGE_SIZE
+        assert num_pages == 16
+        device = f"cuda:{rank}"
+        expected_kv_pages = []
+        expected_idx_pages = []
+        for layer_id in range(LAYER_NUM):
+            kv_pattern = (
+                (
+                    torch.arange(num_pages, dtype=torch.float32, device=device)
+                    + float((layer_id + 1) * 100)
+                )
+                .to(torch.bfloat16)
+                .view(num_pages, 1, 1, 1)
+                .expand(num_pages, PAGE_SIZE, 1, KV_LORA_RANK + QK_ROPE)
+                .contiguous()
+            )
+            idx_width = pool.index_key_cache.remote_buffer.shape[1]
+            idx_pattern = (
+                (
+                    torch.arange(num_pages, dtype=torch.int32, device=device)
+                    + (layer_id + 1) * 20
+                )
+                .to(torch.uint8)
+                .view(num_pages, 1)
+                .expand(num_pages, idx_width)
+                .contiguous()
+            )
+            expected_kv_pages.append(kv_pattern)
+            expected_idx_pages.append(idx_pattern)
+            if pool._is_layer_owned(layer_id):
+                pool.kv_buffer[layer_id].copy_(
+                    kv_pattern.view(num_pages * PAGE_SIZE, 1, KV_LORA_RANK + QK_ROPE)
+                )
+                pool.get_index_k_with_scale_buffer(layer_id).copy_(idx_pattern)
+
+        torch.cuda.synchronize()
+        torch.distributed.barrier()
+
+        def verify_sparse_batch(rank_pages, expected_union, kv_sentinel, idx_sentinel):
+            pool.reset_batch_page_broadcast_plan()
+            my_page = rank_pages[cp_rank % len(rank_pages)]
+            token_table = torch.arange(
+                my_page * PAGE_SIZE,
+                (my_page + 1) * PAGE_SIZE,
+                dtype=torch.int32,
+                device=device,
+            ).unsqueeze(0)
+            seq_lens = torch.tensor([PAGE_SIZE], dtype=torch.int32, device=device)
+            pool.prepare_batch_page_broadcast_plan(token_table, seq_lens)
+            plan = pool.batch_page_broadcast_plan
+            assert plan is not None, "Expected sparse BatchPageBroadcastPlan"
+            expected_t = torch.tensor(expected_union, dtype=torch.int64, device=device)
+            assert torch.equal(plan.page_ids, expected_t), (
+                f"rank {rank}: got {plan.page_ids.tolist()}, expected {expected_union}"
+            )
+            untouched_t = torch.tensor(
+                [p for p in range(num_pages) if p not in expected_union],
+                dtype=torch.int64,
+                device=device,
+            )
+
+            kv_workspace_ptrs = []
+            idx_workspace_ptrs = []
+            kv_key = (
+                pool.remote_kv_buffer.dtype,
+                (PAGE_SIZE, 1, KV_LORA_RANK + QK_ROPE),
+            )
+            idx_key = (
+                pool.index_key_cache.remote_buffer.dtype,
+                tuple(pool.index_key_cache.remote_buffer.shape[1:]),
+            )
+            for layer_id in range(LAYER_NUM):
+                # Join before writing sentinel bytes to the shared remote buffer.
+                pool._finalize_pending_kv_broadcast(set_remote_layer_id=False)
+                pool.remote_kv_layer_id = None
+                pool.remote_kv_buffer.fill_(kv_sentinel)
+                pool.prefetch_kv_buffer(layer_id)
+                kv_buf = pool._get_broadcastable_kv_buffer(layer_id)
+                kv_pages = kv_buf.view(num_pages, PAGE_SIZE, 1, KV_LORA_RANK + QK_ROPE)
+                assert torch.equal(
+                    kv_pages[expected_t], expected_kv_pages[layer_id][expected_t]
+                ), f"rank {rank} sparse KV selected mismatch on layer {layer_id}"
+                assert torch.all(kv_pages[untouched_t] == kv_sentinel), (
+                    f"rank {rank} sparse KV untouched pages clobbered on layer {layer_id}"
+                )
+                kv_workspace_ptrs.append(plan.workspaces[kv_key].data_ptr())
+
+                pool.invalidate_index_buffer_for_layer(layer_id)
+                pool.index_key_cache.remote_buffer.fill_(idx_sentinel)
+                idx_buf = pool._get_broadcastable_index_buffer(layer_id)
+                assert torch.equal(
+                    idx_buf[expected_t], expected_idx_pages[layer_id][expected_t]
+                ), f"rank {rank} sparse Indexer selected mismatch on layer {layer_id}"
+                assert torch.all(idx_buf[untouched_t] == idx_sentinel), (
+                    f"rank {rank} sparse Indexer untouched pages clobbered on layer {layer_id}"
+                )
+                idx_workspace_ptrs.append(plan.workspaces[idx_key].data_ptr())
+
+            assert len(set(kv_workspace_ptrs)) == 1, (
+                f"rank {rank}: KV workspace not reused: {kv_workspace_ptrs}"
+            )
+            assert len(set(idx_workspace_ptrs)) == 1, (
+                f"rank {rank}: Indexer workspace not reused: {idx_workspace_ptrs}"
+            )
+
+        # Batch A: union = [0, 2, 5]; Batch B: reset and switch to [0, 3, 7].
+        verify_sparse_batch([2, 5], [0, 2, 5], -7.0, 251)
+        verify_sparse_batch([3, 7], [0, 3, 7], -9.0, 253)
+        pool.reset_batch_page_broadcast_plan()
+        assert pool.batch_page_broadcast_plan is None
 
         print(f"[rank {rank}] OK: all {LAYER_NUM} layers read correct owner contents")
         torch.distributed.barrier()

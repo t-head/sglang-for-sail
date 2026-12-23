@@ -58,6 +58,7 @@ def _batch(num_tokens, prefix_lens):
         req_pool_indices=torch.zeros(1, dtype=torch.int64),
         seq_lens_sum=num_tokens,
         attn_dcp_metadata=None,
+        moe_num_token_non_padded=None,
     )
 
 
