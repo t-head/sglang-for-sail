@@ -18,6 +18,8 @@ _TP_BLOCK_N_FAST = 512  # full-warp (32 threads), for H divisible by 512
 _TP_BLOCK_N_MID = 256  # half-warp (16 threads), for H divisible by 256
 _TP_BLOCK_N_SAFE = 128  # 1/4-warp (8 threads), for any even H
 _EP_BLOCK_N = 256
+# Fallback block size for the generic SMEM/recompute path; on SAIL SM89+ the
+# kernel wrapper picks a smaller register-resident block from N and grid size.
 _FP8_BLOCK_THREADS = 256
 
 
