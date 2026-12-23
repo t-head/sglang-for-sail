@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 # Copilot's login differs between the review and inline comment endpoints.
@@ -18,12 +19,27 @@ def unique_object(pairs):
     return result
 
 
+def review_lines(body):
+    # Only accept standalone recommendations outside Markdown code examples.
+    fence = ""
+    for line in (body or "").splitlines():
+        boundary = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if boundary:
+            marker, rest = boundary.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not rest.strip():
+                fence = ""
+        elif not fence and not line.startswith(("    ", "\t")):
+            yield line.strip()
+
+
 def describe(bodies, prefix, catalog):
     lines = [
-        line.strip()[len(prefix) :]
+        line[len(prefix) :]
         for body in bodies
-        for line in (body or "").splitlines()
-        if line.strip().startswith(prefix)
+        for line in review_lines(body)
+        if line.startswith(prefix)
     ]
     if not lines:
         return "Missing marker"

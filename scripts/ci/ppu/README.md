@@ -41,6 +41,11 @@ reads submitted reviews and their top-level inline comments. It reports missing
 reviews, malformed responses and explicit skips separately. Each proposed
 policy must be in the runnable Model Sanity catalog and have a reason.
 
+The snapshot runs when a PR opens, reopens, gets a new push, becomes ready
+for review or receives the `run-ci-ppu` label. If a review arrives later,
+rerun **PPU Review Shadow** on the same head to refresh just the report.
+This avoids approval prompts on workflows initiated by reviewer bots.
+
 The setup PR also requests a separate hypothetical TP8 example to test
 nonempty selection on a CI-only change. The report is informational.
 It has no PPU runner, workflow dispatch, fallback selection or merge gate.

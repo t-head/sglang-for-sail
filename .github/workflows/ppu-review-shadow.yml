@@ -1,16 +1,11 @@
 name: PPU Review Shadow
 
 on:
-  pull_request_review:
-    types: [submitted, edited, dismissed]
-  # The setup PR can also rerun this snapshot if no bot submitted a review.
+  # Copilot-authored pull_request_review runs can require approval. Collect
+  # from PR events and allow a maintainer to rerun the snapshot after review.
   pull_request:
     branches: ['release/v1.0.0']
-    paths:
-      - '.github/workflows/ppu-review-shadow.yml'
-      - '.github/copilot-instructions.md'
-      - '.gemini/**'
-      - 'scripts/ci/ppu/*review_shadow.py'
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
 
 permissions:
   contents: read
@@ -20,10 +15,7 @@ jobs:
   observe:
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
-      github.event.pull_request.base.ref == 'release/v1.0.0' &&
-      (github.event_name == 'pull_request' ||
-       github.event.review.user.id == 175728472 ||
-       github.event.review.user.id == 176961590)
+      (github.event.action != 'labeled' || github.event.label.name == 'run-ci-ppu')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -52,5 +44,6 @@ jobs:
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
           python3 -B scripts/ci/ppu/review_shadow.py "$PR_HEAD" \
-            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" >> "$GITHUB_STEP_SUMMARY"
+            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" | tee "$GITHUB_STEP_SUMMARY"

@@ -82,6 +82,17 @@ class ReviewShadowTest(unittest.TestCase):
             "Expected", describe([PROBE + '{"skip":"x"}'], PROBE, self.catalog)
         )
 
+    def test_code_examples_do_not_count_as_recommendations(self):
+        for example in (
+            f"```json\n{self.marker}\n```",
+            f"  ~~~~\n~~~\n{self.marker}\n~~~~",
+            f"    {self.marker}",
+            f"> {self.marker}",
+        ):
+            self.assertEqual(describe([example], PLAN, self.catalog), "Missing marker")
+            real = example + "\n" + self.marker
+            self.assertIn("model-a", describe([real], PLAN, self.catalog))
+
     def test_reason_stays_in_one_indented_code_line(self):
         result = describe([PLAN + '{"model-a":"a\\n# heading"}'], PLAN, self.catalog)
         self.assertEqual(result, "    model-a — a # heading")
