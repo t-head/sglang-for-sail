@@ -7,6 +7,86 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.utils.device import get_device_sm, is_sail
+
+
+@cache_once
+def _engram_post_gate_sail_module():
+    return load_jit(
+        "engram_post_gate_sail",
+        extra_cuda_cflags=["-DSGL_DSV4_ENGRAM_POST_GATE_SAIL"],
+        cuda_files=["deepseek_v4/engram_post_gate_sail.cuh"],
+        cuda_wrappers=[("post_gate", "sglang::EngramPostGateSail::run")],
+    )
+
+
+def can_fuse_second_engram_post_gate(x, y, shared, kv, q_weight, k_weight, ids):
+    # Qualified for the fixed-width 256-row second-Engram Verify seam only.
+    if (
+        x.shape != (256, 4, 5120)
+        or y.shape != (256, 5120)
+        or (shared is not None and shared.shape != y.shape)
+        or kv.shape != (256, 25600)
+        or q_weight.shape != (4, 5120)
+        or k_weight.shape != q_weight.shape
+        or not x.is_cuda
+        or not is_sail()
+        or get_device_sm() != 89
+    ):
+        return False
+    tensors = (x, y, kv, q_weight, k_weight)
+    if shared is not None:
+        tensors += (shared,)
+    if not all(
+        t.dtype == torch.bfloat16
+        and t.device == x.device
+        and t.is_contiguous()
+        and t.data_ptr() % 16 == 0
+        for t in tensors
+    ):
+        return False
+    return ids is None or (
+        ids.shape == (256,)
+        and ids.device == x.device
+        and ids.dtype in (torch.int32, torch.int64)
+        and ids.is_contiguous()
+    )
+
+
+def fused_engram_post_gate(
+    x,
+    y,
+    shared,
+    post,
+    comb,
+    kv,
+    q_weight,
+    k_weight,
+    eps,
+    clamp_value,
+    ids=None,
+    image_token_id=None,
+):
+    """Apply to inputs qualified by can_fuse_second_engram_post_gate."""
+    out = torch.empty_like(x)
+    _engram_post_gate_sail_module().post_gate(
+        x,
+        y,
+        shared if shared is not None else y.new_empty(0),
+        post.contiguous(),
+        comb.contiguous(),
+        kv,
+        q_weight,
+        k_weight,
+        ids if ids is not None else x.new_empty(0, dtype=torch.int32),
+        out,
+        eps,
+        clamp_value,
+        float(image_token_id) if ids is not None else 0.0,
+    )
+    return out
+
 
 @triton.jit
 def _engram_gate_kernel(
