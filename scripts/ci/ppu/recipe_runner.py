@@ -870,15 +870,25 @@ def probes(cfg, *, fast):
     with request(
         "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
     ) as response:
-        answer = json.load(response)["choices"][0]
+        completion = json.load(response)
+    answer = completion["choices"][0]
     (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
     message = answer["message"]
     content = message.get("content")
     text_fields = (content, message.get("reasoning_content")) if fast else (content,)
-    if (
-        not any(isinstance(field, str) and field.strip() for field in text_fields)
-        or not answer["finish_reason"]
-    ):
+    has_text = any(isinstance(field, str) and field.strip() for field in text_fields)
+    if fast and not has_text:
+        # Fast Sanity requires dummy weights, which can emit only newlines.
+        # Accept whitespace only when the server confirms the full token budget.
+        usage = completion.get("usage")
+        tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        has_text = (
+            answer.get("finish_reason") == "length"
+            and type(tokens) is int
+            and tokens == payload["max_tokens"] > 0
+            and any(isinstance(field, str) and field for field in text_fields)
+        )
+    if not has_text or not answer.get("finish_reason"):
         raise ValueError("incomplete non-streaming response")
     if not fast and not re.search(
         r"(?<!\d)" + re.escape(cfg["expected_substring"]) + r"(?!\d)", content

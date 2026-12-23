@@ -1407,6 +1407,53 @@ class RecipeContractTest(unittest.TestCase):
                             ):
                                 probes(settings, fast=fast)
 
+    def test_whitespace_probe_requires_confirmed_dummy_generation(self):
+        settings = {"prompt": "Answer briefly.", "max_tokens": 16}
+        message = {"content": "", "reasoning_content": "\n" * 16}
+        answer = {"message": message, "finish_reason": "length"}
+
+        def response(choice, tokens):
+            body = {"choices": [choice], "usage": {"completion_tokens": tokens}}
+            return io.BytesIO(json.dumps(body).encode())
+
+        stream = io.BytesIO(
+            b'data: {"choices":[{"delta":{"reasoning_content":"\\n"},"finish_reason":"length"}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        stream.headers = Mock()
+        stream.headers.get_content_type.return_value = "text/event-stream"
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp)),
+        ):
+            with patch(
+                "recipe_runner.request", side_effect=(response(answer, 16), stream)
+            ) as request:
+                probes(settings, fast=True)
+                self.assertEqual(request.call_count, 2)
+
+            for fast, choice, tokens in (
+                (True, answer, 0),
+                (True, answer, 15),
+                (True, answer, "16"),
+                (True, dict(answer, finish_reason=None), 16),
+                (True, dict(answer, finish_reason="error"), 16),
+                (
+                    True,
+                    dict(answer, message={"content": "", "reasoning_content": None}),
+                    16,
+                ),
+                (False, dict(answer, message={"content": "\n" * 16}), 16),
+            ):
+                with (
+                    self.subTest(fast=fast, choice=choice, tokens=tokens),
+                    patch(
+                        "recipe_runner.request", return_value=response(choice, tokens)
+                    ),
+                    self.assertRaisesRegex(ValueError, "non-streaming response"),
+                ):
+                    probes(settings, fast=fast)
+
     def test_sanity_matrices_match_policy_catalog(self):
         # Production inputs are validated by validate --all and render-matrix in CI.
         paths = sorted((DEFAULT_POLICY_ROOT / "models").glob("*.yaml"))
