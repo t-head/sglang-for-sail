@@ -13,6 +13,12 @@ inputs:
   mounts:
     required: true
     description: One private output mount for this run
+  reader:
+    required: true
+    description: Receipt output and read-only evidence
+  writer:
+    required: true
+    description: Receipt output, evidence and the dedicated cache subtree
   logs:
     required: true
     description: Runner-private log directory
@@ -38,8 +44,7 @@ runs:
         log_dir: ${{ inputs.logs }}
         container_options: |
           shm_size: "128Gi"
-    - name: Verify numerical results, publish and check current
-      if: always()
+    - name: Require successful read-only compute before authorizing publication
       shell: bash
       env:
         DG_PHASE: ${{ inputs.phase }}
@@ -47,4 +52,31 @@ runs:
         DG_CLUSTER_OUTCOME: ${{ steps.ppu.outcome }}
         DG_CLUSTER_SECONDS: ${{ steps.ppu.outputs.duration_seconds }}
         DG_QUEUE_SECONDS: ${{ steps.ppu.outputs.queue_duration_seconds }}
-      run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py finish
+      run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+    - name: Check outputs and finalize in a separate trusted Pod
+      id: publisher
+      uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+      with:
+        launch_mode: each-node
+        nnodes: '0'
+        nproc_per_node: '1'
+        namespace: ppu-sched
+        node_selector: board-type=ZW-M890P
+        job_suffix: dg-pub-${{ inputs.phase }}
+        image: ${{ inputs.image }}
+        source_dir: /workspace/source
+        command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish ${{ inputs.phase }}
+        timeout_minutes: '35'
+        host_volumes: ${{ (inputs.phase == 'hot' || inputs.phase == 'verify') && inputs.reader || inputs.writer }}
+        dmesg_policy: never
+        log_dir: ${{ inputs.logs }}
+        container_options: |
+          shm_size: "128Gi"
+    - name: Check the publication receipt and record metrics
+      shell: bash
+      env:
+        DG_PHASE: ${{ inputs.phase }}
+        DG_PUBLISH_RESULT: ${{ steps.publisher.outputs.job_status }}
+        DG_PUBLISH_SECONDS: ${{ steps.publisher.outputs.duration_seconds }}
+        DG_PUBLISH_QUEUE: ${{ steps.publisher.outputs.queue_duration_seconds }}
+      run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept

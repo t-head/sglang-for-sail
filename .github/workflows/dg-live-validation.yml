@@ -36,7 +36,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 340
+    timeout-minutes: 350
     env:
       TIER: light_perf
       PPU_CI_BOARD: ZW-M890P
@@ -76,7 +76,7 @@ jobs:
           path: .ppu-infra
           sparse-checkout: cluster-run
           persist-credentials: false
-      - name: Verify the publisher, image and cache access
+      - name: Verify the protected revision and pin worker and publisher inputs
         id: setup
         env:
           PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
@@ -91,6 +91,8 @@ jobs:
           cards: '1'
           image: ${{ steps.setup.outputs.image }}
           mounts: ${{ steps.setup.outputs.mounts }}
+          reader: ${{ steps.setup.outputs.reader }}
+          writer: ${{ steps.setup.outputs.writer }}
           logs: ${{ steps.setup.outputs.logs }}
       - name: Run delta and validate the resulting manifest
         uses: ./.live-tools/.github/actions/dg-live-round
@@ -99,6 +101,8 @@ jobs:
           cards: '1'
           image: ${{ steps.setup.outputs.image }}
           mounts: ${{ steps.setup.outputs.mounts }}
+          reader: ${{ steps.setup.outputs.reader }}
+          writer: ${{ steps.setup.outputs.writer }}
           logs: ${{ steps.setup.outputs.logs }}
       - name: Run hot and validate the resulting manifest
         uses: ./.live-tools/.github/actions/dg-live-round
@@ -107,6 +111,8 @@ jobs:
           cards: '1'
           image: ${{ steps.setup.outputs.image }}
           mounts: ${{ steps.setup.outputs.mounts }}
+          reader: ${{ steps.setup.outputs.reader }}
+          writer: ${{ steps.setup.outputs.writer }}
           logs: ${{ steps.setup.outputs.logs }}
       - name: Run parallel and validate the resulting manifest
         uses: ./.live-tools/.github/actions/dg-live-round
@@ -115,6 +121,8 @@ jobs:
           cards: '2'
           image: ${{ steps.setup.outputs.image }}
           mounts: ${{ steps.setup.outputs.mounts }}
+          reader: ${{ steps.setup.outputs.reader }}
+          writer: ${{ steps.setup.outputs.writer }}
           logs: ${{ steps.setup.outputs.logs }}
       - name: Run verify and validate the resulting manifest
         uses: ./.live-tools/.github/actions/dg-live-round
@@ -123,7 +131,14 @@ jobs:
           cards: '1'
           image: ${{ steps.setup.outputs.image }}
           mounts: ${{ steps.setup.outputs.mounts }}
+          reader: ${{ steps.setup.outputs.reader }}
+          writer: ${{ steps.setup.outputs.writer }}
           logs: ${{ steps.setup.outputs.logs }}
+      - name: Report validation failures without exposing private logs
+        if: failure() && steps.setup.outcome == 'success'
+        env:
+          DG_LOGS: ${{ steps.setup.outputs.logs }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py diagnose
       - name: Remove only the private validation outputs
         if: always() && steps.setup.outcome == 'success'
         run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py clean

@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -34,7 +37,11 @@ ROUNDS = dict(
     parallel=["left", "right"],
     verify=["verify"],
 )
-HANDOFF = ROOT / ".dg-private-worker"
+RECEIPTS = Path("/dg-reports")
+INPUTS = Path("/dg-case-input")
+APPROVED_ROOT = "cfbe6022e4898580f6d25b895c947706b9c55a4b9b6d2b498130d2daf792fd8f"
+COMPONENT = ROOT / ".dg-component"
+PLAN = ROOT / ".dg-pod-plan.json"
 RUNTIME = ROOT / ".ppu-deepgemm-runtime"
 
 
@@ -92,33 +99,12 @@ def prepare():
         and root.parts[-2:] == ("operator_cache", "deepgemm"),
         "wrong root",
     )
-    print(
-        "CPU storage check",
-        "directory",
-        root.is_dir(),
-        "read",
-        os.access(root, os.R_OK),
-        "write",
-        os.access(root, os.W_OK),
-        "traverse",
-        os.access(root, os.X_OK),
-        flush=True,
+    require(
+        hashlib.sha256(os.fsencode(root)).hexdigest() == APPROVED_ROOT
+        and ENV["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+        "unexpected destination or event",
     )
-    ready = root.is_dir() and os.access(root, os.R_OK | os.W_OK | os.X_OK)
-    if ready:
-        with tempfile.TemporaryDirectory(prefix=".dg-check-", dir=root) as scratch:
-            test = Path(scratch)
-            (test / "a").write_bytes(b"probe")
-            os.link(test / "a", test / "b")
-            (test / "pointer").symlink_to("b")
-            (test / "pointer").replace(test / "current")
-            require(
-                (test / "current").read_bytes() == b"probe",
-                "CPU publication check failed",
-            )
-        print("CPU access, hard link and pointer switch passed")
-    else:
-        print("CPU cannot read/write snapshot root. Only check the worker mount.")
+    print("CPU sees store:", root.is_dir(), "using a dedicated publisher", flush=True)
     config_dir = config.staging_root(infra) / config.CONFIG_NAME
     settings = config.load_settings(config_dir, ENV["PPU_CI_K8S_CONFIG_SHA256"])
     cfg = {**ENV, **settings}
@@ -134,55 +120,50 @@ def prepare():
         "unexpected private scratch",
     )
     runner = Path(ENV["RUNNER_TEMP"])
-    component = runner / "snapshot-component"
+    component = COMPONENT
     shutil.copytree(checkout / "scripts/ci/ppu/deepgemm", component)
     shutil.move(str(checkout), str(runner / "dg-checkout"))
     shutil.move(str(infra), str(runner / "dg-infra"))
     logs = tempfile.mkdtemp(prefix="dg-live-", dir=runner)
-    env = dict(
-        ENV,
-        EXPECTED_IMAGE_DIGEST=digest,
-        PPU_CI_LIGHT_PERF_CASE_IDS=" ".join(SHAPES),
-        RECIPE_PPU_COUNT="1",
-    )
-    command = """
-    export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
-    deepgemm_prepare light_perf "$1"
-    [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == per_case && "$deepgemm_seed_publish" == shared:* ]]
-    printf '%s' "$deepgemm_seed_publish" > "$2"
-    """
-    marker = runner / "dg-approval"
-    if ready:
-        run_hook(command, env, component, private, marker)
-    else:
-        (ROOT / ".dg-check-access").write_text(str(root))
     raw = Path(
         tempfile.mkdtemp(prefix="dg-live-" + ENV["GITHUB_RUN_ID"] + "-", dir=private)
     )
-    state_file().write_text(
-        json.dumps(
-            dict(
-                raw=str(raw),
-                digest=digest,
-                root=str(root),
-                target=marker.read_text() if ready else None,
-                component=str(component),
-            )
-        )
-    )
-    # The worker's default NAS mounts are read-only. Expose only the single
-    # disposable output directory, with no additional JIT or cache write mount.
     require(
         raw.is_absolute()
         and raw.resolve() == raw
         and not any(c in str(raw) for c in ":,\r\n"),
         "invalid output mount",
     )
-    HANDOFF.write_text("/dg-case-output")
+    (raw / "data").mkdir(mode=0o700)
+    (raw / "reports").mkdir(mode=0o700)
+    state_file().write_text(json.dumps(dict(raw=str(raw))))
+    plan = dict(
+        digest=digest,
+        root=str(root),
+        phase="cold",
+        env={
+            k: ENV[k]
+            for k in (
+                "GITHUB_EVENT_NAME",
+                "PPU_CI_BOARD",
+                "TIER",
+                "MODEL_KEY",
+                "RECIPE_NNODES",
+                "PPU_CI_SOURCE_SHA",
+                "PPU_CI_DEEPGEMM_PROTECTED_SHA",
+            )
+        },
+    )
+    PLAN.write_text(json.dumps(plan))
     with open(ENV["GITHUB_OUTPUT"], "a") as outputs:
         for k, v in (
             ("image", resolved["pull_ref"]),
-            ("mounts", str(raw) + ":/dg-case-output:rw"),
+            ("mounts", f"{raw}/data:/dg-case-output:rw"),
+            ("reader", f"{raw}/data:/dg-case-input:ro,{raw}/reports:/dg-reports:rw"),
+            (
+                "writer",
+                f"{raw}/data:/dg-case-input:ro,{raw}/reports:/dg-reports:rw,{root}:{root}:rw",
+            ),
             ("logs", logs),
         ):
             print("::add-mask::" + v, flush=True)
@@ -190,34 +171,58 @@ def prepare():
     print("Protected source, pinned component and runtime checked", digest, flush=True)
 
 
-def worker(phase):
-    output = Path(HANDOFF.read_text()) / phase
-    output.mkdir(mode=0o700)
-    check = ROOT / ".dg-check-access"
-    config = check if check.exists() else ROOT / ".ppu-deepgemm-seed/ROOT"
-    root = Path(config.read_text().strip())
-    readonly_mount = root.is_dir() and bool(os.statvfs(root).f_flag & os.ST_RDONLY)
-    if (
-        not readonly_mount
-        or not os.access(root, os.R_OK | os.X_OK)
-        or os.access(root, os.W_OK)
-    ):
-        (output / "unsafe-storage").write_text(
-            json.dumps(
-                dict(
-                    directory=root.is_dir(),
-                    readonly_mount=readonly_mount,
-                    readable=os.access(root, os.R_OK | os.X_OK),
-                    writable=os.access(root, os.W_OK),
-                )
+def prepare_pod(phase, publishing):
+    plan = json.loads(PLAN.read_text())
+    require(phase == plan["phase"] and phase in ROUNDS, "unexpected phase")
+    require(bool(plan.get("completed_worker")) == publishing, "unexpected pod role")
+    root = Path(plan["root"])
+    require(root.is_dir() and root.resolve() == root, "store not mounted")
+    needs_write = publishing and phase in ("cold", "delta", "parallel")
+    require(
+        bool(os.statvfs(root).f_flag & os.ST_RDONLY) != needs_write
+        and os.access(root, os.W_OK) == needs_write
+        and os.access(root, os.R_OK | os.X_OK),
+        "incorrect cache mount mode",
+    )
+    require(os.statvfs(root.parent).f_flag & os.ST_RDONLY, "writable parent")
+    if needs_write:
+        with tempfile.TemporaryDirectory(prefix=".dg-check-", dir=root) as scratch:
+            test = Path(scratch)
+            (test / "a").write_bytes(b"probe")
+            os.link(test / "a", test / "b")
+            (test / "pointer").symlink_to("b")
+            (test / "pointer").replace(test / "current")
+            require(
+                (test / "current").read_bytes() == b"probe", "publication probe failed"
             )
-        )
-        raise SystemExit("worker must have read-only access")
+    # These values come only from the approved workflow, never from a worker.
+    ENV.update(plan["env"])
+    ENV.update(
+        GITHUB_WORKSPACE=str(ROOT),
+        EXPECTED_IMAGE_DIGEST=plan["digest"],
+        PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=plan["root"],
+        PPU_CI_LIGHT_PERF_CASE_IDS=" ".join(ROUNDS[phase]),
+        RECIPE_PPU_COUNT="1",
+    )
+    marker = ROOT / ".dg-approved"
+    command = """
+    export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
+    deepgemm_prepare light_perf "$1"
+    [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == per_case && "$deepgemm_seed_publish" == shared:* ]]
+    printf '%s' "$deepgemm_seed_publish" > "$2"
+    """
+    run_hook(command, ENV, COMPONENT, ROOT, marker)
+    return dict(plan, target=marker.read_text(), component=str(COMPONENT))
+
+
+def worker(phase):
+    prepare_pod(phase, False)
+    output = Path("/dg-case-output") / phase
+    output.mkdir(mode=0o700)
+    root = Path((ROOT / ".ppu-deepgemm-seed/ROOT").read_text().strip())
     with os.scandir(root) as entries:
         next(entries, None)
     (output / "storage-read-only").touch()
-    if check.exists():
-        return
     sys.path.insert(0, str(RUNTIME))
     import deepgemm_snapshot as dg
     import recipe_deepgemm_cache as cache
@@ -325,31 +330,15 @@ def finish(state, phase):
 
     started = time.monotonic()
     output = Path(state["raw"]) / phase
-    if (output / "unsafe-storage").exists():
-        access = json.loads((output / "unsafe-storage").read_text())
-        for key in ("directory", "readable", "writable", "readonly_mount"):
-            print("PPU access", key, access[key] is True)
-        raise SystemExit(
-            "Shared store is missing, unreadable or writable in the worker"
-        )
     cases = ROUNDS[phase]
-    if (
-        ENV["DG_CLUSTER_OUTCOME"] != "success"
-        or ENV["DG_CLUSTER_RESULT"] != "succeeded"
-    ):
-        for case in cases:
-            log = output / (case + ".log")
-            if log.is_file():
-                errors = re.findall(
-                    r"^([A-Za-z]+(?:Error|Exception)):",
-                    log.read_text(errors="replace"),
-                    re.M,
-                )
-                print("Case error types", case, errors[-3:])
-        raise SystemExit("Cluster Run did not pass. Skipping publication.")
+    require(
+        ENV["DG_CLUSTER_OUTCOME"] == "success"
+        and ENV["DG_CLUSTER_RESULT"] == "succeeded",
+        "worker failed",
+    )
     require((output / "storage-read-only").is_file(), "no worker access evidence")
     print("PPU cache mount read-only and listable", flush=True)
-    require(state["target"], "CPU store unavailable. No kernels run or published.")
+    require(state["target"], "no authorized target")
     base = json.loads((output / "baseline.json").read_text())
     store = dg.namespace(
         Path(state["root"]), *base["build"].splitlines(), ENV["PPU_CI_BOARD"]
@@ -478,7 +467,105 @@ def finish(state, phase):
         finalization_seconds=time.monotonic() - started,
     )
     state.update(revision=revision, keys=expected, build=base["build"])
-    state_file().write_text(json.dumps(state))
+    return record
+
+
+def seal():
+    # Called by the CPU runner only after Cluster Run has stopped the worker.
+    phase = ENV["DG_PHASE"]
+    plan = json.loads(PLAN.read_text())
+    require(phase == plan["phase"] and not plan.get("completed_worker"), "stale phase")
+    require(
+        ENV["DG_CLUSTER_OUTCOME"] == "success"
+        and ENV["DG_CLUSTER_RESULT"] == "succeeded",
+        "worker failed. No publication.",
+    )
+    data = Path(json.loads(state_file().read_text())["raw"]) / "data" / phase
+    require((data / "storage-read-only").is_file(), "missing storage evidence")
+    require((data / "wall").is_file(), "incomplete compute")
+    plan["completed_worker"] = {
+        k: ENV[k]
+        for k in (
+            "DG_CLUSTER_OUTCOME",
+            "DG_CLUSTER_RESULT",
+            "DG_CLUSTER_SECONDS",
+            "DG_QUEUE_SECONDS",
+        )
+    }
+    PLAN.write_text(json.dumps(plan))
+    print("Read-only worker passed. Ready for independent validation.", flush=True)
+
+
+def publish(phase):
+    # This pod never imports the framework or executes worker-supplied code.
+    # The untrusted file tree is mounted read-only and checked before copying.
+    state = prepare_pod(phase, True)
+    ENV.update(state["completed_worker"])
+    sys.path.insert(0, str(COMPONENT))
+    import recipe_deepgemm_cache as cache
+
+    source = INPUTS / phase
+    require(
+        source.resolve() == source
+        and source.is_dir()
+        and os.statvfs(source).f_flag & os.ST_RDONLY,
+        "expected immutable input",
+    )
+    total = 0
+    for num, path in enumerate(source.rglob("*")):
+        info = path.lstat()
+        total += info.st_size
+        require(
+            num < 200
+            and total < 1024**3
+            and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
+            "invalid worker output",
+        )
+    require(
+        json.loads((source / "baseline.json").read_text())["build"]
+        == cache.runtime_build(),
+        "publisher build mismatch",
+    )
+    with tempfile.TemporaryDirectory(dir="/tmp") as work:
+        state["raw"] = str(Path(work).resolve())
+        shutil.copytree(source, Path(work) / phase, symlinks=True)
+        record = finish(state, phase)
+        result = dict(
+            report=record,
+            continuation={k: state[k] for k in ("revision", "keys", "build")},
+        )
+        (RECEIPTS / (phase + ".json")).write_text(json.dumps(result))
+
+
+def accept():
+    phase = ENV["DG_PHASE"]
+    plan = json.loads(PLAN.read_text())
+    require(
+        phase == plan["phase"] and plan.get("completed_worker"),
+        "missing worker confirmation",
+    )
+    require(ENV["DG_PUBLISH_RESULT"] == "succeeded", "publisher failed")
+    path = (
+        Path(json.loads(state_file().read_text())["raw"])
+        / "reports"
+        / (phase + ".json")
+    )
+    result = json.loads(path.read_text())
+    record = result["report"]
+    require(
+        record["phase"] == phase
+        and record["revision"] == result["continuation"]["revision"],
+        "bad receipt",
+    )
+    record.update(
+        publisher_cluster_seconds=ENV["DG_PUBLISH_SECONDS"],
+        publisher_queue_seconds=ENV["DG_PUBLISH_QUEUE"],
+    )
+    plan.update(result["continuation"])
+    plan.pop("completed_worker")
+    phases = list(ROUNDS) + ["done"]
+    plan["phase"] = phases[phases.index(phase) + 1]
+    PLAN.write_text(json.dumps(plan))
     emit(record)
 
 
@@ -489,8 +576,36 @@ def main():
         prepare()
     elif operation == "worker":
         worker(sys.argv[2])
-    elif operation == "finish":
-        finish(json.loads(state_file().read_text()), ENV["DG_PHASE"])
+    elif operation == "seal":
+        seal()
+    elif operation == "publish":
+        publish(sys.argv[2])
+    elif operation == "accept":
+        accept()
+    elif operation == "diagnose":
+        logs = Path(ENV["DG_LOGS"])
+        for path in logs.glob("*/monitor.log"):
+            for role, line, kind in re.findall(
+                r"DG_FAILURE (worker|publish) ([0-9]{1,4}) ([A-Za-z]{1,40})",
+                path.read_text(errors="replace"),
+            ):
+                print("DG_FAILURE", role, line, kind)
+        data = Path(json.loads(state_file().read_text())["raw"]) / "data"
+        for phase, cases in ROUNDS.items():
+            for case in cases:
+                log = data / phase / (case + ".log")
+                if (
+                    log.resolve() == log
+                    and log.is_file()
+                    and log.stat().st_size < 2**24
+                ):
+                    errors = re.findall(
+                        r"^([A-Za-z]{1,40}(?:Error|Exception)):",
+                        log.read_text(errors="replace"),
+                        re.M,
+                    )
+                    if errors:
+                        print("Case error types", case, errors[-3:])
     elif operation == "clean":
         raw = Path(json.loads(state_file().read_text())["raw"])
         require(
@@ -505,8 +620,15 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception as error:
-        if len(sys.argv) > 1 and sys.argv[1] == "worker":
+    except (Exception, SystemExit) as error:
+        if len(sys.argv) > 1 and sys.argv[1] in ("worker", "publish"):
+            frames = traceback.extract_tb(error.__traceback__)
+            line = next(
+                (f.lineno for f in reversed(frames) if f.filename == __file__), 0
+            )
+            print("DG_FAILURE", sys.argv[1], line, type(error).__name__, flush=True)
+            raise
+        if isinstance(error, SystemExit):
             raise
         raise SystemExit(
             "Validation failed at line %s (%s)"
