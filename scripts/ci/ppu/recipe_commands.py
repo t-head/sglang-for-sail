@@ -141,6 +141,16 @@ def bench_argv(
     return args
 
 
+def light_perf_samples(case: dict) -> int:
+    threshold = case["threshold"]
+    if (
+        threshold["metric"] == "steady_state_output_throughput"
+        and threshold.get("baseline_established") is False
+    ):
+        return 3
+    return 1
+
+
 def light_perf_argv(
     worker_args: list[str], case: dict, *, engine: str, output: Path
 ) -> list[str]:
@@ -148,8 +158,10 @@ def light_perf_argv(
     shape = case["input"]
     argv = [
         *worker_args,
+        # The server warms up each distinct batch size once, then runs the
+        # Cartesian product of the supplied sizes and lengths in order.
         "--batch-size",
-        str(shape["batch_size"]),
+        *([str(shape["batch_size"])] * light_perf_samples(case)),
         "--input-len",
         *map(str, shape["input_len"]),
         "--output-len",

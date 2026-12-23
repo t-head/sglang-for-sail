@@ -39,9 +39,11 @@ from recipe_commands import (
     bench_argv,
     eval_task_options,
     light_perf_argv,
+    light_perf_samples,
     probe_payload,
 )
 from recipe_policy import (
+    STEADY_STATE_METRIC,
     default_checkpoint,
     load_policy,
     resolve_test,
@@ -1905,6 +1907,36 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             signal.signal(sig, handler)
 
 
+def _steady_state_measurement(row):
+    def positive(key):
+        value = row.get(key)
+        return type(value) in (int, float) and 0 < value < math.inf
+
+    rate = row.get("spec_accept_rate")
+    if (
+        not all(
+            positive(key)
+            for key in (
+                STEADY_STATE_METRIC,
+                "output_throughput",
+                "acc_length",
+                "steady_state_window_s",
+            )
+        )
+        or type(rate) not in (int, float)
+        or not 0 <= rate <= 1
+    ):
+        raise ValueError(
+            "invalid speculative decode metrics or missing full-batch window"
+        )
+    return {
+        "output_throughput": row["output_throughput"],
+        "acc_length": row["acc_length"],
+        "spec_accept_rate": rate,
+        "steady_state_window_s": row["steady_state_window_s"],
+    }
+
+
 def check_one_batch_results(output, case, *, engine="one_batch"):
     shape = case["input"]
     expected = {
@@ -1922,12 +1954,17 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
         )
         throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
-    measured = set()
-    measurements = []
+    samples = light_perf_samples(case)
+    by_shape = {}
     passed = True
     for row in rows:
         key = (row["batch_size"], row["input_len"], row["output_len"])
-        if row["run_name"] != case["id"] or key not in expected or key in measured:
+        group = by_shape.setdefault(key, [])
+        if (
+            row["run_name"] != case["id"]
+            or key not in expected
+            or len(group) >= samples
+        ):
             raise ValueError(f"{case['id']}: unexpected or duplicate one_batch result")
         if (
             engine == "one_batch_server"
@@ -1936,26 +1973,32 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
             raise ValueError(
                 f"{case['id']}: server did not generate the requested tokens"
             )
-        measured.add(key)
         value = row.get(threshold["metric"])
         valid_throughput = type(value) in (int, float) and 0 <= value < math.inf
-        if valid_throughput:
-            measurements.append(
-                {
-                    "batch_size": key[0],
-                    "input_len": key[1],
-                    "output_len": key[2],
-                    "tokens_per_s": value,
-                }
-            )
+        measurement = {
+            "batch_size": key[0],
+            "input_len": key[1],
+            "output_len": key[2],
+            "tokens_per_s": value,
+        }
+        if threshold["metric"] == STEADY_STATE_METRIC:
+            measurement.update(_steady_state_measurement(row), samples=samples)
+        group.append(measurement if valid_throughput else None)
         if collecting:
             passed &= valid_throughput and value > 0
         else:
             passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
-    if measured != expected:
-        raise ValueError(
-            f"{case['id']}: missing one_batch results for {sorted(expected - measured)}"
-        )
+    if set(by_shape) != expected or any(
+        len(group) != samples for group in by_shape.values()
+    ):
+        raise ValueError(f"{case['id']}: missing one_batch results")
+    # Keep the diagnostics of the median-throughput batch, not unrelated
+    # medians of acceptance and window length. All raw rows stay in the JSONL.
+    measurements = [
+        sorted(group, key=lambda item: item["tokens_per_s"])[samples // 2]
+        for group in by_shape.values()
+        if None not in group
+    ]
     return passed, measurements
 
 
@@ -2006,11 +2049,17 @@ def run_light_perf(policy_path, assets_map, queue_s):
     snapshot_revision = None
     if assets_map is None:
         phase("model_cache_check")
-        config = resolve_test(policy_path, tier="light_perf", case_id=cases[0]["id"])
+        # Cases share a checkpoint, but a dummy prefill may be paired with
+        # real-weight decode. Validate the snapshot before starting either.
+        configs = [
+            resolve_test(policy_path, tier="light_perf", case_id=case["id"])
+            for case in cases
+        ]
+        config = configs[0]
         model_path, snapshot_revision = cached_model_path(
             config["hf_model_id"],
             os.environ.get("PPU_CI_HF_MODEL_REVISION"),
-            require_weights=not settings["dummy_weights"],
+            require_weights=any(not plan["dummy_weights"] for plan in configs),
         )
         assets_map = RESULTS.parent / "light-perf-assets.json"
         assets_map.write_text(

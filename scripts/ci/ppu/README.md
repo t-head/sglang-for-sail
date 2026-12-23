@@ -117,12 +117,26 @@ cache, metrics and test-weight settings after resolving the deployment.
 
 ## Light Performance Pilot
 
-Light Perf runs prefill and decode with full-layer dummy weights. Each policy
+Light Perf uses full-layer dummy weights by default. Each policy
 selects a deployment recipe. A case can reference a named variant or preset
 for its workload. Cases share one hardware allocation and checkpoint. The
 runner uses the selected recipe's server flags and environment with the
 policy's benchmark engine, input shapes and cache mode. `one_batch_server`
 uses synthetic `random-ids` prompts.
+
+For speculative decode, `threshold.metric: steady_state_output_throughput`
+selects `one_batch_server` and real weights for that case. The resolved
+recipe must enable speculative decoding. The runner checks the full snapshot
+even when the first case uses dummy weights. The measured window begins
+when the last request starts generating and ends when the first request
+finishes. Every request must generate the requested number of tokens.
+
+With `baseline_established: false`, the server warms up once and runs three
+batches per shape. The summary reports the median steady-state throughput
+and that batch's output throughput, mean acceptance length, draft acceptance
+rate and window duration. Missing windows or incomplete samples fail the
+case. Check the individual JSONL rows before promoting a candidate baseline.
+A calibrated case runs once per shape and applies its configured floor.
 
 By default, use the lowest measured throughput for each shape from three reference CI
 runs as the baseline. The original reference runs are linked below
