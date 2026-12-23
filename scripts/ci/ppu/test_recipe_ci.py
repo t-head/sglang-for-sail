@@ -58,6 +58,7 @@ from recipe_cluster_diagnostics import (
     diagnostic_codes,
     recent_failures,
 )
+from recipe_commands import light_perf_argv
 from recipe_policy import load_policy, resolve_test, validate_policy_structure
 from recipe_publish import main as publish_recipe
 from recipe_publish import (
@@ -325,6 +326,145 @@ class TestLightPerf(unittest.TestCase):
         case["engine"] = "one_batch"
         with self.assertRaisesRegex(ValidationError, "throughput threshold"):
             validate_policy_structure(policy, context=str(path), tier="light_perf")
+
+    def test_steady_state_decode_uses_real_checkpoint_with_dummy_prefill(self):
+        src = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
+        policy = _load_yaml(src)
+        light = policy["tiers"]["light_perf"]
+        del light["kv_cache_tokens"]
+        prefill, decode = light["cases"]
+        decode["threshold"] = {
+            "metric": "steady_state_output_throughput",
+            "baseline_established": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.yaml"
+            path.write_text(yaml.safe_dump(policy))
+            with (
+                patch("recipe_runner.RESULTS", Path(directory) / "results"),
+                patch.dict(os.environ, {"RECIPE_PPU_COUNT": "1"}),
+                patch(
+                    "recipe_runner.cached_model_path",
+                    return_value=(directory, "a" * 40),
+                ) as cached,
+                patch("recipe_runner._run_light_perf_cases") as run,
+            ):
+                run_light_perf(path, None, 0)
+            self.assertTrue(cached.call_args.kwargs["require_weights"])
+            first, second = run.call_args.args[1]
+            self.assertEqual(first["benchmark_engine"], "one_batch")
+            self.assertTrue(first["dummy_weights"])
+            self.assertIn("--load-format", first["argv"])
+            self.assertNotIn("--model-loader-extra-config", first["argv"])
+            self.assertEqual(second["benchmark_engine"], "one_batch_server")
+            self.assertFalse(second["dummy_weights"])
+            self.assertNotIn("--load-format", second["argv"])
+            self.assertIn("--model-loader-extra-config", second["argv"])
+            self.assertIn("--speculative-algorithm", second["argv"])
+            self.assertNotIn("--max-total-tokens", second["argv"])
+            argv = light_perf_argv(
+                second["argv"],
+                decode,
+                engine=second["benchmark_engine"],
+                output=Path("out"),
+            )
+            self.assertEqual(
+                argv[argv.index("--batch-size") + 1 : argv.index("--input-len")],
+                [str(decode["input"]["batch_size"])] * 3,
+            )
+            prefill["threshold"] = decode["threshold"]
+            with self.assertRaisesRegex(ValidationError, "throughput threshold"):
+                validate_policy_structure(policy, context=str(path), tier="light_perf")
+
+    def test_steady_state_decode_requires_speculative_recipe(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/fixture-server.yaml")
+        case = policy["tiers"]["light_perf"]["cases"][1]
+        case["threshold"] = {
+            "metric": "steady_state_output_throughput",
+            "baseline_established": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.yaml"
+            path.write_text(yaml.safe_dump(policy))
+            with self.assertRaisesRegex(ValidationError, "requires speculative"):
+                resolve_test(path, tier="light_perf", case_id=case["id"])
+
+    def test_steady_state_requires_complete_samples_and_reports_median(self):
+        metric = "steady_state_output_throughput"
+        case = {
+            "id": "spec_decode",
+            "input": {"batch_size": 4, "input_len": [32], "output_len": 16},
+            "threshold": {"metric": metric, "baseline_established": False},
+        }
+        row = {
+            "run_name": case["id"],
+            "batch_size": 4,
+            "input_len": 32,
+            "output_len": 16,
+            "total_output_tokens": 64,
+            "output_throughput": 50,
+            "acc_length": 1.0,
+            "spec_accept_rate": 0.0,
+            "steady_state_window_s": 0.25,
+            metric: 100,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.jsonl"
+
+            def check(*rows):
+                path.write_text("".join(json.dumps(x) + "\n" for x in rows))
+                return check_one_batch_results(path, case, engine="one_batch_server")
+
+            passed, measurements = check(
+                {**row, metric: 110},
+                {**row, metric: 70},
+                {**row, "acc_length": 2.0, "spec_accept_rate": 0.5},
+            )
+            self.assertTrue(passed)
+            (summary,) = measurements
+            self.assertEqual(summary["tokens_per_s"], 100)
+            self.assertEqual(summary["spec_accept_rate"], 0.5)
+            self.assertEqual(summary["samples"], 3)
+            data = {
+                case["id"]: {
+                    "metric": metric,
+                    "rows": measurements,
+                    "baseline_established": False,
+                }
+            }
+            validate_light_perf_throughput(data, {case["id"]: True})
+            for key, invalid in (
+                ("spec_accept_rate", 1.1),
+                ("samples", True),
+                ("tokens_per_s", 0),
+                ("steady_state_window_s", None),
+            ):
+                with (
+                    self.subTest(key=key),
+                    patch.dict(summary, {key: invalid}),
+                    self.assertRaises(ValueError),
+                ):
+                    validate_light_perf_throughput(data, {case["id"]: True})
+            with self.assertRaisesRegex(ValueError, "missing"):
+                check(row, row)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                check(row, row, row, row)
+            for key, invalid in (
+                (metric, None),
+                ("total_output_tokens", 63),
+                ("spec_accept_rate", -1),
+                ("acc_length", float("inf")),
+                ("steady_state_window_s", 0),
+            ):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    check(row, {**row, key: invalid}, row)
+            case["threshold"] = {
+                "metric": metric,
+                "min_tokens_per_s": 100,
+                "allowed_drop_ratio": 0.1,
+            }
+            self.assertTrue(check({**row, metric: 90})[0])
+            self.assertFalse(check({**row, metric: 89})[0])
 
     def test_light_perf_groups_single_node_cases(self):
         for model in ("glm-5.3", "glm-5.3-flash"):

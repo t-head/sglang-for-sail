@@ -69,7 +69,9 @@ PERFORMANCE_METRICS = {
     "ttft_mean_ms": ("lower", "ms"),
     "tpot_mean_ms": ("lower", "ms"),
 }
+STEADY_STATE_METRIC = "steady_state_output_throughput"
 LIGHT_PERF_THROUGHPUT_METRICS = {
+    STEADY_STATE_METRIC,
     "prefill_throughput",
     "median_decode_throughput",
     "input_throughput",
@@ -1003,6 +1005,13 @@ def validate(payload):
             raise ValueError("passing nightly result did not meet golden gate")
 
 
+def _mtp_rows(throughput):
+    for name, result in sorted(throughput.items()):
+        if result["metric"] == STEADY_STATE_METRIC:
+            for row in result["rows"]:
+                yield name, row
+
+
 def write_light_perf_throughput(output, throughput):
     collecting = [
         name
@@ -1026,6 +1035,21 @@ def write_light_perf_throughput(output, throughput):
                 f"{row['output_len']} | `{result['metric']}` | {row['tokens_per_s']:.2f} |\n"
             )
     output.write("\n")
+    mtp_rows = list(_mtp_rows(throughput))
+    if mtp_rows:
+        output.write(
+            "### Speculative decoding\n\n"
+            "| Case | Input tokens | Samples | Output (token/s) | Mean accept length | "
+            "Draft acceptance | Steady-state window (s) |\n"
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+        )
+        for name, row in mtp_rows:
+            output.write(
+                f"| `{name}` | {row['input_len']} | {row['samples']} | "
+                f"{row['output_throughput']:.2f} | {row['acc_length']:.3f} | "
+                f"{row['spec_accept_rate']:.2%} | {row['steady_state_window_s']:.3f} |\n"
+            )
+        output.write("\n")
 
 
 def validate_light_perf_throughput(throughput, case_status):
@@ -1053,15 +1077,36 @@ def validate_light_perf_throughput(throughput, case_status):
             or not result["rows"]
         ):
             raise ValueError("invalid Light Perf throughput metric")
+        steady = result["metric"] == STEADY_STATE_METRIC
+        integer_fields = (*shape_fields, "samples") if steady else shape_fields
+        value_fields = {"tokens_per_s"}
+        if steady:
+            value_fields.update(
+                {"output_throughput", "acc_length", "steady_state_window_s"}
+            )
+        fields = {*integer_fields, *value_fields}
+        if steady:
+            fields.add("spec_accept_rate")
         for row in result["rows"]:
             if (
                 type(row) is not dict
-                or set(row) != {*shape_fields, "tokens_per_s"}
+                or set(row) != fields
                 or any(
-                    type(row[key]) is not int or row[key] <= 0 for key in shape_fields
+                    type(row[key]) is not int or row[key] <= 0 for key in integer_fields
                 )
-                or type(row["tokens_per_s"]) not in (int, float)
-                or not 0 <= row["tokens_per_s"] < math.inf
+                or any(
+                    type(row[key]) not in (int, float)
+                    or not 0 <= row[key] < math.inf
+                    or (steady and row[key] == 0)
+                    for key in value_fields
+                )
+                or (
+                    steady
+                    and (
+                        type(row["spec_accept_rate"]) not in (int, float)
+                        or not 0 <= row["spec_accept_rate"] <= 1
+                    )
+                )
             ):
                 raise ValueError("invalid Light Perf throughput measurement")
 
@@ -1180,6 +1225,18 @@ def main():
                     raise ValueError("cluster step succeeded without passing evidence")
         else:
             publish(record, args.artifact, args.summary, sys.stdout)
+            # Keep the canonical artifact unchanged. Only these validated numeric
+            # measurements and public case IDs belong in the Actions log.
+            if record.get("tier") == "light_perf":
+                for name, row in _mtp_rows(record.get("throughput") or {}):
+                    print(
+                        "Light Perf MTP",
+                        json.dumps(
+                            {"case": name, "metric": STEADY_STATE_METRIC, **row},
+                            sort_keys=True,
+                            allow_nan=False,
+                        ),
+                    )
     except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError):
         print("PPU result rejected by the public evidence gate", file=sys.stderr)
         return 1

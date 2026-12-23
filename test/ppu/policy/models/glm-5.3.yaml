@@ -71,4 +71,4 @@ tiers:
             102400: 4878.553071600058
       - id: glm_5_3_mxfp4_fp8_tp_decode
         input: {batch_size: 16, input_len: [4096], output_len: 1536}
-        threshold: {metric: median_decode_throughput, min_tokens_per_s: 757.8118386960655, allowed_drop_ratio: 0.10}
+        threshold: {metric: steady_state_output_throughput, baseline_established: false}

@@ -89,6 +89,7 @@ class BatchStreamRecorder:
         self._first_token_time: List[Optional[float]] = [None] * batch_size
         self._completion_tokens: List[int] = [0] * batch_size
         self._finish_types: List[Optional[str]] = [None] * batch_size
+        self._spec_counts: List[Tuple[int, int, int]] = []
         self._num_started = 0
         self._t0: Optional[_Boundary] = None
         self._t1: Optional[_Boundary] = None
@@ -100,6 +101,7 @@ class BatchStreamRecorder:
         completion_tokens: int,
         finish_type: Optional[str],
         now: float,
+        meta_info: Optional[dict] = None,
     ) -> None:
         obs = (now, completion_tokens)
         for boundary in (self._t0, self._t1):
@@ -117,6 +119,20 @@ class BatchStreamRecorder:
             self._finish_types[index] = finish_type
             if self._t1 is None:
                 self._t1 = _Boundary(time=now, before=list(self._last_obs))
+            if meta_info is not None:
+                verify = meta_info.get("spec_verify_ct")
+                correct = meta_info.get("spec_num_correct_drafts")
+                proposed = meta_info.get("spec_num_proposed_drafts")
+                if verify and proposed and correct is not None:
+                    self._spec_counts.append((verify, correct, proposed))
+
+    def speculative_acceptance(self) -> Optional[Tuple[float, float]]:
+        """Return batch acceptance length and draft acceptance rate, if complete."""
+        if not self._spec_counts or len(self._spec_counts) != self.batch_size:
+            return None
+        # Weight requests by their verify and draft counts, respectively.
+        verify, correct, proposed = map(sum, zip(*self._spec_counts))
+        return self.total_output_tokens / verify, correct / proposed
 
     def missing_indices(self) -> List[int]:
         return [i for i, t in enumerate(self._first_token_time) if t is None]

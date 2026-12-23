@@ -443,6 +443,7 @@ class BenchOneCaseResult(BaseModel):
     last_ttft: float
     last_gen_throughput: float
     acc_length: float
+    spec_accept_rate: Optional[float] = None
     total_output_tokens: Optional[int] = None
     num_early_stopped: Optional[int] = None
     steady_state_output_throughput: Optional[float] = None
@@ -482,6 +483,8 @@ class BenchOneCaseResult(BaseModel):
                     else None
                 ),
             }
+            if self.spec_accept_rate is not None:
+                res["spec_accept_rate"] = self.spec_accept_rate
             fout.write(json.dumps(res) + "\n")
 
 
@@ -919,6 +922,7 @@ def run_one_case(
                             finish_reason["type"] if finish_reason is not None else None
                         ),
                         now=time.perf_counter(),
+                        meta_info=data["meta_info"],
                     )
             missing = recorder.missing_indices()
             if missing:
@@ -990,6 +994,13 @@ def run_one_case(
             if val_thr is not None:
                 last_gen_throughput = val_thr
 
+    # Prefer this batch's terminal counts over cumulative per-rank server state.
+    spec_accept_rate = None
+    if recorder is not None:
+        acceptance = recorder.speculative_acceptance()
+        if acceptance is not None:
+            acc_length, spec_accept_rate = acceptance
+
     # Calculate cache hit rate from before/after metrics delta
     metrics_after = get_cache_tokens_from_metrics(url)
     metrics_cache_hit_rate = calculate_cache_hit_rate(metrics_before, metrics_after)
@@ -1006,6 +1017,8 @@ def run_one_case(
     print(f"last generation throughput: {last_gen_throughput:.2f} tok/s")
     if acc_length > 0:
         print(f"acc_length: {acc_length:.2f} ")
+    if spec_accept_rate is not None:
+        print(f"spec_accept_rate: {spec_accept_rate:.4f}")
     if metrics_cache_hit_rate is not None:
         print(f"cache hit rate: {metrics_cache_hit_rate:.4f}")
     if not ignore_eos and recorder is not None:
@@ -1040,6 +1053,7 @@ def run_one_case(
         last_ttft=last_ttft,
         last_gen_throughput=last_gen_throughput,
         acc_length=acc_length,
+        spec_accept_rate=spec_accept_rate,
         total_output_tokens=total_output_tokens,
         num_early_stopped=num_early_stopped,
         steady_state_output_throughput=steady_state_output_throughput,

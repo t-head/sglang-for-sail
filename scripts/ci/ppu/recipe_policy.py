@@ -34,9 +34,15 @@ from ppu_recipe import (
 )
 
 ALLOWED_CACHE_MODES = frozenset({"sanity_throughput_guard", "prefix_reuse_bench"})
+STEADY_STATE_METRIC = "steady_state_output_throughput"
 LIGHT_PERF_METRICS = {
     "one_batch": {"prefill_throughput", "median_decode_throughput"},
-    "one_batch_server": {"input_throughput", "output_throughput", "overall_throughput"},
+    "one_batch_server": {
+        "input_throughput",
+        "output_throughput",
+        "overall_throughput",
+        STEADY_STATE_METRIC,
+    },
 }
 
 
@@ -148,6 +154,11 @@ def default_checkpoint(policy: Mapping[str, Any]) -> str:
     return recipe["ppu"].get("hf_model_id") or recipe["model"]["model_id"]
 
 
+def _light_perf_engine(engine, metric):
+    # A steady-state window needs per-request timestamps from a running server.
+    return "one_batch_server" if metric == STEADY_STATE_METRIC else engine
+
+
 def _one_batch_kv_budget(shape, flags):
     # Direct one_batch prefill is unchunked. Leave room for activations instead
     # of allowing the serving cache to fill all available device memory.
@@ -251,7 +262,9 @@ def resolve_test_from_doc(
                 )
             eff_variant = case.get("variant", tier_cfg["variant"])
             eff_preset = case.get("preset")
-            benchmark_engine = case.get("engine", tier_cfg["engine"])
+            benchmark_engine = _light_perf_engine(
+                case.get("engine", tier_cfg["engine"]), case["threshold"]["metric"]
+            )
             kv_cache_tokens = tier_cfg.get("kv_cache_tokens")
             if eff_cache is None:
                 eff_cache = case.get("cache")
@@ -284,6 +297,16 @@ def resolve_test_from_doc(
 
     if tier == "light_perf" and eff_layers is not None:
         raise ValidationError("light_perf requires the full model")
+    if tier == "light_perf" and case["threshold"]["metric"] == STEADY_STATE_METRIC:
+        # Inspect the final deployment, including preset removals. A synthetic
+        # draft model cannot measure the acceptance of the deployed weights.
+        if not any(
+            name == "--speculative-algorithm" and value for name, value, _ in ordered
+        ):
+            raise ValidationError(
+                f"{case_id}: steady-state decode requires speculative decoding"
+            )
+        eff_dummy = False
     if benchmark_engine == "one_batch" and kv_cache_tokens is None:
         flags = {name: value for name, value, _ in ordered}
         if "--max-total-tokens" not in flags:
@@ -893,6 +916,7 @@ def _validate_light_perf(
             context=location,
         )
         metric = threshold["metric"]
+        engine = _light_perf_engine(engine, metric)
         if "baseline_established" in threshold:
             if threshold["baseline_established"] is not False or set(threshold) != {
                 "metric",
@@ -924,6 +948,7 @@ def _validate_light_perf(
                 metric
                 in (
                     "median_decode_throughput",
+                    STEADY_STATE_METRIC,
                     "output_throughput",
                     "overall_throughput",
                 )

@@ -36,6 +36,14 @@ run both shapes against it. Keep the engine, input shape, dummy-weight setting,
 cache mode and throughput checks in the policy. Do not create a copy of the
 serving arguments for the benchmark.
 
+For a speculative decode case, choose `steady_state_output_throughput` to
+measure full-batch generation with real weights. CI selects `one_batch_server`
+for that case and checks the effective recipe for `--speculative-algorithm`.
+Other cases retain their configured engine and weights. Set
+`baseline_established: false` while collecting three batches per shape,
+then set `min_tokens_per_s` and `allowed_drop_ratio` after reviewing the
+measurements. Calibrate again when changing the benchmark or weight mode.
+
 For `one_batch`, CI bounds the KV cache using the batch size, longest input
 and requested output length. It reserves an extra page per request and rounds
 the total up to a multiple of 4096 tokens to leave room for activations.
