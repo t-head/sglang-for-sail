@@ -1664,8 +1664,102 @@ class SchedulerDisaggregationPrefillMixin:
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
 
+    def _hicache_prefix_early_send_enabled(self: Scheduler) -> bool:
+        return (
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_HICACHE_PREFIX.get()
+            and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+            and not self.enable_staging
+            and not self.enable_overlap
+            and self.tree_cache.load_back_is_cache_owned()
+            and self.tree_cache.cache_controller is not None
+        )
+
+    def _collect_inflight_load_node_ids(
+        self: Scheduler, unfinished_acks: list
+    ) -> Optional[set]:
+        """Collect all tree node IDs on root-to-anchor paths of unfinished H2D
+        loads. Returns ``None`` when independence cannot be established safely.
+        """
+        if not unfinished_acks:
+            return None
+        # tree_core is optional on BasePrefixCache; fall back conservatively when absent.
+        tree_core = getattr(self.tree_cache, "tree_core", None)
+        if tree_core is None or not hasattr(tree_core, "collect_path_info"):
+            return None
+        anchor_ids = []
+        for ack in unfinished_acks:
+            if not ack.node_ids:
+                return None
+            # buffer_only uses negative load IDs, not tree anchors. Even one
+            # in a merged ack requires fencing all requests. Rust expects usize.
+            for node_id in ack.node_ids:
+                if not isinstance(node_id, int) or node_id < 0:
+                    return None
+                anchor_ids.append(node_id)
+        try:
+            paths = tree_core.collect_path_info(anchor_ids)
+        except (KeyError, TypeError):
+            # The anchor may have been evicted.
+            return None
+        return {node.node_id for path in paths for node in path}
+
+    def _req_depends_on_inflight_hicache_load(
+        self: Scheduler, req: Req, inflight_node_ids: Optional[set]
+    ) -> bool:
+        """Whether ``req``'s cached prefix may overlap an unfinished H2D load."""
+        if req.host_hit_length > 0 or req.host_loaded_length > 0:
+            return True
+        if inflight_node_ids is None or req.last_node is None:
+            return True
+        tree_core = getattr(self.tree_cache, "tree_core", None)
+        if tree_core is None or not hasattr(tree_core, "collect_path_info"):
+            return True
+        try:
+            (path,) = tree_core.collect_path_info([req.last_node])
+        except (KeyError, TypeError):
+            return True
+        return any(node.node_id in inflight_node_ids for node in path)
+
+    def _record_hicache_prefix_early_send_event(
+        self: Scheduler, load_pending: bool
+    ) -> tuple[Optional[object], Optional[set]]:
+        """Record an H2D completion event and collect node IDs covered by
+        unfinished HiCache load-backs.
+
+        Returns ``(load_wait_event, inflight_node_ids)``. ``load_wait_event`` is
+        ``None`` when host-prefix early send is disabled or no H2D load is in
+        flight. ``inflight_node_ids`` is ``None`` when callers must fence
+        conservatively.
+        """
+        if not self._hicache_prefix_early_send_enabled():
+            return None, None
+        cc = self.tree_cache.cache_controller
+        l2 = cc.l2_transfer_engine
+        if l2 is None:
+            return None, None
+        unfinished_acks = [
+            ack
+            for ack in cc.ack_load_queue
+            if ack.finish_event is None or not ack.finish_event.query()
+        ]
+        if not load_pending and not unfinished_acks:
+            return None, None
+        h2d_stream = (
+            self.device_module.current_stream()
+            if l2._h2d_on_current_stream
+            else l2.host_to_device_stream
+        )
+        load_wait_event = self.device_module.Event()
+        load_wait_event.record(h2d_stream)
+        inflight_node_ids = self._collect_inflight_load_node_ids(unfinished_acks)
+        return load_wait_event, inflight_node_ids
+
     def maybe_send_cached_prefix_chunk(
-        self: Scheduler, req: Req, allow_send: bool = True
+        self: Scheduler,
+        req: Req,
+        allow_send: bool = True,
+        load_wait_event: Optional[object] = None,
+        include_host_prefix: bool = False,
     ) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
             return
@@ -1681,11 +1775,18 @@ class SchedulerDisaggregationPrefillMixin:
         if req.pending_bootstrap or not allow_send:
             return
 
-        # Device-resident prefix only; page-aligned so start_send_idx stays exact.
+        # Device-resident prefix only by default; when host-prefix early send is
+        # enabled (gated by load_wait_event if an H2D copy is still in flight),
+        # also include cache-owned host-loaded prefix pages up to
+        # cache_protected_len (page-aligned so start_send_idx stays exact).
         cached_end = (
             req.early_send_prefix_end
             if self.enable_staging
-            else req.prefix_len - req.host_hit_length
+            else (
+                min(req.prefix_len, req.kv.cache_protected_len)
+                if (include_host_prefix or load_wait_event is not None)
+                else req.prefix_len - req.host_hit_length
+            )
         )
         if cached_end <= req.start_send_idx:
             return
@@ -1694,11 +1795,19 @@ class SchedulerDisaggregationPrefillMixin:
             # not a complete physical DCP page. The regular final send covers
             # the full range; only skip this optional early-send optimization.
             return
-        # Early-send issues the KV read before this step's forward is enqueued,
-        # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
+        # Early-send issues the KV read before this step's forward is enqueued.
+        # For HiCache host-prefix loads, gate the RDMA worker on load_wait_event
+        # and always clear the per-chunk attribute in a finally block in case
+        # send_kv_chunk clamps or skips the send. Under overlap scheduling,
+        # record a completion event on forward_stream so the transfer worker
+        # waits on the prior step's writes before reading source KV.
+        if load_wait_event is not None:
+            req.disagg_kv_sender._early_send_wait_event = load_wait_event
+            try:
+                self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+            finally:
+                req.disagg_kv_sender._early_send_wait_event = None
+            return
         if self.enable_overlap:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
