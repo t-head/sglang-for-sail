@@ -78,5 +78,7 @@ tiers:
       - id: qwen3_8_next_flash_mxfp4_fp8_tp_decode
         engine: one_batch_server
         cache: disabled
-        input: {batch_size: 64, input_len: [4096], output_len: 1536}
-        threshold: {metric: output_throughput, min_tokens_per_s: 5101.21, allowed_drop_ratio: 0.10}
+        # The serving recipe admits 16 concurrent requests. Collect a matching
+        # single-batch baseline before enforcing a throughput floor.
+        input: {batch_size: 16, input_len: [4096], output_len: 1536}
+        threshold: {metric: output_throughput, baseline_established: false}

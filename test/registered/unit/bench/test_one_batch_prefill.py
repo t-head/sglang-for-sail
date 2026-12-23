@@ -11,6 +11,7 @@ import torch
 
 from sglang.benchmark import one_batch
 from sglang.srt.environ import envs
+from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -54,6 +55,19 @@ class TestOneBatchPrefill(CustomTestCase):
 
 
 class TestOneBatchBenchmark(CustomTestCase):
+    def test_benchmark_requests_support_health_check_detection(self):
+        args = one_batch.BenchArgs(batch_size=(2,), cut_len=1)
+        tokenizer = SimpleNamespace(encode=lambda text: [1, 2, 3])
+        _, correctness = one_batch.prepare_inputs_for_correctness_test(
+            args, tokenizer, ["first", "second"]
+        )
+        latency = one_batch.prepare_synthetic_inputs_for_latency_test(2, 3)
+
+        for requests in (correctness, latency):
+            self.assertEqual([req.rid for req in requests], ["0", "1"])
+            for req in requests:
+                self.assertFalse(is_health_check_generate_req(req))
+
     def test_cp_decode_limit(self):
         cfg = SimpleNamespace(
             attn_cp_size=8, cuda_graph_config=None, cuda_graph_max_bs_decode=16
