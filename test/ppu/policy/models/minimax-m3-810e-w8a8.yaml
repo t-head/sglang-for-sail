@@ -24,8 +24,8 @@ tiers:
         cache: enabled
         preset: dp_ep_low_latency
         probe:
-          prompt: "Compute 6 * 7 and reply with the integer only."
-          expected_substring: "42"
+          prompt: "What is the capital of France? Reply with the city name only."
+          expected_substring: "Paris"
           max_tokens: 128
           temperature: 0.0
           seed: 42

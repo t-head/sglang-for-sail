@@ -888,7 +888,9 @@ def probes(cfg, *, fast):
     ):
         raise ValueError("incomplete non-streaming response")
     if not fast and not re.search(
-        r"(?<!\d)" + re.escape(cfg["expected_substring"]) + r"(?!\d)", content
+        rf"(?<!\w){re.escape(cfg['expected_substring'])}(?!\w)",
+        content,
+        flags=re.IGNORECASE,
     ):
         raise ValueError("deterministic sanity answer did not match")
 
