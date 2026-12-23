@@ -92,6 +92,45 @@ class RecipeBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(serving.ValidationError, "kv_cache_tokens"):
             policy.validate_policy_structure(raw, context="policy")
 
+    def test_automatic_kv_budget_respects_pages_and_recipe_limit(self):
+        shape = {"batch_size": 64, "input_len": [2048, 4096], "output_len": 1536}
+        self.assertEqual(
+            policy._one_batch_kv_budget(shape, {"--page-size": "128"}), 368640
+        )
+        self.assertEqual(
+            policy._one_batch_kv_budget(shape, {"--page-size": "256"}), 376832
+        )
+        path = self.models / "fixture-server.yaml"
+        raw = serving._load_yaml(path)
+        recipe = serving._load_yaml(serving.REPO_ROOT / raw["recipe"])
+        recipe["model"].setdefault("base_args", []).extend(
+            ["--max-total-tokens", "524288"]
+        )
+        case = raw["tiers"]["light_perf"]["cases"][0]
+        plan = policy.resolve_test_from_doc(
+            recipe,
+            recipe_label=raw["recipe"],
+            policy=raw,
+            tier="light_perf",
+            case_id=case["id"],
+        )
+        flags = plan["flags"]
+        self.assertEqual(flags.count("--max-total-tokens"), 1)
+        self.assertEqual(flags[flags.index("--max-total-tokens") + 1], "524288")
+
+    def test_per_shape_warmup_requires_one_batch_prefill(self):
+        raw = serving._load_yaml(self.models / "fixture-server.yaml")
+        for target, value in ((0, "true"), (1, True)):
+            with self.subTest(target=target, value=value):
+                changed = copy.deepcopy(raw)
+                changed["tiers"]["light_perf"]["cases"][target]["warmup_per_shape"] = (
+                    value
+                )
+                with self.assertRaisesRegex(
+                    serving.ValidationError, "warmup_per_shape"
+                ):
+                    policy.validate_policy_structure(changed, context="policy")
+
     def test_recipe_edit_propagates_without_policy_edits(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

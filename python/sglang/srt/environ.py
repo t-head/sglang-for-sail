@@ -388,6 +388,10 @@ class Envs:
     # ===================================================================
     # --admin-api-key when the flag is not given; the bundled clients send it as well.
     SGLANG_ADMIN_API_KEY = EnvStr(None, secret=True)
+    # Seconds for a benchmark to wait for its own local server to start.
+    SGLANG_BENCHMARK_SERVER_STARTUP_TIMEOUT = EnvPositiveInt(600)
+    # Warm up each distinct one_batch shape before taking measurements.
+    SGLANG_BENCHMARK_WARMUP_PER_SHAPE = EnvBool(False)
     # Decompress request bodies tagged with `x-body-compressed`.
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.

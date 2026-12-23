@@ -75,4 +75,6 @@ tiers:
         engine: one_batch_server
         cache: disabled
         input: {batch_size: 64, input_len: [4096], output_len: 1536}
-        threshold: {metric: output_throughput, min_tokens_per_s: 5433.93, allowed_drop_ratio: 0.10}
+        # The old 63+1 schedule inflated output_throughput after the final TTFT.
+        # Compare the full fixed batch instead. See the reference runs in the CI README.
+        threshold: {metric: overall_throughput, min_tokens_per_s: 3548.05, allowed_drop_ratio: 0.10}

@@ -60,7 +60,12 @@ from recipe_cluster_diagnostics import (
 )
 from recipe_policy import load_policy, resolve_test, validate_policy_structure
 from recipe_publish import main as publish_recipe
-from recipe_publish import publish, validate, validate_legacy
+from recipe_publish import (
+    publish,
+    validate,
+    validate_legacy,
+    validate_light_perf_throughput,
+)
 from recipe_report import legacy_result
 from recipe_report import main as report_recipe
 from recipe_retention import retain
@@ -280,6 +285,46 @@ class TestLightPerf(unittest.TestCase):
                 output.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 passed, _ = check_one_batch_results(output, case)
                 self.assertEqual(passed, expected)
+
+    def test_server_batch_throughput_checks_all_tokens_and_the_selected_metric(self):
+        path = DEFAULT_POLICY_ROOT / "models/fixture-server.yaml"
+        policy = _load_yaml(path)
+        case = policy["tiers"]["light_perf"]["cases"][1]
+        metric = "overall_throughput"
+        case["threshold"] = {
+            "metric": metric,
+            "min_tokens_per_s": 100,
+            "allowed_drop_ratio": 0.1,
+        }
+        validate_policy_structure(policy, context=str(path), tier="light_perf")
+        shape = case["input"]
+        row = {
+            **shape,
+            "input_len": shape["input_len"][0],
+            "run_name": case["id"],
+            "output_throughput": 10000,
+            "total_output_tokens": shape["batch_size"] * shape["output_len"],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "server.jsonl"
+            for value, expected in ((90, True), (89, False), (None, False)):
+                output.write_text(json.dumps({**row, metric: value}))
+                passed, rows = check_one_batch_results(
+                    output, case, engine="one_batch_server"
+                )
+                self.assertEqual(passed, expected)
+                if expected:
+                    validate_light_perf_throughput(
+                        {case["id"]: {"metric": metric, "rows": rows}},
+                        {case["id"]: True},
+                    )
+            row["total_output_tokens"] -= 1
+            output.write_text(json.dumps({**row, metric: 200}))
+            with self.assertRaisesRegex(ValueError, "requested tokens"):
+                check_one_batch_results(output, case, engine="one_batch_server")
+        case["engine"] = "one_batch"
+        with self.assertRaisesRegex(ValidationError, "throughput threshold"):
+            validate_policy_structure(policy, context=str(path), tier="light_perf")
 
     def test_light_perf_groups_single_node_cases(self):
         for model in ("glm-5.3", "glm-5.3-flash"):
@@ -731,12 +776,20 @@ class TestLightPerf(unittest.TestCase):
                         dummy_weights=True,
                         assets_map_path=assets,
                     )
+                    flags = argv[
+                        argv.index("--tokenizer-path") + 2 : argv.index("--batch-size")
+                    ]
+                    self.assertEqual(flags.count("--max-total-tokens"), 1)
+                    budget_index = flags.index("--max-total-tokens")
+                    shape = case["input"]
+                    self.assertGreaterEqual(
+                        int(flags[budget_index + 1]),
+                        shape["batch_size"]
+                        * (max(shape["input_len"]) + shape["output_len"]),
+                    )
+                    del flags[budget_index : budget_index + 2]
                     self.assertEqual(
-                        argv[
-                            argv.index("--tokenizer-path") + 2 : argv.index(
-                                "--batch-size"
-                            )
-                        ],
+                        flags,
                         [
                             flag
                             for flag in serving["flags"]
@@ -745,7 +798,6 @@ class TestLightPerf(unittest.TestCase):
                     )
                     self.assertNotIn("--host", argv)
                     input_lengths = list(map(int, values("--input-len")))
-                    shape = case["input"]
                     self.assertEqual(input_lengths, shape["input_len"])
                     self.assertEqual(values("--batch-size"), [str(shape["batch_size"])])
                     self.assertEqual(values("--output-len"), [str(shape["output_len"])])
@@ -830,12 +882,20 @@ class TestLightPerf(unittest.TestCase):
                             (case.get("preset") or "").startswith("light_perf")
                         )
                         benchmark_flags = list(config["flags"])
-                        if "kv_cache_tokens" in settings:
+                        if (
+                            config["benchmark_engine"] == "one_batch"
+                            and "--max-total-tokens" not in serving["flags"]
+                        ):
                             index = benchmark_flags.index("--max-total-tokens")
-                            self.assertEqual(
-                                benchmark_flags[index + 1],
-                                str(settings["kv_cache_tokens"]),
+                            budget = int(benchmark_flags[index + 1])
+                            shape = case["input"]
+                            self.assertGreaterEqual(
+                                budget,
+                                shape["batch_size"]
+                                * (max(shape["input_len"]) + shape["output_len"]),
                             )
+                            if "kv_cache_tokens" in settings:
+                                self.assertEqual(budget, settings["kv_cache_tokens"])
                             del benchmark_flags[index : index + 2]
                         self.assertEqual(
                             benchmark_flags,
@@ -870,7 +930,14 @@ class TestLightPerf(unittest.TestCase):
                         summary = run_light_perf(policy, assets, 0)
                         self.assertEqual(list(summary["cases"]), cases)
                         self.assertEqual(launch.call_count, len(cases))
-                        for case_id, call in zip(cases, launch.call_args_list):
+                        for case, call in zip(settings["cases"], launch.call_args_list):
+                            case_id = case["id"]
+                            self.assertEqual(
+                                call.kwargs["env"].get(
+                                    "SGLANG_BENCHMARK_WARMUP_PER_SHAPE"
+                                ),
+                                "1" if case.get("warmup_per_shape") else None,
+                            )
                             argv = call.args[0]
                             self.assertEqual(
                                 argv[argv.index("--run-name") + 1], case_id
@@ -1075,6 +1142,41 @@ deepgemm_finalize "$3" "$4" ""
                     self.assertEqual(
                         (shared / "cache/kernel.old").exists(), name != "empty"
                     )
+
+    def test_server_light_perf_reserves_time_for_measurement(self):
+        policy = DEFAULT_POLICY_ROOT / "models/fixture-server.yaml"
+        cases = load_policy(policy, tier="light_perf")["tiers"]["light_perf"]["cases"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = resolve_test(policy, tier="light_perf", case_id=cases[0]["id"])
+            assets = root / "assets.json"
+            assets.write_text(
+                json.dumps(dict.fromkeys(plan["assets"].values(), directory))
+            )
+            key = "SGLANG_BENCHMARK_SERVER_STARTUP_TIMEOUT"
+            with (
+                patch("recipe_runner.RESULTS", root),
+                patch.dict(
+                    os.environ, {"RECIPE_PPU_COUNT": str(plan["ppu_count"]), key: "600"}
+                ),
+                patch("recipe_runner.subprocess.Popen") as launch,
+                patch("recipe_runner._stop_process_group"),
+                patch("recipe_runner.check_one_batch_results", return_value=(True, [])),
+            ):
+                launch.return_value.wait.return_value = 0
+                run_light_perf(policy, assets, 0)
+                self.assertEqual(os.environ[key], "600")
+                self.assertEqual(
+                    [call.kwargs["env"][key] for call in launch.call_args_list],
+                    ["600", "3600"],
+                )
+                self.assertEqual(
+                    [
+                        call.kwargs["timeout"]
+                        for call in launch.return_value.wait.call_args_list
+                    ],
+                    [3600, 4500],
+                )
 
     def test_benchmark_timeout_stops_group_and_reports_light_perf(self):
         policy = DEFAULT_POLICY_ROOT / "models/glm-5.3-flash.yaml"
@@ -1457,10 +1559,6 @@ class RecipeContractTest(unittest.TestCase):
             policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
             if _load_yaml(policy).get("variant", "default") != "default":
                 continue  # Mapped non-default checkpoints are covered separately.
-            # The runner has distinct cold-start and default paths.
-            ready_timeout = (
-                1350 if load_policy(policy)["model_id"] == "zai-org/GLM-5.3" else 1000
-            )
             with (
                 self.subTest(model=model),
                 tempfile.TemporaryDirectory() as temp,
@@ -1480,7 +1578,7 @@ class RecipeContractTest(unittest.TestCase):
                 )
                 self.assertEqual(server.call_count, 1)
                 config, label, _, timeout = server.call_args.args
-                self.assertEqual((label, timeout), ("fast_full", ready_timeout))
+                self.assertEqual((label, timeout), ("fast_full", 3600))
                 self.assertEqual(config["ppu_count"], width)
                 self.assertIn("dummy", config["flags"])
                 self.assertNotIn("--json-model-override-args", config["flags"])
@@ -4417,7 +4515,7 @@ exit 1
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
         )
         self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
+            "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
             workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
         )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
@@ -4426,7 +4524,7 @@ exit 1
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
+            "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
         )
         self.assertEqual(
@@ -13083,8 +13181,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 "succeeded",
                 "success",
                 0,
-                "120",
-                "timeout --signal=TERM --kill-after=30s 1800s ",
+                "165",
+                "timeout --signal=TERM --kill-after=30s 4500s ",
             ),
             (
                 "single_fast_exec_timeout",
@@ -13092,8 +13190,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 "failed",
                 "failure",
                 1,
-                "120",
-                "timeout --signal=TERM --kill-after=30s 1800s ",
+                "165",
+                "timeout --signal=TERM --kill-after=30s 4500s ",
             ),
             (
                 "multi_fast",
@@ -13872,7 +13970,7 @@ exit 0
             pod_art = root / "pod-art"
             pod_art.mkdir()
             now_s = int(time.time())
-            # Queue took 110m of 120m total -> only 600s (<1800s) left: must abort immediately.
+            # Less than the requested execution budget remains after queueing.
             late_proc = subprocess.run(
                 ["bash", "-c", pod_cmd],
                 cwd=ws,
@@ -13893,13 +13991,13 @@ exit 0
                 (pod_art / "worker-phase.txt").read_text(encoding="utf-8").strip(),
                 "cluster_submit",
             )
-            # Queue took 80m of 120m total -> 2400s (>=1800s) left: must invoke pod entrypoint.
+            # Enough time remains to run the full execution budget.
             ok_proc = subprocess.run(
                 ["bash", "-c", pod_cmd],
                 cwd=ws,
                 env={
                     **env,
-                    "PPU_DEADLINE": str(now_s + 2400),
+                    "PPU_DEADLINE": str(now_s + 5100),
                     "PPU_CI_WORKER_ARTIFACT_DIR": str(pod_art),
                 },
                 capture_output=True,
@@ -14115,7 +14213,7 @@ exit 0
             )
             self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
             out1 = _parse_github_output(gh_out)
-            self.assertEqual(out1["timeout_minutes"], "120")
+            self.assertEqual(out1["timeout_minutes"], "165")
             self.assertEqual(out1["execution_timeout_minutes"], "")
 
             # Opting into execution_timeout_minutes against a pin without support must fail closed.
@@ -14140,7 +14238,7 @@ exit 0
                 "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
                 encoding="utf-8",
             )
-            # Without explicit opt-in, caller keeps shared 120m budget and empty execution_timeout_minutes.
+            # Without explicit opt-in, caller keeps shared 165m budget and empty execution_timeout_minutes.
             gh_out.write_text("", encoding="utf-8")
             p2 = subprocess.run(
                 ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
@@ -14152,10 +14250,10 @@ exit 0
             )
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
             out2 = _parse_github_output(gh_out)
-            self.assertEqual(out2["timeout_minutes"], "120")
+            self.assertEqual(out2["timeout_minutes"], "165")
             self.assertEqual(out2["execution_timeout_minutes"], "")
 
-            # With explicit opt-in, prepare splits into 90m queue and 30m execution outputs.
+            # With explicit opt-in, prepare splits into 90m queue and 75m execution outputs.
             (ws / ".ppu-infra/cluster-run/scripts").mkdir(parents=True, exist_ok=True)
             (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
                 f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
@@ -14177,7 +14275,7 @@ exit 0
             self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
             out3 = _parse_github_output(gh_out)
             self.assertEqual(out3["timeout_minutes"], "90")
-            self.assertEqual(out3["execution_timeout_minutes"], "30")
+            self.assertEqual(out3["execution_timeout_minutes"], "75")
 
             # model_sanity reuses the same split forwarding contract with single/multi-node budgets.
             import hashlib

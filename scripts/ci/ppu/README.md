@@ -124,7 +124,7 @@ runner uses the selected recipe's server flags and environment with the
 policy's benchmark engine, input shapes and cache mode. `one_batch_server`
 uses synthetic `random-ids` prompts.
 
-For each shape, use the lowest measured throughput from three reference CI
+By default, use the lowest measured throughput for each shape from three reference CI
 runs as the baseline. The original reference runs are linked below
 ([run 1](https://github.com/t-head/sglang-for-sail/actions/runs/45749088627),
 [run 2](https://github.com/t-head/sglang-for-sail/actions/runs/45781044140),
@@ -134,6 +134,18 @@ Policies store the original measurements in token/s.
 or a mapping from every declared `input_len` to its own baseline.
 The effective floor is `baseline * (1 - allowed_drop_ratio)`. The current
 cases allow a 10% drop. An omitted `allowed_drop_ratio` defaults to zero.
+
+The MiniMax M3 FP8 server decode case checks the full batch of 64 requests
+with 4096 input and 1536 output tokens each. In the reference runs, 63 requests
+decoded together and one waited. Dividing all output tokens by the time after
+the last request received its first token overstated decode throughput.
+The policy uses `overall_throughput` (input and output tokens divided by batch
+latency) with the median of
+[3526.22](https://github.com/t-head/sglang-for-sail/actions/runs/51231255302),
+[3548.05](https://github.com/t-head/sglang-for-sail/actions/runs/51231257930)
+and [3553.43](https://github.com/t-head/sglang-for-sail/actions/runs/51231258172)
+tokens/s. The JSONL still reports decode throughput for diagnosis. This gate
+measures end-to-end performance and cannot isolate a decode regression.
 
 For a new deployment without comparable measurements, set
 `threshold: {metric: prefill_throughput, baseline_established: false}`

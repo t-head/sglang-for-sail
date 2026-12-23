@@ -51,6 +51,8 @@ from recipe_policy import (
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
 RESULTS = Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts")) / "results"
+# Full-model graph capture and cold DeepGEMM compilation can exceed 30 minutes.
+SINGLE_NODE_READY_TIMEOUT = 3600
 MODEL_SANITY_READY_TIMEOUTS = {
     # GLM's 141-shard cold load took 63 minutes on TP4 before CUDA graph capture and DeepGEMM warmup.
     "zai-org/GLM-5.3": 6600,
@@ -2048,7 +2050,16 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
         case_id = case["id"]
         worker_args, node_rank = light_perf_worker_args(config, os.environ)
         env = {**os.environ, **config["server_env"]}
+        if case.get("warmup_per_shape"):
+            env["SGLANG_BENCHMARK_WARMUP_PER_SHAPE"] = "1"
         multi_node = config["nodes"] > 1
+        case_timeout = 3600
+        if not multi_node and config["benchmark_engine"] == "one_batch_server":
+            env["SGLANG_BENCHMARK_SERVER_STARTUP_TIMEOUT"] = str(
+                SINGLE_NODE_READY_TIMEOUT
+            )
+            # Leave time for the measured requests and shutdown after startup.
+            case_timeout = SINGLE_NODE_READY_TIMEOUT + 900
         if multi_node:
             shared_results = Path(os.environ["PPU_CI_WORKER_ARTIFACT_DIR"])
             leader_done = shared_results / f"{case_id}.leader-done"
@@ -2093,7 +2104,7 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
                     start_new_session=True,
                 )
                 try:
-                    returncode = process.wait(timeout=3600)
+                    returncode = process.wait(timeout=case_timeout)
                     if returncode:
                         raise subprocess.CalledProcessError(returncode, argv)
                 finally:
@@ -2311,16 +2322,7 @@ def run(policy_path, tier, queue_s):
             raise ValueError(
                 "multi-node fast_sanity does not support fallback_full_layers"
             )
-        full_ready_timeout = 1800 if expected_nnodes > 1 else 1000
-        if policy["model_id"] in {
-            "deepseek-ai/DeepSeek-V4.1-Flash",
-            "zai-org/GLM-5.3",
-            "Qwen/Qwen3.8-Flash-Next",
-        }:
-            # Cold graph capture and the first kernel compilation need extra time.
-            full_ready_timeout = max(full_ready_timeout, 1350)
-        elif policy_path.stem == "glm-5.3-flash-810e-w8a8":
-            full_ready_timeout = 3600
+        full_ready_timeout = 1800 if expected_nnodes > 1 else SINGLE_NODE_READY_TIMEOUT
         try:
             with server(
                 config,
