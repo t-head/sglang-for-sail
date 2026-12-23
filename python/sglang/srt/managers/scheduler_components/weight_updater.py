@@ -501,6 +501,27 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
+        if GPU_MEMORY_TYPE_WEIGHTS in tags:
+            from sglang.srt.environ import envs
+            from sglang.srt.runtime_context import get_exec
+            from sglang.srt.utils import is_sail
+
+            if (
+                is_sail()
+                and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+                and not get_exec().features.enable_weights_cpu_backup
+            ):
+                return ReleaseMemoryOccupationReqOutput(
+                    success=False,
+                    message=(
+                        "Releasing weight memory without --enable-weights-cpu-backup "
+                        "is not supported while SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS "
+                        "is enabled because online weight reloads are unsupported. "
+                        "Enable --enable-weights-cpu-backup or restart with "
+                        "SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS=0."
+                    ),
+                )
+
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.
