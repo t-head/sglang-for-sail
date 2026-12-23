@@ -19,9 +19,10 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import yaml
 
@@ -4473,14 +4474,6 @@ def _md_code(value: str) -> str:
     return f"`{value}`"
 
 
-def _md_link(label: str, repo_relative_path: str, *, base_dir: Path) -> str:
-    rel = os.path.relpath(
-        (REPO_ROOT / repo_relative_path).resolve(), base_dir.resolve()
-    )
-    posix_rel = Path(rel).as_posix()
-    return f"[{_md_code(label)}]({posix_rel})"
-
-
 def _format_preset(resolved: dict[str, Any]) -> str:
     preset = resolved.get("preset")
     variant = resolved.get("variant", "default")
@@ -4568,13 +4561,15 @@ def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
     return f"test/ppu/golden/{prefix}_{golden_key}_{chip}.json", chip
 
 
-def _format_golden(resolved: dict[str, Any], *, base_dir: Path) -> tuple[str, bool]:
+def _format_golden(
+    resolved: dict[str, Any], *, link: Callable[[str, str], str]
+) -> tuple[str, bool]:
     golden_key = resolved.get("golden_model_key")
     if not golden_key:
         return _md_code("none"), False
     rel_path, chip = golden_path_for(resolved)
     if (REPO_ROOT / rel_path).is_file():
-        return _md_link(golden_key, rel_path, base_dir=base_dir), True
+        return link(golden_key, rel_path), True
     if chip == "810e":
         return f"{_md_code(golden_key)} (baseline pending)", False
     return _md_code(golden_key), False
@@ -4686,24 +4681,40 @@ def _render_ci_coverage_summary(
     )
 
 
-def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
+def render_ci_matrix_markdown(
+    *, base_dir: Path | None = None, github_source: str | None = None
+) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
     if ci_dir not in sys.path:
         sys.path.insert(0, ci_dir)
     selector = importlib.import_module("recipe_select")
-    doc_dir = (
-        base_dir
-        if base_dir is not None
-        else (REPO_ROOT / "test" / "ppu" / "README.md").parent
-    )
-    authoring_rel = Path(
-        os.path.relpath(
-            (REPO_ROOT / "test" / "ppu" / "AUTHORING.md").resolve(),
-            doc_dir.resolve(),
-        )
-    ).as_posix()
+    doc_dir = base_dir or REPO_ROOT / "test" / "ppu"
+    source = []
+    if github_source is not None:
+        if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*@[0-9a-f]{40}",
+            github_source,
+        ):
+            raise ValidationError("expected GitHub OWNER/REPO@full-commit-sha")
+        repo, sha = github_source.split("@")
+        source = [
+            f"Source [`{repo}@{sha[:12]}`](https://github.com/{repo}/commit/{sha})",
+            "",
+        ]
 
+    def url(path: str) -> str:
+        target = (REPO_ROOT / path).resolve()
+        if github_source is None:
+            return Path(os.path.relpath(target, doc_dir.resolve())).as_posix()
+        kind = "tree" if target.is_dir() else "blob"
+        rel = quote(target.relative_to(REPO_ROOT).as_posix())
+        return f"https://github.com/{repo}/{kind}/{sha}/{rel}"
+
+    def link(label: str, path: str) -> str:
+        return f"[{_md_code(label)}]({url(path)})"
+
+    authoring_rel = url("test/ppu/AUTHORING.md")
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
 
     default_fast_keys = {
@@ -4734,8 +4745,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             hw_cards = f"{hw_cards} ({pr_mode})"
         fast_rows.append(
             [
-                _md_link(model_key, policy_rel, base_dir=doc_dir),
-                _md_link(Path(recipe_rel).name, recipe_rel, base_dir=doc_dir),
+                link(model_key, policy_rel),
+                link(Path(recipe_rel).name, recipe_rel),
                 hw_cards,
                 _format_preset(resolved),
                 _format_features(resolved),
@@ -4762,15 +4773,15 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        golden, has_golden = _format_golden(resolved, base_dir=doc_dir)
+        golden, has_golden = _format_golden(resolved, link=link)
         gates = gate_tiers_by_key.setdefault(gate_key, set())
         gates.add("model_sanity")
         if has_golden:
             gates.add("nightly_golden")
         nightly_rows.append(
             [
-                _md_link(model_key, policy_rel, base_dir=doc_dir),
-                _md_link(Path(recipe_rel).name, recipe_rel, base_dir=doc_dir),
+                link(model_key, policy_rel),
+                link(Path(recipe_rel).name, recipe_rel),
                 f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}",
                 _format_preset(resolved),
                 _format_features(resolved),
@@ -4823,7 +4834,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
                 catalog_rows.append(
                     [
-                        _md_link(rec_path.name, rec_rel, base_dir=doc_dir),
+                        link(rec_path.name, rec_rel),
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
@@ -4837,15 +4848,14 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     fast_only = [key for key in fast_keys if key not in set(nightly_keys)]
 
     lines = [
-        "<!-- Generated by `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md`. Do not edit manually. -->",
-        "",
         "# SGLang PPU Recipe CI Matrix",
         "",
+        *source,
         "This document is generated from `test/ppu/recipes/` and `test/ppu/policy/models/`",
         "using the same selector logic (`scripts/ci/ppu/recipe_select.py`) as GitHub Actions",
-        f"({_md_link('.github/workflows/pr-test-ppu.yml', '.github/workflows/pr-test-ppu.yml', base_dir=doc_dir)}).",
+        f"({link('.github/workflows/pr-test-ppu.yml', '.github/workflows/pr-test-ppu.yml')}).",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
-        f"For runner orchestration, cluster provisioning, and CI labels, see {_md_link('scripts/ci/ppu/README.md', 'scripts/ci/ppu/README.md', base_dir=doc_dir)}.",
+        f"For runner orchestration, cluster provisioning, and CI labels, see {link('scripts/ci/ppu/README.md', 'scripts/ci/ppu/README.md')}.",
         "",
         "## CI Coverage Summary",
         "",
@@ -4865,36 +4875,32 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             ["Path", "Schema / Kind", "Purpose"],
             [
                 [
-                    _md_link("AUTHORING.md", "test/ppu/AUTHORING.md", base_dir=doc_dir),
+                    link("AUTHORING.md", "test/ppu/AUTHORING.md"),
                     "Authoring Guide",
                     "Recipe boundaries, hardware-precision bindings, canonical preset slots (`prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`), topology placeholders, and 3-tier CI admission rules.",
                 ],
                 [
-                    _md_link("recipes/", "test/ppu/recipes", base_dir=doc_dir),
+                    link("recipes/", "test/ppu/recipes"),
                     "`ppu-serving/v1` YAML",
                     "Declarative serve config per model (`base_args`, `base_env`, `features`, `variants`, `hardware_overrides`, `presets`, `deployments`, topology, and HF checkpoint id).",
                 ],
                 [
-                    _md_link(
-                        "policy/models/", "test/ppu/policy/models", base_dir=doc_dir
-                    ),
+                    link("policy/models/", "test/ppu/policy/models"),
                     "`ppu-test-policy/v1` YAML",
                     "CI workloads, thresholds and references to serving variants, presets and deployments.",
                 ],
                 [
-                    _md_link(
-                        "policy/datasets/", "test/ppu/policy/datasets", base_dir=doc_dir
-                    ),
+                    link("policy/datasets/", "test/ppu/policy/datasets"),
                     "`ppu-dataset/v1` YAML",
                     "Eval dataset definitions referenced as `<id>@<version>`.",
                 ],
                 [
-                    _md_link("golden/", "test/ppu/golden", base_dir=doc_dir),
+                    link("golden/", "test/ppu/golden"),
                     "`schema_version: 2` JSON",
                     "Reference GSM8K score and tolerance band per `golden_model_key` (`accuracy_<key>_<chip>.json`).",
                 ],
                 [
-                    f"{_md_link('e2e/', 'test/ppu/e2e', base_dir=doc_dir)}, {_md_link('unit/', 'test/ppu/unit', base_dir=doc_dir)}, {_md_link('module/', 'test/ppu/module', base_dir=doc_dir)}",
+                    f"{link('e2e/', 'test/ppu/e2e')}, {link('unit/', 'test/ppu/unit')}, {link('module/', 'test/ppu/module')}",
                     "pytest / `unittest`",
                     "Device-facing regression suites (independent of the recipe/policy resolver; skip when no PPU device is present).",
                 ],
@@ -4907,11 +4913,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",
-        "- **2-machine `OAM-810E` PR gate**: General code PRs run only the `pr_default: true` `OAM-810E` core subset (<=3 policies covering W8A8 MoE, W4A8, and BF16); PRs modifying a model's recipe/policy/golden also run that model's `OAM-810E` `fast_sanity`.",
-        "- **Regenerate / verify**:",
+        "- **`OAM-810E` PR gate** runs the `pr_default: true` core subset. Changes to a recipe, policy or golden also select the affected `OAM-810E` Fast Sanity policies.",
+        "- **Preview and verify locally**",
         "  ```bash",
-        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md",
-        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check",
+        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix",
         "  python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip",
         "  python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'",
         "  ```",
@@ -4976,6 +4981,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             "in PPU container runtime checks with topology placeholders substituted). Policy- and",
             "runner-injected switches such as `--disable-radix-cache`, `--load-format dummy`, and",
             "`--enable-metrics` are intentionally omitted from serving recipes.",
+            "A baseline row shows the serving configuration without a named preset. Light Perf benchmark cases and throughput thresholds live in the model policies.",
             "",
         ]
     )
@@ -5002,8 +5008,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             "## Adding or Changing a Model",
             "",
             f"1. Follow [AUTHORING.md]({authoring_rel}) to add or edit the serving recipe under `test/ppu/recipes/` (`ppu-serving/v1`).",
-            "2. Add or edit the policy under `test/ppu/policy/models/` (`ppu-test-policy/v1`) and, for `model_sanity`, add `test/ppu/golden/accuracy_<golden_model_key>_<chip>.json` once baseline scores are collected.",
-            "3. Regenerate this document with `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md`.",
+            "2. To schedule a CI workload, add or edit its policy under `test/ppu/policy/models/`. For `model_sanity`, add `test/ppu/golden/accuracy_<golden_model_key>_<chip>.json` once baseline scores are collected.",
+            "3. CI renders this document automatically and uploads it as the `ppu-recipe-matrix` artifact.",
             "4. Verify with `python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip`, `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check`, and `python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'`.",
         ]
     )
@@ -5472,12 +5478,22 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=Path,
         default=None,
-        help="Write rendered Markdown to this path (default: stdout, or test/ppu/README.md with --check)",
+        help="Write the full matrix to this path (default: stdout)",
+    )
+    mat.add_argument(
+        "--github-source",
+        metavar="OWNER/REPO@SHA",
+        help="Link to files and directories at this exact GitHub commit",
+    )
+    mat.add_argument(
+        "--summary",
+        type=Path,
+        help="Append the coverage summary to a Markdown file",
     )
     mat.add_argument(
         "--check",
         action="store_true",
-        help="Exit non-zero if the target Markdown doc is missing or out of date",
+        help="Validate rendering without writing. With --output, also check for drift.",
     )
 
     diff_cmd = sub.add_parser(
@@ -5534,27 +5550,21 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "render-matrix":
             target = args.output
-            expected = render_ci_matrix_markdown()
+            expected = render_ci_matrix_markdown(github_source=args.github_source)
             if args.check:
-                check_path = target if target is not None else DEFAULT_MATRIX_DOC
-                if not check_path.is_file():
-                    print(
-                        f"matrix doc missing: {check_path}. Regenerate with:\n"
-                        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix "
-                        "--output test/ppu/README.md",
-                        file=sys.stderr,
-                    )
+                # Older base-branch workflows still run the bare render check.
+                if target is None:
+                    return 0
+                if not target.is_file():
+                    print(f"matrix doc missing: {target}", file=sys.stderr)
                     return 1
-                actual = check_path.read_text(encoding="utf-8")
-                if actual != expected:
-                    print(
-                        f"matrix doc out of date: {check_path}. Regenerate with:\n"
-                        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix "
-                        "--output test/ppu/README.md",
-                        file=sys.stderr,
-                    )
+                if target.read_text(encoding="utf-8") != expected:
+                    print(f"matrix doc out of date: {target}", file=sys.stderr)
                     return 1
                 return 0
+            if args.summary:
+                with args.summary.open("a", encoding="utf-8") as summary:
+                    summary.write(expected.partition("## Directory Layout\n")[0])
             if target is None:
                 print(expected, end="")
             else:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for the boundary between serving and CI."""
 
+import contextlib
 import copy
 import tempfile
 import unittest
@@ -11,10 +12,14 @@ import ppu_recipe as serving
 import recipe_policy as policy
 import recipe_publish
 import yaml
+from recipe_test_fixtures import use_catalog
 
 
 class RecipeBoundaryTest(unittest.TestCase):
     def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(use_catalog())
         self.models = serving.REPO_ROOT / "test/ppu/policy/models"
         self.path = self.models / "glm-5.3.yaml"
         self.raw = serving._load_yaml(self.path)
@@ -32,10 +37,10 @@ class RecipeBoundaryTest(unittest.TestCase):
         self.assertIn("--load-format", job["flags"])
         self.assertEqual(plan, serving.resolve_server(self.recipe))
 
-    def test_qwen_loader_and_kv_cache_flags_by_tier(self):
+    def test_loader_and_kv_cache_flags_by_tier(self):
         option = "--model-loader-extra-config"
         budget_flag = "--max-total-tokens"
-        for slug in ("qwen3.8-27b", "qwen3.8-27b-810e-bf16"):
+        for slug in ("fixture-loader", "fixture-loader-810e-bf16"):
             path = self.models / f"{slug}.yaml"
             raw = serving._load_yaml(path)
             server = serving.resolve_server(
@@ -70,15 +75,18 @@ class RecipeBoundaryTest(unittest.TestCase):
                 self.assertNotIn(budget_flag, real)
 
     def test_light_perf_kv_cache_requires_one_batch_and_room_for_output(self):
-        raw = serving._load_yaml(self.models / "qwen3.8-27b.yaml")
+        raw = serving._load_yaml(self.models / "fixture-loader.yaml")
         light = raw["tiers"]["light_perf"]
-        # The longest prefill needs 102400 input tokens plus one output token.
-        for budget in (-1, 0, 102400):
+        required = max(
+            max(case["input"]["input_len"]) + case["input"]["output_len"]
+            for case in light["cases"]
+        )
+        for budget in (-1, 0, required - 1):
             with self.subTest(budget=budget):
                 light["kv_cache_tokens"] = budget
                 with self.assertRaisesRegex(serving.ValidationError, "kv_cache_tokens"):
                     policy.validate_policy_structure(raw, context="policy")
-        light["kv_cache_tokens"] = 102401
+        light["kv_cache_tokens"] = required
         policy.validate_policy_structure(raw, context="policy")
         light["cases"][0]["engine"] = "one_batch_server"
         with self.assertRaisesRegex(serving.ValidationError, "kv_cache_tokens"):
@@ -123,7 +131,7 @@ class RecipeBoundaryTest(unittest.TestCase):
                 )
 
     def test_publisher_uses_deployment_for_pd_capacity(self):
-        path = self.models / "deepseek-v4.1-flash-1017.yaml"
+        path = self.models / "pd-fixture.yaml"
         plan = policy.resolve_test(path, tier="e2e_perf")
         devices, _, reference, workloads = recipe_publish._performance_contract(path)
         self.assertEqual(devices, plan["ppu_count"])

@@ -13,9 +13,10 @@ from unittest import mock
 
 import recipe_select
 import yaml
+from recipe_test_fixtures import use_catalog
 
 ROOT = Path(__file__).resolve().parents[3]
-MODEL = "deepseek-v4.1-flash-1017"
+MODEL = "pd-fixture"
 SHA = "a" * 40
 
 
@@ -669,6 +670,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
                     )
 
     def test_selector_normal_4x8_and_safe_invalid_entry(self):
+        self.enterContext(use_catalog())
         self.assertIn(
             {"model": MODEL, "ppu_count": 8, "nnodes": 4},
             recipe_select.select("e2e_perf")["include"],
@@ -772,7 +774,16 @@ class PerformanceWorkflowTest(unittest.TestCase):
 
     def test_plan_selects_upstream_workloads_without_evaluator(self):
         run = step(self.nightly["jobs"]["plan"], "plan")["run"]
-        light_matrix = recipe_select.select("light_perf", "qwen3.8-27b")
+        light_matrix = {
+            "include": [
+                {
+                    "model": "fixture-light",
+                    "board": "ZW-M890P",
+                    "ppu_count": 1,
+                    "light_perf_case_ids": "fixture_prefill fixture_decode",
+                }
+            ]
+        }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / "scripts/ci/ppu"

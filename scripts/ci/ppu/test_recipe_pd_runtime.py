@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 import recipe_policy
 import recipe_report
 import recipe_runner as runner
+from recipe_test_fixtures import ROOT, use_catalog
 
 
 class Response(io.BytesIO):
@@ -27,7 +28,7 @@ class Response(io.BytesIO):
 
 def measurement(spec, count, concurrency):
     total = count * spec["output_length"]
-    duration = total / 12035.153699370714
+    duration = total / 12800.0
     row = dict(
         backend="sglang",
         dataset_name="generated-shared-prefix",
@@ -70,9 +71,8 @@ class PDRuntimeTest(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         old_umask = os.umask(0o077)
         self.addCleanup(os.umask, old_umask)
-        self.policy_path = (
-            runner.REPO_ROOT / "test/ppu/policy/models/deepseek-v4.1-flash-1017.yaml"
-        )
+        self.enterContext(use_catalog())
+        self.policy_path = ROOT / "test/ppu/policy/models/pd-fixture.yaml"
         self.config = recipe_policy.resolve_test(
             self.policy_path, tier="e2e_perf", served_model_name=runner.MODEL
         )
@@ -454,7 +454,7 @@ class PDRuntimeTest(unittest.TestCase):
                 PPU_CI_ARTIFACT_DIR=str(self.root),
                 RECIPE_OUTCOME="success",
                 TIER="e2e_perf",
-                MODEL_KEY="deepseek-v4.1-flash-1017",
+                MODEL_KEY=self.policy_path.stem,
                 PPU_CI_SOURCE_SHA="a" * 40,
             ),
             patch.object(recipe_report, "retain"),

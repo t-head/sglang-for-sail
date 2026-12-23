@@ -22,8 +22,6 @@ import yaml
 from ppu_recipe import (
     ALLOWED_PRESET_SLOTS,
     DEFAULT_AUTHORING_DOC,
-    DEFAULT_MATRIX_DOC,
-    DEFAULT_POLICY_ROOT,
     MAX_DEFAULT_810E_FAST_SANITY,
     REPO_ROOT,
     SGLANG_SENSITIVE_DEST_NAMES,
@@ -60,7 +58,7 @@ from recipe_cluster_diagnostics import (
     diagnostic_codes,
     recent_failures,
 )
-from recipe_policy import resolve_test, validate_policy_structure
+from recipe_policy import load_policy, resolve_test, validate_policy_structure
 from recipe_publish import main as publish_recipe
 from recipe_publish import publish, validate, validate_legacy
 from recipe_report import legacy_result
@@ -77,7 +75,18 @@ from recipe_runner import (
     run_light_perf,
 )
 from recipe_select import SINGLE_NODE_WIDTHS_BY_HARDWARE, cluster_width, select
+from recipe_test_fixtures import ROOT as FIXTURE_ROOT
+from recipe_test_fixtures import use_catalog
 from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
+
+DEFAULT_POLICY_ROOT = FIXTURE_ROOT / "test/ppu/policy"
+
+
+def setUpModule():
+    stack = contextlib.ExitStack()
+    unittest.addModuleCleanup(stack.close)
+    stack.enter_context(use_catalog())
+
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
@@ -128,7 +137,7 @@ def _strip_mask_commands(stdout: str) -> str:
 
 def _copy_policy_inputs(workspace: Path) -> None:
     shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
-    shutil.copytree(REPO_ROOT / "test/ppu/recipes", workspace / "test/ppu/recipes")
+    shutil.copytree(FIXTURE_ROOT / "test/ppu/recipes", workspace / "test/ppu/recipes")
 
 
 def _run_prepare_then_finalize(
@@ -272,7 +281,7 @@ class TestLightPerf(unittest.TestCase):
                 passed, _ = check_one_batch_results(output, case)
                 self.assertEqual(passed, expected)
 
-    def test_glm_light_perf_uses_single_node_tp8(self):
+    def test_light_perf_groups_single_node_cases(self):
         for model in ("glm-5.3", "glm-5.3-flash"):
             with self.subTest(model=model):
                 path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
@@ -326,7 +335,7 @@ class TestLightPerf(unittest.TestCase):
             self.assertEqual(argv[argv.index("--node-rank") + 1], str(rank))
 
     def test_server_decode_requires_full_generation(self):
-        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-flash-next-tp4.yaml")
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/fixture-server.yaml")
         case = next(
             case
             for case in policy["tiers"]["light_perf"]["cases"]
@@ -413,28 +422,24 @@ class TestLightPerf(unittest.TestCase):
                 if "light_perf" in _load_yaml(path).get("tiers", {})
             ],
         )
-        for model, hw, expected_precision, tp in (
-            ("qwen3.8-27b", "ZW-M890P", "fp8", 1),
-            ("qwen3.8-27b-810e-bf16", "OAM-810E", "bf16", 2),
-        ):
-            with self.subTest(model=model):
-                (job,) = select("light_perf", model)["include"]
-                self.assertEqual((job["board"], job["ppu_count"]), (hw, tp))
-                path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
-                doc = _load_yaml(path)
-                cases = doc["tiers"]["light_perf"]["cases"]
-                self.assertEqual(
-                    job["light_perf_case_ids"].split(), [case["id"] for case in cases]
-                )
-                for case in cases:
+        for job in select("light_perf")["include"]:
+            model = job["model"]
+            path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
+            cases = _load_yaml(path)["tiers"]["light_perf"]["cases"]
+            self.assertEqual(
+                job["light_perf_case_ids"].split(), [case["id"] for case in cases]
+            )
+            for case in cases:
+                with self.subTest(model=model, case=case["id"]):
                     config = resolve_test(path, tier="light_perf", case_id=case["id"])
-                    self.assertEqual(config["precision"], expected_precision)
-                    self.assertEqual(config["tp_size"], tp)
                     self.assertEqual(
-                        config["flags"][
-                            config["flags"].index("--speculative-algorithm") + 1
+                        job["ppu_count"], config["topology"]["devices_per_node"]
+                    )
+                    self.assertEqual(
+                        job["board"],
+                        {"zhenwu_m890": "ZW-M890P", "zhenwu_810e": "OAM-810E"}[
+                            config["hardware"]
                         ],
-                        "NEXTN",
                     )
         self.assertIn("cpu_unit_test", dispatch["tier"]["options"])
         self.assertIn("ppu_unit_test", dispatch["tier"]["options"])
@@ -587,7 +592,7 @@ class TestLightPerf(unittest.TestCase):
                     }
                 )
             )
-            case_id = "qwen3_8_27b_fp8_tp1_prefill"
+            case_id = "loader_tp1_prefill"
             relative = f"one-batch-fixture/{case_id}.jsonl"
             row = {
                 "batch_size": 1,
@@ -621,7 +626,7 @@ class TestLightPerf(unittest.TestCase):
                     os.environ,
                     {
                         "TIER": "light_perf",
-                        "MODEL_KEY": "qwen3.8-27b",
+                        "MODEL_KEY": "fixture-loader",
                         "PPU_CI_SOURCE_SHA": "a" * 40,
                         "GITHUB_RUN_ID": "12345",
                         "GITHUB_RUN_ATTEMPT": "1",
@@ -674,11 +679,11 @@ class TestLightPerf(unittest.TestCase):
                 root
                 / "archive/sglang/logs/sglang-for-sail/12345-1/aaaaaaaaaaaa/light_perf"
             )
-            self.assertTrue((retained / "qwen3.8-27b/results" / relative).is_file())
+            self.assertTrue((retained / "fixture-loader/results" / relative).is_file())
             with self.assertRaisesRegex(ValueError, "lacks evidence"):
                 validate({**evidence, "case_status": {case_id: False}})
 
-    def test_glm_light_perf_recipe_to_benchmark_results(self):
+    def test_light_perf_recipe_to_benchmark_results(self):
         policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
         doc = _load_yaml(policy)
         cases = {case["id"]: case for case in doc["tiers"]["light_perf"]["cases"]}
@@ -721,7 +726,7 @@ class TestLightPerf(unittest.TestCase):
                     (run_name,) = values("--run-name")
                     case = cases[run_name]
                     serving = resolve_recipe(
-                        REPO_ROOT / doc["recipe"],
+                        FIXTURE_ROOT / doc["recipe"],
                         preset=case.get("preset"),
                         dummy_weights=True,
                         assets_map_path=assets,
@@ -814,7 +819,7 @@ class TestLightPerf(unittest.TestCase):
                     config = resolve_test(policy, tier="light_perf", case_id=case_id)
                     paths.update(dict.fromkeys(config["assets"].values(), directory))
                     serving = resolve_recipe(
-                        REPO_ROOT / doc["recipe"],
+                        FIXTURE_ROOT / doc["recipe"],
                         variant=case.get("variant", doc.get("variant", "default")),
                         preset=case.get("preset"),
                         cache=case.get("cache"),
@@ -880,7 +885,7 @@ class TestLightPerf(unittest.TestCase):
                                     [
                                         "bash",
                                         str(
-                                            REPO_ROOT
+                                            FIXTURE_ROOT
                                             / ".ppu-deepgemm-runtime/worker.sh"
                                         ),
                                         case_id,
@@ -888,7 +893,9 @@ class TestLightPerf(unittest.TestCase):
                                 )
                             else:
                                 self.assertNotIn(
-                                    str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
+                                    str(
+                                        FIXTURE_ROOT / ".ppu-deepgemm-runtime/worker.sh"
+                                    ),
                                     argv,
                                 )
 
@@ -1150,8 +1157,8 @@ def fast_result():
 
 class RecipeContractTest(unittest.TestCase):
     def test_e2e_perf_rejects_case_id_before_policy_resolution(self):
-        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
+        policy = DEFAULT_POLICY_ROOT / "models/pd-fixture.yaml"
+        recipe = FIXTURE_ROOT / _load_yaml(policy)["recipe"]
         for policy_path in (policy, None):
             with (
                 self.subTest(policy=policy_path),
@@ -1168,7 +1175,7 @@ class RecipeContractTest(unittest.TestCase):
     def test_selected_sanity_and_e2e_tiers_ignore_light_perf(self):
         for model, tier in (
             ("glm-5.3", "fast_sanity"),
-            ("deepseek-v4.1-flash-1017", "e2e_perf"),
+            ("pd-fixture", "e2e_perf"),
         ):
             path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
             policy = _load_yaml(path)
@@ -1233,7 +1240,7 @@ class RecipeContractTest(unittest.TestCase):
             validate_policy_structure(policy, context=str(path))
 
     def test_e2e_selector_preserves_four_node_allocation_and_failure_entries(self):
-        model = "deepseek-v4.1-flash-1017"
+        model = "pd-fixture"
         self.assertEqual(
             select("e2e_perf", model, hardware="zhenwu_m890"),
             {"include": [{"model": model, "ppu_count": 8, "nnodes": 4}]},
@@ -1299,7 +1306,7 @@ class RecipeContractTest(unittest.TestCase):
                                 probes(settings, fast=fast)
 
     def test_sanity_matrices_match_policy_catalog(self):
-        # Build expectations from the declared tiers, independently of select().
+        # Production inputs are validated by validate --all and render-matrix in CI.
         paths = sorted((DEFAULT_POLICY_ROOT / "models").glob("*.yaml"))
         for tier in ("fast_sanity", "model_sanity"):
             expected = []
@@ -1353,10 +1360,10 @@ class RecipeContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             select("model_sanity", "glm-5.3,glm-5.3")
         with self.assertRaises(ValueError):
-            select("model_sanity", "qwen3.8-27b")
+            select("model_sanity", "fixture-loader")
 
     def test_plan_rejects_width_mismatch_and_multiple_nodes(self):
-        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml"
+        policy = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
         resolved = resolve_test(policy, tier="fast_sanity")
         for topology in (
             {"kind": "single_node", "nodes": 1, "devices_per_node": 8},
@@ -1373,271 +1380,53 @@ class RecipeContractTest(unittest.TestCase):
                     cluster_width(policy, "fast_sanity")
                 resolve.assert_called_once_with(policy, tier="fast_sanity")
 
-    def test_glm_tp4_preserves_the_pinned_model_identity(self):
-        recipes = REPO_ROOT / "test/ppu/recipes/zai-org"
-        tp8 = resolve_recipe(recipes / "GLM-5.3.yaml")
-        tp4 = resolve_recipe(recipes / "GLM-5.3-TP4.yaml")
-        self.assertEqual(tp4["model_id"], tp8["model_id"])
-        self.assertEqual(tp4["hf_model_id"], tp8["hf_model_id"])
-        self.assertEqual(tp4["server_env"], tp8["server_env"])
-        self.assertEqual((tp4["ppu_count"], tp8["ppu_count"]), (4, 8))
-
-    def test_deepseek_v41_1017_uses_engram_snapshot_for_both_tiers(self):
-        policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        policy = _load_yaml(policy_path)
-        recipe = REPO_ROOT / policy["recipe"]
-        fast = resolve_recipe(recipe, policy_path=policy_path, tier="fast_sanity")
-        nightly = resolve_recipe(recipe, policy_path=policy_path, tier="model_sanity")
-        legacy_hf_model_id = "T-HEAD/DeepSeek-V4.1-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
-        for config in (fast, nightly):
-            self.assertEqual(config["ppu_count"], 8)
-            self.assertIsNone(config["layer_override"])
-            self.assertNotIn(
-                "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", config["server_env"]
-            )
-            self.assertNotEqual(config["hf_model_id"], legacy_hf_model_id)
-            engram_idx = config["flags"].index("--engram-config")
-            self.assertEqual(
-                config["flags"][engram_idx + 1],
-                '{"placement":"cpu","replication":"per_node"}',
-            )
-        self.assertTrue(fast["dummy_weights"])
-        self.assertFalse(nightly["dummy_weights"])
-        golden_path = (
-            REPO_ROOT
-            / "test/ppu/golden"
-            / f"accuracy_{nightly['golden_model_key']}_890p.json"
-        )
-        golden = json.loads(golden_path.read_text())
-        stage = next(
-            stage
-            for stage in policy["tiers"]["model_sanity"]["stages"]
-            if stage["kind"] == "evalscope"
-        )
-        self.assertEqual(fast["hf_model_id"], golden["checkpoint"])
-        self.assertEqual(nightly["hf_model_id"], golden["checkpoint"])
-        self.assertEqual(stage["generation"], golden["generation"])
-        self.assertEqual(golden["dataset"]["num_expected"], 1319)
-        self.assertEqual(golden["score_num"], 1281)
-
-    def test_minimax_fp8_selects_the_fp8_checkpoint(self):
-        model = "minimax-m3-fp8"
-        policy_path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy_path)["recipe"]
-        config = resolve_recipe(recipe, policy_path=policy_path, tier="fast_sanity")
-        self.assertEqual(
-            config["hf_model_id"],
-            "T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken",
-        )
-        self.assertEqual(config["ppu_count"], 8)
-        self.assertTrue(config["dummy_weights"])
-        self.assertIsNone(config["layer_override"])
-
-    def test_minimax_nightly_uses_published_quantized_reference(self):
-        self.assert_nightly_reference("minimax-m3", width=8, correct=1284)
-        self.assert_nightly_reference("minimax-m3-fp8", width=8, correct=1284)
-
-    def test_deepseek_pro_can_run_full_gsm8k_against_published_reference(self):
-        self.assert_nightly_reference(
-            "deepseek-v4-pro", width=8, nnodes=2, correct=1285
-        )
-
-    def test_glm_flash_nightly_uses_tp8_and_full_gsm8k_reference(self):
-        self.assert_nightly_reference("glm-5.3-flash", width=8, correct=1279)
-
-    def test_glm_nightly_has_separate_tp4_reference(self):
-        self.assert_nightly_reference("glm-5.3-tp4", width=4, correct=1282)
+    def test_both_sanity_tiers_inherit_serving_identity_and_golden_key(self):
+        for path in sorted((DEFAULT_POLICY_ROOT / "models").glob("*.yaml")):
+            doc = _load_yaml(path)
+            if not {"fast_sanity", "model_sanity"}.issubset(doc["tiers"]):
+                continue
+            with self.subTest(policy=path.name):
+                fast = resolve_test(path, tier="fast_sanity")
+                nightly = resolve_test(path, tier="model_sanity")
+                for key in (
+                    "model_id",
+                    "hf_model_id",
+                    "assets",
+                    "hardware",
+                    "golden_model_key",
+                ):
+                    self.assertEqual(fast[key], nightly[key])
+                self.assertEqual(golden_path_for(fast), golden_path_for(nightly))
+                self.assertIn("dummy", fast["flags"])
+                self.assertNotIn("--load-format", nightly["flags"])
+                stages = load_policy(path, tier="model_sanity")["tiers"][
+                    "model_sanity"
+                ]["stages"]
+                (eval_stage,) = [s for s in stages if s["kind"] == "evalscope"]
+                self.assertIsNone(eval_stage["limit"])
 
     def test_fast_sanity_policy_rejects_an_unknown_cache_value(self):
-        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/qwen3.8-flash-next.yaml")
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml")
         policy["tiers"]["fast_sanity"]["cache"] = "auto"
         with self.assertRaisesRegex(ValidationError, r"fast_sanity\.cache"):
             validate_policy_structure(policy, context="test")
 
-    def test_qwen_flash_next_fast_uses_the_eight_device_deepep_profile(self):
-        policy = DEFAULT_POLICY_ROOT / "models/qwen3.8-flash-next.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
-        resolved = resolve_recipe(recipe, policy_path=policy, tier="fast_sanity")
-        self.assertEqual(resolved["ppu_count"], 8)
-        self.assertIsNone(resolved["layer_override"])
-        flags = resolved["flags"]
-        for name, value in (
-            ("--tp-size", "8"),
-            ("--attn-dp-size", "8"),
-            ("--moe-a2a-backend", "deepep"),
-            ("--speculative-algorithm", "NEXTN"),
-            ("--speculative-num-draft-tokens", "3"),
-            ("--load-format", "dummy"),
-        ):
-            self.assertEqual(flags[flags.index(name) + 1], value)
-        self.assertEqual(
-            resolved["server_env"],
-            {"SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK": "1"},
-        )
-        self.assertIn("--disable-radix-cache", flags)
-        self.assertIn("--ple-offload-embedding", flags)
-        self.assertNotIn("--dp-size", flags)
-        self.assertNotIn("--page-size", flags)
-        self.assertNotIn("--mamba-radix-cache-strategy", flags)
-        self.assertNotIn("--attention-backend", flags)
-        self.assertNotIn("--dist-timeout", flags)
-        self.assertNotIn("--watchdog-timeout", flags)
-
-    def test_qwen_flash_next_dp8_nightly_keeps_nextn_and_enables_paged_cache(self):
-        model = "qwen3.8-flash-next"
-        self.assertEqual(
-            select("model_sanity", model),
-            {"include": [{"model": model, "ppu_count": 8}]},
-        )
-        policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        config = resolve_recipe(
-            REPO_ROOT / _load_yaml(policy)["recipe"],
-            policy_path=policy,
-            tier="model_sanity",
-        )
-        self.assertEqual(config["golden_model_key"], "qwen3.8-flash-next-dp8-ep")
-        self.assertFalse(config["dummy_weights"])
-        flags = config["flags"]
-        for name, value in (
-            ("--tp-size", "8"),
-            ("--attn-dp-size", "8"),
-            ("--moe-a2a-backend", "deepep"),
-            ("--linear-attn-prefill-backend", "triton"),
-            ("--linear-attn-decode-backend", "triton"),
-            ("--linear-attn-verify-backend", "triton"),
-            ("--speculative-algorithm", "NEXTN"),
-            ("--speculative-num-steps", "2"),
-            ("--speculative-eagle-topk", "1"),
-            ("--speculative-num-draft-tokens", "3"),
-        ):
-            self.assertEqual(flags[flags.index(name) + 1], value)
-        for name in (
-            "--speculative-draft-model-quantization",
-            "--page-size",
-            "--mamba-radix-cache-strategy",
-        ):
-            self.assertNotIn(name, flags)
-        self.assertEqual(
-            config["server_env"],
-            {"SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK": "1"},
-        )
-        self.assertIn("--enable-dp-lm-head", flags)
-        for name in (
-            "--disable-radix-cache",
-            "--load-format",
-            "--disable-overlap-schedule",
-            "--attention-backend",
-            "--dist-timeout",
-            "--watchdog-timeout",
-        ):
-            self.assertNotIn(name, flags)
-        stages = _load_yaml(policy)["tiers"]["model_sanity"]["stages"]
-        stage = next(stage for stage in stages if stage["kind"] == "evalscope")
-        self.assertIsNone(stage["limit"])
-        self.assertEqual(stage["seed"], 42)
-        self.assertEqual(stage["eval_batch_size"], 128)
-        golden_path = (
-            REPO_ROOT
-            / f"test/ppu/golden/accuracy_{config['golden_model_key']}_890p.json"
-        )
-        golden = json.loads(golden_path.read_text())
-        self.assertEqual(golden["model"], config["golden_model_key"])
-        self.assertEqual(golden["checkpoint"], config["hf_model_id"])
-        self.assertEqual(golden["serving"]["ppu_count"], config["ppu_count"])
-        self.assertEqual(golden["serving"]["data_parallel_size"], 8)
-        self.assertTrue(golden["serving"]["enable_expert_parallel"])
-        self.assertEqual(golden["generation"], stage["generation"])
-        self.assertEqual(golden["dataset"]["dataset_id"], stage["dataset"])
-        self.assertEqual(golden["dataset"]["num_expected"], 1319)
-        self.assertEqual(golden["score_num"], 1287)
-        self.assertEqual(golden["score"], 0.9757)
-
-    def test_qwen_flash_next_tp4_uses_pure_tensor_parallelism(self):
-        model = "qwen3.8-flash-next-tp4"
-        self.assertEqual(
-            select("fast_sanity", model),
-            {"include": [{"model": model, "ppu_count": 4}]},
-        )
-        policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
-        config = resolve_recipe(recipe, policy_path=policy, tier="fast_sanity")
-        dp8 = resolve_recipe(recipe.with_name("Qwen3.8-Flash-Next.yaml"))
-        self.assertEqual(config["hf_model_id"], dp8["hf_model_id"])
-        self.assertEqual(config["resolved_tokenizer"], dp8["resolved_tokenizer"])
-        self.assertIsNone(config["layer_override"])
-        flags = config["flags"]
-        for name, value in (
-            ("--tp-size", "4"),
-            ("--load-format", "dummy"),
-        ):
-            self.assertEqual(flags[flags.index(name) + 1], value)
-        for name in (
-            "--dp-size",
-            "--attn-dp-size",
-            "--enable-dp-lm-head",
-            "--moe-a2a-backend",
-            "--moe-dense-tp-size",
-            "--context-length",
-            "--attention-backend",
-            "--speculative-algorithm",
-        ):
-            self.assertNotIn(name, flags)
-        self.assertIn("--disable-radix-cache", flags)
-
-    def test_qwen_flash_next_tp4_nightly_uses_real_weights_and_paged_mamba_cache(self):
-        model = "qwen3.8-flash-next-tp4"
-        self.assert_nightly_reference(model, width=4, correct=1285)
-        policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
-        config = resolve_recipe(recipe, policy_path=policy, tier="model_sanity")
-        flags = config["flags"]
-        for flag in (
-            "--attention-backend",
-            "--page-size",
-            "--mamba-radix-cache-strategy",
-            "--disable-radix-cache",
-            "--speculative-algorithm",
-            "--load-format",
-        ):
-            self.assertNotIn(flag, flags)
-
-    def assert_nightly_reference(self, model, *, width, correct, nnodes=None):
-        entry = {"model": model, "ppu_count": width}
-        if nnodes is not None:
-            entry["nnodes"] = nnodes
-        self.assertEqual(
-            select("model_sanity", model),
-            {"include": [entry]},
-        )
-        policy_path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        policy = _load_yaml(policy_path)
-        config = resolve_recipe(
-            REPO_ROOT / policy["recipe"], policy_path=policy_path, tier="model_sanity"
-        )
-        reference_path = (
-            REPO_ROOT
-            / "test/ppu/golden"
-            / f"accuracy_{config['golden_model_key']}_890p.json"
-        )
-        reference = json.loads(reference_path.read_text())
-        stage = next(
-            stage
-            for stage in policy["tiers"]["model_sanity"]["stages"]
-            if stage["kind"] == "evalscope"
-        )
-        self.assertEqual(config["hf_model_id"], reference["checkpoint"])
-        self.assertEqual(config["ppu_count"], reference["serving"]["ppu_count"])
-        self.assertEqual(stage["dataset"], reference["dataset"]["dataset_id"])
-        self.assertEqual(stage["generation"], reference["generation"])
-        self.assertEqual(reference["tolerance"], {"mode": "band", "abs": 0.02})
-        self.assertEqual(reference["dataset"]["num_expected"], 1319)
-        self.assertEqual(reference["score_num"], correct)
-        self.assertIsNone(stage["limit"])
-        self.assertFalse(config["dummy_weights"])
+    def test_cache_is_per_case_and_preserves_speculation(self):
+        path = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
+        prefill, decode = _load_yaml(path)["tiers"]["light_perf"]["cases"]
+        for case, disabled in ((decode, True), (prefill, False)):
+            with self.subTest(case=case["id"]):
+                flags = resolve_test(path, tier="light_perf", case_id=case["id"])[
+                    "flags"
+                ]
+                self.assertEqual("--disable-radix-cache" in flags, disabled)
+                self.assertEqual(
+                    flags[flags.index("--speculative-algorithm") + 1], "NEXTN"
+                )
 
     def test_policy_switches(self):
         policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
+        recipe = FIXTURE_ROOT / _load_yaml(policy)["recipe"]
         resolved = resolve_recipe(recipe, policy_path=policy, tier="fast_sanity")
         self.assertEqual(
             resolved["argv"][:5], ["python3", "-I", "-B", "-m", "sglang.launch_server"]
@@ -1663,17 +1452,15 @@ class RecipeContractTest(unittest.TestCase):
             timings["cold_start_s"] = 3.0
             yield
 
-        for model, ready_timeout, width in (
-            ("glm-5.3", 1350, 8),
-            ("glm-5.3-tp4", 1350, 4),
-            ("glm-5.3-flash", 1000, 8),
-            ("deepseek-v4-flash", 1000, 4),
-            ("deepseek-v4.1-flash-1017", 1350, 8),
-            ("minimax-m3", 1000, 8),
-            ("minimax-m3-fp8", 1000, 8),
-            ("qwen3.8-flash-next", 1350, 8),
-            ("qwen3.8-flash-next-tp4", 1350, 4),
-        ):
+        for job in select("fast_sanity")["include"]:
+            model, width = job["model"], job["ppu_count"]
+            policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
+            if _load_yaml(policy).get("variant", "default") != "default":
+                continue  # Mapped non-default checkpoints are covered separately.
+            # The runner has distinct cold-start and default paths.
+            ready_timeout = (
+                1350 if load_policy(policy)["model_id"] == "zai-org/GLM-5.3" else 1000
+            )
             with (
                 self.subTest(model=model),
                 tempfile.TemporaryDirectory() as temp,
@@ -1703,15 +1490,8 @@ class RecipeContractTest(unittest.TestCase):
 
     def test_model_sanity_startup_budget_accounts_for_slow_weight_loads(self):
         for model, width, expected_timeout, board in (
-            ("glm-5.3-flash", 8, 6600, "ZW-M890P"),
-            ("minimax-m3", 8, 6600, "ZW-M890P"),
-            ("minimax-m3-fp8", 8, 6600, "ZW-M890P"),
-            ("deepseek-v4-flash", 4, 6000, "ZW-M890P"),
-            ("deepseek-v4-flash-810e-w8a8", 8, 6000, "OAM-810E"),
-            ("glm-5.3", 8, 6600, "ZW-M890P"),
-            ("glm-5.3-tp4", 4, 6600, "ZW-M890P"),
-            ("qwen3.8-flash-next", 8, 5100, "ZW-M890P"),
-            ("qwen3.8-flash-next-tp4", 4, 5100, "ZW-M890P"),
+            ("glm-5.3", 8, 7200, "ZW-M890P"),
+            ("deepseek-v4-flash-810e-w8a8", 8, 2400, "OAM-810E"),
         ):
             env = {
                 "PPU_CI_BOARD": board,
@@ -1732,6 +1512,10 @@ class RecipeContractTest(unittest.TestCase):
                 else:
                     run_env["PPU_RECIPE_CONTAINER_MODEL"] = temp
                 with (
+                    patch(
+                        "recipe_runner.MODEL_SANITY_READY_TIMEOUTS",
+                        {"zai-org/GLM-5.3": 7200},
+                    ),
                     patch.dict(os.environ, run_env, clear=False),
                     patch("recipe_runner.RESULTS", Path(temp) / "results"),
                     patch(
@@ -1772,7 +1556,9 @@ class RecipeContractTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "incorrect recipe identity or device width"
             ):
-                run(DEFAULT_POLICY_ROOT / "models/qwen3.8-27b.yaml", "fast_sanity", 0)
+                run(
+                    DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml", "fast_sanity", 0
+                )
             server.assert_not_called()
 
     def test_cached_model_requires_the_exact_snapshot_offline(self):
@@ -1914,66 +1700,30 @@ class RecipeContractTest(unittest.TestCase):
                     cached_model_path(repo_id, None)
                 self.assertEqual(download.call_count, 1)
 
-    def test_deepseek_attention_parallelism_uses_four_devices(self):
-        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
-        for tier in ("fast_sanity", "model_sanity"):
-            with self.subTest(tier=tier):
-                resolved = resolve_recipe(recipe, policy_path=policy, tier=tier)
-                self.assertEqual(resolved["ppu_count"], 4)
-                flags = resolved["flags"]
-                for name, value in (
-                    ("--tp-size", "4"),
-                    ("--ep-size", "4"),
-                    ("--moe-a2a-backend", "deepep"),
-                    ("--deepep-mode", "auto"),
-                    ("--page-size", "256"),
-                    ("--cuda-graph-max-bs-decode", "64"),
-                    ("--cuda-graph-backend-prefill", "disabled"),
-                    ("--speculative-algorithm", "DSPARK"),
-                    ("--speculative-dspark-block-size", "5"),
-                    ("--dist-timeout", "3600"),
-                    ("--watchdog-timeout", "3600"),
-                ):
-                    self.assertEqual(flags[flags.index(name) + 1], value)
-                self.assertIn("--enable-deepseek-v4-fp4-indexer", flags)
-                self.assertIn("--enable-cache-report", flags)
-                for flag in (
-                    "--attn-dp-size",
-                    "--moe-dense-tp-size",
-                    "--chunked-prefill-size",
-                ):
-                    self.assertNotIn(flag, flags)
-                self.assertEqual(
-                    resolved["server_env"],
-                    {
-                        "DG_USE_MOE_DYNAMIC_TILE": "1",
-                        "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
-                        "NCCL_CUMEM_ENABLE": "1",
-                        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512",
-                        "SGLANG_DSPARK_ENABLE_MULTI_STREAM": "1",
-                        "SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD": "0",
-                        "SGLANG_DSV4_FP4_EXPERTS": "1",
-                        "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "cublas",
-                        "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL": "1",
-                        "SGLANG_OPT_USE_MULTI_STREAM_OVERLAP": "1",
-                        "SGLANG_RAGGED_VERIFY_MODE": "static",
-                        "SGLANG_SAIL_DEEPEP_RECV_HOOK": "0",
-                    },
-                )
+    def test_serving_features_follow_the_selected_preset(self):
+        recipe = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        prefill = resolve_recipe(recipe, preset="prefill")
+        decode = resolve_recipe(recipe, preset="decode_ep")
+        self.assertNotIn("--speculative-algorithm", prefill["flags"])
+        self.assertIn("--speculative-algorithm", decode["flags"])
+        self.assertEqual(decode["tp_size"], decode["attn_dp_size"])
+        self.assertIn("--enable-dp-lm-head", decode["flags"])
+        self.assertNotIn("--enable-dp-lm-head", prefill["flags"])
 
     def test_required_parser_fails_if_runtime_unavailable(self):
         with patch("ppu_recipe._build_sglang_serve_parser", side_effect=ImportError):
             with self.assertRaises(ValidationError):
                 validate_paths(
-                    [REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"],
+                    [FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"],
                     sglang_parser_mode="required",
                 )
 
     def test_resolve_recipe_reports_enabled_features(self):
-        dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+        dsv4_recipe = (
+            FIXTURE_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+        )
         dsv4_policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
-        glm_recipe = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        glm_recipe = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         glm_policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
 
         self.assertEqual(
@@ -1989,17 +1739,9 @@ class RecipeContractTest(unittest.TestCase):
             ["tool_calling", "reasoning", "spec_decoding"],
         )
 
-    def test_checked_in_recipe_matrix_doc_is_up_to_date(self):
-        expected = render_ci_matrix_markdown()
-        self.assertTrue(DEFAULT_MATRIX_DOC.is_file())
-        actual = DEFAULT_MATRIX_DOC.read_text(encoding="utf-8")
-        self.assertEqual(
-            actual,
-            expected,
-            "test/ppu/README.md is out of date; regenerate with: "
-            "python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md",
-        )
-        self.assertEqual(_scan_text(actual, context="test/ppu/README.md"), [])
+    def test_generated_matrix_includes_each_selected_policy(self):
+        actual = render_ci_matrix_markdown()
+        self.assertEqual(_scan_text(actual, context="PPU-Recipe-CI-Matrix.md"), [])
         self.assertIn("## CI Coverage Summary", actual)
         self.assertIn("## PR CI (`fast_sanity`)", actual)
         self.assertIn("## Nightly CI (`model_sanity`)", actual)
@@ -2050,6 +1792,7 @@ class RecipeContractTest(unittest.TestCase):
         )
 
     def test_render_matrix_uses_enforced_accuracy_band(self):
+        expected = render_ci_matrix_markdown()
         glm_policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
 
         def load_policy_with_different_band(path):
@@ -2063,7 +1806,7 @@ class RecipeContractTest(unittest.TestCase):
         ):
             actual = render_ci_matrix_markdown()
 
-        self.assertEqual(actual, DEFAULT_MATRIX_DOC.read_text(encoding="utf-8"))
+        self.assertEqual(actual, expected)
 
     def test_render_matrix_cli_check_passes_and_detects_drift(self):
         self.assertEqual(ppu_recipe_main(["render-matrix", "--check"]), 0)
@@ -2128,19 +1871,18 @@ class RecipeContractTest(unittest.TestCase):
 
 
 class RunEvidenceTest(unittest.TestCase):
+    pd_policy = FIXTURE_ROOT / "test/ppu/policy/models/pd-fixture.yaml"
+    pd_recipe = FIXTURE_ROOT / "test/ppu/recipes/fixture/PD.yaml"
+    pd_golden = FIXTURE_ROOT / "test/ppu/golden/performance_pd_fixture_890p.json"
+
     def performance_result(self):
         result = fast_result()
         result.pop("layer_override")
         result.pop("sse_verified")
-        golden = json.loads(
-            (
-                REPO_ROOT
-                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-            ).read_text()
-        )
+        golden = json.loads(self.pd_golden.read_text())
         stage_id, reference = next(iter(golden["performance"].items()))
         result.update(
-            model="deepseek-v4.1-flash-1017",
+            model=self.pd_policy.stem,
             tier="e2e_perf",
             collection="e2e_perf",
             ppu_count=32,
@@ -2161,18 +1903,17 @@ class RunEvidenceTest(unittest.TestCase):
         )
         return result
 
-    def validate_performance_policy(self, result, policy_text, golden=None):
-        policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        golden_path = (
-            REPO_ROOT
-            / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-        )
+    def validate_performance_policy(
+        self, result, policy_text=None, golden=None, *, recipe_text=None
+    ):
         read = Path.read_text
 
         def patched(path, *args, **kwargs):
-            if path == policy_path:
+            if path == self.pd_policy and policy_text is not None:
                 return policy_text
-            if path == golden_path and golden is not None:
+            if path == self.pd_recipe and recipe_text is not None:
+                return recipe_text
+            if path == self.pd_golden and golden is not None:
                 return json.dumps(golden)
             return read(path, *args, **kwargs)
 
@@ -2390,9 +2131,7 @@ class RunEvidenceTest(unittest.TestCase):
             validate(changed)
 
     def test_performance_budget_and_repeat_coverage(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
+        original = self.pd_policy.read_text()
         result = self.performance_result()
         self.validate_performance_policy(
             result, original.replace("timeout_s: 1800", "timeout_s: 1801")
@@ -2413,13 +2152,7 @@ class RunEvidenceTest(unittest.TestCase):
             self.validate_performance_policy(result, policy)
 
     def test_performance_policy_changes_require_matching_golden_and_samples(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
-        golden_path = (
-            REPO_ROOT
-            / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-        )
+        original = self.pd_policy.read_text()
         for path, before, after, value in (
             (("request_count",), "request_count: 1280", "request_count: 1281", 1281),
             (("seed",), "seed: 42", "seed: 43", 43),
@@ -2438,7 +2171,7 @@ class RunEvidenceTest(unittest.TestCase):
         ):
             result = self.performance_result()
             policy = original.replace(before, after)
-            golden = json.loads(golden_path.read_text())
+            golden = json.loads(self.pd_golden.read_text())
             sample = result["performance"][0]
             for workload in (
                 sample["workload"],
@@ -2461,15 +2194,8 @@ class RunEvidenceTest(unittest.TestCase):
                     )
 
     def test_performance_total_sample_limit_and_concurrency_coverage(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
-        golden = json.loads(
-            (
-                REPO_ROOT
-                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-            ).read_text()
-        )
+        original = self.pd_policy.read_text()
+        golden = json.loads(self.pd_golden.read_text())
         result = self.performance_result()
         sample = result["performance"][0]
         concurrencies = [1, 2, 4, 128]
@@ -2522,15 +2248,39 @@ class RunEvidenceTest(unittest.TestCase):
             validate(changed)
 
     def test_performance_policy_rejects_ambiguous_allocation_and_stages(self):
-        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        original = policy.read_text()
-        read_text = Path.read_text
+        result = self.performance_result()
+        recipe = self.pd_recipe.read_text()
+        policy = self.pd_policy.read_text()
+
+        # Named deployments read nodes from the recipe. Also exercise the
+        # publisher's compatibility path for older policies with inline nodes.
+        def inline_policy(doc):
+            nodes = doc.split("    nodes:\n", 1)[1].split("    roles:\n", 1)[0]
+            return policy.replace(
+                '    pd: "2p1d"',
+                "    pd:\n      nodes:\n"
+                + "".join("  " + line for line in nodes.splitlines(keepends=True)),
+            )
+
+        validate(result)
+        self.validate_performance_policy(result, inline_policy(recipe))
         for before, after in (
             ("prefill-0: {rank: 0, devices: 8}", 'prefill-0: {rank: 0, devices: "8"}'),
             ("prefill-0: {rank: 0, devices: 8}", "prefill-0: {rank: 0, devices: 8.5}"),
             ("prefill-1: {rank: 1, devices: 8}", "prefill-0: {rank: 1, devices: 8}"),
             ("prefill-1: {rank: 1, devices: 8}", "prefill-1: {rank: 0, devices: 8}"),
             ("decode-1: {rank: 3, devices: 8}", "decode-1: {rank: 4, devices: 8}"),
+        ):
+            changed = recipe.replace(before, after)
+            with self.subTest(layout="named", after=after):
+                self.assertNotEqual(changed, recipe)
+                with self.assertRaisesRegex(ValueError, "allocation"):
+                    self.validate_performance_policy(result, recipe_text=changed)
+            with self.subTest(layout="inline", after=after):
+                with self.assertRaisesRegex(ValueError, "allocation"):
+                    self.validate_performance_policy(result, inline_policy(changed))
+
+        for before, after in (
             (
                 "- id: bench-100k-1k-c128-prefix97",
                 "- kind: bench\n        id: bench-100k-1k-c128-prefix97",
@@ -2555,26 +2305,14 @@ class RunEvidenceTest(unittest.TestCase):
                 '- id: "bench-100k-1k-c128-prefix97"garbage',
             ),
         ):
-            changed = original.replace(before, after)
-            self.assertNotEqual(changed, original)
-            with (
-                self.subTest(after=after),
-                patch.object(
-                    Path,
-                    "read_text",
-                    autospec=True,
-                    side_effect=lambda path, *args, **kwargs: (
-                        changed if path == policy else read_text(path, *args, **kwargs)
-                    ),
-                ),
-                self.assertRaises(ValueError),
-            ):
-                validate(self.performance_result())
+            with self.subTest(after=after):
+                changed = policy.replace(before, after)
+                self.assertNotEqual(changed, policy)
+                with self.assertRaises(ValueError):
+                    self.validate_performance_policy(result, changed)
 
     def test_performance_policy_rejects_malformed_workload_values(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
+        original = self.pd_policy.read_text()
         result = self.performance_result()
         for key, current, values in (
             ("input_length", "102400", ("0", "1048577", "true", '"102400"')),
@@ -2599,15 +2337,8 @@ class RunEvidenceTest(unittest.TestCase):
                     self.validate_performance_policy(result, policy)
 
     def test_performance_golden_requires_exact_workload_structure(self):
-        original = (
-            DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
-        ).read_text()
-        baseline = json.loads(
-            (
-                REPO_ROOT
-                / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-            ).read_text()
-        )
+        original = self.pd_policy.read_text()
+        baseline = json.loads(self.pd_golden.read_text())
         result = self.performance_result()
         stage_id = result["performance"][0]["id"]
         for field in ("workload", "metrics"):
@@ -2656,7 +2387,7 @@ class RunEvidenceTest(unittest.TestCase):
                         "PPU_CI_ARTIFACT_DIR": temp,
                         "RECIPE_OUTCOME": "failure",
                         "TIER": "e2e_perf",
-                        "MODEL_KEY": "deepseek-v4.1-flash-1017",
+                        "MODEL_KEY": self.pd_policy.stem,
                         "PPU_CI_SOURCE_SHA": "a" * 40,
                     },
                 ),
@@ -2695,7 +2426,7 @@ class RunEvidenceTest(unittest.TestCase):
             retain(
                 {
                     "TIER": "e2e_perf",
-                    "MODEL_KEY": "deepseek-v4.1-flash-1017",
+                    "MODEL_KEY": self.pd_policy.stem,
                     "PPU_CI_SOURCE_SHA": "a" * 40,
                     "GITHUB_RUN_ID": "1",
                     "GITHUB_RUN_ATTEMPT": "1",
@@ -2710,7 +2441,8 @@ class RunEvidenceTest(unittest.TestCase):
                 archive
                 / "sglang/logs/sglang-for-sail/1-1"
                 / ("a" * 12)
-                / "e2e_perf/deepseek-v4.1-flash-1017"
+                / "e2e_perf"
+                / self.pd_policy.stem
             )
             index = json.loads((destination / "index.json").read_text())
             self.assertEqual(
@@ -3358,7 +3090,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             (fresh_archive / "sglang/logs/sglang-for-sail/99999-1/results").mkdir(
                 parents=True
             )
-            old_run = retained / "sglang-for-sail/770-1/fast_sanity/qwen3.8-27b"
+            old_run = retained / "sglang-for-sail/770-1/fast_sanity/fixture-loader"
             old_run.mkdir(parents=True)
             (old_run / "index.json").write_text("{}", encoding="utf-8")
             (old_run / "launcher.log").write_text(
@@ -3396,7 +3128,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
                     [
                         {
                             "codes": ["image_pull"],
-                            "model": "qwen3.8-27b",
+                            "model": "fixture-loader",
                             "run_id": 770,
                             "tier": "fast_sanity",
                         }
@@ -3540,7 +3272,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
             env = {
                 "PPU_CI_SOURCE_SHA": "a" * 40,
                 "TIER": "fast_sanity",
-                "MODEL_KEY": "qwen3.8-27b",
+                "MODEL_KEY": "fixture-loader",
                 "GITHUB_RUN_ID": "12345",
                 "GITHUB_RUN_ATTEMPT": "2",
                 "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
@@ -3553,7 +3285,7 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
 
             dest = (
                 archive
-                / "sglang/logs/sglang-for-sail/12345-2/aaaaaaaaaaaa/fast_sanity/qwen3.8-27b"
+                / "sglang/logs/sglang-for-sail/12345-2/aaaaaaaaaaaa/fast_sanity/fixture-loader"
             )
             self.assertTrue((dest / "index.json").is_file())
             self.assertTrue((dest / "launcher.log").is_file())
@@ -3628,24 +3360,24 @@ class ClusterConfigBootstrapTest(unittest.TestCase):
 )
 class ClusterTransportTest(unittest.TestCase):
     def test_scheduler_streams_stay_private(self):
+        from recipe_cluster_config import PINNED_MODEL_REVISION_SPECS
+
         injected = "/" + "nas" + "_aisw/fixture " + ".".join(("10", "4", "5", "6"))
-        for model, width, tampered in (
-            ("glm-5.3", 8, False),
-            ("glm-5.3-tp4", 4, False),
-            ("deepseek-v4-flash", 4, False),
-            ("qwen3.8-27b", 1, False),
-            ("qwen3.8-27b-810e-bf16", 2, False),
-            ("qwen3.8-flash-next-tp4", 4, False),
-            ("ppu-unit-2", 1, False),
-            ("ppu-unit-810e-3", 1, False),
-            ("glm-5.3", 8, True),
-        ):
+        jobs = select("fast_sanity")["include"]
+        units = [
+            {"model": "ppu-unit-2", "ppu_count": 1},
+            {"model": "ppu-unit-810e-3", "ppu_count": 1, "board": "OAM-810E"},
+        ]
+        for job in [*jobs, *units, {**jobs[0], "tampered": True}]:
+            model = job["model"]
+            width = job["ppu_count"]
+            board = job.get("board", "ZW-M890P")
+            tampered = job.get("tampered", False)
             with (
                 self.subTest(model=model, tampered=tampered),
                 tempfile.TemporaryDirectory() as temp,
             ):
                 tier = "unit_test" if model.startswith("ppu-unit-") else "fast_sanity"
-                board = "OAM-810E" if "-810e-" in model else "ZW-M890P"
                 result = dict(fast_result(), model=model, tier=tier)
                 if board == "OAM-810E":
                     result["board"] = board
@@ -3708,11 +3440,6 @@ class ClusterTransportTest(unittest.TestCase):
                 (backend / "stage-source.sh").write_text(
                     f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n'
                 )
-                expected_rev = {
-                    "glm-5.3": "c" * 40,
-                    "glm-5.3-tp4": "c" * 40,
-                    "deepseek-v4-flash": "d" * 40,
-                }.get(model, "")
                 export_env = {
                     **os.environ,
                     "PATH": os.pathsep.join(
@@ -3748,6 +3475,9 @@ class ClusterTransportTest(unittest.TestCase):
                     "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
                     + result["runtime_image"],
                 }
+
+                pinned = PINNED_MODEL_REVISION_SPECS.get(model)
+                expected_rev = export_env[pinned[0]] if pinned else ""
 
                 def simulate(outputs, worker_env, job_log_dir):
                     self.assertEqual(outputs["nnodes"], "0")
@@ -3845,7 +3575,7 @@ class ClusterTransportTest(unittest.TestCase):
 
     def test_cluster_transport_separates_scratch_from_external_archive_root(self):
         with tempfile.TemporaryDirectory() as temp:
-            result = dict(fast_result(), model="qwen3.8-27b")
+            result = dict(fast_result(), model="fixture-loader")
             root = Path(temp).resolve()
             workspace = root / "checkout"
             staging = root / "staging"
@@ -3915,7 +3645,7 @@ class ClusterTransportTest(unittest.TestCase):
                     )
                 ),
                 "TIER": "fast_sanity",
-                "MODEL_KEY": "qwen3.8-27b",
+                "MODEL_KEY": "fixture-loader",
                 "RECIPE_PPU_COUNT": "2",
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner-temp"),
@@ -3962,7 +3692,7 @@ class ClusterTransportTest(unittest.TestCase):
             self.assertEqual(list(archive.glob("cluster.*")), [])
             archived_dir = (
                 archive
-                / "sglang/logs/sglang-for-sail/42-1/aaaaaaaaaaaa/fast_sanity/qwen3.8-27b"
+                / "sglang/logs/sglang-for-sail/42-1/aaaaaaaaaaaa/fast_sanity/fixture-loader"
             )
             self.assertTrue((archived_dir / "index.json").is_file())
             self.assertTrue((archived_dir / "launcher.log").is_file())
@@ -3989,7 +3719,7 @@ class ClusterTransportTest(unittest.TestCase):
             root = Path(raw_root)
             fast_dir = (
                 root
-                / "sglang/logs/sglang-for-sail/45014946019-1/fast_sanity/qwen3.8-27b"
+                / "sglang/logs/sglang-for-sail/45014946019-1/fast_sanity/fixture-loader"
             )
             fast_dir.mkdir(parents=True)
             (fast_dir / "index.json").write_text("{}")
@@ -4024,7 +3754,9 @@ class ClusterTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as legacy_root:
             root = Path(legacy_root)
             (root / "sglang/logs/sglang-for-sail").mkdir(parents=True)
-            legacy_dir = root / "sglang-for-sail/45014946019-1/fast_sanity/qwen3.8-27b"
+            legacy_dir = (
+                root / "sglang-for-sail/45014946019-1/fast_sanity/fixture-loader"
+            )
             legacy_dir.mkdir(parents=True)
             (legacy_dir / "index.json").write_text("{}")
             (legacy_dir / "launcher.log").write_text(
@@ -4037,7 +3769,7 @@ class ClusterTransportTest(unittest.TestCase):
                     {
                         "run_id": 45014946019,
                         "tier": "fast_sanity",
-                        "model": "qwen3.8-27b",
+                        "model": "fixture-loader",
                         "codes": ["image_pull"],
                     }
                 ],
@@ -4052,7 +3784,7 @@ class ClusterTransportTest(unittest.TestCase):
                     outer = Path(outer_tmp)
                     root = outer / "archive"
                     outside = outer / "outside"
-                    outside_model = outside / "qwen3.8-27b"
+                    outside_model = outside / "fixture-loader"
                     outside_model.mkdir(parents=True)
                     (outside_model / "index.json").write_text("{}")
                     (outside_model / "launcher.log").write_text(
@@ -4064,9 +3796,11 @@ class ClusterTransportTest(unittest.TestCase):
                         (run_dir / "fast_sanity").symlink_to(outside)
                     elif link_level == "model":
                         (run_dir / "fast_sanity").mkdir(parents=True)
-                        (run_dir / "fast_sanity/qwen3.8-27b").symlink_to(outside_model)
+                        (run_dir / "fast_sanity/fixture-loader").symlink_to(
+                            outside_model
+                        )
                     elif link_level == "index":
-                        model_dir = run_dir / "fast_sanity/qwen3.8-27b"
+                        model_dir = run_dir / "fast_sanity/fixture-loader"
                         model_dir.mkdir(parents=True)
                         (model_dir / "index.json").symlink_to(
                             outside_model / "index.json"
@@ -4075,7 +3809,7 @@ class ClusterTransportTest(unittest.TestCase):
                             "ImagePullBackOff failed to pull image\n"
                         )
                     else:
-                        model_dir = run_dir / "fast_sanity/qwen3.8-27b"
+                        model_dir = run_dir / "fast_sanity/fixture-loader"
                         model_dir.mkdir(parents=True)
                         (model_dir / "index.json").write_text("{}")
                         (model_dir / "launcher.log").symlink_to(
@@ -4094,7 +3828,7 @@ class ClusterTransportTest(unittest.TestCase):
                     tempfile.TemporaryDirectory() as outer_tmp,
                 ):
                     root = Path(outer_tmp) / "archive"
-                    model_dir = root / layout / "775-1/fast_sanity/qwen3.8-27b"
+                    model_dir = root / layout / "775-1/fast_sanity/fixture-loader"
                     model_dir.mkdir(parents=True)
                     (model_dir / "index.json").write_text("{}")
                     log_path = model_dir / "launcher.log"
@@ -4113,7 +3847,7 @@ class ClusterTransportTest(unittest.TestCase):
             fallback = outer / "retained"
             blocked_parent = primary / "sglang/logs/sglang-for-sail"
             blocked_parent.mkdir(parents=True)
-            legacy_dir = fallback / "sglang-for-sail/774-1/fast_sanity/qwen3.8-27b"
+            legacy_dir = fallback / "sglang-for-sail/774-1/fast_sanity/fixture-loader"
             legacy_dir.mkdir(parents=True)
             (legacy_dir / "index.json").write_text("{}")
             (legacy_dir / "launcher.log").write_text("ImagePullBackOff failed\n")
@@ -4136,7 +3870,7 @@ class ClusterTransportTest(unittest.TestCase):
                     {
                         "run_id": 774,
                         "tier": "fast_sanity",
-                        "model": "qwen3.8-27b",
+                        "model": "fixture-loader",
                         "codes": ["image_pull"],
                     }
                 ],
@@ -4519,7 +4253,7 @@ exit 1
                     )
                 ),
                 "TIER": "fast_sanity",
-                "MODEL_KEY": "qwen3.8-27b",
+                "MODEL_KEY": "fixture-loader",
                 "RECIPE_PPU_COUNT": "2",
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner-temp"),
@@ -4914,53 +4648,54 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
 
 
 class PresetCatalogContractTest(unittest.TestCase):
-    def test_qwen_pd_roles_and_standalone_prefill(self):
-        root = REPO_ROOT / "test/ppu/recipes/Qwen"
-        for precision in ("w8a8", "mxfp4_fp8"):
-            path = root / f"Qwen3.8-2.4T-A95B-pd-{precision}.yaml"
-            entries = iter_recipe_catalog_entries(path)
+    def test_pd_only_excludes_baseline_and_standalone_multi_node(self):
+        doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        doc["variants"] = {"default": {**doc["variants"]["default"], "pd_only": True}}
+        doc["presets"] = {k: doc["presets"][k] for k in ("pd_prefill", "pd_decode")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "roles.yaml"
+            path.write_text(yaml.safe_dump(doc))
             self.assertCountEqual(
-                [e["preset"] for e in entries], ["pd_prefill", "pd_decode"]
+                [e["preset"] for e in iter_recipe_catalog_entries(path)],
+                ["pd_prefill", "pd_decode"],
             )
             with self.assertRaisesRegex(ValidationError, "select pd_prefill"):
                 resolve_recipe(path)
-        prefill = resolve_recipe(
-            root / "Qwen3.8-2.4T-A95B.yaml", variant="w8a8_prefill_810e"
-        )
-        self.assertEqual((prefill["nodes"], prefill["devices_per_node"]), (2, 16))
-        self.assertEqual((prefill["tp_size"], prefill["attn_dp_size"]), (32, 2))
-        self.assertNotIn("--disaggregation-mode", prefill["flags"])
 
-    def test_qwen4_int8_shared_server(self):
-        path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml"
-        with self.assertRaisesRegex(ValidationError, "requires local asset mapping"):
-            resolve_recipe(path, variant="int8_810e")
-        with tempfile.TemporaryDirectory() as tmp:
-            mapping = Path(tmp) / "assets.yaml"
-            mapping.write_text("qwen4-35b-a3b-810e-int8: /models/int8\n")
-            result = resolve_recipe(
-                path, variant="int8_810e", assets_map_path=mapping, cache="disabled"
+            standalone = _load_yaml(
+                FIXTURE_ROOT / "test/ppu/recipes/fixture/legacy.yaml"
             )
-        self.assertEqual(result["resolved_model"], "/models/int8")
-        self.assertEqual(result["tp_size"], 1)
-        self.assertNotIn("--speculative-algorithm", result["flags"])
-        self.assertEqual(result["server_env"]["SGLANG_SAIL_PLA_CUDA"], "1")
-        self.assertEqual(result["server_env"]["SGLANG_SAIL_QSA_FA3_SPARSE_ATTN"], "0")
+            variant = standalone["variants"]["w8a8_810e"]
+            variant["topology"].update(kind="multi_node", nodes=2)
+            variant["extra_args"] = [
+                "--tp-size",
+                "32",
+                "--attn-dp-size",
+                "2",
+            ]
+            path.write_text(yaml.safe_dump(standalone))
+            prefill = resolve_recipe(path, variant="w8a8_810e")
+            self.assertEqual((prefill["nodes"], prefill["devices_per_node"]), (2, 16))
+            self.assertEqual((prefill["tp_size"], prefill["attn_dp_size"]), (32, 2))
+            self.assertNotIn("--disaggregation-mode", prefill["flags"])
 
-    def test_qwen4_checkpoint_and_prefill(self):
-        path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml"
-        with self.assertRaisesRegex(ValidationError, "requires local asset mapping"):
-            resolve_recipe(path)
+    def test_required_local_assets_for_default_and_quantized_variants(self):
+        doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/fixture/legacy.yaml")
         with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "local.yaml"
             mapping = Path(tmp) / "assets.yaml"
-            mapping.write_text("qwen4-35b-a3b-mxfp4-fp8: /models/local\n")
-            local = resolve_recipe(path, assets_map_path=mapping)
-            self.assertEqual(local["resolved_model"], "/models/local")
-        for variant, preset in (("fp8", "prefill"), ("bf16_810e", "prefill_long")):
-            flags = resolve_recipe(path, variant=variant, preset=preset)["flags"]
-            self.assertNotIn("--speculative-algorithm", flags)
-            self.assertNotIn("--mamba-ssm-dtype", flags)
-            self.assertNotIn("--mamba-radix-cache-strategy", flags)
+            for name, variant in doc["variants"].items():
+                with self.subTest(variant=name):
+                    variant["requires_assets_map"] = True
+                    path.write_text(yaml.safe_dump(doc))
+                    with self.assertRaisesRegex(
+                        ValidationError, "requires local asset mapping"
+                    ):
+                        resolve_recipe(path, variant=name)
+                    asset = variant.get("assets", doc["ppu"]["assets"])["model"]
+                    mapping.write_text(yaml.safe_dump({asset: "/models/local"}))
+                    plan = resolve_recipe(path, variant=name, assets_map_path=mapping)
+                    self.assertEqual(plan["resolved_model"], "/models/local")
 
     def test_authoring_guide_and_catalog_render_stay_in_sync(self):
         self.assertTrue(DEFAULT_AUTHORING_DOC.is_file())
@@ -4992,10 +4727,8 @@ class PresetCatalogContractTest(unittest.TestCase):
         _, catalog_section = matrix.split(
             "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
         )
-        self.assertIn("`Qwen3.8-27B.yaml`", catalog_section)
-        self.assertIn("`zhenwu_810e` / 2 / `single_node`", catalog_section)
-        self.assertIn("`fp8` (`fp8`)", catalog_section)
-        self.assertIn("`bf16_810e` (`bf16`)", catalog_section)
+        for path in (FIXTURE_ROOT / "test/ppu/recipes").rglob("*.yaml"):
+            self.assertIn(f"`{path.name}`", catalog_section)
         self.assertIn("`multi_node_ep` (4x8)", catalog_section)
         self.assertIn("`pd_disagg` (prefill)", catalog_section)
         self.assertIn("`pd_disagg` (decode)", catalog_section)
@@ -5003,13 +4736,12 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertNotIn("`default` (baseline)", catalog_section)
         self.assertNotIn("| `fast_sanity` |", catalog_section)
         self.assertNotIn("| `model_sanity` |", catalog_section)
-        self.assertEqual(ppu_recipe_main(["render-matrix", "--check"]), 0)
 
     def test_rejects_ci_tier_names_as_preset_slots(self):
         self.assertTrue(
             {"fast_sanity", "model_sanity"}.isdisjoint(ALLOWED_PRESET_SLOTS)
         )
-        base = _load_yaml(REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+        base = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml")
         for bad_slot in ("fast_sanity", "model_sanity"):
             doc = copy.deepcopy(base)
             doc["presets"] = {bad_slot: {"args": ["--mem-fraction-static", "0.85"]}}
@@ -5023,10 +4755,10 @@ class PresetCatalogContractTest(unittest.TestCase):
             root = Path(tmp)
             base_dir = root / "base"
             head_dir = root / "head"
-            shutil.copytree(REPO_ROOT / "test/ppu", base_dir / "test/ppu")
-            shutil.copytree(REPO_ROOT / "test/ppu", head_dir / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", base_dir / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", head_dir / "test/ppu")
 
-            base_rec_path = base_dir / "test/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            base_rec_path = base_dir / "test/ppu/recipes/fixture/legacy.yaml"
             base_rec = _load_yaml(base_rec_path)
             w8a8_args = list(base_rec["variants"]["w8a8_810e"]["extra_args"])
             self.assertEqual(w8a8_args[-1], "--cuda-graph-backend-prefill=disabled")
@@ -5043,7 +4775,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             )
 
             base_pol_path = (
-                base_dir / "test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"
+                base_dir / "test/ppu/policy/models/fixture-legacy-810e-w8a8.yaml"
             )
             base_pol = _load_yaml(base_pol_path)
             base_pol["tiers"]["fast_sanity"]["preset"] = "fast_sanity"
@@ -5060,17 +4792,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             )
             self.assertNotIn("<unresolved:", diff_md)
             self.assertNotIn("`invalid`", diff_md)
-            self.assertNotIn(
-                "MiniMax-M3.yaml (default, zhenwu_m890, baseline)", diff_md
-            )
-            self.assertNotIn("policy:minimax-m3-810e-w8a8", diff_md)
-            self.assertIn(
-                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, fast_sanity)", diff_md
-            )
-            self.assertIn(
-                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, model_sanity)", diff_md
-            )
-            self.assertIn("MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, baseline)", diff_md)
+            self.assertNotIn("legacy.yaml (default, zhenwu_m890, baseline)", diff_md)
+            self.assertNotIn("policy:fixture-legacy-810e-w8a8", diff_md)
+            self.assertIn("legacy.yaml (w8a8_810e, zhenwu_810e, fast_sanity)", diff_md)
+            self.assertIn("legacy.yaml (w8a8_810e, zhenwu_810e, model_sanity)", diff_md)
+            self.assertIn("legacy.yaml (w8a8_810e, zhenwu_810e, baseline)", diff_md)
 
             bad_head = root / "bad_head"
             shutil.copytree(base_dir / "test/ppu", bad_head / "test/ppu")
@@ -5083,62 +4809,42 @@ class PresetCatalogContractTest(unittest.TestCase):
                     only_when_changed=False,
                 )
 
-    def test_glm53_short_prefill_timeouts_by_precision(self):
-        root = REPO_ROOT / "test/ppu/recipes/zai-org"
-        fp8 = resolve_recipe(root / "GLM-5.3-fp8.yaml", variant="fp8_prefill_short_tp8")
-        mxfp4 = resolve_recipe(root / "GLM-5.3.yaml", preset="prefill")
-        for config, timeout in ((fp8, "3600"), (mxfp4, "24000")):
-            flags = config["flags"]
-            for flag in ("--dist-timeout", "--watchdog-timeout"):
-                self.assertEqual(flags[flags.index(flag) + 1], timeout)
-
-    def test_step5_only_mxfp4_decode_benchmark_simulates_acceptance(self):
-        path = REPO_ROOT / "test/ppu/recipes/step-fun/step-5-preview.yaml"
+    def test_preset_flags_and_environment_do_not_leak_to_siblings(self):
+        doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
         simulated = {
             "SGLANG_SIMULATE_ACC_LEN": "2.76",
             "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
             "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token",
         }
-        benchmark = resolve_recipe(path, preset="decode")
-        self.assertLessEqual(simulated.items(), benchmark["server_env"].items())
-        for entry in iter_recipe_catalog_entries(path):
-            if (entry["variant"], entry["preset"]) != ("default", "decode"):
-                self.assertTrue(
-                    simulated.keys().isdisjoint(entry["resolved"]["server_env"])
+        doc["presets"]["decode_ep"]["env"] = simulated
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "presets.yaml"
+            path.write_text(yaml.safe_dump(doc))
+            for entry in iter_recipe_catalog_entries(path):
+                plan = entry["resolved"]
+                if entry["preset"] == "decode_ep":
+                    self.assertLessEqual(simulated.items(), plan["server_env"].items())
+                else:
+                    self.assertTrue(simulated.keys().isdisjoint(plan["server_env"]))
+                flags = plan["flags"]
+                self.assertEqual(flags.count("--watchdog-timeout"), 1)
+                self.assertEqual(
+                    flags[flags.index("--watchdog-timeout") + 1],
+                    "24000" if entry["preset"] == "prefill" else "3600",
                 )
 
-    def test_kimi_k3_deepep_limits_by_role(self):
-        root = REPO_ROOT / "test/ppu/recipes/moonshotai"
-        for filename, role in (
-            ("Kimi-K3-pd-mxfp4.yaml", "pd_prefill"),
-            ("Kimi-K3-pd-w4a16.yaml", "pd_decode"),
-        ):
-            for entry in iter_recipe_catalog_entries(root / filename):
-                preset = entry["preset"]
-                env = entry["resolved"]["server_env"]
-                self.assertEqual(
-                    env.get("DEEPEP_NUM_MAX_ICN_PEERS"),
-                    "16" if preset == role else None,
-                )
-                self.assertEqual(
-                    env.get("DEEPEP_COMBINE_TOKEN_BALANCED"),
-                    "1" if preset == role == "pd_decode" else None,
-                )
-
-    def test_glm53_reference_exemplar_expands_all_variants_and_presets(self):
-        glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+    def test_catalog_expands_only_compatible_variants_and_presets(self):
+        glm_path = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        doc = _load_yaml(glm_path)
         entries = iter_recipe_catalog_entries(glm_path)
+        expected = []
+        for name, variant in doc["variants"].items():
+            expected.append((name, None, variant["hardware"]))
+            for preset, definition in doc["presets"].items():
+                if name in definition["variants"]:
+                    expected.append((name, preset, variant["hardware"]))
         self.assertEqual(
-            [(e["variant"], e["preset"], e["hardware"]) for e in entries],
-            [
-                ("default", None, "zhenwu_m890"),
-                ("default", "prefill", "zhenwu_m890"),
-                ("default", "decode_ep", "zhenwu_m890"),
-                ("default", "pd_prefill", "zhenwu_m890"),
-                ("default", "pd_decode", "zhenwu_m890"),
-                ("fp8", None, "zhenwu_m890"),
-                ("w8a8_810e", None, "zhenwu_810e"),
-            ],
+            [(e["variant"], e["preset"], e["hardware"]) for e in entries], expected
         )
         report = validate_paths(
             [glm_path],
@@ -5148,35 +4854,20 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertTrue(report["parser_checked"])
         self.assertEqual(report["checked_combinations"], len(entries))
 
-        fp8 = resolve_recipe(glm_path, variant="fp8")
-        self.assertEqual(fp8["hardware"], "zhenwu_m890")
-        self.assertEqual(fp8["ppu_count"], 8)
-        self.assertEqual(
-            fp8["hf_model_id"],
-            "T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken",
-        )
-        self.assertEqual(fp8["golden_model_key"], "glm_5_3_fp8")
-        self.assertEqual(fp8["served_name"], "glm-5.3-fp8")
-        self.assertEqual(
-            fp8["enabled_features"], ["tool_calling", "reasoning", "spec_decoding"]
-        )
-
-        w8a8_810e = resolve_recipe(glm_path, variant="w8a8_810e")
-        self.assertEqual(w8a8_810e["hardware"], "zhenwu_810e")
-        self.assertEqual(w8a8_810e["ppu_count"], 16)
-        self.assertEqual(
-            w8a8_810e["topology"],
-            {"kind": "single_node", "nodes": 1, "devices_per_node": 16},
-        )
-        self.assertEqual(
-            w8a8_810e["hf_model_id"],
-            "T-HEAD/GLM-5.3-Quant-W-INT8-PerChannel-A-INT8-PerToken",
-        )
-        self.assertEqual(w8a8_810e["golden_model_key"], "glm_5_3_w8a8_810e")
-        mem_frac = float(
-            w8a8_810e["flags"][w8a8_810e["flags"].index("--mem-fraction-static") + 1]
-        )
-        self.assertEqual(mem_frac, 0.9)
+        for name, variant in doc["variants"].items():
+            with self.subTest(variant=name):
+                resolved = resolve_recipe(glm_path, variant=name)
+                expected_identity = {**doc["ppu"], **variant}
+                for key in (
+                    "hf_model_id",
+                    "golden_model_key",
+                    "served_name",
+                    "topology",
+                ):
+                    self.assertEqual(resolved[key], expected_identity[key])
+                self.assertEqual(
+                    resolved["enabled_features"], doc["ppu"]["default_features"]
+                )
 
         # Missing or empty variants on sglang recipes must fail closed.
         glm_doc = _load_yaml(glm_path)
@@ -5193,7 +4884,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 validate_serving_recipe_structure(bad, context="bad_variants")
 
     def test_hardware_precision_binding_and_portable_bf16(self):
-        qwen_path = REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+        qwen_path = FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml"
         qwen_doc = _load_yaml(qwen_path)
         qwen_entries = iter_recipe_catalog_entries(qwen_path, qwen_doc)
         self.assertEqual(
@@ -5206,8 +4897,8 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
-            (root / "test/ppu/policy/models/qwen3.8-27b-810e-bf16.yaml").unlink(
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
+            (root / "test/ppu/policy/models/fixture-loader-810e-bf16.yaml").unlink(
                 missing_ok=True
             )
             small_bf16 = copy.deepcopy(qwen_doc)
@@ -5230,7 +4921,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "args": ["--chunked-prefill-size", "2048"],
                 },
             }
-            rec_path = root / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+            rec_path = root / "test/ppu/recipes/fixture/loader.yaml"
             rec_path.write_text(yaml.safe_dump(small_bf16, sort_keys=False))
 
             with (
@@ -5247,14 +4938,14 @@ class PresetCatalogContractTest(unittest.TestCase):
                 self.assertEqual(decode_810e["hardware"], "zhenwu_810e")
                 self.assertIn("--max-running-requests", decode_810e["flags"])
 
-                pol_path = root / "test/ppu/policy/models/qwen3.8-27b.yaml"
+                pol_path = root / "test/ppu/policy/models/fixture-loader.yaml"
                 pol_810e = _load_yaml(pol_path)
                 pol_810e["tiers"].pop("light_perf", None)
                 pol_path.write_text(yaml.safe_dump(pol_810e, sort_keys=False))
                 pol_810e["hardware"] = "zhenwu_810e"
                 pol_810e["tiers"]["fast_sanity"]["preset"] = "decode"
                 pol_810e["tiers"]["fast_sanity"]["pr_default"] = False
-                (root / "test/ppu/policy/models/qwen3.8-27b-810e.yaml").write_text(
+                (root / "test/ppu/policy/models/fixture-loader-810e.yaml").write_text(
                     yaml.safe_dump(pol_810e, sort_keys=False)
                 )
                 validate_policy_structure(pol_810e, context="pol_810e", base_dir=root)
@@ -5264,12 +4955,12 @@ class PresetCatalogContractTest(unittest.TestCase):
                         "include"
                     ]
                 }
-                self.assertIn("qwen3.8-27b", selected)
-                self.assertNotIn("qwen3.8-27b-810e", selected)
+                self.assertIn("fixture-loader", selected)
+                self.assertNotIn("fixture-loader-810e", selected)
                 with self.assertRaisesRegex(
                     ValueError, "targets hardware 'zhenwu_810e'"
                 ):
-                    select("fast_sanity", "qwen3.8-27b-810e", hardware="zhenwu_m890")
+                    select("fast_sanity", "fixture-loader-810e", hardware="zhenwu_m890")
 
             # Cross-binding M890 with int8 or 810E with mxfp4/fp8 must fail closed.
             for hw, bad_prec in (
@@ -5296,12 +4987,12 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_policy_model_id_spoofing_variant_selection_and_shared_stage_presets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
             with (
                 patch("ppu_recipe.REPO_ROOT", root),
                 patch("recipe_select.REPO_ROOT", root),
             ):
-                spoof = _load_yaml(root / "test/ppu/policy/models/qwen3.8-27b.yaml")
+                spoof = _load_yaml(root / "test/ppu/policy/models/fixture-loader.yaml")
                 spoof["model_id"] = "zai-org/GLM-5.3"
                 spoof_path = root / "test/ppu/policy/models/spoof-qwen.yaml"
                 spoof_path.write_text(yaml.safe_dump(spoof, sort_keys=False))
@@ -5335,7 +5026,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
                 # Shared-server model_sanity stages must agree on preset.
                 bad_ms = _load_yaml(
-                    root / "test/ppu/policy/models/qwen3.8-flash-next-810e-w8a8.yaml"
+                    root / "test/ppu/policy/models/fixture-server-810e-w8a8.yaml"
                 )
                 shared = bad_ms["tiers"]["model_sanity"]
                 self.assertEqual(shared["preset"], "dp_ep_low_latency")
@@ -5346,7 +5037,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     validate_policy_structure(bad_ms, context="bad_ms", base_dir=root)
 
     def test_recipe_boundary_and_redaction_counterexamples(self):
-        base = _load_yaml(REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+        base = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml")
 
         for bad_args, pattern in (
             (["--disable-radix-cache"], "framework runner owns --disable-radix-cache"),
@@ -5391,7 +5082,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     validate_serving_recipe_structure(doc, context="bad_env")
 
     def test_sglang_multinode_ep_and_parallelism_invariants(self):
-        glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        glm_path = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         glm_doc = _load_yaml(glm_path)
 
         test_ip_a = ".".join(("198", "51", "100", "10"))
@@ -5471,7 +5162,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             validate_serving_recipe_structure(bad_dp, context="bad_dp_attn_dp")
 
     def test_sglang_mooncake_pd_disagg_and_pr397_1p1d_shape(self):
-        glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        glm_path = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         glm_doc = _load_yaml(glm_path)
 
         # 1. Non-default Mooncake endpoint substitution on GLM-5.3 pd_prefill / pd_decode.
@@ -5508,7 +5199,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertNotIn("--disaggregation-bootstrap-port", d_flags)
 
         # 2. Positive control for PR #397 migration shape: MiniMax-M3 4P + 4D 1P1D.
-        dsv41_doc = _load_yaml(REPO_ROOT / "test/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml")
+        dsv41_doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/fixture/legacy.yaml")
         dsv41_1p1d = copy.deepcopy(dsv41_doc)
         dsv41_1p1d["variants"] = {"default": dsv41_1p1d["variants"]["default"]}
         dsv41_1p1d["presets"] = {
@@ -5629,7 +5320,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         original = select("fast_sanity", "", hardware="zhenwu_m890")["include"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
             base_pol = _load_yaml(root / "test/ppu/policy/models/glm-5.3.yaml")
             base_pol["tiers"] = {"fast_sanity": base_pol["tiers"]["fast_sanity"]}
 
@@ -5763,7 +5454,7 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_runner_binds_effective_variant_checkpoint_assets_and_revision(self):
         rev_mxfp4 = "a" * 40
         rev_fp8 = "b" * 40
-        base_glm = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        base_glm = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
         mxfp4_id = base_glm["ppu"]["hf_model_id"]
         fp8_id = base_glm["variants"]["fp8"]["hf_model_id"]
         mxfp4_asset = base_glm["ppu"]["assets"]["model"]
@@ -5791,7 +5482,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 root = Path(tmp)
-                shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+                shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
                 cache_root = root / "hf_cache"
                 snap_mxfp4 = _make_snapshot(cache_root, mxfp4_id, rev_mxfp4)
                 snap_fp8 = _make_snapshot(cache_root, fp8_id, rev_fp8)
@@ -5929,7 +5620,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                             run(pol_path, "fast_sanity", 1.0)
 
     def test_exact_topology_placeholder_identity_and_per_gpu_ib_map(self):
-        glm_doc = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        glm_doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
 
         # 1. --node-rank "{node_rank}0" or prefixed rank must fail closed.
         for bad_rank in ("{node_rank}0", "0{node_rank}", "rank-{node_rank}"):
@@ -5944,7 +5635,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         # 2. Multi-node rank substitution preserves exact identity for all ranks 0..3.
         ep_resolved = resolve_recipe(
-            REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml", preset="decode_ep"
+            FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml", preset="decode_ep"
         )
         for expected_rank in range(4):
             sub_flags, _ = substitute_validation_placeholders(
@@ -6020,9 +5711,9 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         rev_mxfp4 = "c" * 40
         rev_fp8 = "b" * 40
-        base_glm = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        base_glm = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
         base_dsv4 = _load_yaml(
-            REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+            FIXTURE_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
         )
         mxfp4_id = base_glm["ppu"]["hf_model_id"]
         fp8_id = base_glm["variants"]["fp8"]["hf_model_id"]
@@ -6055,7 +5746,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             retained.chmod(0o700)
             scripts = workspace / "scripts/ci/ppu"
             shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
-            shutil.copytree(REPO_ROOT / "test/ppu", workspace / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", workspace / "test/ppu")
 
             for repo_id, rev in ((mxfp4_id, rev_mxfp4), (fp8_id, rev_fp8)):
                 repo_dir = cache_root / f"models--{repo_id.replace('/', '--')}"
@@ -6268,7 +5959,7 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_review_regressions_canonical_topology_pd_pairs_rank_ranges_and_digests(
         self,
     ):
-        glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        glm_path = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         glm_doc = _load_yaml(glm_path)
 
         # 1. Canonical preset -> topology mapping (decode_ep must not inherit single_node).
@@ -6323,7 +6014,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         # Non-DSA models still reject raw or omitted page-size mismatches.
         dsv4_doc = _load_yaml(
-            REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+            FIXTURE_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
         )
         non_dsa_pd = copy.deepcopy(dsv4_doc)
         non_dsa_pd["variants"] = {"default": non_dsa_pd["variants"]["default"]}
@@ -6475,7 +6166,7 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_audit_regressions_gpu_placement_pd_geometry_pp_spec_moe_dp_and_credentials(
         self,
     ):
-        glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+        glm_path = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         glm_doc = _load_yaml(glm_path)
 
         # 1. Co-located 4P+4D GPU placement: GPUs 4..7 IB map passes; 0..3 IB map fails;
@@ -6532,7 +6223,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
             rec_file = root / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
             pol_file = root / "test/ppu/policy/models/glm-5.3.yaml"
             rec_doc = _load_yaml(rec_file)
@@ -6891,7 +6582,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+                shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
                 rec_file = root / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
                 rec_doc = _load_yaml(rec_file)
                 rec_doc["variants"]["fp8"]["extra_args"].extend(end_to_end_flag)
@@ -6955,7 +6646,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         # 6a. PD Decode DCP architecture classification strictly from bound variant checkpoint.
         dsv4_doc = _load_yaml(
-            REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+            FIXTURE_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
         )
         dsv_dcp = copy.deepcopy(dsv4_doc)
         dsv_dcp["variants"] = {"default": dsv_dcp["variants"]["default"]}
@@ -7000,7 +6691,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         # Same Qwen/Qwen3.8-27B checkpoint under BOTH original logical name AND logical MLA alias
         # (even with --attention-backend flashmla): DCP2 rejected, DCP1 accepted.
-        qwen_doc = _load_yaml(REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+        qwen_doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml")
         self.assertFalse(
             _is_mla_model(
                 "moonshotai/Kimi-K3",
@@ -7249,14 +6940,14 @@ class PresetCatalogContractTest(unittest.TestCase):
         #     step=1 positive control and out-of-bounds/duplicate/strided/width/PD/multi-node rejections.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
             results_dir = root / "artifacts/results"
             results_dir.mkdir(parents=True)
             model_mount = root / "mounted-model"
             model_mount.mkdir(parents=True)
 
-            qwen_rec_file = root / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
-            qwen_pol_file = root / "test/ppu/policy/models/qwen3.8-27b.yaml"
+            qwen_rec_file = root / "test/ppu/recipes/fixture/loader.yaml"
+            qwen_pol_file = root / "test/ppu/policy/models/fixture-loader.yaml"
             orig_qwen_rec = _load_yaml(qwen_rec_file)
 
             @contextlib.contextmanager
@@ -7332,16 +7023,16 @@ class PresetCatalogContractTest(unittest.TestCase):
                         ]
                         self.assertEqual(resolved_pp["launched_gpu_ids"], runtime_gpus)
                     self.assertEqual(
-                        resolve_launched_gpu_ids(resolved_pp, context="qwen3.8-27b"),
+                        resolve_launched_gpu_ids(resolved_pp, context="fixture-loader"),
                         [0, 1],
                     )
                     self.assertEqual(cluster_width(qwen_pol_file, "fast_sanity"), 2)
                     self.assertEqual(
-                        select("fast_sanity", "qwen3.8-27b"),
-                        {"include": [{"model": "qwen3.8-27b", "ppu_count": 2}]},
+                        select("fast_sanity", "fixture-loader"),
+                        {"include": [{"model": "fixture-loader", "ppu_count": 2}]},
                     )
                     self.assertIn(
-                        {"model": "qwen3.8-27b", "ppu_count": 2},
+                        {"model": "fixture-loader", "ppu_count": 2},
                         select("fast_sanity", "")["include"],
                     )
                     run_out = run(qwen_pol_file, "fast_sanity", 0.0)
@@ -7420,9 +7111,9 @@ class PresetCatalogContractTest(unittest.TestCase):
                 auto_models = [
                     item["model"] for item in select("fast_sanity", "")["include"]
                 ]
-                self.assertNotIn("qwen3.8-27b", auto_models)
+                self.assertNotIn("fixture-loader", auto_models)
                 with self.assertRaisesRegex(ValueError, "unsupported cluster topology"):
-                    select("fast_sanity", "qwen3.8-27b")
+                    select("fast_sanity", "fixture-loader")
                 with self.assertRaisesRegex(
                     ValueError, "incorrect recipe identity or device width"
                 ):
@@ -7464,7 +7155,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     mock_srv.assert_not_called()
 
     def test_multivariant_isolation_guard_and_allow_shared_fields(self):
-        glm_doc = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        glm_doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
         validate_serving_recipe_structure(glm_doc, context="glm_control")
 
         # 1. Silent inheritance (omitting any isolated field on a non-default variant) fails closed.
@@ -7582,7 +7273,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             )
 
     def test_multivariant_assets_map_runtime_collision_isolation(self):
-        glm_doc = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        glm_doc = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             rec_path = tmp_dir / "GLM-5.3.yaml"
@@ -7698,12 +7389,12 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_stray_serving_recipe_scan_blocks_wild_copies_and_allows_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
             (root / "configs").mkdir()
             (root / "configs/other.yaml").write_text(
                 "schema_version: custom/v1\nfoo: bar\n", encoding="utf-8"
             )
-            valid_recipe = (root / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+            valid_recipe = (root / "test/ppu/recipes/fixture/loader.yaml").read_text(
                 encoding="utf-8"
             )
             escaped_recipe = valid_recipe.replace(
@@ -7735,7 +7426,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                         0,
                     )
 
-                stray = root / "test/ppu/candidate_case/light_perf/Qwen3.8-27B.yaml"
+                stray = root / "test/ppu/candidate_case/light_perf/loader.yaml"
                 stray.parent.mkdir(parents=True)
                 stray.write_text(valid_recipe, encoding="utf-8")
                 err_all = io.StringIO()
@@ -7751,8 +7442,8 @@ class PresetCatalogContractTest(unittest.TestCase):
 
                 for rel, body in (
                     ("configs/multi.yml", "---\nfoo: 1\n---\n" + valid_recipe),
-                    ("test/ppu/recipes/Qwen/Stray.yml", valid_recipe),
-                    ("test/ppu/recipes/Qwen/.hidden.yaml", escaped_recipe),
+                    ("test/ppu/recipes/fixture/Stray.yml", valid_recipe),
+                    ("test/ppu/recipes/fixture/.hidden.yaml", escaped_recipe),
                     (
                         "configs/tag_unescaped.yml",
                         "---\nref: !Ref CommonSetting\n---\n" + quoted_unescaped,
@@ -7798,8 +7489,8 @@ class PresetCatalogContractTest(unittest.TestCase):
             root = Path(tmp)
             base_dir = root / "base"
             head_dir = root / "head"
-            shutil.copytree(REPO_ROOT / "test/ppu", base_dir / "test/ppu")
-            shutil.copytree(REPO_ROOT / "test/ppu", head_dir / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", base_dir / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", head_dir / "test/ppu")
 
             self.assertEqual(
                 render_resolved_diff_markdown(
@@ -7811,7 +7502,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "",
             )
 
-            qwen_head = head_dir / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+            qwen_head = head_dir / "test/ppu/recipes/fixture/loader.yaml"
             qwen_doc = _load_yaml(qwen_head)
             qwen_doc["ppu"]["topology"]["devices_per_node"] = 4
             qwen_doc["ppu"]["external_env"] = [
@@ -7833,7 +7524,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             qwen_doc["model"]["base_env"] = {"SGLANG_NSA_DUAL_STREAM": "1"}
             qwen_head.write_text(yaml.safe_dump(qwen_doc, sort_keys=False))
 
-            qwen_pol_head = head_dir / "test/ppu/policy/models/qwen3.8-27b.yaml"
+            qwen_pol_head = head_dir / "test/ppu/policy/models/fixture-loader.yaml"
             qwen_pol_doc = _load_yaml(qwen_pol_head)
             glm_pol_doc = _load_yaml(head_dir / "test/ppu/policy/models/glm-5.3.yaml")
             qwen_pol_doc["accuracy_gate"] = copy.deepcopy(glm_pol_doc["accuracy_gate"])
@@ -7849,7 +7540,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 include_signoff_hint=True,
             )
             self.assertIn("## Resolved Command Diff (base -> head)", diff_md)
-            self.assertIn("test/ppu/recipes/Qwen/Qwen3.8-27B.yaml", diff_md)
+            self.assertIn("test/ppu/recipes/fixture/loader.yaml", diff_md)
             self.assertIn("--tp-size 1", diff_md)
             self.assertIn("--tp-size 4", diff_md)
             self.assertIn("+ SGLANG_NSA_DUAL_STREAM=1", diff_md)
@@ -7857,7 +7548,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             self.assertIn("### Model Recipe Sign-off Checklist", diff_md)
 
             meta_head = root / "meta_head"
-            shutil.copytree(REPO_ROOT / "test/ppu", meta_head / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", meta_head / "test/ppu")
             glm_meta = meta_head / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
             glm_doc = _load_yaml(glm_meta)
             raw_notes = glm_doc.get("notes", "")
@@ -7873,7 +7564,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             self.assertIn("_No resolved argv, env, or tier changes", meta_md)
 
             git_repo = root / "git_repo"
-            shutil.copytree(REPO_ROOT / "test/ppu", git_repo / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", git_repo / "test/ppu")
             subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
             subprocess.run(
                 ["git", "config", "user.name", "Test"], cwd=git_repo, check=True
@@ -7892,7 +7583,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             base_sha = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=git_repo, text=True
             ).strip()
-            shutil.copy2(qwen_head, git_repo / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+            shutil.copy2(qwen_head, git_repo / "test/ppu/recipes/fixture/loader.yaml")
             cli_md = render_resolved_diff_markdown(
                 base_ref=base_sha,
                 repo_root=git_repo,
@@ -7929,10 +7620,10 @@ class PresetCatalogContractTest(unittest.TestCase):
             self.assertEqual(_md_code("a``b"), "``` a``b ```")
 
             leak_base = root / "leak_base"
-            shutil.copytree(REPO_ROOT / "test/ppu", leak_base / "test/ppu")
-            qwen_leak = leak_base / "test/ppu/recipes/Qwen/10.24.3.8.yaml"
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", leak_base / "test/ppu")
+            qwen_leak = leak_base / "test/ppu/recipes/fixture/10.24.3.8.yaml"
             qwen_leak.write_text(
-                (leak_base / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+                (leak_base / "test/ppu/recipes/fixture/loader.yaml").read_text(
                     encoding="utf-8"
                 ),
                 encoding="utf-8",
@@ -7946,7 +7637,9 @@ class PresetCatalogContractTest(unittest.TestCase):
             self.assertNotIn("10.24.3.8", str(ctx.exception))
 
             fake_cred = "ghp_REVIEW_ONLY_12345678"
-            cred_rec = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+            cred_rec = _load_yaml(
+                FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
+            )
             cred_rec["ppu"]["served_name"] = fake_cred
             cred_rec["variants"]["default"]["served_name"] = fake_cred
             cred_rec["variants"]["fp8"]["served_name"] = fake_cred
@@ -7955,7 +7648,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             self.assertNotIn(fake_cred, str(cred_ctx.exception))
 
             cred_cli = root / "cred_cli"
-            shutil.copytree(REPO_ROOT / "test/ppu", cred_cli / "test/ppu")
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", cred_cli / "test/ppu")
             cred_rec_path = cred_cli / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
             cred_rec_path.write_text(yaml.safe_dump(cred_rec, sort_keys=False))
             proc = subprocess.run(
@@ -7979,9 +7672,9 @@ class PresetCatalogContractTest(unittest.TestCase):
             # must not trigger OverflowError or false-positive stray detection.
             with tempfile.TemporaryDirectory() as stray_tmp:
                 stray_root = Path(stray_tmp).resolve()
-                (stray_root / "test/ppu/recipes/Qwen").mkdir(parents=True)
-                (stray_root / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
-                    (REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml").read_text(
+                (stray_root / "test/ppu/recipes/fixture").mkdir(parents=True)
+                (stray_root / "test/ppu/recipes/fixture/loader.yaml").write_text(
+                    (FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml").read_text(
                         encoding="utf-8"
                     ),
                     encoding="utf-8",
@@ -8001,7 +7694,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             # be completely redacted (zero leaked suffix), and plaintext auth flags/tokens
             # must be rejected before diff/validation output.
             long_pat = "github_pat_" + ("11ABCDEF_" * 9 + "XYZ9")
-            sib_rec = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+            sib_rec = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
             sib_rec["variants"][long_pat] = copy.deepcopy(sib_rec["variants"]["fp8"])
             sib_rec["variants"][long_pat]["served_name"] = sib_rec["variants"]["fp8"][
                 "served_name"
@@ -8014,7 +7707,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             sk_token = "sk-proj-REVIEW_ONLY_12345678901234567890"
             for flag_pair in (["--api-key", sk_token], [f"--api-key={sk_token}"]):
                 auth_rec = _load_yaml(
-                    REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+                    FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml"
                 )
                 auth_rec["model"]["base_args"] = [
                     *auth_rec["model"]["base_args"],
@@ -8030,8 +7723,8 @@ class PresetCatalogContractTest(unittest.TestCase):
             # never leaking the credential or env secret. Direct diff redaction gate also
             # blocks plaintext --api-key / sk- / Bearer strings.
             auth_base = root / "auth_base"
-            shutil.copytree(REPO_ROOT / "test/ppu", auth_base / "test/ppu")
-            qwen_auth = auth_base / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", auth_base / "test/ppu")
+            qwen_auth = auth_base / "test/ppu/recipes/fixture/loader.yaml"
             auth_doc = _load_yaml(qwen_auth)
             auth_doc["model"]["base_args"].extend(["--api-key", sk_token])
             qwen_auth.write_text(
@@ -8080,7 +7773,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 [f"--service-token={admin_cred}"],
             ):
                 sec_rec = _load_yaml(
-                    REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+                    FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml"
                 )
                 sec_rec["model"]["base_args"] = [
                     *sec_rec["model"]["base_args"],
@@ -8096,7 +7789,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 self.assertTrue(_scan_text(joined, context="secret_scan"), secret_flags)
                 self.assertNotIn(admin_cred, _redact_error_text(joined))
 
-            env_rec = _load_yaml(REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+            env_rec = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml")
             env_rec["model"]["base_env"] = {"SGLANG_ADMIN_API_KEY": admin_cred}
             with self.assertRaisesRegex(
                 ValidationError, "credential/secret env|credential env var"
@@ -8108,8 +7801,8 @@ class PresetCatalogContractTest(unittest.TestCase):
             )
 
             admin_base = root / "admin_base"
-            shutil.copytree(REPO_ROOT / "test/ppu", admin_base / "test/ppu")
-            qwen_admin = admin_base / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", admin_base / "test/ppu")
+            qwen_admin = admin_base / "test/ppu/recipes/fixture/loader.yaml"
             admin_doc = _load_yaml(qwen_admin)
             admin_doc["model"]["base_args"].extend(["--admin-api-key", admin_cred])
             qwen_admin.write_text(
@@ -8137,7 +7830,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             # Unclosed-quote YAML parse errors containing SGLANG_ADMIN_API_KEY must be
             # scrubbed cleanly across both Python API (_load_yaml) and validate CLI stderr,
             # and historical SGLANG_TOKEN / MC_ACCESS_TOKEN in base snapshots must not leak.
-            bad_yaml_path = admin_base / "test/ppu/recipes/Qwen/BrokenSecret.yaml"
+            bad_yaml_path = admin_base / "test/ppu/recipes/fixture/BrokenSecret.yaml"
             bad_yaml_path.write_text(
                 f'model:\n  base_env:\n    SGLANG_ADMIN_API_KEY: "{admin_cred}\n',
                 encoding="utf-8",
@@ -8162,8 +7855,8 @@ class PresetCatalogContractTest(unittest.TestCase):
             self.assertNotIn(admin_cred, broken_cli.stdout + broken_cli.stderr)
 
             token_base = root / "token_base"
-            shutil.copytree(REPO_ROOT / "test/ppu", token_base / "test/ppu")
-            qwen_tok = token_base / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", token_base / "test/ppu")
+            qwen_tok = token_base / "test/ppu/recipes/fixture/loader.yaml"
             tok_doc = _load_yaml(qwen_tok)
             tok_doc["model"]["base_env"] = {"SGLANG_TOKEN": admin_cred}
             qwen_tok.write_text(
@@ -8207,7 +7900,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ["--speculative-num-draft-tokens", "3"],
             ):
                 safe_rec = _load_yaml(
-                    REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+                    FIXTURE_ROOT / "test/ppu/recipes/fixture/loader.yaml"
                 )
                 safe_rec["model"]["base_args"] = [
                     *safe_rec["model"]["base_args"],
@@ -8221,7 +7914,7 @@ class PresetCatalogContractTest(unittest.TestCase):
     def test_runner_allows_variant_with_shared_tokenizer_asset(self):
         rev_mxfp4 = "a" * 40
         rev_fp8 = "b" * 40
-        base_glm = _load_yaml(REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
+        base_glm = _load_yaml(FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml")
         mxfp4_id = base_glm["ppu"]["hf_model_id"]
         fp8_id = base_glm["variants"]["fp8"]["hf_model_id"]
         mxfp4_asset = base_glm["ppu"]["assets"]["model"]
@@ -8249,7 +7942,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 root = Path(tmp)
-                shutil.copytree(REPO_ROOT / "test/ppu", root / "test/ppu")
+                shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
                 cache_root = root / "hf_cache"
                 snap_mxfp4 = _make_snapshot(cache_root, mxfp4_id, rev_mxfp4)
                 snap_fp8 = _make_snapshot(cache_root, fp8_id, rev_fp8)
@@ -8390,22 +8083,20 @@ class PresetCatalogContractTest(unittest.TestCase):
         by_policy = select(
             "fast_sanity",
             "",
-            changed_files=["test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"],
+            changed_files=["test/ppu/policy/models/fixture-legacy-810e-w8a8.yaml"],
         )["include"]
         self.assertIn(
-            {"model": "minimax-m3-810e-w8a8", "ppu_count": 16, "board": "OAM-810E"},
+            {"model": "fixture-legacy-810e-w8a8", "ppu_count": 16, "board": "OAM-810E"},
             by_policy,
         )
         by_golden = select(
             "fast_sanity",
             "",
-            changed_files=[
-                "test/ppu/golden/accuracy_qwen3.8_flash_next_w8a8_810e.json"
-            ],
+            changed_files=["test/ppu/golden/accuracy_shared_int8_810e.json"],
         )["include"]
         self.assertIn(
             {
-                "model": "qwen3.8-flash-next-810e-w8a8",
+                "model": "fixture-server-810e-w8a8",
                 "ppu_count": 4,
                 "board": "OAM-810E",
             },
@@ -8436,13 +8127,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             models = root / "test/ppu/policy/models"
             models.mkdir(parents=True)
             policy = _load_yaml(
-                DEFAULT_POLICY_ROOT / "models/minimax-m3-810e-w8a8.yaml"
+                DEFAULT_POLICY_ROOT / "models/fixture-legacy-810e-w8a8.yaml"
             )
             policy["tiers"] = {"fast_sanity": policy["tiers"]["fast_sanity"]}
             policy["tiers"]["fast_sanity"]["pr_default"] = True
             recipe = root / policy["recipe"]
             recipe.parent.mkdir(parents=True)
-            shutil.copyfile(REPO_ROOT / policy["recipe"], recipe)
+            shutil.copyfile(FIXTURE_ROOT / policy["recipe"], recipe)
             for i in range(MAX_DEFAULT_810E_FAST_SANITY + 1):
                 (models / f"pool-{i}.yaml").write_text(yaml.safe_dump(policy))
             with (
@@ -8470,7 +8161,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         base.pop("layer_override")
         base.update(
             {
-                "model": "qwen3.8-27b-810e-bf16",
+                "model": "fixture-loader-810e-bf16",
                 "tier": "model_sanity",
                 "route": "prebuilt-image",
                 "runtime_versions": {"sglang": "0.5.23", "torch": "2.13.0"},
@@ -8551,7 +8242,9 @@ class PresetCatalogContractTest(unittest.TestCase):
         import recipe_publish as rp_mod
         from recipe_publish import _policy_contract
 
-        for pol_path in sorted((REPO_ROOT / "test/ppu/policy/models").glob("*.yaml")):
+        for pol_path in sorted(
+            (FIXTURE_ROOT / "test/ppu/policy/models").glob("*.yaml")
+        ):
             pol_doc = _load_yaml(pol_path)
             sanity_tier = next(
                 (
@@ -8564,7 +8257,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             if sanity_tier is None:
                 continue
             resolved = resolve_recipe(
-                REPO_ROOT / pol_doc["recipe"],
+                FIXTURE_ROOT / pol_doc["recipe"],
                 policy_path=pol_path,
                 tier=sanity_tier,
             )
@@ -8580,7 +8273,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             )
             if contract["golden_model_key"]:
                 g_rel, g_chip = golden_path_for(resolved)
-                g_file = REPO_ROOT / g_rel
+                g_file = FIXTURE_ROOT / g_rel
                 self.assertEqual(contract["chip"], g_chip, pol_path.name)
                 if g_file.is_file():
                     self.assertEqual(
@@ -8594,7 +8287,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             qroot = Path(tmp)
             qpol_dir = qroot / "test/ppu/policy/models"
-            qrec_dir = qroot / "test/ppu/recipes/Qwen"
+            qrec_dir = qroot / "test/ppu/recipes/fixture"
             qpol_dir.mkdir(parents=True)
             qrec_dir.mkdir(parents=True)
             qpol_path = qpol_dir / "quoted.yaml"
@@ -8603,7 +8296,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "ppu:\n  'golden_model_key': 'qwen3.8_27b_bf16'\nvariants:\n  bf16_810e:\n    precision: bf16\n"
             )
             qpol_path.write_text(
-                '\'hardware\': "zhenwu_810e"\nrecipe: test/ppu/recipes/Qwen/Quoted.yaml\nvariant: "bf16_810e"\n'
+                '\'hardware\': "zhenwu_810e"\nrecipe: test/ppu/recipes/fixture/Quoted.yaml\nvariant: "bf16_810e"\n'
             )
             with patch.object(rp_mod, "MODEL_POLICY_ROOT", qpol_dir):
                 qcontract = rp_mod._policy_contract(qpol_path)
@@ -8617,7 +8310,14 @@ class PresetCatalogContractTest(unittest.TestCase):
             (["--check-board", "deepseek-v4-flash-810e-w8a8", "ZW-M890P"], False),
             (["--check-board", "glm-5.3", "OAM-810E"], False),
         ):
-            proc = subprocess.run([sys.executable, "-B", script, *args], check=False)
+            proc = subprocess.run(
+                [sys.executable, "-B", script, *args],
+                check=False,
+                env={
+                    **os.environ,
+                    "PPU_CI_POLICY_ROOT": str(DEFAULT_POLICY_ROOT / "models"),
+                },
+            )
             self.assertEqual(proc.returncode == 0, ok, args)
 
         with patch.dict(
@@ -8629,7 +8329,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 ValueError, "incorrect recipe board for policy hardware"
             ):
                 run(
-                    REPO_ROOT
+                    FIXTURE_ROOT
                     / "test/ppu/policy/models/deepseek-v4-flash-810e-w8a8.yaml",
                     "model_sanity",
                     0,
@@ -8648,11 +8348,13 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertIn("--changed-files-file", workflow_text)
         self.assertIn("PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}", workflow_text)
 
-    def test_810e_dsv4_nightly_only_and_qwen_probe_isolation(self):
-        dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+    def test_nightly_only_variant_and_probe_isolation(self):
+        dsv4_recipe = (
+            FIXTURE_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+        )
         dsv4_810e_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-810e-w8a8.yaml"
         dsv4_890p_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
-        qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e-bf16.yaml"
+        qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/fixture-loader-810e-bf16.yaml"
 
         dsv4_810e_doc = _load_yaml(dsv4_810e_pol)
         self.assertEqual(sorted(dsv4_810e_doc["tiers"]), ["model_sanity"])
@@ -8688,18 +8390,24 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", nightly_810e["server_env"])
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", fast_890p["server_env"])
 
-        qwen_doc = _load_yaml(qwen_810e_pol)
-        self.assertEqual(
-            qwen_doc["tiers"]["fast_sanity"]["probe"],
-            {
-                "prompt": "Compute 6 * 7 and reply with the integer only.",
-                "max_tokens": 16,
-                "temperature": 1.0,
-                "top_p": 1.0,
-                "top_k": -1,
-                "seed": 42,
-            },
-        )
+        # Changing a probe on one hardware target cannot mutate the shared server
+        # or the other target's policy.
+        other = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
+        before = load_policy(other, tier="fast_sanity")
+        raw = _load_yaml(qwen_810e_pol)
+        raw["tiers"]["fast_sanity"]["probe"]["temperature"] = 0.5
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "custom.yaml"
+            path.write_text(yaml.safe_dump(raw))
+            custom = load_policy(path, tier="fast_sanity")
+            self.assertEqual(
+                custom["tiers"]["fast_sanity"]["probe"]["temperature"], 0.5
+            )
+            self.assertEqual(
+                resolve_test(path, tier="fast_sanity")["argv"],
+                resolve_test(qwen_810e_pol, tier="fast_sanity")["argv"],
+            )
+            self.assertEqual(load_policy(other, tier="fast_sanity"), before)
 
     def test_oam_810e_whole_node_caps_memory_at_1600gi(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -9023,6 +8731,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 cli_env = {
                     "PATH": os.environ["PATH"],
                     "PPU_CI_SOURCE_SHA": pass_recipe["source_sha"],
+                    "PPU_CI_POLICY_ROOT": str(DEFAULT_POLICY_ROOT / "models"),
                     "MODEL_KEY": "glm-5.3",
                     "TIER": "fast_sanity",
                 }
@@ -9351,45 +9060,27 @@ class PresetCatalogContractTest(unittest.TestCase):
 
 
 class MultiNodeRecipeTest(unittest.TestCase):
-    def test_deepseek_v4_pro_multinode_recipe_is_isolated_from_default_fast(
-        self,
-    ):
+    def test_multinode_recipe_is_isolated_from_default_fast(self):
+        from ppu_recipe import resolve_server
         from recipe_select import cluster_topology
 
-        model = "deepseek-v4-pro"
+        model = "fixture-multinode"
         policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
-        resolved = resolve_recipe(recipe, policy_path=policy, tier="fast_sanity")
-        self.assertEqual(resolved["model_id"], "deepseek-ai/DeepSeek-V4-Pro")
-        self.assertEqual(
-            resolved["hf_model_id"],
-            "T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken",
-        )
-        self.assertEqual(resolved["nodes"], 2)
-        self.assertEqual(resolved["devices_per_node"], 8)
-        self.assertEqual(resolved["ppu_count"], 16)
+        recipe = FIXTURE_ROOT / _load_yaml(policy)["recipe"]
+        server = resolve_server(recipe)
+        fast = resolve_test(policy, tier="fast_sanity")
+        nightly = resolve_test(policy, tier="model_sanity")
+        for cfg in (fast, nightly):
+            self.assertEqual((cfg["nodes"], cfg["devices_per_node"]), (2, 8))
+            self.assertEqual(cfg["ppu_count"], 16)
+            for key in ("model_id", "hf_model_id", "tp_size", "topology"):
+                self.assertEqual(cfg[key], server[key])
         self.assertEqual(cluster_topology(policy, "fast_sanity"), (2, 8))
-        self.assertTrue(resolved["dummy_weights"])
-        self.assertIsNone(resolved["layer_override"])
-        flags = resolved["flags"]
-        for name, value in (
-            ("--tp-size", "16"),
-            ("--page-size", "256"),
-            ("--mem-fraction-static", "0.8"),
-            ("--cuda-graph-max-bs-decode", "512"),
-            ("--speculative-algorithm", "DSPARK"),
-            ("--reasoning-parser", "deepseek-v4"),
-            ("--tool-call-parser", "deepseekv4"),
-            ("--load-format", "dummy"),
-        ):
-            self.assertEqual(flags[flags.index(name) + 1], value)
-        self.assertNotIn("--disable-radix-cache", flags)
-        self.assertIn("--trust-remote-code", flags)
-
-        model_resolved = resolve_recipe(recipe, policy_path=policy, tier="model_sanity")
-        mflags = model_resolved["flags"]
-        self.assertNotIn("--load-format", mflags)
-        self.assertEqual(mflags[mflags.index("--page-size") + 1], "256")
+        self.assertTrue(fast["dummy_weights"])
+        self.assertIsNone(fast["layer_override"])
+        self.assertFalse(nightly["dummy_weights"])
+        self.assertEqual(nightly["flags"], [*server["flags"], "--enable-metrics"])
+        self.assertEqual(fast["flags"], [*nightly["flags"], "--load-format", "dummy"])
 
         # Capacity isolation: absent from default fast_sanity, selectable explicitly.
         default_fast = select("fast_sanity", "")
@@ -9417,13 +9108,6 @@ class MultiNodeRecipeTest(unittest.TestCase):
         self.assertEqual(
             select("model_sanity", model, topology="multi_node"),
             {"include": [{"model": model, "ppu_count": 8, "nnodes": 2}]},
-        )
-        model_resolved = resolve_recipe(recipe, policy_path=policy, tier="model_sanity")
-        self.assertFalse(model_resolved["dummy_weights"])
-        self.assertEqual(model_resolved["ppu_count"], 16)
-        self.assertEqual(
-            model_resolved["flags"][model_resolved["flags"].index("--page-size") + 1],
-            "256",
         )
 
         # Multi-node runner-owned flags must be rejected in public recipe YAML.
@@ -10018,7 +9702,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                         )
                     ),
                     "TIER": "fast_sanity",
-                    "MODEL_KEY": "deepseek-v4-pro",
+                    "MODEL_KEY": "fixture-multinode",
                     "RECIPE_PPU_COUNT": "8",
                     "RECIPE_NNODES": "2",
                     "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": (
@@ -10093,7 +9777,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                         retained
                         / "sglang/logs/sglang-for-sail/77-1"
                         / source_sha[:12]
-                        / "fast_sanity/deepseek-v4-pro"
+                        / "fast_sanity/fixture-multinode"
                     )
                     self.assertTrue(
                         (retained_dir / "ranks/rank-1/runtime.log").is_file()
@@ -10654,7 +10338,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                         **os.environ,
                         "PATH": f"{fake_bin}:{os.environ['PATH']}",
                         "TIER": "fast_sanity",
-                        "MODEL_KEY": "deepseek-v4-pro",
+                        "MODEL_KEY": "fixture-multinode",
                         "RECIPE_PPU_COUNT": "8",
                         "RECIPE_NNODES": "2",
                         "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
@@ -10724,7 +10408,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 {
                     "PPU_CI_SOURCE_SHA": sha,
                     "TIER": "model_sanity",
-                    "MODEL_KEY": "qwen3.8-2.4t-mxfp4",
+                    "MODEL_KEY": "fixture-multinode",
                     "GITHUB_RUN_ID": "88",
                     "GITHUB_RUN_ATTEMPT": "1",
                     "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive_root),
@@ -10738,7 +10422,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 archive_root
                 / "sglang/logs/sglang-for-sail/88-1"
                 / sha[:12]
-                / "model_sanity/qwen3.8-2.4t-mxfp4"
+                / "model_sanity/fixture-multinode"
             )
             index = json.loads((dest / "index.json").read_text(encoding="utf-8"))
             self.assertIn("page-cache-warm.log", index["files"])
@@ -10767,7 +10451,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 recipe_runner, "cached_model_path", side_effect=fake_cached
             ):
                 p0, r0 = recipe_runner._resolve_gang_snapshot(
-                    "T-HEAD/Qwen3.8-2.4T-A95B-FP8-mxfp4-fp8-030",
+                    "fixture/Multinode",
                     None,
                     nnodes=2,
                     node_rank=0,
@@ -10779,7 +10463,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     p1, r1 = pool.submit(
                         recipe_runner._resolve_gang_snapshot,
-                        "T-HEAD/Qwen3.8-2.4T-A95B-FP8-mxfp4-fp8-030",
+                        "fixture/Multinode",
                         None,
                         nnodes=2,
                         node_rank=1,
@@ -11014,13 +10698,13 @@ class MultiNodeRecipeTest(unittest.TestCase):
             policy_root = Path(raw_root) / "policy"
             models_dir = policy_root / "models"
             models_dir.mkdir(parents=True)
-            glm_policy = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
-            (models_dir / "glm-5.3.yaml").write_text(
-                glm_policy.read_text(encoding="utf-8"), encoding="utf-8"
-            )
-            (models_dir / "disagg-demo.yaml").write_text(
-                glm_policy.read_text(encoding="utf-8"), encoding="utf-8"
-            )
+            supported = select(
+                "model_sanity", hardware="zhenwu_m890", topology="single_node"
+            )["include"][0]
+            model = supported["model"]
+            policy = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
+            shutil.copyfile(policy, models_dir / policy.name)
+            shutil.copyfile(policy, models_dir / "disagg-demo.yaml")
             orig_topo = recipe_select.cluster_topology
 
             def fake_topo(path, tier, **kwargs):
@@ -11037,10 +10721,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     recipe_select, "cluster_topology", side_effect=fake_topo
                 ),
             ):
-                selected = recipe_select.select("model_sanity", "glm-5.3")
-                self.assertEqual(
-                    selected, {"include": [{"model": "glm-5.3", "ppu_count": 8}]}
-                )
+                selected = recipe_select.select("model_sanity", model)
+                self.assertEqual(selected, {"include": [supported]})
                 with self.assertRaises(ValueError):
                     recipe_select.select("model_sanity", "disagg-demo")
 
@@ -12403,16 +12085,27 @@ const policy = req('./ppu_approval.cjs');
     def test_hardware_filter_selector_plan_and_finish_isolation(self):
         import yaml
 
+        # Both the selector CLI and the workflow locate policies via __file__.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        workspace = Path(temp.name)
+        shutil.copytree(FIXTURE_ROOT / "test/ppu", workspace / "test/ppu")
+        shutil.copytree(
+            REPO_ROOT / "scripts/ci/ppu",
+            workspace / "scripts/ci/ppu",
+            ignore=shutil.ignore_patterns("fixtures", "test_*.py", "__pycache__"),
+        )
+
         # 1) recipe_select CLI --hardware positive & negative contracts
         def run_select(*extra_args: str) -> dict:
             proc = subprocess.run(
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "scripts/ci/ppu/recipe_select.py"),
+                    str(workspace / "scripts/ci/ppu/recipe_select.py"),
                     *extra_args,
                 ],
-                cwd=REPO_ROOT,
+                cwd=workspace,
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -12430,22 +12123,22 @@ const policy = req('./ppu_approval.cjs');
         self.assertTrue(e810_items)
         self.assertTrue(all(item.get("board") != "OAM-810E" for item in m890_items))
         self.assertTrue(all(item.get("board") == "OAM-810E" for item in e810_items))
-        self.assertIn("deepseek-v4-pro", [item["model"] for item in m890_items])
+        self.assertIn("fixture-multinode", [item["model"] for item in m890_items])
         self.assertCountEqual(m890_items + e810_items, all_items)
         self.assertEqual(
             run_select(
                 "model_sanity",
                 "--model-filter",
-                "deepseek-v4-pro",
+                "fixture-multinode",
                 "--hardware",
                 "zhenwu_m890",
             )["include"],
-            [{"model": "deepseek-v4-pro", "ppu_count": 8, "nnodes": 2}],
+            [{"model": "fixture-multinode", "ppu_count": 8, "nnodes": 2}],
         )
         with self.assertRaisesRegex(ValueError, "unsupported hardware filter"):
             select("model_sanity", "", hardware="invalid")
         with self.assertRaisesRegex(ValueError, "targets hardware 'zhenwu_m890'"):
-            select("model_sanity", "deepseek-v4-pro", hardware="zhenwu_810e")
+            select("model_sanity", "fixture-multinode", hardware="zhenwu_810e")
 
         # 2) Workflow plan step: invalid hardware_filter fails closed, valid filters split matrices,
         #    and blank hardware_filter omits --hardware for un-rebased PR compatibility.
@@ -12463,9 +12156,9 @@ const policy = req('./ppu_approval.cjs');
             for s in wf["jobs"]["recipe-sanity-finish"]["steps"]
             if s.get("id") == "summary"
         )
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
-        ).strip()
+        git_dir, sha = subprocess.check_output(
+            ["git", "rev-parse", "--absolute-git-dir", "HEAD"], cwd=REPO_ROOT, text=True
+        ).splitlines()
 
         def exec_plan(
             hw_filter: str,
@@ -12505,13 +12198,14 @@ const policy = req('./ppu_approval.cjs');
                     "WHEEL_RUN": "",
                     "WHEEL_ID": wheel_id,
                     "GITHUB_RUN_ID": "123",
+                    "GIT_DIR": git_dir,
                     "GITHUB_SHA": sha,
                     "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
                     "GITHUB_OUTPUT": str(out),
                 }
                 proc = subprocess.run(
                     ["bash", "-c", plan_step],
-                    cwd=REPO_ROOT,
+                    cwd=workspace,
                     env=env,
                     capture_output=True,
                     text=True,
@@ -12558,7 +12252,7 @@ const policy = req('./ppu_approval.cjs');
         )
         for bad_hw in ("all", "810e"):
             for ev in ("workflow_dispatch", "schedule"):
-                for mf in ("", " , ", "deepseek-v4-flash-810e-w8a8"):
+                for mf in ("", " , ", e810_items[0]["model"]):
                     for wref in nightly_refs:
                         with self.subTest(bad_hw=bad_hw, ev=ev, mf=mf, wref=wref):
                             bad_nightly, _ = exec_plan(
@@ -12609,7 +12303,7 @@ const policy = req('./ppu_approval.cjs');
         cross_pool_proc, _ = exec_plan(
             "",
             event_name="workflow_dispatch",
-            model_filter="deepseek-v4-flash-810e-w8a8",
+            model_filter=e810_items[0]["model"],
         )
         self.assertNotEqual(cross_pool_proc.returncode, 0)
 
@@ -12858,7 +12552,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
     def _setup_cluster_test_env(self, root: Path, staging: Path):
         ws = root / "ws"
         ws.mkdir(parents=True)
-        _copy_policy_inputs(ws)
+        shutil.copytree(FIXTURE_ROOT / "test/ppu", ws / "test/ppu")
         (ws / "scripts/ci/ppu").mkdir(parents=True)
         for fn in (REPO_ROOT / "scripts/ci/ppu").glob("*"):
             if fn.is_file():
@@ -13485,7 +13179,6 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 ws, runner_temp, fake_bin, gh_out, env, _ = (
                     self._setup_cluster_test_env(root, staging)
                 )
-                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
                 (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                     "# stub\n", encoding="utf-8"
                 )
@@ -13575,15 +13268,18 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                     "config_digest": result["config_digest"],
                 }
                 if tier == "model_sanity":
+                    policy = DEFAULT_POLICY_ROOT / f"models/{env['MODEL_KEY']}.yaml"
+                    rel, _ = golden_path_for(resolve_test(policy, tier=tier))
+                    golden = json.loads((ws / rel).read_text(encoding="utf-8"))
                     summary.pop("layer_override", None)
                     summary.update(
                         {
                             "eval_s": 16,
                             "bench_s": 1,
-                            "gsm8k_count": 1319,
-                            "gsm8k_correct": 1278,
-                            "gsm8k_score": 0.9689,
-                            "golden_score": 0.9689,
+                            "gsm8k_count": golden["dataset"]["num_expected"],
+                            "gsm8k_correct": golden["score_num"],
+                            "gsm8k_score": golden["score"],
+                            "golden_score": golden["score"],
                             "accuracy_within_band": True,
                             "baseline_established": True,
                             "kv_gauge_zero_verified": True,
@@ -14128,7 +13824,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14290,7 +13985,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14393,7 +14087,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14574,7 +14267,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, run_id = (
                 self._setup_cluster_test_env(root, staging)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14720,7 +14412,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, run_id = (
                 self._setup_cluster_test_env(root, staging)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14778,7 +14469,6 @@ exit 0
             ws2, runner_temp2, fake_bin2, gh_out2, env2, _ = (
                 self._setup_cluster_test_env(root2, staging2)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws2 / "test/ppu/golden")
             (ws2 / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14841,7 +14531,6 @@ exit 0
             ws, runner_temp, fake_bin, gh_out, env, run_id = (
                 self._setup_cluster_test_env(root, staging)
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -14953,7 +14642,6 @@ exit 0
                 ws, runner_temp, fake_bin, gh_out, env, run_id = (
                     self._setup_cluster_test_env(sub_root, staging)
                 )
-                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
                 (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                     "# stub\n", encoding="utf-8"
                 )
@@ -15056,7 +14744,6 @@ exit 0
             ws, runner_temp, fake_bin, _, env, run_id = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             real_mktemp = shutil.which("mktemp")
             (fake_bin / "mktemp").write_text(
                 "#!/usr/bin/env bash\n"
@@ -15131,7 +14818,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -15233,7 +14919,6 @@ exit 0
             ws, _, fake_bin, gh_out, env, run_id = self._setup_cluster_test_env(
                 root, staging
             )
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                 "# stub\n", encoding="utf-8"
             )
@@ -15440,7 +15125,6 @@ exit 0
             for fn in (ws / "scripts/ci/ppu").glob("*"):
                 if fn.is_file():
                     shutil.copy2(fn, trusted_dir / fn.name)
-            shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
             (ws / "scripts/ci/ppu/recipe_cluster_config.py").write_text(
                 'BACKEND_SHA = "0" * 40\nraise SystemExit("Cluster Run revision mismatch")\n',
                 encoding="utf-8",
@@ -15537,7 +15221,6 @@ exit 0
                 ws, _, fake_bin, gh_out, env, _ = self._setup_cluster_test_env(
                     root, staging
                 )
-                shutil.copytree(REPO_ROOT / "test/ppu/golden", ws / "test/ppu/golden")
                 (ws / "scripts/ci/ppu/recipe_bundle.py").write_text(
                     "# stub\n", encoding="utf-8"
                 )

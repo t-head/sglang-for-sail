@@ -1,0 +1,85 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: pd-fixture, tokenizer: pd-fixture}
+  hf_model_id: fixture/PD
+  golden_model_key: pd_fixture
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: fixture/PD
+  base_args: [--tp-size, "8"]
+variants:
+  default:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+presets:
+  pd_prefill:
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: prefill}
+    args:
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+    env:
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    topology: {kind: pd_disagg, nodes: 2, devices_per_node: 8, role: decode}
+    args:
+      - --tp-size
+      - "16"
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+    env:
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+deployments:
+  "2p1d":
+    nodes:
+      prefill-0: {rank: 0, devices: 8}
+      prefill-1: {rank: 1, devices: 8}
+      decode-0: {rank: 2, devices: 8}
+      decode-1: {rank: 3, devices: 8}
+    roles:
+      prefill-0:
+        preset: pd_prefill
+        placements:
+          - {node: prefill-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+        port: 2000
+        nccl_port: 2020
+        bootstrap_port: 2030
+      prefill-1:
+        preset: pd_prefill
+        placements:
+          - {node: prefill-1, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+        port: 2000
+        nccl_port: 2020
+        bootstrap_port: 2030
+      decode:
+        preset: pd_decode
+        placements:
+          - {node: decode-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+          - {node: decode-1, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+        port: 2000
+        nccl_port: 2020
+        bootstrap_port: 2030
+        dist_port: 2040
+    router: {node: prefill-0, port: 8008, policy: round_robin}
+    network: {host_network: true, rdma: true}
+    ready_timeout_s: 3600
+    request_timeout_s: 3600

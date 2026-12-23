@@ -259,16 +259,19 @@ jobs:
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Run Recipe and PPU infrastructure selftests
+      - name: Validate PPU recipes and render the matrix
         env:
+          MATRIX_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           BASE_REPO: ${{ github.repository }}
-          PPU_CI_TEST_DEEPGEMM_COMPONENT: ${{ github.workspace }}/.ppu-deepgemm-selftest/scripts/ci/ppu/deepgemm
         run: |
           python3 -m pip install --quiet PyYAML huggingface-hub
           python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
-          python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
+          python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix \
+            --github-source "$MATRIX_REPOSITORY@$(git rev-parse HEAD)" \
+            --output "$RUNNER_TEMP/PPU-Recipe-CI-Matrix.md" \
+            --summary "$GITHUB_STEP_SUMMARY"
           if [[ "$EVENT_NAME" == "pull_request_target" && -n "$BASE_SHA" ]]; then
             if git fetch --depth=1 "https://github.com/${BASE_REPO}.git" "$BASE_SHA" >/dev/null 2>&1; then
               python3 -B scripts/ci/ppu/ppu_recipe.py diff \
@@ -278,6 +281,16 @@ jobs:
                 --include-signoff-hint >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+      - name: Upload PPU recipe matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-recipe-matrix
+          path: ${{ runner.temp }}/PPU-Recipe-CI-Matrix.md
+          if-no-files-found: error
+      - name: Run Recipe and PPU infrastructure selftests
+        env:
+          PPU_CI_TEST_DEEPGEMM_COMPONENT: ${{ github.workspace }}/.ppu-deepgemm-selftest/scripts/ci/ppu/deepgemm
+        run: |
           python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
           node --test scripts/ci/ppu/test_ppu_approval.cjs
           bash scripts/ci/ppu/run_selftests.sh

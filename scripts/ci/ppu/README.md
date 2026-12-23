@@ -216,7 +216,7 @@ against the device count resolved for each case.
 
 ## Trigger Quick Reference
 
-Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy slugs available in each tier. `model_filter` accepts comma-separated slugs that declare the requested tier; avoid leaving it blank during routine branch validation because an empty filter schedules every model in that tier and can saturate the shared 8-card PPU pool.
+Use the [CI matrix for the selected revision](../../../test/ppu/README.md) to find the policy slugs available in each tier. `model_filter` accepts comma-separated slugs that declare the requested tier; avoid leaving it blank during routine branch validation because an empty filter schedules every model in that tier and can saturate the shared 8-card PPU pool.
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
@@ -347,7 +347,7 @@ leave the Fast Sanity result intact.
 
 ### Local structure checks
 
-For local structure checks, install PyYAML and use these commands. `test/ppu/README.md` is generated from the recipes and policies by `render-matrix` and checked in `test_recipe_ci.py`. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
+For local structure checks, install PyYAML and use these commands. Lint and PR Test (PPU) automatically include a coverage summary and upload the full `ppu-recipe-matrix` artifact. The bare `render-matrix --check` command validates rendering in memory. Add `--output <file>` to compare a saved copy. On Linux with `flock`, `git`, `jq` and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
 ```bash
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip

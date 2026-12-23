@@ -1,0 +1,15 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: fixture-multinode, tokenizer: fixture-multinode}
+  hf_model_id: fixture/Multinode
+  golden_model_key: fixture_multinode
+  topology: {kind: multi_node, nodes: 2, devices_per_node: 8}
+model:
+  model_id: fixture/Multinode
+  base_args: [--tp-size, "16", --page-size, "256", --trust-remote-code]
+variants:
+  default:
+    precision: fp8
+    hardware: zhenwu_m890
