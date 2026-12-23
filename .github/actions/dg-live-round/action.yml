@@ -1,0 +1,50 @@
+name: DeepGEMM cache round
+description: One fresh worker allocation followed by checked publication
+inputs:
+  phase:
+    required: true
+    description: Fixed case group
+  cards:
+    required: true
+    description: Devices for this round
+  image:
+    required: true
+    description: Pinned Recipe image
+  mounts:
+    required: true
+    description: Standard Recipe JIT mount
+  logs:
+    required: true
+    description: Runner-private log directory
+runs:
+  using: composite
+  steps:
+    - name: Run FP8 GEMMs in fresh private JIT directories
+      id: ppu
+      uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+      with:
+        launch_mode: each-node
+        nnodes: '0'
+        nproc_per_node: ${{ inputs.cards }}
+        namespace: ppu-sched
+        node_selector: board-type=ZW-M890P
+        job_suffix: dg-${{ inputs.phase }}
+        image: ${{ inputs.image }}
+        source_dir: /workspace/source
+        command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker ${{ inputs.phase }}
+        timeout_minutes: '55'
+        host_volumes: ${{ inputs.mounts }}
+        dmesg_policy: never
+        log_dir: ${{ inputs.logs }}
+        container_options: |
+          shm_size: "128Gi"
+    - name: Verify numerical results, publish and check current
+      if: always()
+      shell: bash
+      env:
+        DG_PHASE: ${{ inputs.phase }}
+        DG_CLUSTER_RESULT: ${{ steps.ppu.outputs.job_status }}
+        DG_CLUSTER_OUTCOME: ${{ steps.ppu.outcome }}
+        DG_CLUSTER_SECONDS: ${{ steps.ppu.outputs.duration_seconds }}
+        DG_QUEUE_SECONDS: ${{ steps.ppu.outputs.queue_duration_seconds }}
+      run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py finish

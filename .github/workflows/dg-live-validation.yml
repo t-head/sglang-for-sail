@@ -1,0 +1,129 @@
+name: Validate shared DeepGEMM snapshots
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      protected:
+        type: string
+        required: true
+    secrets:
+      STORE:
+        required: true
+      PPU_CI_K8S_RUNTIME_DIGEST:
+        required: false
+      PPU_CI_RECIPE_IMAGE_REPO:
+        required: false
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ppu-dg-live-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 't-head/sglang-for-sail' &&
+      github.ref == 'refs/heads/Soda4542/dg-live-1223' &&
+      inputs.source == inputs.protected && inputs.source != ''
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 340
+    env:
+      TIER: light_perf
+      PPU_CI_BOARD: ZW-M890P
+      PPU_CI_SOURCE_SHA: ${{ inputs.source }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
+      PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+      MODEL_KEY: fp8-gemm
+      RECIPE_NNODES: '1'
+      DG_COMPONENT_SHA: 'd7f68340435fbf6a5ecc6b635c7048f4caad5d7b'
+    steps:
+      - name: Check out the approved release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          sparse-checkout: python/sglang
+          persist-credentials: false
+      - name: Check out the temporary validation driver
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          path: .live-tools
+          sparse-checkout: |
+            .github/actions/dg-live-round
+            scripts/ci/ppu
+          persist-credentials: false
+      - name: Pin the snapshot component from PR 1013
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DG_COMPONENT_SHA }}
+          path: .live-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          path: .ppu-infra
+          sparse-checkout: cluster-run
+          persist-credentials: false
+      - name: Verify the publisher, image and cache access
+        id: setup
+        env:
+          PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
+      - name: Run cold and validate the resulting manifest
+        uses: ./.live-tools/.github/actions/dg-live-round
+        with:
+          phase: cold
+          cards: '1'
+          image: ${{ steps.setup.outputs.image }}
+          mounts: ${{ steps.setup.outputs.mounts }}
+          logs: ${{ steps.setup.outputs.logs }}
+      - name: Run delta and validate the resulting manifest
+        uses: ./.live-tools/.github/actions/dg-live-round
+        with:
+          phase: delta
+          cards: '1'
+          image: ${{ steps.setup.outputs.image }}
+          mounts: ${{ steps.setup.outputs.mounts }}
+          logs: ${{ steps.setup.outputs.logs }}
+      - name: Run hot and validate the resulting manifest
+        uses: ./.live-tools/.github/actions/dg-live-round
+        with:
+          phase: hot
+          cards: '1'
+          image: ${{ steps.setup.outputs.image }}
+          mounts: ${{ steps.setup.outputs.mounts }}
+          logs: ${{ steps.setup.outputs.logs }}
+      - name: Run parallel and validate the resulting manifest
+        uses: ./.live-tools/.github/actions/dg-live-round
+        with:
+          phase: parallel
+          cards: '2'
+          image: ${{ steps.setup.outputs.image }}
+          mounts: ${{ steps.setup.outputs.mounts }}
+          logs: ${{ steps.setup.outputs.logs }}
+      - name: Run verify and validate the resulting manifest
+        uses: ./.live-tools/.github/actions/dg-live-round
+        with:
+          phase: verify
+          cards: '1'
+          image: ${{ steps.setup.outputs.image }}
+          mounts: ${{ steps.setup.outputs.mounts }}
+          logs: ${{ steps.setup.outputs.logs }}
+      - name: Remove only the private validation outputs
+        if: always() && steps.setup.outcome == 'success'
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py clean
