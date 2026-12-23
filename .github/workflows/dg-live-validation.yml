@@ -58,9 +58,7 @@ jobs:
         with:
           ref: ${{ job.workflow_sha }}
           path: .live-tools
-          sparse-checkout: |
-            .github/actions/dg-live-round
-            scripts/ci/ppu
+          sparse-checkout: scripts/ci/ppu
           persist-credentials: false
       - name: Pin the snapshot component from PR 1013
         uses: actions/checkout@v4
@@ -84,56 +82,271 @@ jobs:
           PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
-      - name: Run cold and validate the resulting manifest
-        uses: ./.live-tools/.github/actions/dg-live-round
+      - name: cold | Run FP8 GEMMs in fresh private JIT directories
+        id: ppu_cold
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
-          phase: cold
-          cards: '1'
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-cold
           image: ${{ steps.setup.outputs.image }}
-          mounts: ${{ steps.setup.outputs.mounts }}
-          reader: ${{ steps.setup.outputs.reader }}
-          writer: ${{ steps.setup.outputs.writer }}
-          logs: ${{ steps.setup.outputs.logs }}
-      - name: Run delta and validate the resulting manifest
-        uses: ./.live-tools/.github/actions/dg-live-round
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker cold
+          timeout_minutes: '55'
+          host_volumes: ${{ steps.setup.outputs.mounts }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: cold | Require successful read-only compute before authorizing publication
+        env:
+          DG_PHASE: cold
+          DG_CLUSTER_RESULT: ${{ steps.ppu_cold.outputs.job_status }}
+          DG_CLUSTER_OUTCOME: ${{ steps.ppu_cold.outcome }}
+          DG_CLUSTER_SECONDS: ${{ steps.ppu_cold.outputs.duration_seconds }}
+          DG_QUEUE_SECONDS: ${{ steps.ppu_cold.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+      - name: cold | Check outputs and finalize in a separate trusted Pod
+        id: publisher_cold
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
-          phase: delta
-          cards: '1'
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-pub-cold
           image: ${{ steps.setup.outputs.image }}
-          mounts: ${{ steps.setup.outputs.mounts }}
-          reader: ${{ steps.setup.outputs.reader }}
-          writer: ${{ steps.setup.outputs.writer }}
-          logs: ${{ steps.setup.outputs.logs }}
-      - name: Run hot and validate the resulting manifest
-        uses: ./.live-tools/.github/actions/dg-live-round
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish cold
+          timeout_minutes: '35'
+          host_volumes: ${{ steps.setup.outputs.writer }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: cold | Check the publication receipt and record metrics
+        env:
+          DG_PHASE: cold
+          DG_PUBLISH_RESULT: ${{ steps.publisher_cold.outputs.job_status }}
+          DG_PUBLISH_SECONDS: ${{ steps.publisher_cold.outputs.duration_seconds }}
+          DG_PUBLISH_QUEUE: ${{ steps.publisher_cold.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
+      - name: delta | Run FP8 GEMMs in fresh private JIT directories
+        id: ppu_delta
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
-          phase: hot
-          cards: '1'
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-delta
           image: ${{ steps.setup.outputs.image }}
-          mounts: ${{ steps.setup.outputs.mounts }}
-          reader: ${{ steps.setup.outputs.reader }}
-          writer: ${{ steps.setup.outputs.writer }}
-          logs: ${{ steps.setup.outputs.logs }}
-      - name: Run parallel and validate the resulting manifest
-        uses: ./.live-tools/.github/actions/dg-live-round
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker delta
+          timeout_minutes: '55'
+          host_volumes: ${{ steps.setup.outputs.mounts }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: delta | Require successful read-only compute before authorizing publication
+        env:
+          DG_PHASE: delta
+          DG_CLUSTER_RESULT: ${{ steps.ppu_delta.outputs.job_status }}
+          DG_CLUSTER_OUTCOME: ${{ steps.ppu_delta.outcome }}
+          DG_CLUSTER_SECONDS: ${{ steps.ppu_delta.outputs.duration_seconds }}
+          DG_QUEUE_SECONDS: ${{ steps.ppu_delta.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+      - name: delta | Check outputs and finalize in a separate trusted Pod
+        id: publisher_delta
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
-          phase: parallel
-          cards: '2'
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-pub-delta
           image: ${{ steps.setup.outputs.image }}
-          mounts: ${{ steps.setup.outputs.mounts }}
-          reader: ${{ steps.setup.outputs.reader }}
-          writer: ${{ steps.setup.outputs.writer }}
-          logs: ${{ steps.setup.outputs.logs }}
-      - name: Run verify and validate the resulting manifest
-        uses: ./.live-tools/.github/actions/dg-live-round
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish delta
+          timeout_minutes: '35'
+          host_volumes: ${{ steps.setup.outputs.writer }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: delta | Check the publication receipt and record metrics
+        env:
+          DG_PHASE: delta
+          DG_PUBLISH_RESULT: ${{ steps.publisher_delta.outputs.job_status }}
+          DG_PUBLISH_SECONDS: ${{ steps.publisher_delta.outputs.duration_seconds }}
+          DG_PUBLISH_QUEUE: ${{ steps.publisher_delta.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
+      - name: hot | Run FP8 GEMMs in fresh private JIT directories
+        id: ppu_hot
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
-          phase: verify
-          cards: '1'
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-hot
           image: ${{ steps.setup.outputs.image }}
-          mounts: ${{ steps.setup.outputs.mounts }}
-          reader: ${{ steps.setup.outputs.reader }}
-          writer: ${{ steps.setup.outputs.writer }}
-          logs: ${{ steps.setup.outputs.logs }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker hot
+          timeout_minutes: '55'
+          host_volumes: ${{ steps.setup.outputs.mounts }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: hot | Require successful read-only compute before authorizing publication
+        env:
+          DG_PHASE: hot
+          DG_CLUSTER_RESULT: ${{ steps.ppu_hot.outputs.job_status }}
+          DG_CLUSTER_OUTCOME: ${{ steps.ppu_hot.outcome }}
+          DG_CLUSTER_SECONDS: ${{ steps.ppu_hot.outputs.duration_seconds }}
+          DG_QUEUE_SECONDS: ${{ steps.ppu_hot.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+      - name: hot | Check outputs and finalize in a separate trusted Pod
+        id: publisher_hot
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-pub-hot
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish hot
+          timeout_minutes: '35'
+          host_volumes: ${{ steps.setup.outputs.reader }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: hot | Check the publication receipt and record metrics
+        env:
+          DG_PHASE: hot
+          DG_PUBLISH_RESULT: ${{ steps.publisher_hot.outputs.job_status }}
+          DG_PUBLISH_SECONDS: ${{ steps.publisher_hot.outputs.duration_seconds }}
+          DG_PUBLISH_QUEUE: ${{ steps.publisher_hot.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
+      - name: parallel | Run FP8 GEMMs in fresh private JIT directories
+        id: ppu_parallel
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '2'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-parallel
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker parallel
+          timeout_minutes: '55'
+          host_volumes: ${{ steps.setup.outputs.mounts }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: parallel | Require successful read-only compute before authorizing publication
+        env:
+          DG_PHASE: parallel
+          DG_CLUSTER_RESULT: ${{ steps.ppu_parallel.outputs.job_status }}
+          DG_CLUSTER_OUTCOME: ${{ steps.ppu_parallel.outcome }}
+          DG_CLUSTER_SECONDS: ${{ steps.ppu_parallel.outputs.duration_seconds }}
+          DG_QUEUE_SECONDS: ${{ steps.ppu_parallel.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+      - name: parallel | Check outputs and finalize in a separate trusted Pod
+        id: publisher_parallel
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-pub-parallel
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish parallel
+          timeout_minutes: '35'
+          host_volumes: ${{ steps.setup.outputs.writer }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: parallel | Check the publication receipt and record metrics
+        env:
+          DG_PHASE: parallel
+          DG_PUBLISH_RESULT: ${{ steps.publisher_parallel.outputs.job_status }}
+          DG_PUBLISH_SECONDS: ${{ steps.publisher_parallel.outputs.duration_seconds }}
+          DG_PUBLISH_QUEUE: ${{ steps.publisher_parallel.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
+      - name: verify | Run FP8 GEMMs in fresh private JIT directories
+        id: ppu_verify
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-verify
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker verify
+          timeout_minutes: '55'
+          host_volumes: ${{ steps.setup.outputs.mounts }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: verify | Require successful read-only compute before authorizing publication
+        env:
+          DG_PHASE: verify
+          DG_CLUSTER_RESULT: ${{ steps.ppu_verify.outputs.job_status }}
+          DG_CLUSTER_OUTCOME: ${{ steps.ppu_verify.outcome }}
+          DG_CLUSTER_SECONDS: ${{ steps.ppu_verify.outputs.duration_seconds }}
+          DG_QUEUE_SECONDS: ${{ steps.ppu_verify.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+      - name: verify | Check outputs and finalize in a separate trusted Pod
+        id: publisher_verify
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-pub-verify
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish verify
+          timeout_minutes: '35'
+          host_volumes: ${{ steps.setup.outputs.reader }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: verify | Check the publication receipt and record metrics
+        env:
+          DG_PHASE: verify
+          DG_PUBLISH_RESULT: ${{ steps.publisher_verify.outputs.job_status }}
+          DG_PUBLISH_SECONDS: ${{ steps.publisher_verify.outputs.duration_seconds }}
+          DG_PUBLISH_QUEUE: ${{ steps.publisher_verify.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
       - name: Report validation failures without exposing private logs
         if: failure() && steps.setup.outcome == 'success'
         env:
