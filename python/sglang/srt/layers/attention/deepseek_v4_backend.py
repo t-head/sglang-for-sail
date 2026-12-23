@@ -4715,8 +4715,8 @@ class DeepseekV4AttnBackend(
         if is_sail():
             assert attn_sink is not None
             attn_tp_size = get_parallel().attn_tp_size
-            # The main model passes the global sink; DSpark already passes a
-            # local (possibly padded) sink. Do not shard the latter twice.
+            # Unpadded callers can pass the global sink; MegaAttention passes
+            # a rank-local sink padded to Q's width. Do not shard it twice.
             if attn_sink.shape[0] != q.shape[1] and attn_tp_size > 1:
                 attn_tp_rank = get_parallel().attn_tp_rank
                 assert attn_sink.shape[0] % attn_tp_size == 0

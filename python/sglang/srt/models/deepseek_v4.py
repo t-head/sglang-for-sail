@@ -2084,6 +2084,11 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
+        if _is_sail:
+            # Unlike unpadded PPU attention, Mega packs TP-local Q into a
+            # padded head width that can equal the global sink's length.
+            # Pass the cached rank-local padded sink, as on other platforms.
+            attn_sink = self._local_attn_sink(kernel_num_heads)
         if not self.mega_wq_b_permuted:
             out = attn_backend.packed_query_buffer(
                 rows=q.shape[0], padded_heads=kernel_num_heads, dtype=q.dtype

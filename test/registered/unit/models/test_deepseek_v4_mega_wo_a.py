@@ -1,4 +1,4 @@
-"""SAIL MegaAttention preserves checkpoint FP8 payloads and channel scales."""
+"""SAIL MegaAttention projection and padded query/sink contracts."""
 
 import unittest
 from types import SimpleNamespace
@@ -7,6 +7,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.deepseek_v4_mega_backend import prepare_sail_wo_a
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import deepseek_v4
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -114,6 +115,63 @@ class TestMegaWoA(CustomTestCase):
             torch.equal(layer.mega_wo_a[1], self.scale.reshape(2, 4, 1) * 2)
         )
         self.assertEqual(layer.mega_wo_a_recipe, (1, 1, 4096))
+
+
+class TestMegaSink(CustomTestCase):
+    def test_sail_mega_sink_matches_packed_query_heads(self):
+        """TP-local queries padded to the global width must not use a global sink."""
+        global_heads = 64
+        for tp_size in (1, 4):
+            local_heads = global_heads // tp_size
+            for rank in range(tp_size):
+                with self.subTest(tp_size=tp_size, rank=rank):
+                    layer = deepseek_v4.MQALayer.__new__(deepseek_v4.MQALayer)
+                    torch.nn.Module.__init__(layer)
+                    layer.n_heads = global_heads
+                    layer.n_local_heads = local_heads
+                    layer.attn_tp_size = tp_size
+                    layer.attn_tp_rank = rank
+                    layer.attn_sink = torch.nn.Parameter(
+                        torch.arange(1, global_heads + 1, dtype=torch.float32),
+                        requires_grad=False,
+                    )
+                    layer._attn_sink_local = None
+                    layer.mega_wq_b_permuted = False
+                    # Observe the real pack/dispatch boundary without a PPU kernel.
+                    layer._mega_core = lambda q, sink, *args, **kwargs: (q, sink)
+                    backend = SimpleNamespace(packed_query_buffer=lambda **kwargs: None)
+                    batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+                    q = torch.arange(local_heads * 512, dtype=torch.float32).view(
+                        1, local_heads, 512
+                    )
+                    expected = torch.zeros(global_heads)
+                    start = rank * local_heads
+                    expected[:local_heads] = layer.attn_sink[
+                        start : start + local_heads
+                    ]
+
+                    with patch.object(deepseek_v4, "_is_sail", True):
+                        packed, sink = layer._forward_mega(
+                            q, global_heads, layer.attn_sink, batch, backend
+                        )
+                        self.assertTrue(torch.equal(sink, expected))
+                        unpacked = packed.view(1, 32, global_heads, 16).transpose(1, 2)
+                        self.assertTrue(
+                            torch.equal(unpacked[:, :local_heads].reshape_as(q), q)
+                        )
+                        self.assertEqual(unpacked[:, local_heads:].count_nonzero(), 0)
+
+                        # The local sink may be captured in a graph. A reload
+                        # must update the useful entries without changing its address.
+                        ptr = sink.data_ptr()
+                        layer.attn_sink.data.add_(10)
+                        layer.refresh_attn_sink_cache()
+                        _, refreshed = layer._forward_mega(
+                            q, global_heads, layer.attn_sink, batch, backend
+                        )
+                        expected[:local_heads] += 10
+                        self.assertEqual(refreshed.data_ptr(), ptr)
+                        self.assertTrue(torch.equal(refreshed, expected))
 
 
 if __name__ == "__main__":
