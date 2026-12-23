@@ -273,13 +273,16 @@ result validation.
 
 #### Shared snapshots
 
-Set only `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` on the trusted runner or in the
-release workflow's pinned private Cluster Run settings. The private settings
-take precedence and the runner preserves the selected path through finalize.
-Leave it unset for the per-branch cache. The runner and Pods must see the
-same absolute path. Grant workers read-only access throughout the store and
-give the trusted publisher write access. A default host mount alone does
-not guarantee those permissions.
+Under **Settings → Secrets and variables → Actions → Variables**, create the
+repository variable `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` with the absolute store
+path. The release workflow `nightly-test-ppu.yml` reads it for both PR and
+Nightly jobs. Leave it unset to keep the per-branch cache. Changing this
+variable requires no change to the private Cluster Run settings or their
+SHA256 digest. Actions variables can appear in logs.
+
+The runner and Pods must see the same absolute path. Grant workers read-only
+access throughout the store and give the trusted publisher write access.
+A default host mount alone does not guarantee those permissions.
 
 Fast Sanity, Light Perf, Nightly Model Sanity and E2E Perf detect the exact
 SDK and DeepGEMM builds inside the Pod. A new image can restore an existing

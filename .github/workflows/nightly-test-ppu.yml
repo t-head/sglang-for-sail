@@ -120,6 +120,7 @@ concurrency:
 
 env:
   PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+  PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}
   GIT_CONFIG_NOSYSTEM: '1'
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
 

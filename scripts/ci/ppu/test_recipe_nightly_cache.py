@@ -18,22 +18,33 @@ def workflow(name):
 
 
 class NightlyCacheTest(unittest.TestCase):
-    def test_pinned_config_accepts_only_the_snapshot_root(self):
+    def test_snapshot_root_comes_from_the_actions_variable(self):
+        nightly = workflow("nightly-test-ppu.yml")
+        key = "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"
+        self.assertEqual(
+            nightly["env"][key], "${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}"
+        )
+        for name in ("recipe-sanity", "recipe-sanity-810e", "recipe-sanity-multinode"):
+            with self.subTest(job=name):
+                job = nightly["jobs"][name]
+                self.assertNotIn(key, job.get("env", {}))
+                for step in job["steps"]:
+                    self.assertNotIn(key, step.get("env", {}))
+
+    def test_private_config_rejects_snapshot_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config = directory / "config.json"
-            settings = {"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT": "/test/store"}
-
-            def load(values):
-                data = json.dumps({"settings": values}).encode()
+            for key in (
+                "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT",
+                "PPU_CI_DEEPGEMM_SDK",
+                "PPU_CI_DEEPGEMM_VERSION",
+            ):
+                data = json.dumps({"settings": {key: "stale"}}).encode()
                 config.write_bytes(data)
                 config.chmod(0o600)
-                return load_settings(directory, hashlib.sha256(data).hexdigest())
-
-            self.assertEqual(load(settings), settings)
-            for key in ("PPU_CI_DEEPGEMM_SDK", "PPU_CI_DEEPGEMM_VERSION"):
                 with self.assertRaisesRegex(ValueError, "unknown configuration key"):
-                    load({**settings, key: "stale"})
+                    load_settings(directory, hashlib.sha256(data).hexdigest())
 
     def test_only_protected_source_approval_reaches_recipe_jobs(self):
         gate = workflow("ppu-approval.yml")
