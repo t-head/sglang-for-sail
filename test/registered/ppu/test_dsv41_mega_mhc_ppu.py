@@ -161,6 +161,98 @@ class TestMegaMHCPPU(CustomTestCase):
                 ).item()
                 self.assertLess(diff, 5e-5)
 
+    def test_shared_add_and_routed_mxfp4_replay(self):
+        import tempfile
+
+        import deep_gemm
+        import torch.distributed as dist
+
+        from sglang.kernels.ops.layernorm import mhc_mega
+
+        torch = self.torch
+        if not getattr(deep_gemm._C, "mega_mhc_supports_shared_expert", False):
+            self.skipTest("full-M shared add required")
+        if not getattr(deep_gemm._C, "mega_moe_supports_prequant_fp4", False):
+            self.skipTest("MXFP4 pre-dispatch required")
+        if dist.is_initialized():
+            self.skipTest("requires an isolated single-rank process")
+        with tempfile.TemporaryDirectory() as tmp:
+            dist.init_process_group(
+                backend="nccl", init_method=f"file://{tmp}/store", rank=0,
+                world_size=1, device_id=torch.device("cuda", torch.cuda.current_device()),
+            )
+            try:
+                with (
+                    torch.inference_mode(),
+                    self.envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True),
+                    self.envs.SGLANG_OPT_DSV41_MEGA_MHC_SHARED_ADD.override(True),
+                    self.envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.override(True),
+                ):
+                    for rows in (64, 192, 256):
+                        with self.subTest(rows=rows):
+                            self._check_routed_graph(rows, mhc_mega, deep_gemm, dist.group.WORLD)
+            finally:
+                dist.destroy_process_group()
+
+    def _check_routed_graph(self, rows, adapter, dg, group):
+        torch = self.torch
+        args = self.make_inputs(rows)
+        x = args[0]
+        shared = torch.randn_like(x)
+        self.assertTrue(adapter.can_defer_mega_mhc_shared_add(self.batch, x, 20))
+        ids = torch.arange(6, device="cuda").expand(rows, -1).contiguous()
+        weights = torch.rand((rows, 6), device="cuda")
+        sf = torch.empty((rows, 160), device="cuda", dtype=torch.uint8)
+        buffers = []
+
+        def launch(fused):
+            buf = buffers[int(fused)]
+            kwargs = dict(shared_expert=shared, y_fp4=buf.x[:rows], y_fp4_sf=sf) if fused else {}
+            out = adapter.try_mhc_mega_boundary(
+                x if fused else x + shared, *args[1:], 1e-6, 1e-6, 1e-6, 20, **kwargs
+            )
+            self.assertIsNotNone(out)
+            dg.mega_moe_pre_dispatch(
+                out[1], ids, weights, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
+                num_tokens=rows, group_size=32, mma_type="fp4xfp4",
+                **({"prequant_x_sf": sf} if fused else {}),
+            )
+            scales = buf.x_sf[0, 0].reshape(-1).view(torch.uint8)[: rows * 160]
+            return (*out[:2], *out[2], buf.x[:rows], scales,
+                    buf.topk_idx[:rows], buf.topk_weights[:rows])
+
+        try:
+            for _ in range(2):
+                buffers.append(dg.SymmBuffer(
+                    group, 8, 256, 6, 5120, 256, activation="swiglu", mma_type="fp4xfp4"
+                ))
+                buffers[-1].buffer.zero_()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for fused in (False, True):
+                    launch(fused)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    reference, candidate = launch(False), launch(True)
+            torch.cuda.current_stream().wait_stream(stream)
+            previous = None
+            for _ in range(2):
+                x.normal_()
+                shared.normal_()
+                weights.uniform_()
+                graph.replay()
+                torch.cuda.synchronize()
+                for expected, actual in zip(reference, candidate):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                if previous is not None:
+                    self.assertFalse(torch.equal(previous, candidate[5]))
+                previous = candidate[5].clone()
+        finally:
+            torch.cuda.synchronize()
+            for buf in buffers:
+                buf.destroy()
+
     def test_decode_and_verify_numerics(self):
         from sglang.srt.model_executor.forward_mode import ForwardMode
 

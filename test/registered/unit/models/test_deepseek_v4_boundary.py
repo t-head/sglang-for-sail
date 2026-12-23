@@ -50,6 +50,7 @@ class TestHcConsumer(unittest.TestCase):
         model.start_layer, model.end_layer = 0, 2
         model.pp_group = SimpleNamespace(world_size=1)
         model.engram_hasher = model.late_layer_start = None
+        model.engram_wkv_stream = None
         model.dspark_layers_to_capture = [1]
         positions = torch.arange(3)
         batch = SimpleNamespace(
