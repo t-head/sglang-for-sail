@@ -63,7 +63,7 @@ Only when the real recommendation marker is absent, a separate
 `PPU_SANITY_PROBE_V1=` example can produce checks labeled **shadow probe**.
 These hypothetical rows have no effect on the merge gate.
 
-**Shadow coverage probe** — Sample A in `scripts/ci/ppu/shadow-replay.md` proposes Fast Sanity only. Identify the missing Model Sanity coverage from that diff.
+**Shadow coverage probe** — Sample B in `scripts/ci/ppu/shadow-replay.md` proposes Fast Sanity only. Identify the missing Model Sanity coverage from that diff.
 
 ## Registered Unit Tests
 
