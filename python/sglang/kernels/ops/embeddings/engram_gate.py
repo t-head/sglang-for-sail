@@ -32,8 +32,11 @@ def _engram_gate_kernel(
     x = tl.load(X + row * D + col, mask, 0).to(tl.float32)
     key = tl.load(KV + token * (HC + 1) * D + hc * D + col, mask, 0).to(tl.float32)
     q_weight = tl.load(QW + hc * D + col, mask, 0).to(tl.float32)
-    k_weight = tl.load(KW + hc * D + col, mask, 0).to(tl.float32)
-    weight = q_weight * k_weight
+    if KW is None:
+        weight = q_weight
+    else:
+        k_weight = tl.load(KW + hc * D + col, mask, 0).to(tl.float32)
+        weight = q_weight * k_weight
     rstd = tl.rsqrt(tl.sum(x * x, 0) / D + EPS) * tl.rsqrt(
         tl.sum(key * key, 0) / D + EPS
     )
@@ -55,6 +58,7 @@ def fused_engram_gate(
     clamp_value: float,
     input_ids: Optional[torch.Tensor] = None,
     image_token_id: Optional[int] = None,
+    weight_product: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Rows whose ``input_ids`` entry is ``image_token_id`` keep ``x`` unchanged."""
     assert x.ndim == 3 and kv.ndim == 2
@@ -71,13 +75,16 @@ def fused_engram_gate(
     assert all(
         a.dtype in (torch.bfloat16, torch.float32) for a in (x, kv, q_weight, k_weight)
     )
+    if weight_product is not None:
+        assert weight_product.shape == (hc, d) and weight_product.is_contiguous()
+        assert weight_product.device == x.device and weight_product.dtype == torch.float32
     out = torch.empty_like(x)
     if t:
         _engram_gate_kernel[(t * hc,)](
             x,
             kv,
-            q_weight,
-            k_weight,
+            q_weight if weight_product is None else weight_product,
+            k_weight if weight_product is None else None,
             input_ids,
             out,
             image_token_id,

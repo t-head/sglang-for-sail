@@ -810,6 +810,30 @@ def _warn_host_table_ignored() -> None:
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _node_peer_group(tp_group):
+    """Build one complete peer table per host without cross-host VMM imports."""
+    import socket
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    hosts = [None] * tp_group.world_size
+    dist.all_gather_object(hosts, socket.gethostname(), group=tp_group.cpu_group)
+    if len(set(hosts)) == 1:
+        return tp_group
+    if min(hosts.count(host) for host in hosts) < 2:
+        raise ValueError("Engram node peers require multiple TP ranks per host")
+    local = [r for r, host in zip(tp_group.ranks, hosts) if host == socket.gethostname()]
+    # Only members join, so independent TP groups need no world-wide barrier.
+    cpu = dist.new_group(ranks=local, backend="gloo", use_local_synchronization=True)
+    return SimpleNamespace(
+        cpu_group=cpu,
+        rank_in_group=dist.get_rank(cpu),
+        world_size=dist.get_world_size(cpu),
+    )
+
+
 class _PeerShards:
     """One rank's engram row shard in exportable device memory (CUDA VMM), with
     every TP peer's shard mapped into this process after `connect`.
@@ -1013,8 +1037,21 @@ class EngramEmbedding(nn.Module):
     ):
         super().__init__()
         self.dim = dim
-        self.tp_size = get_parallel().tp_size
-        tp_rank = get_parallel().tp_rank
+        parallel = get_parallel()
+        self.tp_size = parallel.tp_size
+        tp_rank = parallel.tp_rank
+        node_peers = envs.SGLANG_OPT_DSV41_ENGRAM_NODE_PEERS.get()
+        peer_group = None
+        if (
+            (node_peers or envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get())
+            and self.tp_size > 1
+            and is_cuda()
+        ):
+            peer_group = parallel.tp_group
+            if node_peers:
+                peer_group = _node_peer_group(peer_group)
+                self.tp_size = peer_group.world_size
+                tp_rank = peer_group.rank_in_group
         self.row_start, row_end = shard_range(
             num_embeddings, column_bounds, tp_rank, self.tp_size
         )
@@ -1026,14 +1063,10 @@ class EngramEmbedding(nn.Module):
         self._per_channel_scale = False
         self._int8_payload = False
         self._scale_f32: Optional[torch.Tensor] = None
-        if (
-            envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
-            and self.tp_size > 1
-            and is_cuda()
-        ):
+        if peer_group is not None:
             if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get() and tp_rank == 0:
                 _warn_host_table_ignored()
-            self.peer = _PeerShards(self.rows, dim, get_parallel().tp_group)
+            self.peer = _PeerShards(self.rows, dim, peer_group)
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
@@ -1347,6 +1380,7 @@ def engram_gate(
     clamp_value: float,
     input_ids: Optional[torch.Tensor] = None,
     image_token_id: Optional[int] = None,
+    weight_product: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
@@ -1363,7 +1397,15 @@ def engram_gate(
         and all(t.is_contiguous() for t in (x, kv, q_weight, k_weight))
     ):
         return fused_engram_gate(
-            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
+            x,
+            kv,
+            q_weight,
+            k_weight,
+            eps,
+            clamp_value,
+            input_ids,
+            image_token_id,
+            weight_product=weight_product,
         )
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
@@ -1416,6 +1458,18 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self.register_buffer("gate_product", None, persistent=False)
+
+    @torch.no_grad()
+    def refresh_gate_product(self):
+        if not envs.SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT.get():
+            return
+        product = self.q_weight.float() * self.k_weight.float()
+        if self.gate_product is None:
+            self.gate_product = product.contiguous()
+        else:
+            # Captured graphs retain the original allocation across reloads.
+            self.gate_product.copy_(product)
 
     def forward(
         self,
@@ -1456,6 +1510,7 @@ class Engram(nn.Module):
             self.clamp_value,
             image_ids,
             self.image_token_id,
+            weight_product=self.gate_product,
         )
 
     def embed_rows(

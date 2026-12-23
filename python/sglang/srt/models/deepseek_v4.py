@@ -6189,6 +6189,15 @@ class DeepseekV4ForCausalLM(nn.Module):
                 "load_format='direct' does not refresh the DeepSeek V4.1 "
                 "DeepGEMM projection buffers; use the default load format."
             )
+        if (
+            getattr(self.config, "engram_layer_ids", None)
+            and envs.SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT.get()
+        ):
+            return (
+                "load_format='direct' does not refresh Engram gate products; "
+                "use the default load format or restart with "
+                "SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT=0."
+            )
         return None
 
     @classmethod
@@ -7276,6 +7285,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             for i, layer in enumerate(self.model.layers):
                 if getattr(layer, "engram", None) is not None:
                     layer.engram.embed.finish_load(label=f"layer {i}")
+                    layer.engram.refresh_gate_product()
             self._prewarm_mhc_kernels()
 
     def get_embed_and_head(self):

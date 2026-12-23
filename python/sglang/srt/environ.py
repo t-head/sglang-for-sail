@@ -1889,6 +1889,10 @@ class Envs:
     # a rank reads its own tokens' rows from the owning shard, with no id gather
     # and no reduce-scatter. Takes precedence over the host table.
     SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS = EnvBool(False)
+    # Replicate the table per host, sharding only across its local TP ranks.
+    SGLANG_OPT_DSV41_ENGRAM_NODE_PEERS = EnvBool(False)
+    # Precompute gate weights for static checkpoints at model load.
+    SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_V41F_QKV_LORA = EnvBool(_default_sail)
