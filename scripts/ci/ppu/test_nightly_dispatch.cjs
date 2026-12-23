@@ -102,13 +102,13 @@ test("missing earlier branch (404/null) does not block later head SHA lookup, wh
 test("image_ref requires an explicit registry, valid version and independent runner policy", () => {
   const repo = "registry.example:5000/team/runtime";
   const digest = "sha256:" + "a".repeat(64);
-  const parse = imageRef => resolveImage({imageRef, hasImagePolicy: true});
-  assert.deepEqual(parse(`${repo}:v1`), {repo, tag: "v1", digest: ""});
-  assert.deepEqual(parse(`${repo}@${digest}`), {repo, tag: "", digest});
+  const parse = imageRef => resolveImage({imageRef, defaultImage: `${repo}:stable`});
+  assert.deepEqual(parse(`${repo}:v1`), {repoFormat: repo, tag: "v1", digest: ""});
+  assert.deepEqual(parse(`${repo}@${digest}`), {repoFormat: repo, tag: "", digest});
   assert.throws(() => resolveImage({imageRef: `${repo}:v1`}), /configured default/);
   for (const overrides of [{imageTag: "v1"}, {imageDigest: digest}]) {
     assert.throws(
-      () => resolveImage({imageRef: `${repo}:v1`, hasImagePolicy: true, ...overrides}),
+      () => resolveImage({imageRef: `${repo}:v1`, allowedRepos: repo, ...overrides}),
       /cannot be combined/,
     );
   }
@@ -118,9 +118,60 @@ test("image_ref requires an explicit registry, valid version and independent run
     "registry.example/team:tag/other:tag", "registry.example//runtime:tag", "ghcr.io/team/Runtime:tag",
     `https://${repo}:tag`, repo, `${repo}:`, `${repo}:tag@${digest}`, `${repo}@sha256:bad`,
     `${repo}@sha256:${"A".repeat(64)}`, `${repo}:${"a".repeat(129)}`, `${repo}:bad..tag`,
-    `${repo}:tag\nkey=value`, `${repo}:tag extra`, `${repo}:tag\n`,
+    `${repo}:tag\nkey=value`, `${repo}:tag extra`, `${repo}:tag\n`, "ghcr.io/team/{0}:v1",
   ]) {
     assert.throws(() => parse(ref), /image_ref must be/, ref);
+  }
+});
+
+test("only a trusted default or matching Actions allowlist can authorize image_ref", () => {
+  const repo = "registry.example:5000/team/runtime";
+  const other = "registry.example:5000/team/other";
+  const imageRef = `${repo}:v1`;
+  const digest = "sha256:" + "a".repeat(64);
+  const resolve = policy => resolveImage({imageRef, ...policy});
+  for (const defaultImage of [repo, `${repo}:stable`, `${repo}@${digest}`, `${repo}:stable@${digest}`]) {
+    assert.equal(resolve({defaultImage, allowedRepos: "  "}).tag, "v1");
+  }
+  for (const allowedRepos of [repo, ` , ${other} , ${repo} , `, "registry.example:5000/team/"]) {
+    assert.equal(resolve({allowedRepos, defaultImage: `${other}:v1`}).tag, "v1");
+  }
+  for (const policy of [
+    {allowedRepos: " \t ", defaultImage: "  "},
+    {configuredRepo: repo},
+    {defaultImage: `${other}:v1`},
+    {defaultImage: `${repo}@sha256:bad`},
+    {allowedRepos: other, defaultImage: `${repo}:v1`},
+    {allowedRepos: " , , ", defaultImage: `${repo}:stable`},
+    {allowedRepos: "registry.example:5000/tea/"},
+    {allowedRepos: "registry.example:5000/team"},
+    {allowedRepos: other, configuredRepo: repo},
+  ]) {
+    assert.throws(() => resolve(policy), /allowlist/);
+  }
+  for (const candidate of [`${repo}-extra`, `${repo}/child`]) {
+    assert.throws(() => resolveImage({imageRef: `${candidate}:v1`, allowedRepos: repo}), /allowlist/);
+  }
+});
+
+test("repository selectors omit matching secret values without changing the requested repository", () => {
+  const repo = "ghcr.io/team/nested/runtime";
+  const imageRef = `${repo}:v1`;
+  const csv = `registry.example/team/base,${repo}`;
+  for (const [configuredRepo, allowedRepos, defaultImage, expected] of [
+    ["", repo, "", "{1}"],
+    ["", "ghcr.io/team/", "", "{1}nested/runtime"],
+    [repo, csv, "", "{0}"],
+    [repo, "ghcr.io/team/", "", "{0}"],
+    ["", csv, "", repo],
+    ["", "", repo, "{2}"],
+    ["ghcr.io/team/nested", csv, "", "{0}/runtime"],
+  ]) {
+    const image = resolveImage({imageRef, configuredRepo, allowedRepos, defaultImage});
+    assert.equal(image.repoFormat, expected);
+    for (const secret of [configuredRepo, allowedRepos, defaultImage].filter(Boolean)) {
+      assert.ok(!JSON.stringify(image).includes(secret));
+    }
   }
 });
 
@@ -143,21 +194,24 @@ test("planner splits full images for both release branches and their current hea
   const digest = "sha256:" + "c".repeat(64);
   for (const [branch, key] of [["release/v0.5.23", "v0523"], ["release/v1.0.0", "v100"]]) {
     for (const target of [branch, heads[branch]]) {
-      const env = {TARGET: target, HAS_IMAGE_POLICY: "true"};
+      const env = {TARGET: target, ALLOWED_REPOS: repo};
       const tagged = await run({...env, IMAGE_REF: `${repo}:${tag}`});
       assert.equal(tagged[key], target);
-      assert.deepEqual(tagged.image, {repo, tag, digest: ""});
+      assert.deepEqual(tagged.image, {repoFormat: "{1}", tag, digest: ""});
       const pinned = await run({...env, IMAGE_REF: `${repo}@${digest}`});
       assert.equal(pinned[key], target);
-      assert.deepEqual(pinned.image, {repo, tag: "", digest});
+      assert.deepEqual(pinned.image, {repoFormat: "{1}", tag: "", digest});
     }
   }
-  const full = {IMAGE_REF: `${repo}:${tag}`, HAS_IMAGE_POLICY: "true"};
+  const full = {IMAGE_REF: `${repo}:${tag}`, ALLOWED_REPOS: repo};
   await assert.rejects(run({...full, IMAGE_TAG: tag}), /cannot be combined/);
   await assert.rejects(run({...full, IMAGE_DIGEST: digest}), /cannot be combined/);
-  await assert.rejects(run({...full, HAS_IMAGE_POLICY: "false"}), /configured default/);
+  await assert.rejects(run({...full, ALLOWED_REPOS: " "}), /configured default/);
+  await assert.rejects(run({...full, ALLOWED_REPOS: "ghcr.io/another/"}), /allowlist/);
+  assert.equal((await run({...full, CONFIGURED_REPO: repo})).image.repoFormat, "{0}");
+  assert.equal((await run({...full, ALLOWED_REPOS: "", DEFAULT_IMAGE: `${repo}:base`})).image.tag, tag);
   const legacy = await run({IMAGE_TAG: tag, IMAGE_DIGEST: digest});
-  assert.deepEqual(legacy.image, {repo: "", tag, digest});
+  assert.deepEqual(legacy.image, {repoFormat: "{0}", tag, digest});
 });
 
 test("workflow planner script treats 404 branch lookup as absent and rethrows other API errors", async t => {
@@ -205,7 +259,7 @@ test("workflow planner script treats 404 branch lookup as absent and rethrows ot
     },
   };
   await runPlanner(github404, context, core, localRequire);
-  assert.deepEqual(JSON.parse(outputs.image), {repo: "", tag: "", digest: ""});
+  assert.deepEqual(JSON.parse(outputs.image), {repoFormat: "{0}", tag: "", digest: ""});
   assert.equal(outputs.v0523, "");
   assert.equal(outputs.v100, v1Sha);
   assert.equal(outputs.hardware, "zhenwu_m890");

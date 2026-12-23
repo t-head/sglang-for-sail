@@ -24,15 +24,21 @@ which still accepts only the original tag and digest inputs.
 
 ## Runner configuration
 
-The dispatcher splits the reference into the existing repository, tag and
-digest fields. It requires a trusted default (`PPU_CI_K8S_RUNTIME_DIGEST`)
-or an allowlist (`PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS`) in Actions secrets.
-The release runner enforces the allowlist and checks the resolved image ID.
+Before dispatching a full reference, the planner checks the requested repository
+against the Actions secret `PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS`. If that list is
+blank, only the repository in `PPU_CI_K8S_RUNTIME_DIGEST` is allowed. Without
+either setting the planner rejects full references. `PPU_CI_RECIPE_IMAGE_REPO`
+cannot authorize a repository. The release runner independently checks its
+effective allowlist and the resolved image ID.
+
+The planner replaces matching secret values with placeholders in the job
+output. Each release call restores those values in its secret binding. Missing
+job output fails the call before a different repository can be selected.
 
 Add `ghcr.io/t-head/sglang-sail-nightly` to the comma-separated allowlist as
 an exact repository, without a tag, digest or trailing slash. Include the
-default repository and preserve other approved entries. An empty allowlist
-permits only the default repository.
+default repository and preserve other approved entries. A trailing slash
+allows every repository below that prefix.
 
 Pinned runner settings override Actions secrets, even for empty values.
 Keep `PPU_CI_RECIPE_IMAGE_REPO` out of the pinned configuration so each run
