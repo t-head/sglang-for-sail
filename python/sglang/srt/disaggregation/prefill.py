@@ -39,7 +39,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -236,6 +236,15 @@ def maybe_release_metadata_buffer(
         req.metadata_buffer_index = -1
 
 
+def _drain_failed_pp_sends(req: Req) -> None:
+    # An early PP send can read private pages and metadata even before the
+    # request enters the transfer queue. Fake senders have no worker to drain.
+    if getattr(req, "_pp_deferred_prefill_checkpoint", False) and isinstance(
+        req.disagg_kv_sender, CommonKVSender
+    ):
+        req.disagg_kv_sender.drain_failed_sends()
+
+
 def _send_peer(sender):
     """What a page move judges a send about to be queued by: its sender and
     how many sends of its room were queued before it."""
@@ -247,16 +256,14 @@ def _send_peer(sender):
 
 def _send_done(peer) -> bool:
     """Whether this rank's transfer worker is done with a send: finished (in
-    queue order), never queued, or its room failed or was cleared."""
+    queue order), never queued, or its failed room has drained."""
     if peer is None:
         return True
     sender, queued_before = peer
     manager, room = sender.kv_mgr, sender.bootstrap_room
     if manager.request_status.get(room, KVPoll.Failed) == KVPoll.Failed:
-        # TODO(ch-wan): a failed or cleared room's send is released without
-        # quiescence, so a move or reuse can land under a send still reading;
-        # those bytes reach only the failed request's never-served destination.
-        return True
+        # A move can precede scheduler-side retirement of an aborted send.
+        return manager.failed_sends_drained(room)
     queued, finished = manager.send_counts(room)
     return queued <= queued_before or finished > queued_before
 
@@ -745,6 +752,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # Transport notification is best effort; local ownership must
                 # still be released or the next idle invariant check will fail.
                 logger.exception("Failed to notify KV sender of abort for %s", req.rid)
+            _drain_failed_pp_sends(req)
             try:
                 req.disagg_kv_sender.clear()
             except Exception:
@@ -1159,6 +1167,14 @@ class SchedulerDisaggregationPrefillMixin:
 
         logprob_pt = 0
         aborted_reqs: List[Req] = []
+        # Keep the final pages private on every PP stage. Publishing this
+        # prefix before consensus can free duplicate pages still read by RDMA.
+        defer_final_checkpoint = (
+            envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.get()
+            and envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+            and get_parallel().pp_size > 1
+            and get_disagg().disaggregation_decode_allocation_policy == "early"
+        )
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1234,8 +1250,12 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     continue
 
-                req.output_ids.append(next_token_id)
-                if req.grammar is not None:
+                early_kv_sent = getattr(req, "_pp_early_kv_sent", False)
+                if not early_kv_sent:
+                    req.output_ids.append(next_token_id)
+                if req.grammar is not None and not getattr(
+                    req, "_pp_early_grammar_accepted", False
+                ):
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -1256,7 +1276,10 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                self.checkpoint_disagg_prefill(req)
+                if defer_final_checkpoint and not req.pending_bootstrap:
+                    req._pp_deferred_prefill_checkpoint = True
+                else:
+                    self.checkpoint_disagg_prefill(req)
                 move(
                     [req],
                     self.disagg_prefill_transfer_queue,
@@ -1298,9 +1321,10 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
-                if not req.pending_bootstrap:
+                if not req.pending_bootstrap and not early_kv_sent:
                     self.send_kv_chunk(req, last_chunk=True)
-                req.time_stats.set_prefill_transfer_queue_entry_time()
+                if not early_kv_sent:
+                    req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
                 # being chunked reqs' prefill is not finished
@@ -1458,6 +1482,13 @@ class SchedulerDisaggregationPrefillMixin:
                 # todo: set Transferring correctly in backend
                 pass
             elif poll == KVPoll.Success:  # transfer done
+                # Only a successful PP consensus can publish the deferred
+                # prefix. Preserve the unfinished checkpoint for streaming
+                # sessions and SWA branches before release finishes the row.
+                if getattr(req, "_pp_deferred_prefill_checkpoint", False):
+                    req._pp_deferred_prefill_checkpoint = False
+                    if not req.finished():
+                        self.checkpoint_disagg_prefill(req)
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
                 if not isinstance(req.finished_reason, FINISH_ABORT):
@@ -1516,6 +1547,7 @@ class SchedulerDisaggregationPrefillMixin:
         self: Scheduler, req: Req
     ) -> Optional[Exception]:
         """Conclude an inflight request whose KV transfer failed."""
+        _drain_failed_pp_sends(req)
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -1749,7 +1781,10 @@ class SchedulerDisaggregationPrefillMixin:
         )
 
         if not last_chunk:
-            end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
+            # A non-last PP stage splits its final forward into two sends.
+            # Its private tail stays request-owned until transfer consensus.
+            if not getattr(req, "_pp_deferred_prefill_checkpoint", False):
+                end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
             # if not the last chunk and the last page is partial, delay the last partial page to the next send
             end_idx = end_idx - end_idx % page_size
             if self.enable_staging:

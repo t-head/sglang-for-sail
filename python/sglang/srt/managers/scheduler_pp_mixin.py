@@ -10,6 +10,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
@@ -383,6 +384,8 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                if envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.get():
+                    self._pp_run_early_kv_send(mb_id)
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -692,6 +695,7 @@ class SchedulerPPMixin:
         self.send_output_work = []
         self.send_proxy_requires_forward_fence = False
         self.launch_event = None
+        self._pp_last_rank_early_send_pending = None
         self.enable_pp_last_stage_stream_ordering = (
             envs.SGLANG_PP_LAST_STAGE_STREAM_ORDERING.get()
         )
@@ -1426,6 +1430,137 @@ class SchedulerPPMixin:
         output_result.copy_auxiliary_output_to_cpu()
         return output_result
 
+    def _pp_run_early_kv_send(self: Scheduler, mb_id: int) -> None:
+        """Overlap disaggregated prefill RDMA KV transfer with cur_batch forward.
+
+        On the last PP stage, synchronizes the stashed prior microbatch output
+        event, optionally advances grammar state, and enqueues the final KV
+        chunk + first token. On earlier PP stages, synchronizes the previous
+        microbatch's forward event and enqueues a non-final KV chunk reserving
+        at least the final page so KV pages stream out while the current
+        microbatch runs on GPU.
+
+        All stages defer the final prefix checkpoint until successful
+        transfer consensus. This keeps the source pages alive during RDMA.
+        Checkpointing here would also stall the next microbatch:
+        ``_pp_run_early_kv_send`` executes on the legacy default stream while
+        ``cur_batch`` runs on ``self.forward_stream``, and calling
+        ``checkpoint_disagg_prefill`` triggers synchronous ``device_indices.cpu()``
+        under HiCache ``write_through`` + ``page_first_direct`` as well as Mamba
+        state copies, implicitly serializing this overlap path behind
+        ``cur_batch``.
+        """
+        # Early sends can outlive an abort. They require the transport's
+        # in-flight accounting and detection of unsettled writes.
+        if (
+            get_disagg().disaggregation_decode_allocation_policy != "early"
+            or not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+        ):
+            self._pp_last_rank_early_send_pending = None
+            return
+
+        if self.pp_group.is_last_rank:
+            pending = self._pp_last_rank_early_send_pending
+            self._pp_last_rank_early_send_pending = None
+            if pending is None:
+                return
+            if self.disagg_metadata_buffers.output_customized_info is not None:
+                # Customized info is collected later in process_batch_result_disagg_prefill;
+                # sending final metadata early would drop it on decode.
+                return
+            target, q_event, pp_outputs_to_send = pending
+            if (
+                target is None
+                or target.forward_mode.is_prebuilt()
+                or target.forward_mode.is_idle()
+                or _pp_can_skip_output_comm(target)
+                or self.spec_algorithm.is_eagle()
+                or target.return_logprob
+                or "next_token_ids" not in pp_outputs_to_send.tensors
+            ):
+                return
+            allow_grammar = envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_GRAMMAR.get()
+            eligible = [
+                i
+                for i, req in enumerate(target.reqs)
+                if req is not target.chunked_req
+                and not req.pending_bootstrap
+                and not isinstance(req.to_finish, FINISH_ABORT)
+                and not req.finished()
+                and req.discard_output_reason is None
+                and (req.grammar is None or allow_grammar)
+                and not req.return_logprob
+                and not req.return_sampling_mask
+                and not req.return_hidden_states
+                and not req.return_routed_experts
+                and not req.return_indexer_topk
+                and not getattr(req, "_pp_early_kv_sent", False)
+                and req.disagg_kv_sender is not None
+                and req.metadata_buffer_index >= 0
+            ]
+            if not eligible:
+                return
+            if q_event is not None:
+                q_event.synchronize()
+            next_token_ids = pp_outputs_to_send.tensors["next_token_ids"].tolist()
+            for i in eligible:
+                req = target.reqs[i]
+                next_token_id = next_token_ids[i]
+                if req.grammar is not None:
+                    try:
+                        req.grammar.accept_token(next_token_id)
+                    except ValueError:
+                        # Fall back to process_batch_result_disagg_prefill for
+                        # standard grammar-abort handling.
+                        continue
+                    req._pp_early_grammar_accepted = True
+                req.output_ids.append(next_token_id)
+                if req.grammar is not None:
+                    req.grammar.finished = req.finished()
+                req.hidden_states_tensor = None
+                req.output_dsa_topk_indices = None
+                req._pp_deferred_prefill_checkpoint = True
+                self.send_kv_chunk(req, last_chunk=True)
+                req._pp_early_kv_sent = True
+                req.time_stats.set_prefill_transfer_queue_entry_time()
+        else:
+            prev_mb_id = (mb_id - 1) % self.pp_loop_size
+            prev_target = self.mbs[prev_mb_id]
+            prev_meta = self.mb_metadata[prev_mb_id]
+            if (
+                prev_target is None
+                or prev_meta is None
+                or prev_meta.forward_done is None
+                or prev_target.forward_mode.is_prebuilt()
+                or prev_target.forward_mode.is_idle()
+            ):
+                return
+            page_size = self.token_to_kv_pool_allocator.page_size
+            eligible = []
+            for req in prev_target.reqs:
+                if (
+                    req is prev_target.chunked_req
+                    or req.pending_bootstrap
+                    or isinstance(req.to_finish, FINISH_ABORT)
+                    or req.finished()
+                    or req.discard_output_reason is not None
+                    or req.return_sampling_mask
+                    or req.disagg_kv_sender is None
+                ):
+                    continue
+                # The sender infers finality from the page count. Reserve the
+                # last page until result processing supplies aux and state.
+                last_page = (len(req.origin_input_ids) - 1) // page_size
+                end_idx = min(req.extend_end, last_page * page_size)
+                if end_idx > req.start_send_idx:
+                    eligible.append((req, end_idx))
+            if not eligible:
+                return
+            prev_meta.forward_done.synchronize()
+            for req, end_idx in eligible:
+                req._pp_deferred_prefill_checkpoint = True
+                self.send_kv_chunk(req, last_chunk=False, end_idx=end_idx)
+
     def _pp_process_batch_result(
         self: Scheduler, batch: ScheduleBatch, output_result: GenerationBatchResult
     ):
@@ -1691,6 +1826,15 @@ class SchedulerPPMixin:
             target = mbs[next_first_rank_mb_id]
             if target is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
+                if (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and envs.SGLANG_OPT_PP_DISAGG_PREFILL_EARLY_SEND_KV.get()
+                ):
+                    self._pp_last_rank_early_send_pending = (
+                        target,
+                        q_event,
+                        pp_outputs_to_send,
+                    )
                 if (
                     not target.forward_mode.is_prebuilt()
                     and not _pp_can_skip_output_comm(target)
