@@ -26,7 +26,10 @@ from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
-from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+from sglang.srt.layers.dp_attention import (
+    get_dp_global_num_tokens,
+    get_is_extend_in_batch,
+)
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm80 import (
     SM80_INT8_MMA_TYPE,
@@ -708,7 +711,14 @@ def run_mega_routed_experts(
             activation_alpha=activation_alpha,
         )
 
-    global_num_tokens = _mega_moe_global_tokens_hint(buf)
+    if _is_sail:
+        global_num_tokens = (
+            _sail_mxfp4_tokens_hint(buf, num_tokens)
+            if mma_type == "mxf4xmxf4"
+            else None
+        )
+    else:
+        global_num_tokens = _mega_moe_global_tokens_hint(buf)
     mega_kwargs = {"recipe": (1, 1, 32)}
     if _is_sail:
         deep_gemm.mega_moe_pre_dispatch(
@@ -801,7 +811,7 @@ def run_mega_routed_experts(
                 topk_weight_scale=routed_scaling_factor,
             )
 
-    if global_num_tokens is not None and not _is_sail:
+    if global_num_tokens is not None:
         mega_kwargs["global_num_tokens"] = global_num_tokens
     if eplb_load_row is not None:
         mega_kwargs["cumulative_local_expert_recv_stats"] = eplb_load_row
@@ -844,6 +854,35 @@ def run_mega_routed_experts(
             **kernel_kwargs,
         )
     return y[:num_tokens]
+
+
+def _sail_mxfp4_tokens_hint(buf, num_tokens: int) -> Optional[int]:
+    # Even an idle input rank can receive expert work from the other ranks.
+    # Use the group total for tiling only; pre-dispatch still needs local rows.
+    counts = get_dp_global_num_tokens()
+    if not counts or len(counts) < 2 or get_is_capture_mode():
+        return None
+    if not get_is_extend_in_batch() or is_dsa_enable_prefill_cp():
+        return None
+    parallel = get_parallel()
+    # Both groups must span the full TP group, with no CP or SP sharding.
+    if not (
+        len(counts)
+        == parallel.attn_dp_size
+        == parallel.tp_size
+        == parallel.moe_ep_size
+        == buf.group.size()
+    ):
+        return None
+    low, high = min(counts), max(counts)
+    if (
+        low < 0
+        or low == high
+        or high > buf.num_max_tokens_per_rank
+        or counts[parallel.attn_dp_rank] != num_tokens
+    ):
+        return None
+    return sum(counts)
 
 
 def _mega_moe_global_tokens_hint(buf) -> Optional[int]:

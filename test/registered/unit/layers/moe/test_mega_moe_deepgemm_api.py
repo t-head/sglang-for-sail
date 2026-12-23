@@ -63,6 +63,51 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
 
+    def test_sail_mxfp4_tokens_hint(self):
+        def hint(
+            counts,
+            rank=0,
+            *,
+            size=4,
+            tp=4,
+            extend=True,
+            capture=False,
+            cp=False,
+            local=None,
+        ):
+            parallel = SimpleNamespace(
+                attn_dp_size=4, attn_dp_rank=rank, tp_size=tp, moe_ep_size=size
+            )
+            buf = SimpleNamespace(group=MagicMock(), num_max_tokens_per_rank=8192)
+            buf.group.size.return_value = size
+            with patch.multiple(
+                mega_moe,
+                get_dp_global_num_tokens=lambda: counts,
+                get_is_capture_mode=lambda: capture,
+                get_is_extend_in_batch=lambda: extend,
+                is_dsa_enable_prefill_cp=lambda: cp,
+                get_parallel=lambda: parallel,
+            ):
+                rows = counts[rank] if local is None else local
+                return mega_moe._sail_mxfp4_tokens_hint(buf, rows)
+
+        uneven = [8192, 8192, 8192, 0]
+        for rank in range(4):
+            self.assertEqual(hint(uneven, rank), 24576)
+        self.assertEqual(hint([1, 2, 3, 4]), 10)
+        for counts in ([0] * 4, [8192] * 4, [1, 2], [1, 2, 3, -1], [8193, 0, 0, 0]):
+            self.assertIsNone(hint(counts))
+        for options in (
+            dict(size=2),
+            dict(tp=8),
+            dict(extend=False),
+            dict(capture=True),
+            dict(cp=True),
+            dict(local=1),
+        ):
+            with self.subTest(options=options):
+                self.assertIsNone(hint(uneven, **options))
+
     def test_sail_precision_aliases_share_a_workspace(self):
         self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
             side_effect=lambda *args, **kwargs: object()
