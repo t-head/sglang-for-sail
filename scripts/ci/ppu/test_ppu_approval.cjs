@@ -300,9 +300,9 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
   const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
-  assert.deepEqual(releaseGate, {approved: true, sha: head});
+  assert.deepEqual(releaseGate, {approved: true, sha: head, protectedTarget: true});
   const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
-  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head});
+  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head, protectedTarget: true});
 
   // Unapproved 40-char SHA must fail closed.
   const unapprovedSha = "d".repeat(40);
@@ -330,6 +330,7 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   assert.deepEqual(await approved.resolve({...f, ref: "release/v1.0.0"}), {
     approved: true,
     sha: head,
+    protectedTarget: true,
   });
   assert.deepEqual(await approved.resolve({...f, ref: "feature/untrusted"}), {
     approved: false,
@@ -378,9 +379,15 @@ test("manual unit tests and light perf can pin an approved release from a workfl
   assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
   for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
     const request = {...f, label, allowReleaseTarget: true};
-    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
+    const local = await approved.resolve(request);
+    assert.equal(local.approved, true);
+    assert.equal(local.sha, other);
+    assert.equal(local.protectedTarget === true, process.env.GITHUB_REF_PROTECTED === "true");
     for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
-      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha});
+      const result = await approved.resolve({...request, ref});
+      assert.equal(result.approved, true);
+      assert.equal(result.sha, sha);
+      assert.equal(result.protectedTarget === true, sha === head);
     }
     for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
       assert.deepEqual(await approved.resolve({...request, ref}), denied);
@@ -434,7 +441,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   );
   assert.deepEqual(
     await approved.resolve({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}),
-    {approved: true, sha: head},
+    {approved: true, sha: head, protectedTarget: true},
   );
   // Still denied for untrusted cross-branch target.
   assert.deepEqual(
@@ -482,7 +489,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   f.context.sha = head;
   assert.deepEqual(
     await approved.resolve({...f, ref: "", allowedDispatchBots: allowlist}),
-    {approved: true, sha: head},
+    {approved: true, sha: head, protectedTarget: true},
   );
   f.context.ref = "refs/heads/feature/untrusted";
   f.context.sha = head;

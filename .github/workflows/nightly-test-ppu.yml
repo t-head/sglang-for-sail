@@ -194,6 +194,7 @@ jobs:
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
+      protected-source-sha: ${{ needs.pr-gate.outputs.protected_sha }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
@@ -598,6 +599,7 @@ jobs:
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
       - uses: actions/checkout@v4
@@ -681,7 +683,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
@@ -860,6 +862,7 @@ jobs:
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
       - uses: actions/checkout@v4
@@ -943,7 +946,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
@@ -1120,6 +1123,7 @@ jobs:
       RECIPE_NNODES: ${{ matrix.nnodes || 2 }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
       - uses: actions/checkout@v4
@@ -1195,6 +1199,16 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Fetch DeepGEMM cache component from the default branch
+        if: env.TIER == 'fast_sanity' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
+        uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .ppu-trusted-ci/.deepgemm-ci
+          sparse-checkout: /scripts/ci/ppu/deepgemm/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Prepare private multi-node Cluster Run inputs
         id: prepare
         env:
@@ -1212,6 +1226,11 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
+          trusted="$RUNNER_TEMP/ppu-trusted-ci"
+          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
+          if [[ -d "$component" ]]; then
+            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run multi-node PPU Pods via Cluster Run action
