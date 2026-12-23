@@ -12,12 +12,41 @@ from unittest.mock import patch
 
 import deepgemm_snapshot as dg
 import publish_deepgemm_snapshot as writer
+import recipe_deepgemm_cache as cache
 
 HERE = Path(__file__).resolve().parent
 
 
 def key(index):
     return f"kernel.gemm.{index:032x}"
+
+
+def fixture_bash():
+    # A root test container otherwise bypasses chmod on the temporary store.
+    if os.geteuid() == 0:
+        return ["setpriv", "--bounding-set=-dac_override", "bash"]
+    return ["bash"]
+
+
+# Model the same NAS path with different access for the runner and worker.
+# Only the test fixture switches permissions. The actual Pod never changes them.
+READ_ONLY = """
+store=$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT
+if [[ -z "${WRITABLE_WORKER:-}" ]]; then
+    chmod 555 "$store"
+    for dir in "$store"/v1/*/*/board; do
+        [[ ! -d "$dir" ]] || chmod 555 "$dir"
+    done
+fi
+unset PPU_CI_DEEPGEMM_SNAPSHOT_ROOT
+"""
+WRITABLE = """
+export PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=$store
+chmod 755 "$store"
+for dir in "$store"/v1/*/*/board; do
+    [[ ! -d "$dir" ]] || chmod 755 "$dir"
+done
+"""
 
 
 class SnapshotTest(unittest.TestCase):
@@ -232,7 +261,7 @@ class SnapshotTest(unittest.TestCase):
             dist.mkdir()
             (dist / "METADATA").write_text("Name: deep-gemm\nVersion: 1.0+test\n")
             compiler = venv / "bin/hgcc"
-            compiler.write_text("#!/bin/sh\necho 'Release version sdk'\n")
+            compiler.write_text('#!/bin/sh\necho "Release version ${TEST_SDK:-sdk}"\n')
             compiler.chmod(0o755)
         env = {
             **os.environ,
@@ -255,13 +284,11 @@ class SnapshotTest(unittest.TestCase):
             "TIER": tier,
             "PPU_CI_LIGHT_PERF_CASE_IDS": "prefill decode",
             "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT": str(self.root),
-            "PPU_CI_DEEPGEMM_SDK": "sdk",
-            "PPU_CI_DEEPGEMM_VERSION": "1.0+test",
             **overrides,
         }
         result = subprocess.run(
             [
-                "bash",
+                *fixture_bash(),
                 "-euc",
                 """
 exec 3>&1
@@ -269,8 +296,18 @@ source "$1/runner.sh"
 export PPU_CI_DEEPGEMM_SEED_MODE="" deepgemm_seed_publish=""
 deepgemm_prepare "$TIER" "$GITHUB_WORKSPACE/legacy"
 runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+[[ ! -e "$GITHUB_WORKSPACE/.ppu-deepgemm-seed/.shared" ]]
+"""
+                + READ_ONLY
+                + """
 cat > bench.sh <<'SH'
 set -eu
+if [[ -n "${EXPECT_HIT:-}" ]]; then
+    test -f "$(printf '%s/cache/kernel.gemm.%032x/kernel.cubin' "$DG_JIT_CACHE_DIR" "$EXPECT_HIT")"
+fi
+if [[ -n "${EXPECT_EMPTY:-}" ]]; then
+    [[ ! -d "$DG_JIT_CACHE_DIR/cache" ]]
+fi
 for n in "$@"; do
     entry=$(printf '%s/cache/kernel.gemm.%032x' "$DG_JIT_CACHE_DIR" "$n")
     [[ ! -f "$entry/kernel.cubin" ]] || continue
@@ -300,6 +337,9 @@ else
         run_rank "$PPU_CI_ARTIFACT_DIR/ranks/rank-$rank" 1 "$((rank + 2))"
     done
 fi
+"""
+                + WRITABLE
+                + """
 if [[ -n "${FINAL_EVENT:-}" ]]; then export GITHUB_EVENT_NAME="$FINAL_EVENT"; fi
 deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
 """,
@@ -394,9 +434,6 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             ("unprotected", dict(GITHUB_REF_PROTECTED="false")),
             ("tag", dict(GITHUB_REF="refs/tags/test")),
             ("mismatch", dict(PPU_CI_SOURCE_SHA="c" * 40)),
-            ("other_sdk", dict(PPU_CI_DEEPGEMM_SDK="other")),
-            ("other_library", dict(PPU_CI_DEEPGEMM_VERSION="other")),
-            ("empty", dict(KEYS="")),
         ]:
             with self.subTest(name=name):
                 self.assertFalse(self.run_recipe(name, **overrides).exists())
@@ -405,9 +442,87 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             self.run_recipe("changed", FINAL_EVENT="pull_request_target").exists()
         )
         self.assertFalse((self.root / "v1").exists())
+        self.assertFalse(self.run_recipe("empty", KEYS="").exists())
+
+    def test_first_use_of_new_image_reuses_compatible_build(self):
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        self.run_recipe(
+            "first",
+            KEYS="1",
+            PPU_CI_DEEPGEMM_SDK="stale",
+            PPU_CI_DEEPGEMM_VERSION="stale",
+        )
+        other = "sha256:" + "f" * 64
+        pr = self.run_recipe(
+            "pr-new-image",
+            GITHUB_EVENT_NAME="pull_request_target",
+            EXPECTED_IMAGE_DIGEST=other,
+            EXPECT_HIT="1",
+            KEYS="1 2",
+        )
+        self.assertFalse(pr.exists())
+        self.assertEqual(dg.restore(store, self.root / "after-pr"), 1)
+        delta = self.run_recipe(
+            "push-new-image",
+            EXPECTED_IMAGE_DIGEST=other,
+            EXPECT_HIT="1",
+            KEYS="1 2",
+        )
+        self.assertEqual(cache.keys(delta), {key(2)})
+        self.assertEqual(dg.restore(store, self.root / "after-push"), 2)
+
+    def test_runtime_versions_are_independent(self):
+        self.run_recipe("original", KEYS="1")
+        self.run_recipe("new-sdk", TEST_SDK="sdk2", EXPECT_EMPTY="1", KEYS="2")
+        metadata = next(
+            (self.root / "venv").glob(
+                "lib/python*/site-packages/deep_gemm-*.dist-info/METADATA"
+            )
+        )
+        metadata.write_text("Name: deep-gemm\nVersion: 1.0+other\n")
+        self.run_recipe("new-library", EXPECT_EMPTY="1", KEYS="3")
+        for sdk, lib, i in (
+            ("sdk", "1.0+test", 1),
+            ("sdk2", "1.0+test", 2),
+            ("sdk", "1.0+other", 3),
+        ):
+            store = dg.namespace(self.root, sdk, lib, "board")
+            self.assertEqual(set(dg.manifest(store, dg.current(store))[1]), {key(i)})
+
+    def test_writable_store_or_unknown_build_falls_back_to_private(self):
+        self.run_recipe("bootstrap", KEYS="1")
+        for name, kwargs in [
+            ("unsafe", dict(WRITABLE_WORKER="1")),
+            ("invalid", dict(TEST_SDK="../bad")),
+        ]:
+            self.assertFalse(
+                self.run_recipe(name, EXPECT_EMPTY="1", KEYS="2", **kwargs).exists()
+            )
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        self.assertEqual(dg.restore(store, self.root / "check"), 1)
+
+    def test_reject_invalid_or_changed_worker_build(self):
+        src = self.source(1)
+        (src / "BUILD").write_text("../bad\nlib\n")
+        with (
+            patch.dict(os.environ, PPU_CI_BOARD="board"),
+            self.assertRaises(ValueError),
+        ):
+            cache.publish_shared(src, self.root)
+        base = self.root / "baseline"
+        base.mkdir()
+        (base / "CURRENT").write_text("")
+        (base / "BUILD").write_text("sdk\nlib\n")
+        with (
+            patch.object(cache, "runtime_build", return_value="other\nlib\n"),
+            self.assertRaises(ValueError),
+        ):
+            cache.export_delta(src, self.root / "export", base)
+        self.assertFalse((self.root / "export").exists())
 
     def test_recipes_share_only_the_read_only_seed(self):
-        writer.publish(self.store, self.source(1))
+        self.run_recipe("init", KEYS="1")
+        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
         for mode, version in (
             ("fast_sanity", "lib+1"),
             ("light_perf", "lib+1"),
@@ -418,15 +533,18 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             env = dict(
                 os.environ,
                 GITHUB_WORKSPACE=str(work),
+                TMPDIR=str(work),
                 RECIPE_NNODES="1",
-                EXPECTED_IMAGE_DIGEST="sha256:" + "a" * 64,
+                EXPECTED_IMAGE_DIGEST="sha256:"
+                + ("a" if version != "missing" else "d") * 64,
+                PATH=str(self.root / "venv/bin") + os.pathsep + os.environ["PATH"],
                 MODEL_KEY="test",
                 PPU_CI_BOARD="board",
                 RECIPE_PPU_COUNT="1",
                 PPU_CI_LIGHT_PERF_CASE_IDS="prefill decode",
                 PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(self.root),
-                PPU_CI_DEEPGEMM_SDK="sdk",
-                PPU_CI_DEEPGEMM_VERSION=version,
+                TEST_EXPECTED=version,
+                TEST_SDK="new" if version == "missing" else "sdk",
                 GITHUB_EVENT_NAME="pull_request_target",
                 GITHUB_REF_PROTECTED="true",
                 GITHUB_SHA="sha",
@@ -434,7 +552,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             )
             subprocess.run(
                 [
-                    "bash",
+                    *fixture_bash(),
                     "-euc",
                     """
                 exec 3>&1
@@ -445,6 +563,9 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
                 artifact_dir=$GITHUB_WORKSPACE
                 cleanup_dirs=()
                 source "$source_dir/.ppu-deepgemm-runtime/worker.sh"
+                """
+                    + READ_ONLY
+                    + """
                 for id in prefill decode; do
                     if [[ "$2" == light_perf ]]; then
                         read -r PPU_CI_DEEPGEMM_SEED_MODE < "$source_dir/.ppu-deepgemm-seed/$id/MODE"
@@ -452,14 +573,17 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
                     deepgemm_worker_prepare "$id"
                     [[ "$DG_JIT_CACHE_DIR" == "$SGLANG_DG_CACHE_DIR" && "$DG_CACHE_DIR" == "$DG_JIT_CACHE_DIR" ]]
                     file="$DG_CACHE_DIR/cache/$3/kernel.cubin"
-                    if [[ "$PPU_CI_DEEPGEMM_VERSION" == missing ]]; then
-                        [[ "$seed_mode" == private && ! -e "$file" ]]
+                    if [[ "$TEST_EXPECTED" == missing ]]; then
+                        [[ "$seed_mode" == shared && ! -e "$file" ]]
                     else
                         [[ "$seed_mode" == shared && "$(cat "$file")" == binary-1 ]]
                         echo private > "$file"
                     fi
                 done
                 rm -rf -- "${cleanup_dirs[@]}"
+                """
+                    + WRITABLE
+                    + """
             """,
                     "bash",
                     str(HERE),
@@ -469,7 +593,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
                 env=env,
                 check=True,
             )
-        writer.verify(*dg.manifest(self.store, dg.current(self.store)))
+        writer.verify(*dg.manifest(store, dg.current(store)))
 
 
 if __name__ == "__main__":

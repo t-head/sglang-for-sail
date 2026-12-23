@@ -5,27 +5,35 @@ _deepgemm_component=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 deepgemm_worker_prepare() {
     local cache_work candidate_cache
+    local -a copy_args
     seed_stage="$source_dir/.ppu-deepgemm-seed${1:+/$1}"
     cache_export="$artifact_dir/deepgemm-cache-export${1:+/$1}"
     unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
-    if [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
-        seed_stage="$source_dir/.ppu-deepgemm-seed/.shared"
-    fi
     if [[ -n "$seed_mode" ]]; then
         cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX") || return 1
         cleanup_dirs+=("$cache_work")
         candidate_cache="$cache_work/deepgemm"
         mkdir -m 700 -- "$candidate_cache" || return 1
+        copy_args=("$seed_stage" "$candidate_cache")
+        if [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
+            seed_stage="$cache_work/baseline"
+            copy_args=(--seed-shared --baseline "$seed_stage" "$source_dir/.ppu-deepgemm-seed" "$candidate_cache")
+        fi
         if [[ "$seed_mode" == record || "$seed_mode" == private ]] ||
-            python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
-                "$seed_stage" "$candidate_cache"; then
+            python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" "${copy_args[@]}"; then
             if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
                 export PPU_CI_DEEPGEMM_HITS="$cache_work/hits.json"
                 export PPU_CI_DEEPGEMM_INCOMPLETE="$cache_work/usage-incomplete"
             fi
             export SGLANG_DG_CACHE_DIR="$candidate_cache"
             export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+        elif [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
+            # Never use a partial copy or export from a failed restore.
+            seed_mode=private
+            export SGLANG_DG_CACHE_DIR="$cache_work/empty"
+            export DG_JIT_CACHE_DIR="$SGLANG_DG_CACHE_DIR" DG_CACHE_DIR="$SGLANG_DG_CACHE_DIR"
+            mkdir -m 700 -- "$SGLANG_DG_CACHE_DIR" || return 1
         else
             # Never export the node-local fallback cache after a failed restore.
             seed_mode=""
