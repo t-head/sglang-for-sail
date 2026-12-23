@@ -18,6 +18,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.common import is_sail
 
 _is_npu = is_npu()
 
@@ -684,24 +685,22 @@ def gather_row_bonus_triton(*, table: torch.Tensor, idx: torch.Tensor) -> torch.
 
 
 def _row_argmax(logits: torch.Tensor, fused: bool = False) -> torch.Tensor:
-    # torch.argmax uses one block per row; at few rows x wide vocab that is ~7x
-    # off the memory the reduction touches. The fused kernel does not reproduce
-    # torch.argmax's NaN selection, hence the opt-in.
-    if (
-        fused
-        and logits.is_cuda
-        and logits.dim() == 2
-        and logits.dtype == torch.float32
-        and logits.stride(1) == 1
-        and (
-            logits.shape[0] <= 64
-            or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
-        )
-        and logits.shape[1] >= 4096
-    ):
-        from sglang.kernels.ops.speculative.row_argmax import row_argmax
+    if fused and logits.is_cuda and logits.ndim == 2 and logits.dtype == torch.float32:
+        rows, vocab = logits.shape
+        if is_sail():
+            # The second grid dimension indexes 4096-column tiles.
+            if rows > 0 and 4096 <= vocab <= 65535 * 4096:
+                from sglang.kernels.ops.speculative.row_argmax import _medium_row_argmax
 
-        return row_argmax(logits)
+                return _medium_row_argmax(logits, sail_wide=True)
+        elif (
+            logits.stride(1) == 1
+            and vocab >= 4096
+            and (rows <= 64 or (rows <= 384 and vocab >= 65536))
+        ):
+            from sglang.kernels.ops.speculative.row_argmax import row_argmax
+
+            return row_argmax(logits)
     return torch.argmax(logits, dim=-1)
 
 
