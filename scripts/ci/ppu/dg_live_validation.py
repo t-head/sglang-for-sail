@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -37,7 +38,8 @@ ROUNDS = dict(
     parallel=["left", "right"],
     verify=["verify"],
 )
-RECEIPTS = Path("/dg-reports")
+CLEAN_BASE = Path("/dg-ci-runs")
+PUBLISHER = Path("/dg-publisher")
 INPUTS = Path("/dg-case-input")
 APPROVED_ROOT = "cfbe6022e4898580f6d25b895c947706b9c55a4b9b6d2b498130d2daf792fd8f"
 COMPONENT = ROOT / ".dg-component"
@@ -111,33 +113,18 @@ def prepare():
     resolved = recipe_image.resolve_target(cfg)
     digest = resolved["expected_digest"]
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "unpinned runtime")
-    private = config_dir / "output/retained"
-    require(
-        private.is_dir()
-        and not private.is_symlink()
-        and private.stat().st_uid == os.geteuid()
-        and private.stat().st_mode & 0o077 == 0,
-        "unexpected private scratch",
-    )
     runner = Path(ENV["RUNNER_TEMP"])
     component = COMPONENT
     shutil.copytree(checkout / "scripts/ci/ppu/deepgemm", component)
     shutil.move(str(checkout), str(runner / "dg-checkout"))
     shutil.move(str(infra), str(runner / "dg-infra"))
     logs = tempfile.mkdtemp(prefix="dg-live-", dir=runner)
-    raw = Path(
-        tempfile.mkdtemp(prefix="dg-live-" + ENV["GITHUB_RUN_ID"] + "-", dir=private)
-    )
-    require(
-        raw.is_absolute()
-        and raw.resolve() == raw
-        and not any(c in str(raw) for c in ":,\r\n"),
-        "invalid output mount",
-    )
-    (raw / "data").mkdir(mode=0o700)
-    (raw / "reports").mkdir(mode=0o700)
-    state_file().write_text(json.dumps(dict(raw=str(raw))))
+    run = ENV["GITHUB_RUN_ID"] + "-" + ENV["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run), "invalid run ID")
+    scratch = root / ".ci-runs" / run
+    state_file().write_text(json.dumps(dict(logs=logs)))
     plan = dict(
+        run=run,
         digest=digest,
         root=str(root),
         phase="cold",
@@ -155,20 +142,26 @@ def prepare():
         },
     )
     PLAN.write_text(json.dumps(plan))
+    mounts = {
+        "image": resolved["pull_ref"],
+        "logs": logs,
+        "cleanup": f"{scratch.parent}:/dg-ci-runs:rw",
+    }
+    for phase in ROUNDS:
+        work = scratch / phase
+        mounts["compute_" + phase] = f"{work}/compute:/dg-case-output:rw"
+        publisher = (
+            f"{work}/compute:/dg-case-input:ro,{work}/publisher:/dg-publisher:rw"
+        )
+        if phase in ("cold", "delta", "parallel"):
+            publisher += f",{root}/v1:{root}/v1:rw"
+        mounts["publish_" + phase] = publisher
     with open(ENV["GITHUB_OUTPUT"], "a") as outputs:
-        for k, v in (
-            ("image", resolved["pull_ref"]),
-            ("mounts", f"{raw}/data:/dg-case-output:rw"),
-            ("reader", f"{raw}/data:/dg-case-input:ro,{raw}/reports:/dg-reports:rw"),
-            (
-                "writer",
-                f"{raw}/data:/dg-case-input:ro,{raw}/reports:/dg-reports:rw,{root}:{root}:rw",
-            ),
-            ("logs", logs),
-        ):
+        for k, v in mounts.items():
             print("::add-mask::" + v, flush=True)
             print(k + "=" + v, file=outputs)
     print("Protected source, pinned component and runtime checked", digest, flush=True)
+    print("Approved release", ENV["PPU_CI_SOURCE_SHA"], flush=True)
 
 
 def prepare_pod(phase, publishing):
@@ -178,15 +171,26 @@ def prepare_pod(phase, publishing):
     root = Path(plan["root"])
     require(root.is_dir() and root.resolve() == root, "store not mounted")
     needs_write = publishing and phase in ("cold", "delta", "parallel")
+    persistent = root / "v1"
     require(
-        bool(os.statvfs(root).f_flag & os.ST_RDONLY) != needs_write
-        and os.access(root, os.W_OK) == needs_write
+        os.statvfs(root).f_flag & os.ST_RDONLY
+        and not os.access(root, os.W_OK)
         and os.access(root, os.R_OK | os.X_OK),
-        "incorrect cache mount mode",
+        "root must be read-only",
     )
+    if persistent.exists():
+        require(
+            persistent.resolve() == persistent
+            and persistent.is_dir()
+            and bool(os.statvfs(persistent).f_flag & os.ST_RDONLY) != needs_write
+            and os.access(persistent, os.W_OK) == needs_write,
+            "incorrect cache mount mode",
+        )
     require(os.statvfs(root.parent).f_flag & os.ST_RDONLY, "writable parent")
     if needs_write:
-        with tempfile.TemporaryDirectory(prefix=".dg-check-", dir=root) as scratch:
+        with tempfile.TemporaryDirectory(
+            prefix=".dg-check-", dir=persistent
+        ) as scratch:
             test = Path(scratch)
             (test / "a").write_bytes(b"probe")
             os.link(test / "a", test / "b")
@@ -217,8 +221,10 @@ def prepare_pod(phase, publishing):
 
 def worker(phase):
     prepare_pod(phase, False)
-    output = Path("/dg-case-output") / phase
-    output.mkdir(mode=0o700)
+    output = Path("/dg-case-output")
+    require(
+        output.is_dir() and not any(output.iterdir()), "expected empty case scratch"
+    )
     root = Path((ROOT / ".ppu-deepgemm-seed/ROOT").read_text().strip())
     with os.scandir(root) as entries:
         next(entries, None)
@@ -233,19 +239,32 @@ def worker(phase):
     baseline = dg.current(store) if os.path.lexists(store / "current") else None
     count = len(dg.manifest(store, baseline)[1]) if baseline else 0
     (output / "baseline.json").write_text(
-        json.dumps(dict(build=build, count=count, revision=baseline))
+        json.dumps(
+            dict(
+                build=build,
+                count=count,
+                revision=baseline,
+                uid=os.geteuid(),
+                gid=os.getegid(),
+            )
+        )
     )
     os.chdir(ROOT)
-    with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(dir=output) as temp:
         jobs = {}
         start = time.monotonic()
         for i, case in enumerate(ROUNDS[phase]):
             home = Path(temp) / case
             home.mkdir()
+            jit = output / case / "jit"
+            jit.mkdir(parents=True)
+            (output / case / "export").mkdir()
             env = dict(
                 ENV,
                 HOME=str(home),
-                TMPDIR="/tmp",
+                TMPDIR=str(jit),
+                CUDA_CACHE_PATH=str(home / "cuda"),
+                TORCH_EXTENSIONS_DIR=str(home / "torch"),
                 OMP_NUM_THREADS="2",
                 OPENBLAS_NUM_THREADS="2",
                 SGLANG_CACHE_DIR=str(home / "sg"),
@@ -253,7 +272,7 @@ def worker(phase):
                 XDG_CACHE_HOME=str(home / "cache"),
                 PPU_CI_BOARD="ZW-M890P",
                 PPU_CI_RECIPE_SOURCE_DIR=str(ROOT),
-                PPU_CI_ARTIFACT_DIR=str(output),
+                PPU_CI_ARTIFACT_DIR=str(output / case / "export"),
                 SGLANG_ENABLE_JIT_DEEPGEMM="1",
                 SGLANG_JIT_DEEPGEMM_PRECOMPILE="0",
                 DG_JIT_PRINT_COMPILER_COMMAND="1",
@@ -280,6 +299,17 @@ def worker(phase):
                     stderr=subprocess.STDOUT,
                 )
         results = {k: p.wait() for k, p in jobs.items()}
+        for case, rc in results.items():
+            if rc:
+                log = (output / (case + ".log")).read_text(errors="replace")
+                errors = re.findall(r"^([A-Za-z]{1,40}(?:Error|Exception)):", log, re.M)
+                print(
+                    "DG_CASE_ERROR",
+                    case,
+                    errors[-1] if errors else "unknown",
+                    flush=True,
+                )
+            shutil.rmtree(output / case / "jit")
         require(all(v == 0 for v in results.values()), "case failure")
         (output / "wall").write_text(str(time.monotonic() - start))
 
@@ -354,6 +384,8 @@ def finish(state, phase):
         )
     record = dict(
         phase=phase,
+        worker_uid=base["uid"],
+        worker_gid=base["gid"],
         build=base["build"].splitlines(),
         previous=prior,
         before=len(before),
@@ -480,9 +512,6 @@ def seal():
         and ENV["DG_CLUSTER_RESULT"] == "succeeded",
         "worker failed. No publication.",
     )
-    data = Path(json.loads(state_file().read_text())["raw"]) / "data" / phase
-    require((data / "storage-read-only").is_file(), "missing storage evidence")
-    require((data / "wall").is_file(), "incomplete compute")
     plan["completed_worker"] = {
         k: ENV[k]
         for k in (
@@ -504,7 +533,7 @@ def publish(phase):
     sys.path.insert(0, str(COMPONENT))
     import recipe_deepgemm_cache as cache
 
-    source = INPUTS / phase
+    source = INPUTS
     require(
         source.resolve() == source
         and source.is_dir()
@@ -526,15 +555,40 @@ def publish(phase):
         == cache.runtime_build(),
         "publisher build mismatch",
     )
-    with tempfile.TemporaryDirectory(dir="/tmp") as work:
+    with tempfile.TemporaryDirectory(dir=PUBLISHER) as work:
         state["raw"] = str(Path(work).resolve())
-        shutil.copytree(source, Path(work) / phase, symlinks=True)
+        dest = Path(work) / phase
+        shutil.copytree(source, dest, symlinks=True)
+        for case in ROUNDS[phase]:
+            incoming = dest / case / "export/deepgemm-cache-export" / case
+            if incoming.exists():
+                target = dest / "deepgemm-cache-export"
+                target.mkdir(exist_ok=True)
+                incoming.rename(target / case)
         record = finish(state, phase)
+        record.update(
+            publisher_uid=os.geteuid(),
+            publisher_gid=os.getegid(),
+            snapshot_uid=(
+                Path(state["root"])
+                / "v1"
+                / state["build"].splitlines()[0]
+                / state["build"].splitlines()[1]
+                / ENV["PPU_CI_BOARD"]
+                / "current"
+                / "manifest.json"
+            )
+            .stat()
+            .st_uid,
+        )
         result = dict(
             report=record,
             continuation={k: state[k] for k in ("revision", "keys", "build")},
         )
-        (RECEIPTS / (phase + ".json")).write_text(json.dumps(result))
+        payload = base64.b64encode(
+            json.dumps(result, separators=(",", ":")).encode()
+        ).decode()
+        print("DG_RECEIPT", phase, payload, flush=True)
 
 
 def accept():
@@ -545,12 +599,18 @@ def accept():
         "missing worker confirmation",
     )
     require(ENV["DG_PUBLISH_RESULT"] == "succeeded", "publisher failed")
-    path = (
-        Path(json.loads(state_file().read_text())["raw"])
-        / "reports"
-        / (phase + ".json")
+    job = ENV["DG_PUBLISH_JOB"]
+    require(re.fullmatch(r"[a-z0-9-]{1,100}", job), "bad job name")
+    logs = Path(json.loads(state_file().read_text())["logs"])
+    log = logs / job / "monitor.log"
+    receipts = set(
+        re.findall(
+            r"DG_RECEIPT " + phase + r" ([A-Za-z0-9+/=]{20,12288})",
+            log.read_text(errors="replace"),
+        )
     )
-    result = json.loads(path.read_text())
+    require(len(receipts) == 1, "publication receipt unavailable")
+    result = json.loads(base64.b64decode(receipts.pop(), validate=True))
     record = result["report"]
     require(
         record["phase"] == phase
@@ -590,31 +650,27 @@ def main():
                 path.read_text(errors="replace"),
             ):
                 print("DG_FAILURE", role, line, kind)
-        data = Path(json.loads(state_file().read_text())["raw"]) / "data"
-        for phase, cases in ROUNDS.items():
-            for case in cases:
-                log = data / phase / (case + ".log")
-                if (
-                    log.resolve() == log
-                    and log.is_file()
-                    and log.stat().st_size < 2**24
-                ):
-                    errors = re.findall(
-                        r"^([A-Za-z]{1,40}(?:Error|Exception)):",
-                        log.read_text(errors="replace"),
-                        re.M,
-                    )
-                    if errors:
-                        print("Case error types", case, errors[-3:])
+            for case, kind in re.findall(
+                r"DG_CASE_ERROR ([a-z]{1,10}) ([A-Za-z]{1,50})",
+                path.read_text(errors="replace"),
+            ):
+                print("DG_CASE_ERROR", case, kind)
     elif operation == "clean":
-        raw = Path(json.loads(state_file().read_text())["raw"])
+        plan = json.loads(PLAN.read_text())
+        run = plan["run"]
+        require(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run), "invalid run")
+        base = CLEAN_BASE
+        target = base / run
         require(
-            raw.name.startswith("dg-live-" + ENV["GITHUB_RUN_ID"] + "-")
-            and not raw.is_symlink(),
-            "unexpected scratch",
+            base.resolve() == base
+            and target.resolve() == target
+            and not target.is_symlink(),
+            "invalid private directory",
         )
-        shutil.rmtree(raw)
-        state_file().unlink()
+        if target.exists():
+            shutil.rmtree(target)
+        require(not os.path.lexists(target), "cleanup failed")
+        print("Deleted this run's private cache", run, flush=True)
 
 
 if __name__ == "__main__":

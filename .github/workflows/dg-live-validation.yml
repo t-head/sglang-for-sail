@@ -96,7 +96,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker cold
           timeout_minutes: '55'
-          host_volumes: ${{ steps.setup.outputs.mounts }}
+          host_volumes: ${{ steps.setup.outputs.compute_cold }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -123,7 +123,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish cold
           timeout_minutes: '35'
-          host_volumes: ${{ steps.setup.outputs.writer }}
+          host_volumes: ${{ steps.setup.outputs.publish_cold }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -131,6 +131,7 @@ jobs:
       - name: cold | Check the publication receipt and record metrics
         env:
           DG_PHASE: cold
+          DG_PUBLISH_JOB: ${{ steps.publisher_cold.outputs.job_name }}
           DG_PUBLISH_RESULT: ${{ steps.publisher_cold.outputs.job_status }}
           DG_PUBLISH_SECONDS: ${{ steps.publisher_cold.outputs.duration_seconds }}
           DG_PUBLISH_QUEUE: ${{ steps.publisher_cold.outputs.queue_duration_seconds }}
@@ -149,7 +150,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker delta
           timeout_minutes: '55'
-          host_volumes: ${{ steps.setup.outputs.mounts }}
+          host_volumes: ${{ steps.setup.outputs.compute_delta }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -176,7 +177,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish delta
           timeout_minutes: '35'
-          host_volumes: ${{ steps.setup.outputs.writer }}
+          host_volumes: ${{ steps.setup.outputs.publish_delta }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -184,6 +185,7 @@ jobs:
       - name: delta | Check the publication receipt and record metrics
         env:
           DG_PHASE: delta
+          DG_PUBLISH_JOB: ${{ steps.publisher_delta.outputs.job_name }}
           DG_PUBLISH_RESULT: ${{ steps.publisher_delta.outputs.job_status }}
           DG_PUBLISH_SECONDS: ${{ steps.publisher_delta.outputs.duration_seconds }}
           DG_PUBLISH_QUEUE: ${{ steps.publisher_delta.outputs.queue_duration_seconds }}
@@ -202,7 +204,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker hot
           timeout_minutes: '55'
-          host_volumes: ${{ steps.setup.outputs.mounts }}
+          host_volumes: ${{ steps.setup.outputs.compute_hot }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -229,7 +231,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish hot
           timeout_minutes: '35'
-          host_volumes: ${{ steps.setup.outputs.reader }}
+          host_volumes: ${{ steps.setup.outputs.publish_hot }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -237,6 +239,7 @@ jobs:
       - name: hot | Check the publication receipt and record metrics
         env:
           DG_PHASE: hot
+          DG_PUBLISH_JOB: ${{ steps.publisher_hot.outputs.job_name }}
           DG_PUBLISH_RESULT: ${{ steps.publisher_hot.outputs.job_status }}
           DG_PUBLISH_SECONDS: ${{ steps.publisher_hot.outputs.duration_seconds }}
           DG_PUBLISH_QUEUE: ${{ steps.publisher_hot.outputs.queue_duration_seconds }}
@@ -255,7 +258,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker parallel
           timeout_minutes: '55'
-          host_volumes: ${{ steps.setup.outputs.mounts }}
+          host_volumes: ${{ steps.setup.outputs.compute_parallel }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -282,7 +285,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish parallel
           timeout_minutes: '35'
-          host_volumes: ${{ steps.setup.outputs.writer }}
+          host_volumes: ${{ steps.setup.outputs.publish_parallel }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -290,6 +293,7 @@ jobs:
       - name: parallel | Check the publication receipt and record metrics
         env:
           DG_PHASE: parallel
+          DG_PUBLISH_JOB: ${{ steps.publisher_parallel.outputs.job_name }}
           DG_PUBLISH_RESULT: ${{ steps.publisher_parallel.outputs.job_status }}
           DG_PUBLISH_SECONDS: ${{ steps.publisher_parallel.outputs.duration_seconds }}
           DG_PUBLISH_QUEUE: ${{ steps.publisher_parallel.outputs.queue_duration_seconds }}
@@ -308,7 +312,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py worker verify
           timeout_minutes: '55'
-          host_volumes: ${{ steps.setup.outputs.mounts }}
+          host_volumes: ${{ steps.setup.outputs.compute_verify }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -335,7 +339,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py publish verify
           timeout_minutes: '35'
-          host_volumes: ${{ steps.setup.outputs.reader }}
+          host_volumes: ${{ steps.setup.outputs.publish_verify }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
@@ -343,6 +347,7 @@ jobs:
       - name: verify | Check the publication receipt and record metrics
         env:
           DG_PHASE: verify
+          DG_PUBLISH_JOB: ${{ steps.publisher_verify.outputs.job_name }}
           DG_PUBLISH_RESULT: ${{ steps.publisher_verify.outputs.job_status }}
           DG_PUBLISH_SECONDS: ${{ steps.publisher_verify.outputs.duration_seconds }}
           DG_PUBLISH_QUEUE: ${{ steps.publisher_verify.outputs.queue_duration_seconds }}
@@ -352,6 +357,20 @@ jobs:
         env:
           DG_LOGS: ${{ steps.setup.outputs.logs }}
         run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py diagnose
-      - name: Remove only the private validation outputs
+      - name: Clean only the private NAS subtree for this run
         if: always() && steps.setup.outcome == 'success'
-        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py clean
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-private-cleanup
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py clean
+          timeout_minutes: '25'
+          host_volumes: ${{ steps.setup.outputs.cleanup }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}

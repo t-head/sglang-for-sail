@@ -14,7 +14,10 @@ import torch
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python"))
 JIT = Path(os.environ["DG_JIT_CACHE_DIR"])
-if not JIT.is_relative_to("/tmp") or JIT.resolve() != JIT:
+if (
+    not JIT.is_relative_to(Path("/dg-case-output") / sys.argv[1] / "jit")
+    or JIT.resolve() != JIT
+):
     raise RuntimeError("expected private JIT")
 sys.path.insert(0, str(ROOT / ".ppu-deepgemm-runtime"))
 from recipe_deepgemm_cache import keys, runtime_build  # noqa: E402
