@@ -203,6 +203,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         self.assertEqual(image["type"], "string")
         jobs = self.dispatch["jobs"]
         planner = next(s for s in jobs["plan"]["steps"] if s.get("id") == "refs")
+        for expression in planner["env"].values():
+            self.assertNotIn("secrets.PPU_CI_RECIPE_IMAGE_REPO", expression)
         for key in ("image_ref", "image_tag", "image_digest"):
             self.assertEqual(planner["env"][key.upper()], f"${{{{ inputs.{key} }}}}")
         self.assertEqual(
@@ -237,6 +239,19 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         )
         for event, override, tag, pin, configured, allowed, runtime in (
             ("workflow_dispatch", repo, "nightly", "", "", repo, ""),
+            ("workflow_dispatch", repo, "nightly", "", "", f"{original},\n{repo}", ""),
+            ("workflow_dispatch", repo, "", digest, "", f" {repo}\r\n", ""),
+            ("workflow_dispatch", repo, "", digest, "", "  ghcr.io/example/  ", ""),
+            (
+                "workflow_dispatch",
+                repo,
+                "nightly",
+                "",
+                f" {repo}\n",
+                f"{original},{repo}",
+                "",
+            ),
+            ("workflow_dispatch", repo, "nightly", "", "", "", f"\t{repo}  "),
             ("workflow_dispatch", repo, "", digest, original, "ghcr.io/example/", ""),
             ("workflow_dispatch", repo, "nightly", "", repo, f"{original},{repo}", ""),
             ("workflow_dispatch", repo, "", digest, original, f"{original},{repo}", ""),
@@ -264,6 +279,10 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 outputs = self.run_nightly_plan(scope)
                 for secret in filter(None, scope["secrets"].values()):
                     self.assertNotIn(secret, outputs["image"])
+                    # The Actions runner also registers trimmed nonempty lines.
+                    for line in secret.splitlines():
+                        if line.strip():
+                            self.assertNotIn(line.strip(), outputs["image"])
                 scope["needs"]["plan"] = {"outputs": outputs}
                 values = self.evaluate_workflow(expressions, scope)
                 for name, scheduled in (
@@ -278,8 +297,9 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
 
         # GitHub can omit a job output that it suspects contains a secret.
         scope["needs"]["plan"]["outputs"] = {"image": ""}
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.evaluate_workflow(expressions, scope)
+        for name in BRANCHES:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.evaluate_workflow({"repo": expressions[f"{name}-repo"]}, scope)
 
     def test_branch_delete_delegates_to_same_commit_cleanup(self):
         path = ROOT / ".github/workflows/ppu-deepgemm-delete.yml"
@@ -554,6 +574,7 @@ const vm = require('node:vm');
 const {expressions, scope} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const context = vm.createContext(Object.assign(scope, {
   fromJSON: JSON.parse, always: () => true, cancelled: () => false,
+  join: (values, separator) => values.join(separator),
   contains: (values, value) => values.includes(value),
   format: (pattern, ...args) => pattern.replace(/\{(\d+)\}/g, (_, i) => args[i]),
 }));
