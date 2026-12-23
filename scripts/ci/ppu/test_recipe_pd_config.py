@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only contracts for the standard DeepSeek 2P1D performance policy."""
+"""CPU-only contracts for a synthetic 2P1D performance deployment."""
 
 import copy
 import hashlib
@@ -12,16 +12,12 @@ from unittest.mock import patch
 import ppu_recipe as recipes
 import recipe_select as selector
 import yaml
+from recipe_test_fixtures import ROOT, use_catalog
 
-RECIPE = (
-    recipes.REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml"
-)
-POLICY = recipes.REPO_ROOT / "test/ppu/policy/models/deepseek-v4.1-flash-1017.yaml"
-GOLDEN = (
-    recipes.REPO_ROOT
-    / "test/ppu/golden/performance_deepseek_v41_flash_1017_mxfp4_890p.json"
-)
-MODEL = "deepseek-v4.1-flash-1017"
+RECIPE = ROOT / "test/ppu/recipes/fixture/PD.yaml"
+POLICY = ROOT / "test/ppu/policy/models/pd-fixture.yaml"
+GOLDEN = ROOT / "test/ppu/golden/performance_pd_fixture_890p.json"
+MODEL = POLICY.stem
 
 
 def replace(doc, path, value):
@@ -31,6 +27,9 @@ def replace(doc, path, value):
 
 
 class RecipePDConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(use_catalog())
+
     def resolve(self, policy=None, recipe=None, golden=None, tier="e2e_perf", **kwargs):
         load = recipes._load_yaml
         read = Path.read_text
@@ -447,9 +446,9 @@ class RecipePDConfigTest(unittest.TestCase):
             self.assertNotEqual(self.resolve()["config_digest"], original)
         with tempfile.TemporaryDirectory() as temp:
             assets = Path(temp) / "assets.yaml"
-            assets.write_text("deepseek-v4.1-flash-1017-mxfp4: /models/deepseek1017\n")
+            assets.write_text("pd-fixture: /models/example\n")
             config = self.resolve(assets_map_path=assets)
-            self.assertEqual(config["resolved_model"], "/models/deepseek1017")
+            self.assertEqual(config["resolved_model"], "/models/example")
             for role in config["pd_config"]["roles"].values():
                 self.assertEqual(
                     role["resolved"]["resolved_model"], config["resolved_model"]

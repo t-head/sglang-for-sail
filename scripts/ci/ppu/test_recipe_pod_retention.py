@@ -18,6 +18,7 @@ if str(RUNNER_DIR) not in sys.path:
 from recipe_publish import validate  # noqa: E402
 from recipe_report import main as report_recipe  # noqa: E402
 from recipe_retention import retain  # noqa: E402
+from recipe_test_fixtures import ROOT as FIXTURE_ROOT  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 POD_SCRIPT = REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh"
@@ -158,6 +159,15 @@ def _restore_tree_perms(root: Path) -> None:
 
 
 class PodSignalAndRetentionTest(unittest.TestCase):
+    def setUp(self):
+        # Public report validation reads the model policy even for failed jobs.
+        policy_root = patch.dict(
+            os.environ,
+            PPU_CI_POLICY_ROOT=str(FIXTURE_ROOT / "test/ppu/policy/models"),
+        )
+        policy_root.start()
+        self.addCleanup(policy_root.stop)
+
     def _prepare_pod_sandbox(
         self,
         root: Path,

@@ -19,6 +19,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ppu_notify_summary as notify
+from recipe_test_fixtures import ROOT as FIXTURE_ROOT
 
 
 class NotifySummaryTest(unittest.TestCase):
@@ -932,6 +933,7 @@ class SGLangNotificationTest(unittest.TestCase):
         model = "glm-5.3"
         source = "a" * 40
         environment = {
+            "PPU_CI_POLICY_ROOT": str(FIXTURE_ROOT / "test/ppu/policy/models"),
             "GITHUB_WORKFLOW_REF": "example/framework/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/main",
             "NOTIFY_MATRIX": json.dumps({"include": [{"model": model}]}),
             "NOTIFY_SOURCE_SHA": source,
@@ -995,14 +997,14 @@ class SGLangNotificationTest(unittest.TestCase):
     def test_nightly_collector_handles_multinode_job_name(self):
         import ppu_notify_nightly as nightly
 
-        model = "deepseek-v4-pro"
+        model = "fixture-multinode"
         golden_path = (
-            Path(__file__).resolve().parents[3]
-            / "test/ppu/golden/accuracy_deepseek_v4_pro_mxfp4_890p.json"
+            FIXTURE_ROOT / "test/ppu/golden/accuracy_fixture_multinode_890p.json"
         )
         golden = json.loads(golden_path.read_text(encoding="utf-8"))
         source = "a" * 40
         environment = {
+            "PPU_CI_POLICY_ROOT": str(FIXTURE_ROOT / "test/ppu/policy/models"),
             "GITHUB_WORKFLOW_REF": "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd",
             "NOTIFY_MATRIX": json.dumps(
                 {"include": [{"model": model, "ppu_count": 8, "nnodes": 2}]}
@@ -1164,7 +1166,7 @@ class SGLangNotificationTest(unittest.TestCase):
     def test_baseline_pending_810e_renders_em_dash(self):
         import ppu_notify_nightly as nightly
 
-        model = "qwen3.8-27b-810e-bf16"
+        model = "fixture-loader-810e-bf16"
         source = "a" * 40
         environment = {
             "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
@@ -1212,7 +1214,7 @@ class SGLangNotificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Copy only policy and recipe inputs to simulate a pending baseline.
-            source_ppu = Path(__file__).resolve().parents[3] / "test/ppu"
+            source_ppu = FIXTURE_ROOT / "test/ppu"
             fixture_ppu = root / "test/ppu"
             for directory in ("policy/models", "recipes"):
                 shutil.copytree(source_ppu / directory, fixture_ppu / directory)

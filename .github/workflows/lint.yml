@@ -8,12 +8,15 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       MINT_VERSION: 4.2.559
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Fail-fast gate: docs_new/ was renamed to docs/ (#32123). git's rename
       # detection silently re-adds NEW files under docs_new/ on merge without a
@@ -67,9 +70,11 @@ jobs:
         run: SKIP=no-commit-to-branch pre-commit run --all-files --show-diff-on-failure
 
       - name: Validate PPU recipes and render PR command diff
+        id: recipe-report
         if: ${{ !cancelled() }}
         env:
           EVENT_NAME: ${{ github.event_name }}
+          MATRIX_REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
@@ -77,7 +82,10 @@ jobs:
             bash -n "$script"
           done
           python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
-          python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
+          python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix \
+            --github-source "$MATRIX_REPOSITORY@$(git rev-parse HEAD)" \
+            --output "$RUNNER_TEMP/PPU-Recipe-CI-Matrix.md" \
+            --summary "$GITHUB_STEP_SUMMARY"
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
             python3 -B scripts/ci/ppu/ppu_recipe.py diff \
               --base-ref "${BASE_SHA}" \
@@ -96,6 +104,14 @@ jobs:
               fi
             fi
           fi
+
+      - name: Upload PPU recipe matrix
+        if: ${{ !cancelled() && steps.recipe-report.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-recipe-matrix
+          path: ${{ runner.temp }}/PPU-Recipe-CI-Matrix.md
+          if-no-files-found: error
 
       - name: Notify PPU recipe contract SHA-256 changes
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
