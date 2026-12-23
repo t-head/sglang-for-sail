@@ -50,6 +50,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.moe.mega_moe import MhcExpertPair
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     deepgemm_mxfp8_linear_input,
@@ -293,6 +294,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None
     accepts_token_fp8: bool = False
     accepts_shared_token_fp8: bool = False
     accepts_v41f_mhc_token_fp8: Optional[Callable[[ForwardBatch, int], bool]] = None
@@ -325,6 +327,21 @@ def mega_moe_input_of(
     from sglang.srt.layers.moe.mega_moe import mega_moe_input_target
 
     return partial(mega_moe_input_target, mlp, forward_batch=forward_batch)
+
+
+def ppu_routed_mxfp4_target_of(layer) -> Optional[Callable[[int, torch.device], Any]]:
+    if not get_platform().is_sail:
+        return None
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None or not hasattr(mlp, "experts"):
+        return None
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+
+    if get_parallel().attn_tp_size > 1 and not get_moe_a2a_backend().is_none():
+        return None
+    from sglang.srt.layers.moe.mega_moe import ppu_mega_moe_mxfp4_target
+
+    return partial(ppu_mega_moe_mxfp4_target, mlp)
 
 
 def accepts_shared_token_fp8(layer) -> bool:
@@ -362,6 +379,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    ppu_routed_mxfp4_target: Optional[Callable[[int, torch.device], Any]] = None,
     accepts_token_fp8: bool = False,
     accepts_shared_token_fp8: bool = False,
     accepts_v41f_mhc_token_fp8: Optional[Callable[[ForwardBatch, int], bool]] = None,
@@ -383,6 +401,7 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        ppu_routed_mxfp4_target=ppu_routed_mxfp4_target,
         accepts_token_fp8=accepts_token_fp8,
         accepts_shared_token_fp8=accepts_shared_token_fp8,
         accepts_v41f_mhc_token_fp8=accepts_v41f_mhc_token_fp8,
@@ -829,13 +848,13 @@ def _mega_mhc_in_prefill_graph_scope() -> bool:
 
 
 def _mega_mhc_cp_prefill_batch(forward_batch: Optional[ForwardBatch]) -> bool:
-    """Whether this batch may take MegaMHC despite the static cp_prefill gate.
+    """Whether the optional MegaMHC outputs are safe on this CP batch.
 
     Only the SAIL interleave CP prefill batch qualifies: its rows keep the
     rank-major local order, the trailing CP padding is masked by
     ``moe_num_token_non_padded``, and MegaMoE already keys its buffers and
-    collectives on the local shard. Decode, other CP strategies and captured
-    prefill graphs keep the upstream exclusion.
+    collectives on the local shard. Other CP prefill batches may still use
+    the base BF16 boundary, without prequantization or direct writes.
     """
     if (
         forward_batch is None
@@ -852,8 +871,15 @@ def _can_use_mega_mhc(cfg: HcConfig, forward_batch: Optional[ForwardBatch]) -> b
     return (
         cfg.pre_from_prev
         and cfg.mult == 4
-        and (not cfg.cp_prefill or _mega_mhc_cp_prefill_batch(forward_batch))
         and not get_forward().sp_active
+        and (
+            not cfg.cp_prefill
+            or (
+                forward_batch is not None
+                and get_platform().is_sail
+                and can_use_mega_mhc_prefill(forward_batch)
+            )
+        )
     )
 
 
@@ -871,7 +897,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
 
 def _post_fusion(
     hc: HcSubLayer,
-    y: torch.Tensor,
+    y: Union[torch.Tensor, MhcExpertPair],
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
@@ -882,6 +908,9 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    shared = None
+    if isinstance(y, MhcExpertPair):
+        y, shared = y
     if (
         next is not None
         and next.norm_fusable
@@ -889,8 +918,10 @@ def _post_fusion(
         and next.hc.cfg.pre_from_prev
         and next.hc.cfg.mult == cfg.mult
         and next.hc.cfg.hidden == cfg.hidden
-        and (not next.hc.cfg.cp_prefill or _mega_mhc_cp_prefill_batch(forward_batch))
         and _can_use_mega_mhc(cfg, forward_batch)
+        and (
+            not next.hc.cfg.cp_prefill or _can_use_mega_mhc(next.hc.cfg, forward_batch)
+        )
         and forward_batch is not None
         and (
             (next.extend and can_use_mega_mhc_prefill(forward_batch))
@@ -901,16 +932,27 @@ def _post_fusion(
         next_hc = next.hc
         rows, device = y.shape[0], y.device
         y_fp8 = y_sf = y_token_sf = y_fp4 = y_fp4_sf = moe_input = None
-        moe_input_views = None
-        has_token_fp8, _ = mega_mhc_capabilities()
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(rows):
+        moe_input_views = routed_mxfp4 = None
+        allow_optional_fusion = not (
+            cfg.cp_prefill or next_hc.cfg.cp_prefill
+        ) or _mega_mhc_cp_prefill_batch(forward_batch)
+        if not allow_optional_fusion and shared is not None:
+            y.add_(shared)
+            shared = None
+        has_token_fp8 = allow_optional_fusion and mega_mhc_capabilities()[0]
+        if (
+            allow_optional_fusion
+            and next.accepts_mxfp8_deepgemm
+            and fused_mxfp8_rows(rows)
+        ):
             y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                 *y.shape,
                 device,
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
         elif (
-            (
+            has_token_fp8
+            and (
                 next.accepts_token_fp8
                 or next.accepts_shared_token_fp8
                 or (
@@ -918,7 +960,6 @@ def _post_fusion(
                     and next.accepts_v41f_mhc_token_fp8(forward_batch, rows)
                 )
             )
-            and has_token_fp8
             and can_use_mega_mhc_token_fp8(forward_batch, rows)
             # A TP-padded extend batch runs attention on its real-row prefix and
             # discards the rest, so a pair emitted for all rows is never read.
@@ -928,7 +969,7 @@ def _post_fusion(
             y_token_sf = torch.empty((rows, 1), device=device, dtype=torch.float32)
         # SAIL W4A4 and the shared-expert token FP8 are independent: the same
         # call may also write packed MXFP4 into the routed SymmBuffer.
-        if next.mega_moe_input is not None:
+        if allow_optional_fusion and next.mega_moe_input is not None:
             from sglang.srt.layers.moe.mega_moe import MegaMoeFp4Input
 
             moe_input = next.mega_moe_input(y)
@@ -938,6 +979,19 @@ def _post_fusion(
                 # NV SM100 fp8xfp4: MegaMHC writes the MXFP8 pair itself.
                 assert y_fp8 is None
                 moe_input_views = moe_input.views()
+        # Prefer the direct SymmBuffer target. The tagged pre-dispatch path is
+        # only a fallback when there is no direct target for these rows.
+        if (
+            allow_optional_fusion
+            and next.ppu_routed_mxfp4_target is not None
+            and moe_input is None
+            and next_hc.cfg.hidden == 5120
+            and next_hc.cfg.sinkhorn_iters == 20
+            and padded_extend_real_tokens(rows, forward_batch) is None
+        ):
+            routed_mxfp4 = next.ppu_routed_mxfp4_target(rows, device)
+            if routed_mxfp4 is not None:
+                _, y_fp4, y_fp4_sf = routed_mxfp4
         result = try_mhc_mega_boundary(
             y,
             residual,
@@ -954,6 +1008,7 @@ def _post_fusion(
             next_hc.cfg.sinkhorn_iters,
             y_fp8=y_fp8,
             y_gemm_sf=y_sf,
+            shared_expert=shared,
             moe_input=moe_input_views,
             y_token_sf=y_token_sf,
             y_fp4=y_fp4,
@@ -961,6 +1016,12 @@ def _post_fusion(
         )
         if result is not None:
             updated, normalized, stats = result
+            if routed_mxfp4 is not None:
+                setattr(
+                    normalized,
+                    "_ppu_mhc_routed_mxfp4",
+                    (routed_mxfp4[0], y.shape[0], y_fp4_sf),
+                )
             # Pre belongs to this post; input/stats belong to the next rows.
             # Existing take_rows/with_residual/release own their lifecycle.
             if moe_input is not None:
@@ -981,6 +1042,8 @@ def _post_fusion(
                     stats,
                 )
             return HcState(updated, pre, HcNormed(normalized), stats)
+    if shared is not None:
+        y.add_(shared)
     if (
         next is not None
         and next.norm_fusable
@@ -1078,7 +1141,7 @@ def run_attn_post(
 
 def run_moe_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, MoEOutput],
+    out: Union[torch.Tensor, MoEOutput, MhcExpertPair],
     residual: torch.Tensor,
     *,
     stats_stream: Optional[torch.cuda.Stream],

@@ -625,6 +625,58 @@ class TestPerTokenFp8LinearEligibility(CustomTestCase):
         linear.input_scale = torch.empty(1, dtype=torch.float32)
         self.assertFalse(fp8_utils.is_per_token_fp8_linear(linear))
 
+    def test_cuda_and_sail_exempt_use_per_token_if_dynamic_flag(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        def _make_fp8_linear(*, use_per_token_if_dynamic: bool = False):
+            method = MagicMock(spec=Fp8LinearMethod)
+            for key in ("block_quant", "use_mxfp8", "use_marlin"):
+                setattr(method, key, False)
+            method.use_per_token_if_dynamic = use_per_token_if_dynamic
+            method.cutlass_fp8_supported = True
+            return SimpleNamespace(
+                quant_method=method,
+                input_scale=None,
+                weight=torch.empty((16, 4), dtype=torch.float8_e4m3fn),
+                weight_scale=torch.empty((4, 1), dtype=torch.float32),
+            )
+
+        linear = _make_fp8_linear(use_per_token_if_dynamic=False)
+        with (
+            patch.object(fp8_utils, "_is_cuda", True),
+            patch.object(
+                fp8_utils,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=False),
+            ),
+        ):
+            self.assertTrue(fp8_utils.is_per_token_fp8_linear(linear))
+
+        with (
+            patch.object(fp8_utils, "_is_cuda", False),
+            patch.object(
+                fp8_utils,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True),
+            ),
+        ):
+            self.assertTrue(fp8_utils.is_per_token_fp8_linear(linear))
+
+        with (
+            patch.object(fp8_utils, "_is_cuda", False),
+            patch.object(
+                fp8_utils,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=False),
+            ),
+        ):
+            self.assertFalse(fp8_utils.is_per_token_fp8_linear(linear))
+            self.assertTrue(
+                fp8_utils.is_per_token_fp8_linear(
+                    _make_fp8_linear(use_per_token_if_dynamic=True)
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
