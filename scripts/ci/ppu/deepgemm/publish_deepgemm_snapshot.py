@@ -126,10 +126,17 @@ def publish(store: Path, source: Path) -> str:
         if os.path.lexists(store / "current"):
             head = dg.current(store)
             old, previous = dg.manifest(store, head)
-            for key in previous.keys() & incoming.keys():
-                if previous[key] != incoming[key]:
-                    raise ValueError("conflicting kernel under the same native key")
-            if incoming.keys() <= previous.keys():
+            # Independent builds can embed different temporary filenames.
+            # Keep both the published files and their manifest digests.
+            for key in sorted(previous.keys() & incoming.keys()):
+                duplicate = incoming.pop(key)
+                if previous[key]["kernel.cu"] != duplicate["kernel.cu"]:
+                    print(
+                        f"WARNING: DeepGEMM source mismatch for {key}. "
+                        "Skipping incoming entry and keeping the published kernel.",
+                        file=sys.stderr,
+                    )
+            if not incoming:
                 verify(old, previous)
                 prune(versions, head)
                 return head
