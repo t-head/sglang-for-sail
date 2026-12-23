@@ -1,11 +1,11 @@
 from typing import Optional, Tuple, Union
 
-from sglang.kernels.ops.diffusion.norm._broadcast import (
-    broadcast_tensor_for_bsfd as broadcast_tensor_for_bsfd,
-)
 import cutlass
 import cutlass.cute as cute
 
+from sglang.kernels.ops.diffusion.norm._broadcast import (
+    broadcast_tensor_for_bsfd as broadcast_tensor_for_bsfd,
+)
 from sglang.kernels.ops.diffusion.norm.cutedsl_common.reduce import (
     cta_reduce_sum,
     warp_reduce_sum,
