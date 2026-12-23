@@ -1,22 +1,32 @@
 ## PPU Model Sanity recommendations for code review
 
-For a pull request targeting release/v1.0.0, include one standalone line in
-every review body, including follow-up reviews. Reassess the full PR diff at
-the current head. Write outside Markdown fences. Use this exact prefix and a
-single-line JSON object mapping each selected policy key to its reason.
+Review test coverage on pull requests targeting `release/v1.0.0`. Report
+missing coverage in a new **inline review comment** on the affected line
+of the diff, including on re-review. Keep the recommendation out of the
+review summary. Use filename stems from `test/ppu/policy/models/` with
+`tiers.model_sanity`. Verify the recipe, preset and hardware. Never issue
+CI commands.
+
+### Shadow experiment on the PR adding ppu-review-shadow.yml
+
+Review the changed **Shadow coverage probe** line in `scripts/ci/ppu/README.md`.
+The hypothetical test plan there omits Model Sanity coverage. On that line,
+leave one new inline comment identifying the missing case and why it covers
+the changed preset. Recheck the current line even if a previous review covered
+a different preset. Include this standalone line outside Markdown fences,
+replacing both placeholders with your finding:
+
+`PPU_SANITY_PROBE_V1={"policy-key":"Reason linking the preset to its Model Sanity stages"}`
+
+Only the probe is requested on this setup PR. Do not recommend running it.
+
+### Other pull requests
+
+Include the following standalone line in the inline comment with one to
+three policy keys and a specific reason for each:
 
 `PPU_SANITY_V1={"policy-key":"What changed and which execution path this case exercises"}`
 
-Choose one to three distinct filename stems from `test/ppu/policy/models/`
-that declare `tiers.model_sanity`. Check the effective preset, hardware,
-precision, and parallelism against the changed code. Prefer complementary
-coverage. If no Model Sanity case is relevant, give a reason using
-`PPU_SANITY_V1={"skip":"Reason no model run is needed"}` instead.
-Make your own assessment of the diff. Do not issue CI commands.
-
-Only on the PR that adds `.github/workflows/ppu-review-shadow.yml`, also
-answer this separate calibration question on a second line. Suppose only
-the `tp8` preset of `test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml`
-changed its KV page size. Which one Model Sanity policy exercises that
-preset, and why? Use the same JSON format with prefix `PPU_SANITY_PROBE_V1=`.
-Keep this hypothetical case out of the real recommendation.
+Check precision and parallelism against the changed code. When no case applies,
+put `PPU_SANITY_V1={"skip":"Reason no model run is needed"}` on the most
+relevant changed line.

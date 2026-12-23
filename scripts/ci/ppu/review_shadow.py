@@ -78,21 +78,39 @@ def report(sha, reviews, comments, catalog):
         if review["state"] == "DISMISSED":
             yield "Latest review dismissed"
             continue
-        bodies = [review.get("body")]
-        bodies.extend(
-            c.get("body")
+        inline = [
+            c
             for c in comments
             if c["user"]["id"] == uid
             and c["user"]["type"] == "Bot"
             and c["pull_request_review_id"] == review["id"]
             and c.get("original_commit_id") == sha
+            and c.get("subject_type") == "line"
+            and c.get("original_line") is not None
             and not c.get("in_reply_to_id")
-        )
-        yield f"Review #{review['id']} · PR recommendation"
-        yield describe(bodies, PLAN, catalog)
-        if any(PROBE in (body or "") for body in bodies):
-            yield "Calibration only · hypothetical TP8 preset change"
-            yield describe(bodies, PROBE, catalog)
+        ]
+        yield f"Review #{review['id']}"
+        yield f"#### Inline comments ({len(inline)})"
+        if inline:
+            yield " · ".join(f"[Comment #{c['id']}]({c['html_url']})" for c in inline)
+            yield from recommendations([c.get("body") for c in inline], catalog)
+        else:
+            yield "No new line comments"
+        yield "#### Review body"
+        yield from recommendations([review.get("body")], catalog)
+
+
+def recommendations(bodies, catalog):
+    plan = describe(bodies, PLAN, catalog)
+    probe = describe(bodies, PROBE, catalog)
+    if plan == probe == "Missing marker":
+        yield "Missing marker"
+    if plan != "Missing marker":
+        yield "PR recommendation"
+        yield plan
+    if probe != "Missing marker":
+        yield "Calibration only · hypothetical change"
+        yield probe
 
 
 def main():

@@ -37,9 +37,11 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 
 On `release/v1.0.0` PRs, open **PPU Review Shadow** in Actions to compare
 Copilot and Gemini recommendations for the recorded head SHA. The workflow
-reads submitted reviews and their top-level inline comments. It reports missing
-reviews, malformed responses and explicit skips separately. Each proposed
-policy must be in the runnable Model Sanity catalog and have a reason.
+reports review bodies and new top-level line comments separately. A summary,
+file comment, thread reply or comment on an earlier revision cannot count as
+an inline selection. It distinguishes missing reviews, malformed responses and
+explicit skips. Each proposed policy must be in the runnable Model Sanity
+catalog and have a reason.
 Keep recommendation lines in top-level text outside lists, quotes and code
 examples. Only this observation job needs `markdown-it-py` for parsing.
 
@@ -48,9 +50,11 @@ for review or receives the `run-ci-ppu` label. If a review arrives later,
 rerun **PPU Review Shadow** on the same head to refresh just the report.
 This avoids approval prompts on workflows initiated by reviewer bots.
 
-The setup PR also requests a separate hypothetical TP8 example to test
-nonempty selection on a CI-only change. The report is informational.
-It has no PPU runner, workflow dispatch, fallback selection or merge gate.
+On the setup PR the following hypothetical test plan is deliberately incomplete.
+Check for one inline recommendation explaining the missing Model Sanity coverage
+on each revision. The probe never schedules work or affects the merge gate.
+
+**Shadow coverage probe** — Change the KV page size only in the `tp8` preset of `test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml`. Proposed coverage is Fast Sanity only.
 
 ## Registered Unit Tests
 

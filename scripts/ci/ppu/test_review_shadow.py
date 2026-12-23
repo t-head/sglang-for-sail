@@ -15,6 +15,16 @@ class ReviewShadowTest(unittest.TestCase):
         "state": "COMMENTED",
         "body": marker,
     }
+    comment = {
+        "id": 23,
+        "html_url": "https://github.com/example/repo/pull/1#discussion_r23",
+        "user": review["user"],
+        "pull_request_review_id": 1,
+        "original_commit_id": "head",
+        "original_line": 54,
+        "subject_type": "line",
+        "body": marker,
+    }
 
     def summary(self, reviews, comments=()):
         return "\n".join(report("head", reviews, comments, self.catalog))
@@ -48,21 +58,40 @@ class ReviewShadowTest(unittest.TestCase):
 
     def test_inline_comment_must_match_review_author_and_original_commit(self):
         review = {**self.review, "body": ""}
-        comment = {
-            "user": review["user"],
-            "pull_request_review_id": 1,
-            "original_commit_id": "head",
-            "commit_id": "head",
-            "body": self.marker,
-        }
-        self.assertIn("model-a", self.summary([review], [comment]))
+        self.assertIn("model-a", self.summary([review], [self.comment]))
         for change in (
             {"user": {"id": 176961590, "type": "Bot"}},
             {"original_commit_id": "old"},
+            {"subject_type": "file"},
+            {"original_line": None},
             {"in_reply_to_id": 2},
             {"pull_request_review_id": 2},
         ):
-            self.assertNotIn("model-a", self.summary([review], [{**comment, **change}]))
+            result = self.summary([review], [{**self.comment, **change}])
+            self.assertIn("No new line comments", result)
+            self.assertNotIn("model-a", result)
+
+    def test_body_does_not_count_as_an_inline_selection(self):
+        inline, body = self.summary(
+            [self.review], [{**self.comment, "body": "Nit"}]
+        ).split("#### Review body")
+        self.assertIn("Inline comments (1)", inline)
+        self.assertIn("Missing marker", inline)
+        self.assertNotIn("model-a", inline)
+        self.assertIn("model-a", body)
+
+    def test_inline_probe_is_independent_of_the_review_body(self):
+        probe = PROBE + '{"model-b":"Uses the changed preset"}'
+        review = {**self.review, "body": probe}
+        comment = {**self.comment, "body": probe}
+        inline, body = self.summary([review], [comment]).split("#### Review body")
+        self.assertIn("#discussion_r23", inline)
+        for section in (inline, body):
+            self.assertIn("Calibration only", section)
+            self.assertIn("model-b — Uses the changed preset", section)
+        self.assertIn(
+            "Invalid marker count", self.summary([review], [comment, comment])
+        )
 
     def test_reject_malformed_plans_without_inventing_cases(self):
         for value in (
