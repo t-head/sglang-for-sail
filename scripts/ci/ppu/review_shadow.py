@@ -30,7 +30,7 @@ def review_lines(body):
                 fence = marker
             elif marker.startswith(fence) and not rest.strip():
                 fence = ""
-        elif not fence and not line.startswith(("    ", "\t")):
+        elif not fence and not line.expandtabs(4).startswith("    "):
             yield line.strip()
 
 

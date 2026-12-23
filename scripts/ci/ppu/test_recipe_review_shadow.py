@@ -87,6 +87,7 @@ class ReviewShadowTest(unittest.TestCase):
             f"```json\n{self.marker}\n```",
             f"  ~~~~\n~~~\n{self.marker}\n~~~~",
             f"    {self.marker}",
+            f" \t{self.marker}",
             f"> {self.marker}",
         ):
             self.assertEqual(describe([example], PLAN, self.catalog), "Missing marker")

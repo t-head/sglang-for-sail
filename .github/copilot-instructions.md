@@ -1,7 +1,8 @@
 ## PPU Model Sanity recommendations for code review
 
 For a pull request targeting release/v1.0.0, include one standalone line in
-your review body, outside Markdown fences. Use this exact prefix and a
+every review body, including follow-up reviews. Reassess the full PR diff at
+the current head. Write outside Markdown fences. Use this exact prefix and a
 single-line JSON object mapping each selected policy key to its reason.
 
 `PPU_SANITY_V1={"policy-key":"What changed and which execution path this case exercises"}`

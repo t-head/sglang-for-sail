@@ -15,7 +15,8 @@ jobs:
   observe:
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'run-ci-ppu')
+      (github.run_attempt > 1 || github.event.action != 'labeled' ||
+       github.event.label.name == 'run-ci-ppu')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
