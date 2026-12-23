@@ -38,6 +38,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
+from sglang.srt.arg_groups.choices import DSV4_MEGA_Q8_PREFILL_BACKEND
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import async_h2d
 
@@ -64,8 +65,8 @@ def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
     Read through the env registry: only registered variables are forwarded to
     the DP scheduler processes, which is where this selector runs.
     """
-    # Explicit native H16 takes precedence over the debug override.
-    if dsv4_prefill_backend == "cutedsl_h16":
+    # Explicit specialized backends own their own dispatch.
+    if dsv4_prefill_backend in ("cutedsl_h16", DSV4_MEGA_Q8_PREFILL_BACKEND):
         return False
     if envs.SGLANG_DSV4_Q8KV8_PREFILL.is_set():
         return envs.SGLANG_DSV4_Q8KV8_PREFILL.get()
