@@ -383,16 +383,34 @@ The local collective GID stays separate from Mooncake. Before starting any serve
 
 Each worker tries its best local device group for a common address family. The first choice maximizes the minimum NIC count across workers, then total NIC count, with IPv6 preferred on a tie. Each Prefill worker writes a byte to each Decode worker using Mooncake. Every prefill-to-decode transfer must be verified before model loading. A failed probe retries the other common family if available. Check the `multinode_network` phase and per-rank `runtime.log` for candidates and selected settings. The server uses the verified `MC_GID_INDEX`, `MC_IB_PORT` and device list.
 
-### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
+### DeepGEMM caches for Recipe jobs
 
 The cache component is maintained on `sail_ci_cd` under
 `scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
 trusted runner directory, then stages the worker files from that checkout into
 the Pod source bundle. The runner uses that same checkout to publish after
-result validation. Release workflow triggers accept `release/**`; protected
-pushes publish only for their own ref.
+result validation.
 
-With a pinned runtime digest, the runner looks under its private scratch root
+#### Shared snapshots
+
+When the trusted runner sets `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT`,
+`PPU_CI_DEEPGEMM_SDK` and `PPU_CI_DEEPGEMM_VERSION`, Fast Sanity, Light Perf,
+Nightly Model Sanity and E2E Perf share kernels by SDK build, DeepGEMM build
+and board. Workers compile missing kernels privately. Successful protected
+pushes can bootstrap an empty store and publish only the new keys.
+
+Scheduled and manual jobs can also publish when the approval gate identifies
+the tested SHA as protected. A protected dispatcher alone is insufficient.
+PRs, unprotected targets and dispatches reusing an external wheel artifact
+cannot publish shared keys. Multi-node workers export to separate rank
+directories. The trusted runner merges them only after job validation.
+See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
+for storage permissions, exact build settings, retention and rollback.
+
+#### Default per-branch cache
+
+With the shared root unset, the existing single-node Fast Sanity and Light
+Perf behavior applies. With a pinned runtime digest, the runner looks under its private scratch root
 in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/` for Fast Sanity.
 For Light Perf the path is
 `.deepgemm-seeds-v2/<scope>/light_perf/<digest>/<board>/<card-count>/<model>/<case-id>/`.
