@@ -202,10 +202,11 @@ def _index_q_and_weights(
     *,
     indexer: DeepseekV41Indexer,
     x: torch.Tensor,
-    q_lora: torch.Tensor,
+    q_lora: Optional[torch.Tensor],
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
     weights_dtype: Optional[torch.dtype] = None,
+    projected_q: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Index queries and head weights:
     - INT8: ``q`` ``[rows, heads, 128]`` int8, ``q_sf=None``, and ``weights``
@@ -214,6 +215,7 @@ def _index_q_and_weights(
       ue8m0 scales, and ``weights`` ``[rows, heads]``."""
     rows, heads = x.shape[0], indexer.n_local_heads
     if indexer.use_int8:
+        assert projected_q is None and q_lora is not None
         from sglang.kernels.ops.attention.dsv4.int8_indexer import (
             index_q_rope_int8_quant_weights,
             quantize_query,
@@ -255,7 +257,13 @@ def _index_q_and_weights(
             q = indexer.queries(q_lora, freqs_cis, positions=positions)
         q_int8, weights = quantize_query(q, indexer.head_weights(x))
         return q_int8, None, weights.to(weights_dtype)
-    q, _ = indexer.wq_b(q_lora)
+    if projected_q is None:
+        assert q_lora is not None
+        q, _ = indexer.wq_b(q_lora)
+    else:
+        # The joint GEMM's index Q slice has a wider token stride than the
+        # RoPE/FP4 pack kernel accepts. Only copy the 4,096 indexer columns.
+        q = projected_q.contiguous()
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
@@ -282,6 +290,7 @@ def get_deep_gemm_decode_data(
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
         weights_dtype=weights_dtype,
+        projected_q=inputs.projected_q,
     )
     bs = q_fp4.shape[0]
     q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, q_fp4.shape[-1])
@@ -771,7 +780,11 @@ def decode_score_chunks(
     lmax = min(metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
     if lmax == 0:
         return
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    if inputs.projected_q is None:
+        assert inputs.q_lora is not None
+        q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    else:
+        q = indexer.rope_queries(inputs.projected_q, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:

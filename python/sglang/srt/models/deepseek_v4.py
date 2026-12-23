@@ -1678,6 +1678,26 @@ class MQALayer(MqaAttentionBase):
             for param in (self.wq_b.weight, self.wq_b.weight_scale):
                 param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
             self.mega_wq_b_permuted = True
+            if (
+                self.fuse_wqa_wkv
+                and self.n_local_heads == 64
+                and self.attn_tp_size == 1
+                and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+                and not self.q_head_norm
+            ):
+                from sglang.srt.layers.ppu_dsv41_qkv import (
+                    get_uniform_qkv,
+                    pack_indexer_q_b,
+                )
+
+                if (
+                    get_uniform_qkv(
+                        packet_weights=getattr(self.wq_b, "mega_q_b_project", None)
+                        is not None
+                    )
+                    is not None
+                ):
+                    pack_indexer_q_b(self)
         G, R = self.n_local_groups, self.o_lora_rank
         if _is_sail:
             # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
@@ -3065,7 +3085,52 @@ class MQALayer(MqaAttentionBase):
             self._local_attn_sink(kernel_num_heads) if not _is_sail else self.attn_sink
         )
 
-        if enable_multi_stream:
+        qkv = None
+        if (
+            _is_sail
+            and self.use_mega_attention
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+            and not unified
+            and not is_cp_active(forward_batch)
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.layers.ppu_dsv41_qkv import try_project
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+            ):
+                qkv = try_project(
+                    self,
+                    x,
+                    x_quant,
+                    positions,
+                    forward_batch,
+                    attn_backend,
+                    get_token_to_kv_pool(),
+                )
+
+        if qkv is not None:
+            q, projected_index_q = qkv
+            kv = None
+            if self.compressor is not None or projected_index_q is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=None,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    run_indexer=projected_index_q is not None,
+                    projected_index_q=projected_index_q,
+                )
+        elif enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
             if _is_hip:
@@ -4924,8 +4989,22 @@ class DeepseekV4Model(nn.Module):
             )
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
+        qkv_positions_scope = nullcontext()
+        if (
+            _is_sail
+            and forward_batch.forward_mode.is_target_verify()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_POSITIONS_REUSE.get()
+            and envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.layers.ppu_dsv41_qkv import verify_qkv_positions_scope
+
+            qkv_positions_scope = verify_qkv_positions_scope(forward_batch, positions)
+
         try:
-            with mega_gate_forward_scope(forward_batch):
+            with mega_gate_forward_scope(forward_batch), qkv_positions_scope:
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )

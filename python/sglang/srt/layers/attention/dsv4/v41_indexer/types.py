@@ -122,7 +122,7 @@ class DecodeInputs(msgspec.Struct, frozen=True, kw_only=True):
     compress_ratio: int
     freqs_cis: torch.Tensor
     x: torch.Tensor  # [rows, hidden] bf16
-    q_lora: torch.Tensor  # [rows, q_lora_rank]
+    q_lora: Optional[torch.Tensor]  # [rows, q_lora_rank], or projected_q is supplied
     positions: torch.Tensor  # [rows] absolute position of each row
     req_rows: torch.Tensor  # [rows] req_to_token row of each query row
     paged_metadata: PagedIndexerMetadata
@@ -130,6 +130,7 @@ class DecodeInputs(msgspec.Struct, frozen=True, kw_only=True):
 
     # [rows, topk] int32 index-K pool slots of the selection, unordered, -1 padded.
     out_page_indices: torch.Tensor
+    projected_q: Optional[torch.Tensor] = None  # [rows, heads * head_dim], before RoPE
 
     def reset_outputs(self) -> None:
         self.out_page_indices.fill_(-1)
