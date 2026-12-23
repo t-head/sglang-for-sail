@@ -233,12 +233,26 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
         )
         from sglang.srt.runtime_context import get_context, override_platform
 
-        # Both phases must be flashmla_sparse_q8 to keep fp8_e4m3 (consistent across
-        # standalone, PD workers, and --enable-pd-role-switch).
-        for prefill, decode, expected in (
-            ("flashmla_sparse_q8", "flashmla_sparse_q8", {}),
-            ("flashmla_sparse_q8", "flashmla_kv", {"kv_cache_dtype": "auto"}),
-            ("flashmla_sparse", "flashmla_sparse_q8", {"kv_cache_dtype": "auto"}),
+        # Q8/Q8 keeps fp8_e4m3 when no shared-pool flashmla draft reads the target
+        # FP8 KV pool; shared-pool draft flashmla and unsupported mixed pairs fall
+        # back to auto (while packed-FP8 q8 prefill + flashmla_kv decode with 64-wide
+        # RoPE remains exempt without shared-pool draft flashmla).
+        for prefill, decode, draft_backend, expected in (
+            ("flashmla_sparse_q8", "flashmla_sparse_q8", None, {}),
+            (
+                "flashmla_sparse_q8",
+                "flashmla_sparse_q8",
+                "flashmla",
+                {"kv_cache_dtype": "auto"},
+            ),
+            ("flashmla_sparse_q8", "flashmla_kv", None, {}),
+            (
+                "flashmla_sparse_q8",
+                "flashmla_kv",
+                "flashmla",
+                {"kv_cache_dtype": "auto"},
+            ),
+            ("flashmla_sparse", "flashmla_sparse_q8", None, {"kv_cache_dtype": "auto"}),
         ):
             view = ResolvedView(
                 SimpleNamespace(
@@ -249,7 +263,7 @@ class TestSAILFlashMLASparseQ8Validation(CustomTestCase):
                     attention_backend="dsa",
                     prefill_attention_backend=None,
                     decode_attention_backend=None,
-                    speculative_draft_attention_backend="flashmla",
+                    speculative_draft_attention_backend=draft_backend,
                     dsa_prefill_backend=prefill,
                     dsa_decode_backend=decode,
                 )

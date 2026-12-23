@@ -512,6 +512,20 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.run_gated_hc",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.hc_gated_mega:run_gated_hc",
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), name_contains="ZW", sm_count=39
+                )
+            }
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.w8a8_block_fp8_matmul_triton",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.fp8_kernel:w8a8_block_fp8_matmul_triton",

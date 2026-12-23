@@ -53,12 +53,20 @@ def handle_mega_moe(server_args: ServerArgs) -> None:
 
 def check_mega_moe_compat(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend != "megamoe":
+    # The EAGLE draft selects its own backend and runs the same fused kernel.
+    target_megamoe = cfg.moe_a2a_backend == "megamoe"
+    draft_megamoe = getattr(cfg, "speculative_moe_a2a_backend", None) == "megamoe"
+    if not target_megamoe and not draft_megamoe:
         return
+    backend_flag = (
+        "--moe-a2a-backend megamoe"
+        if target_megamoe
+        else "--speculative-moe-a2a-backend megamoe"
+    )
     if cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap:
         # The fused kernel has no dispatch_a / combine_a split for TBO / SBO.
         raise ValueError(
-            "--moe-a2a-backend megamoe has no two-batch / single-batch overlap "
+            f"{backend_flag} has no two-batch / single-batch overlap "
             "decomposition; disable --enable-two-batch-overlap and "
             "--enable-single-batch-overlap."
         )
@@ -68,14 +76,14 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             # The SM80 path depends on the resolved model and quantization.
             return
         if platform.device_sm < 89:
-            raise ValueError("--moe-a2a-backend megamoe on PPU requires SM89 or newer.")
+            raise ValueError(f"{backend_flag} on PPU requires SM89 or newer.")
         _require_ppu_mega_moe_deep_gemm_apis()
     elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
         raise ValueError(
-            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
+            f"{backend_flag} needs a CUDA SM90 GPU (block-FP8 experts) "
             "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
@@ -123,7 +131,10 @@ def mega_moe_needs_token_budget(
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
+    # The EAGLE draft selects its own backend, so a megamoe draft needs the
+    # same DeepGEMM entry points and per-rank token bound as a megamoe target.
+    draft_megamoe = getattr(cfg, "speculative_moe_a2a_backend", None) == "megamoe"
+    if (cfg.moe_a2a_backend != "megamoe" and not draft_megamoe) or (cfg.encoder_only):
         return
     validate_flydsl_decode_capacity(server_args)
     platform = get_platform()
@@ -146,7 +157,12 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if sm80_int8:
         if not (
             (
-                model_arch in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN")
+                model_arch
+                in (
+                    "GlmMoeDsaForCausalLM",
+                    "GlmMoeDsaForCausalLMNextN",
+                    "Glm5NextForConditionalGeneration",
+                )
                 or model_config.hf_config.model_type == "deepseek_v41"
                 or model_arch in _MINIMAX_M3_ARCHS
             )
@@ -154,8 +170,9 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
             and not model_config.is_fp4_experts
         ):
             raise ValueError(
-                "--moe-a2a-backend megamoe on PPU SM80 requires GLM-5.3, DeepSeek-V4.1, "
-                "or MiniMax-M3 with INT8 experts and --quantization w8a8_int8."
+                "--moe-a2a-backend megamoe on PPU SM80 requires GLM-5.3, "
+                "GLM-5.3-Flash, DeepSeek-V4.1, or MiniMax-M3 with INT8 experts "
+                "and --quantization w8a8_int8."
             )
         from sglang.srt.layers.moe.mega_moe_sm80 import (
             require_sm80_int8_mega_moe_apis,
@@ -172,7 +189,10 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         validate_mega_moe_token_budget(
-            server_args, model_arch, require_eager_decode_bound=sm80_int8
+            server_args,
+            model_arch,
+            require_eager_decode_bound=sm80_int8,
+            include_draft_backend=draft_megamoe,
         )
 
 
@@ -248,9 +268,13 @@ def validate_mega_moe_token_budget(
     model_label: str,
     *,
     require_eager_decode_bound: bool = False,
+    include_draft_backend: bool = False,
 ) -> None:
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend != "megamoe":
+    if cfg.moe_a2a_backend != "megamoe" and not (
+        include_draft_backend
+        and getattr(cfg, "speculative_moe_a2a_backend", None) == "megamoe"
+    ):
         return
     if get_platform().is_hip:
         return

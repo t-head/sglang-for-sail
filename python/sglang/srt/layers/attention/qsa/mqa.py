@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.layers.attention.qsa.config import qsa_native_fp8_mqa_supported
 from sglang.srt.utils.device import is_gfx942_supported, is_hip, is_npu, is_sail
 
 _is_npu = is_npu()
@@ -158,6 +159,16 @@ def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
             )
         return torch.float8_e4m3fn
     return torch.bfloat16
+
+
+def _tilelang_scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
+    dtype = _scoring_dtype(q, k)
+    if dtype == torch.float8_e4m3fn and not qsa_native_fp8_mqa_supported():
+        raise ValueError(
+            "Native FP8 QSA MQA requires CUDA SM90/SM100/SM120 or SAIL PPU "
+            "SM89; use --qsa-indexer-dtype bfloat16 on this device"
+        )
+    return dtype
 
 
 if HAS_TILELANG:
@@ -533,10 +544,10 @@ def tilelang_qsa_mqa_prefill(
     block_q = max(1, 128 // heads)
     padding = (-rows) % block_q
     padded_rows = rows + padding
+    scoring_dtype = _tilelang_scoring_dtype(q, k)
     # A torch.cat of the padding rows would copy the whole [rows, keys] fp32 matrix,
     # doubling the dominant prefill buffer; allocate pre-padded instead.
     logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
-    scoring_dtype = _scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
@@ -633,8 +644,8 @@ def tilelang_qsa_mqa_prefill_relative(
     block_n = 64
     padding = (-rows) % block_q
     padded_rows = rows + padding
+    scoring_dtype = _tilelang_scoring_dtype(q, k)
     logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
-    scoring_dtype = _scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
@@ -703,9 +714,10 @@ def tilelang_qsa_mqa_decode(
     a top-k that selects every block of a row that fits k and reads nothing past
     the length.
 
-    Shared K is restricted to SAIL, BF16 scoring, verify widths 3 or 4,
-    head dimension 128, and four real query heads (optionally padded to 16).
-    It also requires at least 24 query rows or ``max_model_len >= 4096``;
+    Shared K supports BF16 and native E4M3 scoring on SAIL for verify widths
+    3 or 4, head dimension 128, and four real query heads (optionally padded
+    to 16). E4M3 requires complete groups. BF16 requires at least 24 query
+    rows or ``max_model_len >= 4096``;
     ``max_model_len`` is compressed page-table capacity, not live context length.
     All other cases use the ordinary scorer.
 
@@ -726,6 +738,46 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
+    if not q.shape[0] or not max_model_len:
+        return torch.empty(
+            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+        )
+    scoring_dtype = _tilelang_scoring_dtype(q, k_cache)
+    # The E4M3 scorer packs 3/4 queries with four real heads into a
+    # 16-column GEMM tile. It uses 64 key splits per request, with each
+    # split scanning strided 64-key tiles. BF16 below selects its split
+    # count from the number of request groups. Both paths share the
+    # longest row's page table and preserve each query's causal bound.
+    if (
+        verify_query_group_size in (3, 4)
+        and q.shape[1] in (4, 16)
+        and q.dtype == k_cache.dtype == torch.float8_e4m3fn
+        and score_scale is None
+    ):
+        from sglang.kernels.ops.attention.qsa_fp8_grouped_mqa import (
+            qsa_fp8_grouped_mqa_decode,
+            qsa_fp8_grouped_mqa_supported,
+        )
+
+        if qsa_fp8_grouped_mqa_supported(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            num_query_heads=4,
+            num_queries_per_request=verify_query_group_size,
+        ):
+            return qsa_fp8_grouped_mqa_decode(
+                q=q,
+                k_cache=k_cache,
+                page_table=page_table,
+                context_lens=context_lens,
+                max_model_len=max_model_len,
+                num_query_heads=4,
+                num_queries_per_request=verify_query_group_size,
+                min_scored_len=min_scored_len,
+            )
+
     if min_scored_len > 0:
         logits = torch.empty(
             (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
@@ -737,13 +789,10 @@ def tilelang_qsa_mqa_decode(
             dtype=torch.float32,
             device=q.device,
         )
-    if not q.shape[0] or not max_model_len:
-        return logits
     # Share the fused-prep alignment so already-padded queries need no copy.
     # Zero heads preserve the weight-free ReLU head sum.
     query_heads, head_dim = q.shape[1:]
     kernel_heads = _qsa_decode_padded_heads(query_heads)
-    scoring_dtype = _scoring_dtype(q, k_cache)
     q_kernel = q.to(scoring_dtype)
     if kernel_heads != query_heads:
         q_kernel = torch.cat(

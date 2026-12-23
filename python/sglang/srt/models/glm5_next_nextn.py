@@ -16,9 +16,11 @@
 import copy
 import logging
 
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.utils import WeightsMapper
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,22 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         **DeepseekV3ForCausalLMNextN.packed_modules_mapping,
         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
+
+    @classmethod
+    def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        # The EAGLE draft is built by the same resolver as the target, and the
+        # inherited DeepSeek hook returns None under --enforce-shared-experts-fusion,
+        # so the draft needs the SM80 INT8 MegaMoE guard of its own.
+        platform = get_platform()
+        if (
+            platform.is_sail
+            and platform.device_sm == 80
+            and quant_config is not None
+            and quant_config.get_name() == "w8a8_int8"
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            return "PPU SM80 INT8 MegaMoE requires separate shared experts."
+        return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.

@@ -9,7 +9,7 @@ a proper :class:`torch.nn.Module` and covers **two independent dimensions**:
 - **Kernel backend (provenance)** — where an implementation comes from
   (:class:`~sglang.kernels.spec.KernelBackend`): ``forward_native`` (pure
   torch, required), ``forward_torch_compile``, ``forward_triton``,
-  ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
+  ``forward_tilelang``, ``forward_jit``, ``forward_aot``, ``forward_cute_dsl``, ``forward_helion``,
   ``forward_flashinfer``, ``forward_deepgemm``, ``forward_aiter``,
   ``forward_torch_npu``. Which *devices* a backend supports is per-``(op,
   backend)`` metadata (:attr:`BaseFusedOp.capabilities`), never implied by the
@@ -105,6 +105,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.TORCH: "forward_native",
     KernelBackend.TORCH_COMPILE: "forward_torch_compile",
     KernelBackend.TRITON: "forward_triton",
+    KernelBackend.TILELANG: "forward_tilelang",
     KernelBackend.JIT: "forward_jit",
     KernelBackend.AOT: "forward_aot",
     KernelBackend.CUTE_DSL: "forward_cute_dsl",
@@ -114,6 +115,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.CAKE: "forward_cake",
     KernelBackend.PLUGIN: "forward_plugin",
     KernelBackend.FLASHINFER: "forward_flashinfer",
+    KernelBackend.FLASHMLA: "forward_flashmla",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
     KernelBackend.AITER: "forward_aiter",
     KernelBackend.TORCH_NPU: "forward_torch_npu",
@@ -133,9 +135,11 @@ DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.AOT,
     KernelBackend.JIT,
     KernelBackend.FLASHINFER,
+    KernelBackend.FLASHMLA,
     KernelBackend.DEEPGEMM,
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
+    KernelBackend.TILELANG,
     KernelBackend.AITER,
     KernelBackend.TORCH_NPU,
     KernelBackend.TRITON,
@@ -455,6 +459,9 @@ class BaseFusedOp(nn.Module, ABC):
     def forward_triton(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no triton backend")
 
+    def forward_tilelang(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no tilelang backend")
+
     def forward_jit(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no jit backend")
 
@@ -481,6 +488,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_flashinfer(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no flashinfer backend")
+
+    def forward_flashmla(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no flashmla backend")
 
     def forward_deepgemm(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no deepgemm backend")

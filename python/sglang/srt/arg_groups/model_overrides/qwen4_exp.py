@@ -86,17 +86,12 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     from sglang.srt.configs.qwen4_exp import QWEN4_MODEL_TYPES
     from sglang.srt.layers.attention.qsa.config import (
         parse_qsa_profile,
+        qsa_native_fp8_mqa_supported,
     )
 
     profile = parse_qsa_profile(hf_config)
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
-        # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
-        platform = get_platform()
-        cuda_fp8 = platform.is_cuda and (
-            platform.is_sm90 or platform.is_sm100 or platform.is_sm120
-        )
-        sail_fp8 = platform.is_sail and platform.device_sm == 89
-        if not (cuda_fp8 or sail_fp8):
+        if not qsa_native_fp8_mqa_supported():
             raise ValueError(
                 "--qsa-indexer-dtype fp8_e4m3 requires CUDA SM90/SM100/SM120 "
                 "or SAIL PPU SM89"

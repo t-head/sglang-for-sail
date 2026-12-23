@@ -32,6 +32,8 @@ import torch.nn.functional as F
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
+    can_use_mega_mhc_token_fp8,
+    mega_mhc_capabilities,
     try_mhc_mega_boundary,
 )
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
@@ -46,6 +48,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
@@ -162,12 +165,23 @@ class HcNormed(NamedTuple):
     rows: torch.Tensor
 
 
+PPU_MHC_SHARED_FP8_TAG = "_ppu_mhc_shared_token_fp8"
+
+
+class HcTokenFP8Input(NamedTuple):
+    """Per-token E4M3 activations + FP32 row scale emitted alongside BF16 rows."""
+
+    values: torch.Tensor
+    scale: torch.Tensor
+    output_dtype: torch.dtype
+
+
 class HcQuantized(NamedTuple):
     """Normed, and already quantized for the sublayer's first projection."""
 
     rows: torch.Tensor
-    # An Mxfp8SwizzledInput (FlashInfer 128x4) or a DeepGEMM-packed (fp8, scale) pair.
-    pair: Tuple[torch.Tensor, torch.Tensor]
+    # FlashInfer 128x4 / DeepGEMM MXFP8, or a per-token E4M3 + FP32 row-scale tuple.
+    pair: Tuple[torch.Tensor, torch.Tensor] | HcTokenFP8Input
 
 
 HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
@@ -241,8 +255,9 @@ class HcState(msgspec.Struct):
     def take_rows(self, rows: Callable[[torch.Tensor], torch.Tensor]) -> HcState:
         """Keep only the rows ``rows`` selects -- the late-layer tail's narrowing.
         A normed ``input`` and the ``stats`` are per row, so they are narrowed with
-        the residual; a quantized input is dropped (its MXFP8 scales are swizzled
-        per 128-row tile) and the next combine rebuilds it."""
+        the residual. A per-token FP8 pair narrows its ``values`` and ``scale`` with
+        them; an MXFP8 input is dropped (its scales are swizzled per 128-row tile)
+        and the next combine rebuilds it."""
         pre = None if self.pre is None else rows(self.pre)
         assert self.streams is not None
         if isinstance(self.streams, HcPending):  # HIP-only path
@@ -250,6 +265,14 @@ class HcState(msgspec.Struct):
         input = None
         if isinstance(self.input, HcNormed):
             input = HcNormed(rows(self.input.rows))
+        elif isinstance(self.input, HcQuantized) and isinstance(
+            self.input.pair, HcTokenFP8Input
+        ):
+            pair = self.input.pair
+            input = HcQuantized(
+                rows(self.input.rows),
+                HcTokenFP8Input(rows(pair.values), rows(pair.scale), pair.output_dtype),
+            )
         stats = None if self.stats is None else tuple(rows(t) for t in self.stats)
         return HcState(rows(self.streams), pre, input, stats)
 
@@ -270,6 +293,9 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    accepts_token_fp8: bool = False
+    accepts_shared_token_fp8: bool = False
+    accepts_v41f_mhc_token_fp8: Optional[Callable[[ForwardBatch, int], bool]] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -301,6 +327,33 @@ def mega_moe_input_of(
     return partial(mega_moe_input_target, mlp, forward_batch=forward_batch)
 
 
+def accepts_shared_token_fp8(layer) -> bool:
+    """Whether the MoE's shared experts will consume all local ATTN->MOE rows as
+    per-token FP8 without row scatter/gather discarding the pre-quantized tag."""
+    if not (get_platform().is_sail and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()):
+        return False
+    mlp = getattr(layer, "mlp", None)
+    accepts_fn = getattr(mlp, "accepts_ppu_mhc_shared_fp8_input", None)
+    if not callable(accepts_fn) or not accepts_fn():
+        return False
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+
+    parallel = get_parallel()
+    ep_active = not get_moe_a2a_backend().is_none()
+    if parallel.attn_tp_size > 1 and ep_active:
+        # MoeRowTransport scatters 1/attn_tp_size rows to each rank; emitting
+        # full-batch y_fp8 in MegaMHC would quantize discarded rows.
+        return False
+    if parallel.attn_dp_size > 1 and not ep_active:
+        from sglang.srt.models.deepseek_common.moe_transport import (
+            shared_expert_runs_locally,
+        )
+
+        if not shared_expert_runs_locally(mlp):
+            return False
+    return True
+
+
 def make_boundary(
     norm: RMSNorm,
     *,
@@ -309,6 +362,9 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    accepts_token_fp8: bool = False,
+    accepts_shared_token_fp8: bool = False,
+    accepts_v41f_mhc_token_fp8: Optional[Callable[[ForwardBatch, int], bool]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -327,6 +383,9 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        accepts_token_fp8=accepts_token_fp8,
+        accepts_shared_token_fp8=accepts_shared_token_fp8,
+        accepts_v41f_mhc_token_fp8=accepts_v41f_mhc_token_fp8,
     )
 
 
@@ -541,6 +600,23 @@ def combine(
     return _combine(hc, state, quantized)
 
 
+def combine_attention(hc: HcSubLayer, state: HcState, attention, forward_batch):
+    """Attention's input rows and the quantized operand its first projection takes."""
+    shortcut = state.input
+    if isinstance(shortcut, HcQuantized) and isinstance(shortcut.pair, HcTokenFP8Input):
+        # Keep BF16 rows for Indexer/Compressor even when wqkv_a skips quantizing.
+        accepts = getattr(attention, "accepts_ppu_mhc_token_fp8_input", None)
+        accepts_v41f = getattr(attention, "accepts_v41f_mhc_token_fp8", None)
+        can_consume = (callable(accepts) and accepts()) or (
+            callable(accepts_v41f)
+            and accepts_v41f(forward_batch, shortcut.rows.shape[0])
+        )
+        pair = shortcut.pair if can_consume else None
+        return shortcut.rows, pair
+    quantized = [] if attention.accepts_mxfp8_swizzled_input() else None
+    return combine(hc, state, quantized), (quantized[0] if quantized else None)
+
+
 def _combine(
     hc: HcSubLayer,
     state: HcState,
@@ -732,11 +808,51 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig) -> bool:
+def _mega_mhc_interleave_extend(forward_batch: ForwardBatch) -> bool:
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+    return is_interleave_extend(forward_batch)
+
+
+def _mega_mhc_megamoe_backend() -> bool:
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+
+    return get_moe_a2a_backend().is_megamoe()
+
+
+def _mega_mhc_in_prefill_graph_scope() -> bool:
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    return is_in_prefill_graph_scope()
+
+
+def _mega_mhc_cp_prefill_batch(forward_batch: Optional[ForwardBatch]) -> bool:
+    """Whether this batch may take MegaMHC despite the static cp_prefill gate.
+
+    Only the SAIL interleave CP prefill batch qualifies: its rows keep the
+    rank-major local order, the trailing CP padding is masked by
+    ``moe_num_token_non_padded``, and MegaMoE already keys its buffers and
+    collectives on the local shard. Decode, other CP strategies and captured
+    prefill graphs keep the upstream exclusion.
+    """
+    if (
+        forward_batch is None
+        or not get_platform().is_sail
+        or not envs.SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL.get()
+        or not _mega_mhc_megamoe_backend()
+        or _mega_mhc_in_prefill_graph_scope()
+    ):
+        return False
+    return _mega_mhc_interleave_extend(forward_batch)
+
+
+def _can_use_mega_mhc(cfg: HcConfig, forward_batch: Optional[ForwardBatch]) -> bool:
     return (
         cfg.pre_from_prev
         and cfg.mult == 4
-        and not cfg.cp_prefill
+        and (not cfg.cp_prefill or _mega_mhc_cp_prefill_batch(forward_batch))
         and not get_forward().sp_active
     )
 
@@ -773,8 +889,8 @@ def _post_fusion(
         and next.hc.cfg.pre_from_prev
         and next.hc.cfg.mult == cfg.mult
         and next.hc.cfg.hidden == cfg.hidden
-        and not next.hc.cfg.cp_prefill
-        and _can_use_mega_mhc(cfg)
+        and (not next.hc.cfg.cp_prefill or _mega_mhc_cp_prefill_batch(forward_batch))
+        and _can_use_mega_mhc(cfg, forward_batch)
         and forward_batch is not None
         and (
             (next.extend and can_use_mega_mhc_prefill(forward_batch))
@@ -783,15 +899,45 @@ def _post_fusion(
         and y.shape[0] > 0
     ):
         next_hc = next.hc
-        y_fp8 = y_sf = moe_input = None
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
+        rows, device = y.shape[0], y.device
+        y_fp8 = y_sf = y_token_sf = y_fp4 = y_fp4_sf = moe_input = None
+        moe_input_views = None
+        has_token_fp8, _ = mega_mhc_capabilities()
+        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(rows):
             y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                 *y.shape,
-                y.device,
+                device,
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
-        elif next.mega_moe_input is not None:
+        elif (
+            (
+                next.accepts_token_fp8
+                or next.accepts_shared_token_fp8
+                or (
+                    next.accepts_v41f_mhc_token_fp8 is not None
+                    and next.accepts_v41f_mhc_token_fp8(forward_batch, rows)
+                )
+            )
+            and has_token_fp8
+            and can_use_mega_mhc_token_fp8(forward_batch, rows)
+            # A TP-padded extend batch runs attention on its real-row prefix and
+            # discards the rest, so a pair emitted for all rows is never read.
+            and padded_extend_real_tokens(rows, forward_batch) is None
+        ):
+            y_fp8 = torch.empty_like(y, dtype=torch.float8_e4m3fn)
+            y_token_sf = torch.empty((rows, 1), device=device, dtype=torch.float32)
+        # SAIL W4A4 and the shared-expert token FP8 are independent: the same
+        # call may also write packed MXFP4 into the routed SymmBuffer.
+        if next.mega_moe_input is not None:
+            from sglang.srt.layers.moe.mega_moe import MegaMoeFp4Input
+
             moe_input = next.mega_moe_input(y)
+            if isinstance(moe_input, MegaMoeFp4Input):
+                y_fp4, y_fp4_sf = moe_input.y_fp4, moe_input.y_fp4_sf
+            elif moe_input is not None:
+                # NV SM100 fp8xfp4: MegaMHC writes the MXFP8 pair itself.
+                assert y_fp8 is None
+                moe_input_views = moe_input.views()
         result = try_mhc_mega_boundary(
             y,
             residual,
@@ -808,12 +954,25 @@ def _post_fusion(
             next_hc.cfg.sinkhorn_iters,
             y_fp8=y_fp8,
             y_gemm_sf=y_sf,
-            moe_input=None if moe_input is None else moe_input.views(),
+            moe_input=moe_input_views,
+            y_token_sf=y_token_sf,
+            y_fp4=y_fp4,
+            y_fp4_sf=y_fp4_sf,
         )
         if result is not None:
             updated, normalized, stats = result
             # Pre belongs to this post; input/stats belong to the next rows.
             # Existing take_rows/with_residual/release own their lifecycle.
+            if moe_input is not None:
+                moe_input.mark(normalized)
+            if y_token_sf is not None:
+                pair = HcTokenFP8Input(y_fp8, y_token_sf, normalized.dtype)
+                if next.accepts_shared_token_fp8:
+                    # The MoE reads the BF16 rows; the tag lets its shared
+                    # expert skip re-quantizing the same rows.
+                    setattr(normalized, PPU_MHC_SHARED_FP8_TAG, pair)
+                    return HcState(updated, pre, HcNormed(normalized), stats)
+                return HcState(updated, pre, HcQuantized(normalized, pair), stats)
             if y_fp8 is not None:
                 return HcState(
                     updated,
@@ -821,8 +980,6 @@ def _post_fusion(
                     HcQuantized(normalized, deepgemm_mxfp8_linear_input(y_fp8, y_sf)),
                     stats,
                 )
-            if moe_input is not None:
-                moe_input.mark(normalized)
             return HcState(updated, pre, HcNormed(normalized), stats)
     if (
         next is not None

@@ -603,15 +603,24 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             linear_attn_backend = _create_linear_attention_backend(
                 runner, GDNAttnBackend
             )
-            from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+            from sglang.srt.layers.attention.qsa.config import (
+                is_qwen_qsa,
+                use_dense_fa3,
+            )
 
             if is_qwen_qsa(runner.model_config.hf_config):
-                from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-                    QwenSparseAttnBackend,
-                )
+                if use_dense_fa3(
+                    runner.prefill_attention_backend_str,
+                    runner.decode_attention_backend_str,
+                ):
+                    logger.info("Using dense FA3 for Qwen4 full-attention layers.")
+                else:
+                    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+                        QwenSparseAttnBackend,
+                    )
 
-                logger.info("Using QSA for sparse full-attention layers.")
-                full_attn_backend = QwenSparseAttnBackend(runner)
+                    logger.info("Using QSA for sparse full-attention layers.")
+                    full_attn_backend = QwenSparseAttnBackend(runner)
         elif mamba2_config(runner.model_config) is not None:
             from sglang.srt.configs.lfm2 import Lfm2Config
             from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig

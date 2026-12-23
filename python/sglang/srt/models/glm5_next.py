@@ -53,6 +53,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.mega_moe_sm80 import Sm80Int8ExpertCheckpointValidator
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
@@ -121,6 +122,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_mm,
     get_parallel,
+    get_platform,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -1452,6 +1454,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        platform = get_platform()
+        if (
+            platform.is_sail
+            and platform.device_sm == 80
+            and quant_config is not None
+            and quant_config.get_name() == "w8a8_int8"
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            return "PPU SM80 INT8 MegaMoE requires separate shared experts."
         # Kept in lockstep with the wrapper gate below: a divergence drops the
         # shared-expert weights and runs the fused slot uninitialized.
         text_config = getattr(hf_config, "text_config", hf_config)
@@ -1850,6 +1861,16 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     return candidate
             return name
 
+        # PPU SM80 INT8 MegaMoE packs the routed experts in place, so the raw
+        # shards have to be validated before the fused loader can cast or slice
+        # them. The validator is a no-op on every other backend / quantization.
+        int8_validator = Sm80Int8ExpertCheckpointValidator(
+            self.named_modules()
+            if self.quant_config is not None
+            and self.quant_config.get_name() == "w8a8_int8"
+            else ()
+        )
+
         weight_names = []
         for name, loaded_weight in weights:
             is_visual_weight = "visual" in name
@@ -1948,6 +1969,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         continue
                     param = params_dict[name]
                     weight_loader = param.weight_loader
+                    loaded_weight = int8_validator.validate(
+                        name, loaded_weight, expert_id, shard_id
+                    )
                     weight_loader(
                         param,
                         loaded_weight,
@@ -2018,6 +2042,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+
+        int8_validator.finish()
 
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):

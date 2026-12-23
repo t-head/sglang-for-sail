@@ -119,7 +119,7 @@ concurrency:
   queue: max
 
 env:
-  PPU_CI_K8S_CONFIG_SHA256: '08609857c83319190c9f01861e0714231bd787adf001bbe288760f22e25f0f14'
+  PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
   GIT_CONFIG_NOSYSTEM: '1'
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
 
@@ -842,7 +842,9 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
+    timeout-minutes: >-
+      ${{ inputs.tier == 'fast_sanity' && matrix.model == 'glm-5.3-flash-810e-w8a8' && 180 ||
+          inputs.tier == 'light_perf' && 140 || inputs.tier == 'ppu_unit_test' && 110 || inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
@@ -853,6 +855,7 @@ jobs:
       PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
+      PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'

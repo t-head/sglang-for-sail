@@ -61,7 +61,7 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
-from sglang.srt.models.deepseek_v4_mhc import HcState
+from sglang.srt.models.deepseek_v4_mhc import HcState, HcTokenFP8Input
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_cuda
 
@@ -104,6 +104,12 @@ def scattered_dp_counts(
     return max(tokens), rows, all(tail_graph_votes)
 
 
+def _slice_tail_rows(x, num_rows: int):
+    if isinstance(x, HcTokenFP8Input):
+        return HcTokenFP8Input(x.values[:num_rows], x.scale[:num_rows], x.output_dtype)
+    return x[:num_rows]
+
+
 def _tail_kv_store(attention, x, positions, qkv_a) -> None:
     # The SWA store writes the step's live tail slots, so a tail graph breaks here.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
@@ -111,7 +117,7 @@ def _tail_kv_store(attention, x, positions, qkv_a) -> None:
     if num_rows == 0:
         return
     attention._compute_kv_to_cache(
-        x[:num_rows],
+        _slice_tail_rows(x, num_rows),
         positions[:num_rows],
         forward_batch,
         get_attn_backend(),

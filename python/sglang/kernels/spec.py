@@ -40,6 +40,7 @@ class KernelBackend(str, Enum):
     TORCH = "torch"  # pure-torch reference (forward_native)
     TORCH_COMPILE = "torch_compile"  # torch.compile(forward_native)
     TRITON = "triton"
+    TILELANG = "tilelang"
     JIT = "jit"  # sglang.kernels.jit (nvcc / hipcc)
     AOT = "aot"  # sgl_kernel wheel (CUDA / ROCm builds)
     CUTE_DSL = "cute_dsl"
@@ -49,6 +50,7 @@ class KernelBackend(str, Enum):
     CAKE = "cake"  # Cake-generated implementation, distributed by FlashInfer
     PLUGIN = "plugin"  # out-of-tree kernel library (plugin_kernels)
     FLASHINFER = "flashinfer"
+    FLASHMLA = "flashmla"
     DEEPGEMM = "deepgemm"
     AITER = "aiter"  # AMD aiter library (device=HIP)
     TORCH_NPU = "torch_npu"  # Ascend NPU vendor runtime (device=NPU)
@@ -77,6 +79,9 @@ class PlatformInfo(msgspec.Struct, frozen=True):
     device_type: str = "cpu"  # "cuda", "hip", "cpu", ...
     cuda_arch_major: Optional[int] = None
     cuda_arch_minor: Optional[int] = None
+    cuda_device_name: Optional[str] = None
+    cuda_sm_count: Optional[int] = None
+    is_sail: bool = False
 
     @property
     def device(self) -> DeviceType:
@@ -132,10 +137,24 @@ class PlatformInfo(msgspec.Struct, frozen=True):
                 return cls(device_type="musa")
             if torch.cuda.is_available():
                 major, minor = torch.cuda.get_device_capability()
+                get_properties = getattr(torch.cuda, "get_device_properties", None)
+                properties = (
+                    get_properties(None) if get_properties is not None else None
+                )
+                cuda_device_name = getattr(properties, "name", None)
+                if cuda_device_name is None and hasattr(torch.cuda, "get_device_name"):
+                    try:
+                        cuda_device_name = torch.cuda.get_device_name()
+                    except Exception:
+                        pass
+                is_sail = bool(cuda_device_name and "ZW" in cuda_device_name)
                 return cls(
                     device_type="cuda",
                     cuda_arch_major=major,
                     cuda_arch_minor=minor,
+                    is_sail=is_sail,
+                    cuda_device_name=cuda_device_name,
+                    cuda_sm_count=getattr(properties, "multi_processor_count", None),
                 )
         except Exception:
             pass
@@ -167,6 +186,9 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     device: DeviceType
     min_cuda_arch: Optional[Tuple[int, int]] = None
     max_cuda_arch: Optional[Tuple[int, int]] = None
+    cuda_name_contains: Optional[str] = None
+    cuda_sm_count: Optional[int] = None
+    require_sail: bool = False
 
     # Common device-only shortcuts, assigned after the class body (they are
     # instances of the class itself). ClassVar keeps them out of msgspec fields.
@@ -181,12 +203,34 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
         cls,
         min_sm: Optional[Tuple[int, int]] = None,
         max_sm: Optional[Tuple[int, int]] = None,
+        *,
+        require_sail: bool = False,
+        name_contains: Optional[str] = None,
+        sm_count: Optional[int] = None,
     ) -> CapabilityRequirement:
-        """A CUDA requirement bounded to an SM-arch window (inclusive)."""
-        return cls(device=DeviceType.CUDA, min_cuda_arch=min_sm, max_cuda_arch=max_sm)
+        """CUDA requirements for architecture, SAIL, device name, and SM count."""
+        return cls(
+            device=DeviceType.CUDA,
+            min_cuda_arch=min_sm,
+            max_cuda_arch=max_sm,
+            require_sail=require_sail,
+            cuda_name_contains=name_contains,
+            cuda_sm_count=sm_count,
+        )
 
     def is_satisfied_by(self, platform: PlatformInfo) -> bool:
         if self.device != platform.device:
+            return False
+        if self.require_sail and not platform.is_sail:
+            return False
+        if self.cuda_name_contains is not None and self.cuda_name_contains not in (
+            platform.cuda_device_name or ""
+        ):
+            return False
+        if (
+            self.cuda_sm_count is not None
+            and self.cuda_sm_count != platform.cuda_sm_count
+        ):
             return False
         if self.device == DeviceType.CUDA and platform.cuda_arch_major is not None:
             arch = (platform.cuda_arch_major, platform.cuda_arch_minor or 0)

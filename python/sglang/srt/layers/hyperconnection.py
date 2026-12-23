@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional
 
@@ -12,9 +13,11 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.runtime_context import get_resources
+from sglang.srt.utils import is_npu, is_sail
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 
 @lru_cache(None)
@@ -132,6 +135,37 @@ class HyperConnectionBase(nn.Module):
             *residual.shape[:-1], self.hc_count * self.hidden_size
         )
         return combined_output
+
+
+@dataclass(frozen=True)
+class _HCPreparedMix:
+    owner: "GatedResidual"
+    residual: torch.Tensor
+    normed: torch.Tensor
+    mixed: torch.Tensor
+    gates: torch.Tensor
+
+
+def _gated_hc_workspace(device, rows):
+    # A stream owns its counters, including across graph replays.
+    bm = max(32, 1 << (rows - 1).bit_length())
+    split_k = 8 if 32 < rows <= 64 else 16
+    stream = torch.cuda.current_stream(device)
+    key = ("gated_hc_mega", device.index, stream.cuda_stream, bm, split_k)
+    buffers = get_resources().buffers
+    workspace = buffers.get(key)
+    if workspace is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        partials = torch.empty((6, split_k, bm, 64), device=device, dtype=torch.float32)
+        activation = torch.empty((bm, 320), device=device, dtype=torch.bfloat16)
+        counters = torch.zeros(9 * 48, dtype=torch.int32, device=device)
+        counters[::48] = torch.tensor(
+            [-512, *([-split_k] * 6), -512, 0], dtype=torch.int32, device=device
+        )
+        workspace = (partials, activation, counters)
+        buffers[key] = workspace
+    return workspace
 
 
 class GatedResidual(HyperConnectionBase):
@@ -280,8 +314,20 @@ class GatedResidual(HyperConnectionBase):
     def mix(
         self,
         hyper_input: torch.Tensor,
-        normalized_input: Optional[torch.Tensor] = None,
+        normalized_input: Optional[torch.Tensor | _HCPreparedMix] = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
+        if isinstance(normalized_input, _HCPreparedMix):
+            if (
+                normalized_input.owner is self
+                and normalized_input.residual is hyper_input
+            ):
+                return normalized_input.mixed, (
+                    hyper_input,
+                    normalized_input.normed,
+                    normalized_input.gates,
+                )
+            # A view or row transformation needs a fresh mix.
+            normalized_input = None
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
@@ -405,7 +451,9 @@ class GatedResidual(HyperConnectionBase):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
         next_norm: Optional[GroupedGemmaRMSNorm],
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        *,
+        next_mixer: Optional["GatedResidual"] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor | _HCPreparedMix]]:
         """Return the residual and its next HC normalization explicitly.
 
         The BF16 combine result is retained before calculating the next norm.
@@ -423,7 +471,56 @@ class GatedResidual(HyperConnectionBase):
             if fused_res is not None:
                 return fused_res
         if (
+            _is_sail
+            and next_mixer is not None
+            and next_norm is next_mixer.hc_norm
+            and next_norm.variance_epsilon == 1e-6
+            and next_norm.group_size == 2560
+            and next_mixer.config.hc_lowrank == 320
+            and next_mixer.hc_count == self.hc_count == 4
+            and self.hidden_size == 2560
+            and 1 <= block_output.shape[0] <= 128
+            and block_output.is_cuda
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input_normed.dtype == torch.bfloat16
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.gemm.hc_gated_mega import (
+                gated_hc_device_supported,
+                run_gated_hc,
+            )
+
+            if gated_hc_device_supported(block_output.device.index):
+                old_gates = partials
+                if old_gates is None:
+                    logits = F.linear(
+                        hyper_input_normed.float(),
+                        self.block_inject_weight.weight.float(),
+                    )
+                    old_gates = 2.0 * torch.sigmoid(logits / self.hc_count)
+                fused = run_gated_hc(
+                    block_output,
+                    hyper_input,
+                    old_gates,
+                    next_norm.weight,
+                    next_mixer.input_mix_weight_down.weight,
+                    next_mixer.block_inject_weight.weight,
+                    next_mixer.input_mix_weight_up.weight,
+                    next_mixer,
+                    workspace=_gated_hc_workspace(
+                        block_output.device, block_output.shape[0]
+                    ),
+                )
+                if fused is not None:
+                    updated, normed, mixed, gates = fused
+                    return updated, _HCPreparedMix(
+                        next_mixer, updated, normed, mixed, gates
+                    )
+        if (
             partials is not None
+            and self._gate_stream is not None
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -451,7 +548,7 @@ class GatedResidual(HyperConnectionBase):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
-        if partials is not None:
+        if partials is not None and self._gate_stream is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
             )
@@ -464,6 +561,16 @@ class GatedResidual(HyperConnectionBase):
         assert block_output.shape[-1] == self.hidden_size
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
+
+        if (
+            _is_sail
+            and block_output.is_cuda
+            and partials is not None
+            and partials.ndim == 2
+        ):
+            from sglang.kernels.ops.gemm.hc_gated_mega import apply_prepared_gates
+
+            return apply_prepared_gates(block_output, hyper_input, partials)
 
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_combine

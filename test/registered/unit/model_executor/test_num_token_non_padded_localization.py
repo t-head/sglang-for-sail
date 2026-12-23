@@ -630,6 +630,37 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
 
 
 class TestDecoderReplayTailBridge(CustomTestCase):
+    def test_tail_kv_store_slices_token_fp8_pair_rows(self):
+        from sglang.srt.models.deepseek_v4_mhc import HcTokenFP8Input
+
+        captured = {}
+        attention = SimpleNamespace(
+            _compute_kv_to_cache=lambda x, positions, batch, backend, qkv_a: (
+                captured.update(x=x, positions=positions, qkv_a=qkv_a)
+            )
+        )
+        batch = SimpleNamespace(global_num_token_non_padded_cpu=1)
+        values = torch.zeros((4, 8), dtype=torch.float8_e4m3fn)
+        scale = torch.ones((4, 1))
+        pair = HcTokenFP8Input(values, scale, torch.bfloat16)
+        positions = torch.arange(4)
+        qkv_a = torch.zeros((4, 16))
+        with (
+            patch.object(
+                replay_tail,
+                "get_tc_piecewise_forward_context",
+                return_value=SimpleNamespace(forward_batch=batch),
+            ),
+            patch.object(replay_tail, "get_attn_backend", return_value=object()),
+        ):
+            replay_tail._tail_kv_store(attention, pair, positions, qkv_a)
+        self.assertIsInstance(captured["x"], HcTokenFP8Input)
+        self.assertEqual(captured["x"].values.shape, (1, 8))
+        self.assertEqual(captured["x"].scale.shape, (1, 1))
+        self.assertEqual(captured["x"].output_dtype, torch.bfloat16)
+        self.assertEqual(captured["positions"].tolist(), [0])
+        self.assertEqual(captured["qkv_a"].shape, (1, 16))
+
     def test_a_graph_keeps_writing_the_bridge_it_captured(self):
         tail = object.__new__(replay_tail.DecoderReplayTail)
         tail._bridge_buffers = {}

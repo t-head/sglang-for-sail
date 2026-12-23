@@ -21,6 +21,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=26, suite="base-a-test-cpu")
 
 _CPU = PlatformInfo(device_type="cpu")
+_SM89 = PlatformInfo(device_type="cuda", cuda_arch_major=8, cuda_arch_minor=9)
+_SM89_SAIL = PlatformInfo(
+    device_type="cuda", cuda_arch_major=8, cuda_arch_minor=9, is_sail=True
+)
 _SM90 = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
 _SM100 = PlatformInfo(device_type="cuda", cuda_arch_major=10, cuda_arch_minor=0)
 _HIP = PlatformInfo(device_type="hip")
@@ -51,6 +55,97 @@ def test_decode_state_and_gate_kernels_are_discoverable(op, target):
     assert attr in _module_level_names(module)
 
 
+@pytest.mark.parametrize(
+    "op,backend,target,available_with_40_sms",
+    [
+        (
+            "attention.sparse_qsa_flashattn",
+            KernelBackend.AOT,
+            "sglang.kernels.ops.attention.qsa_flashattn:sparse_qsa_flashattn",
+            True,
+        ),
+        (
+            "attention.qsa_fp8_grouped_mqa_decode",
+            KernelBackend.TILELANG,
+            (
+                "sglang.kernels.ops.attention.qsa_fp8_grouped_mqa:"
+                "qsa_fp8_grouped_mqa_decode"
+            ),
+            True,
+        ),
+        (
+            "gemm.run_gated_hc",
+            KernelBackend.TRITON,
+            "sglang.kernels.ops.gemm.hc_gated_mega:run_gated_hc",
+            False,
+        ),
+    ],
+)
+def test_sail_decode_kernel_inventory(op, backend, target, available_with_40_sms):
+    devices = [
+        PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=9,
+            cuda_device_name=name,
+            cuda_sm_count=sms,
+        )
+        for name, sms in (("ZW PPU", 39), ("ZW PPU", 40), ("NVIDIA", 39))
+    ]
+    spec = K.select_kernel(op, backend)
+    assert spec.target == target
+    assert spec.is_available(devices[0])
+    assert spec.is_available(devices[1]) is available_with_40_sms
+    assert not spec.is_available(devices[2])
+    assert not spec.is_available(
+        PlatformInfo(
+            device_type="cuda",
+            cuda_arch_major=8,
+            cuda_arch_minor=0,
+            cuda_device_name="ZW PPU",
+            cuda_sm_count=39,
+        )
+    )
+    assert not spec.is_available(_CPU)
+    module, attr = target.split(":")
+    assert attr in _module_level_names(module)
+
+
+@pytest.mark.parametrize(
+    "is_sail,device_sm,is_sm90,expected",
+    [
+        (False, 80, False, False),
+        (True, 80, False, False),
+        (True, 89, False, True),
+        (False, 90, True, True),
+    ],
+)
+def test_qsa_native_fp8_scoring_requires_supported_device(
+    is_sail, device_sm, is_sm90, expected
+):
+    import torch
+
+    from sglang.srt.layers.attention.qsa.mqa import _tilelang_scoring_dtype
+    from sglang.srt.runtime_context import override_platform
+
+    fp8 = SimpleNamespace(dtype=torch.float8_e4m3fn)
+    bf16 = SimpleNamespace(dtype=torch.bfloat16)
+    with override_platform(
+        is_sail=is_sail,
+        is_cuda=True,
+        device_sm=device_sm,
+        is_sm90=is_sm90,
+        is_sm100=False,
+        is_sm120=False,
+    ):
+        assert _tilelang_scoring_dtype(bf16, bf16) == torch.bfloat16
+        if expected:
+            assert _tilelang_scoring_dtype(fp8, fp8) == torch.float8_e4m3fn
+        else:
+            with pytest.raises(ValueError, match="Native FP8 QSA MQA requires"):
+                _tilelang_scoring_dtype(fp8, fp8)
+
+
 def test_single_backend_resolves_without_backend():
     assert (
         K.select_kernel("kvcache.reshape_and_cache_flash").backend
@@ -67,6 +162,27 @@ def test_bf16_linear_backends_share_one_contract():
     sm120 = PlatformInfo(device_type="cuda", cuda_arch_major=12, cuda_arch_minor=0)
     assert all(K.capabilities_satisfied(spec.capabilities, sm120) for spec in specs)
     assert all(not K.capabilities_satisfied(spec.capabilities, _CPU) for spec in specs)
+
+
+def test_ppu_flashmla_sparse_quantized_kernel_is_inventoried():
+    for op, target in (
+        (
+            "attention.flash_mla_sparse_quantized_fwd",
+            "sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_fwd",
+        ),
+        (
+            "attention.flash_mla_sparse_quantized_decode_fwd",
+            "sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_decode_fwd",
+        ),
+    ):
+        spec = K.registry.get_backend(op, KernelBackend.FLASHMLA)
+        assert spec.target == target
+        assert _module_defines("sglang.kernels.ops.attention", op.split(".", 1)[1])
+        assert _module_defines(*spec.target.split(":", 1))
+        assert K.capabilities_satisfied(spec.capabilities, _SM89_SAIL)
+        assert not K.capabilities_satisfied(spec.capabilities, _SM89)
+        assert not K.capabilities_satisfied(spec.capabilities, _SM90)
+        assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
 def test_shuffle_weighted_sum_has_one_native_primary_backend():
@@ -394,6 +510,19 @@ def test_kimi_k3_kernels_are_inventoried_by_operator(op, backend, device):
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+def test_expert_copy_is_a_lazy_cuda_communication_kernel():
+    spec = K.select_kernel("communication.enqueue_expert_copies")
+    assert spec.backend is KernelBackend.JIT
+    assert (
+        spec.target
+        == "sglang.kernels.ops.communication.expert_copy:enqueue_expert_copies"
+    )
+    assert K.capabilities_satisfied(spec.capabilities, _SM90)
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+    module, attr = spec.target.split(":")
+    assert attr in _module_level_names(module)
+
+
 def test_router_gemv_is_inventoried_for_cuda_and_hip():
     """CUDA serves FP32 gates and ROCm gfx950 BF16 gates through one Triton GEMV."""
     spec = K.select_kernel("gemm.router_gemv", backend=KernelBackend.TRITON)
@@ -588,7 +717,11 @@ def _module_defines(module: str, attr: str) -> bool:
     For ``instance.method`` the instance's class must define ``method``.
     """
     root = Path(K.__file__).resolve().parents[2]
-    tree = ast.parse(root.joinpath(*module.split(".")).with_suffix(".py").read_text())
+    base = root.joinpath(*module.split("."))
+    path = base.with_suffix(".py")
+    if not path.is_file():
+        path = base / "__init__.py"
+    tree = ast.parse(path.read_text())
     top = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)):

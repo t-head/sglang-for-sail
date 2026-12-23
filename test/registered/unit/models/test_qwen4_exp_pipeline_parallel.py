@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen4_exp, qwen4_exp_mtp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -15,10 +16,13 @@ class TestQwenExpContextParallelRows(CustomTestCase):
     def setUp(self):
         self.hidden = torch.arange(8).reshape(4, 2)
         self.positions = torch.arange(4)
-        self.batch = SimpleNamespace(mm_input_embeds=None)
+        self.batch = SimpleNamespace(
+            mm_input_embeds=None, logical_forward_mode=ForwardMode.EXTEND
+        )
         self.model = SimpleNamespace(
             pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=False),
             has_ple=False,
+            _use_hc_mega=False,
             start_layer=0,
             end_layer=0,
         )

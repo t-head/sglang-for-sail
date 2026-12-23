@@ -117,6 +117,7 @@ class Sm80Int8ExpertCheckpointValidator:
     def __init__(self, modules):
         from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
         from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8MoEMethod
+        from sglang.srt.runtime_context import get_exec
 
         self.layers = {}
         self.shards = {}
@@ -151,11 +152,18 @@ class Sm80Int8ExpertCheckpointValidator:
                 param = getattr(layer, leaf)
                 require_global = getattr(param, "_sglang_require_global_experts", False)
                 ids = {}
-                num_logical_experts = (
-                    metadata.num_logical_experts
-                    if metadata is not None
-                    else layer.num_global_routed_experts
-                )
+                if metadata is not None:
+                    num_logical_experts = metadata.num_logical_experts
+                elif layer.is_draft:
+                    # A draft layer allocates EPLB redundant slots but never
+                    # remaps expert locations, so the checkpoint only supplies
+                    # the routed experts and the replica slots stay empty.
+                    num_logical_experts = (
+                        layer.num_global_routed_experts
+                        - get_exec().moe.ep_num_redundant_experts
+                    )
+                else:
+                    num_logical_experts = layer.num_global_routed_experts
                 for logical in range(num_logical_experts):
                     physical_ids = (
                         metadata.logical_to_all_physical(
@@ -174,8 +182,13 @@ class Sm80Int8ExpertCheckpointValidator:
                     )
                     ids[logical] = tuple(i for i in local if 0 <= i < param.shape[0])
                 shards = ("w1", "w3") if leaf.startswith("w13_") else ("w2",)
+                # Only slots a logical expert maps to can be filled from the
+                # checkpoint. A draft layer allocates redundant expert slots
+                # but never remaps expert locations, so those slots have no
+                # checkpoint source and must not be required here.
+                reachable = {i for local in ids.values() for i in local}
                 self.required[name] = {
-                    (i, shard) for i in range(param.shape[0]) for shard in shards
+                    (i, shard) for i in reachable for shard in shards
                 }
                 self.shards[name] = set()
                 self.local_ids[name] = ids

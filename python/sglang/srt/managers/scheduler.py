@@ -2116,6 +2116,13 @@ class Scheduler(
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
+        # The runner owns the manager even if a runtime override changed EPLB.
+        try:
+            self.tp_worker.model_runner.close_eplb()
+        except Exception:
+            # A stalled copy must not prevent independent host cleanup or
+            # distributed abort. The migrator owns any unsafe staging.
+            logger.exception("Failed to close EPLB during scheduler shutdown")
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:

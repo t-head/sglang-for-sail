@@ -7,6 +7,7 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     gather_pool_states,
     scatter_pool_states,
+    validate_pla_prefill_rows,
 )
 
 
@@ -72,6 +73,23 @@ def pla_host_offsets(seq_lens_cpu, query_start_loc, num_tokens):
     return tuple(offsets) if offsets[-1] == num_tokens else None
 
 
+def pla_direct_indices(metadata, req_pool_indices_cpu, offsets, slots, states):
+    """Use the same live-request contract as indexed KDA, without a device sync."""
+    if (
+        metadata is None
+        or metadata.mamba_cache_indices is not slots
+        or not states.is_contiguous()
+        or slots.ndim != 1
+        or slots.numel() + 1 != len(offsets)
+        or slots.dtype != torch.int32
+        or not slots.is_contiguous()
+    ):
+        return None
+    if not validate_pla_prefill_rows(metadata, req_pool_indices_cpu, offsets):
+        return None
+    return slots
+
+
 def pla_gdn_prefill(
     packed_qkv,
     a,
@@ -85,22 +103,26 @@ def pla_gdn_prefill(
     cache_indices,
     query_start_loc,
     raw_cu_seqlens,
+    direct_indices=None,
 ):
     # This entry consumes post-convolution Q|K|V and UNACTIVATED a/b. PLA
     # applies -exp(A_log)*softplus(a+dt_bias), sigmoid(b), and Q/K L2 norm.
     # Do not feed activated g/beta here or normalize Q/K in the caller.
     from pla.prefill.flashqla import gdn_prefill_packed_qkv_fwd
 
-    # Indexed PLA uses [slot,H,V,K] and requires contiguous scratch states.
-    # Preserve v1's slot-zero padding sink and independent negative-slot rows;
-    # the original pool may be strided and is written back on the device.
-    pool_rows, live_rows, state = gather_pool_states(ssm_states, cache_indices)
-    # Advanced indexing/where can preserve a transposed pool's inner strides.
-    # The native indexed-state ABI requires row-major [slot,H,V,K] scratch.
-    state = state.contiguous()
-    indices = torch.arange(
-        cache_indices.numel(), dtype=torch.int32, device=cache_indices.device
-    )
+    # Indexed PLA reads and writes the same rows. Only use the original pool
+    # when this forward has distinct live slots and a packed state layout.
+    if direct_indices is not None and ssm_states.is_contiguous():
+        state, indices = ssm_states, direct_indices
+        writeback = None
+    else:
+        # Preserve masked padding and pack transposed or strided state views.
+        pool_rows, live_rows, state = gather_pool_states(ssm_states, cache_indices)
+        writeback = (pool_rows, live_rows)
+        state = state.contiguous()
+        indices = torch.arange(
+            cache_indices.numel(), dtype=torch.int32, device=cache_indices.device
+        )
     _, _, output, _, _ = gdn_prefill_packed_qkv_fwd(
         packed_qkv=packed_qkv,
         raw_gate_a=a,
@@ -119,5 +141,6 @@ def pla_gdn_prefill(
         output_final_state=False,
         final_state_dtype=ssm_states.dtype,
     )
-    scatter_pool_states(ssm_states, pool_rows, live_rows, state)
+    if writeback is not None:
+        scatter_pool_states(ssm_states, *writeback, state)
     return output, None, None
