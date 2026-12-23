@@ -33,6 +33,9 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_decode_capture_max_tokens,
+)
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_parallel
@@ -185,6 +188,12 @@ def _get_mega_moe_symm_buffer(
                 **buffer_kwargs,
             )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
+    # All ranks must select the same symmetric buffer, even with uneven batches.
+    compact = getattr(buf, "_ep8_decode", None)
+    if compact is not None:
+        limit = get_decode_capture_max_tokens()
+        if limit is not None and limit <= compact.num_max_tokens_per_rank:
+            return compact
     return buf
 
 
@@ -347,7 +356,7 @@ def forward_mega_moe(
     return y
 
 
-def _mega_moe_buffer(moe: DeepseekV2MoE, *, num_shared_experts=None):
+def _mega_moe_buffer(moe: DeepseekV2MoE, *, num_shared_experts=None, capacity=None):
     from sglang.srt.runtime_context import get_parallel
 
     if num_shared_experts is None:
@@ -358,7 +367,9 @@ def _mega_moe_buffer(moe: DeepseekV2MoE, *, num_shared_experts=None):
         get_parallel().moe_ep_group.device_group,
         num_experts=moe.experts.num_experts,
         num_max_tokens_per_rank=(
-            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            capacity
+            if capacity is not None
+            else envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
         ),
         num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
         hidden=moe.config.hidden_size,

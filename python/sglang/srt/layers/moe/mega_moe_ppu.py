@@ -193,6 +193,17 @@ def prepare_ppu_shared_experts(moe, get_buffer):
         experts.w13_weight.data = first_panel.weight
         experts.w2_weight.data = second_panel.weight
         experts._ppu_mega_panels = True
+        # Prepare the smaller EP8 scheduler workspace before graph capture.
+        # The original buffer remains available for prefill and larger graphs.
+        if (
+            buf.group.size() == 8
+            and buf.num_experts == 448
+            and getattr(buf, "_flash_shared", False)
+            and not hasattr(buf, "_ep8_decode")
+        ):
+            compact = get_buffer(moe, num_shared_experts=1, capacity=4096)
+            if getattr(compact, "_flash_shared", False):
+                buf._ep8_decode = compact
     moe.mega_shared_l1_weights, moe.mega_shared_l2_weights = (
         deep_gemm.ppu0017_transform_weights_for_mega_moe(first, second, sym_buffer=buf)
     )
