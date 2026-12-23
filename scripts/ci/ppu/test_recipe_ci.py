@@ -320,7 +320,7 @@ class TestLightPerf(unittest.TestCase):
                         "model": "qwen3.8-27b-810e",
                         "ppu_count": 1,
                         "board": "OAM-810E",
-                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill qwen3_8_27b_bf16_tp1_decode",
+                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill",
                     }
                 ]
             },
