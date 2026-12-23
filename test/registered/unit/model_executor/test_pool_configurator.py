@@ -504,6 +504,38 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
 
+    def test_step5_target_unpacks_pool_config_before_validation(self):
+        from sglang.srt.configs.step5 import Step5Config
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.model_executor.step5_pool_configurator import (
+            Step5PoolConfigurator,
+        )
+
+        config = object()
+        sizing = object()
+        kvc = SimpleNamespace(
+            is_draft_worker=False,
+            kv_cache_dtype=torch.bfloat16,
+            model_config=SimpleNamespace(hf_config=Step5Config()),
+            memory_pool_config=None,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            _resolve_memory_pool_config=MagicMock(return_value=(config, sizing)),
+            _derive_pool_sizes=MagicMock(),
+            _init_pools=MagicMock(side_effect=RuntimeError("stop before allocation")),
+        )
+        with (
+            patch.object(
+                Step5PoolConfigurator, "_validate_step5_construction"
+            ) as validate,
+            self.assertRaisesRegex(RuntimeError, "stop before allocation"),
+        ):
+            KVCacheConfigurator.configure(kvc, pre_model_load_memory=1)
+
+        validate.assert_called_once_with(kvc=kvc, config=config)
+        kvc._derive_pool_sizes.assert_called_once_with(config=config)
+        self.assertIs(kvc._init_pools.call_args.kwargs["sparse_kv_hbm_sizing"], sizing)
+
     def test_step5_budget_leaves_room_for_request_slot_rings(self):
         from sglang.srt.configs.step5 import Step5Config
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -2216,6 +2248,56 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             planner.ring_sizes[2] = 8
             # Six banks, one guard ring, and one guard row round to eight rings.
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
+
+
+class TestStep5RequestRows(CustomTestCase):
+    def test_shared_request_pool_row_width(self):
+        from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.step5_kv_pool import Step5TokenToKVPool
+        from sglang.srt.model_executor.step5_pool_configurator import (
+            Step5PoolConfigurator,
+        )
+
+        mapping = torch.zeros(32 + 8 + 1, dtype=torch.int64)
+        target = MagicMock(spec=Step5TokenToKVPool)
+        target.full_to_swa_index_mapping = mapping
+        allocator = MagicMock(spec=SWATokenToKVPoolAllocator)
+        allocator.size_full, allocator.size_swa = 32, 16
+        allocator.page_size = 8
+        allocator.dtype = torch.bfloat16
+        allocator.full_to_swa_index_mapping = mapping
+        allocator.get_kvcache.return_value = target
+        for pool_type, extras in (
+            (ReqToTokenPool, {}),
+            (DecodeReqToTokenPool, {"pre_alloc_size": 3}),
+        ):
+            with self.subTest(pool=pool_type.__name__):
+                pool = pool_type(
+                    size=2,
+                    row_width=40,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    **extras,
+                )
+                config = SimpleNamespace(
+                    requests=SimpleNamespace(max_running_requests=2, row_capacity=40),
+                    geometry=SimpleNamespace(page_size=8),
+                    num_req_slots=2 + extras.get("pre_alloc_size", 0) + 1,
+                    full_max_total_num_tokens=32,
+                    swa_max_total_num_tokens=16,
+                )
+                args = dict(
+                    config=config,
+                    req_pool=pool,
+                    allocator=allocator,
+                    device=torch.device("cpu"),
+                )
+                Step5PoolConfigurator._validate_step5_shared_resources(**args)
+                config.requests.row_capacity -= 1
+                with self.assertRaisesRegex(ValueError, "native shared resources"):
+                    Step5PoolConfigurator._validate_step5_shared_resources(**args)
 
 
 if __name__ == "__main__":
